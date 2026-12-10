@@ -10,9 +10,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ── Test + coverage (runs on every push/PR to main and develop) ────────────
+  # ── Format, lint, unit tests (runs on every push/PR to main and develop) ───
   test:
-    name: Unit tests & coverage
+    name: Unit tests
     runs-on: ubuntu-latest
 
     steps:
@@ -55,15 +55,3 @@ jobs:
         # Tests marked #[ignore] make billed calls to a cloud model and need
         # an API key; they never run here.
         run: cargo test
-
-      - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin --locked
-
-      - name: Coverage
-        run: cargo tarpaulin --config .tarpaulin.toml
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: false
