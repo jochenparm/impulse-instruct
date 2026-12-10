@@ -2,6 +2,7 @@
 //! `~/.kapellmeister/studio.json`, running whether or not a song plays (and
 //! without an audio device), with the open project's routes on top.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -41,12 +42,20 @@ impl ClockPortsConfig {
 pub struct Studio {
     pub clock: ClockPortsConfig,
     pub routes: Vec<Route>,
+    /// The installed device profile ID for each named hardware port.
+    pub profiles: BTreeMap<String, String>,
 }
 
 impl Studio {
     /// The same routes, each checked, numbered by place from 0.
     pub fn checked(mut self) -> Result<Studio, String> {
         self.clock.check()?;
+        for (port, id) in &self.profiles {
+            if port.trim().is_empty() {
+                return Err("a profiled MIDI port needs a name".into());
+            }
+            super::device::profile_path(Path::new(""), id)?;
+        }
         for (at, route) in self.routes.iter_mut().enumerate() {
             route.id = RouteId(at as u32);
             route
@@ -116,14 +125,27 @@ pub fn update_settings(
     routes: Option<Vec<Route>>,
     clock: Option<ClockPortsConfig>,
 ) -> Result<Studio, String> {
+    edit(shared, |studio| {
+        if let Some(routes) = routes {
+            studio.routes = routes;
+        }
+        if let Some(clock) = clock {
+            studio.clock = clock;
+        }
+    })
+}
+
+/// Make the MIDI monitor reload assigned device files on the next port update.
+pub(crate) fn reload_profiles(shared: &Shared) {
+    let _edit = shared.studio_edit.lock().unwrap_or_else(|e| e.into_inner());
+    shared.set_studio((*shared.studio()).clone());
+}
+
+/// Apply one change against the latest studio, preserving concurrent edits.
+pub(crate) fn edit(shared: &Shared, change: impl FnOnce(&mut Studio)) -> Result<Studio, String> {
     let _edit = shared.studio_edit.lock().unwrap_or_else(|e| e.into_inner());
     let mut studio = (*shared.studio()).clone();
-    if let Some(routes) = routes {
-        studio.routes = routes;
-    }
-    if let Some(clock) = clock {
-        studio.clock = clock;
-    }
+    change(&mut studio);
     let studio = studio.checked()?;
     if let Some(file) = shared.studio_file() {
         save(&file, &studio)?;

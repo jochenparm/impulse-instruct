@@ -111,6 +111,8 @@ fn the_monitor_keeps_the_profile_name_on_reviewed_sysex() {
         port: 1,
         msg: Observed::SysEx { sysex_bytes: 8 },
         parameter: Some("Rack synth · shape".into()),
+        profile: None,
+        sysex: Vec::new(),
     }]);
     let row = &monitor.since(0, &Filter::default(), 1)[0];
     assert_eq!(row.parameter.as_deref(), Some("Rack synth · shape"));

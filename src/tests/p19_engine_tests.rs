@@ -323,14 +323,13 @@ fn a_modulated_parameter_keeps_its_knob_in_the_project() {
     .unwrap();
     let lfo = Modulator {
         shape: Shape::Triangle,
-        period_ticks: 960,
-        min: 0.0,
         max: 100.0,
+        ..Modulator::default()
     };
     let modulate = |insert, id| Command::SetModulator {
         track: TRACK,
         target: ModTarget::Param { insert, id },
-        modulator: Some(lfo),
+        modulator: Some(lfo.clone()),
     };
     send(&handle, vec![modulate(None, 9), modulate(Some(insert), 1)]).unwrap();
 

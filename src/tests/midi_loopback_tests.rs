@@ -148,3 +148,69 @@ fn midi_loopback_notes_keep_time_within_a_millisecond() {
     );
     assert!(worst <= 0.001, "worst deviation {:.0} µs", worst * 1e6);
 }
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_loopback_port_scans_do_not_retransmit_a_held_step() {
+    use crate::midi::seq::{Client, Input};
+    use crate::model::routing::Msg;
+    use serde_json::json;
+
+    let peer = Client::open("km held step").unwrap();
+    let (handle, ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let (to_midi, events) = rtrb::RingBuffer::new(4096);
+    crate::clock::spawn(ports, handle.shared().clone(), to_midi);
+    crate::midi::io::spawn(events, handle.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle
+        .shared()
+        .routing()
+        .ports
+        .iter()
+        .any(|p| p.name == "km held step:in")
+    {
+        assert!(Instant::now() < deadline, "MIDI port unavailable");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let cmds = [
+        json!({"cmd":"add_track", "name":"Steps"}),
+        json!({"cmd":"set_midi_out", "track":0, "port":"km held step:in", "channel":0}),
+        json!({"cmd":"set_modulator","track":0,"target":{"kind":"cc","controller":74},
+            "modulator":{"shape":"step","steps":[0,1],"period_ticks":240,"min":10,"max":110}}),
+        json!({"cmd":"play"}),
+    ]
+    .into_iter()
+    .map(|c| serde_json::from_value(c).unwrap())
+    .collect();
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            label: "Steps".into(),
+            at: At::Now,
+            cmds,
+        })
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let mut heard = Vec::new();
+    while heard.len() < 4 {
+        assert!(Instant::now() < deadline, "received {heard:?}");
+        if let Some(Input::Midi {
+            msg:
+                Msg::Control {
+                    controller: 74,
+                    value,
+                    ..
+                },
+            ..
+        }) = peer.read()
+        {
+            heard.push(value);
+            crate::midi::io::scan_ports(None).unwrap();
+        } else {
+            peer.wait(Duration::from_millis(2));
+        }
+    }
+    handle.user("Stop", Command::Stop);
+    assert_eq!(heard, [10, 110, 10, 110]);
+}

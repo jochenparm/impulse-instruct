@@ -8,7 +8,7 @@ use crate::command::{At, Author, Command, Session, Transaction, apply};
 use crate::conductor;
 use crate::engine::params::Parameters;
 use crate::midi::modulation::ControllerOutput;
-use crate::model::modulation::{Shape, mod_value};
+use crate::model::modulation::{Envelope, Modulator, NoteGate, Shape, mod_value};
 use crate::model::{Project, TrackId};
 use crate::sequencer::render::{EventKind, Events, RenderState, compile_playback, render_block};
 
@@ -42,7 +42,7 @@ fn cc() -> Value {
 
 #[test]
 fn modulation_schema_advertises_the_playable_range() {
-    use crate::model::modulation::{ModTarget, Modulator};
+    use crate::model::modulation::ModTarget;
 
     let targets = schemars::schema_for!(ModTarget).to_value();
     let controller = targets["oneOf"]
@@ -58,6 +58,12 @@ fn modulation_schema_advertises_the_playable_range() {
         oscillator["properties"]["period_ticks"]["minimum"].as_f64(),
         Some(1.0)
     );
+    let levels = &oscillator["properties"]["steps"]["items"];
+    assert_eq!(levels["minimum"].as_f64(), Some(0.0));
+    assert_eq!(levels["maximum"].as_f64(), Some(1.0));
+    let sustain = &oscillator["$defs"]["Envelope"]["properties"]["sustain"];
+    assert_eq!(sustain["minimum"].as_f64(), Some(0.0));
+    assert_eq!(sustain["maximum"].as_f64(), Some(1.0));
 }
 
 #[test]
@@ -73,6 +79,217 @@ fn shapes_repeat_both_ways_and_reach_their_midpoints() {
             assert!((mod_value(shape, cycle + 0.25) - quarter).abs() < 1e-12);
             assert_eq!(mod_value(shape, cycle + 0.5), half);
         }
+    }
+}
+
+#[test]
+fn random_samples_hold_for_whole_periods_and_can_be_recalled_out_of_order() {
+    let source = Modulator {
+        shape: Shape::Random,
+        period_ticks: 120,
+        ..Modulator::default()
+    };
+    let second = source.value_at(120.0);
+    let first = source.value_at(0.0);
+    assert_eq!(first, 0.8833108082136426); // First SplitMix64 sample at seed 0.
+    assert_ne!(first, second);
+    assert_eq!(second, source.value_at(239.999));
+    assert_eq!(first, source.value_at(119.999));
+    assert_eq!(source.value_at(-0.25), source.value_at(-120.0));
+    let other = Modulator { seed: 1, ..source };
+    assert_ne!(other.value_at(0.0), first);
+}
+
+#[test]
+fn step_levels_loop_in_order_and_scale_to_the_target_range() {
+    let source = Modulator {
+        shape: Shape::Step,
+        period_ticks: 10,
+        min: -50.0,
+        max: 50.0,
+        steps: vec![0.25, 1.0, 0.0],
+        ..Modulator::default()
+    };
+    for (tick, level) in [
+        (-0.25, -50.0),
+        (0.0, -25.0),
+        (9.999, -25.0),
+        (10.0, 50.0),
+        (20.0, -50.0),
+        (30.0, -25.0),
+        (1_000.0, 50.0),
+    ] {
+        assert_eq!(source.value_at(tick), level);
+    }
+}
+
+#[test]
+fn envelope_releases_from_the_held_level_and_retriggers_at_the_floor() {
+    let mut source = Modulator {
+        shape: Shape::Envelope,
+        min: 20.0,
+        max: 100.0,
+        envelope: Envelope {
+            attack_ticks: 8,
+            decay_ticks: 4,
+            sustain: 0.25,
+            release_ticks: 4,
+        },
+        ..Modulator::default()
+    };
+    let held = Some(NoteGate {
+        triggered_at: 4.0,
+        released_at: None,
+    });
+    let off = |tick| {
+        Some(NoteGate {
+            triggered_at: 4.0,
+            released_at: Some(tick),
+        })
+    };
+    assert_eq!(source.value_at(100.0), 20.0);
+    for (tick, level) in [
+        (0.0, 20.0),
+        (4.0, 20.0),
+        (8.0, 60.0),
+        (12.0, 100.0),
+        (14.0, 70.0),
+        (16.0, 40.0),
+        (100.0, 40.0),
+    ] {
+        assert_eq!(source.value_with_gate(tick, held), level);
+    }
+    assert_eq!(source.value_with_gate(6.0, off(8.0)), 40.0);
+    assert_eq!(source.value_with_gate(8.0, off(8.0)), 60.0);
+    assert_eq!(source.value_with_gate(10.0, off(8.0)), 40.0);
+    assert_eq!(source.value_with_gate(16.0, off(14.0)), 45.0);
+    assert_eq!(source.value_with_gate(22.0, off(20.0)), 30.0);
+    assert_eq!(source.value_with_gate(24.0, off(20.0)), 20.0);
+    let retrigger = Some(NoteGate {
+        triggered_at: 21.0,
+        released_at: None,
+    });
+    assert_eq!(source.value_with_gate(21.0, retrigger), 20.0);
+    source.envelope = Envelope {
+        attack_ticks: 0,
+        decay_ticks: 0,
+        release_ticks: 0,
+        sustain: 0.25,
+    };
+    assert_eq!(source.value_with_gate(4.0, held), 40.0);
+    assert_eq!(source.value_with_gate(8.0, off(8.0)), 20.0);
+}
+
+#[test]
+fn legacy_lfos_keep_their_file_representation_and_each_new_shape_reopens() {
+    use crate::projects::file::{Content, decode, encode};
+
+    for shape in ["sine", "triangle", "square", "saw"] {
+        let old = json!({"shape":shape, "period_ticks":960, "min":0.0, "max":100.0});
+        let source: Modulator = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(source).unwrap(), old);
+    }
+    let mut s = setup();
+    for (controller, setting) in [
+        (70, json!({"shape":"random","seed":987})),
+        (71, json!({"shape":"step","steps":[1,0,0.75]})),
+        (
+            72,
+            json!({"shape":"envelope","envelope":{"attack_ticks":30,"sustain":0.25}}),
+        ),
+    ] {
+        let mut v =
+            serde_json::to_value(osc(json!({"kind":"cc","controller":controller}))).unwrap();
+        v["modulator"]
+            .as_object_mut()
+            .unwrap()
+            .extend(setting.as_object().unwrap().clone());
+        s = apply(s, &cmd(v), &Author::User, 0).unwrap().0;
+    }
+    let content = Content::of(&s.project, &s.perf, vec![]);
+    let bytes = encode(&content, None, false).unwrap();
+    let read = decode(&bytes).unwrap().content;
+    assert_eq!(read, content);
+    let mods = &read.project.modulators;
+    assert_eq!(mods[0].modulator.seed, 987);
+    assert_eq!(mods[1].modulator.steps, [1.0, 0.0, 0.75]);
+    assert_eq!(
+        mods[2].modulator.envelope,
+        Envelope {
+            attack_ticks: 30,
+            sustain: 0.25,
+            ..Envelope::default()
+        }
+    );
+}
+
+#[test]
+fn strict_tool_calls_can_pass_null_for_each_unused_setting() {
+    use crate::command::catalog::from_named;
+
+    let mut args = json!({
+        "track": 0, "target": cc(),
+        "modulator": {"shape":"sine", "period_ticks":960, "min":0.0, "max":100.0,
+                      "seed":null, "steps":null, "envelope":null}
+    });
+    let named =
+        |args: &Value| from_named("set_modulator", args.as_object().unwrap().clone()).unwrap();
+    let Command::SetModulator {
+        modulator: Some(lfo),
+        ..
+    } = named(&args)
+    else {
+        panic!("missing LFO")
+    };
+    assert_eq!(
+        lfo,
+        Modulator {
+            max: 100.0,
+            ..Modulator::default()
+        }
+    );
+    args["modulator"]["shape"] = json!("envelope");
+    args["modulator"]["envelope"] = json!({
+        "attack_ticks":null, "decay_ticks":null, "sustain":0.8, "release_ticks":null
+    });
+    let Command::SetModulator {
+        modulator: Some(adsr),
+        ..
+    } = named(&args)
+    else {
+        panic!("missing envelope")
+    };
+    assert_eq!(
+        adsr.envelope,
+        Envelope {
+            sustain: 0.8,
+            ..Envelope::default()
+        }
+    );
+}
+
+#[test]
+fn commands_and_project_files_refuse_invalid_step_levels_and_sustain() {
+    use crate::projects::file::{Content, decode, encode};
+
+    let s = apply(setup(), &osc(cc()), &Author::User, 0).unwrap().0;
+    let bytes = encode(&Content::of(&s.project, &s.perf, vec![]), None, false).unwrap();
+    for setting in [
+        json!({"shape":"step"}),
+        json!({"shape":"step","steps":[]}),
+        json!({"shape":"step","steps":[0,-0.01]}),
+        json!({"shape":"step","steps":[1.01]}),
+        json!({"shape":"envelope","envelope":{"sustain":1.1}}),
+    ] {
+        let mut v = serde_json::to_value(osc(cc())).unwrap();
+        v["modulator"]
+            .as_object_mut()
+            .unwrap()
+            .extend(setting.as_object().unwrap().clone());
+        assert!(apply(s.clone(), &cmd(v.clone()), &Author::User, 0).is_err());
+        let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+        doc["project"]["modulators"][0]["modulator"] = v["modulator"].take();
+        assert!(decode(&serde_json::to_vec(&doc).unwrap()).is_err());
     }
 }
 
@@ -165,31 +382,32 @@ fn render_drives_a_parameter_without_clips_and_releases_it_at_the_switch_sample(
 
 #[test]
 fn controller_follows_the_tracks_port_and_deduplicates_between_changes() {
-    let mut s = apply(setup(), &osc(cc()), &Author::User, 0).unwrap().0;
+    use crate::midi::seq::Addr;
     let mut output = ControllerOutput::default();
     let mut sent = Vec::new();
-    for tick in [None, Some(0.0), Some(0.5), Some(240.0), None, Some(240.0)] {
-        output.update(&s.project, tick, |dest, c, v| {
-            sent.push((dest.port.clone(), dest.channel, c, v))
+    let a = Addr {
+        client: 20,
+        port: 0,
+    };
+    let b = Addr {
+        client: 21,
+        port: 0,
+    };
+    let track = TrackId(0);
+    for (dest, value) in [
+        (a, Some(0)),
+        (a, Some(0)),
+        (a, Some(50)),
+        (a, None),
+        (a, Some(50)),
+        (b, Some(50)),
+    ] {
+        output.update(track, 74, value, Some((dest, 4)), |addr, ch, v| {
+            sent.push((addr, ch, v));
+            true
         });
     }
-    let dest = Arc::make_mut(&mut s.project.tracks[0])
-        .midi_out
-        .as_mut()
-        .unwrap();
-    dest.port = "Rack".into();
-    output.update(&s.project, Some(240.0), |dest, c, v| {
-        sent.push((dest.port.clone(), dest.channel, c, v))
-    });
-    assert_eq!(
-        sent,
-        [
-            ("Keys".into(), 4, 74, 0),
-            ("Keys".into(), 4, 74, 50),
-            ("Keys".into(), 4, 74, 50),
-            ("Rack".into(), 4, 74, 50)
-        ]
-    );
+    assert_eq!(sent, [(a, 4, 0), (a, 4, 50), (a, 4, 50), (b, 4, 50)]);
 }
 
 #[test]

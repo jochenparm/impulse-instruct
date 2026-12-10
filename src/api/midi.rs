@@ -34,23 +34,35 @@ async fn get_studio(State(handle): State<Handle>) -> Response {
 struct StudioBody {
     routes: Option<Vec<Route>>,
     clock: Option<studio::ClockPortsConfig>,
+    profiles: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Replace the studio's routes (their ids are their places in the list).
 async fn put_studio(State(handle): State<Handle>, Json(body): Json<StudioBody>) -> Response {
-    if body.routes.is_none() && body.clock.is_none() {
-        return refused(StatusCode::BAD_REQUEST, "supply routes or clock");
+    if body.routes.is_none() && body.clock.is_none() && body.profiles.is_none() {
+        return refused(StatusCode::BAD_REQUEST, "supply routes, clock or profiles");
     }
     let check = studio::Studio {
         clock: body.clock.clone().unwrap_or_default(),
         routes: body.routes.clone().unwrap_or_default(),
+        profiles: body.profiles.clone().unwrap_or_default(),
     };
     if let Err(why) = check.checked() {
         return refused(StatusCode::BAD_REQUEST, why);
     }
     let shared = handle.shared().clone();
     let done = tokio::task::spawn_blocking(move || {
-        studio::update_settings(&shared, body.routes, body.clock)
+        studio::edit(&shared, |studio| {
+            if let Some(routes) = body.routes {
+                studio.routes = routes;
+            }
+            if let Some(clock) = body.clock {
+                studio.clock = clock;
+            }
+            if let Some(profiles) = body.profiles {
+                studio.profiles = profiles;
+            }
+        })
     })
     .await;
     match done {

@@ -217,3 +217,26 @@ fn a_profile_is_made_from_a_documentation_file_once() {
     assert!(unused.seen.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn program_lists_are_zero_based_and_can_stand_alone() {
+    let extract = |number| {
+        generate(calls(&[(
+            TOOL,
+            json!({
+                "parameters":[], "programs":[{"number":number,"name":"Warm Pad"}]
+            }),
+        )]))
+    };
+    let profile = extract(7).unwrap();
+    assert_eq!(profile.definition().programs.get(&7).unwrap(), "Warm Pad");
+    assert!(extract(128).is_err());
+    let old = generate(calls(&[(
+        TOOL,
+        json!({
+            "parameters":[cutoff()], "programs":null
+        }),
+    )]))
+    .unwrap();
+    assert!(old.definition().programs.is_empty());
+}
