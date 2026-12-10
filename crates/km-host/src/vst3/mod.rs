@@ -13,6 +13,7 @@
 mod host;
 mod module;
 mod params;
+mod presets;
 mod process;
 mod state;
 mod view;
@@ -20,7 +21,7 @@ mod view;
 use std::os::fd::RawFd;
 use std::path::Path;
 
-use km_ipc::wire::{Edit, Notice, ParamInfo, PluginDesc};
+use km_ipc::wire::{Edit, Notice, ParamInfo, PluginDesc, Preset};
 use rtrb::{Consumer, RingBuffer};
 use vst3::Steinberg::Vst::RestartFlags_::{kLatencyChanged, kParamValuesChanged};
 use vst3::Steinberg::Vst::{
@@ -309,6 +310,22 @@ impl Backend for Vst3Backend {
         self.stop();
         // Released here, on the main thread.
         drop(processor);
+    }
+
+    fn presets(&mut self) -> Result<Vec<Preset>, String> {
+        Ok(presets::list(&self.controller))
+    }
+
+    fn load_preset(&mut self, id: &str) -> Result<(), String> {
+        let (param, value) = presets::switch(&self.controller, id)?;
+        // SAFETY: the controller is live and used on the main thread.
+        let set = unsafe { self.controller.setParamNormalized(param, value) };
+        if set != kResultOk {
+            return Err(format!("the plugin did not switch to preset {id}"));
+        }
+        // The processor switches with its next block.
+        self.handler.to_audio(param, value);
+        Ok(())
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
