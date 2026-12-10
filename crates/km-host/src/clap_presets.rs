@@ -79,7 +79,7 @@ impl IndexerImpl for Index {
 struct Described {
     name: Option<String>,
     key: Option<String>,
-    plugins: Vec<String>,
+    plugins: Vec<(String, String)>,
     features: Vec<String>,
 }
 
@@ -112,12 +112,11 @@ impl MetadataReceiverImpl for Receiver {
     }
 
     fn add_plugin_id(&mut self, plugin_id: UniversalPluginId) {
-        if plugin_id.abi.to_bytes() == b"clap"
-            && let Some(preset) = self.presets.last_mut()
-        {
-            preset
-                .plugins
-                .push(plugin_id.id.to_string_lossy().into_owned());
+        if let Some(preset) = self.presets.last_mut() {
+            preset.plugins.push((
+                plugin_id.abi.to_string_lossy().into_owned(),
+                plugin_id.id.to_string_lossy().into_owned(),
+            ));
         }
     }
 
@@ -208,7 +207,10 @@ pub fn discover(entry: &PluginEntry, plugin_id: &str, info: &HostInfo) -> Vec<(P
             };
             for described in receiver.presets {
                 let ours = described.plugins.is_empty()
-                    || described.plugins.iter().any(|p| p == plugin_id);
+                    || described
+                        .plugins
+                        .iter()
+                        .any(|(abi, id)| abi == "clap" && id == plugin_id);
                 if !ours || found.len() >= MOST {
                     continue;
                 }

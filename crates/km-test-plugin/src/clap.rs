@@ -32,8 +32,9 @@ use clack_plugin::entry::prelude::*;
 use crate::delay::Delay;
 use crate::synth::{GAIN, OCTAVE, PARAMS, Params, Synth};
 
-/// The one preset: "Quiet", gain 0.25 at the written octave.
+/// "Quiet" sets gain to 0.25 at the written octave.
 const QUIET: &std::ffi::CStr = c"quiet";
+const UNTAGGED: &std::ffi::CStr = c"untagged-quiet";
 
 /// The parameter values, shared by the audio and the main thread.
 pub struct Shared {
@@ -106,7 +107,7 @@ impl PluginPresetLoadImpl for MainThread<'_> {
         location: Location,
         load_key: Option<&std::ffi::CStr>,
     ) -> Result<(), PluginError> {
-        if location != Location::Plugin || load_key != Some(QUIET) {
+        if location != Location::Plugin || (load_key != Some(QUIET) && load_key != Some(UNTAGGED)) {
             return Err(PluginError::Message("no such preset"));
         }
         self.shared.params.set(GAIN, 0.25);
@@ -359,6 +360,16 @@ impl ProviderImpl<'_> for Provider {
                 .map_err(|_| PluginError::Message("the host took no preset"))?
                 .add_plugin_id(UniversalPluginId::clap(c"kapellmeister.test.sine"))
                 .add_feature(c"lead");
+            receiver
+                .begin_preset(Some(c"Untagged"), Some(UNTAGGED))
+                .map_err(|_| PluginError::Message("the host took no preset"))?;
+            receiver
+                .begin_preset(Some(c"VST3 Only"), Some(c"vst3-only"))
+                .map_err(|_| PluginError::Message("the host took no preset"))?
+                .add_plugin_id(UniversalPluginId {
+                    abi: c"vst3",
+                    id: c"4b4d5445-5354-2053-494e-452056535433",
+                });
         }
         Ok(())
     }
