@@ -31,6 +31,7 @@ pub(super) struct Timeline {
     loop_end: u32,
     selected: Option<(TrackId, u32)>,
     files: super::midi_file::Files,
+    export: super::bounce::Export,
     section_bars: u16,
 }
 
@@ -45,17 +46,26 @@ impl Default for Timeline {
             loop_end: crate::model::PPQ * 4,
             selected: None,
             files: Default::default(),
+            export: Default::default(),
             section_bars: 1,
         }
     }
 }
 
 impl Timeline {
-    pub fn show(&mut self, ui: &mut Ui, view: &View, clip: Option<ClipId>, handle: &Handle) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        view: &View,
+        clip: Option<ClipId>,
+        handle: &Handle,
+        engine: &crate::api::EngineApi,
+    ) {
         let project = &view.session.project;
         let bar = project.tempo.bar_ticks();
         let cursor = view.timeline_position(handle.clock().1.max(0.0) as u64);
         self.files.show(ui, handle);
+        self.export.show(ui, &view.session, engine);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Play timeline").clicked() {
                 handle.user("Play timeline", Command::PlayTimeline);

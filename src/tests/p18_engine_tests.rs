@@ -242,3 +242,25 @@ fn export_names_are_safe_and_stamped_in_utc() {
     assert_eq!(stamp(951_782_400), "20000229-000000");
     assert_eq!(stamp(1_765_396_512), "20251210-195512");
 }
+
+#[test]
+fn repeated_export_names_preserve_both_folders() {
+    let root = std::env::temp_dir().join(format!(
+        "km-bounce-folders-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let first = crate::engine::bounce::reserve_folder(&root, "song").unwrap();
+    std::fs::write(first.join("master.wav"), b"original").unwrap();
+    let second = crate::engine::bounce::reserve_folder(&root, "song").unwrap();
+    assert_ne!(first, second);
+    assert!(second.is_dir());
+    assert_eq!(
+        std::fs::read(first.join("master.wav")).unwrap(),
+        b"original"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -45,9 +45,9 @@ const PLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Seconds of ring-out after the end, unless asked otherwise.
 pub const TAIL: f32 = 2.0;
 /// The longest ring-out, in seconds.
-const MAX_TAIL: f32 = 60.0;
+pub(crate) const MAX_TAIL: f32 = 60.0;
 /// Sample rates a bounce may have.
-const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+pub(crate) const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 /// What to bounce.
 #[derive(Clone, Debug)]
@@ -584,7 +584,7 @@ impl Bouncer {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let name = format!("{}-{}", file_name(&order.name), stamp(now.as_secs()));
-        let folder = studio.exports.join(name);
+        let folder = reserve_folder(&studio.exports, &name)?;
         *status = Status::Running {
             folder: folder.clone(),
             progress: 0.0,
@@ -625,6 +625,23 @@ impl Bouncer {
 
 /// Render `job` and write its files into `folder`: the files, the seconds
 /// and the master's peak.
+/// Reserve a distinct destination even when multiple app instances export in the same second.
+pub(crate) fn reserve_folder(exports: &Path, name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(exports)
+        .map_err(|e| format!("cannot make {}: {e}", exports.display()))?;
+    let mut folder = exports.join(name);
+    for suffix in 2u64.. {
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                folder = exports.join(format!("{name}-{suffix}"));
+            }
+            Err(e) => return Err(format!("cannot make {}: {e}", folder.display())),
+        }
+    }
+    Err("export folder names exhausted".into())
+}
+
 fn bounce_into(
     mut job: Job,
     folder: &Path,
@@ -638,8 +655,6 @@ fn bounce_into(
         }
     };
     let rendered = render(&job, &studio.helper, &studio.registry, &progress)?;
-    std::fs::create_dir_all(folder)
-        .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
     let rate = rendered.sample_rate;
     let mut files = vec![folder.join("master.wav")];
     write_wav(&files[0], rate, &rendered.master)?;
