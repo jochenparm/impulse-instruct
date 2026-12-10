@@ -16,6 +16,7 @@ pub mod device;
 pub mod listen;
 pub mod mix;
 pub mod params;
+pub mod pcm;
 pub mod registry;
 pub mod supervisor;
 
@@ -98,6 +99,8 @@ pub struct Engine {
     scratch: Vec<Event>,
     /// A strip after its fader, and its delay line's two outputs.
     post: [Vec<f32>; 2],
+    /// A strip's sound from outside the plugins, this block.
+    pcm: Vec<f32>,
     near: [Vec<f32>; 2],
     far: [Vec<f32>; 2],
     master: [Vec<f32>; 2],
@@ -130,6 +133,7 @@ impl Engine {
             events: Events::with_capacity(EVENTS),
             scratch: Vec::with_capacity(MAX_EVENTS),
             post: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+            pcm: vec![0.0; MAX_FRAMES],
             near: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             far: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             master: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
@@ -335,20 +339,28 @@ impl Engine {
             bus.input[0][..frames].fill(0.0);
             bus.input[1][..frames].fill(0.0);
         }
+        let pcm = &mut self.pcm;
         for strip in strips.iter_mut() {
-            let out = strip
-                .chain
-                .run(Some(strip.track), None, &cycle, &mut self.scratch);
+            // Sound from outside the plugins goes into the first insert,
+            // or with none straight to the fader, on both sides.
+            if let Some(ring) = &strip.pcm {
+                ring.read_into(&mut pcm[..frames]);
+            }
+            let input = strip.pcm.as_ref().map(|_| [&pcm[..frames], &pcm[..frames]]);
+            let ran = strip.chain.as_ref().map(|chain| {
+                let track = Some(strip.track);
+                (chain, chain.run(track, input, &cycle, &mut self.scratch))
+            });
             for c in 0..2 {
-                match out {
+                let source: &[f32] = match ran {
                     // SAFETY: the chain just finished and is idle.
-                    Some(index) => {
-                        let output = unsafe { strip.chain.output(index) };
-                        for (p, o) in post[c][..frames].iter_mut().zip(&output[c][..frames]) {
-                            *p = o * strip.gains[c];
-                        }
-                    }
-                    None => post[c][..frames].fill(0.0),
+                    Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
+                    Some((_, None)) => &[],
+                    None => input.map_or(&[], |i| i[c]),
+                };
+                post[c][..frames].fill(0.0);
+                for (p, s) in post[c][..frames].iter_mut().zip(source) {
+                    *p = s * strip.gains[c];
                 }
             }
             if let Some(ring) = &strip.listen {
