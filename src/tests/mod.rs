@@ -7,6 +7,7 @@ mod analysis_tests;
 mod api_cmd_tests;
 mod api_engine_tests;
 mod api_guard_tests;
+mod api_projects_tests;
 mod audio_analysis_tests;
 mod backend_tests;
 mod capture_tests;
