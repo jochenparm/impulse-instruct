@@ -27,7 +27,7 @@ use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
 use crate::model::{InsertId, LockTarget, PPQ, Project, TrackId};
-use crate::sequencer::render::{PlaybackSnapshot, compile_playback};
+use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
 const UNDO_DEPTH: usize = 200;
@@ -41,6 +41,8 @@ const MIN_LEAD: Duration = Duration::from_millis(30);
 const POLL: Duration = Duration::from_millis(5);
 /// Slots in the rings to and from the clock.
 const RING: usize = 64;
+/// Live notes on their way to the clock at most.
+const LIVE: usize = 1024;
 
 /// Why a transaction sent with [`Handle::submit_expecting`] is refused when
 /// it would not create what it was prepared to create.
@@ -236,6 +238,8 @@ pub struct Shared {
     /// Every MIDI message the MIDI thread takes in or sends out.
     pub monitor: Monitor,
     midi_requests: Sender<MidiRequest>,
+    /// Taken by the MIDI thread: where notes routed to tracks go.
+    live_in: std::sync::Mutex<Option<Producer<OutEvent>>>,
     /// Taken by the MIDI thread when it starts.
     midi_inbox: std::sync::Mutex<Option<Receiver<MidiRequest>>>,
 }
@@ -274,6 +278,13 @@ impl Shared {
         self.midi_requests
             .try_send(request)
             .map_err(|_| "the MIDI thread is busy; try again".to_string())
+    }
+
+    pub(crate) fn take_live_in(&self) -> Option<Producer<OutEvent>> {
+        self.live_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub(crate) fn take_midi_inbox(&self) -> Option<Receiver<MidiRequest>> {
@@ -352,6 +363,8 @@ fn check_value(p: &km_ipc::wire::ParamInfo, value: f64) -> Result<(), Refusal> {
 pub struct ClockPorts {
     pub from_conductor: Consumer<ClockMsg>,
     pub retire: Producer<Box<PlaybackSnapshot>>,
+    /// Notes routed to tracks' instruments, played at the next block.
+    pub live: Consumer<OutEvent>,
 }
 
 /// How everyone else reaches the conductor.
@@ -467,6 +480,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     let (to_clock, from_conductor) = RingBuffer::new(RING);
     let (retire, retired) = RingBuffer::new(RING);
     let (midi_requests, midi_inbox) = bounded(256);
+    let (live_in, live) = RingBuffer::new(LIVE);
     let shared = Arc::new(Shared {
         view: RwLock::new(Arc::new(View::default())),
         clock: ClockStatus::default(),
@@ -477,6 +491,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         routing: RwLock::default(),
         monitor: Monitor::default(),
         midi_requests,
+        live_in: std::sync::Mutex::new(Some(live_in)),
         midi_inbox: std::sync::Mutex::new(Some(midi_inbox)),
     });
     let handle = Handle {
@@ -507,6 +522,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     let ports = ClockPorts {
         from_conductor,
         retire,
+        live,
     };
     (handle, ports, thread)
 }

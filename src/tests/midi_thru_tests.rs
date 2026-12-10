@@ -254,3 +254,70 @@ fn midi_thru_injects_into_routes_and_panic_ends_what_they_hold() {
         .count();
     assert_eq!(ins, 1, "the injected note, as it arrived");
 }
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_thru_plays_a_port_into_a_track() {
+    use crate::midi::monitor::{Dir, TRACK_CLIENT};
+    use crate::model::TrackId;
+    use crate::sequencer::render::EventKind;
+    let (handle, mut clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared().clone();
+    let route = Command::AddRoute {
+        from: Endpoint::Port {
+            name: "km live test:keys".into(),
+        },
+        to: Endpoint::Track { track: TrackId(0) },
+        rules: None,
+    };
+    let add = Command::AddTrack {
+        name: "Lead".into(),
+        role: None,
+    };
+    let tx = Transaction {
+        author: Author::User,
+        label: "live".into(),
+        at: At::Now,
+        cmds: vec![add, route],
+    };
+    handle
+        .submit(tx)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let seq = Seq::open(None, None, false).expect("ALSA sequencer");
+    seq.set_client_name(c"km live test").unwrap();
+    let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
+    let keys = seq
+        .create_simple_port(c"keys", PortCap::READ | PortCap::SUBS_READ, kind)
+        .unwrap();
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(&shared, "live route to the track", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+
+    send_note(&seq, keys, None, 60, 100);
+    let until = Instant::now() + Duration::from_secs(2);
+    let note = loop {
+        if let Ok(note) = clock.live.pop() {
+            break note;
+        }
+        assert!(Instant::now() < until, "no live note");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(note.track, TrackId(0));
+    assert_eq!(
+        note.kind,
+        EventKind::NoteOn {
+            pitch: 60,
+            vel: 100
+        }
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    let records = shared.monitor.since(0, &Default::default(), 100);
+    let to_track = records
+        .iter()
+        .any(|r| r.dir == Dir::Out && (r.client, r.port) == (TRACK_CLIENT, 0));
+    assert!(to_track, "{records:?}");
+}

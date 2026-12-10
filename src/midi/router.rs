@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::rules::{self, Held};
 use super::seq::Addr;
+use crate::model::TrackId;
 use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
 
 /// The sequencer client name of `rtpmidid`: its ports are network sessions.
@@ -85,11 +86,13 @@ pub enum Key {
     Project(RouteId),
 }
 
-/// One end of a running route: another program's port, or one of ours.
+/// One end of a running route: another program's port, one of ours, or a
+/// track's instrument.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum End {
     Port(Addr),
     Virtual(String),
+    Track(TrackId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,14 +140,24 @@ pub struct Table {
 
 impl Table {
     /// The studio's routes, then the project's, against `ports` (other
-    /// programs' ports only, so no route can loop through our own).
-    pub fn compile(studio: &[Route], project: &[Route], ports: &[PortInfo]) -> Table {
+    /// programs' ports only, so no route can loop through our own) and the
+    /// project's `tracks`.
+    pub fn compile(
+        studio: &[Route],
+        project: &[Route],
+        ports: &[PortInfo],
+        tracks: &[TrackId],
+    ) -> Table {
         let mut table = Table::default();
         let studio = studio.iter().map(|r| (Key::Studio(r.id), r));
         let project = project.iter().map(|r| (Key::Project(r.id), r));
         for (key, route) in studio.chain(project) {
             let end = |endpoint: &Endpoint, sending: bool| match endpoint {
                 Endpoint::Virtual { name } => Some(End::Virtual(name.clone())),
+                Endpoint::Track { track } if !sending && tracks.contains(track) => {
+                    Some(End::Track(*track))
+                }
+                Endpoint::Track { .. } => None,
                 Endpoint::Port { name } => {
                     let usable = ports
                         .iter()
@@ -190,7 +203,7 @@ impl Table {
     pub fn sources(&self) -> BTreeSet<Addr> {
         let ports = self.live.values().filter_map(|l| match l.from {
             End::Port(addr) => Some(addr),
-            End::Virtual(_) => None,
+            End::Virtual(_) | End::Track(_) => None,
         });
         ports.collect()
     }

@@ -44,13 +44,13 @@ impl Rig {
     }
 }
 
-fn first_sound(left: &[f32]) -> Option<usize> {
+pub(super) fn first_sound(left: &[f32]) -> Option<usize> {
     left.iter().position(|s| *s != 0.0)
 }
 
 /// `left` from `at` on is a 440 Hz cosine from phase 0 of `amplitude`.
 #[track_caller]
-fn assert_cosine(left: &[f32], at: usize, amplitude: f64) {
+pub(super) fn assert_cosine(left: &[f32], at: usize, amplitude: f64) {
     for (n, sample) in left[at..at + 400].iter().enumerate() {
         let want = amplitude * (std::f64::consts::TAU * 440.0 * n as f64 / f64::from(RATE)).cos();
         assert!(

@@ -259,6 +259,15 @@ impl Engine {
             sr,
             &mut self.events,
         );
+        // Notes routed to tracks play from this block's first frame.
+        let mut live = false;
+        while let Ok(note) = self.clock.live.pop() {
+            self.events.add(note);
+            live = true;
+        }
+        if live {
+            self.events.sort();
+        }
         if was_playing && !self.state.playing {
             self.shared
                 .clock
