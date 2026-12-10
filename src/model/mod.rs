@@ -313,6 +313,10 @@ pub struct Project {
     /// Every agent reads it at the start of a turn.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief: String,
+    /// How each player plays, by its name: a sentence it reads on every
+    /// turn.  The band itself is whoever owns tracks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub styles: BTreeMap<String, String>,
     /// MIDI routes of this project; the studio's own routes are not part
     /// of a project.
     #[serde(default)]
