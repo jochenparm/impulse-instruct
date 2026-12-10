@@ -2049,6 +2049,7 @@ name = "km-probe-io"
 version = "0.1.0"
 dependencies = [
  "alsa",
+ "alsa-sys",
  "cpal",
 ]
 

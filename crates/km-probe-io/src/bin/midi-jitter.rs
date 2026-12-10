@@ -4,6 +4,9 @@
 //! Route: our output port -> "Midi Through" port 0 -> our input port. The input port stamps each
 //! arriving event with the queue's real time ("queue" rows). The monotonic time at which this
 //! process saw the event is recorded as well ("wall" rows).
+//!
+//! `--hrtimer <hz>` drives the queue from the high-resolution timer at that many ticks per second
+//! instead of the default (the system timer at 1000 ticks per second).
 
 use std::error::Error;
 use std::thread::sleep;
@@ -28,6 +31,12 @@ const LEAD: Duration = Duration::from_millis(200);
 type Arrivals = [Option<(Duration, Instant)>];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let hrtimer = match args.as_slice() {
+        [] => None,
+        [flag, hz] if flag == "--hrtimer" => Some(hz.parse::<u32>().map_err(|_| "bad --hrtimer")?),
+        _ => return Err("usage: midi-jitter [--hrtimer <ticks per second>]".into()),
+    };
     let seq = Seq::open(None, None, false)?;
     seq.set_client_name(c"km-probe midi-jitter")?;
     let me = seq.client_id()?;
@@ -47,9 +56,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Midi Through port 0 already has listeners; not sending test notes".into());
     }
 
-    let queue = seq.alloc_named_queue(c"km-probe")?;
-    seq.control_queue(queue, EventType::Start, 0, None)?;
-    seq.drain_output()?;
+    let hr_queue = hrtimer.map(hr::Queue::start).transpose()?;
+    let queue = match &hr_queue {
+        Some(hr) => hr.id,
+        None => {
+            let queue = seq.alloc_named_queue(c"km-probe")?;
+            seq.control_queue(queue, EventType::Start, 0, None)?;
+            seq.drain_output()?;
+            queue
+        }
+    };
 
     let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
     let out_port = seq.create_simple_port(c"out", PortCap::READ | PortCap::SUBS_READ, kind)?;
@@ -70,23 +86,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         client: me,
         port: inp.get_port(),
     };
-    let hops = [(out, through), (through, inp)];
-    for (sender, dest) in hops {
+    let mut hops = vec![(out, through), (through, inp)];
+    if let Some(hr) = &hr_queue {
+        hops.push((hr.addr(), through));
+    }
+    for &(sender, dest) in &hops {
         let sub = PortSubscribe::empty()?;
         sub.set_sender(sender);
         sub.set_dest(dest);
         seq.subscribe_port(&sub)?;
     }
 
-    let result = run(&seq, queue, out_port);
+    let result = run(&seq, queue, out_port, hr_queue.as_ref());
     // Closing the client removes them as well; this covers the normal exit.
     for (sender, dest) in hops {
         seq.unsubscribe_port(sender, dest)?;
     }
-    Ok(result?)
+    result
 }
 
-fn run(seq: &Seq, queue: i32, port: i32) -> alsa::Result<()> {
+/// With `hr`, scheduled notes are sent by the client that owns the high-resolution queue: only
+/// a client that uses a queue may schedule on it, and the `alsa` crate cannot declare that use.
+fn run(seq: &Seq, queue: i32, port: i32, hr: Option<&hr::Queue>) -> Result<(), Box<dyn Error>> {
     // The queue's timer and its period bound how finely the kernel can place an event.
     let ours = format!("Timer for queue {queue} ");
     match std::fs::read_to_string("/proc/asound/seq/timer") {
@@ -108,12 +129,18 @@ fn run(seq: &Seq, queue: i32, port: i32) -> alsa::Result<()> {
         "method", "clock", "recv", "lost", "absolute error", "interval deviation from 10 ms"
     );
     println!("{:<27} | {columns} | {columns}", "");
-    measure(seq, queue, port, true)?;
-    measure(seq, queue, port, false)
+    measure(seq, queue, port, hr, true)?;
+    measure(seq, queue, port, None, false)
 }
 
 /// Sends all events with one method and prints its two table rows.
-fn measure(seq: &Seq, queue: i32, port: i32, scheduled: bool) -> alsa::Result<()> {
+fn measure(
+    seq: &Seq,
+    queue: i32,
+    port: i32,
+    hr: Option<&hr::Queue>,
+    scheduled: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut input = seq.input();
     let (q0, i0) = clock_pair(seq, queue)?;
     let t0 = q0 + Duration::from_millis(500);
@@ -137,10 +164,18 @@ fn measure(seq: &Seq, queue: i32, port: i32, scheduled: bool) -> alsa::Result<()
             if k % BATCH == 0 {
                 receive_until(seq, &mut input, at(due(k)) - LEAD, &mut got)?;
             }
-            ev.schedule_real(queue, false, due(k));
-            seq.event_output(&mut ev)?;
+            match hr {
+                Some(hr) => hr.note(note.channel, note.note, due(k))?,
+                None => {
+                    ev.schedule_real(queue, false, due(k));
+                    seq.event_output(&mut ev)?;
+                }
+            }
             if k % BATCH == BATCH - 1 {
-                seq.drain_output()?;
+                match hr {
+                    Some(hr) => hr.drain()?,
+                    None => _ = seq.drain_output()?,
+                }
                 let first = at(due(k + 1 - BATCH));
                 min_lead = min_lead.min(first.saturating_duration_since(Instant::now()));
             }
@@ -255,4 +290,153 @@ fn stats(mut v: Vec<f64>) -> String {
         percentile(&v, 99.0),
         percentile(&v, 99.9)
     )
+}
+
+/// A queue on the high-resolution timer.  The `alsa` crate cannot set a queue's timer, and only
+/// the client that owns a queue may, so a second client of this process owns it; events from the
+/// main client are scheduled on it all the same.
+mod hr {
+    use std::ffi::c_int;
+    use std::ptr;
+    use std::time::Duration;
+
+    use alsa_sys as sys;
+
+    /// `SND_TIMER_GLOBAL_HRTIMER` in alsa-lib's timer.h (not in the generated bindings).
+    const GLOBAL_HRTIMER: c_int = 3;
+
+    // seq.h: port capabilities and types.
+    const CAP_READ: u32 = 1 << 0;
+    const CAP_SUBS_READ: u32 = 1 << 5;
+    const TYPE_MIDI_GENERIC: u32 = 1 << 1;
+    const TYPE_APPLICATION: u32 = 1 << 20;
+
+    pub struct Queue {
+        seq: *mut sys::snd_seq_t,
+        pub id: i32,
+        client: i32,
+        port: i32,
+    }
+
+    fn check(what: &str, result: c_int) -> Result<c_int, String> {
+        if result < 0 {
+            Err(format!("{what}: ALSA error {result}"))
+        } else {
+            Ok(result)
+        }
+    }
+
+    impl Queue {
+        /// Allocate the queue, put it on the high-resolution timer at `hz` ticks per second and
+        /// start it.
+        pub fn start(hz: u32) -> Result<Queue, String> {
+            let mut seq = ptr::null_mut();
+            // SAFETY: plain alsa-lib calls with valid out-pointers; every object allocated here
+            // is freed here, and the client and its queue are released in `Drop`.
+            unsafe {
+                let mode = sys::SND_SEQ_OPEN_OUTPUT;
+                check(
+                    "open",
+                    sys::snd_seq_open(&mut seq, c"default".as_ptr(), mode, 0),
+                )?;
+                let mut queue = Queue {
+                    seq,
+                    id: -1,
+                    client: check("client", sys::snd_seq_client_id(seq))?,
+                    port: -1,
+                };
+                let (caps, kind) = (
+                    CAP_READ | CAP_SUBS_READ,
+                    TYPE_MIDI_GENERIC | TYPE_APPLICATION,
+                );
+                let port = sys::snd_seq_create_simple_port(seq, c"out".as_ptr(), caps, kind);
+                queue.port = check("port", port)?;
+                queue.id = check(
+                    "queue",
+                    sys::snd_seq_alloc_named_queue(seq, c"km-hr".as_ptr()),
+                )?;
+                let mut timer = ptr::null_mut();
+                check("timer", sys::snd_seq_queue_timer_malloc(&mut timer))?;
+                let mut id = ptr::null_mut();
+                check("timer id", sys::snd_timer_id_malloc(&mut id))?;
+                sys::snd_seq_get_queue_timer(seq, queue.id, timer);
+                sys::snd_timer_id_set_class(id, sys::SND_TIMER_CLASS_GLOBAL);
+                sys::snd_timer_id_set_sclass(id, sys::SND_TIMER_SCLASS_NONE as c_int);
+                sys::snd_timer_id_set_card(id, -1);
+                sys::snd_timer_id_set_device(id, GLOBAL_HRTIMER);
+                sys::snd_timer_id_set_subdevice(id, 0);
+                sys::snd_seq_queue_timer_set_type(timer, sys::SND_SEQ_TIMER_ALSA);
+                sys::snd_seq_queue_timer_set_id(timer, id);
+                // For a queue on an ALSA timer this is the tick rate it asks for, in Hz.
+                sys::snd_seq_queue_timer_set_resolution(timer, hz);
+                let set = sys::snd_seq_set_queue_timer(seq, queue.id, timer);
+                sys::snd_timer_id_free(id);
+                sys::snd_seq_queue_timer_free(timer);
+                check("set timer", set)?;
+                let start = sys::SND_SEQ_EVENT_START as c_int;
+                let none = ptr::null_mut();
+                check(
+                    "start",
+                    sys::snd_seq_control_queue(seq, queue.id, start, 0, none),
+                )?;
+                check("drain", sys::snd_seq_drain_output(seq))?;
+                Ok(queue)
+            }
+        }
+    }
+
+    impl Queue {
+        /// The output port the notes leave from.
+        pub fn addr(&self) -> alsa::seq::Addr {
+            alsa::seq::Addr {
+                client: self.client,
+                port: self.port,
+            }
+        }
+
+        /// Schedule a note-on to the port's subscribers at queue time `due`.
+        pub fn note(&self, channel: u8, note: u8, due: Duration) -> Result<(), String> {
+            // SAFETY: an all-zero event is valid; the fields set make it a note-on scheduled
+            // at an absolute real time on this client's queue, which alsa-lib copies.
+            unsafe {
+                let mut ev: sys::snd_seq_event_t = std::mem::zeroed();
+                ev.type_ = sys::SND_SEQ_EVENT_NOTEON as u8;
+                ev.flags = sys::SND_SEQ_TIME_STAMP_REAL | sys::SND_SEQ_TIME_MODE_ABS;
+                ev.queue = self.id as u8;
+                ev.time.time = sys::snd_seq_real_time {
+                    tv_sec: due.as_secs() as u32,
+                    tv_nsec: due.subsec_nanos(),
+                };
+                ev.source.port = self.port as u8;
+                ev.dest.client = sys::SND_SEQ_ADDRESS_SUBSCRIBERS;
+                ev.dest.port = sys::SND_SEQ_ADDRESS_UNKNOWN;
+                ev.data.note = sys::snd_seq_ev_note {
+                    channel,
+                    note,
+                    velocity: 1,
+                    off_velocity: 0,
+                    duration: 0,
+                };
+                check("output", sys::snd_seq_event_output(self.seq, &mut ev))?;
+            }
+            Ok(())
+        }
+
+        pub fn drain(&self) -> Result<(), String> {
+            // SAFETY: this client's handle.
+            check("drain", unsafe { sys::snd_seq_drain_output(self.seq) }).map(|_| ())
+        }
+    }
+
+    impl Drop for Queue {
+        fn drop(&mut self) {
+            // SAFETY: the client opened in `start`, closed once.
+            unsafe {
+                if self.id >= 0 {
+                    sys::snd_seq_free_queue(self.seq, self.id);
+                }
+                sys::snd_seq_close(self.seq);
+            }
+        }
+    }
 }
