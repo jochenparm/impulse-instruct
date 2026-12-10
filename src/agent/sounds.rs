@@ -57,7 +57,7 @@ pub enum Source {
 const PRESET: &str = "-preset-";
 
 /// A file name for `name`: lower-case letters, digits and dashes.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut slug = String::new();
     for c in name.trim().chars() {
         match c.to_ascii_lowercase() {
