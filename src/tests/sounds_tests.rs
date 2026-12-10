@@ -13,7 +13,7 @@ use km_ipc::wire::{Format, PluginDesc};
 use serde_json::{Value, json};
 
 use crate::agent::listen::tags;
-use crate::agent::sounds::{Sound, Sounds, keep, put, rows};
+use crate::agent::sounds::{Sound, Sounds, Source, keep, put, rows};
 use crate::agent::tools::{
     Effect, PluginInfo, Stage, World, player_tools, producer_tools, run_tool,
 };
@@ -22,7 +22,7 @@ use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
 use crate::conductor::spawn;
 use crate::engine::params::Parameters;
 use crate::engine::registry::{Entry, Registry};
-use crate::engine::supervisor::{ListenPoint, Listened};
+use crate::engine::supervisor::{ListenPoint, Listened, Preset};
 use crate::llm::chat::ToolCall;
 use crate::llm::mock::{MockBackend, calls, says};
 use crate::model::{LockTarget, TrackId};
@@ -108,8 +108,14 @@ fn sounds_are_kept_by_name_and_never_written_over() {
         (first.as_str(), second.as_str(), third.as_str()),
         ("rubber-bass", "rubber-bass-2", "sound")
     );
-    assert_eq!(sounds.state("rubber-bass").unwrap(), b"one");
-    assert_eq!(sounds.state("rubber-bass-2").unwrap(), b"two");
+    assert_eq!(
+        sounds.source("rubber-bass"),
+        Ok(Source::State(b"one".to_vec()))
+    );
+    assert_eq!(
+        sounds.source("rubber-bass-2"),
+        Ok(Source::State(b"two".to_vec()))
+    );
     let listed = sounds.list();
     let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["rubber-bass", "rubber-bass-2", "sound"]);
@@ -124,7 +130,7 @@ fn sounds_are_kept_by_name_and_never_written_over() {
         "",
         "nothing",
     ] {
-        let why = sounds.state(id).unwrap_err();
+        let why = sounds.source(id).unwrap_err();
         assert!(why.starts_with("there is no sound"), "{id}: {why}");
     }
     // A description the user broke while editing it is left out, not deleted.
@@ -186,7 +192,83 @@ fn sounds_are_found_by_words_and_say_when_their_plugin_is_missing() {
     );
 }
 
+#[test]
+fn the_presets_a_plugin_ships_with_are_sounds_too() {
+    let dir = home("presets");
+    let sounds = Sounds::at(&dir);
+    assert!(!sounds.indexed(SYNTH));
+    // A plugin without presets leaves nothing behind, and is asked again.
+    assert_eq!(sounds.index(SYNTH, &[]), Ok(false));
+    assert!(!sounds.indexed(SYNTH));
+    assert_eq!(sounds.index(SYNTH, &shipped()), Ok(true));
+    assert!(sounds.indexed(SYNTH));
+    sounds.save(&sound("Rubber", "bass", &[]), b"one").unwrap();
+
+    let listed = sounds.list();
+    let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "rubber",
+            "clap-test-synth-preset-0",
+            "clap-test-synth-preset-1"
+        ]
+    );
+    assert_eq!(
+        listed[1].1,
+        Sound {
+            name: "Sub One".into(),
+            plugin: SYNTH.into(),
+            role: "Basses".into(),
+            tags: vec!["preset".into()],
+        }
+    );
+    assert_eq!(
+        sounds.source("clap-test-synth-preset-0"),
+        Ok(Source::Preset("factory/Basses/Sub One".into()))
+    );
+    for id in [
+        "clap-test-synth-preset-2",
+        "clap-test-synth-preset-x",
+        "other-preset-0",
+    ] {
+        assert!(sounds.source(id).is_err(), "{id}");
+    }
+    // The list is kept as it was first written: an id keeps its sound.
+    let reordered: Vec<Preset> = shipped().into_iter().rev().collect();
+    assert_eq!(sounds.index(SYNTH, &reordered), Ok(false));
+    assert_eq!(
+        sounds.source("clap-test-synth-preset-1"),
+        Ok(Source::Preset("factory/Init".into()))
+    );
+
+    // A preset is loaded by the plugin itself.
+    let loaded = Arc::new(Mutex::new(Vec::new()));
+    let outside = engine(dir, loaded.clone());
+    put(&outside, TrackId(0), "clap-test-synth-preset-0").unwrap();
+    assert_eq!(
+        *loaded.lock().unwrap(),
+        [(TrackId(0), b"factory/Basses/Sub One".to_vec())]
+    );
+}
+
 // ─── keeping and loading through the engine ───────────────────────────────────
+
+/// Two presets the test synth ships with.
+fn shipped() -> Vec<Preset> {
+    vec![
+        Preset {
+            id: "factory/Basses/Sub One".into(),
+            name: "Sub One".into(),
+            category: Some("Basses".into()),
+        },
+        Preset {
+            id: "factory/Init".into(),
+            name: "Init".into(),
+            category: None,
+        },
+    ]
+}
 
 /// What was put into which track's instrument.
 type Loaded = Arc<Mutex<Vec<(TrackId, Vec<u8>)>>>;
@@ -203,8 +285,16 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
             TrackId(0) => Ok(b"patch".to_vec()),
             other => Err(format!("{other} runs no plugin")),
         }),
-        set_state: Arc::new(move |track, state| {
-            loaded.lock().unwrap().push((track, state));
+        set_state: Arc::new({
+            let loaded = loaded.clone();
+            move |track, state| {
+                loaded.lock().unwrap().push((track, state));
+                Ok(())
+            }
+        }),
+        presets: Arc::new(|_| Ok(shipped())),
+        load_preset: Arc::new(move |track, id| {
+            loaded.lock().unwrap().push((track, id.into_bytes()));
             Ok(())
         }),
         home: dir,
@@ -225,7 +315,7 @@ fn a_kept_sound_holds_the_plugin_state_and_what_was_heard() {
     )
     .unwrap();
     let sounds = Sounds::at(&dir);
-    assert_eq!(sounds.state(&id).unwrap(), b"patch");
+    assert_eq!(sounds.source(&id), Ok(Source::State(b"patch".to_vec())));
     assert_eq!(
         sounds.list()[0].1.tags,
         ["round", "Dark", "low", "sustained", "mono"]
@@ -517,7 +607,10 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
     until("kept sound", &|| {
         said("Kept the sound of track 0 as \"Rubber\" (rubber).")
     });
-    assert_eq!(Sounds::at(&dir).state("rubber").unwrap(), b"patch");
+    assert_eq!(
+        Sounds::at(&dir).source("rubber"),
+        Ok(Source::State(b"patch".to_vec()))
+    );
 
     // The library is read when a turn begins, so the next one finds it.  No
     // engine runs here: the test says that the plugin has started.
@@ -533,4 +626,12 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
     let view = conductor.view();
     let instrument = view.session.project.tracks[2].instrument.as_ref();
     assert_eq!(instrument.unwrap().plugin, SYNTH);
+    // The synth runs now, so the presets it ships with were listed as well.
+    until("presets", &|| said("Found 2 presets of Test Synth"));
+    let library = Sounds::at(&dir).list();
+    assert!(
+        library
+            .iter()
+            .any(|(id, s)| id == "clap-test-synth-preset-0" && s.name == "Sub One")
+    );
 }
