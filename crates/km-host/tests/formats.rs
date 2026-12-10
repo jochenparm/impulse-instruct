@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
 use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, Transport};
-use km_ipc::wire::{Format, ParamInfo, PluginDesc, Reply, Request};
+use km_ipc::wire::{Format, ParamInfo, PluginDesc, Preset, Reply, Request};
 
 const RATE: u32 = 48_000;
 
@@ -315,6 +315,36 @@ fn state_round_trips_into_a_second_helper() {
         second.request(Request::SetState, &saved).unwrap();
         let values: Vec<f64> = params(&mut second).iter().map(|p| p.value).collect();
         assert_eq!(values, [0.75, -1.0], "{plugin:?}");
+    }
+}
+
+fn presets(helper: &mut HelperClient) -> Vec<Preset> {
+    match helper.request(Request::Presets, &[]).unwrap().0 {
+        Reply::Presets { presets } => presets,
+        other => panic!("unexpected reply to Presets: {other:?}"),
+    }
+}
+
+#[test]
+fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
+    for &plugin in ALL {
+        let (mut helper, _) = plugin.load();
+        let listed = presets(&mut helper);
+        let quiet = listed.iter().find(|p| p.name == "Quiet");
+        let quiet = quiet.unwrap_or_else(|| panic!("{plugin:?}: no Quiet in {listed:?}"));
+        let mut s = Session::start(plugin, 128);
+        let load = Request::LoadPreset {
+            id: quiet.id.clone(),
+        };
+        s.helper.request(load, &[]).unwrap();
+        let values: Vec<f64> = params(&mut s.helper).iter().map(|p| p.value).collect();
+        assert_eq!(values, [0.25, 0.0], "{plugin:?}");
+        let [left, _] = s.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
+        assert_eq!(left[0], (0.25 * plugin.heard(1.0)) as f32, "{plugin:?}");
+        let unknown = Request::LoadPreset {
+            id: "no such preset".into(),
+        };
+        assert!(s.helper.request(unknown, &[]).is_err(), "{plugin:?}");
     }
 }
 
