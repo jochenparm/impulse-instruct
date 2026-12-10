@@ -147,6 +147,8 @@ pub struct MixPlan {
     pub latency: usize,
     /// Of those, the master's own inserts'.
     pub master_latency: usize,
+    /// Which project it mixes ([`View::epoch`](crate::conductor::View::epoch)).
+    pub epoch: u64,
 }
 
 impl Default for MixPlan {
@@ -161,15 +163,20 @@ impl Default for MixPlan {
             },
             latency: 0,
             master_latency: 0,
+            epoch: 0,
         }
     }
 }
 
 impl MixPlan {
     /// Take over the contents of `old`'s delay lines that delay the same,
-    /// so a new plan (a moved fader, say) does not click.  Swaps buffers:
+    /// so a new plan (a moved fader, say) does not click; a plan of
+    /// another project keeps nothing of the one before.  Swaps buffers:
     /// allocates nothing.
     pub fn adopt(&mut self, old: &mut MixPlan) {
+        if self.epoch != old.epoch {
+            return;
+        }
         for strip in &mut self.strips {
             let before = old.strips.iter_mut().find(|o| o.track == strip.track);
             if let Some(before) = before.filter(|o| o.delay.same(&strip.delay)) {

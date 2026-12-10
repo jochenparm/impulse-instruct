@@ -8,7 +8,7 @@ use km_ipc::wire::ParamInfo;
 use super::*;
 use crate::command::{Created, Refusal};
 use crate::engine::params::Parameters;
-use crate::engine::supervisor::SlotKey;
+use crate::engine::supervisor::{ListenPoint, SlotKey};
 use crate::model::modulation::Shape;
 use crate::model::{ModTarget, Modulator};
 
@@ -126,6 +126,70 @@ fn an_opened_project_sounds_from_its_saved_states_and_nothing_before() {
     );
 }
 
+#[test]
+fn a_plugin_missing_here_keeps_its_saved_state() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    const MISSING: &str = "clap:somewhere.else";
+    let instrument = SlotKey::Instrument { track: TRACK };
+    // A project saved on a machine that has a plugin this one lacks.
+    let mut session = rig.handle.view().session.clone();
+    let track = std::sync::Arc::make_mut(&mut session.project.tracks[0]);
+    track.instrument.as_mut().expect("the sine").plugin = MISSING.into();
+    let saved = vec![(instrument, MISSING.to_string(), vec![1, 2, 3])];
+
+    let rev = rig.open(session.clone(), saved.clone());
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
+    assert_eq!(rig.supervisor.status()[0].state, SlotState::Failed);
+    // Saved and opened again, it still has it.
+    let rev = rig.open(session, rig.supervisor.project_states(rev).unwrap());
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
+}
+
+#[test]
+fn a_copy_of_the_project_starts_from_its_own_states_only() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let instrument = SlotKey::Instrument { track: TRACK };
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.25, 0.0))
+        .unwrap();
+    let copy = rig.handle.view().session.clone();
+    rig.submit(vec![Command::SetTempo { bpm: 90.0 }]);
+    assert_eq!(
+        rig.supervisor.states_for(&copy.project).unwrap(),
+        [(instrument, SINE.to_string(), sine_state(0.25, 0.0))]
+    );
+
+    rig.open(copy.clone(), Vec::new());
+    let refused = rig.supervisor.states_for(&copy.project).unwrap_err();
+    assert!(refused.contains("another project was opened"), "{refused}");
+}
+
+#[test]
+fn nothing_of_the_project_before_is_left_to_listen_to() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let loudest = |rig: &Rig| {
+        let heard = rig.supervisor.listen(ListenPoint::Master, 1.0).unwrap();
+        heard
+            .frames
+            .iter()
+            .flatten()
+            .fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    rig.play(BAR / 128);
+    assert!(loudest(&rig) > 0.1);
+
+    let session = rig.handle.view().session.clone();
+    let rev = rig.open(session, Vec::new());
+    rig.supervisor.project_states(rev).unwrap();
+    assert_eq!(loudest(&rig), 0.0);
+}
+
 /// A conductor with a synth and an effect on track 0, whose
 /// banks are published as the supervisor would.
 fn conducted() -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
@@ -180,6 +244,43 @@ fn send(handle: &Handle, cmds: Vec<Command>) -> Result<conductor::Done, Refusal>
     };
     let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
     done.expect("the conductor answers")
+}
+
+#[test]
+fn an_insert_takes_values_only_from_its_own_plugins_controls() {
+    let (handle, insert, _, _) = conducted();
+    let other = Arc::new(Parameters::new(
+        "clap:other".into(),
+        vec![ParamInfo {
+            id: 1,
+            min: 0.0,
+            max: 100.0,
+            value: 50.0,
+            ..ParamInfo::default()
+        }],
+    ));
+    // The controls of another project's insert that had this id.
+    handle
+        .shared()
+        .publish_insert_controls(std::iter::once((insert, other)));
+    let set = Command::SetInsertParam {
+        insert,
+        id: 1,
+        value: 10.0,
+    };
+    let refused = send(&handle, vec![set]).unwrap_err();
+    assert!(refused.to_string().contains("not running"), "{refused}");
+}
+
+#[test]
+fn an_opened_project_has_no_controls_until_its_plugins_run() {
+    let (handle, insert, _, _) = conducted();
+    let session = handle.view().session.clone();
+    let opened = handle.open(session, Vec::new(), Author::User, "Open");
+    opened.recv_timeout(Duration::from_secs(5)).expect("opened");
+    let shared = handle.shared();
+    assert!(shared.controls(TRACK, "clap:synth").is_none());
+    assert!(shared.insert_controls(insert).is_none());
 }
 
 #[test]
