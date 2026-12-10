@@ -184,7 +184,7 @@ fn sound_tools() -> [ToolDef; 2] {
             "load_sound",
             "Put a sound of the library on a track: the track gets the sound's plugin and its \
              whole sound, once this turn is over. What the instrument sounded like before is \
-             gone unless it was kept with save_sound.",
+             replaced. To keep it, use save_sound in a previous turn and wait for confirmation.",
             json!({ "track": track, "sound": text("A sound's id from find_sounds.") }),
             &["track", "sound"],
         ),
@@ -202,7 +202,17 @@ fn sound(
     let track = track_arg(args)?;
     let found = stage.session.project.track(track);
     let on_track = found.ok_or_else(|| format!("there is no {track}"))?;
-    if name == "save_sound" {
+    let saving = name == "save_sound";
+    if stage.effects.iter().any(|effect| match effect {
+        Effect::SaveSound { track: pending, .. } => !saving && *pending == track,
+        Effect::LoadSound { track: pending, .. } => saving && *pending == track,
+        _ => false,
+    }) {
+        return Err(format!(
+            "save_sound and load_sound on {track} need separate turns. Wait for the first sound operation to finish."
+        ));
+    }
+    if saving {
         let instrument = on_track.instrument.as_ref();
         let plugin = instrument.ok_or_else(|| format!("{track} has no instrument"))?;
         let tags = args.get("tags").and_then(Value::as_array);
