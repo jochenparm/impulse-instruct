@@ -5,10 +5,13 @@
 //! works; this module says what it is asked and judges the result.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::command::digest::{LogEntry, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
-use crate::model::{Project, SceneId, TrackId};
+use crate::conductor::Shared;
+use crate::engine::params::Parameters;
+use crate::model::{Project, SceneId, Track, TrackId};
 
 use super::PRODUCER;
 use super::schedule::JamState;
@@ -104,6 +107,33 @@ fn how_far(heat: f32) -> &'static str {
         h if h < 0.67 => "Develop it: a clear change in one or two parts.",
         _ => "Take it somewhere else: a contrast, a drop, a new idea.",
     }
+}
+
+/// The plugins `player` can shape (every one in the project for `None`,
+/// the Producer), with their parameters when they run.
+pub fn plugins_of(
+    project: &Project,
+    player: Option<&str>,
+    shared: &Shared,
+) -> Vec<(String, Option<Arc<Parameters>>)> {
+    let mut found = Vec::new();
+    let mine = |track: &&Arc<Track>| player.is_none_or(|p| track.owner.as_deref() == Some(p));
+    for track in project.tracks.iter().filter(mine) {
+        if let Some(instrument) = &track.instrument {
+            let live = shared.controls(track.id, &instrument.plugin);
+            found.push((instrument.plugin.clone(), live));
+        }
+        for insert in &track.inserts {
+            found.push((insert.plugin.clone(), shared.insert_controls(insert.id)));
+        }
+    }
+    if player.is_none() {
+        let buses = project.buses.iter().flat_map(|bus| &bus.inserts);
+        for insert in buses.chain(&project.master.inserts) {
+            found.push((insert.plugin.clone(), shared.insert_controls(insert.id)));
+        }
+    }
+    found
 }
 
 /// What the user (anyone but an agent) changed after revision `since`, as
