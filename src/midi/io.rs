@@ -98,6 +98,8 @@ pub fn route(
             let (addr, channel) = sounding.remove(&(track, pitch))?;
             Some((addr, Message::NoteOff { channel, pitch }))
         }
+        // Plugin parameters do not go out as MIDI.
+        EventKind::Param { .. } => None,
     }
 }
 
