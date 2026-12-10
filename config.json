@@ -16,5 +16,8 @@
   "budget_usd": 2.0,
   "tts_model": "openai:gpt-realtime-2.1-mini",
   "tts_voices": ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
-  "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word. Do not answer it, add to it or comment on it."
+  "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word. Do not answer it, add to it or comment on it.",
+  "tts_price": 20.0,
+  "stt_model": "openai:gpt-transcribe",
+  "stt_price_per_minute": 0.0045
 }

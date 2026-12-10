@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui::{Key, RichText, ScrollArea, TextEdit, Ui};
 
 use crate::agent::{self, Who};
+use crate::audio::capture::{self, Capture};
 use crate::command::Command;
 use crate::conductor;
 use crate::config;
@@ -22,6 +23,10 @@ pub struct ProducerPanel {
     input: String,
     /// The brief as it stands in the text field.
     brief: String,
+    /// The microphone, while the talk key is held.
+    take: Option<Capture>,
+    held: bool,
+    talk_error: String,
 }
 
 impl ProducerPanel {
@@ -30,6 +35,9 @@ impl ProducerPanel {
             agent,
             input: String::new(),
             brief: String::new(),
+            take: None,
+            held: false,
+            talk_error: String::new(),
         }
     }
 }
@@ -96,6 +104,7 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handl
         }
     });
     band(ui, panel);
+    voice(ui, panel);
     brief(ui, panel, conductor);
     ui.add_space(8.0);
     if busy || panel.agent.status(|s| s.jam) {
@@ -103,7 +112,6 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handl
     }
 }
 
-/// The band line, the jam switch and its heat.
 /// The project's brief: saved as one undo step when the field is left.
 fn brief(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
     let saved = conductor.view().session.project.brief.clone();
@@ -121,6 +129,62 @@ fn brief(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) 
     }
 }
 
+/// The Producer's voice, and the key to talk to it.  The microphone is open
+/// only while the button or F9 is held.
+fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
+    let (chosen, hearing) = panel.agent.status(|s| (s.voice.clone(), s.hearing));
+    let mut level = None;
+    ui.horizontal(|ui| {
+        let mut pick = chosen.clone();
+        let shown = pick
+            .as_deref()
+            .map_or("Voice off".to_string(), |v| format!("Voice: {v}"));
+        egui::ComboBox::from_id_salt("producer-voice")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, None, "Voice off");
+                for voice in &config::get().tts_voices {
+                    ui.selectable_value(&mut pick, Some(voice.clone()), voice);
+                }
+            });
+        if pick != chosen {
+            panel.agent.set_voice(pick.as_deref());
+        }
+        let talk = ui.button("Hold to talk (F9)");
+        let held = talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9));
+        match (held, panel.take.take()) {
+            // Pressed: open the microphone, once.
+            (true, None) if !panel.held => match capture::start(None) {
+                Ok(take) => {
+                    panel.take = Some(take);
+                    panel.talk_error.clear();
+                }
+                Err(why) => panel.talk_error = format!("No microphone: {why}"),
+            },
+            (true, Some(take)) => {
+                level = Some(take.level());
+                panel.take = Some(take);
+            }
+            // Released: close it and hand over what was said.
+            (false, Some(take)) => panel.agent.hear(take.stop()),
+            _ => {}
+        }
+        panel.held = held;
+    });
+    let state = match (level, hearing) {
+        (Some(level), _) => format!("Listening {}", "|".repeat((level * 20.0).ceil() as usize)),
+        (None, true) => "Making words of it ...".to_string(),
+        (None, false) => panel.talk_error.clone(),
+    };
+    if !state.is_empty() {
+        ui.label(RichText::new(state).small().color(theme::ASH));
+    }
+    if level.is_some() || hearing {
+        ui.ctx().request_repaint_after(WORKING_POLL);
+    }
+}
+
+/// The band line, the jam switch and its heat.
 fn band(ui: &mut Ui, panel: &mut ProducerPanel) {
     let (jam, heat, players, section) = panel
         .agent

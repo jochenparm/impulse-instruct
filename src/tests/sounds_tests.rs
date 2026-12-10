@@ -297,7 +297,7 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
             loaded.lock().unwrap().push((track, id.into_bytes()));
             Ok(())
         }),
-        home: dir,
+        ..Outside::new(None, dir).without_provider()
     }
 }
 
