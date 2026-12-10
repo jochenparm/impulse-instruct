@@ -28,12 +28,12 @@ fi
 
 if [[ ${1:-} == --plugins ]]; then
   shift
-  # VST3 and LV2 tests skip missing bundles. A full run needs every fixture.
+  # VST3 and LV2 tests skip missing bundle directories. CLAP reports a load error.
   if (( $# == 0 )); then
-    for format in clap vst3 lv2; do
+    for format in vst3 lv2; do
       for plugin in 'Surge XT' 'Surge XT Effects'; do
         bundle="$HOME/.$format/$plugin.$format"
-        if [[ ! -e "$bundle" ]]; then
+        if [[ ! -d "$bundle" ]]; then
           echo "Missing plugin for the full integration suite: $bundle" >&2
           exit 1
         fi
