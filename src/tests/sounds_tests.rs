@@ -635,3 +635,45 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
             .any(|(id, s)| id == "clap-test-synth-preset-0" && s.name == "Sub One")
     );
 }
+
+// ─── a real plugin ────────────────────────────────────────────────────────────
+
+/// The test plugin through a real helper process: the preset it ships with
+/// joins the library, is found by a word, and is loaded by the plugin
+/// itself.  Skipped when the helper is not built.
+#[test]
+fn a_real_plugins_preset_joins_the_library_and_loads() {
+    use super::engine_tests::{SINE, sine_rig};
+    use crate::engine::supervisor::SlotKey;
+    let Some(rig) = sine_rig() else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    let presets = rig.supervisor.slot_presets(slot).expect("presets");
+    let dir = home("real");
+    let sounds = Sounds::at(&dir);
+    assert_eq!(sounds.index(SINE, &presets), Ok(true), "{presets:?}");
+    let installed = [PluginInfo {
+        key: SINE.into(),
+        name: "KM Test Sine".into(),
+        vendor: "Kapellmeister".into(),
+        instrument: true,
+    }];
+    let found = rows(&sounds.list(), &installed, Some("quiet"));
+    assert_eq!(
+        found,
+        ["clap-kapellmeister-test-sine-preset-0  \"Quiet\" (KM Test Sine): lead; preset"]
+    );
+
+    // The preset turns the gain down to a quarter: the plugin's state says so.
+    let quiet = [0.25f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+    assert_ne!(rig.supervisor.slot_state(slot).unwrap(), quiet);
+    let outside = Outside::new(Some(rig.supervisor.clone()), dir);
+    put(
+        &outside,
+        TrackId(0),
+        "clap-kapellmeister-test-sine-preset-0",
+    )
+    .unwrap();
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
+}
