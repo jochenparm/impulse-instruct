@@ -73,6 +73,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetRole { track, role } => {
             format!("set the role of {} to {role:?}", track_name(*track))
         }
+        Command::SetOwner { track, owner } => match owner {
+            Some(owner) => format!("gave {} to {owner}", track_name(*track)),
+            None => format!("released {}", track_name(*track)),
+        },
         Command::SetInstrument { track, plugin } => match plugin {
             Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
             None => format!("removed the instrument of {}", track_name(*track)),
