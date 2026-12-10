@@ -287,7 +287,11 @@ pub fn take_turn(
     cancel: &AtomicBool,
 ) -> Outcome {
     let author = Author::Agent(job.agent.into());
-    let base = conductor.view().session.clone();
+    // A turn is for the project it started on: if another one is opened
+    // meanwhile, nothing of it may land there.
+    let view = conductor.view();
+    let (epoch, base) = (view.epoch(), view.session.clone());
+    drop(view);
     let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
     let insert_params = |insert| conductor.shared().insert_controls(insert);
@@ -393,6 +397,14 @@ pub fn take_turn(
         ))),
     }
     let has_device = turn.effects.iter().any(|e| matches!(e, Effect::Device(_)));
+    if conductor.view().epoch() != epoch {
+        lines.push(note(format!("Not applied: {}.", conductor::REPLACED)));
+        return Outcome {
+            lines,
+            effects: Vec::new(),
+            applied: false,
+        };
+    }
     if turn.cmds.is_empty() && !has_device {
         return Outcome {
             lines,
@@ -407,7 +419,12 @@ pub fn take_turn(
     let changes = cmds.len();
     let mut landed = Err("the project kept changing".to_string());
     for _ in 0..COMMIT_ATTEMPTS {
-        let fresh = stage_on(conductor.view().session.clone());
+        let live = conductor.view();
+        if live.epoch() != epoch {
+            landed = Err(conductor::REPLACED.to_string());
+            break;
+        }
+        let fresh = stage_on(live.session.clone());
         let ids = match tools::replay(fresh, &world, &cmds, &created) {
             Ok((stage, ids)) => {
                 (cmds, created) = (stage.cmds, stage.created);
@@ -439,7 +456,7 @@ pub fn take_turn(
             cmds: cmds.clone(),
         };
         match conductor
-            .submit_expecting(tx, created.clone())
+            .submit_expecting(tx, created.clone(), epoch)
             .recv_timeout(COMMIT_WAIT)
         {
             Ok(Ok(done)) => landed = Ok(done.landing_bar),
