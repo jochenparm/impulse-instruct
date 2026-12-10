@@ -1,0 +1,278 @@
+// ─── tests/mixer_tests.rs ────────────────────────────────────────────────────
+// The mixer's commands: inserts, buses, sends, the master and automation.
+
+use crate::command::{
+    Applied, At, Author, Command, Created, Refusal, Session, Transaction, apply_tx,
+};
+use crate::model::{
+    AutoPoint, Automation, BusId, ClipId, InsertId, LockTarget, ParamTarget, StripRef, TrackId,
+};
+
+const TRACK: TrackId = TrackId(0);
+const CLIP: ClipId = ClipId(1);
+
+fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, Refusal> {
+    let tx = Transaction {
+        author,
+        label: "test".into(),
+        at: At::Now,
+        cmds,
+    };
+    apply_tx(session, &tx, 0)
+}
+
+fn user(session: Session, cmds: Vec<Command>) -> Applied {
+    run(session, Author::User, cmds).expect("the commands apply")
+}
+
+/// Track 0 with its two-bar clip 1.
+fn session() -> Session {
+    let cmds = vec![
+        Command::AddTrack {
+            name: "Keys".into(),
+            role: None,
+        },
+        Command::AddClip {
+            track: TRACK,
+            name: None,
+            bars: Some(2),
+            notes: None,
+            launch: None,
+        },
+    ];
+    user(Session::default(), cmds).session
+}
+
+fn add_insert(strip: StripRef, plugin: &str, at: Option<u32>) -> Command {
+    Command::AddInsert {
+        strip,
+        plugin: plugin.into(),
+        at,
+    }
+}
+
+fn plugins(session: &Session, strip: StripRef) -> Vec<String> {
+    let inserts = session.project.inserts(strip).unwrap();
+    inserts.iter().map(|i| i.plugin.clone()).collect()
+}
+
+#[test]
+fn inserts_go_where_asked_and_a_chain_holds_seven() {
+    let track = StripRef::Track { track: TRACK };
+    let done = user(
+        session(),
+        vec![
+            add_insert(track, "eq", None),
+            add_insert(track, "comp", Some(0)),
+            add_insert(track, "delay", Some(9)),
+        ],
+    );
+    assert_eq!(
+        done.created,
+        [
+            Created::Insert(InsertId(2)),
+            Created::Insert(InsertId(3)),
+            Created::Insert(InsertId(4))
+        ]
+    );
+    assert_eq!(plugins(&done.session, track), ["comp", "eq", "delay"]);
+    let full = user(
+        done.session,
+        (0..4).map(|_| add_insert(track, "more", None)).collect(),
+    );
+    let refused = run(
+        full.session,
+        Author::User,
+        vec![add_insert(track, "eighth", None)],
+    );
+    assert!(
+        matches!(&refused, Err(Refusal::Invalid(m)) if m.contains("at most 7")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn inserts_move_change_and_go() {
+    let master = StripRef::Master;
+    let s = user(
+        session(),
+        vec![add_insert(master, "a", None), add_insert(master, "b", None)],
+    )
+    .session;
+    let (a, b) = (InsertId(2), InsertId(3));
+    let s = user(
+        s,
+        vec![
+            Command::MoveInsert { insert: b, to: 0 },
+            Command::BypassInsert {
+                insert: a,
+                bypass: true,
+            },
+            Command::SetInsertParam {
+                insert: a,
+                id: 7,
+                value: 0.25,
+            },
+        ],
+    )
+    .session;
+    assert_eq!(plugins(&s, master), ["b", "a"]);
+    let (_, _, insert) = s.project.insert(a).unwrap();
+    assert!(insert.bypass);
+    assert_eq!(insert.params.get(&7), Some(&0.25));
+    let bad = Command::SetInsertParam {
+        insert: a,
+        id: 7,
+        value: f64::NAN,
+    };
+    assert!(run(s.clone(), Author::User, vec![bad]).is_err());
+    let s = user(s, vec![Command::RemoveInsert { insert: b }]).session;
+    assert_eq!(plugins(&s, master), ["a"]);
+    let gone = run(s, Author::User, vec![Command::RemoveInsert { insert: b }]);
+    assert!(matches!(&gone, Err(Refusal::Invalid(m)) if m.contains("insert 3")));
+}
+
+#[test]
+fn a_locked_track_refuses_its_inserts_but_the_master_is_everyones() {
+    let s = user(
+        session(),
+        vec![Command::Lock {
+            target: LockTarget::Track(TRACK),
+        }],
+    )
+    .session;
+    let agent = || Author::Agent("Producer".into());
+    let on_track = add_insert(StripRef::Track { track: TRACK }, "eq", None);
+    assert_eq!(
+        run(s.clone(), agent(), vec![on_track]).unwrap_err(),
+        Refusal::Locked(LockTarget::Track(TRACK))
+    );
+    let on_master = add_insert(StripRef::Master, "limiter", None);
+    assert!(run(s, agent(), vec![on_master]).is_ok());
+}
+
+#[test]
+fn sends_need_their_bus_and_go_with_it() {
+    let done = user(
+        session(),
+        vec![Command::AddBus {
+            name: "Reverb".into(),
+        }],
+    );
+    let bus = BusId(2);
+    assert_eq!(done.created, [Created::Bus(bus)]);
+    let send = |level| Command::SetSend {
+        track: TRACK,
+        bus,
+        level,
+    };
+    let s = user(done.session, vec![send(Some(0.5)), send(Some(0.25))]).session;
+    let sends = &s.project.track(TRACK).unwrap().sends;
+    assert_eq!(
+        sends.len(),
+        1,
+        "a second send to one bus replaces the first"
+    );
+    assert_eq!(sends[0].level, 0.25);
+    assert!(run(s.clone(), Author::User, vec![send(Some(3.0))]).is_err());
+    let elsewhere = Command::SetSend {
+        track: TRACK,
+        bus: BusId(99),
+        level: Some(1.0),
+    };
+    assert!(run(s.clone(), Author::User, vec![elsewhere]).is_err());
+    let loud = Command::SetBusMix {
+        bus,
+        gain: Some(2.5),
+        pan: None,
+        mute: None,
+    };
+    assert!(run(s.clone(), Author::User, vec![loud]).is_err());
+
+    let s = user(s, vec![Command::RemoveBus { bus }]).session;
+    assert!(s.project.buses.is_empty());
+    assert!(s.project.track(TRACK).unwrap().sends.is_empty());
+}
+
+#[test]
+fn the_master_gain_is_checked() {
+    let s = user(session(), vec![Command::SetMasterGain { gain: 0.5 }]).session;
+    assert_eq!(s.project.master.gain, 0.5);
+    let loud = vec![Command::SetMasterGain { gain: 2.5 }];
+    assert!(run(s, Author::User, loud).is_err());
+}
+
+#[test]
+fn automation_is_sorted_checked_and_replaced() {
+    let target = ParamTarget {
+        insert: None,
+        id: 1,
+    };
+    let point = |tick, value| AutoPoint { tick, value };
+    let set = |points| Command::SetAutomation {
+        clip: CLIP,
+        target,
+        points,
+    };
+    let s = user(
+        session(),
+        vec![set(vec![point(960, 1.0), point(0, 0.0), point(960, 0.5)])],
+    )
+    .session;
+    let (_, clip) = s.project.clip(CLIP).unwrap();
+    assert_eq!(
+        clip.automation,
+        [Automation {
+            target,
+            points: vec![point(0, 0.0), point(960, 0.5)],
+        }],
+        "sorted, and at one tick the last point given wins"
+    );
+    // A clip of two bars has 7680 ticks.
+    assert!(run(s.clone(), Author::User, vec![set(vec![point(7680, 1.0)])]).is_err());
+    let elsewhere = Command::SetAutomation {
+        clip: CLIP,
+        target: ParamTarget {
+            insert: Some(InsertId(42)),
+            id: 1,
+        },
+        points: vec![point(0, 1.0)],
+    };
+    let refused = run(s.clone(), Author::User, vec![elsewhere]);
+    assert!(matches!(&refused, Err(Refusal::Invalid(m)) if m.contains("insert 42")));
+    let s = user(s, vec![set(vec![])]).session;
+    assert!(s.project.clip(CLIP).unwrap().1.automation.is_empty());
+}
+
+#[test]
+fn automation_runs_in_straight_lines_between_its_points() {
+    let a = Automation {
+        target: ParamTarget {
+            insert: None,
+            id: 1,
+        },
+        points: vec![
+            AutoPoint {
+                tick: 100,
+                value: 0.0,
+            },
+            AutoPoint {
+                tick: 300,
+                value: 1.0,
+            },
+            AutoPoint {
+                tick: 400,
+                value: 0.5,
+            },
+        ],
+    };
+    assert_eq!(a.value_at(0.0), Some(0.0));
+    assert_eq!(a.value_at(200.0), Some(0.5));
+    assert_eq!(a.value_at(350.0), Some(0.75));
+    assert_eq!(a.value_at(1_000.0), Some(0.5));
+    let empty = Automation {
+        points: Vec::new(),
+        ..a
+    };
+    assert_eq!(empty.value_at(0.0), None);
+}

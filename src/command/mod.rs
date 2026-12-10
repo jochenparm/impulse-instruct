@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod digest;
+mod mixer;
 mod timeline;
 
 use std::sync::Arc;
@@ -13,8 +14,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Active, Clip, ClipId, Cond, Instrument, LockTarget, LoopRegion, MidiOut, Note, Performance,
-    Placement, Project, Role, Scene, SceneId, Song, SongSlot, SongTransport, Tempo, Track, TrackId,
+    Active, AutoPoint, BusId, Clip, ClipId, Cond, InsertId, Instrument, LockTarget, LoopRegion,
+    MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId, Song,
+    SongSlot, SongTransport, StripRef, Tempo, Track, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -115,6 +117,72 @@ pub enum Command {
         pan: Option<f32>,
         mute: Option<bool>,
         solo: Option<bool>,
+    },
+    /// Add an effect plugin (a key from the plugin list) to a strip's chain
+    /// at position `at` (default: the end); a chain holds at most 7.
+    AddInsert {
+        strip: StripRef,
+        plugin: String,
+        at: Option<u32>,
+    },
+    RemoveInsert {
+        insert: InsertId,
+    },
+    /// Move an insert to position `to` in its chain.
+    MoveInsert {
+        insert: InsertId,
+        to: u32,
+    },
+    /// Let the signal pass an insert by (it stays loaded), or through it.
+    BypassInsert {
+        insert: InsertId,
+        bypass: bool,
+    },
+    /// Set a parameter of an insert, in plugin units.
+    SetInsertParam {
+        insert: InsertId,
+        id: u32,
+        value: f64,
+    },
+    /// Add a bus that tracks can send to.
+    AddBus {
+        name: String,
+    },
+    /// Remove a bus and every send to it.
+    RemoveBus {
+        bus: BusId,
+    },
+    RenameBus {
+        bus: BusId,
+        name: String,
+    },
+    /// Change the supplied fields of a bus's fader: gain is linear 0..=2,
+    /// pan -1 (left) to 1 (right).
+    SetBusMix {
+        bus: BusId,
+        gain: Option<f32>,
+        pan: Option<f32>,
+        mute: Option<bool>,
+    },
+    /// Send the track, after its fader, to a bus at `level` (linear
+    /// 0..=2); no level removes the send.
+    SetSend {
+        track: TrackId,
+        bus: BusId,
+        level: Option<f32>,
+    },
+    /// The master's gain, linear 0..=2.
+    SetMasterGain {
+        gain: f32,
+    },
+    /// Replace the clip's automation of one parameter of its track's
+    /// instrument (`insert` none) or of one of its inserts: points in clip
+    /// ticks and plugin units, joined by straight lines.  No points removes
+    /// the automation.
+    SetAutomation {
+        clip: ClipId,
+        target: ParamTarget,
+        points: Vec<AutoPoint>,
     },
     /// Send the track's notes to an ALSA sequencer port ("client:port") as
     /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
@@ -278,6 +346,8 @@ pub enum Created {
     Scene(SceneId),
     Track(TrackId),
     Clip(ClipId),
+    Insert(InsertId),
+    Bus(BusId),
 }
 
 /// Why a command was not applied.  Readable: agents get it back as text.
@@ -636,6 +706,7 @@ pub fn apply(
                 len: len as u32,
                 notes: Arc::new(Vec::new()),
                 next_note: 1,
+                automation: Vec::new(),
             };
             let clip = with_notes(&empty, Vec::new(), notes.as_deref().unwrap_or(&[]))?;
             project = edit_track(project, *track, |mut t| {
@@ -974,6 +1045,20 @@ pub fn apply(
             perf.playing = true;
         }
         Command::Stop => perf.playing = false,
+        Command::AddInsert { .. }
+        | Command::RemoveInsert { .. }
+        | Command::MoveInsert { .. }
+        | Command::BypassInsert { .. }
+        | Command::SetInsertParam { .. }
+        | Command::AddBus { .. }
+        | Command::RemoveBus { .. }
+        | Command::RenameBus { .. }
+        | Command::SetBusMix { .. }
+        | Command::SetSend { .. }
+        | Command::SetMasterGain { .. }
+        | Command::SetAutomation { .. } => {
+            (project, created) = mixer::apply(project, cmd, author)?;
+        }
     }
     Ok((Session { project, perf }, created))
 }

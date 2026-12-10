@@ -30,6 +30,7 @@ impl Tracks {
                                 self.clip = Some(clip);
                             }
                         }
+                        Created::Insert(_) | Created::Bus(_) => {}
                     }
                 }
             }

@@ -245,6 +245,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             len: lane.len,
             notes: Arc::new(notes),
             next_note,
+            automation: Vec::new(),
         }));
         track.timeline.push(Placement {
             clip,
