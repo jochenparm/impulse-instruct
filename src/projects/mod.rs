@@ -628,9 +628,12 @@ impl Handle {
             .and_then(|bytes| decode(&bytes).ok())
             .map(|r| r.content);
         if let (false, Some(named)) = (unsaved, &named)
-            && named.project != content.project
+            && match baseline {
+                Some(last) => Some(last) != file_now,
+                None => named.project != content.project,
+            }
         {
-            // Nothing was unsaved: what the file holds now is the project.
+            // The named file changed, possibly only its plugin states.
             content = named.clone();
         }
         let label = match &name {
