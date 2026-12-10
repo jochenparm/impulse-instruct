@@ -260,7 +260,7 @@ Before every commit, verify:
 - [ ] No test file exceeds 1000 lines
 - [ ] No allocations inside `process_block()` or cpal callback
 - [ ] State transitions are pure functions (take ownership, return new state)
-- [ ] Commit message follows conventional format with `Co-Authored-By` trailer
+- [ ] Commit message follows conventional format
 
 ---
 
@@ -269,7 +269,6 @@ Before every commit, verify:
 ### Documentation
 
 - **[CLAUDE.md](CLAUDE.md)** - Development guide (AI-focused but useful for all)
-- **[PLAN.md](PLAN.md)** - Roadmap and what's built vs. what's left
 
 ### Running Tests
 

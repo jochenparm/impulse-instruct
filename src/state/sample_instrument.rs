@@ -7,8 +7,8 @@
 //
 // V1 is intentionally minimal — single sample, monophonic, simple AR
 // envelope (no full ADSR yet), no loop points (always-loops the whole
-// buffer), no on-load pitch detection.  The plan in PLAN.md tracks the
-// V2 enhancements.
+// buffer), no on-load pitch detection.  Those are possible V2
+// enhancements.
 
 use serde::{Deserialize, Serialize};
 

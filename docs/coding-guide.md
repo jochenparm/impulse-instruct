@@ -312,4 +312,4 @@ Before every commit, verify:
 - [ ] No test file exceeds 1000 lines
 - [ ] No allocations inside `process_block()` or the cpal callback
 - [ ] State transitions are free functions, not `&mut self` methods
-- [ ] Commit message follows `type: description` format with `Co-Authored-By` trailer
+- [ ] Commit message follows `type: description` format

@@ -42,7 +42,7 @@ pub struct SfzRegionRuntime {
     pub samples: Arc<Vec<f32>>,
 }
 
-/// Polyphony cap.  Default per PLAN.md — 8 slots covers chord stabs,
+/// Polyphony cap.  Default of 8 slots covers chord stabs,
 /// release-tail overlap, and short stutters without over-allocating
 /// state.  When every slot is busy, the trigger steals the oldest.
 const POLY_VOICES: usize = 8;
