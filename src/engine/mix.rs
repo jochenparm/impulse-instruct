@@ -10,6 +10,7 @@ use km_ipc::handover::{chain_idle, finish_cycle, start_cycle, write_events, writ
 use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, MAX_FRAMES, TAIL, Transport};
 
 use super::StripStatus;
+use super::listen::ListenRing;
 use super::params::Parameters;
 use crate::model::{BusId, InsertId, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
@@ -88,6 +89,8 @@ pub struct Strip {
     pub sends: Vec<(usize, f32)>,
     /// Near: to the sends; far: to the master.
     pub delay: Delay,
+    /// Where to keep what it sounds like after its fader.
+    pub listen: Option<Arc<ListenRing>>,
 }
 
 /// A bus: what tracks send it, through its inserts and fader.
@@ -98,6 +101,8 @@ pub struct BusStrip {
     pub gains: [f32; 2],
     /// Near and far alike: to the master.
     pub delay: Delay,
+    /// Where to keep what it sounds like after its fader.
+    pub listen: Option<Arc<ListenRing>>,
     /// What the tracks send it this block.
     pub(super) input: [Vec<f32>; 2],
 }
@@ -109,6 +114,7 @@ impl BusStrip {
             chain,
             gains,
             delay,
+            listen: None,
             input: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
         }
     }
@@ -118,6 +124,8 @@ impl BusStrip {
 pub struct MasterStrip {
     pub chain: Option<ChainPlan>,
     pub gain: f32,
+    /// Where to keep what is heard, after the safety limiter.
+    pub listen: Option<Arc<ListenRing>>,
 }
 
 /// Everything the callback mixes; replaced whole by the supervisor.
@@ -137,6 +145,7 @@ impl Default for MixPlan {
             master: MasterStrip {
                 chain: None,
                 gain: 1.0,
+                listen: None,
             },
             latency: 0,
         }

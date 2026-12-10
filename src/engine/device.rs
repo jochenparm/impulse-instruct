@@ -138,6 +138,17 @@ pub fn devices() -> Vec<DeviceInfo> {
     }
 }
 
+/// The input devices (microphones and line inputs).
+pub fn input_devices() -> Vec<DeviceInfo> {
+    match cpal::default_host().input_devices() {
+        Ok(devices) => devices.map(|d| device_info(&d)).collect(),
+        Err(e) => {
+            log::warn!("audio: cannot list input devices: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// What the engine needs to know before it can be built.
 pub struct Prepared {
     device: cpal::Device,
