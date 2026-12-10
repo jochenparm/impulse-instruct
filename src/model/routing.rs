@@ -390,7 +390,18 @@ impl Endpoint {
 }
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct RouteId(pub u32);
@@ -404,11 +415,18 @@ impl std::fmt::Display for RouteId {
 /// MIDI from one endpoint to another, through rules, in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Route {
+    #[serde(default)]
     pub id: RouteId,
     pub from: Endpoint,
     pub to: Endpoint,
+    #[serde(default)]
     pub rules: Vec<Rule>,
+    #[serde(default = "on")]
     pub enabled: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// Longest endpoint name: ALSA's own limit for client and port names.
