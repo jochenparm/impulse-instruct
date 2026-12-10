@@ -6,11 +6,15 @@
 //! parameters are `gain` (0..1, default 0.5) and `octave` (-2..2, whole
 //! numbers); its state is their values.
 //!
+//! As CLAP it also holds KM Test Delay, an effect that delays its input by
+//! a fixed 100 frames and says so, for the delay compensation tests.
+//!
 //! The library exports all three entry points.  For VST3 a test puts it in
 //! a folder `KM Test Sine.vst3/Contents/x86_64-linux/` as `KM Test Sine.so`;
 //! for LV2 it puts it in a folder with the Turtle files from `lv2/`.
 
 mod clap;
+mod delay;
 mod lv2;
 mod synth;
 mod vst3;

@@ -22,6 +22,9 @@ use clack_plugin::prelude::*;
 use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
+use clack_plugin::entry::prelude::*;
+
+use crate::delay::Delay;
 use crate::synth::{PARAMS, Params, Synth};
 
 /// The parameter values, shared by the audio and the main thread.
@@ -279,4 +282,67 @@ impl PluginAudioProcessorParams for Processor<'_> {
     }
 }
 
-clack_export_entry!(SinglePluginEntry<Sine>);
+/// The library's CLAP plugins: the instrument and the delay effect.
+pub struct TestPlugins {
+    factory: PluginFactoryWrapper<Factory>,
+}
+
+struct Factory {
+    sine: PluginDescriptor,
+    delay: PluginDescriptor,
+}
+
+impl Entry for TestPlugins {
+    fn new(_plugin_path: Option<&std::ffi::CStr>) -> Result<Self, EntryLoadError> {
+        Ok(TestPlugins {
+            factory: PluginFactoryWrapper::new(Factory {
+                sine: Sine::get_descriptor(),
+                delay: Delay::descriptor(),
+            }),
+        })
+    }
+
+    fn declare_factories<'a>(&'a self, builder: &mut EntryFactories<'a>) {
+        builder.register_factory(&self.factory);
+    }
+}
+
+impl PluginFactoryImpl for Factory {
+    fn plugin_count(&self) -> u32 {
+        2
+    }
+
+    fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
+        match index {
+            0 => Some(&self.sine),
+            1 => Some(&self.delay),
+            _ => None,
+        }
+    }
+
+    fn create_plugin<'a>(
+        &'a self,
+        host_info: HostInfo<'a>,
+        plugin_id: &std::ffi::CStr,
+    ) -> Option<PluginInstance<'a>> {
+        if Some(plugin_id) == self.sine.id() {
+            Some(PluginInstance::new::<Sine>(
+                host_info,
+                &self.sine,
+                Sine::new_shared,
+                Sine::new_main_thread,
+            ))
+        } else if Some(plugin_id) == self.delay.id() {
+            Some(PluginInstance::new::<Delay>(
+                host_info,
+                &self.delay,
+                Delay::new_shared,
+                Delay::new_main_thread,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+clack_export_entry!(TestPlugins);
