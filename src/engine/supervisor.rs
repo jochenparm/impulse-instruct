@@ -56,6 +56,9 @@ const LAST_STATE_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACE: Duration = Duration::from_millis(200);
 /// States of removed plugins kept for an undo, at most.
 const SHELF: usize = 32;
+/// How long an opening waits for the engine to finish with what it sent a
+/// plugin that stays, before the plugin takes its saved state.
+const SETTLE: Duration = Duration::from_millis(100);
 
 /// One plugin the supervisor runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -273,6 +276,7 @@ pub fn mix_plan(
         },
         latency,
         master_latency,
+        epoch: 0,
     }
 }
 
@@ -294,6 +298,12 @@ enum Ask {
     Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
     LoadPreset(SlotKey, Option<String>, String, Sender<Result<(), String>>),
     ProjectStates(u64, Sender<Result<Vec<Seed>, String>>),
+    /// A copy of the project at a revision, and the slots it names.
+    StatesFor(
+        u64,
+        Vec<(SlotKey, String)>,
+        Sender<Result<Vec<Seed>, String>>,
+    ),
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -441,6 +451,18 @@ impl Supervisor {
     /// defaults.  Refused when the project has moved on from `rev`.
     pub fn project_states(&self, rev: u64) -> Result<Vec<Seed>, String> {
         self.ask(|reply| Ask::ProjectStates(rev, reply))
+    }
+
+    /// The plugin states a copy of the project starts from (a bounce's):
+    /// every slot `project` names, as [`project_states`](Self::project_states)
+    /// gives them, whatever was edited since the copy.  Refused once
+    /// another project has been opened after it.
+    pub fn states_for(&self, project: &Project) -> Result<Vec<Seed>, String> {
+        let slots = wanted(project, &Feeds::new())
+            .into_iter()
+            .map(|(key, (_, plugin))| (key, plugin.to_string()))
+            .collect();
+        self.ask(|reply| Ask::StatesFor(project.rev, slots, reply))
     }
 
     /// Open or close the instrument's own window.
@@ -785,6 +807,23 @@ impl State {
             .iter()
             .map(|(key, plugin, state)| (*key, (plugin.as_str(), state.as_slice())))
             .collect();
+        // A plugin that stays takes its state once the engine is done with
+        // what it sent it for the project before.
+        let staying: BTreeSet<StripRef> = self
+            .slots
+            .iter()
+            .filter(|(key, slot)| {
+                slot.state == SlotState::Running
+                    && wanted.get(key) == Some(&(slot.strip, slot.plugin.as_str()))
+                    && saved
+                        .get(key)
+                        .is_some_and(|(plugin, _)| *plugin == slot.plugin)
+            })
+            .map(|(_, slot)| slot.strip)
+            .collect();
+        if !staying.is_empty() {
+            self.settle(&staying);
+        }
         let running: Vec<SlotKey> = self.slots.keys().copied().collect();
         for key in running {
             let slot = &self.slots[&key];
@@ -801,6 +840,9 @@ impl State {
                             slot.saved = Some(state.to_vec());
                             slot.dirty_since = None;
                             slot.applied.clear();
+                            // A knob turned in its window before is no edit
+                            // of this project.
+                            slot.gestures = Gestures::default();
                             slot.refresh_parameters();
                             true
                         }
@@ -822,6 +864,35 @@ impl State {
             if !self.slots.contains_key(key) {
                 self.shelf.push_back((*key, plugin.clone(), state.clone()));
             }
+        }
+        // Nor is anything heard of it left to listen to.
+        let master = Arc::new(ListenRing::new(self.config.sample_rate));
+        *self.listening.lock().unwrap_or_else(|e| e.into_inner()) =
+            Listening::from([(ListenPoint::Master, master)]);
+        self.stems.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Wait until the engine is done with what it sent `strips`' plugins:
+    /// an opening stops playback, which puts modulated parameters back on
+    /// the knobs of the project before, and a knob ride may wait in a
+    /// bank.  Until the engine has stopped and each strip's chain ran a
+    /// whole cycle since, or for [`SETTLE`] at most.
+    fn settle(&self, strips: &BTreeSet<StripRef>) {
+        let since: Vec<(&StripStatus, u32)> = strips
+            .iter()
+            .filter_map(|strip| self.chains.get(strip))
+            .map(|c| (&*c.status, c.status.started.load(Ordering::Relaxed)))
+            .collect();
+        let until = Instant::now() + SETTLE;
+        while Instant::now() < until {
+            // The second cycle to start since began after the first ended.
+            let ran = since
+                .iter()
+                .all(|(status, at)| status.started.load(Ordering::Relaxed).wrapping_sub(*at) >= 2);
+            if ran && !self.conductor.clock().0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -992,6 +1063,8 @@ impl State {
     /// Notice helpers that died or hang, take their notices and capture
     /// states that settled.
     fn watch(&mut self) {
+        // What a plugin's window edits belongs to the project it is in.
+        let epoch = self.opened.unwrap_or(0);
         let mut broken = BTreeSet::new();
         for (strip, chain) in &self.chains {
             let late_since = chain.status.late_since.load(Ordering::Relaxed);
@@ -1092,8 +1165,9 @@ impl State {
                     },
                     SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
                 };
+                let label = format!("Set {}", p.name);
                 self.conductor
-                    .user_edit(&format!("Set {}", p.name), cmd, Some(before));
+                    .user_edit_in(epoch, &label, cmd, Some(before));
             }
             if refresh {
                 slot.refresh_parameters();
@@ -1157,6 +1231,7 @@ impl State {
             .chain(&project.master.inserts);
         for insert in inserts {
             if let Some(slot) = self.slots.get_mut(&SlotKey::Insert { insert: insert.id })
+                && slot.plugin == insert.plugin
                 && slot.state == SlotState::Running
             {
                 slot.apply_parameters(&insert.params);
@@ -1174,7 +1249,8 @@ impl State {
             listening.clone()
         };
         let stems = self.stems.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let made_of = plan_inputs(project, &running, &listening, &stems, fed);
+        let epoch = self.opened.unwrap_or(0);
+        let made_of = plan_inputs(epoch, project, &running, &listening, &stems, fed);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
             return;
@@ -1194,14 +1270,9 @@ impl State {
             SlotKey::Insert { insert } => Some((*insert, banks(key)?)),
             SlotKey::Instrument { .. } => None,
         }));
-        if self
-            .plans
-            .plans
-            .push(Box::new(mix_plan(
-                project, &running, &listening, &stems, fed,
-            )))
-            .is_ok()
-        {
+        let mut plan = mix_plan(project, &running, &listening, &stems, fed);
+        plan.epoch = epoch;
+        if self.plans.plans.push(Box::new(plan)).is_ok() {
             self.sent = Some(made_of);
         }
     }
@@ -1333,12 +1404,19 @@ impl State {
                 let result = self.project_states(rev);
                 Box::new(move || drop(reply.send(result)))
             }
+            Ask::StatesFor(rev, slots, reply) => {
+                let result = self.states_for(rev, &slots);
+                Box::new(move || drop(reply.send(result)))
+            }
         };
         // The engine's plan and the status show what the answer did before
-        // the asker hears it.
+        // the asker hears it.  A project opened since waits for the next
+        // sync: until then the plugins are the project before's.
         let view = self.conductor.view();
-        let fed = self.feeds();
-        self.send_plan(&view.session.project, &fed);
+        if view.epoch() == self.opened.unwrap_or(0) {
+            let fed = self.feeds();
+            self.send_plan(&view.session.project, &fed);
+        }
         self.publish();
         send();
     }
@@ -1356,21 +1434,49 @@ impl State {
         }
         let fed = self.feeds();
         self.sync(&view, &fed);
-        let keys: Vec<SlotKey> = wanted(project, &fed).into_keys().collect();
+        let slots: Vec<(SlotKey, String)> = wanted(project, &fed)
+            .into_iter()
+            .map(|(key, (_, plugin))| (key, plugin.to_string()))
+            .collect();
+        Ok(self.states_of(&slots))
+    }
+
+    /// See [`Supervisor::states_for`].
+    fn states_for(&mut self, rev: u64, slots: &[(SlotKey, String)]) -> Result<Vec<Seed>, String> {
+        let view = self.conductor.view();
+        let fed = self.feeds();
+        self.sync(&view, &fed);
+        match self.opened {
+            Some(opened) if opened > rev => Err(format!(
+                "another project was opened (revision {opened}) after revision {rev}"
+            )),
+            _ => Ok(self.states_of(slots)),
+        }
+    }
+
+    /// The state of each plugin `slots` names: a running one's captured
+    /// now, another's last one, a removed one's from the shelf.  A plugin
+    /// with no state yet is left out: it starts with its defaults.
+    fn states_of(&mut self, slots: &[(SlotKey, String)]) -> Vec<Seed> {
         let mut states = Vec::new();
-        for key in keys {
-            let Some(slot) = self.slots.get_mut(&key) else {
-                continue;
-            };
-            let state = match slot.state {
-                SlotState::Running => slot.capture().ok().or_else(|| slot.saved.clone()),
-                _ => slot.saved.clone(),
+        for (key, plugin) in slots {
+            let state = match self.slots.get_mut(key) {
+                Some(slot) if slot.plugin == *plugin => match slot.state {
+                    SlotState::Running => slot.capture().ok().or_else(|| slot.saved.clone()),
+                    _ => slot.saved.clone(),
+                },
+                _ => self
+                    .shelf
+                    .iter()
+                    .rev()
+                    .find(|(k, p, _)| k == key && p == plugin)
+                    .map(|(_, _, state)| state.clone()),
             };
             if let Some(state) = state {
-                states.push((key, slot.plugin.clone(), state));
+                states.push((*key, plugin.clone(), state));
             }
         }
-        Ok(states)
+        states
     }
 
     /// A plugin window's title: its strip and the plugin.
@@ -1394,6 +1500,7 @@ impl State {
 /// A fingerprint of everything [`mix_plan`] reads, so a plan is only built
 /// and sent when something in it would change.
 fn plan_inputs(
+    epoch: u64,
     project: &Project,
     running: &[Running],
     listening: &Listening,
@@ -1401,6 +1508,7 @@ fn plan_inputs(
     fed: &Feeds,
 ) -> u64 {
     let mut h = DefaultHasher::new();
+    epoch.hash(&mut h);
     for (point, ring) in listening.iter().chain(stems) {
         (point, Arc::as_ptr(ring) as usize).hash(&mut h);
     }
