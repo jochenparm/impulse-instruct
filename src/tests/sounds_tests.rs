@@ -723,3 +723,20 @@ fn a_real_plugins_preset_joins_the_library_and_loads() {
     .unwrap();
     assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
 }
+
+#[test]
+fn sound_integrity_incomplete_writes_stay_out_of_the_library() {
+    let dir = home("partial-write");
+    let store = dir.join("sounds");
+    std::fs::create_dir_all(store.join("tone.state")).unwrap();
+    let library = Sounds::at(&dir);
+    let result = library.save(&sound("Tone", "lead", &[]), b"patch");
+    let listed = library.list();
+    assert!(
+        listed.iter().all(|(id, _)| library.source(id).is_ok()),
+        "save returned {result:?} but listed {listed:?}"
+    );
+    std::fs::write(store.join("orphan.state"), b"no description").unwrap();
+    assert!(library.source("orphan").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
