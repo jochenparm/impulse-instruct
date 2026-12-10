@@ -86,6 +86,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         insert_params: &|_| None,
         sounds: &[],
         device_dir: std::path::Path::new("/nonexistent"),
+        projects: None,
     };
     let call = ToolCall {
         id: "c".into(),
