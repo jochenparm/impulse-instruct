@@ -7,6 +7,9 @@
 //! exactly on the bar line.  Each transaction that changes the project is one
 //! undo step and one log entry.  Readers get a [`View`], replaced whole on
 //! every change.
+//!
+//! [`Handle::open`] replaces the whole session with another project: the
+//! only thing that carries over is the revision count.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -21,6 +24,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
 use crate::engine::params::Parameters;
+use crate::engine::supervisor::Seed;
 use crate::history::History;
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
@@ -59,6 +63,34 @@ pub struct Done {
 
 pub type Reply = Sender<Result<Done, Refusal>>;
 
+/// Why a transaction that waited for its bar line is refused when the
+/// project it was meant for is replaced.
+pub const REPLACED: &str = "another project was opened, so nothing was applied";
+
+/// The last time the whole project was replaced: the revision it got, and
+/// every plugin's state that came with it.  The engine gives each plugin
+/// its state when it sees a new one.
+#[derive(Clone, Default, PartialEq)]
+pub struct Opened {
+    /// The revision the opened project got.
+    pub rev: u64,
+    /// Each plugin's state as it was saved: the slot, the plugin's key and
+    /// the bytes.
+    pub states: Vec<Seed>,
+}
+
+impl std::fmt::Debug for Opened {
+    /// States are megabytes: say how many, not what.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Opened {{ rev: {}, states: {} }}",
+            self.rev,
+            self.states.len()
+        )
+    }
+}
+
 /// Whether a plugin key names a plugin the registry knows: commands may load
 /// only those.
 pub type Known = Box<dyn Fn(&str) -> bool + Send>;
@@ -81,6 +113,10 @@ pub enum Request {
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>),
     Redo(Option<Sender<Option<String>>>),
+    /// Replace the whole session: the project with what is launched in it,
+    /// every plugin's state, who asked and what for.  Reply: the revision
+    /// the project got.
+    Open(Box<Session>, Vec<Seed>, Author, String, Sender<u64>),
 }
 
 /// What the clock is told.
@@ -108,11 +144,20 @@ pub struct View {
     pub undo: Option<String>,
     pub redo: Option<String>,
     pub log: Arc<Vec<LogEntry>>,
+    /// The last time the whole project was replaced, if it ever was.
+    pub opened: Option<Arc<Opened>>,
     song: Option<Arc<SongPlay>>,
     before_bar: Option<(u64, Project)>,
 }
 
 impl View {
+    /// Which project this is: a number that changes whenever the whole
+    /// project is replaced (0 until it first is).  Ids remembered from
+    /// before a change of it mean nothing afterwards.
+    pub fn epoch(&self) -> u64 {
+        self.opened.as_ref().map_or(0, |opened| opened.rev)
+    }
+
     /// The project audible at this tick, including a queued bar-line change.
     pub fn project_at(&self, tick: f64) -> &Project {
         match &self.before_bar {
@@ -543,6 +588,26 @@ impl Handle {
         let _ = self.requests.send(Request::Redo(Some(reply)));
         outcome
     }
+
+    /// Replace the whole session with `session` (a project that was opened,
+    /// or a new one) and give every plugin of `states` its saved state.
+    ///
+    /// Playback stops, undo starts afresh, and transactions still waiting
+    /// for a bar line are refused with [`REPLACED`].  Of `session.perf`
+    /// only the launched clips are kept.  The project goes on from the next
+    /// revision, whatever its own said; the receiver gets that revision.
+    pub fn open(
+        &self,
+        session: Session,
+        states: Vec<Seed>,
+        author: Author,
+        label: &str,
+    ) -> Receiver<u64> {
+        let (reply, outcome) = bounded(1);
+        let open = Request::Open(Box::new(session), states, author, label.into(), reply);
+        let _ = self.requests.send(open);
+        outcome
+    }
 }
 
 struct Conductor {
@@ -554,6 +619,7 @@ struct Conductor {
     requests: Receiver<Request>,
     shared: Arc<Shared>,
     session: Session,
+    opened: Option<Arc<Opened>>,
     history: History<Project>,
     log: Vec<LogEntry>,
     /// The highest revision so far: undo and redo move to a new one too.
@@ -602,6 +668,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         shared,
         last_rev: session.project.rev,
         session,
+        opened: None,
         history: History::new(UNDO_DEPTH),
         log: Vec::new(),
         pending: Vec::new(),
@@ -710,7 +777,63 @@ impl Conductor {
                     let _ = reply.send(label);
                 }
             }
+            Request::Open(session, states, author, label, reply) => {
+                let _ = reply.send(self.open(*session, states, author, label));
+            }
         }
+    }
+
+    /// Make another project the session.  Nothing of the one that goes
+    /// carries over but the revision count.
+    fn open(
+        &mut self,
+        mut session: Session,
+        states: Vec<Seed>,
+        author: Author,
+        label: String,
+    ) -> u64 {
+        // What waited for a bar line was meant for the project that goes.
+        for (tx, reply, _) in std::mem::take(&mut self.pending) {
+            log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
+            }
+        }
+        self.before_bar = None;
+        self.history = History::new(UNDO_DEPTH);
+        self.transport_source = None;
+        // Revisions go on counting: nothing may take the new project for
+        // an earlier state of the old one.
+        self.last_rev += 1;
+        session.project.rev = self.last_rev;
+        let Session { project, perf } = &mut session;
+        perf.playing = false;
+        perf.song = None;
+        perf.record = None;
+        perf.active.retain(|track, active| {
+            active.launch = 0;
+            let owner = project.clip(active.clip).map(|(owner, _)| owner.id);
+            owner == Some(*track)
+        });
+        let was_playing = self.session.perf.playing;
+        self.log.push(LogEntry {
+            rev: self.last_rev,
+            author,
+            label: label.clone(),
+            lines: vec![label.clone()],
+        });
+        log::info!("rev {}: {label}", self.last_rev);
+        self.session = session;
+        self.opened = Some(Arc::new(Opened {
+            rev: self.last_rev,
+            states,
+        }));
+        self.send_snapshot(None);
+        if was_playing {
+            self.unsent.push_back(ClockMsg::Stop);
+        }
+        self.publish();
+        self.last_rev
     }
 
     fn schedule(
@@ -1121,6 +1244,7 @@ impl Conductor {
             undo: self.history.undo_label().map(str::to_owned),
             redo: self.history.redo_label().map(str::to_owned),
             log: Arc::new(self.log.clone()),
+            opened: self.opened.clone(),
         };
         *self.shared.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
     }
