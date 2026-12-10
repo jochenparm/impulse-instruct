@@ -34,9 +34,11 @@ Open **MIDI file** in the timeline to import or export a `.mid` file. Import add
 
 Enter a musical request in the Producer panel, such as “keep the kick and give the bass a different rhythm.” The project brief holds decisions that apply across turns. Agents see your recent edits and can listen to the master, a track or a bus for levels, pitch, frequency balance and stereo width. Cloud requests include your prompt and project context. The panel shows the session's spend.
 
-Ask the Producer to hire a player for a track. Switch **JAM** on to have the band compose one section while the previous section plays. Completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
+Ask the Producer to hire a player for a track or use a named style. Each style describes its tempo, key, track line-up and effects. Switch **JAM** on to have the band compose one section while the previous section plays. Completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
 
-Ask the Producer to keep an instrument sound under a name or find one by description. The sound library stores saved patches and indexes presets exposed by installed plugins. It lives in `~/.kapellmeister/sounds/`. Plugin profiles in `~/.kapellmeister/profiles/` describe the instrument's useful parameters and can be edited by hand.
+Ask the Producer to keep an instrument sound under a name or find one by description. It renders a short phrase from the saved patch to tag the sound, even with playback stopped. The library stores patches in `~/.kapellmeister/sounds/` and indexes the factory or user presets each plugin exposes to the host. Keep a patch before replacing it if you want to recall its exact sound later.
+
+When a plugin is first profiled, the configured model reads its parameters and groups them by musical purpose. Cloud profiling counts toward the session budget. The profiles are editable files in `~/.kapellmeister/profiles/`. Agents can also search the full parameter list.
 
 ## MIDI sync and hardware devices
 
@@ -46,7 +48,7 @@ In **Devices**, choose an input to follow MIDI clock or an output to send it. Cl
 
 The **Modulators** controls assign a periodic shape to a track's MIDI controller, instrument parameter or insert parameter. The period is in song ticks (960 per quarter). Parameter ranges use plugin units.
 
-Put hardware profiles in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
+Generate a hardware profile from a text MIDI implementation chart with `kapellmeister device-profile "Korg Minilogue" midi-chart.txt`, or write one in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
 
 ```json
 {"reviewed":false,"device":{"name":"Synth","parameters":{"cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}}}}
@@ -77,7 +79,7 @@ OPENAI_API_KEY=sk-...        # agents on OpenAI models, and speech
 ANTHROPIC_API_KEY=sk-ant-... # agents on Claude models
 ```
 
-Providers and models are data in `config.json` (a model id is `<provider>:<model>`); per-model request fields go in the model's `extra` object, and its `price` in dollars per million tokens. `roles` says which model the Producer uses, and `budget_usd` is what one session may spend before cloud calls stop (0 = no limit); the panel shows what has been spent. Without a key, or with `--mock`, a keyword stand-in answers instead of a model and nothing is sent or billed. Claude models are untested against the live service: the Anthropic adapter is unit-tested but has never made a real call.
+Choose the Producer and player models in the `roles` section of `config.json`. Each model has a provider, its price per million tokens and optional request fields in `extra`. Set `budget_usd` to cap session spending. Zero allows unlimited spending. The Producer panel displays the running total. Use `--mock` for local composition with the keyword-driven backend.
 
 ## HTTP API
 
