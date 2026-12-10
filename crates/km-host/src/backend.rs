@@ -1,0 +1,93 @@
+//! What the helper needs from a hosted plugin, whatever its format.
+//!
+//! A plugin has two halves: [`Backend`] lives on the helper's main thread
+//! (which is the plugin's main thread), [`Processor`] on its audio thread.
+
+use std::os::fd::RawFd;
+use std::path::Path;
+use std::time::Duration;
+
+use km_ipc::handover::Block;
+use km_ipc::wire::{Format, Notice, ParamInfo, PluginDesc};
+
+/// What a plugin reports when it is activated.
+pub struct Activated {
+    pub latency: u32,
+    pub tail: u32,
+}
+
+/// A timer a plugin asked the main loop to run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimerRequest {
+    pub id: u32,
+    pub period: Duration,
+}
+
+/// What a plugin asked of its host since the last turn of the main loop.
+/// The backend's plugin callbacks record requests; [`Backend::idle`] moves
+/// them here and the main loop acts on them.
+#[derive(Default)]
+pub struct Host {
+    /// To forward to the app.
+    pub notices: Vec<Notice>,
+    pub add_timers: Vec<TimerRequest>,
+    pub remove_timers: Vec<u32>,
+    /// File descriptors to watch for readability.
+    pub add_fds: Vec<RawFd>,
+    pub remove_fds: Vec<RawFd>,
+    /// The plugin wants its editor window to have this size.
+    pub resize: Option<(u32, u32)>,
+}
+
+/// The main-thread half of a hosted plugin.
+pub trait Backend {
+    fn desc(&self) -> PluginDesc;
+
+    fn activate(
+        &mut self,
+        sample_rate: f64,
+        max_frames: u32,
+    ) -> Result<(Box<dyn Processor>, Activated), String>;
+
+    /// Takes back the processor after the audio thread has stopped using it.
+    fn deactivate(&mut self, processor: Box<dyn Processor>);
+
+    fn params(&mut self) -> Vec<ParamInfo>;
+    fn state(&mut self) -> Result<Vec<u8>, String>;
+    fn set_state(&mut self, state: &[u8]) -> Result<(), String>;
+
+    /// Embed the plugin's editor into the X11 window `parent` and return the
+    /// size the editor wants.
+    fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String>;
+    fn close_editor(&mut self);
+    /// The user resized the window.
+    fn editor_resized(&mut self, width: u32, height: u32);
+
+    /// Called on every turn of the main loop: run callbacks the plugin
+    /// requested and hand over what it asked of the host.
+    fn idle(&mut self, host: &mut Host);
+    /// A timer from [`Host::add_timers`] is due.
+    fn timer(&mut self, id: u32);
+    /// A descriptor from [`Host::add_fds`] is readable.
+    fn fd_ready(&mut self, fd: RawFd);
+}
+
+/// The audio-thread half of a hosted plugin.
+pub trait Processor: Send {
+    /// Render one block: read `block.input` and `block.events`, write
+    /// `block.output`.  Must not block or allocate.
+    fn process(&mut self, block: &mut Block<'_>);
+}
+
+/// Load one plugin from `path`.  `plugin_id` picks one of several plugins in
+/// the same file; empty means the first.
+pub fn load(format: Format, path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
+    match format {
+        Format::Clap => crate::clap::load(path, plugin_id),
+        Format::Vst3 => crate::vst3::load(path, plugin_id),
+        #[cfg(feature = "lv2")]
+        Format::Lv2 => crate::lv2::load(path, plugin_id),
+        #[cfg(not(feature = "lv2"))]
+        Format::Lv2 => Err("this build has no LV2 support (cargo feature `lv2`)".into()),
+    }
+}

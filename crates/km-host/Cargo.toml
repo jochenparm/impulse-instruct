@@ -1,0 +1,28 @@
+[package]
+name = "km-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Kapellmeister: the plugin helper process. Hosts exactly one plugin; the only crate that links plugin-hosting libraries"
+publish = false
+
+[dependencies]
+km-ipc = { path = "../km-ipc" }
+clack-host = "0.2"
+clack-extensions = { version = "0.2", features = ["clack-host"] }
+audio_thread_priority = "0.38"
+rustix = { version = "1", features = ["thread", "event", "process", "time"] }
+x11rb = "0.13"
+rtrb = "0.4"
+# VST3: raw bindings to the (MIT-licensed) VST 3 API; the host side is ours.
+vst3 = "0.3"
+libloading = "0.8"
+# LV2 needs the system library lilv (`liblilv-dev`), so it is opt-in.
+livi = { version = "0.9", optional = true }
+
+[features]
+lv2 = ["dep:livi"]
+
+[dev-dependencies]
+# Built as a cdylib and loaded through real helper processes in tests.
+km-test-plugin = { path = "../km-test-plugin" }
