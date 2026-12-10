@@ -4,6 +4,7 @@
 //! transactions; what is shown comes from its published view.
 
 pub(crate) mod automation;
+mod bounce;
 pub mod devices;
 pub mod icon;
 pub(crate) mod instrument;
@@ -327,7 +328,7 @@ impl eframe::App for Shell {
                 }
                 if self.editor == Editor::Timeline {
                     self.timeline
-                        .show(ui, &view, self.tracks.clip, &self.handle);
+                        .show(ui, &view, self.tracks.clip, &self.handle, &self.engine);
                     return;
                 }
                 if self.editor == Editor::Monitor {
