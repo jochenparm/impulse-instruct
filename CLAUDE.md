@@ -12,7 +12,8 @@ cargo test --workspace               # unit tests, no network/audio/display (bui
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
 cargo test --workspace surge_xt -- --ignored   # Surge XT plays A4 through the engine
 ./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
-cargo test live_ -- --ignored        # billed live checks, need a key
+cargo run -- --mock                  # the Producer never calls a provider (a keyword stand-in answers)
+cargo test live_ -- --ignored        # billed live checks, need a key (one Producer turn: a few cents)
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
 ./scripts/run-tests.sh --coverage    # HTML coverage report
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
@@ -47,11 +48,15 @@ Linux only.
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
-| `src/llm/backend.rs` | Cloud backend: OpenAI chat-completions and Anthropic messages wire formats, error taxonomy, session token counter. Everything but `post` is pure. |
+| `src/agent/mod.rs` | **The Producer**: its thread and `Handle`; `take_turn` runs one turn and sends what it staged to the conductor as one bar-line transaction (`submit_expecting`), labelled `Producer: <request>`. |
+| `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session; the tools (the command catalog minus lock/unlock, plus four read tools) and what the live conductor would refuse; the system prompt and a turn's opening message. |
+| `src/llm/chat.rs` | The tool-calling conversation: `ChatBackend::round`, and the pure request bodies and reply parsing for both wire formats (OpenAI Responses, Anthropic Messages). |
+| `src/llm/backend.rs` | The HTTPS backend behind `ChatBackend`: one retry, error taxonomy, what a call cost and the session's spend. Everything but `post` is pure. |
+| `src/llm/mock.rs` | A stand-in model: scripted for tests, keyword-driven for `--mock` and for running without a key. |
 | `src/llm/tool_schema.rs` | Strict tool schemas derived from Rust types (schemars) for the Responses API. |
 | `src/llm/tts.rs` | Speech through the Realtime API (WebSocket). |
 | `src/llm/styles.rs` | Genre briefs from `styles.json`. |
-| `src/config.rs` | `config.json`: providers, models (with per-model `extra` request fields), speech model and voices, session token budget. |
+| `src/config.rs` | `config.json`: providers, models (each with its price and its `extra` request fields), the model per agent role, the session's spending limit in dollars, speech model and voices. |
 | `src/secrets.rs` | API keys and the API token: environment first, then `.env`. |
 | `src/console.rs` | Logger: stderr plus the console pane. |
 | `src/history.rs` | Labelled undo/redo over snapshots (the conductor keeps the project's). |
@@ -87,7 +92,8 @@ significant code. Key rules:
    nothing else writes the session. A new command is one enum variant; the exhaustive
    matches show every place that must handle it.
 4. **API keys never enter shared or saved state.** Look them up through `secrets::get` at call time.
-5. **Every cloud call is billed.** Count its tokens (`backend::add_session_tokens`) and respect the session budget.
+5. **Every cloud call is billed.** Count what it cost (`backend::add_session_cost`) and check `backend::within_budget` before each request.
+   **An agent changes the project only through its tools**, which stage commands for one transaction; it never writes the session or talks to the engine directly.
 6. **The HTTP API stays behind `api::guard`.** Don't add routes outside the guarded router, and don't open CORS.
 
 ## Crate versions (locked)
@@ -129,4 +135,4 @@ plugin key included).
 
 - Effects, buses, sends and mixer controls: one instrument per track, at unity gain.
 - Plugin parameters set from the app, and plugin state in project files.
-- Editors (piano roll, step grid, scenes, timeline), the mixer, the agents, MCP.
+- Editors (piano roll, step grid, scenes, timeline), the mixer, players and the jam, MCP.
