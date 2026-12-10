@@ -70,7 +70,7 @@ The repository is a Cargo workspace.
 | `src/config.rs`, `src/secrets.rs` | `config.json` (providers, models, speech); API keys from the environment or `.env` |
 | `src/console.rs` | Logging to stderr and to the console pane |
 | `src/history.rs` | Labelled undo and redo over snapshots |
-| `src/music/`, `src/sequencer/`, `src/midi/` | Scales and chords; rhythm helpers; MIDI output through the ALSA sequencer, Standard MIDI File and MIDI clock helpers |
+| `src/music/`, `src/sequencer/`, `src/midi/` | Scales and chords; rhythm helpers; MIDI output and routes through the ALSA sequencer (`seq.rs`, `io.rs`, `router.rs`, `rules.rs`, `studio.rs`), Standard MIDI File and MIDI clock helpers |
 | `src/audio/` | Audio analysis and the master's safety limiter |
 | `src/sync/link.rs` | Ableton Link (optional `link` feature) |
 | `crates/km-ipc` | Control socket protocol and the shared-memory hand-over between app and helper; the only engine crate the app links |
@@ -134,4 +134,12 @@ checks their spacing; it refuses to run if anything else listens there.
 
 ```bash
 cargo test midi_loopback -- --ignored --nocapture
+```
+
+The routing test runs routes end to end through the sequencer with a test
+client of its own: a route that waits for its ports, a virtual port, and
+ports that go away.
+
+```bash
+cargo test midi_thru -- --ignored
 ```
