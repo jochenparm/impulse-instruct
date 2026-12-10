@@ -52,9 +52,10 @@ GET /api/status    name and version
 ```bash
 cargo test --workspace                       # no network, no audio device, no display
 cargo test -p km-host --features lv2         # the LV2 backend too (needs liblilv-dev)
+./scripts/run-tests.sh --plugins             # local Surge XT suites, including the editors
 ```
 
-Tests marked `#[ignore]` need real plugins, a display, or an API key (those calls are billed); run them explicitly with `-- --ignored`.
+The plugin suites start their own virtual display. Live model tests require an API key and are billed. [Test setup and focused runs](docs/dev-setup.md#tests)
 
 ## Farbige Noten
 
