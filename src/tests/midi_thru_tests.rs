@@ -491,8 +491,6 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         max: 10.0,
         ..ParamInfo::default()
     };
-    let bank = Arc::new(Parameters::new("clap:test".into(), vec![cutoff.clone()]));
-    shared.publish_controls([(TrackId(0), bank.clone())].into_iter());
     let seq = Seq::open(None, None, false).expect("ALSA sequencer");
     seq.set_client_name(c"km learn test").unwrap();
     let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
@@ -571,6 +569,10 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         .open(first.session.clone(), Vec::new(), Author::Api, "Open B")
         .recv_timeout(Duration::from_secs(2))
         .unwrap();
+
+    // Open retires A's banks. Publish B's as the plugin supervisor would.
+    let bank = Arc::new(Parameters::new("clap:test".into(), vec![cutoff.clone()]));
+    shared.publish_controls([(TrackId(0), bank.clone())].into_iter());
 
     turn_in_queue(71); // A's armed learner must not bind B.
     learn(first.epoch()); // A's delayed request must not arm B.
