@@ -52,14 +52,19 @@ The repository is a Cargo workspace.
 
 | Path | What lives there |
 |---|---|
-| `src/main.rs` | Command line, logging, the HTTP API thread, the window |
+| `src/main.rs` | Command line, logging; starts the conductor, clock, MIDI output, HTTP API and window |
+| `src/model/` | The project: tracks, clips, notes, tempo, locks; what plays |
+| `src/command/` | The command set, transactions and their pure `apply`; text for agents (`digest.rs`) |
+| `src/conductor.rs` | The thread that owns the session: transactions, bar-line landing, undo, log |
+| `src/sequencer/render.rs` | Playback snapshots and the sample-accurate, allocation-free block renderer |
+| `src/clock.rs` | Renders blocks ahead of real time for the MIDI output |
 | `src/ui/` | The window (`mod.rs`), grayscale theme, widgets, window icon |
 | `src/api/` | HTTP API (axum); `guard.rs` decides who may call it |
 | `src/llm/` | Cloud model backend and accounting, reply repair, strict tool schemas, style briefs, speech |
 | `src/config.rs`, `src/secrets.rs` | `config.json` (providers, models, speech); API keys from the environment or `.env` |
 | `src/console.rs` | Logging to stderr and to the console pane |
 | `src/history.rs` | Labelled undo and redo over snapshots |
-| `src/music/`, `src/sequencer/`, `src/midi/` | Scales and chords; rhythm helpers; Standard MIDI File and MIDI clock helpers |
+| `src/music/`, `src/sequencer/`, `src/midi/` | Scales and chords; rhythm helpers; MIDI output through the ALSA sequencer, Standard MIDI File and MIDI clock helpers |
 | `src/audio/` | Audio analysis and the master's safety limiter |
 | `src/sync/link.rs` | Ableton Link (optional `link` feature) |
 | `crates/km-ipc` | Control socket protocol and the shared-memory hand-over between app and helper; the only engine crate the app links |
@@ -101,3 +106,10 @@ so they share the display.
 
 Live model tests require an API key and incur charges. Run them explicitly
 with `cargo test live_ -- --ignored --nocapture`.
+
+The MIDI timing test plays notes through the ALSA "Midi Through" port and
+checks their spacing; it refuses to run if anything else listens there.
+
+```bash
+cargo test midi_loopback -- --ignored --nocapture
+```
