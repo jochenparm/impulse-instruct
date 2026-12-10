@@ -416,6 +416,9 @@ pub struct Performance {
     pub active: BTreeMap<TrackId, Active>,
     #[serde(default)]
     pub song: Option<SongTransport>,
+    /// The track whose routed notes are recorded while the song plays.
+    #[serde(default)]
+    pub record: Option<TrackId>,
 }
 
 impl Performance {

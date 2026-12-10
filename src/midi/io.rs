@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use rtrb::{Consumer, Producer};
 
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
+use super::record::Take;
 use super::router::{End, Key, PortInfo, RouterStatus, Table};
 use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
+use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::{Handle, Shared};
 use crate::model::routing::{Endpoint, Msg, Route};
 use crate::model::{Project, TrackId};
@@ -125,6 +127,16 @@ pub fn route(
     }
 }
 
+/// The real instant of queue time `time`, given one moment read on both
+/// clocks.
+pub fn arrival(origin: (Instant, Duration), time: Duration) -> Instant {
+    let (instant, queue) = origin;
+    match time.checked_sub(queue) {
+        Some(later) => instant + later,
+        None => instant.checked_sub(queue - time).unwrap_or(instant),
+    }
+}
+
 /// The queue time of real instant `due`, given one moment read on both
 /// clocks.  Instants before the queue started map to its start.
 pub fn queue_time(origin: (Instant, Duration), due: Instant) -> Duration {
@@ -174,7 +186,12 @@ pub enum MidiRequest {
     Send { to: Endpoint, msgs: Vec<Msg> },
     /// Take these as if they had just arrived from `from`: through its
     /// routes.
-    Arrive { from: Endpoint, msgs: Vec<Msg> },
+    /// `at`: when they arrived (default now), for recording.
+    Arrive {
+        from: Endpoint,
+        msgs: Vec<Msg>,
+        at: Option<Instant>,
+    },
     /// Silence: end every note routes and tracks hold, then all sound off,
     /// all notes off and sustain off on every channel of every port in use.
     Panic,
@@ -189,6 +206,11 @@ struct Routing {
     taps: Producer<Tap>,
     /// Notes for tracks' instruments, to the engine.
     live: Option<Producer<OutEvent>>,
+    shared: Arc<Shared>,
+    /// What is being recorded, and where the song was last heard.
+    take: Option<Take>,
+    take_end: f64,
+    takes: u32,
     table: Table,
     held: BTreeMap<Key, Held>,
     /// The ports our input port takes MIDI from.
@@ -207,10 +229,14 @@ struct Routing {
 }
 
 impl Routing {
-    fn new(taps: Producer<Tap>, live: Option<Producer<OutEvent>>) -> Routing {
+    fn new(taps: Producer<Tap>, shared: Arc<Shared>) -> Routing {
         Routing {
             taps,
-            live,
+            live: shared.take_live_in(),
+            shared,
+            take: None,
+            take_end: 0.0,
+            takes: 0,
             table: Table::default(),
             held: BTreeMap::new(),
             subscribed: BTreeSet::new(),
@@ -312,8 +338,8 @@ impl Routing {
     }
 
     /// Send what arrived at our port `at` from `from` through the routes.
-    fn arrived(&mut self, client: &Client, at: i32, from: Addr, msg: Msg) {
-        self.tap(Instant::now(), Dir::In, from, msg);
+    fn arrived(&mut self, client: &Client, at: i32, from: Addr, msg: Msg, when: Instant) {
+        self.tap(when, Dir::In, from, msg);
         let origin = if at == client.input_port() {
             End::Port(from)
         } else {
@@ -322,7 +348,7 @@ impl Routing {
                 None => return,
             }
         };
-        self.route(client, &origin, msg);
+        self.route(client, &origin, msg, when);
     }
 
     /// Where `endpoint` is now, as a source or a destination.
@@ -365,12 +391,13 @@ impl Routing {
                 Some(end) => msgs.into_iter().for_each(|m| self.send(client, &end, m)),
                 None => log::warn!("MIDI: nothing to send to: no {to}"),
             },
-            MidiRequest::Arrive { from, msgs } => match self.resolve(&from, true) {
+            MidiRequest::Arrive { from, msgs, at } => match self.resolve(&from, true) {
                 Some(origin) => {
                     let shown = self.shown(client, &origin).unwrap_or(client.addr());
+                    let when = at.unwrap_or_else(Instant::now);
                     for msg in msgs {
-                        self.tap(Instant::now(), Dir::In, shown, msg);
-                        self.route(client, &origin, msg);
+                        self.tap(when, Dir::In, shown, msg);
+                        self.route(client, &origin, msg, when);
                     }
                 }
                 None => log::warn!("MIDI: nothing arrives from: no {from}"),
@@ -412,13 +439,59 @@ impl Routing {
         log::info!("MIDI: panic");
     }
 
-    /// Send `msg`, arrived from `origin`, through its routes.
-    fn route(&mut self, client: &Client, origin: &End, msg: Msg) {
+    /// Send `msg`, arrived from `origin` at `when`, through its routes;
+    /// what they play on the track being recorded goes into the take.
+    fn route(&mut self, client: &Client, origin: &End, msg: Msg, when: Instant) {
         let mut out = Vec::new();
         self.table.deliver(&mut self.held, origin, msg, &mut out);
         for (to, msg) in out {
+            if let (End::Track(track), Some(take)) = (&to, self.take.as_mut())
+                && take.track == *track
+                && let Some(anchor) = self.shared.clock.anchor()
+            {
+                let tick = anchor.tick_at(when);
+                match msg {
+                    Msg::NoteOn { key, velocity, .. } => take.note_on(tick, key, velocity),
+                    Msg::NoteOff { key, .. } => take.note_off(tick, key),
+                    _ => {}
+                }
+            }
             self.send(client, &to, msg);
         }
+    }
+
+    /// Start a take when the song plays with a track armed, and turn it
+    /// into a clip when the song stops or the arming changes.
+    fn follow_recording(&mut self, handle: &Handle, armed: Option<TrackId>, playing: bool) {
+        let recording = armed.filter(|_| playing);
+        if let Some(anchor) = self.shared.clock.anchor().filter(|_| playing) {
+            self.take_end = anchor.tick_at(Instant::now());
+        }
+        if self.take.as_ref().map(|t| t.track) == recording {
+            return;
+        }
+        if let Some(take) = self.take.take() {
+            let track = take.track;
+            let bar = handle.view().session.project.tempo.bar_ticks();
+            if let Some((bars, notes)) = take.finish(self.take_end, bar) {
+                self.takes += 1;
+                let add = Command::AddClip {
+                    track,
+                    name: Some(format!("Take {}", self.takes)),
+                    bars: Some(bars),
+                    notes: Some(notes),
+                    launch: None,
+                };
+                let tx = Transaction {
+                    author: Author::User,
+                    label: "Record".into(),
+                    at: At::Now,
+                    cmds: vec![add],
+                };
+                drop(handle.submit(tx));
+            }
+        }
+        self.take = recording.map(Take::new);
     }
 
     fn send(&mut self, client: &Client, to: &End, msg: Msg) {
@@ -531,7 +604,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let inbox = shared.take_midi_inbox();
             let (taps, drained) = rtrb::RingBuffer::new(TAPS);
             spawn_monitor(drained, shared.clone());
-            let mut routing = Routing::new(taps, shared.take_live_in());
+            let mut routing = Routing::new(taps, shared.clone());
             let mut output = Output {
                 out,
                 origin,
@@ -541,11 +614,20 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             };
             loop {
                 output.out.wait(Duration::from_millis(1));
+                let perf = &handle.view().session.perf;
+                routing.follow_recording(&handle, perf.record, perf.playing);
                 while let Some(input) = output.out.read() {
                     match input {
                         Input::Changed => routing.rescan = true,
-                        Input::Midi { at, from, msg } => {
-                            routing.arrived(&output.out, at, from, msg);
+                        Input::Midi {
+                            at,
+                            from,
+                            msg,
+                            time,
+                        } => {
+                            let when =
+                                time.map_or_else(Instant::now, |t| arrival(output.origin, t));
+                            routing.arrived(&output.out, at, from, msg, when);
                         }
                     }
                 }

@@ -90,8 +90,14 @@ pub struct Client {
 pub enum Input {
     /// A client or port came, went or changed.
     Changed,
-    /// MIDI from `from`, arrived at our port `at`.
-    Midi { at: i32, from: Addr, msg: Msg },
+    /// MIDI from `from`, arrived at our port `at`, at queue time `time`
+    /// when the kernel stamped it.
+    Midi {
+        at: i32,
+        from: Addr,
+        msg: Msg,
+        time: Option<Duration>,
+    },
 }
 
 // SAFETY: the handle is used from one thread at a time (the owner's).
@@ -127,12 +133,10 @@ impl Client {
             );
             let port = sys::snd_seq_create_simple_port(seq, c"out".as_ptr(), caps, kind);
             out.port = check("port", port)?;
-            let caps = CAP_WRITE | CAP_SUBS_WRITE;
-            let input = sys::snd_seq_create_simple_port(seq, c"in".as_ptr(), caps, kind);
-            out.input = check("input port", input)?;
-            out.connect_from(ANNOUNCE)?;
             out.queue = check("queue", sys::snd_seq_alloc_named_queue(seq, name.as_ptr()))?;
             out.set_timer(TICK_RATE)?;
+            out.input = out.stamped_port(c"in", CAP_WRITE | CAP_SUBS_WRITE)?;
+            out.connect_from(ANNOUNCE)?;
             let start = sys::SND_SEQ_EVENT_START as c_int;
             let queue = out.queue;
             check(
@@ -248,10 +252,26 @@ impl Client {
     pub fn create_port(&self, name: &str) -> Result<i32, String> {
         let name = CString::new(name).map_err(|e| e.to_string())?;
         let caps = CAP_READ | CAP_SUBS_READ | CAP_WRITE | CAP_SUBS_WRITE;
-        let kind = TYPE_MIDI_GENERIC | TYPE_APPLICATION;
-        // SAFETY: this client's handle and a valid C string.
-        let port = unsafe { sys::snd_seq_create_simple_port(self.seq, name.as_ptr(), caps, kind) };
-        check("virtual port", port)
+        self.stamped_port(&name, caps)
+    }
+
+    /// A port whose arrivals the kernel stamps with our queue's real time.
+    fn stamped_port(&self, name: &std::ffi::CStr, caps: u32) -> Result<i32, String> {
+        // SAFETY: a port info allocated, filled, used and freed here.
+        unsafe {
+            let mut info = ptr::null_mut();
+            check("port info", sys::snd_seq_port_info_malloc(&mut info))?;
+            sys::snd_seq_port_info_set_name(info, name.as_ptr());
+            sys::snd_seq_port_info_set_capability(info, caps);
+            sys::snd_seq_port_info_set_type(info, TYPE_MIDI_GENERIC | TYPE_APPLICATION);
+            sys::snd_seq_port_info_set_timestamping(info, 1);
+            sys::snd_seq_port_info_set_timestamp_real(info, 1);
+            sys::snd_seq_port_info_set_timestamp_queue(info, self.queue);
+            let made = sys::snd_seq_create_port(self.seq, info);
+            let port = sys::snd_seq_port_info_get_port(info);
+            sys::snd_seq_port_info_free(info);
+            check("port", made).map(|_| port)
+        }
     }
 
     pub fn delete_port(&self, port: i32) -> Result<(), String> {
@@ -355,7 +375,18 @@ impl Client {
                 }
                 if let Some(msg) = decode(ev) {
                     let at = i32::from(ev.dest.port);
-                    return Some(Input::Midi { at, from, msg });
+                    let stamp = ev.flags & sys::SND_SEQ_TIME_STAMP_MASK;
+                    let ours = i32::from(ev.queue) == self.queue;
+                    let time = (stamp == sys::SND_SEQ_TIME_STAMP_REAL && ours).then(|| {
+                        let real = ev.time.time;
+                        Duration::new(u64::from(real.tv_sec), real.tv_nsec)
+                    });
+                    return Some(Input::Midi {
+                        at,
+                        from,
+                        msg,
+                        time,
+                    });
                 }
             }
             None

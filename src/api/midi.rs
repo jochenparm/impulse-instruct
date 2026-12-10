@@ -140,6 +140,7 @@ async fn post_inject(State(handle): State<Handle>, Json(body): Json<InjectBody>)
         (None, Some(from)) => MidiRequest::Arrive {
             from,
             msgs: body.messages,
+            at: None,
         },
         _ => {
             let why = "name either \"to\" (send there) or \"from\" (as if it arrived from there)";
