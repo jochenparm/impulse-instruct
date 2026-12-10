@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::midi::router::{End, PortInfo, Table};
+use crate::midi::router::{End, PortInfo, Table, is_network};
 use crate::midi::seq::Addr;
 use crate::model::routing::{Action, Endpoint, Match, Msg, Route, RouteId, Rule};
 
@@ -226,4 +226,22 @@ fn the_studio_file_round_trips_renumbered_and_refuses_bad_routes() {
     std::fs::write(&file, "not json").unwrap();
     assert!(studio::load(&file).unwrap_err().contains("is not a studio"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rtpmidid_and_its_named_instances_are_network_sessions() {
+    for client in ["rtpmidid", "rtpmidi P23-loop-peer", "rtpmidi studio-pc"] {
+        assert!(is_network(client), "{client}");
+    }
+    for client in [
+        "rtpmidi",
+        "rtpmidi ",
+        "rtpmidix studio",
+        "Rtpmidi studio",
+        "my rtpmidi x",
+    ] {
+        assert!(!is_network(client), "{client}");
+    }
+    let peer = PortInfo::new("rtpmidi P23-loop-peer", "Network", addr(130, 0), true, true);
+    assert!(peer.network && peer.name == "rtpmidi P23-loop-peer:Network");
 }
