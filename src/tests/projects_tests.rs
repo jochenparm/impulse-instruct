@@ -340,6 +340,53 @@ fn a_preload_checkpoint_keeps_an_edit_made_during_save_as() {
 }
 
 #[test]
+fn a_newer_plugin_checkpoint_at_the_same_revision_survives_save_as() {
+    use crate::engine::supervisor::SlotKey;
+    use crate::model::TrackId;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+
+    let data = home("save-preload-patch");
+    let session = super::project_file_tests::full();
+    let conductor = spawn(session, Box::new(|_| true)).0;
+    let projects = Handle::start(conductor.clone(), data.clone());
+    projects.save_as("First", false).unwrap();
+    let patch = |v| {
+        vec![(
+            SlotKey::Instrument { track: TrackId(0) },
+            "clap:test.synth".into(),
+            vec![v],
+        )]
+    };
+    let (capture, captured) = crossbeam_channel::bounded(1);
+    let (resume, resumed) = crossbeam_channel::bounded(1);
+    let first = AtomicBool::new(true);
+    let value = Arc::new(AtomicU8::new(1));
+    let live = value.clone();
+    projects.engine(Arc::new(move |_| {
+        let captured = patch(live.load(Ordering::Relaxed));
+        if first.swap(false, Ordering::Relaxed) {
+            capture.send(()).unwrap();
+            resumed.recv_timeout(WAIT).unwrap();
+        }
+        Ok(captured)
+    }));
+
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| projects.save_as("Second", false));
+        captured.recv_timeout(WAIT).unwrap();
+        value.store(2, Ordering::Relaxed);
+        projects.checkpoint(&conductor.view().session, patch(2));
+        resume.send(()).unwrap();
+        save.join().unwrap().unwrap();
+    });
+    let bytes = std::fs::read(data.join("autosave.kmproj")).unwrap();
+    let recovered = crate::projects::file::decode(&bytes).unwrap();
+    assert_eq!(recovered.name.as_deref(), Some("Second"));
+    assert_eq!(recovered.content.states, patch(2));
+}
+
+#[test]
 fn an_open_reports_when_only_the_recovery_write_failed() {
     let data = home("open-recovery-error");
     let (conductor, projects) = restart(&data);
