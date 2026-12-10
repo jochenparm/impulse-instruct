@@ -1,9 +1,8 @@
 # Impulse Instruct
 
-[![CI](https://github.com/Tok/impulse-instruct/actions/workflows/ci.yml/badge.svg)](https://github.com/Tok/impulse-instruct/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/Tok/impulse-instruct/branch/main/graph/badge.svg)](https://codecov.io/gh/Tok/impulse-instruct)
+> **Cloud fork.** This is a fork of [Impulse Instruct](https://github.com/Tok/impulse-instruct) by Lukas Steiger (MIT). The original runs its agents on local models; this fork runs them on OpenAI and Anthropic models through your own API key and has no local-model support.
 
-A **smart synthesizer** with a virtual production team living inside it. Multiple locally-running language models collaborate as AI agents — each with its own persona, scope, and model — to write patterns, shape sound, and evolve a track in real time. One agent handles bass, another drums, a third sculpts FX, and a conductor coordinates the session. Or run a single agent that controls everything. You decide the lineup.
+A **smart synthesizer** with a virtual production team living inside it. Multiple language-model agents collaborate — each with its own persona, scope, and model — to write patterns, shape sound, and evolve a track in real time. One agent handles bass, another drums, a third sculpts FX, and a conductor coordinates the session. Or run a single agent that controls everything. You decide the lineup.
 
 <p align="center">
   <img src="assets/header.svg" alt="Impulse Instruct" width="800"/>
@@ -13,9 +12,9 @@ You talk to them the way you'd talk to collaborators in the studio. Say "make it
 
 The agents run a continuous jam loop, evolving the sound between prompts at a rate you control with the **HEAT** slider. At low heat they nudge filters and rhythm details. At full heat they rewrite patterns, swap instruments, and restructure the FX chain constantly. Agents take turns in round-robin, each bringing its own creative perspective.
 
-Everything runs entirely offline: no cloud calls, no subscriptions, no latency. Multiple LLM instances run locally via llama-server (one per model, ref-counted and shared across agents), the audio engine runs in a dedicated real-time thread, and they communicate through lock-free ring buffers. Nothing leaves your machine.
+The agents run on cloud models (OpenAI and Anthropic), called directly over HTTPS with **your own API key**; the audio engine runs in a dedicated real-time thread and the two communicate through lock-free ring buffers. No GPU is needed.
 
-> **Requires an NVIDIA GPU (CUDA).** A model must be downloaded before first run - see [Getting started](#getting-started).
+> **What leaves your machine, and what it costs.** Every agent turn sends your prompt and a summary of the current patch to the model provider, and every spoken MC line sends its text to OpenAI. Both are billed to your key. A session token budget (`token_budget` in `config.json`) hard-stops spending, and the jam loop is paced so it cannot call back-to-back. Without a key the app runs in mock mode with canned responses and makes no network calls.
 
 ---
 
@@ -57,64 +56,29 @@ See [Known Limitations](#known-limitations) for specifics.
 
 ## Download
 
-Grab the latest **release zip** from the [releases page](https://github.com/Tok/impulse-instruct/releases):
-
-- `impulse-instruct-linux-x86_64.zip` - Linux (Ubuntu 22.04+) - primary development platform, tested
-- `impulse-instruct-windows-x86_64.zip` - Windows 10/11 - cross-compiled, **untested**
-
-**Do not download the GitHub source zip** unless you intend to build from source — it has no binary and the `start` scripts assume you have the Rust toolchain installed.
-
-**No installation required.** Unzip, and run (Linux: `chmod +x start.sh` first).
+This fork publishes no binaries. Build it from source: install the Rust toolchain (the version is pinned in `rust-toolchain.toml`) and run `./start.sh` (Windows: `start.bat`), which builds and launches. See [docs/dev-setup.md](docs/dev-setup.md) for system packages.
 
 ---
 
 ## Getting started
 
-### 1 - Download a model (Gemma is required)
+### 1 - Add an API key
 
-The release zip ships without model files. You need at least **Gemma 4 E4B Q4_K_M** (~4.6 GB) for first run. Everything else is optional.
+Copy `.env.example` to `.env` in the directory you start the app from and fill in what you have. Environment variables of the same name take precedence.
 
-**Option A — Manual download via browser (recommended for non-technical users):**
-
-1. Sign up free at [https://huggingface.co/join](https://huggingface.co/join) and log in.
-2. Open [https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) and download **`gemma-4-E4B-it-Q4_K_M.gguf`** (click the download arrow next to the filename).
-3. Move the downloaded `.gguf` into the `models/` folder next to the binary.
-4. Done — launch the app.
-
-Optional extras, same process:
-- **Qwen3-TTS** — neural voice cloning for MC/DJ modules. It runs in a Python venv rather than as a GGUF, so use the script: `./download-models.sh tts` (Windows: `download-models.bat tts`) creates `.tts-venv/`, installs `qwen-tts` and fetches [Qwen/Qwen3-TTS-12Hz-1.7B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) (~4.3 GB, no Hugging Face login needed). Needs Python 3.10+.
-
-**Option B — Script (if you already have `hf`/`huggingface-cli`/`curl`):**
-
-Linux:
-```bash
-./download-models.sh                # Gemma 4 E4B (default)
-./download-models.sh gemma-26b      # optional: Gemma 4 26B-A4B IQ4_XS (~13.4 GB, needs 16 GB GPU)
-./download-models.sh gemma-26b-q3   # optional: Gemma 4 26B-A4B Q3_K_M  (~12.5 GB)
-./download-models.sh gemma-26b-iq2  # optional: Gemma 4 26B-A4B IQ2_XXS (~9.9 GB)
-./download-models.sh tts            # optional: Qwen3-TTS voice cloning
+```
+OPENAI_API_KEY=sk-...        # agents on OpenAI models, and the MC voice
+ANTHROPIC_API_KEY=sk-ant-... # agents on Claude models
 ```
 
-Windows:
-```
-download-models.bat
-download-models.bat gemma-26b
-download-models.bat tts
-```
-
-The scripts will offer manual-download instructions if no CLI tool is found; nothing needs to be installed.
+One key is enough: the first configured model whose key is present becomes the default, and you can switch models in the console dropdown. `.env` is git-ignored. Keys are read when needed and never stored in the app state, session or project files.
 
 ### 1b - Optional sample packs (free, from the Internet Archive)
 
-Impulse Instruct doesn't bundle audio samples. Two modules benefit from user-dropped content:
-
-- **Amen breaks** for the `AMEN` sampler module — grab a `.zip` from
-  [archive.org/details/amen-breaks](https://archive.org/details/amen-breaks) or
-  [amen-breaks-compilation](https://archive.org/details/amen-breaks-compilation)
-  and extract `.wav` files into `samples/amen/`. The module's GET button opens the page in your browser.
-- **Voice references** for the Qwen3-TTS MC / DJ module — a 3–15s clean mono WAV of one speaker, plus a matching `.txt` transcript. [LibriVox audiobooks on the Internet Archive](https://archive.org/details/librivoxaudio) are the easiest clean source. Drop `voices/myvoice.wav` + `voices/myvoice.txt` — [voices/README.md](voices/README.md) walks through picking, trimming and transcribing a clip.
-
-Both directories exist in the release zip with a README pointing at the same links.
+Impulse Instruct doesn't bundle audio samples. The **Amen sampler** benefits from user-dropped content: grab a `.zip` from
+[archive.org/details/amen-breaks](https://archive.org/details/amen-breaks) or
+[amen-breaks-compilation](https://archive.org/details/amen-breaks-compilation)
+and extract `.wav` files into `samples/amen/`. The module's GET button opens the page in your browser.
 
 ### 2 - Run
 
@@ -123,36 +87,33 @@ Linux:
 ./start.sh
 ```
 
-Windows: double-click **`start.bat`** (it runs the exe in a console window so logs stay visible).
+Windows: `start.bat`.
 
-The app auto-detects models in `models/` and connects. The startup wizard detects your GPU, shows available VRAM, and suggests a configuration. Click a preset or press Enter to start.
-
-> **Windows SmartScreen warning:** the release `.exe` is **not code-signed** (signing requires a paid EV certificate). Windows may show *"Windows protected your PC"* on first launch — click **More info → Run anyway**. The build is produced transparently by GitHub Actions from the public source; you can verify the exact commit on the [releases page](https://github.com/Tok/impulse-instruct/releases).
+The startup wizard shows the active model (or tells you no key was found) and offers agent line-ups. Click a preset or press Enter to start.
 
 ---
 
 ## Models
 
-| Model | Size | VRAM | Notes |
-|-------|------|------|-------|
-| **Gemma 4 E4B Q4_K_M** | ~4.6 GB | ~6 GB | **Recommended default.** Mobile-targeted Gemma 4, fast on any 6 GB GPU, passes all integration tests. |
-| **Gemma 4 26B-A4B UD-IQ4_XS** | ~13.4 GB | ~14 GB | Optional. MoE (4B active / 26B total) — same speed as E4B, much more knowledge. Needs a 16 GB+ GPU. |
-| **Gemma 4 26B-A4B UD-Q3_K_M** | ~12.5 GB | ~13 GB | Optional. Smaller quant of the MoE for tighter VRAM budgets. |
-| **Gemma 4 26B-A4B UD-IQ2_XXS** | ~9.9 GB | ~10 GB | Optional. Smallest 26B-A4B quant. |
-| **Qwen3-TTS 1.7B Base** | ~4.3 GB | ~4.5 GB | Neural TTS voice cloning for MC/DJ modules, 10 languages. Set `TTS_MODEL=Qwen/Qwen3-TTS-12Hz-0.6B-Base` for a lighter model. Apache-2.0. |
+Providers and models are data in `config.json`. A model id is `<provider>:<model>`.
 
-Each agent can run a different model. A `LlamaServerPool` manages server processes — agents sharing the same model share a single server (ref-counted).  Same-model agents share VRAM, so a 5-agent Crew of Gemmas costs the same ~6 GB as a single Gemma. Typical multi-agent VRAM budgets:
+| Model id | Notes |
+|----------|-------|
+| `anthropic:claude-haiku-5-5` | Default Claude model: fastest and cheapest of the three. |
+| `anthropic:claude-sonnet-5-5`, `anthropic:claude-opus-5-5` | More capable, slower and more expensive per jam cycle. |
+| `openai:gpt-6-luna` | Default OpenAI model: the cost-efficient high-volume tier. |
+| `openai:gpt-6.2-astra` | OpenAI flagship. |
+| `openai:gpt-realtime-2.1-mini` | Speech (`tts_model`); used only by TTS modules that have a voice selected. |
 
-| Setup | Agents | VRAM |
-|-------|--------|------|
-| **Solo** | 1x Gemma | ~6 GB |
-| **Duo** | 2x Gemma — bass + drums/FX | ~6 GB |
-| **Swarm** | 4x Gemma — lead + 3 helpers | ~6 GB |
-| **Crew** | 5x Gemma — conductor + 4 specialists | ~6 GB |
-| **Voices** | 5x Gemma — one agent per voice | ~6 GB |
+- **Any other model** of a configured provider works with `--model <provider>:<model>`; add it to `models` to see it in the dropdown.
+- **Other providers:** add an entry to `providers` (name, wire format `openai` or `anthropic`, base URL, name of the key variable). Any OpenAI-compatible chat-completions service fits.
+- **Per-model request fields** (for example reasoning effort) go in the model's `extra` object and are merged into the request body.
+- **Each agent can use a different model**; an agent without its own model inherits the console's.
+- **Budget:** `token_budget` (default 2,000,000 tokens per session, 0 = unlimited) covers inference and speech. The console shows tokens used against it.
+
+Agent presets (Solo, Duo, Swarm, Crew, Voices) only differ in how many agents there are and what each may touch.
 
 ---
-
 ## Features
 
 **Synthesis**
@@ -182,10 +143,10 @@ Each agent can run a different model. A `LlamaServerPool` manages server process
 - 4-slot LFO matrix - any waveform, BPM-syncable, wireable to any parameter
 
 **Intelligence - multi-agent production team**
-- Multiple LLM agents, each with its own persona, model, scope, heat, temperature, and style
+- Multiple LLM agents, each with its own persona, model, scope, heat, and style
 - Agents take turns in round-robin; each agent only controls the modules it's wired to via control cables
-- Server pool: `LlamaServerPool` manages N llama-server processes, ref-counted per model
-- Startup wizard: detects GPU VRAM, click-to-apply presets (Solo, Duo, Crew, Swarm, Lite)
+- Cloud backends: OpenAI chat-completions and Anthropic messages wire formats, providers and models configured in `config.json`
+- Startup wizard: click-to-apply agent presets (Solo, Duo, Swarm, Crew, Voices)
 - Dynamic spawning: agents can request new agents or dismiss themselves via JSON actions
 - Cable-driven scope: control cables from agent to module define what each agent can touch
 - Jam mode: continuous autonomous loop, rate and intensity controlled by HEAT slider (0-100%)
@@ -198,14 +159,14 @@ Each agent can run a different model. A `LlamaServerPool` manages server process
 - Agent memory and style learning across sessions
 
 **TTS / MC mode**
-- Qwen3-TTS voice cloning (local, 1.7B or 0.6B Base model; multilingual)
+- Cloud speech through OpenAI's Realtime API; opt-in per TTS module (a module is silent until you pick a voice)
 - Per-module settings: voice reference, temperature, top-k, pitch snap
 - Wired via rack control cables from agents
 
 **I/O and integration**
 - MIDI in: NoteOn/Off to bass synth and live record; CC to synth params; Start/Stop transport
 - MIDI clock out: 24 PPQN via dedicated thread (alloc-free audio path)
-- HTTP/MCP REST API on port 8765 - query state, send prompts, set params, lock/unlock, control transport, rack management
+- HTTP/MCP REST API on port 8765, bound to 127.0.0.1 - query state, send prompts, set params, lock/unlock, control transport, rack management. `--api-host <addr>` exposes it and then requires `IMPULSE_API_TOKEN` as a Bearer token
 - OSC input: UDP listener, compatible with Max/MSP, TouchOSC, Ableton
 - WAV export (32-bit float) and MP3 export (via ffmpeg); stem export per voice
 - Project save/load as JSON snapshots; undo/redo (50-deep history)
@@ -321,21 +282,17 @@ The LLM understands musical intent well. When a style doesn't land, the cause is
 
 ## Test Suites
 
-2446 unit tests plus 3 LLM integration suites that run against a real model:
-
-| Suite | What it tests |
-|-------|--------------|
-| [`llm_suite`](src/llm_suite.rs) | Core parameter targeting |
-| [`llm_suite_style`](src/llm_suite_style.rs) | Genre and artist references |
-| [`llm_suite_theory`](src/llm_suite_theory.rs) | Producer terminology and music theory |
+Unit tests cover the pure core (state transitions, sequencer, DSP math, prompt and schema building, request and reply handling for both providers, the API guard). They need no network and no key:
 
 ```bash
-./scripts/run-llm-tests.sh      # all suites (needs a running model + GPU)
+cargo test
 ```
 
-All passing on Gemma 4 E4B Q4_K_M.
+A handful of tests marked `#[ignore]` make real, billed calls and need a key in the environment or `.env`:
 
-**Contributions welcome** - see [CONTRIBUTING.md](CONTRIBUTING.md).
+```bash
+IMPULSE_LIVE_MODEL=openai:gpt-6-luna cargo test live_ -- --ignored --nocapture
+```
 
 ---
 
@@ -354,8 +311,8 @@ Written in Rust. Key dependencies:
 | UI | [egui](https://github.com/emilk/egui) / eframe 0.37 |
 | Audio I/O | [cpal](https://github.com/RustAudio/cpal) 0.18 |
 | Audio thread - DSP | [rtrb](https://github.com/mgeier/rtrb) lock-free ring buffer |
-| LLM inference | [llama-server](https://github.com/ggml-org/llama.cpp) (official) |
-| TTS voice cloning | [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) (local, via `scripts/tts-server.py`) |
+| LLM inference | OpenAI / Anthropic HTTPS APIs via [ureq](https://github.com/algesten/ureq) 3 |
+| Speech | OpenAI Realtime API via [tungstenite](https://github.com/snapview/tungstenite-rs) |
 | HTTP/MCP API | [axum](https://github.com/tokio-rs/axum) 0.8 |
 | MIDI | [midir](https://github.com/Boddlnagg/midir) 0.11 |
 
@@ -365,8 +322,7 @@ Written in Rust. Key dependencies:
 
 MIT - see [LICENSE](LICENSE)
 
-Gemma 4 model: [Google Gemma Terms of Use](https://ai.google.dev/gemma/terms)
-Qwen3-TTS model: Apache 2.0 - credit to [Qwen / Alibaba Cloud](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base)
+Original project: [Tok/impulse-instruct](https://github.com/Tok/impulse-instruct), (c) Lukas Steiger. Use of the model providers' APIs is subject to their own terms.
 
 ---
 

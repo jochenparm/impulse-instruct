@@ -8,12 +8,10 @@ Build instructions, architecture notes, HTTP API reference, and contributor setu
 
 | | |
 |---|---|
-| **GPU** | NVIDIA GPU with CUDA 12.x (tested: RTX 4070 Ti Super) |
-| **VRAM** | ≥ 6 GB for Gemma 4 E4B |
+| **API key** | An OpenAI and/or Anthropic platform key in the environment or `.env` (see `.env.example`). Without one the app runs in mock mode. |
 | **OS** | Linux (Ubuntu 22.04+); Windows cross-compile via cargo-xwin |
-| **Rust** | 1.85+ (edition 2024) |
-| **C++ toolchain** | `build-essential cmake ninja-build` for llama-server builds |
-| **TTS** (optional) | Python 3.10+ (`apt install python3-venv`), then `./scripts/download-models.sh tts` for MC mode; `espeak-ng` only to regenerate the default voice references |
+| **Rust** | pinned in `rust-toolchain.toml` (edition 2024) |
+| **Network** | Outbound HTTPS/WSS to the model providers. A TLS-intercepting proxy that blocks them leaves you in mock mode or with provider errors. |
 | **MP3 export** (optional) | `apt install ffmpeg` |
 | **Terminal font** | JetBrains Mono, Fira Code, or any Nerd Font for the graphical banner |
 
@@ -25,16 +23,12 @@ Build instructions, architecture notes, HTTP API reference, and contributor setu
 # 1. Clone
 git clone <repo> impulse-instruct && cd impulse-instruct
 
-# 2. Build the inference server (one-time, ~3–5 min)
-./scripts/build-llama-server.sh      # standard llama.cpp
+# 2. Add an API key (optional; without one you get mock mode)
+cp .env.example .env && $EDITOR .env
 
-# 3. Download a model (requires free HuggingFace account)
-./scripts/download-models.sh         # Gemma 4 E4B (~4.6 GB, recommended)
-
-# 4. Run
-cargo run --release                  # real LLM inference
-cargo run                            # mock mode (no model needed)
-cargo run -- --api                   # with HTTP/MCP API on :8765
+# 3. Run
+cargo run --release                  # cloud model if a key is set, else mock
+cargo run -- --mock                  # canned responses, no API calls
 cargo run -- --log debug             # verbose logging
 ```
 
@@ -44,17 +38,13 @@ cargo run -- --log debug             # verbose logging
 
 | Script | What it does |
 |--------|-------------|
-| `cargo run` | Build and launch (mock LLM, no API) |
-| `cargo run -- --api` | Launch with HTTP/MCP API on port 8765 |
-| `cargo run --release` | Release build with real LLM inference |
-| `./start.sh` | Build + launch (release, mock LLM) |
+| `cargo run` | Build and launch (cloud model if a key is set, else mock; HTTP API on 127.0.0.1:8765) |
+| `cargo run -- --mock` | Launch with canned responses, no API calls |
+| `cargo run -- --no-api` | Launch without the HTTP/MCP API |
+| `./start.sh` | Build + launch (release) |
 | `./start.sh --dev` | Build + launch (debug + verbose) |
-| `./scripts/build-llama-server.sh` | Build standard llama.cpp server |
-| `./scripts/download-models.sh [model]` | Download GGUF model |
 | `./scripts/run-tests.sh --coverage` | Unit tests + HTML coverage report |
-| `./scripts/run-llm-tests.sh` | All LLM integration suites (needs running model) |
-| `./scripts/run-llm-style.sh` | Artist/genre reference tests only |
-| `./scripts/run-llm-theory.sh` | Music theory + producer lingo tests only |
+| `IMPULSE_LIVE_MODEL=<provider>:<model> cargo test live_ -- --ignored` | Billed live checks against a real model and the speech endpoint (need a key) |
 | `./scripts/build-all.sh` | Linux + Windows EXE → `dist/` |
 
 Windows `.bat` equivalents mirror every `.sh` script.
@@ -85,9 +75,9 @@ Windows `.bat` equivalents mirror every `.sh` script.
 
 ┌─────────────────────────────────────────────────┐
 │  LLM Thread                                      │
-│  spawns llama-server subprocess                  │
-│  prompt → HTTP → JSON params → apply_llm_update()│
-│  SamplingParams (top_k, top_p, min_p, …)         │
+│  lane pipeline: planner + one call per lane      │
+│  prompt → HTTPS → JSON params → apply_llm_update()│
+│  HttpBackend (OpenAI / Anthropic), or mock turn  │
 └─────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────┐
@@ -99,7 +89,7 @@ Windows `.bat` equivalents mirror every `.sh` script.
 ┌─────────────────────────────────────────────────┐
 │  HTTP Thread (tokio, port 8765)                  │
 │  REST + MCP endpoints → read/write AppState      │
-│  only started with --api flag                    │
+│  127.0.0.1 unless --api-host; api::guard in front │
 └─────────────────────────────────────────────────┘
 ```
 
@@ -123,12 +113,21 @@ All DSP is pure functions. The audio callback never allocates or locks. See `CLA
 
 ## HTTP / MCP API
 
-Start with `--api`:
+The API is on by default and listens on `127.0.0.1:8765`:
 
 ```bash
-cargo run -- --api                # API on :8765
-cargo run -- --api --port 9000    # custom port
+cargo run                          # API on 127.0.0.1:8765
+cargo run -- --port 9000           # custom port
+cargo run -- --no-api              # disabled
+cargo run -- --api-host 0.0.0.0    # reachable from the network; needs IMPULSE_API_TOKEN
 ```
+
+Every request passes `api::guard`: a non-loopback `Origin` is refused (403), as is a
+non-loopback `Host` on a loopback bind, so pages on other origins cannot reach it,
+including blind POSTs and the WebSocket. With a non-loopback `--api-host` the server
+refuses to start unless `IMPULSE_API_TOKEN` is set, and then requires
+`Authorization: Bearer <token>` on every request. curl, scripts and MCP clients on the
+same machine need nothing.
 
 ### Endpoints
 
@@ -221,14 +220,18 @@ can't (e.g. no sudo in CI). Adjust the version suffix to match whatever
 
 ## Models
 
-| Model | Download | Size | VRAM | Notes |
-|-------|----------|------|------|-------|
-| **Gemma 4 E4B Q4_K_M** | `./scripts/download-models.sh` | ~4.6 GB | ~6 GB | Default — mobile-targeted Gemma 4, runs on any 6 GB GPU |
-| **Gemma 4 26B-A4B UD-IQ4_XS** | `./scripts/download-models.sh gemma-26b` | ~13.4 GB | ~14 GB | MoE (4B active) — E4B speed, 26B knowledge; needs 16 GB |
-| **Gemma 4 26B-A4B UD-Q3_K_M** | `./scripts/download-models.sh gemma-26b-q3` | ~12.5 GB | ~13 GB | Smaller quant of the MoE |
-| **Gemma 4 26B-A4B UD-IQ2_XXS** | `./scripts/download-models.sh gemma-26b-iq2` | ~9.9 GB | ~10 GB | Smallest 26B-A4B quant |
+Providers and models are data in `config.json`; a model id is `<provider>:<model>`.
 
-All models use `.llama-official-build/bin/llama-server` (standard llama.cpp), built via `./scripts/build-llama-server.sh`.  The 26B-A4B GGUF files contain only the text transformer; the vision adapter is a separate `mmproj` file we do not download, so inference is text-only.
+| Field | Meaning |
+|-------|---------|
+| `providers[]` | `name`, `kind` (`openai` = chat-completions, `anthropic` = messages), `base_url` (with version prefix), `key_env` (name of the key variable) |
+| `models[]` | `id` plus optional `extra`: request fields deep-merged into the body (`null` deletes a key), e.g. reasoning effort |
+| `token_budget` | Session token budget for inference and speech; 0 = unlimited |
+| `tts_model`, `tts_voices`, `tts_instructions` | Speech model (Realtime API), the voices a TTS module may pick, and how the model should read a line |
+
+The first configured model whose provider key is present is the default. Keys are looked
+up through `src/secrets.rs` (environment, then `.env`) at call time and are never stored
+in `AppState`. The lane schema is embedded in the prompt; no sampling parameters are sent.
 
 ---
 
@@ -239,7 +242,8 @@ All models use `.llama-official-build/bin/llama-server` (standard llama.cpp), bu
 | egui / eframe | 0.37 | UI |
 | cpal | 0.18 | Audio I/O |
 | axum | 0.8 | HTTP API |
-| ureq | 3 | HTTP client (llama-server, TTS server) |
+| ureq | 3 | HTTPS client (model providers) |
+| tungstenite | 0.29 | WebSocket client (Realtime speech) |
 | midir | 0.11 | MIDI |
 | rtrb | 0.4 | Lock-free audio ring buffer |
 | parking_lot | 0.13 | RwLock for AppState |

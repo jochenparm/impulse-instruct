@@ -2,16 +2,15 @@
 rem ─── start.bat ───────────────────────────────────────────────────────────────
 rem Launch Impulse Instruct on Windows.
 rem Usage:
-rem   start.bat               run with mock LLM, no API
-rem   start.bat --api         enable HTTP/MCP API on port 8765
-rem   start.bat --api --port 9000
-rem   start.bat --model models\my-model.gguf
+rem   start.bat               cloud model if an API key is set (env or .env), else mock
+rem   start.bat --mock        canned responses, no API calls
+rem   start.bat --model openai:gpt-6-luna
+rem   start.bat --port 9000   HTTP API port (API is on by default; --no-api disables it)
 rem   start.bat --dev         debug build + verbose logging
 rem ──────────────────────────────────────────────────────────────────────────────
 cd /d "%~dp0"
 
 set BUILD_MODE=release
-set CARGO_FEATURES=
 set LOG_LEVEL=info
 set EXTRA_ARGS=
 
@@ -20,11 +19,6 @@ if "%~1"=="" goto build
 if "%~1"=="--dev" (
     set BUILD_MODE=debug
     set LOG_LEVEL=debug
-    shift
-    goto parse_args
-)
-if "%~1"=="--llm" (
-    set CARGO_FEATURES=--features llm
     shift
     goto parse_args
 )
@@ -40,7 +34,7 @@ if "%BUILD_MODE%"=="release" (
 )
 
 echo ^-^> Building (%BUILD_MODE%)...
-cargo build %CARGO_BUILD_FLAG% %CARGO_FEATURES%
+cargo build %CARGO_BUILD_FLAG%
 if errorlevel 1 exit /b 1
 
 echo ^-^> Starting Impulse Instruct...
