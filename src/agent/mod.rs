@@ -782,9 +782,14 @@ impl Leader {
         let shared = self.conductor.shared();
         let unlisted = project.tracks.iter().find_map(|track| {
             let plugin = &track.instrument.as_ref()?.plugin;
-            let new = !self.indexed.contains(plugin) && !library.indexed(plugin);
-            let runs = new && shared.controls(track.id, plugin).is_some();
-            runs.then(|| (track.id, plugin.clone()))
+            if self.indexed.contains(plugin) || shared.controls(track.id, plugin).is_none() {
+                return None;
+            }
+            if library.indexed(plugin) {
+                self.indexed.insert(plugin.clone());
+                return None;
+            }
+            Some((track.id, plugin.clone()))
         });
         let Some((track, plugin)) = unlisted.filter(|_| self.turns < MAX_TURNS) else {
             return;

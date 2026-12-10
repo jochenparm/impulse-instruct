@@ -252,6 +252,81 @@ fn the_presets_a_plugin_ships_with_are_sounds_too() {
     );
 }
 
+#[test]
+fn sound_integrity_plugin_and_patch_names_cannot_shadow_presets() {
+    let dir = home("preset-names");
+    let library = Sounds::at(&dir);
+    let first = "clap:org.example-synth";
+    let second = "clap:org.example.synth";
+    assert_eq!(library.index(first, &shipped()), Ok(true));
+    assert_eq!(library.index(second, &shipped()), Ok(true));
+    let first_id = library
+        .list()
+        .into_iter()
+        .find(|(_, sound)| sound.plugin == first)
+        .unwrap()
+        .0;
+    let original = library.source(&first_id).unwrap();
+    let saved = library
+        .save(&sound(&first_id, "bass", &[]), b"user patch")
+        .unwrap();
+    assert_eq!(library.source(&first_id), Ok(original));
+    let listed = library.list();
+    let ids: std::collections::BTreeSet<_> = listed.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), listed.len());
+    assert_eq!(
+        library.source(&saved),
+        Ok(Source::State(b"user patch".to_vec()))
+    );
+    for (id, patch) in listed {
+        if patch.plugin == first || patch.plugin == second {
+            assert!(matches!(library.source(&id), Ok(Source::Preset(_))));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_preexisting_saved_sound_and_a_new_long_plugin_keep_their_ids() {
+    let dir = home("legacy-collision");
+    let library = Sounds::at(&dir);
+    let legacy = "clap-test-synth-preset-0";
+    // A user patch written before factory IDs were reserved.
+    let sounds = dir.join("sounds");
+    std::fs::create_dir_all(&sounds).unwrap();
+    std::fs::write(
+        sounds.join(format!("{legacy}.json")),
+        serde_json::to_vec(&sound(legacy, "bass", &[])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(sounds.join(format!("{legacy}.state")), b"old state").unwrap();
+    library.index(SYNTH, &shipped()).unwrap();
+    let explicit = format!("preset:{legacy}");
+    assert!(
+        library
+            .list()
+            .iter()
+            .any(|(id, s)| id == &explicit && s.name == "Sub One")
+    );
+    assert_eq!(
+        library.source(legacy),
+        Ok(Source::State(b"old state".to_vec()))
+    );
+    assert_eq!(
+        library.source(&explicit),
+        Ok(Source::Preset(shipped()[0].id.clone()))
+    );
+
+    let prefix = "lv2:x".repeat(90);
+    for suffix in ["first", "second"] {
+        let plugin = format!("{prefix}{suffix}");
+        assert_eq!(library.index(&plugin, &shipped()), Ok(true));
+        assert!(library.indexed(&plugin));
+        assert_eq!(library.index(&plugin, &shipped()), Ok(false));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ─── keeping and loading through the engine ───────────────────────────────────
 
 /// Two presets the test synth ships with.
