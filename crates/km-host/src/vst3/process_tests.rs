@@ -1,0 +1,368 @@
+//! The audio half without a plugin: the host's event and parameter objects
+//! as a plugin reads them, and whole blocks against a stand-in processor.
+
+use std::cell::RefCell;
+
+use vst3::ComRef;
+use vst3::Steinberg::Vst::ProcessSetup;
+
+use super::*;
+
+#[test]
+fn parameter_changes_group_by_id_and_keep_the_newest_value_when_full() {
+    let changes = ParamChanges::new();
+    changes.add(5, 0, 0.1);
+    changes.add(9, 3, 0.2);
+    for step in 0..POINTS as i32 + 4 {
+        changes.add(5, 10 + step, f64::from(step));
+    }
+    let c: ComPtr<IParameterChanges> = changes.to_com_ptr().unwrap();
+    let (mut offset, mut value, mut index) = (0, 0.0, -1);
+    let newest = (10 + POINTS as i32 + 3, POINTS as f64 + 3.0);
+    // SAFETY: the objects are live; the out-pointers are locals;
+    // `getParameterData` lends its queue, so it is only borrowed here.
+    unsafe {
+        assert_eq!(c.getParameterCount(), 2);
+        let queue = ComRef::from_raw(c.getParameterData(0)).unwrap();
+        assert_eq!(queue.getParameterId(), 5);
+        assert_eq!(queue.getPointCount(), POINTS as i32);
+        let last = POINTS as i32 - 1;
+        assert_eq!(queue.getPoint(last, &mut offset, &mut value), kResultOk);
+        assert_eq!((offset, value), newest);
+        let past = queue.getPoint(last + 1, &mut offset, &mut value);
+        assert_eq!(past, kInvalidArgument);
+        assert!(c.getParameterData(2).is_null());
+        // The plugin's side: an existing id gets its queue back.
+        assert!(!c.addParameterData(&9, &mut index).is_null());
+        assert_eq!(index, 1);
+    }
+    let mut last = Vec::new();
+    changes.each_last(|id, value| last.push((id, value)));
+    assert_eq!(last, [(5, newest.1), (9, 0.2)]);
+    // A new block starts empty without giving anything back.
+    changes.used.set(0);
+    // SAFETY: as above.
+    assert_eq!(unsafe { c.getParameterCount() }, 0);
+}
+
+#[test]
+fn a_used_up_queue_pool_refuses_instead_of_growing() {
+    let changes = ParamChanges::new();
+    for id in 0..QUEUES as u32 {
+        changes.add(id, 0, 0.5);
+    }
+    assert!(changes.queue(QUEUES as u32).is_none());
+    assert!(changes.queue(3).is_some());
+}
+
+fn event(kind: u16, offset: u32, chan: u8, key: u8, id: u32, value: f64) -> shm::Event {
+    shm::Event {
+        offset,
+        kind,
+        chan,
+        key,
+        id,
+        value,
+    }
+}
+
+#[test]
+fn the_event_list_holds_one_block_and_then_refuses() {
+    let list = EventList::new();
+    let on = note(&event(EV_NOTE_ON, 0, 2, 69, 0, 0.5), 7);
+    for _ in 0..MAX_EVENTS {
+        assert!(list.push(on));
+    }
+    assert!(!list.push(on));
+    let l: ComPtr<IEventList> = list.to_com_ptr().unwrap();
+    // SAFETY: the list is live; `out` is a local; a note-on was stored, so
+    // that is the arm of the union to read.
+    unsafe {
+        let mut out: Event = std::mem::zeroed();
+        assert_eq!(l.getEventCount(), MAX_EVENTS as i32);
+        assert_eq!(l.getEvent(0, &mut out), kResultOk);
+        assert_eq!((out.sampleOffset, out.r#type), (7, kNoteOnEvent as u16));
+        let on = out.__field0.noteOn;
+        assert_eq!((on.channel, on.pitch, on.velocity), (2, 69, 0.5));
+        assert_eq!(l.getEvent(MAX_EVENTS as i32, &mut out), kInvalidArgument);
+        assert_eq!(l.addEvent(&mut out), kResultFalse);
+    }
+}
+
+/// A stand-in for a plugin's processor: records what one `process` call was
+/// given, answers every output channel with its input plus one plus the
+/// channel number, and reports a value for parameter 99.
+#[derive(Default)]
+struct Probe {
+    fail: Cell<bool>,
+    /// Offset, event type, channel, pitch.
+    notes: RefCell<Vec<(i32, u16, i16, i16)>>,
+    /// Parameter, offset, normalized value.
+    changes: RefCell<Vec<(ParamID, i32, f64)>>,
+    /// State flags, tempo, position in samples.
+    context: Cell<(u32, f64, i64)>,
+}
+
+impl Class for Probe {
+    type Interfaces = (IAudioProcessor,);
+}
+
+type Arrangements = *mut SpeakerArrangement;
+
+impl IAudioProcessorTrait for Probe {
+    unsafe fn setBusArrangements(
+        &self,
+        _: Arrangements,
+        _: i32,
+        _: Arrangements,
+        _: i32,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getBusArrangement(&self, _: i32, _: i32, _: Arrangements) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn canProcessSampleSize(&self, _: i32) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+
+    unsafe fn setupProcessing(&self, _: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn setProcessing(&self, _: TBool) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        if self.fail.get() {
+            return kResultFalse;
+        }
+        // SAFETY: the processor under test passes a `ProcessData` that is
+        // valid as VST3 defines it, and that is all this reads and writes.
+        unsafe {
+            let data = &*data;
+            let events = ComRef::from_raw(data.inputEvents).unwrap();
+            for index in 0..events.getEventCount() {
+                let mut event: Event = std::mem::zeroed();
+                events.getEvent(index, &mut event);
+                // Channel and pitch come first in both note events.
+                let note = event.__field0.noteOn;
+                let seen = (event.sampleOffset, event.r#type, note.channel, note.pitch);
+                self.notes.borrow_mut().push(seen);
+            }
+            let changes = ComRef::from_raw(data.inputParameterChanges).unwrap();
+            for index in 0..changes.getParameterCount() {
+                let queue = ComRef::from_raw(changes.getParameterData(index)).unwrap();
+                for point in 0..queue.getPointCount() {
+                    let (mut offset, mut value) = (0, 0.0);
+                    queue.getPoint(point, &mut offset, &mut value);
+                    let seen = (queue.getParameterId(), offset, value);
+                    self.changes.borrow_mut().push(seen);
+                }
+            }
+            let context = &*data.processContext;
+            self.context
+                .set((context.state, context.tempo, context.projectTimeSamples));
+
+            let frames = data.numSamples as usize;
+            let channel = |bus: &AudioBusBuffers, index: usize| {
+                std::slice::from_raw_parts_mut(*bus.__field0.channelBuffers32.add(index), frames)
+            };
+            let input = (data.numInputs > 0).then(|| &*data.inputs);
+            let output = &*data.outputs;
+            for index in 0..output.numChannels as usize {
+                let source = input
+                    .filter(|bus| bus.numChannels > 0)
+                    .map(|bus| channel(bus, index.min(bus.numChannels as usize - 1))[0])
+                    .unwrap_or(0.0);
+                channel(output, index).fill(source + 1.0 + index as f32);
+            }
+            let reports = ComRef::from_raw(data.outputParameterChanges).unwrap();
+            let mut index = 0;
+            let queue = ComRef::from_raw(reports.addParameterData(&99, &mut index)).unwrap();
+            queue.addPoint(0, 0.5, &mut index);
+        }
+        kResultOk
+    }
+}
+
+struct Bench {
+    probe: ComWrapper<Probe>,
+    processor: Vst3Processor,
+    /// What the plugin's window would send.
+    edits: Producer<Change>,
+    /// What the controller would be shown.
+    mirrored: Consumer<Change>,
+}
+
+/// A processor activated for blocks of up to 64 frames, with main buses of
+/// the given widths and an unused second output bus.
+fn bench(in_channels: usize, out_channels: usize) -> Bench {
+    let probe = ComWrapper::new(Probe::default());
+    let (edits, from_main) = rtrb::RingBuffer::new(8);
+    let (to_main, mirrored) = rtrb::RingBuffer::new(8);
+    let mut midi: Box<MidiMap> = Box::new([[kNoParamId; CONTROLLERS]; 16]);
+    midi[1][7] = 700;
+    midi[1][kPitchBend as usize] = 800;
+    let processor = Vst3Processor::new(Setup {
+        processor: probe.to_com_ptr().unwrap(),
+        sample_rate: 48_000.0,
+        max_frames: 64,
+        buses: Buses {
+            inputs: usize::from(in_channels > 0),
+            outputs: 2,
+            in_channels,
+            out_channels,
+        },
+        // Parameter 42 runs from -24 to 24.
+        plain: vec![PlainRange {
+            id: 42,
+            min: -24.0,
+            low: 0.0,
+            slope: 1.0 / 48.0,
+        }],
+        midi: Some(midi),
+        from_main,
+        to_main,
+    });
+    Bench {
+        probe,
+        processor,
+        edits,
+        mirrored,
+    }
+}
+
+/// One block with `input` on the left and right input; returns the output.
+fn run(
+    processor: &mut Vst3Processor,
+    events: &[shm::Event],
+    transport: Transport,
+    input: [f32; 2],
+) -> [Vec<f32>; 2] {
+    let frames = transport.frames as usize;
+    let (in_left, in_right) = (vec![input[0]; frames], vec![input[1]; frames]);
+    let (mut left, mut right) = (vec![9.0; frames], vec![9.0; frames]);
+    let mut block = Block {
+        transport: &transport,
+        events,
+        input: [&in_left, &in_right],
+        output: [&mut left, &mut right],
+    };
+    processor.process(&mut block);
+    [left, right]
+}
+
+fn frames(frames: u32) -> Transport {
+    Transport {
+        frames,
+        ..Transport::default()
+    }
+}
+
+fn silent(output: [Vec<f32>; 2]) -> bool {
+    output.iter().flatten().all(|&sample| sample == 0.0)
+}
+
+#[test]
+fn a_block_reaches_the_plugin_as_notes_changes_context_and_audio() {
+    let mut b = bench(2, 2);
+    b.edits.push((5, 0.25)).unwrap();
+    let events = [
+        event(EV_NOTE_ON, 3, 2, 69, 0, 0.8),
+        // Plain 12 of -24..24, and a parameter whose range is 0..1.
+        event(EV_PARAM, 10, 0, 0, 42, 12.0),
+        event(EV_PARAM, 11, 0, 0, 43, 0.3),
+        // Controller 7 is mapped on channel 1 only.
+        event(EV_CC, 20, 1, 7, 0, 0.5),
+        event(EV_CC, 21, 0, 7, 0, 0.5),
+        event(EV_PITCH_BEND, 30, 1, 0, 0, -1.0),
+        // Past the block: moved to its last frame.
+        event(EV_NOTE_OFF, 200, 2, 69, 0, 0.0),
+    ];
+    let transport = Transport {
+        flags: TRANSPORT_PLAYING,
+        frames: 64,
+        sample_pos: 4800,
+        tempo: 120.0,
+        beat: 0.2,
+        bar_beat: 0.0,
+        bar: 0,
+        sig_num: 3,
+        sig_den: 4,
+    };
+    let [left, right] = run(&mut b.processor, &events, transport, [0.5, 0.25]);
+    assert_eq!(
+        *b.probe.notes.borrow(),
+        [
+            (3, kNoteOnEvent as u16, 2, 69),
+            (63, kNoteOffEvent as u16, 2, 69)
+        ]
+    );
+    // The edit from the plugin's window comes first, at the block start.
+    assert_eq!(
+        *b.probe.changes.borrow(),
+        [
+            (5, 0, 0.25),
+            (42, 10, 0.75),
+            (43, 11, 0.3),
+            (700, 20, 0.5),
+            (800, 30, 0.0)
+        ]
+    );
+    let all = kPlaying | kTempoValid | kTimeSigValid | kProjectTimeMusicValid | kBarPositionValid;
+    assert_eq!(b.probe.context.get(), (all, 120.0, 4800));
+    assert!(left.iter().all(|&s| s == 1.5) && right.iter().all(|&s| s == 2.25));
+    // The controller is shown automation and the processor's report, not
+    // its own edit again.
+    let mirrored: Vec<Change> = std::iter::from_fn(|| b.mirrored.pop().ok()).collect();
+    assert_eq!(mirrored, [(42, 0.75), (43, 0.3), (99, 0.5)]);
+
+    // Stopped, without tempo and signature: only what is known is valid.
+    run(&mut b.processor, &[], frames(64), [0.0, 0.0]);
+    let known = kProjectTimeMusicValid | kBarPositionValid;
+    assert_eq!(b.probe.context.get().0, known);
+}
+
+#[test]
+fn a_refused_or_oversized_block_is_silence() {
+    let mut b = bench(0, 2);
+    b.processor.prime();
+    let [left, right] = run(&mut b.processor, &[], frames(64), [0.5, 0.5]);
+    // An instrument is not fed the chain's input.
+    assert!(left.iter().all(|&s| s == 1.0) && right.iter().all(|&s| s == 2.0));
+    b.probe.fail.set(true);
+    assert!(silent(run(&mut b.processor, &[], frames(64), [0.5, 0.5])));
+    b.probe.fail.set(false);
+    // More frames than the plugin was activated for never reach it.
+    b.probe.context.set((0, 0.0, -1));
+    assert!(silent(run(&mut b.processor, &[], frames(65), [0.5, 0.5])));
+    assert_eq!(b.probe.context.get().2, -1);
+    // Nor does a block for a plugin without audio output.
+    let mut b = bench(0, 0);
+    b.probe.context.set((0, 0.0, -1));
+    assert!(silent(run(&mut b.processor, &[], frames(64), [0.5, 0.5])));
+    assert_eq!(b.probe.context.get().2, -1);
+}
+
+#[test]
+fn mono_buses_get_the_mix_and_fill_both_channels() {
+    let mut b = bench(1, 1);
+    let [left, right] = run(&mut b.processor, &[], frames(64), [0.5, 0.25]);
+    assert!(left.iter().all(|&s| s == 1.375) && left == right);
+    // Wider than stereo: the chain carries the first two channels.
+    let mut b = bench(3, 3);
+    let [left, right] = run(&mut b.processor, &[], frames(64), [0.5, 0.25]);
+    assert!(left.iter().all(|&s| s == 1.5) && right.iter().all(|&s| s == 2.25));
+}
