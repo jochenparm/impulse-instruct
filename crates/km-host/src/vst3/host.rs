@@ -110,11 +110,12 @@ impl Handler {
     }
 
     /// Pass a value the host set on the controller to the processor with
-    /// the next block, as an edit of the plugin's would go.
-    pub fn to_audio(&self, id: u32, value: f64) {
-        if let Some(to_audio) = lock(&self.pending).to_audio.as_mut() {
-            let _ = to_audio.push((id, value));
-        }
+    /// the next block, as an edit of the plugin's would go; whether it went
+    /// (a full ring, or no processor, takes nothing).
+    pub fn to_audio(&self, id: u32, value: f64) -> bool {
+        let mut pending = lock(&self.pending);
+        let ring = pending.to_audio.as_mut();
+        ring.is_some_and(|ring| ring.push((id, value)).is_ok())
     }
 
     /// Wait until the audio thread has taken every value passed to it, at
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(rx.pop(), Ok((7, 0.25)));
         assert!(rx.pop().is_err());
         assert!(handler.wait_taken(Duration::ZERO));
-        handler.to_audio(9, 1.0);
+        assert!(handler.to_audio(9, 1.0));
         assert!(!handler.wait_taken(Duration::from_millis(5)));
         let taker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
@@ -346,6 +347,13 @@ mod tests {
         });
         assert!(handler.wait_taken(Duration::from_secs(5)));
         assert_eq!(taker.join().unwrap(), Ok((9, 1.0)));
+        // A full ring takes nothing more, and says so; so does no ring.
+        let full = ComWrapper::new(Handler::default());
+        let (tx, _rx) = rtrb::RingBuffer::new(2);
+        full.set_audio(Some(tx));
+        assert!(full.to_audio(1, 0.0) && full.to_audio(1, 0.5));
+        assert!(!full.to_audio(1, 1.0));
+        assert!(!ComWrapper::new(Handler::default()).to_audio(1, 1.0));
         handler.forget_restart(1);
         assert_eq!(handler.take_restart(), 8);
         assert_eq!(handler.take_restart(), 0);
