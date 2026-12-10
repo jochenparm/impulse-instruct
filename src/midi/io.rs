@@ -11,16 +11,16 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
-use super::monitor::{Dir, Tap};
+use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::router::{End, Key, PortInfo, RouterStatus, Table};
 use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
 use crate::conductor::{Handle, Shared};
-use crate::model::TrackId;
 use crate::model::routing::{Endpoint, Msg, Route};
-use crate::sequencer::render::EventKind;
+use crate::model::{Project, TrackId};
+use crate::sequencer::render::{EventKind, OutEvent};
 
 /// How often an unknown port name may trigger a new scan of the ports.
 const RESCAN: Duration = Duration::from_secs(1);
@@ -187,6 +187,8 @@ const TAPS: usize = 8192;
 struct Routing {
     /// Everything that comes in or goes out, for the monitor.
     taps: Producer<Tap>,
+    /// Notes for tracks' instruments, to the engine.
+    live: Option<Producer<OutEvent>>,
     table: Table,
     held: BTreeMap<Key, Held>,
     /// The ports our input port takes MIDI from.
@@ -198,14 +200,17 @@ struct Routing {
     /// What the table was made from.
     studio: Option<Arc<Studio>>,
     project: Vec<Route>,
+    /// The project's tracks, which routes can end at.
+    tracks: Vec<TrackId>,
     /// Ports came or went since the last scan.
     rescan: bool,
 }
 
 impl Routing {
-    fn new(taps: Producer<Tap>) -> Routing {
+    fn new(taps: Producer<Tap>, live: Option<Producer<OutEvent>>) -> Routing {
         Routing {
             taps,
+            live,
             table: Table::default(),
             held: BTreeMap::new(),
             subscribed: BTreeSet::new(),
@@ -213,6 +218,7 @@ impl Routing {
             ports: Vec::new(),
             studio: None,
             project: Vec::new(),
+            tracks: Vec::new(),
             rescan: true,
         }
     }
@@ -232,13 +238,15 @@ impl Routing {
     /// Follow changed routes or ports: end the notes of routes that moved
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
-    fn update(&mut self, client: &Client, shared: &Shared, project: &[Route]) {
+    fn update(&mut self, client: &Client, shared: &Shared, project: &Project) {
+        let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
+        let (project, tracks) = (&project.routes[..], tracks);
         let studio = shared.studio();
         let same_studio = self
             .studio
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &studio));
-        if !self.rescan && same_studio && self.project == project {
+        if !self.rescan && same_studio && self.project == project && self.tracks == tracks {
             return;
         }
         if std::mem::take(&mut self.rescan) {
@@ -247,7 +255,7 @@ impl Routing {
                 Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
             }
         }
-        let next = Table::compile(&studio.routes, project, &self.ports);
+        let next = Table::compile(&studio.routes, project, &self.ports, &tracks);
         let mut ends = Vec::new();
         self.table.retire(&next, &mut self.held, &mut ends);
         for (to, msg) in ends {
@@ -294,6 +302,7 @@ impl Routing {
         self.table = next;
         self.studio = Some(studio);
         self.project = project.to_vec();
+        self.tracks = tracks;
         shared.publish_routing(RouterStatus {
             client: Some(client.client()),
             ports: self.ports.clone(),
@@ -320,6 +329,10 @@ impl Routing {
     fn resolve(&self, endpoint: &Endpoint, sending: bool) -> Option<End> {
         match endpoint {
             Endpoint::Virtual { name } => Some(End::Virtual(name.clone())),
+            Endpoint::Track { track } if !sending && self.tracks.contains(track) => {
+                Some(End::Track(*track))
+            }
+            Endpoint::Track { .. } => None,
             Endpoint::Port { name } => {
                 let usable = self.ports.iter().filter(|p| match sending {
                     true => p.input,
@@ -337,6 +350,10 @@ impl Routing {
             End::Virtual(name) => self.virtuals.get(name).map(|&port| Addr {
                 client: client.client(),
                 port,
+            }),
+            End::Track(track) => Some(Addr {
+                client: TRACK_CLIENT,
+                port: track.0 as i32,
             }),
         }
     }
@@ -420,6 +437,31 @@ impl Routing {
                 }
                 None => return,
             },
+            End::Track(track) => {
+                let kind = match msg {
+                    Msg::NoteOn { key, velocity, .. } => EventKind::NoteOn {
+                        pitch: key,
+                        vel: velocity,
+                    },
+                    Msg::NoteOff { key, .. } => EventKind::NoteOff { pitch: key },
+                    // An instrument takes notes only.
+                    _ => return,
+                };
+                let note = OutEvent {
+                    frame: 0,
+                    track: *track,
+                    kind,
+                };
+                let sent = match self.live.as_mut().map(|live| live.push(note)) {
+                    Some(Ok(())) => Ok(()),
+                    _ => Err("live notes are not taken".to_string()),
+                };
+                let at = Addr {
+                    client: TRACK_CLIENT,
+                    port: track.0 as i32,
+                };
+                (sent, at)
+            }
         };
         self.tap(Instant::now(), Dir::Out, shown, msg);
         if let Err(e) = sent {
@@ -452,8 +494,9 @@ fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
 }
 
 /// Without a sequencer no route can run: show them all waiting.
-fn publish_offline(shared: &Shared, project: &[Route]) {
-    let table = Table::compile(&shared.studio().routes, project, &[]);
+fn publish_offline(shared: &Shared, project: &Project) {
+    let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
+    let table = Table::compile(&shared.studio().routes, &project.routes, &[], &tracks);
     shared.publish_routing(RouterStatus {
         routes: table.routes,
         ..RouterStatus::default()
@@ -473,7 +516,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     log::warn!("MIDI unavailable: {e}");
                     loop {
                         while events.pop().is_ok() {}
-                        publish_offline(&shared, &handle.view().session.project.routes);
+                        publish_offline(&shared, &handle.view().session.project);
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -488,7 +531,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let inbox = shared.take_midi_inbox();
             let (taps, drained) = rtrb::RingBuffer::new(TAPS);
             spawn_monitor(drained, shared.clone());
-            let mut routing = Routing::new(taps);
+            let mut routing = Routing::new(taps, shared.take_live_in());
             let mut output = Output {
                 out,
                 origin,
@@ -512,7 +555,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     output.scanned = None;
                 }
                 let view = handle.view();
-                routing.update(&output.out, &shared, &view.session.project.routes);
+                routing.update(&output.out, &shared, &view.session.project);
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
                     routing.request(&output.out, request, &mut output.sounding);
                 }

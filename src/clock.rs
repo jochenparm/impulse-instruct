@@ -106,6 +106,14 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             SAMPLE_RATE,
             &mut out,
         );
+        let mut live = false;
+        while let Ok(note) = ports.live.pop() {
+            out.add(note);
+            live = true;
+        }
+        if live {
+            out.sort();
+        }
         if was_playing && !state.playing {
             shared
                 .clock

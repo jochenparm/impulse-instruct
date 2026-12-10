@@ -75,7 +75,7 @@ fn a_route_follows_its_port_by_name_through_a_replug() {
         port("Synth:Synth In"),
         vec![Action::Transpose { semitones: 12 }],
     )];
-    let table = Table::compile(&up, &[], &[keystation(24), synth()]);
+    let table = Table::compile(&up, &[], &[keystation(24), synth()], &[]);
     assert!(table.routes[0].live, "{:?}", table.routes);
     assert_eq!(
         table.sources().into_iter().collect::<Vec<_>>(),
@@ -87,7 +87,7 @@ fn a_route_follows_its_port_by_name_through_a_replug() {
     assert_eq!(out, [(End::Port(addr(28, 0)), on(72))]);
 
     // Unplugged and back as another client: the held note ends first.
-    let replugged = Table::compile(&up, &[], &[keystation(32), synth()]);
+    let replugged = Table::compile(&up, &[], &[keystation(32), synth()], &[]);
     out.clear();
     table.retire(&replugged, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(72))]);
@@ -113,7 +113,7 @@ fn a_route_waits_for_missing_ports_while_its_virtual_port_stays() {
     off_route.enabled = false;
     let mut project = routes.to_vec();
     project.push(off_route);
-    let table = Table::compile(&[], &project, &[keystation(24), synth()]);
+    let table = Table::compile(&[], &project, &[keystation(24), synth()], &[]);
     let state = |id: u32| {
         let r = table.routes.iter().find(|r| r.id == RouteId(id)).unwrap();
         (r.live, r.missing.clone())
@@ -136,7 +136,7 @@ fn one_source_feeds_the_studio_routes_first_then_the_project_s() {
         vec![Action::Channel { channel: 1 }],
     )];
     let project = [route(0, port("Keystation"), virtual_port("Copy"), vec![])];
-    let table = Table::compile(&studio, &project, &[keystation(24), synth()]);
+    let table = Table::compile(&studio, &project, &[keystation(24), synth()], &[]);
     let mut out = Vec::new();
     let from = End::Port(addr(24, 0));
     table.deliver(&mut BTreeMap::new(), &from, on(64), &mut out);
@@ -158,7 +158,7 @@ fn one_source_feeds_the_studio_routes_first_then_the_project_s() {
 fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     let up = vec![route(0, virtual_port("Keys"), port("Synth"), vec![])];
     let ports = [synth()];
-    let table = Table::compile(&[], &up, &ports);
+    let table = Table::compile(&[], &up, &ports, &[]);
     let (mut held, mut out) = (BTreeMap::new(), Vec::new());
     let keys = End::Virtual("Keys".into());
     table.deliver(&mut held, &keys, on(48), &mut out);
@@ -168,7 +168,7 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
         when: Match::default(),
         then: vec![Action::Transpose { semitones: 7 }],
     }];
-    let next = Table::compile(&[], &transposed, &ports);
+    let next = Table::compile(&[], &transposed, &ports, &[]);
     out.clear();
     table.retire(&next, &mut held, &mut out);
     assert!(out.is_empty(), "the same ends keep their notes");
@@ -179,7 +179,7 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     next.deliver(&mut held, &keys, on(50), &mut out);
     let mut stopped = transposed.clone();
     stopped[0].enabled = false;
-    let last = Table::compile(&[], &stopped, &ports);
+    let last = Table::compile(&[], &stopped, &ports, &[]);
     out.clear();
     next.retire(&last, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(57))]);
@@ -226,4 +226,39 @@ fn the_studio_file_round_trips_renumbered_and_refuses_bad_routes() {
     std::fs::write(&file, "not json").unwrap();
     assert!(studio::load(&file).unwrap_err().contains("is not a studio"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_route_can_end_at_a_track_that_exists_but_not_start_at_one() {
+    use crate::model::TrackId;
+    let to_track = route(
+        0,
+        port("Keystation"),
+        Endpoint::Track { track: TrackId(3) },
+        vec![],
+    );
+    let ports = [keystation(24)];
+    let table = Table::compile(&[], std::slice::from_ref(&to_track), &ports, &[TrackId(3)]);
+    let mut out = Vec::new();
+    table.deliver(
+        &mut BTreeMap::new(),
+        &End::Port(addr(24, 0)),
+        on(60),
+        &mut out,
+    );
+    assert_eq!(out, [(End::Track(TrackId(3)), on(60))]);
+    let gone = Table::compile(&[], std::slice::from_ref(&to_track), &ports, &[]);
+    assert_eq!(
+        gone.routes[0].missing,
+        [Endpoint::Track { track: TrackId(3) }]
+    );
+
+    let from_track = route(
+        1,
+        Endpoint::Track { track: TrackId(3) },
+        port("Keystation"),
+        vec![],
+    );
+    let why = from_track.check().unwrap_err();
+    assert!(why.contains("cannot send MIDI into a route"), "{why}");
 }
