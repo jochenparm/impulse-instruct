@@ -44,6 +44,7 @@ enum Editor {
     Monitor,
     MixerRouting,
     MidiRouting,
+    Devices,
 }
 
 pub struct Shell {
@@ -60,6 +61,7 @@ pub struct Shell {
     mixer: mixer::Mixer,
     mixer_routing: mixer_routing::MixerRouting,
     midi_routing: routing::Routing,
+    devices: devices::Devices,
     roll: piano_roll::PianoRoll,
     producer: producer::ProducerPanel,
     editor: Editor,
@@ -89,6 +91,7 @@ impl Shell {
             mixer: Default::default(),
             mixer_routing: Default::default(),
             midi_routing: Default::default(),
+            devices: Default::default(),
             roll: Default::default(),
             producer: producer::ProducerPanel::new(agent),
             editor: Editor::Piano,
@@ -116,6 +119,15 @@ impl Shell {
             }
             ui.add_space(12.0);
             theme::screen_chip(ui, theme::VOID, |ui| {
+                if let Some(source) = view.tempo_source {
+                    let name = match source {
+                        crate::conductor::ClockSource::Midi => "MIDI",
+                        crate::conductor::ClockSource::Link => "Link",
+                    };
+                    ui.label(format!("{name} {:.1} BPM", view.effective_bpm));
+                    ui.separator();
+                    ui.label("Project");
+                }
                 let mut bpm = self.tempo_drag.unwrap_or(tempo.bpm);
                 let edit = ui.add(
                     egui::DragValue::new(&mut bpm)
@@ -278,7 +290,14 @@ impl eframe::App for Shell {
                     ui.selectable_value(&mut self.editor, Editor::Monitor, "MIDI monitor");
                     ui.selectable_value(&mut self.editor, Editor::MixerRouting, "Mixer routing");
                     ui.selectable_value(&mut self.editor, Editor::MidiRouting, "MIDI routing");
+                    ui.selectable_value(&mut self.editor, Editor::Devices, "Devices");
                 });
+                if self.editor == Editor::Devices {
+                    ScrollArea::vertical().id_salt("devices").show(ui, |ui| {
+                        self.devices.show(ui, &self.handle);
+                    });
+                    return;
+                }
                 if self.editor == Editor::MidiRouting {
                     ScrollArea::vertical()
                         .id_salt("midi_routing")
