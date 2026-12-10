@@ -934,3 +934,92 @@ fn sound_readiness_rejects_a_stale_control_bank_and_an_unstarted_plugin() {
         .publish_controls([(TrackId(0), controls)].into_iter());
     ready(0).unwrap();
 }
+
+/// Track 0's engine refuses the guard while its old control bank is still
+/// published. The drums on track 1 mark the next scan, so repeated requests
+/// for the old bank are observable without guessing when the leader woke up.
+fn preset_index_recovers_on(replacement: TrackId) {
+    let dir = home("index-retry");
+    let known = |plugin: &str| Arc::new(Parameters::new(plugin.into(), Vec::new()));
+    let old = known(SYNTH);
+    let drums = known("clap:drums");
+    let setup = Transaction {
+        author: Author::User,
+        label: "second synth".into(),
+        at: At::Now,
+        cmds: vec![Command::SetInstrument {
+            track: TrackId(2),
+            plugin: Some(SYNTH.into()),
+        }],
+    };
+    let session = apply_tx(rig(), &setup, 0).unwrap().session;
+    let conductor = spawn(session, Box::new(|_| true)).0;
+    let shared = conductor.shared();
+    shared.publish_controls([(TrackId(0), old.clone()), (TrackId(1), drums.clone())].into_iter());
+
+    let (observed, calls) = crossbeam_channel::bounded(1);
+    let stale = old.clone();
+    let engine = conductor.clone();
+    let outside = Outside {
+        presets: Arc::new(move |track, plugin| {
+            let bank = engine
+                .shared()
+                .controls(track, plugin)
+                .ok_or("wrong plugin")?;
+            observed
+                .send((track, plugin.to_owned()))
+                .map_err(|e| e.to_string())?;
+            if Arc::ptr_eq(&bank, &stale) {
+                return Err("instrument changed before preset discovery".into());
+            }
+            Ok(shipped())
+        }),
+        ..Outside::new(None, dir.clone()).without_provider()
+    };
+    let _agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::with(Vec::new()),
+        agent::models(true),
+        outside,
+    );
+    let next = || {
+        calls
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no preset discovery")
+    };
+    assert_eq!(next(), (TrackId(0), SYNTH.into()));
+    assert_eq!(next(), (TrackId(1), "clap:drums".into()));
+    let sounds = Sounds::at(&dir);
+    assert!(!sounds.indexed(SYNTH));
+
+    let mut banks = vec![(TrackId(1), drums), (replacement, known(SYNTH))];
+    if replacement != TrackId(0) {
+        banks.push((TrackId(0), old));
+    }
+    shared.publish_controls(banks.into_iter());
+    assert_eq!(next(), (replacement, SYNTH.into()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sounds.indexed(SYNTH) {
+        assert!(
+            Instant::now() < deadline,
+            "the fresh synth's presets were not indexed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sounds
+            .list()
+            .iter()
+            .any(|(_, sound)| sound.plugin == SYNTH && sound.name == "Sub One")
+    );
+}
+
+#[test]
+fn preset_index_retries_a_new_bank_on_the_same_track() {
+    preset_index_recovers_on(TrackId(0));
+}
+
+#[test]
+fn preset_index_failure_on_one_track_does_not_mask_a_second_instance() {
+    preset_index_recovers_on(TrackId(2));
+}
