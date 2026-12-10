@@ -97,6 +97,12 @@ pub enum Command {
         track: TrackId,
         role: Role,
     },
+    /// Give a track to a player agent by name, or to nobody.  An agent may
+    /// do this only with a track that has no owner or is its own.
+    SetOwner {
+        track: TrackId,
+        owner: Option<String>,
+    },
     /// Play the track's notes with a plugin, named by its key from the
     /// plugin list; no plugin removes the instrument.
     SetInstrument {
@@ -611,6 +617,16 @@ pub fn apply(
         Command::SetRole { track, role } => {
             writable_track(&project, author, *track)?;
             project = edit_track(project, *track, |t| Ok(Track { role: *role, ..t }))?;
+        }
+        Command::SetOwner { track, owner } => {
+            // The usual check does the work: locked tracks stay as they are,
+            // and an agent cannot take a track that belongs to another.
+            writable_track(&project, author, *track)?;
+            let owner = owner.as_ref().map(|name| name.trim().to_string());
+            if owner.as_ref().is_some_and(String::is_empty) {
+                return invalid("an owner needs a name");
+            }
+            project = edit_track(project, *track, |t| Ok(Track { owner, ..t }))?;
         }
         Command::SetInstrument { track, plugin } => {
             let current = writable_track(&project, author, *track)?
