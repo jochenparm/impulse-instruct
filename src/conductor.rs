@@ -120,8 +120,8 @@ pub enum Request {
     /// create anything else here, or if another project is open by now.
     TxExpecting(Transaction, Reply, Vec<Created>, u64),
     /// Reply: the label of the change undone, if any.
-    Undo(Option<Sender<Option<String>>>),
-    Redo(Option<Sender<Option<String>>>),
+    Undo(Option<Sender<Option<String>>>, Option<u64>),
+    Redo(Option<Sender<Option<String>>>, Option<u64>),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -460,9 +460,18 @@ pub struct ClockPorts {
 pub struct Handle {
     requests: Sender<Request>,
     shared: Arc<Shared>,
+    edit_epoch: Option<u64>,
 }
 
 impl Handle {
+    /// Bind edits and undo/redo to the project displayed by a caller.
+    pub fn in_epoch(&self, epoch: u64) -> Self {
+        Self {
+            edit_epoch: Some(epoch),
+            ..self.clone()
+        }
+    }
+
     /// Follow the source's measured tempo without editing the saved project.
     pub fn external_tempo(&self, source: ClockSource, bpm: Option<f64>) {
         let _ = self.requests.send(Request::ExternalTempo(source, bpm));
@@ -565,7 +574,9 @@ impl Handle {
     /// (for a bar-line transaction, on the bar line).
     pub fn submit(&self, tx: Transaction) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::Tx(tx, Some(reply), None, None));
+        let _ = self
+            .requests
+            .send(Request::Tx(tx, Some(reply), None, self.edit_epoch));
         outcome
     }
 
@@ -605,7 +616,9 @@ impl Handle {
 
     /// Send a transaction without waiting for its outcome.
     pub fn send(&self, tx: Transaction) {
-        let _ = self.requests.send(Request::Tx(tx, None, None, None));
+        let _ = self
+            .requests
+            .send(Request::Tx(tx, None, None, self.edit_epoch));
     }
 
     /// A one-command transaction by the user, applied now.
@@ -615,7 +628,7 @@ impl Handle {
 
     /// A native or generic knob may already have changed the live sound.
     pub(crate) fn user_edit(&self, label: &str, cmd: Command, gesture_start: Option<f64>) {
-        self.edit(None, label, cmd, gesture_start);
+        self.edit(self.edit_epoch, label, cmd, gesture_start);
     }
 
     /// [`user_edit`](Self::user_edit) of a knob turned in the project of
@@ -644,13 +657,17 @@ impl Handle {
 
     pub fn undo(&self) -> Receiver<Option<String>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::Undo(Some(reply)));
+        let _ = self
+            .requests
+            .send(Request::Undo(Some(reply), self.edit_epoch));
         outcome
     }
 
     pub fn redo(&self) -> Receiver<Option<String>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::Redo(Some(reply)));
+        let _ = self
+            .requests
+            .send(Request::Redo(Some(reply), self.edit_epoch));
         outcome
     }
 
@@ -743,6 +760,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     let handle = Handle {
         requests: requests_tx,
         shared: shared.clone(),
+        edit_epoch: None,
     };
     let mut conductor = Conductor {
         tempo_source: None,
@@ -852,7 +870,14 @@ impl Conductor {
                     self.schedule(tx, Some(reply), None, Some(expect));
                 }
             }
-            Request::Undo(reply) => {
+            Request::Undo(reply, epoch) | Request::Redo(reply, epoch)
+                if epoch.is_some_and(|epoch| epoch != self.epoch()) =>
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(None);
+                }
+            }
+            Request::Undo(reply, _) => {
                 let current = self.session.project.clone();
                 let label = self.history.undo(current).map(|entry| {
                     self.restore(entry.state, format!("undo {}", entry.label));
@@ -862,7 +887,7 @@ impl Conductor {
                     let _ = reply.send(label);
                 }
             }
-            Request::Redo(reply) => {
+            Request::Redo(reply, _) => {
                 let current = self.session.project.clone();
                 let label = self.history.redo(current).map(|entry| {
                     self.restore(entry.state, format!("redo {}", entry.label));
