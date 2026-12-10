@@ -57,13 +57,14 @@ The repository is a Cargo workspace.
 | `src/command/` | The command set, transactions and their pure `apply`; text for agents (`digest.rs`) |
 | `src/conductor.rs` | The thread that owns the session: transactions, bar-line landing, undo, log |
 | `src/sequencer/render.rs` | Playback snapshots and the sample-accurate, allocation-free block renderer |
-| `src/engine/mod.rs` | The audio engine: the sound card's callback renders note events, runs each track's plugin chain through shared memory and mixes them through the safety limiter |
-| `src/engine/supervisor.rs` | One helper process per track instrument: starts, watches, stops and reloads them; plugin windows, parameters and states |
+| `src/engine/mod.rs` | The audio engine: the sound card's callback renders note events, runs every plugin chain through shared memory (tracks, then buses, then the master) and mixes them through the safety limiter |
+| `src/engine/mix.rs` | The mix plan: chains, faders, sends, buses, the master and the delay lines that keep every path in time |
+| `src/engine/supervisor.rs` | One helper process per plugin, instrument or insert: starts, watches, stops and reloads them; plugin windows, parameters and states |
 | `src/engine/registry.rs` | The plugins on this machine: found, scanned by `km-host scan`, cached in `~/.kapellmeister/plugins.json` |
 | `src/engine/device.rs` | The output device, its settings (`~/.kapellmeister/settings.json`) and the audio thread's core |
 | `src/clock.rs` | Renders blocks ahead of real time for the MIDI output when no audio device plays |
 | `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`) and where the helper binary is |
-| `src/ui/` | The window (`mod.rs`), grayscale theme, widgets, window icon |
+| `src/ui/` | The window (`mod.rs`), grayscale theme, widgets, window icon, the mixer's routing panel (`mixer_routing.rs`) |
 | `src/api/` | HTTP API (axum): commands (`cmd.rs`), the plugin engine (`engine.rs`); `guard.rs` decides who may call it |
 | `src/llm/` | Cloud model backend and accounting, reply repair, strict tool schemas, style briefs, speech |
 | `src/config.rs`, `src/secrets.rs` | `config.json` (providers, models, speech); API keys from the environment or `.env` |

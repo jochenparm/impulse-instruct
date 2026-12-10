@@ -35,15 +35,18 @@ Linux only.
 | `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
 | `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
 | `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. |
-| `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table. |
-| `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then each track's plugin chain in its helper through shared memory, one chain after another on the callback's core against one deadline, summed into the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
-| `src/engine/supervisor.rs` | One `km-host` per track instrument: starts them, sends the engine a new `MixPlan` (`mix_plan` is pure), stops a helper that dies or stays late 500 ms, captures plugin states (kept per track and plugin, so reload and undo keep the sound); editors, parameters, states. |
+| `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table; clip automation as `Param` events, one per parameter and frame. |
+| `src/model/mixer.rs`, `src/command/mixer.rs` | Inserts (at most 7 per strip), buses, post-fader sends, the master, clip automation (straight lines between points), and their commands. |
+| `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then every chain in its helpers through shared memory, one after another on the callback's core against one deadline: each track (instrument, inserts, fader, sends), each bus, the master's inserts and gain, then the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
+| `src/engine/mix.rs` | What the callback mixes: `MixPlan` (tracks, buses, master, latency), a chain's stages, delay lines for compensation (`adopt` keeps them across plans), and `ChainPlan::run` for one block. |
+| `src/engine/supervisor.rs` | One `km-host` per plugin, keyed by `SlotKey` (a track's instrument or an insert), on its strip's chain (one shared-memory block per strip, a fixed stage per plugin). Sends the engine a new `MixPlan` (`mix_plan` is pure: order, bypass, delay compensation); stops a helper that dies or stays late 500 ms and gives its strip a new chain; keeps plugin states per slot, so reload and undo keep the sound; editors, parameters, states. |
 | `src/engine/registry.rs` | Plugins on this machine, keyed `<format>:<id>`: found in the usual folders, described by `km-host scan`, cached in `~/.kapellmeister/plugins.json`, blocked when a scan fails until the file changes. |
 | `src/engine/device.rs` | cpal output at the device's rate; `--audio-device`/`--frames`/`--no-audio` and `settings.json`; the core the callback and helpers share. |
 | `src/clock.rs` | Without an audio device: renders blocks 20 ms ahead of real time for the MIDI output. |
 | `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`); the helper binary (`$KM_HOST`, else beside the app). |
 | `src/midi/alsa_out.rs`, `src/midi/io.rs` | MIDI out per track: one ALSA sequencer client, queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. Not mounted in the window yet. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
@@ -121,10 +124,10 @@ POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/plugins                plugins on this machine: key, name, format, instrument
 POST /api/plugins/rescan
-GET  /api/engine                 audio device; each track's instrument (state, late, editor)
-POST /api/engine/editor          {"track": 0, "open": true}
-POST /api/engine/reload          {"track": 0}   restart a crashed instrument with its last state
-GET  /api/engine/params?track=0  the instrument's parameters
+GET  /api/engine                 audio device; every plugin: slot, strip, state, late, editor, latency
+POST /api/engine/editor          {"track": 0, "open": true}   or {"insert": 5, "open": true}
+POST /api/engine/reload          {"track": 0}   restart a crashed plugin with its last state
+GET  /api/engine/params?track=0  a plugin's parameters (?insert=5 for an insert)
 GET  /api/audio/devices          output devices: id, name
 ```
 
@@ -133,6 +136,5 @@ plugin key included).
 
 ## Not yet built
 
-- Effects, buses, sends and mixer controls: one instrument per track, at unity gain.
 - Plugin parameters set from the app, and plugin state in project files.
 - Editors (piano roll, step grid, scenes, timeline), the mixer, players and the jam, MCP.
