@@ -225,6 +225,7 @@ fn midi_thru_injects_into_routes_and_panic_ends_what_they_hold() {
     let arrive = MidiRequest::Arrive {
         from: keys,
         msgs: vec![note(60)],
+        at: None,
     };
     shared.midi(arrive).unwrap();
     assert_eq!(next_note(&seq), (2, 61, 99));
@@ -320,4 +321,102 @@ fn midi_thru_plays_a_port_into_a_track() {
         .iter()
         .any(|r| r.dir == Dir::Out && (r.client, r.port) == (TRACK_CLIENT, 0));
     assert!(to_track, "{records:?}");
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_thru_records_notes_on_the_ticks_they_were_played() {
+    use crate::conductor::Anchor;
+    use crate::midi::io::MidiRequest;
+    use crate::model::TrackId;
+    use crate::model::routing::Msg;
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared().clone();
+    let submit = |cmds: Vec<Command>| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "record".into(),
+            at: At::Now,
+            cmds,
+        };
+        let done = handle.submit(tx).recv_timeout(Duration::from_secs(2));
+        done.unwrap().unwrap();
+    };
+    let keys = Endpoint::Virtual {
+        name: "km record keys".into(),
+    };
+    submit(vec![
+        Command::AddTrack {
+            name: "Lead".into(),
+            role: None,
+        },
+        Command::AddRoute {
+            from: keys.clone(),
+            to: Endpoint::Track { track: TrackId(0) },
+            rules: None,
+        },
+        Command::Record {
+            track: Some(TrackId(0)),
+        },
+    ]);
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(&shared, "live route", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+
+    // No engine here: the song is anchored by hand, bar 1 heard from t0.
+    let t0 = Instant::now() + Duration::from_millis(100);
+    shared.clock.set_anchor(Anchor {
+        at: t0,
+        tick: 0.0,
+        rate: 1_920.0,
+    });
+    submit(vec![Command::Play]);
+    std::thread::sleep(Duration::from_millis(50));
+    let play = |msg: Msg, ms: u64| MidiRequest::Arrive {
+        from: keys.clone(),
+        msgs: vec![msg],
+        at: Some(t0 + Duration::from_millis(ms)),
+    };
+    let (on, off) = (
+        |key| Msg::NoteOn {
+            channel: 0,
+            key,
+            velocity: 100,
+        },
+        |key| Msg::NoteOff {
+            channel: 0,
+            key,
+            velocity: 0,
+        },
+    );
+    for (msg, ms) in [
+        (on(60), 500),
+        (off(60), 750),
+        (on(64), 1_000),
+        (off(64), 1_125),
+    ] {
+        shared.midi(play(msg, ms)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    submit(vec![Command::Stop]);
+
+    let until = Instant::now() + Duration::from_secs(2);
+    let clip = loop {
+        let view = handle.view();
+        let track = view.session.project.track(TrackId(0)).unwrap();
+        if let Some(clip) = track.clips.iter().find(|c| c.name == "Take 1") {
+            break clip.clone();
+        }
+        assert!(Instant::now() < until, "no take");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let notes: Vec<(u32, u32, u8, u8)> = clip
+        .notes
+        .iter()
+        .map(|n| (n.start, n.len, n.pitch, n.vel))
+        .collect();
+    assert_eq!(notes, [(960, 480, 60, 100), (1_920, 240, 64, 100)]);
+    assert_eq!(clip.len, 3_840, "one bar");
 }
