@@ -624,6 +624,7 @@ impl Lv2Backend {
         let frames = max_frames.max(1) as usize;
         let audio = Audio {
             instance,
+            sample_rate: rate,
             seq_in: p.atom_in.iter().map(sequence).collect(),
             seq_out: p.atom_out.iter().map(sequence).collect(),
             outs: vec![0.0; p.audio_out * frames],
