@@ -513,6 +513,7 @@ pub fn spawn_with(
         outside,
         seen: BTreeMap::new(),
         asked: BTreeSet::new(),
+        indexed: BTreeSet::new(),
         moved_rev: 0,
         scanned: Instant::now(),
         status: handle.status.clone(),
@@ -542,6 +543,8 @@ struct Leader {
     seen: BTreeMap<String, u64>,
     /// Plugins a profile was asked for in this session, written or not.
     asked: BTreeSet<String>,
+    /// Plugins whose presets were asked for in this session.
+    indexed: BTreeSet<String>,
     /// The revision up to which the user's parameter moves were noted.
     moved_rev: u64,
     scanned: Instant,
@@ -654,6 +657,7 @@ impl Leader {
             }
         }
         self.moved_rev = view.session.project.rev;
+        self.index_presets(&view.session.project);
 
         let running = jam::plugins_of(&view.session.project, None, self.conductor.shared());
         let unknown = running.into_iter().find_map(|(plugin, bank)| {
@@ -688,6 +692,41 @@ impl Leader {
                 ),
                 Err(why) => format!("Could not learn {name}: {why}."),
             })])
+        });
+    }
+
+    /// The presets a running instrument ships with join the sound library,
+    /// the first time the plugin is seen here.
+    fn index_presets(&mut self, project: &crate::model::Project) {
+        let library = sounds::Sounds::at(&self.outside.home);
+        let shared = self.conductor.shared();
+        let unlisted = project.tracks.iter().find_map(|track| {
+            let plugin = &track.instrument.as_ref()?.plugin;
+            let new = !self.indexed.contains(plugin) && !library.indexed(plugin);
+            let runs = new && shared.controls(track.id, plugin).is_some();
+            runs.then(|| (track.id, plugin.clone()))
+        });
+        let Some((track, plugin)) = unlisted.filter(|_| self.turns < MAX_TURNS) else {
+            return;
+        };
+        self.indexed.insert(plugin.clone());
+        let name = self
+            .registry
+            .get(&plugin)
+            .map_or_else(|| plugin.clone(), |entry| entry.desc.name.clone());
+        let presets = self.outside.presets.clone();
+        self.start(move || {
+            let listed = presets(track)
+                .and_then(|presets| Ok((library.index(&plugin, &presets)?, presets.len())));
+            Finished::Note(match listed {
+                Ok((true, count)) => vec![note(format!(
+                    "Found {count} presets of {name}: find_sounds lists them."
+                ))],
+                Ok((false, _)) => Vec::new(),
+                Err(why) => vec![note(format!(
+                    "Could not list the presets of {name}: {why}."
+                ))],
+            })
         });
     }
 
