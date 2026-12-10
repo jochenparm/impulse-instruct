@@ -15,8 +15,9 @@ use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::digest::summarize;
 use crate::command::{Author, Command, Created, Refusal, Session, apply};
 use crate::engine::params::Parameters;
+use crate::engine::supervisor::{ListenPoint, Listened};
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
-use crate::model::{SceneId, Track, TrackId};
+use crate::model::{BusId, SceneId, Track, TrackId};
 
 /// Commands an agent is never offered: only the user may lock and unlock.
 const USER_ONLY: [&str; 2] = ["lock", "unlock"];
@@ -39,6 +40,31 @@ const PLAYER_COMMANDS: [&str; 12] = [
 /// The tools only the Producer has, which change who plays rather than the
 /// project.
 const BAND_TOOLS: [&str; 3] = ["hire_player", "dismiss_player", "plan_section"];
+/// The listen tool: which point is meant, then what was heard there.
+fn listen(stage: &Stage, world: &World<'_>, args: &Map<String, Value>) -> Result<String, String> {
+    let project = &stage.session.project;
+    let id = |key: &str| args.get(key).and_then(Value::as_u64).map(|n| n as u32);
+    let (at, name) = match (id("track").map(TrackId), id("bus").map(BusId)) {
+        (Some(_), Some(_)) => return Err("give a track or a bus, not both".into()),
+        (Some(id), None) => {
+            let track = project
+                .track(id)
+                .ok_or_else(|| format!("there is no {id}"))?;
+            (ListenPoint::Track(id), format!("{id} \"{}\"", track.name))
+        }
+        (None, Some(id)) => {
+            let bus = project.bus(id).ok_or_else(|| format!("there is no {id}"))?;
+            (ListenPoint::Bus(id), format!("{id} \"{}\"", bus.name))
+        }
+        (None, None) => (ListenPoint::Master, "The master".to_string()),
+    };
+    let seconds = args.get("seconds").and_then(Value::as_f64).unwrap_or(4.0);
+    let heard = (world.listen)(at, seconds.clamp(1.0, 8.0) as f32)?;
+    let tempo = &project.tempo;
+    let bar_seconds = 60.0 / tempo.bpm * f64::from(tempo.num) * 4.0 / f64::from(tempo.den);
+    Ok(super::listen::report(&name, &heard, bar_seconds as f32))
+}
+
 /// A player's one-call tool for its part of the next section.
 const WRITE_PART: &str = "write_part";
 /// How a player's copy of the project marks the tracks it may not write.
@@ -62,6 +88,8 @@ pub struct World<'a> {
     pub params: &'a dyn Fn(TrackId, &str) -> Option<Arc<Parameters>>,
     /// The players in the band right now, by name.
     pub players: &'a [String],
+    /// The last seconds that sounded at a point of the mix.
+    pub listen: &'a dyn Fn(ListenPoint, f32) -> Result<Listened, String>,
 }
 
 /// Whose turn a stage belongs to: it decides which tools exist and which
@@ -176,6 +204,21 @@ fn read_tools() -> Vec<ToolDef> {
             "One track with every note of its clips.",
             json!({ "track": track }),
             &["track"],
+        ),
+        read_tool(
+            "listen",
+            "What a track, a bus or the whole mix sounds like right now, measured over the last \
+             seconds: level, balance across frequency bands, stereo, notes, rhythm. Use it when \
+             the request is about sound or balance. You hear what plays now, not this turn's \
+             changes: those sound once the turn is over. Give a track or a bus; null for both \
+             is the master.",
+            json!({
+                "track": { "type": ["integer", "null"], "minimum": 0, "description": "Track id." },
+                "bus": { "type": ["integer", "null"], "minimum": 0, "description": "Bus id." },
+                "seconds": { "type": "number", "minimum": 1, "maximum": 8,
+                             "description": "How far back to listen; 4 suits most questions." },
+            }),
+            &["track", "bus", "seconds"],
         ),
         read_tool(
             "list_plugins",
@@ -316,6 +359,7 @@ fn read(
             Some(_) => Ok(summarize(project, perf, Some(id))),
             None => Err(format!("there is no {id}")),
         }),
+        "listen" => listen(stage, world, args),
         "list_plugins" => Ok(listing(
             world
                 .plugins
