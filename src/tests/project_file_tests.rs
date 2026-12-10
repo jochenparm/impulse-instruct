@@ -79,6 +79,52 @@ fn what_the_commands_make_passes_the_check() {
     assert_eq!(ids, (9, 6, 8), "the ids the cases below rely on");
 }
 
+fn edit_and_reopen(session: Session, cmds: Vec<Command>) -> Project {
+    let tx = Transaction {
+        author: Author::User,
+        label: "Edit before saving".into(),
+        at: At::Now,
+        cmds,
+    };
+    let project = apply_tx(session, &tx, 0).unwrap().session.project;
+    let reopened: Project = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+    check(&reopened).unwrap();
+    reopened
+}
+
+#[test]
+fn a_shortened_clip_reopens_with_its_automation_ramp() {
+    let session = full();
+    let clip = &session.project.tracks[0].clips[0];
+    let lane = clip.automation[0].clone();
+    let shorten = Command::SetClipLength {
+        clip: clip.id,
+        len: 480,
+    };
+    let reopened = edit_and_reopen(session, vec![shorten]);
+    let clip = &reopened.tracks[0].clips[0];
+    assert_eq!(clip.len, 480);
+    assert_eq!(clip.automation, [lane]);
+}
+
+#[test]
+fn a_clip_reopens_after_removing_an_automated_insert() {
+    let session = full();
+    let track = &session.project.tracks[0];
+    let insert = track.inserts[0].id;
+    let clip = &track.clips[0];
+    let mut lane = clip.automation[0].clone();
+    lane.target.insert = Some(insert);
+    let automate = Command::SetAutomation {
+        clip: clip.id,
+        target: lane.target,
+        points: lane.points.clone(),
+    };
+    let reopened = edit_and_reopen(session, vec![automate, Command::RemoveInsert { insert }]);
+    assert!(reopened.insert(insert).is_none());
+    assert!(reopened.tracks[0].clips[0].automation.contains(&lane));
+}
+
 #[test]
 fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
     let clip = "/tracks/0/clips/0";
@@ -144,13 +190,18 @@ fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
             "automates insert 4",
         ),
         (
+            format!("{clip}/automation/0/target/insert"),
+            json!(9),
+            "automates insert 9",
+        ),
+        (
             format!("{clip}/automation/0/points/1/tick"),
             json!(0),
             "must rise",
         ),
         (
             format!("{clip}/automation/0/points/1/tick"),
-            json!(3840),
+            json!(crate::command::MAX_CLIP_TICKS),
             "must rise",
         ),
         // Ranges of the mixer and of MIDI.
