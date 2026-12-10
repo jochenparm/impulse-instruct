@@ -47,3 +47,16 @@
         lv2:maximum 2 ;
         lv2:portProperty lv2:integer
     ] .
+
+@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<urn:kapellmeister:test-sine:quiet>
+    a pset:Preset ;
+    lv2:appliesTo <urn:kapellmeister:test-sine> ;
+    rdfs:label "Quiet" ;
+    pset:bank <urn:kapellmeister:test-sine:factory> ;
+    lv2:port [ lv2:symbol "gain" ; pset:value 0.25 ] ,
+             [ lv2:symbol "octave" ; pset:value 0.0 ] .
+
+<urn:kapellmeister:test-sine:factory> a pset:Bank ; rdfs:label "Factory" .
