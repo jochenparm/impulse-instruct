@@ -2,6 +2,7 @@
 //! takes a file path (export and import are for the window).
 
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router, routing::get, routing::post};
@@ -38,6 +39,13 @@ struct NewBody {
 /// The projects and what is open: the same for HTTP and MCP.  Blocking.
 pub(super) fn listing(projects: &Projects) -> Result<Value, String> {
     Ok(json!({ "current": projects.status(), "projects": projects.list()? }))
+}
+
+/// The handle for a change asked for while the project of `conductor`'s
+/// epoch is open: it does nothing once another one is.
+pub(super) fn scoped(projects: &Option<Projects>, conductor: &Handle) -> Option<Projects> {
+    let epoch = conductor.view().epoch();
+    projects.as_ref().map(|p| p.in_epoch(epoch))
 }
 
 /// Run `work` on a blocking thread against the handle.
@@ -88,7 +96,12 @@ async fn get_projects(Extension(projects): Shared) -> Response {
     run(projects, |p| listing(&p)).await
 }
 
-async fn post_save(Extension(projects): Shared, body: Bytes) -> Response {
+async fn post_save(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    let projects = scoped(&projects, &conductor);
     let body: SaveBody = match parse(&body, true) {
         Ok(body) => body,
         Err(why) => return bad_request(why),
@@ -103,7 +116,12 @@ async fn post_save(Extension(projects): Shared, body: Bytes) -> Response {
     .await
 }
 
-async fn post_open(Extension(projects): Shared, body: Bytes) -> Response {
+async fn post_open(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    let projects = scoped(&projects, &conductor);
     let body: OpenBody = match parse(&body, false) {
         Ok(body) => body,
         Err(why) => return bad_request(why),
@@ -115,7 +133,12 @@ async fn post_open(Extension(projects): Shared, body: Bytes) -> Response {
     .await
 }
 
-async fn post_new(Extension(projects): Shared, body: Bytes) -> Response {
+async fn post_new(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    let projects = scoped(&projects, &conductor);
     let body: NewBody = match parse(&body, true) {
         Ok(body) => body,
         Err(why) => return bad_request(why),
