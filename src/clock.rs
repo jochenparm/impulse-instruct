@@ -1,0 +1,120 @@
+//! The clock: renders blocks against real time and hands their note events
+//! on, each stamped with the moment it should sound.
+//!
+//! Blocks are rendered [`LOOKAHEAD`] ahead of real time, which is the slack
+//! the MIDI output gets to schedule them on the kernel's queue.  Snapshots
+//! arrive from the conductor through a ring and go back through another once
+//! replaced, so this loop never frees one.
+
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rtrb::Producer;
+
+use crate::conductor::{ClockMsg, ClockPorts, Shared};
+use crate::model::TrackId;
+use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
+
+pub const SAMPLE_RATE: f64 = 48_000.0;
+pub const BLOCK: u32 = 128;
+/// How far ahead of real time blocks are rendered.
+pub const LOOKAHEAD: Duration = Duration::from_millis(20);
+/// Note events one block can produce at most.
+const EVENTS: usize = 1024;
+
+/// A note event and the moment it should sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed {
+    pub due: Instant,
+    pub track: TrackId,
+    pub kind: EventKind,
+}
+
+/// The real-time instant of sample `sample` when sample 0 sounds at `origin`.
+pub fn due(origin: Instant, sample: u64, sample_rate: f64) -> Instant {
+    origin + Duration::from_secs_f64(sample as f64 / sample_rate)
+}
+
+/// Run the clock on its own thread.  Events go to `events`; when that ring
+/// is full they are dropped.
+pub fn spawn(ports: ClockPorts, shared: Arc<Shared>, events: Producer<Timed>) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("clock".into())
+        .spawn(move || run(ports, &shared, events))
+        .expect("failed to spawn the clock thread")
+}
+
+fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
+    let mut cur: Option<Box<PlaybackSnapshot>> = None;
+    let mut next: Option<Box<PlaybackSnapshot>> = None;
+    // Snapshots the full retire ring did not take yet.
+    let mut parked: Vec<Box<PlaybackSnapshot>> = Vec::new();
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(EVENTS);
+    let mut origin = Instant::now();
+    loop {
+        while let Ok(msg) = ports.from_conductor.pop() {
+            match msg {
+                ClockMsg::Snapshot(snap) => {
+                    if cur.is_none() {
+                        cur = Some(snap);
+                    } else if let Some(old) = next.replace(snap) {
+                        parked.push(old);
+                    }
+                }
+                ClockMsg::Play { from_tick } => {
+                    state.play_from(from_tick);
+                    origin = Instant::now() + LOOKAHEAD;
+                }
+                ClockMsg::Stop => state.stop(),
+            }
+        }
+        while let Some(old) = parked.pop() {
+            if let Err(rtrb::PushError::Full(old)) = ports.retire.push(old) {
+                parked.push(old);
+                break;
+            }
+        }
+        let Some(snap) = cur.as_deref() else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        if state.playing {
+            // Render each block LOOKAHEAD before it is due.
+            let wake = due(origin, state.sample(), SAMPLE_RATE) - LOOKAHEAD;
+            let now = Instant::now();
+            if now < wake {
+                std::thread::sleep((wake - now).min(Duration::from_millis(2)));
+                continue;
+            }
+        }
+        let start = state.sample();
+        let switched = render_block(
+            snap,
+            next.as_deref(),
+            &mut state,
+            BLOCK,
+            SAMPLE_RATE,
+            &mut out,
+        );
+        for e in out.as_slice() {
+            let timed = Timed {
+                due: due(origin, start + u64::from(e.frame), SAMPLE_RATE),
+                track: e.track,
+                kind: e.kind,
+            };
+            let _ = events.push(timed);
+        }
+        if switched.is_some()
+            && let Some(new) = next.take()
+            && let Some(old) = cur.replace(new)
+        {
+            parked.push(old);
+        }
+        shared.clock.set(state.playing, state.tick());
+        if !state.playing {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}

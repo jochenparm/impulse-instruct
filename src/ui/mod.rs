@@ -1,7 +1,7 @@
 //! The main window.  The layout is a DAW's: transport bar on top, track list
 //! on the left, arrangement in the middle, mixer below, and a side panel with
-//! the agents and the console.  In this release the panes are empty and
-//! nothing sounds.
+//! the agents and the console.  Changes go to the conductor as the user's
+//! transactions; what is shown comes from its published view.
 
 pub mod icon;
 pub mod theme;
@@ -11,52 +11,60 @@ use std::time::Duration;
 
 use egui::{CentralPanel, Frame, Margin, Panel, RichText, ScrollArea};
 
+use crate::command::Command;
+use crate::command::digest::position;
+use crate::conductor::Handle;
 use crate::console;
 
 /// How often the window looks for new console lines while idle.
 const CONSOLE_POLL: Duration = Duration::from_millis(250);
+/// How often the position display updates while playing.
+const PLAYING_FRAME: Duration = Duration::from_millis(33);
 
 pub struct Shell {
     /// Where the HTTP API listens; `None` when it is off.
     api: Option<String>,
-    playing: bool,
-    bpm: f32,
+    handle: Handle,
     /// Console lines seen at the last repaint.
     console_seen: u64,
 }
 
 impl Shell {
-    pub fn new(cc: &eframe::CreationContext<'_>, api: Option<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, api: Option<String>, handle: Handle) -> Self {
         theme::apply(&cc.egui_ctx);
         Self {
             api,
-            playing: false,
-            bpm: 120.0,
+            handle,
             console_seen: 0,
         }
     }
 
     fn transport(&mut self, ui: &mut egui::Ui) {
+        let view = self.handle.view();
+        let tempo = view.session.project.tempo;
+        let playing = view.session.perf.playing;
+        let (_, tick) = self.handle.clock();
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("KAPELLMEISTER").strong().color(theme::CHALK));
             ui.add_space(16.0);
-            let mut play = self.playing;
+            let mut play = playing;
             if widgets::button_emboss(ui, "PLAY", &mut play) {
-                self.playing = true;
+                self.handle.user("Play", Command::Play);
             }
-            let mut stop = !self.playing;
+            let mut stop = !playing;
             if widgets::button_emboss(ui, "STOP", &mut stop) {
-                self.playing = false;
+                self.handle.user("Stop", Command::Stop);
             }
             ui.add_space(12.0);
             theme::screen_chip(ui, theme::VOID, |ui| {
-                ui.label(RichText::new(format!("{:.1} BPM", self.bpm)).color(theme::HAZE));
+                ui.label(RichText::new(format!("{:.1} BPM", tempo.bpm)).color(theme::HAZE));
             });
             theme::screen_chip(ui, theme::VOID, |ui| {
-                ui.label(RichText::new("4/4").color(theme::HAZE));
+                ui.label(RichText::new(format!("{}/{}", tempo.num, tempo.den)).color(theme::HAZE));
             });
             theme::screen_chip(ui, theme::VOID, |ui| {
-                ui.label(RichText::new("1.1.1").color(theme::HAZE));
+                let at = position(tick.max(0.0) as u64, tempo.bar_ticks());
+                ui.label(RichText::new(at).color(theme::HAZE));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let api = match &self.api {
@@ -108,6 +116,22 @@ fn empty_pane(ui: &mut egui::Ui, title: &str, note: &str) {
     ui.label(RichText::new(note).color(theme::ASH));
 }
 
+impl Shell {
+    /// Ctrl+Z undoes, Ctrl+Shift+Z redoes.
+    fn shortcuts(&self, ctx: &egui::Context) {
+        let (undo, redo) = ctx.input(|i| {
+            let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
+            (z && !i.modifiers.shift, z && i.modifiers.shift)
+        });
+        if undo {
+            drop(self.handle.undo());
+        }
+        if redo {
+            drop(self.handle.redo());
+        }
+    }
+}
+
 impl eframe::App for Shell {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let seen = console::pushed();
@@ -115,7 +139,10 @@ impl eframe::App for Shell {
             self.console_seen = seen;
             root.ctx().request_repaint();
         }
-        root.ctx().request_repaint_after(CONSOLE_POLL);
+        let (playing, _) = self.handle.clock();
+        root.ctx()
+            .request_repaint_after(if playing { PLAYING_FRAME } else { CONSOLE_POLL });
+        self.shortcuts(root.ctx());
 
         let bar = Frame::NONE
             .fill(theme::VOID)

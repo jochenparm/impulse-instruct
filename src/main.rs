@@ -4,10 +4,14 @@
 // Usage: kapellmeister [OPTIONS]  (see `--help`)
 //
 // Threads:
-//   main  eframe: the window
-//   http  tokio runtime for the HTTP API (off with --no-api)
+//   main       eframe: the window
+//   conductor  owns the session; applies every author's transactions
+//   clock      renders note events ahead of real time
+//   midi-out   schedules them on the ALSA sequencer
+//   http       tokio runtime for the HTTP API (off with --no-api)
 
-use kapellmeister::{api, banner, console, ui};
+use kapellmeister::command::Session;
+use kapellmeister::{api, banner, clock, conductor, console, midi, ui};
 
 /// Default HTTP API port.  Override with `--port <N>`.
 const DEFAULT_API_PORT: u16 = 8765;
@@ -146,8 +150,14 @@ fn run(args: Args) -> anyhow::Result<()> {
     banner::print_banner();
     log::info!("Kapellmeister {}", env!("CARGO_PKG_VERSION"));
 
+    let (handle, clock_ports, _conductor) = conductor::spawn(Session::default());
+    let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
+    clock::spawn(clock_ports, handle.shared().clone(), to_midi);
+    midi::io::spawn(from_clock, handle.clone());
+
     let api_addr = api_guard.map(|guard| {
         let port = args.port;
+        let handle = handle.clone();
         std::thread::Builder::new()
             .name("http".into())
             .spawn(move || {
@@ -157,7 +167,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(async move {
-                    if let Err(e) = api::run_server(api_host, port, guard).await {
+                    if let Err(e) = api::run_server(api_host, port, guard, handle).await {
                         log::error!("HTTP server error: {e}");
                     }
                 });
@@ -179,7 +189,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     eframe::run_native(
         "Kapellmeister",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, api_addr)))),
+        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, api_addr, handle)))),
     )
     .map_err(|e| anyhow::anyhow!("UI error: {e}"))?;
     log::info!("window closed");
