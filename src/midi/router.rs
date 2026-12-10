@@ -233,13 +233,21 @@ impl Table {
     /// Going from this table to `next`: end every note a route holds whose
     /// ends changed, or which stopped running, where its note-ons went.
     /// (Its note-offs would no longer arrive, or would go elsewhere.)
-    pub fn retire(&self, next: &Table, held: &mut BTreeMap<Key, Held>, out: &mut Vec<(End, Msg)>) {
+    /// On a project switch only studio routes between ports retain their notes.
+    pub fn retire(
+        &self,
+        next: &Table,
+        project_changed: bool,
+        held: &mut BTreeMap<Key, Held>,
+        out: &mut Vec<(End, Msg)>,
+    ) {
         for (key, live) in &self.live {
             let same_ends = next
                 .live
                 .get(key)
                 .is_some_and(|n| n.from == live.from && n.to == live.to);
-            if same_ends {
+            let project_note = matches!(key, Key::Project(_)) || matches!(live.to, End::Track(_));
+            if same_ends && !(project_changed && project_note) {
                 continue;
             }
             if let Some(mut notes) = held.remove(key) {
