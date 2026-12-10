@@ -303,7 +303,11 @@ fn number(node: Option<Node>) -> Option<f64> {
         .or_else(|| node.as_bool().map(|b| f64::from(u8::from(b))))
 }
 
-pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
+/// A world holding only the bundle at `path`.  Only this bundle is loaded,
+/// not the whole LV2 path: a plugin's own data says all a host must know,
+/// and scanning every installed bundle would make each load as slow as the
+/// user's collection is large.
+fn bundle_world(path: &Path) -> Result<livi::World, String> {
     let dir = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -311,10 +315,21 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     // lilv wants the bundle as a file URI ending in a slash; let it do the
     // escaping.
     let bundle = lilv::World::new().new_file_uri(None, &format!("{dir}/"));
-    // Only this bundle is loaded, not the whole LV2 path: a plugin's own
-    // data says all a host must know, and scanning every installed bundle
-    // would make each load as slow as the user's collection is large.
-    let world = livi::World::with_load_bundle(bundle.as_uri().ok_or("not a file URI")?);
+    Ok(livi::World::with_load_bundle(
+        bundle.as_uri().ok_or("not a file URI")?,
+    ))
+}
+
+/// The URIs of every plugin in the bundle at `path` this host can run.
+pub fn ids(path: &Path) -> Result<Vec<String>, String> {
+    Ok(bundle_world(path)?
+        .iter_plugins()
+        .map(|p| p.uri())
+        .collect())
+}
+
+pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
+    let world = bundle_world(path)?;
     let wanted = |uri: &str| plugin_id.is_empty() || uri == plugin_id;
     let Some(plugin) = world.iter_plugins().find(|p| wanted(&p.uri())) else {
         // livi leaves out plugins it cannot host; say so.

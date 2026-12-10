@@ -85,6 +85,18 @@ pub trait Processor: Send {
     fn stop(&mut self) {}
 }
 
+/// The ids of every plugin in the file or bundle at `path`.
+pub fn ids(format: Format, path: &Path) -> Result<Vec<String>, String> {
+    match format {
+        Format::Clap => crate::clap::ids(path),
+        Format::Vst3 => crate::vst3::ids(path),
+        #[cfg(feature = "lv2")]
+        Format::Lv2 => crate::lv2::ids(path),
+        #[cfg(not(feature = "lv2"))]
+        Format::Lv2 => Err("this build has no LV2 support (cargo feature `lv2`)".into()),
+    }
+}
+
 /// Load one plugin from `path`.  `plugin_id` picks one of several plugins in
 /// the same file; empty means the first.
 pub fn load(format: Format, path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
