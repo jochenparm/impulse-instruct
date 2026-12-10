@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use km_ipc::wire::ParamInfo;
 use vst3::ComPtr;
-use vst3::Steinberg::Vst::ParameterInfo_::ParameterFlags_::{kCanAutomate, kIsHidden, kIsReadOnly};
+use vst3::Steinberg::Vst::ParameterInfo_::ParameterFlags_::{
+    kCanAutomate, kIsHidden, kIsProgramChange, kIsReadOnly,
+};
 use vst3::Steinberg::Vst::{
     IEditController, IEditControllerTrait, IUnitInfo, IUnitInfoTrait, ParamID, ParameterInfo,
     UnitID, UnitInfo, kRootUnitId,
@@ -13,7 +15,8 @@ use vst3::Steinberg::kResultOk;
 
 use super::wide;
 
-/// Every parameter the plugin shows and lets a host set.
+/// Every parameter the plugin shows and lets a host set, but for program
+/// changes: programs are presets.
 pub fn list(controller: &ComPtr<IEditController>) -> Vec<ParamInfo> {
     let groups = groups(controller);
     let mut params = Vec::new();
@@ -23,7 +26,7 @@ pub fn list(controller: &ComPtr<IEditController>) -> Vec<ParamInfo> {
         for index in 0..controller.getParameterCount() {
             let mut info: ParameterInfo = std::mem::zeroed();
             if controller.getParameterInfo(index, &mut info) != kResultOk
-                || info.flags & (kIsHidden | kIsReadOnly) != 0
+                || info.flags & (kIsHidden | kIsReadOnly | kIsProgramChange) != 0
             {
                 continue;
             }
