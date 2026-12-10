@@ -300,6 +300,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         }
         Command::Play => "started playback".into(),
         Command::Stop => "stopped playback".into(),
+        Command::Record { track } => match track {
+            Some(track) => format!("armed {} for recording", track_name(*track)),
+            None => "stopped recording".into(),
+        },
     }
 }
 

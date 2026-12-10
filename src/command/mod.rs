@@ -330,6 +330,12 @@ pub enum Command {
     },
     Play,
     Stop,
+    /// Arm a track to record what routes play on it while the song plays;
+    /// each run of playing becomes a new clip on it.  No track stops
+    /// recording.
+    Record {
+        track: Option<TrackId>,
+    },
 }
 
 impl Command {
@@ -1067,6 +1073,12 @@ pub fn apply(
             perf.playing = true;
         }
         Command::Stop => perf.playing = false,
+        Command::Record { track } => {
+            if let Some(track) = track {
+                writable_track(&project, author, *track)?;
+            }
+            perf.record = *track;
+        }
         Command::AddInsert { .. }
         | Command::RemoveInsert { .. }
         | Command::MoveInsert { .. }
