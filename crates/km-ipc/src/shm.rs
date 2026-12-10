@@ -66,6 +66,8 @@ pub struct Transport {
     pub beat: f64,
     /// Quarter-note position of the current bar's start.
     pub bar_beat: f64,
+    /// Number of the current bar, counted from 0.
+    pub bar: i32,
     pub sig_num: u16,
     pub sig_den: u16,
 }

@@ -5,8 +5,10 @@
 //! runs through XWayland.
 
 use std::os::fd::{AsRawFd, RawFd};
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
@@ -28,7 +30,14 @@ pub struct EditorWindow {
     window: Window,
     wm_delete: Atom,
     size: (u32, u32),
+    /// Until this moment a size change is the window manager settling, not
+    /// the user resizing.
+    settling_until: Option<Instant>,
 }
+
+/// How long after showing the window a size change counts as the window
+/// manager settling rather than the user resizing.
+const SETTLE: Duration = Duration::from_millis(500);
 
 fn err(e: impl std::fmt::Display) -> String {
     format!("X11: {e}")
@@ -96,6 +105,7 @@ impl EditorWindow {
             window,
             wm_delete,
             size: (640, 480),
+            settling_until: None,
         })
     }
 
@@ -118,8 +128,23 @@ impl EditorWindow {
 
     /// Give the window the editor's size and make it visible.
     pub fn show(&mut self, width: u32, height: u32) -> Result<(), String> {
+        // Tell the window manager the size too: it may have looked at the
+        // window before the resize below arrived and would map it at the
+        // old size.
+        let hints = WmSizeHints {
+            size: Some((
+                WmSizeHintsSpecification::ProgramSpecified,
+                width as i32,
+                height as i32,
+            )),
+            ..WmSizeHints::default()
+        };
+        hints
+            .set_normal_hints(&self.conn, self.window)
+            .map_err(err)?;
         self.resize(width, height)?;
         self.conn.map_window(self.window).map_err(err)?;
+        self.settling_until = Some(Instant::now() + SETTLE);
         self.conn.flush().map_err(err)
     }
 
@@ -135,10 +160,21 @@ impl EditorWindow {
                 }
                 Event::ConfigureNotify(c) if c.window == self.window => {
                     let size = (c.width as u32, c.height as u32);
-                    if size != self.size {
-                        self.size = size;
-                        out.push(WindowEvent::Resized(size.0, size.1));
+                    if size == self.size {
+                        continue;
                     }
+                    if self
+                        .settling_until
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        // The window manager mapped it at a stale size:
+                        // insist once more instead of shrinking the editor.
+                        let (w, h) = self.size;
+                        let _ = self.resize(w, h);
+                        continue;
+                    }
+                    self.size = size;
+                    out.push(WindowEvent::Resized(size.0, size.1));
                 }
                 _ => {}
             }
