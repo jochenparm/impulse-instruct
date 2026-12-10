@@ -1,0 +1,401 @@
+//! The conductor: the one thread that owns the session.
+//!
+//! Every change reaches it as a [`Transaction`].  `Now` transactions apply at
+//! once.  `NextBar` ones wait until the next bar line is near, are applied to
+//! the live session then (so locks are checked against the state they land
+//! on), and their playback snapshot is handed to the clock to take over
+//! exactly on the bar line.  Each transaction that changes the project is one
+//! undo step and one log entry.  Readers get a [`View`], replaced whole on
+//! every change.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::command::digest::{LogEntry, log_entry};
+use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
+use crate::history::History;
+use crate::model::{PPQ, Project};
+use crate::sequencer::render::{PlaybackSnapshot, compile_playback};
+
+const UNDO_DEPTH: usize = 200;
+/// A bar-line transaction is applied when its bar line is at most this far
+/// ahead ...
+const LEAD: Duration = Duration::from_millis(150);
+/// ... and at least this far, so its snapshot reaches the clock in time;
+/// closer than that, it waits for the following bar line.
+const MIN_LEAD: Duration = Duration::from_millis(30);
+/// How often the conductor looks at the clock while nothing arrives.
+const POLL: Duration = Duration::from_millis(5);
+/// Slots in the rings to and from the clock.
+const RING: usize = 64;
+
+/// What an applied transaction produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Done {
+    pub rev: u64,
+    pub created: Vec<Created>,
+}
+
+pub type Reply = Sender<Result<Done, Refusal>>;
+
+pub enum Request {
+    Tx(Transaction, Option<Reply>),
+    /// Reply: the label of the change undone, if any.
+    Undo(Option<Sender<Option<String>>>),
+    Redo(Option<Sender<Option<String>>>),
+}
+
+/// What the clock is told.
+pub enum ClockMsg {
+    Snapshot(Box<PlaybackSnapshot>),
+    Play { from_tick: f64 },
+    Stop,
+}
+
+/// What readers see.
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    pub session: Session,
+    /// Labels of what undo and redo would do.
+    pub undo: Option<String>,
+    pub redo: Option<String>,
+    pub log: Arc<Vec<LogEntry>>,
+}
+
+/// Where the clock is; written by the clock after every block.
+#[derive(Default)]
+pub struct ClockStatus {
+    playing: AtomicBool,
+    tick: AtomicU64,
+}
+
+impl ClockStatus {
+    pub fn set(&self, playing: bool, tick: f64) {
+        self.tick.store(tick.to_bits(), Ordering::Relaxed);
+        self.playing.store(playing, Ordering::Release);
+    }
+
+    /// Whether it plays, and the song position in ticks.
+    pub fn get(&self) -> (bool, f64) {
+        let playing = self.playing.load(Ordering::Acquire);
+        (playing, f64::from_bits(self.tick.load(Ordering::Relaxed)))
+    }
+}
+
+pub struct Shared {
+    view: RwLock<Arc<View>>,
+    pub clock: ClockStatus,
+}
+
+/// The clock's ends of the rings.
+pub struct ClockPorts {
+    pub from_conductor: Consumer<ClockMsg>,
+    pub retire: Producer<Box<PlaybackSnapshot>>,
+}
+
+/// How everyone else reaches the conductor.
+#[derive(Clone)]
+pub struct Handle {
+    requests: Sender<Request>,
+    shared: Arc<Shared>,
+}
+
+impl Handle {
+    pub fn view(&self) -> Arc<View> {
+        self.shared
+            .view
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether the clock plays, and its song position in ticks.
+    pub fn clock(&self) -> (bool, f64) {
+        self.shared.clock.get()
+    }
+
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    /// Send a transaction; the receiver gets its outcome once it is applied
+    /// (for a bar-line transaction, on the bar line).
+    pub fn submit(&self, tx: Transaction) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::Tx(tx, Some(reply)));
+        outcome
+    }
+
+    /// Send a transaction without waiting for its outcome.
+    pub fn send(&self, tx: Transaction) {
+        let _ = self.requests.send(Request::Tx(tx, None));
+    }
+
+    /// A one-command transaction by the user, applied now.
+    pub fn user(&self, label: &str, cmd: Command) {
+        self.send(Transaction {
+            author: Author::User,
+            label: label.into(),
+            at: At::Now,
+            cmds: vec![cmd],
+        });
+    }
+
+    pub fn undo(&self) -> Receiver<Option<String>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::Undo(Some(reply)));
+        outcome
+    }
+
+    pub fn redo(&self) -> Receiver<Option<String>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::Redo(Some(reply)));
+        outcome
+    }
+}
+
+struct Conductor {
+    requests: Receiver<Request>,
+    shared: Arc<Shared>,
+    session: Session,
+    history: History<Project>,
+    log: Vec<LogEntry>,
+    /// The highest revision so far: undo and redo move to a new one too.
+    last_rev: u64,
+    pending: Vec<(Transaction, Option<Reply>)>,
+    to_clock: Producer<ClockMsg>,
+    /// Messages the full ring did not take yet, oldest first.
+    unsent: VecDeque<ClockMsg>,
+    retired: Consumer<Box<PlaybackSnapshot>>,
+}
+
+/// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
+pub fn spawn(session: Session) -> (Handle, ClockPorts, JoinHandle<()>) {
+    let (requests_tx, requests) = unbounded();
+    let (to_clock, from_conductor) = RingBuffer::new(RING);
+    let (retire, retired) = RingBuffer::new(RING);
+    let shared = Arc::new(Shared {
+        view: RwLock::new(Arc::new(View::default())),
+        clock: ClockStatus::default(),
+    });
+    let handle = Handle {
+        requests: requests_tx,
+        shared: shared.clone(),
+    };
+    let mut conductor = Conductor {
+        requests,
+        shared,
+        last_rev: session.project.rev,
+        session,
+        history: History::new(UNDO_DEPTH),
+        log: Vec::new(),
+        pending: Vec::new(),
+        to_clock,
+        unsent: VecDeque::new(),
+        retired,
+    };
+    conductor.publish();
+    conductor.send_snapshot(None);
+    let thread = std::thread::Builder::new()
+        .name("conductor".into())
+        .spawn(move || conductor.run())
+        .expect("failed to spawn the conductor thread");
+    let ports = ClockPorts {
+        from_conductor,
+        retire,
+    };
+    (handle, ports, thread)
+}
+
+/// The first bar line strictly after `tick`.
+pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
+    let bar = f64::from(bar_ticks);
+    ((tick / bar).floor() + 1.0) as u64 * u64::from(bar_ticks)
+}
+
+/// Seconds from `tick` to `target` at `bpm`.
+fn seconds_between(tick: f64, target: u64, bpm: f64) -> f64 {
+    (target as f64 - tick) / (bpm * f64::from(PPQ) / 60.0)
+}
+
+impl Conductor {
+    fn run(&mut self) {
+        loop {
+            match self.requests.recv_timeout(POLL) {
+                Ok(request) => self.serve(request),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            while self.retired.pop().is_ok() {}
+            self.land_pending();
+            self.flush();
+        }
+    }
+
+    fn serve(&mut self, request: Request) {
+        match request {
+            Request::Tx(tx, reply) => {
+                let (playing, _) = self.shared.clock.get();
+                if tx.at == At::NextBar && playing {
+                    self.pending.push((tx, reply));
+                } else {
+                    self.commit(tx, reply, None);
+                }
+            }
+            Request::Undo(reply) => {
+                let current = self.session.project.clone();
+                let label = self.history.undo(current).map(|entry| {
+                    self.restore(entry.state, format!("undo {}", entry.label));
+                    entry.label
+                });
+                if let Some(reply) = reply {
+                    let _ = reply.send(label);
+                }
+            }
+            Request::Redo(reply) => {
+                let current = self.session.project.clone();
+                let label = self.history.redo(current).map(|entry| {
+                    self.restore(entry.state, format!("redo {}", entry.label));
+                    entry.label
+                });
+                if let Some(reply) = reply {
+                    let _ = reply.send(label);
+                }
+            }
+        }
+    }
+
+    /// Apply bar-line transactions once their bar line is near.
+    fn land_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let (playing, tick) = self.shared.clock.get();
+        let pending = std::mem::take(&mut self.pending);
+        if !playing {
+            for (tx, reply) in pending {
+                self.commit(tx, reply, None);
+            }
+            return;
+        }
+        let tempo = self.session.project.tempo;
+        let bar = next_bar(tick, tempo.bar_ticks());
+        let ahead = Duration::from_secs_f64(seconds_between(tick, bar, tempo.bpm).max(0.0));
+        if !(MIN_LEAD..=LEAD).contains(&ahead) {
+            self.pending = pending;
+            return;
+        }
+        for (tx, reply) in pending {
+            self.commit(tx, reply, Some(bar));
+        }
+    }
+
+    /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
+    /// or `None` for now.
+    fn commit(&mut self, tx: Transaction, reply: Option<Reply>, bar: Option<u64>) {
+        let (playing, tick) = self.shared.clock.get();
+        let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
+        let before = self.session.clone();
+        let mut session = before.clone();
+        session.project.rev = self.last_rev;
+        let outcome = apply_tx(session, &tx, at_tick).map(|applied| {
+            let mut session = applied.session;
+            if applied.edited {
+                self.last_rev = session.project.rev;
+                self.history.push(tx.label.clone(), before.project.clone());
+                let entry = log_entry(&tx, &before.project, self.last_rev);
+                log::info!(
+                    "rev {} by {}: {} ({})",
+                    entry.rev,
+                    entry.author,
+                    entry.label,
+                    entry.lines.join("; ")
+                );
+                self.log.push(entry);
+            }
+            if session.perf.playing && !before.perf.playing {
+                // Playback starts from the top: every playing clip with it.
+                for active in session.perf.active.values_mut() {
+                    active.launch = 0;
+                }
+            }
+            self.session = session;
+            Done {
+                rev: self.session.project.rev,
+                created: applied.created,
+            }
+        });
+        if let Err(refusal) = &outcome {
+            log::warn!("{} refused ({}): {refusal}", tx.author, tx.label);
+        } else {
+            self.send_snapshot(bar);
+            match (before.perf.playing, self.session.perf.playing) {
+                (false, true) => self.unsent.push_back(ClockMsg::Play { from_tick: 0.0 }),
+                (true, false) => self.unsent.push_back(ClockMsg::Stop),
+                _ => {}
+            }
+            self.publish();
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(outcome);
+        }
+    }
+
+    /// Make `project` (from undo or redo) the current one, as a new revision.
+    fn restore(&mut self, mut project: Project, label: String) {
+        self.last_rev += 1;
+        project.rev = self.last_rev;
+        let perf = &mut self.session.perf;
+        perf.active.retain(|track, active| {
+            project
+                .clip(active.clip)
+                .is_some_and(|(owner, _)| owner.id == *track)
+        });
+        self.log.push(LogEntry {
+            rev: self.last_rev,
+            author: Author::User,
+            label: label.clone(),
+            lines: vec![label.clone()],
+        });
+        log::info!("rev {}: {label}", self.last_rev);
+        self.session.project = project;
+        self.send_snapshot(None);
+        self.publish();
+    }
+
+    fn send_snapshot(&mut self, bar: Option<u64>) {
+        let snap = compile_playback(&self.session.project, &self.session.perf, bar);
+        self.unsent.push_back(ClockMsg::Snapshot(Box::new(snap)));
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        while let Some(msg) = self.unsent.pop_front() {
+            if let Err(rtrb::PushError::Full(msg)) = self.to_clock.push(msg) {
+                self.unsent.push_front(msg);
+                break;
+            }
+        }
+        // Without a clock nothing drains the ring; only the latest
+        // snapshot matters then.
+        if self.unsent.len() > RING {
+            self.unsent.drain(..self.unsent.len() - RING);
+        }
+    }
+
+    fn publish(&self) {
+        let view = View {
+            session: self.session.clone(),
+            undo: self.history.undo_label().map(str::to_owned),
+            redo: self.history.redo_label().map(str::to_owned),
+            log: Arc::new(self.log.clone()),
+        };
+        *self.shared.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
+    }
+}
