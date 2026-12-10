@@ -58,6 +58,8 @@ Put hardware profiles in `~/.kapellmeister/devices/<id>.json`. A profile maps pa
 
 Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Named sends appear in the monitor.
 
+The Producer and players can look up hardware controls by name with `list_device_parameters`. Their `device_param_set` tool uses the output and channel configured on a writable track and sends the named value when the turn takes effect.
+
 ## Build and run
 
 Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain.toml`) and the system packages in [docs/dev-setup.md](docs/dev-setup.md), then:

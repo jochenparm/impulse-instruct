@@ -100,6 +100,7 @@ fn both_roles_can_ask_for_a_style() {
         assert!(tools.iter().any(|t| t.name == "find_styles"));
     }
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &[],

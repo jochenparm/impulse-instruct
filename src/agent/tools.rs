@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use super::device_control::{self, DeviceQuery, NamedDeviceChange, StagedDeviceChange};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::digest::summarize;
 use crate::command::{Author, Command, Created, Refusal, Session, apply};
@@ -205,6 +206,7 @@ pub struct PluginInfo {
 /// What a tool can see besides the staged project.
 pub struct World<'a> {
     pub plugins: &'a [PluginInfo],
+    pub device_dir: &'a std::path::Path,
     /// The parameters of `plugin` running on a track, if it runs there.
     pub params: &'a dyn Fn(TrackId, &str) -> Option<Arc<Parameters>>,
     /// The players in the band right now, by name.
@@ -229,6 +231,7 @@ pub enum Scope {
 /// the turn's transaction has been applied.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Device(StagedDeviceChange),
     /// A new player; its tracks are given to it by the turn's transaction.
     Hire {
         name: String,
@@ -320,14 +323,24 @@ fn read_tool(name: &str, description: &str, properties: Value, required: &[&str]
     }
 }
 
-/// The read tools every agent has.
-fn read_tools() -> Vec<ToolDef> {
+/// The tools shared by the Producer and players.
+fn shared_tools() -> Vec<ToolDef> {
     let track = json!({ "type": "integer", "minimum": 0, "description": "Track id." });
     let query = json!({
         "type": ["string", "null"],
         "description": "Words that must all occur in a row, or null for everything."
     });
-    vec![
+    let mut tools = vec![
+        ToolDef {
+            name: "list_device_parameters".into(),
+            description: "Discover hardware profile IDs or search one profile's named parameters, ranges and review requirements.".into(),
+            parameters: schemars::schema_for!(DeviceQuery).to_value(),
+        },
+        ToolDef {
+            name: "device_param_set".into(),
+            description: "Set a named hardware device parameter on a writable track's MIDI output when the turn lands.".into(),
+            parameters: schemars::schema_for!(NamedDeviceChange).to_value(),
+        },
         read_tool(
             "get_project",
             "The project as it stands in this turn, your own changes included: tempo, tracks, \
@@ -389,7 +402,9 @@ fn read_tools() -> Vec<ToolDef> {
             }),
             &["track", "insert", "query"],
         ),
-    ]
+    ];
+    tools.extend(sound_tools());
+    tools
 }
 
 fn command_tools(offered: impl Fn(&str) -> bool) -> impl Iterator<Item = ToolDef> {
@@ -408,8 +423,7 @@ fn command_tools(offered: impl Fn(&str) -> bool) -> impl Iterator<Item = ToolDef
 /// is the same bytes on every call and the provider can cache it.
 pub fn producer_tools() -> Vec<ToolDef> {
     let text = |what: &str| json!({ "type": "string", "description": what });
-    let mut tools = read_tools();
-    tools.extend(sound_tools());
+    let mut tools = shared_tools();
     tools.extend([
         read_tool(
             "hire_player",
@@ -454,8 +468,7 @@ pub fn producer_tools() -> Vec<ToolDef> {
 
 /// A player's tools: it reads everything and writes its own part.
 pub fn player_tools() -> Vec<ToolDef> {
-    let mut tools = read_tools();
-    tools.extend(sound_tools());
+    let mut tools = shared_tools();
     let add_clip = &COMMAND_TOOLS["add_clip"].parameters["properties"];
     tools.push(read_tool(
         WRITE_PART,
@@ -474,7 +487,7 @@ pub fn player_tools() -> Vec<ToolDef> {
     tools
 }
 
-fn matches(row: &str, query: Option<&str>) -> bool {
+pub(super) fn matches(row: &str, query: Option<&str>) -> bool {
     let row = row.to_lowercase();
     query
         .unwrap_or("")
@@ -483,7 +496,7 @@ fn matches(row: &str, query: Option<&str>) -> bool {
 }
 
 /// At most [`LIST_ROWS`] rows, and a note when more matched.
-fn listing(rows: Vec<String>, what: &str) -> String {
+pub(super) fn listing(rows: Vec<String>, what: &str) -> String {
     if rows.is_empty() {
         return format!("No {what} match.");
     }
@@ -523,6 +536,17 @@ fn read(
             sounds::rows(world.sounds, world.plugins, query),
             "sounds",
         )),
+        "list_device_parameters" => {
+            serde_json::from_value::<DeviceQuery>(Value::Object(args.clone()))
+                .map_err(|e| e.to_string())
+                .and_then(|args| {
+                    device_control::list_device_parameters(
+                        world.device_dir,
+                        args.device.as_deref(),
+                        args.query.as_deref(),
+                    )
+                })
+        }
         "list_plugins" => Ok(listing(
             world
                 .plugins
@@ -824,6 +848,13 @@ fn write(
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
         return Err("only the user may lock, unlock, route MIDI and bind controllers".into());
+    }
+    if name == "device_param_set" {
+        let change: NamedDeviceChange =
+            serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+        let staged = change.stage(&stage.session, &stage.author, stage.scope, world.device_dir)?;
+        stage.effects.push(Effect::Device(staged));
+        return Ok(json!({ "staged": true }));
     }
     match stage.scope {
         Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),

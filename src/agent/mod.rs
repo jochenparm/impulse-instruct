@@ -10,6 +10,7 @@
 //! locks, the same undo and the same log.
 
 pub mod context;
+pub mod device_control;
 pub mod device_profile;
 pub mod jam;
 pub mod listen;
@@ -296,8 +297,10 @@ pub fn take_turn(
             (true, true) => (outside.ears)(at, seconds),
         }
     };
+    let device_dir = outside.home.join("devices");
     let world = World {
         plugins,
+        device_dir: &device_dir,
         params: &params,
         players: &players,
         listen: &listen,
@@ -316,6 +319,20 @@ pub fn take_turn(
         Scope::Player => (context::PLAYER, player_tools()),
     };
     let stage = stage_on(base);
+    let mut opening = opening;
+    if stage.session.project.tracks.iter().any(|t| {
+        t.midi_out.is_some()
+            && (job.scope == Scope::Producer || t.owner.as_deref() == Some(job.agent))
+    }) {
+        match device_control::profile_overview(&device_dir) {
+            Ok(profiles) if !profiles.is_empty() => {
+                opening.push_str("\n\n");
+                opening.push_str(&profiles);
+            }
+            Err(why) => log::warn!("Could not read hardware device profiles: {why}"),
+            _ => {}
+        }
+    }
     let turn = run_turn(
         backend, system, &tools, &world, stage, opening, job.limits, cancel,
     );
@@ -348,7 +365,8 @@ pub fn take_turn(
             "The turn failed: {err}. Nothing was changed."
         ))),
     }
-    if turn.cmds.is_empty() {
+    let has_device = turn.effects.iter().any(|e| matches!(e, Effect::Device(_)));
+    if turn.cmds.is_empty() && !has_device {
         return Outcome {
             lines,
             effects: turn.effects,
@@ -378,6 +396,7 @@ pub fn take_turn(
             let id = match effect {
                 Effect::Plan { scene, .. } => &mut scene.0,
                 Effect::SaveSound { track, .. } | Effect::LoadSound { track, .. } => &mut track.0,
+                Effect::Device(control) => &mut control.change.track.0,
                 Effect::Hire { .. } | Effect::Dismiss { .. } => continue,
             };
             if let Some(&new) = ids.get(&u64::from(*id)) {
@@ -394,7 +413,7 @@ pub fn take_turn(
             .submit_expecting(tx, created.clone())
             .recv_timeout(COMMIT_WAIT)
         {
-            Ok(Ok(_)) => landed = Ok(()),
+            Ok(Ok(done)) => landed = Ok(done.landing_bar),
             // Whatever the reason, another turn may have landed in between
             // and moved the ids this one names: staging it again on the
             // project as it is now either rewrites them or finds the real
@@ -407,14 +426,34 @@ pub fn take_turn(
         }
         break;
     }
-    let applied = landed.is_ok();
-    lines.push(note(match landed {
-        Ok(()) => format!(
-            "Applied as one step ({changes} change{}).",
-            if changes == 1 { "" } else { "s" }
-        ),
-        Err(reason) => format!("Not applied: {reason}."),
-    }));
+    let mut applied = landed.is_ok();
+    match landed {
+        Ok(bar) => {
+            if changes > 0 {
+                lines.push(note(format!(
+                    "Applied as one step ({changes} change{}).",
+                    if changes == 1 { "" } else { "s" }
+                )));
+            }
+            if has_device {
+                let ready = bar.map_or(Ok(()), |bar| {
+                    conductor.wait_for_audible_bar(bar, COMMIT_WAIT)
+                });
+                if let Err(why) = ready.and_then(|()| {
+                    if cancel.load(Ordering::Acquire) {
+                        Err("turn cancelled".into())
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    effects.retain(|e| !matches!(e, Effect::Device(_)));
+                    applied = changes > 0 || !effects.is_empty();
+                    lines.push(note(format!("Hardware changes skipped: {why}.")));
+                }
+            }
+        }
+        Err(reason) => lines.push(note(format!("Not applied: {reason}."))),
+    }
     Outcome {
         lines,
         effects: if applied { effects } else { Vec::new() },
@@ -1000,7 +1039,7 @@ impl Leader {
         }
     }
 
-    /// Hire and dismiss as a Producer turn decided.
+    /// Apply the effects of a completed turn.
     fn band_changes(&mut self, effects: &[Effect]) {
         for effect in effects {
             match effect {
@@ -1044,6 +1083,14 @@ impl Leader {
                             Err(why) => format!("Could not load the sound {id} on {track}: {why}."),
                         })])
                     });
+                }
+                Effect::Device(control) => {
+                    if let Err(why) = control.send(&self.conductor) {
+                        self.say(vec![note(format!(
+                            "Hardware parameter {} was not sent: {why}.",
+                            control.change.parameter
+                        ))]);
+                    }
                 }
             }
         }

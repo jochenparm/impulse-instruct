@@ -393,6 +393,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         instrument: true,
     });
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &plugins,
         params: &|_, _| None,
         players: &[],
