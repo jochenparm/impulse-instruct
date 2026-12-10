@@ -219,6 +219,8 @@ pub struct RenderState {
     anchor_tick: f64,
     /// Ticks per sample since the anchor.
     tps: f64,
+    /// Where the song ends, if anywhere but its own end.
+    end: Option<f64>,
     sounding: Vec<Sounding>,
 }
 
@@ -233,6 +235,7 @@ impl Default for RenderState {
             anchor_sample: 0,
             anchor_tick: 0.0,
             tps: 0.0,
+            end: None,
             sounding: Vec::with_capacity(MAX_SOUNDING),
         }
     }
@@ -251,6 +254,12 @@ impl RenderState {
     pub fn stop(&mut self) {
         self.release_modulators |= self.playing;
         self.playing = false;
+    }
+
+    /// End the song at `tick`: nothing starts from there on, every
+    /// sounding note stops on its frame and the song stops.
+    pub fn end_at(&mut self, tick: Option<f64>) {
+        self.end = tick;
     }
 
     /// The song position, in ticks, at the end of the last block.
@@ -305,7 +314,7 @@ pub fn swing_tick(tick: f64, swing: f32) -> f64 {
 /// Tolerance, in samples, for turning tick positions into frames: tempo
 /// ratios are rarely exact in binary (120 BPM at 48 kHz is 0.04 ticks per
 /// sample), and a note on a sample boundary must not slip to the one before.
-const FRAME_EPSILON: f64 = 1e-6;
+pub(crate) const FRAME_EPSILON: f64 = 1e-6;
 
 /// The span of song ticks `[from, to)`, block frames `[frame, end)`.
 struct Span {
@@ -569,11 +578,7 @@ fn render_span(
     while from < span.to {
         let tick = from.floor().max(0.0) as u64;
         if !song.timeline && !song.looped && tick >= song.start + song.length {
-            let frame = span.frame_of(from);
-            while !state.sounding.is_empty() {
-                note_off(state, state.sounding.len() - 1, frame, out);
-            }
-            return Some((frame, song.start + song.length));
+            return Some((span.frame_of(from), song.start + song.length));
         }
         modulate(snap, Some(from), None, span.frame_of(from), out);
         let to = song
@@ -672,13 +677,22 @@ pub fn render_block(
             }
             _ => None,
         };
-        let (to, to_frame) = match switch {
+        let (mut to, mut to_frame) = match switch {
             Some((_, at)) => {
                 let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
                 (at, frame + left.min(frames - frame))
             }
             None => (end, frames),
         };
+        // The song ends first: up to there, then everything stops.
+        let mut switch = switch;
+        let mut ending = false;
+        if let Some(at) = state.end.filter(|&at| at < to) {
+            let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
+            (to, to_frame) = (at.max(from), frame + left.min(frames - frame));
+            switch = None;
+            ending = to_frame < frames;
+        }
         let span = Span {
             from,
             to,
@@ -686,9 +700,15 @@ pub fn render_block(
             end: to_frame.max(frame + 1).min(frames),
             tps: state.tps,
         };
-        if let Some((stop_frame, tick)) = render_span(snap, &span, state, out) {
+        let stop = render_span(snap, &span, state, out)
+            .map(|(frame, tick)| (frame, tick as f64))
+            .or(ending.then_some((to_frame, to)));
+        if let Some((stop_frame, tick)) = stop {
+            while !state.sounding.is_empty() {
+                note_off(state, state.sounding.len() - 1, stop_frame, out);
+            }
             state.sample = block_start + u64::from(stop_frame);
-            state.anchor(state.sample, tick as f64, state.tps);
+            state.anchor(state.sample, tick, state.tps);
             state.stop();
             state.release_modulators = false;
             modulate(snap, None, None, stop_frame, out);
