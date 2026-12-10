@@ -21,6 +21,7 @@ use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
 use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
 
 use super::sounds::{self, Sound};
+use super::voice;
 
 /// Commands an agent is never offered: only the user may lock and unlock,
 /// route MIDI and bind controllers.
@@ -106,6 +107,58 @@ fn listen(stage: &Stage, world: &World<'_>, args: &Map<String, Value>) -> Result
 
 /// A player's one-call tool for its part of the next section.
 const WRITE_PART: &str = "write_part";
+/// The Producer's tool for speaking; offered only while a voice is chosen.
+const SAY: &str = "say";
+/// Lines the Producer may speak in one turn.
+const SAY_MOST: usize = 2;
+
+/// The tool a Producer has while the user has chosen a voice.
+pub fn say_tool() -> ToolDef {
+    read_tool(
+        SAY,
+        "Say one short line aloud to the user. It is spoken once this turn is over, on the \
+         project's Voice track (made if there is none), through that track's effects. Speak \
+         when the user spoke to you or when a word is worth more than a change; keep it to a \
+         sentence.",
+        json!({ "text": { "type": "string", "description": "What to say, in plain words." } }),
+        &["text"],
+    )
+}
+
+/// Stage a spoken line: the voice track, made if there is none, and the
+/// line for after the turn.
+fn say(stage: &mut Stage, world: &World<'_>, args: &Map<String, Value>) -> Result<Value, String> {
+    let text = text_arg(args, "text")?;
+    if text.chars().count() > voice::LINE_MAX {
+        return Err(format!(
+            "a spoken line has at most {} characters; say less",
+            voice::LINE_MAX
+        ));
+    }
+    let said = |e: &&Effect| matches!(e, Effect::Say { .. });
+    if stage.effects.iter().filter(said).count() >= SAY_MOST {
+        return Err(format!("at most {SAY_MOST} lines are spoken in a turn"));
+    }
+    let project = &stage.session.project;
+    let is_voice =
+        |t: &&Arc<Track>| t.instrument.is_none() && t.name.eq_ignore_ascii_case(voice::TRACK);
+    let track = match project.tracks.iter().find(is_voice) {
+        Some(track) => track.id,
+        None => {
+            let add = Command::AddTrack {
+                name: voice::TRACK.into(),
+                role: None,
+            };
+            match stage_all(stage, world, vec![add])?.first() {
+                Some(&Created::Track(track)) => track,
+                _ => return Err("the voice track was not made".into()),
+            }
+        }
+    };
+    stage.effects.push(Effect::Say { track, text });
+    Ok(json!({ "ok": true, "spoken": "once this turn is over" }))
+}
+
 /// The tools that keep a track's sound in the library and bring one back.
 const SOUND_TOOLS: [&str; 2] = ["save_sound", "load_sound"];
 
@@ -255,6 +308,11 @@ pub enum Effect {
         track: TrackId,
         plugin: String,
         id: String,
+    },
+    /// Speak a line on the voice track.
+    Say {
+        track: TrackId,
+        text: String,
     },
 }
 
@@ -860,6 +918,7 @@ fn write(
         Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),
         Scope::Player if name == WRITE_PART => return write_part(stage, world, args),
         _ if SOUND_TOOLS.contains(&name) => return sound(stage, world, name, &args),
+        Scope::Producer if name == SAY => return say(stage, world, &args),
         Scope::Player if !PLAYER_COMMANDS.contains(&name) => {
             return Err(format!(
                 "{name} is not a player's tool: you write your own clips, notes and sound"

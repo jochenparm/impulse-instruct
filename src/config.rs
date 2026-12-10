@@ -89,6 +89,15 @@ pub struct Config {
     /// Session instructions for the speech model (how to read a line).
     #[serde(default)]
     pub tts_instructions: String,
+    /// What a spoken response costs, in dollars per million of its tokens.
+    #[serde(default)]
+    pub tts_price: f64,
+    /// Transcription model, `<provider>:<model>`.
+    #[serde(default)]
+    pub stt_model: String,
+    /// What a minute of transcribed audio costs, in dollars.
+    #[serde(default)]
+    pub stt_price_per_minute: f64,
 }
 
 pub fn get() -> &'static Config {
