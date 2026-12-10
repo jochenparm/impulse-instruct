@@ -32,6 +32,7 @@ fn n(id: u32, start: u32, len: u32, pitch: u8) -> Note {
 
 fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
     PlaybackSnapshot {
+        epoch: 0,
         song: None,
         rev: 0,
         tempo: Tempo {
@@ -465,3 +466,6 @@ fn a_point_on_the_frame_a_block_starts_leaves_one_value_there() {
         .collect();
     assert_eq!(at_1024, [1.0]);
 }
+
+#[path = "p23_render_tests.rs"]
+mod modulation;

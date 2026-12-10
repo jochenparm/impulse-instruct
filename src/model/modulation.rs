@@ -123,7 +123,7 @@ impl Envelope {
 }
 
 /// SplitMix64 turns the cycle index and seed into a repeatable level without advancing any state.
-fn sample_and_hold(cycle: i64, seed: u32) -> f64 {
+fn sample_and_hold(cycle: i128, seed: u32) -> f64 {
     let mut bits = (cycle as u64 ^ (u64::from(seed) << 32)).wrapping_add(0x9E37_79B9_7F4A_7C15);
     bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -237,12 +237,12 @@ impl Modulator {
                 }
             }
             Shape::Saw => phase,
-            Shape::Random => sample_and_hold(cycles.floor() as i64, self.seed),
+            Shape::Random => sample_and_hold(cycles.floor() as i128, self.seed),
             Shape::Step => {
                 if self.steps.is_empty() {
                     0.0
                 } else {
-                    let i = (cycles.floor() as i64).rem_euclid(self.steps.len() as i64);
+                    let i = cycles.floor().rem_euclid(self.steps.len() as f64);
                     self.steps[i as usize]
                 }
             }

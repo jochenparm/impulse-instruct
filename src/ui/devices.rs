@@ -63,11 +63,8 @@ impl Devices {
                 }),
             );
         }
-        if refresh
-            && !studio.profiles.is_empty()
-            && let Err(why) = studio::edit(shared, |_| {})
-        {
-            self.message = why;
+        if refresh {
+            studio::reload_profiles(shared);
         }
         port_picker(
             ui,

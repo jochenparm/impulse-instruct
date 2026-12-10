@@ -330,7 +330,8 @@ fn midi_thru_plays_a_port_into_a_track() {
     send_note(&seq, keys, None, 60, 100);
     let until = Instant::now() + Duration::from_secs(2);
     let note = loop {
-        if let Ok(note) = clock.live.pop() {
+        if let Ok((epoch, note)) = clock.live.pop() {
+            assert_eq!(epoch, handle.view().epoch());
             break note;
         }
         assert!(Instant::now() < until, "no live note");

@@ -40,6 +40,8 @@ pub struct TrackPlay {
 /// Everything the renderer reads; replaced whole, never edited in place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackSnapshot {
+    /// Project identity stamped by the conductor, including while transport is stopped.
+    pub epoch: u64,
     pub rev: u64,
     pub tempo: Tempo,
     pub tracks: Vec<TrackPlay>,
@@ -87,6 +89,7 @@ pub fn compile_playback(
         })
         .collect();
     PlaybackSnapshot {
+        epoch: 0,
         rev: project.rev,
         tempo: project.tempo,
         tracks,
@@ -147,6 +150,7 @@ pub struct OutEvent {
 /// are counted as dropped.
 pub struct Events {
     list: Vec<OutEvent>,
+    controls: Vec<OutEvent>,
     pub dropped: u32,
 }
 
@@ -154,6 +158,7 @@ impl Events {
     pub fn with_capacity(capacity: usize) -> Events {
         Events {
             list: Vec::with_capacity(capacity),
+            controls: Vec::with_capacity(capacity),
             dropped: 0,
         }
     }
@@ -175,6 +180,15 @@ impl Events {
     /// Order by frame; at one frame notes end first, then parameters
     /// change, then notes start (with the new values).
     pub fn sort(&mut self) {
+        // A burst of controller values cannot take the slots a later piece of
+        // this block needs for its notes or for restoring a plugin parameter.
+        let take = self
+            .controls
+            .len()
+            .min(self.list.capacity() - self.list.len());
+        self.list.extend_from_slice(&self.controls[..take]);
+        self.dropped += (self.controls.len() - take) as u32;
+        self.controls.clear();
         Self::sort_slice(&mut self.list);
     }
 
@@ -196,6 +210,7 @@ impl Events {
 
     pub fn clear(&mut self) {
         self.list.clear();
+        self.controls.clear();
         self.dropped = 0;
     }
 }
@@ -255,6 +270,7 @@ impl Default for RenderState {
 impl RenderState {
     /// Start playing from song tick `tick`.
     pub fn play_from(&mut self, tick: f64) {
+        self.release_modulators |= self.playing;
         self.gates.clear();
         self.release_on_seek = !self.sounding.is_empty();
         self.playing = true;
@@ -345,7 +361,10 @@ impl Span {
 
     /// The first frame at or after a control breakpoint, possibly in the next piece.
     fn control_frame(&self, tick: f64) -> u32 {
-        self.frame + (((tick-self.from)/self.tps - FRAME_EPSILON).ceil().max(0.0) as u32)
+        self.frame
+            + (((tick - self.from) / self.tps - FRAME_EPSILON)
+                .ceil()
+                .max(0.0) as u32)
     }
 
     /// The block frame of song tick `tick` (which lies in the span).
@@ -654,11 +673,16 @@ pub fn render_with_live(
     frames: u32,
     sample_rate: f64,
     out: &mut Events,
-    live: impl Iterator<Item = OutEvent>,
+    live: impl Iterator<Item = (u64, OutEvent)>,
 ) -> Option<u32> {
     out.clear();
-    for note in live {
-        out.add(note);
+    let at_start = next
+        .filter(|n| !state.playing || n.switch_at.is_none_or(|t| t as f64 <= state.tick()))
+        .unwrap_or(cur);
+    for (epoch, note) in live {
+        if epoch == at_start.epoch {
+            out.add(note);
+        }
     }
     let mut first = 0;
     if std::mem::take(&mut state.release_modulators) {

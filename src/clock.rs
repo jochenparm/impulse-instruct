@@ -28,6 +28,7 @@ const EVENTS: usize = 1024;
 /// A note event and the moment it should sound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timed {
+    pub epoch: u64,
     pub due: Instant,
     pub track: TrackId,
     pub kind: EventKind,
@@ -96,6 +97,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
                 continue;
             }
         }
+        let began = Instant::now();
         let start = state.sample();
         let start_tick = state.tick();
         let bpm = snap.tempo.bpm;
@@ -124,7 +126,13 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. }) {
                 continue;
             }
+            let epoch = next
+                .as_deref()
+                .filter(|_| switched.is_some_and(|f| e.frame >= f))
+                .unwrap_or(snap)
+                .epoch;
             let timed = Timed {
+                epoch,
                 due: due(heard, u64::from(e.frame), SAMPLE_RATE),
                 track: e.track,
                 kind: e.kind,
@@ -148,7 +156,10 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             rate,
         });
         if !state.playing {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(
+                Duration::from_secs_f64(f64::from(BLOCK) / SAMPLE_RATE)
+                    .saturating_sub(began.elapsed()),
+            );
         }
     }
 }

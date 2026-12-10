@@ -194,20 +194,23 @@ impl Modulators {
 }
 
 fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
-    let choices = [
-        (Shape::Sine, "Sine"),
-        (Shape::Triangle, "Triangle"),
-        (Shape::Square, "Square"),
-        (Shape::Saw, "Saw"),
-        (Shape::Random, "Random (sample and hold)"),
-        (Shape::Step, "Step"),
-        (Shape::Envelope, "Note envelope"),
-    ];
+    use Shape::{Envelope, Random, Saw, Sine, Square, Step, Triangle};
+    let label = |shape| match shape {
+        Sine => "Sine",
+        Triangle => "Triangle",
+        Square => "Square",
+        Saw => "Saw",
+        Random => "Random (sample and hold)",
+        Step => "Step",
+        Envelope => "Note envelope",
+    };
     ComboBox::from_label("Shape")
-        .selected_text(choices.iter().find(|(s, _)| *s == m.shape).unwrap().1)
+        .selected_text(label(m.shape))
         .show_ui(ui, |ui| {
-            for (shape, label) in choices {
-                if ui.selectable_value(&mut m.shape, shape, label).changed()
+            for shape in [Sine, Triangle, Square, Saw, Random, Step, Envelope] {
+                if ui
+                    .selectable_value(&mut m.shape, shape, label(shape))
+                    .changed()
                     && shape == Shape::Step
                     && m.steps.is_empty()
                 {
@@ -216,18 +219,13 @@ fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
             }
         });
     if m.shape == Shape::Envelope {
-        for (label, ticks) in [
-            ("Attack", &mut m.envelope.attack_ticks),
-            ("Decay", &mut m.envelope.decay_ticks),
-            ("Release", &mut m.envelope.release_ticks),
-        ] {
-            ui.add(
-                DragValue::new(ticks)
-                    .prefix(format!("{label} "))
-                    .suffix(" ticks"),
-            );
-        }
+        let ticks = |ui: &mut Ui, label: &str, value: &mut u32| {
+            ui.add(DragValue::new(value).prefix(label).suffix(" ticks"));
+        };
+        ticks(ui, "Attack ", &mut m.envelope.attack_ticks);
+        ticks(ui, "Decay ", &mut m.envelope.decay_ticks);
         ui.add(Slider::new(&mut m.envelope.sustain, 0.0..=1.0).text("Sustain"));
+        ticks(ui, "Release ", &mut m.envelope.release_ticks);
         return;
     }
     let period = match m.shape {

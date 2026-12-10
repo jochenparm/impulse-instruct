@@ -309,7 +309,12 @@ impl Engine {
                 e.kind,
                 EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::ModCc { .. }
             ) {
+                let epoch = next
+                    .filter(|_| switched.is_some_and(|f| e.frame >= f))
+                    .unwrap_or(cur)
+                    .epoch;
                 let _ = self.midi.push(Timed {
+                    epoch,
                     due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
                     track: e.track,
                     kind: e.kind,

@@ -241,6 +241,36 @@ mod tests {
     }
 
     #[test]
+    fn stored_monitor_rows_keep_the_same_raw_data_with_or_without_a_profile() {
+        use super::super::monitor::{Filter, Monitor, Tap};
+        use std::{sync::Arc, time::Instant};
+
+        let monitor = Monitor::default();
+        let msg = Observed::Midi(Msg::Program {
+            channel: 4,
+            program: 7,
+        });
+        for profile in [Some(Arc::new(port())), None] {
+            monitor.push([Tap {
+                at: Instant::now(),
+                dir: Dir::In,
+                client: 20,
+                port: 1,
+                msg,
+                parameter: None,
+                profile,
+                sysex: Vec::new(),
+            }]);
+        }
+        let rows = monitor.since(0, &Filter::default(), 10);
+        let named = serde_json::to_value(&rows[0]).unwrap();
+        let raw = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(named["msg"], raw["msg"]);
+        assert_eq!(named["decoded"], json!({"program":"Warm Pad","value":7}));
+        assert!(raw.get("decoded").is_none());
+    }
+
+    #[test]
     fn nrpn_cannot_combine_different_ports_channels_or_directions() {
         let p = port();
         let other = port();

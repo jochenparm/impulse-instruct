@@ -88,8 +88,10 @@ pub struct Client {
 /// What arrived at the client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// A client or port appeared or changed.
+    /// A port appeared or changed.
     Changed,
+    /// A client changed its advertised name or properties.
+    ClientChanged(i32),
     /// The kernel dropped a port, or all ports of a client.
     Removed { client: i32, port: Option<i32> },
     /// A variable-length packet for the monitor (never forwarded by a route).
@@ -394,6 +396,12 @@ impl Client {
                         continue;
                     }
                     return Some(match ty {
+                        // Discovery itself opens a portless ALSA client. Its first port
+                        // will announce itself if it ever becomes a routing endpoint.
+                        sys::SND_SEQ_EVENT_CLIENT_START => continue,
+                        sys::SND_SEQ_EVENT_CLIENT_CHANGE => {
+                            Input::ClientChanged(i32::from(about.client))
+                        }
                         sys::SND_SEQ_EVENT_CLIENT_EXIT => Input::Removed {
                             client: i32::from(about.client),
                             port: None,

@@ -9,23 +9,31 @@ use crate::model::modulation::{NoteGate, Shape};
 #[derive(Clone, Copy)]
 struct Held {
     track: TrackId,
-    pitches: u128,
+    keys: [u8; 128],
     gate: NoteGate,
 }
 
 fn edge(held: Option<Held>, event: OutEvent, tick: f64) -> Option<Held> {
     match event.kind {
-        EventKind::NoteOn { pitch, .. } if pitch < 128 => Some(Held {
-            track: event.track,
-            pitches: held.map_or(0, |h| h.pitches) | (1u128 << pitch),
-            gate: NoteGate {
+        EventKind::NoteOn { pitch, .. } if pitch < 128 => {
+            let gate = NoteGate {
                 triggered_at: tick,
                 released_at: None,
-            },
-        }),
+            };
+            let mut h = held.unwrap_or(Held {
+                track: event.track,
+                keys: [0; 128],
+                gate,
+            });
+            let count = &mut h.keys[usize::from(pitch)];
+            *count = count.saturating_add(1);
+            h.gate = gate;
+            Some(h)
+        }
         EventKind::NoteOff { pitch } if pitch < 128 => held.map(|mut h| {
-            h.pitches &= !(1u128 << pitch);
-            if h.pitches == 0 && h.gate.released_at.is_none() {
+            let count = &mut h.keys[usize::from(pitch)];
+            *count = count.saturating_sub(1);
+            if h.keys == [0; 128] && h.gate.released_at.is_none() {
                 h.gate.released_at = Some(tick);
             }
             h
@@ -83,11 +91,15 @@ impl Gates {
                     if matches!(m.shape, Shape::Step | Shape::Random) {
                         let period = f64::from(m.period_ticks);
                         let mut boundary = ((span.from / period).floor() + 1.0) * period;
-                        while boundary < span.to && out.list.len() < out.list.capacity() {
+                        while boundary < span.to && out.controls.len() < out.controls.capacity() {
                             let frame = span.control_frame(boundary);
-                            if frame < span.end { emit(lane,Some(m.value_at(boundary)),frame,out); }
+                            if frame < span.end {
+                                emit(lane, Some(m.value_at(boundary)), frame, out);
+                            }
                             let next = boundary + period;
-                            if next <= boundary { break; }
+                            if next <= boundary {
+                                break;
+                            }
                             boundary = next;
                         }
                     }
@@ -171,20 +183,43 @@ fn envelope(
     let mut at = span.tick_of(from);
     // Reproduce the most recent control point on entry, even when a callback
     // starts in the middle of a ramp. Callback sizes cannot change the curve.
-    let points = [Some(gate.triggered_at), Some(attack), Some(decay), gate.released_at, release];
+    let points = [
+        Some(gate.triggered_at),
+        Some(attack),
+        Some(decay),
+        gate.released_at,
+        release,
+    ];
     let valid = |t: f64| gate.released_at.is_none_or(|off| t <= off) || Some(t) == release;
-    let previous = points.into_iter().flatten().filter(|&t| t <= at && valid(t))
-        .fold((at/4.0).floor()*4.0, f64::max);
-    emit(lane,Some(m.value_with_gate(previous,Some(gate))),from,out);
-    while out.list.len() < out.list.capacity() {
-        let grid = ((at/4.0).floor()+1.0)*4.0;
-        let next = points.into_iter().flatten().filter(|&t| t>at && valid(t))
+    let previous = points
+        .into_iter()
+        .flatten()
+        .filter(|&t| t <= at && valid(t))
+        .fold((at / 4.0).floor() * 4.0, f64::max);
+    emit(
+        lane,
+        Some(m.value_with_gate(previous, Some(gate))),
+        from,
+        out,
+    );
+    while out.controls.len() < out.controls.capacity() {
+        let grid = ((at / 4.0).floor() + 1.0) * 4.0;
+        let next = points
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > at && valid(t))
             .fold(f64::INFINITY, f64::min);
-        let next = if grid > at && grid < release.unwrap_or(decay) { next.min(grid) } else { next };
-        if next >= end {break;}
+        let next = if grid > at && grid < release.unwrap_or(decay) {
+            next.min(grid)
+        } else {
+            next
+        };
+        if next >= end {
+            break;
+        }
         let frame = span.control_frame(next);
         if frame < to {
-            emit(lane,Some(m.value_with_gate(next,Some(gate))),frame,out);
+            emit(lane, Some(m.value_with_gate(next, Some(gate))), frame, out);
         }
         at = next;
     }
@@ -198,11 +233,18 @@ fn emit(lane: &Modulation, value: Option<f64>, frame: u32, out: &mut Events) {
             value: value.map(|v| v.round() as u8),
         },
     };
-    out.push(OutEvent {
+    let event = OutEvent {
         frame,
         track: lane.track,
         kind,
-    });
+    };
+    if value.is_none() {
+        out.push(event);
+    } else if out.controls.len() < out.controls.capacity() {
+        out.controls.push(event);
+    } else {
+        out.dropped += 1;
+    }
 }
 
 pub(super) fn release(

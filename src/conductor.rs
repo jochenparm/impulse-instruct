@@ -327,7 +327,7 @@ pub struct Shared {
     pub monitor: Monitor,
     midi_requests: Sender<MidiRequest>,
     /// Taken by the MIDI thread: where notes routed to tracks go.
-    live_in: std::sync::Mutex<Option<Producer<OutEvent>>>,
+    live_in: std::sync::Mutex<Option<Producer<(u64, OutEvent)>>>,
     /// Taken by the MIDI thread when it starts.
     midi_inbox: std::sync::Mutex<Option<Receiver<MidiRequest>>>,
 }
@@ -368,7 +368,7 @@ impl Shared {
             .map_err(|_| "the MIDI thread is busy; try again".to_string())
     }
 
-    pub(crate) fn take_live_in(&self) -> Option<Producer<OutEvent>> {
+    pub(crate) fn take_live_in(&self) -> Option<Producer<(u64, OutEvent)>> {
         self.live_in
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -452,7 +452,7 @@ pub struct ClockPorts {
     pub from_conductor: Consumer<ClockMsg>,
     pub retire: Producer<Box<PlaybackSnapshot>>,
     /// Notes routed to tracks' instruments, played at the next block.
-    pub live: Consumer<OutEvent>,
+    pub live: Consumer<(u64, OutEvent)>,
 }
 
 /// How everyone else reaches the conductor.
@@ -1407,6 +1407,7 @@ impl Conductor {
         let pending = self.before_bar.as_ref().filter(|_| bar.is_none());
         let compile = |session: &Session, switch_at| {
             let mut snap = compile_playback(&session.project, &session.perf, switch_at);
+            snap.epoch = self.opened.as_ref().map_or(0, |o| o.rev);
             if let Some((_, bpm)) = self.tempo_source {
                 snap.tempo.bpm = bpm;
             }
