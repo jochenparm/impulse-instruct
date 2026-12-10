@@ -9,6 +9,8 @@
 //! from the pass it is on, and note-offs come from a table of sounding notes,
 //! so no edit can leave a note hanging.
 
+mod modulation;
+
 use std::sync::Arc;
 
 use crate::model::{
@@ -91,12 +93,8 @@ pub fn compile_playback(
         modulators: project
             .modulators
             .iter()
-            .copied()
-            .filter(|m| {
-                matches!(m.target, ModTarget::Param { .. })
-                    && m.modulator.check(m.target).is_ok()
-                    && !muted.contains(&m.track)
-            })
+            .filter(|m| m.modulator.check(m.target).is_ok() && !muted.contains(&m.track))
+            .cloned()
             .collect(),
         song: perf
             .song
@@ -122,6 +120,11 @@ pub enum EventKind {
         insert: Option<InsertId>,
         id: u32,
         value: Option<f64>,
+    },
+    /// A rendered MIDI controller; None forgets its last transmitted value.
+    ModCc {
+        controller: u8,
+        value: Option<u8>,
     },
     /// An automated parameter of the track's instrument (`insert` none) or
     /// of one of its inserts, in plugin units.
@@ -172,15 +175,19 @@ impl Events {
     /// Order by frame; at one frame notes end first, then parameters
     /// change, then notes start (with the new values).
     pub fn sort(&mut self) {
+        Self::sort_slice(&mut self.list);
+    }
+
+    fn sort_slice(list: &mut [OutEvent]) {
         let rank = |e: &OutEvent| match e.kind {
             EventKind::NoteOff { .. } => 0,
-            EventKind::ModParam { value: None, .. } => 1,
+            EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => 1,
             EventKind::Param { .. } => 2,
-            EventKind::ModParam { value: Some(_), .. } => 3,
+            EventKind::ModParam { value: Some(_), .. }
+            | EventKind::ModCc { value: Some(_), .. } => 3,
             EventKind::NoteOn { .. } => 4,
         };
-        self.list
-            .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
+        list.sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
     }
 
     pub fn as_slice(&self) -> &[OutEvent] {
@@ -222,6 +229,8 @@ pub struct RenderState {
     /// Where the song ends, if anywhere but its own end.
     end: Option<f64>,
     sounding: Vec<Sounding>,
+    gates: modulation::Gates,
+    idle_tick: f64,
 }
 
 impl Default for RenderState {
@@ -237,6 +246,8 @@ impl Default for RenderState {
             tps: 0.0,
             end: None,
             sounding: Vec::with_capacity(MAX_SOUNDING),
+            gates: modulation::Gates::default(),
+            idle_tick: 0.0,
         }
     }
 }
@@ -244,6 +255,7 @@ impl Default for RenderState {
 impl RenderState {
     /// Start playing from song tick `tick`.
     pub fn play_from(&mut self, tick: f64) {
+        self.gates.clear();
         self.release_on_seek = !self.sounding.is_empty();
         self.playing = true;
         self.sample = 0;
@@ -252,7 +264,8 @@ impl RenderState {
     }
 
     pub fn stop(&mut self) {
-        self.release_modulators |= self.playing;
+        self.release_modulators |= self.playing || self.gates.active();
+        self.gates.clear();
         self.playing = false;
     }
 
@@ -326,6 +339,15 @@ struct Span {
 }
 
 impl Span {
+    fn tick_of(&self, frame: u32) -> f64 {
+        self.from + f64::from(frame - self.frame) * self.tps
+    }
+
+    /// The first frame at or after a control breakpoint, possibly in the next piece.
+    fn control_frame(&self, tick: f64) -> u32 {
+        self.frame + (((tick-self.from)/self.tps - FRAME_EPSILON).ceil().max(0.0) as u32)
+    }
+
     /// The block frame of song tick `tick` (which lies in the span).
     fn frame_of(&self, tick: f64) -> u32 {
         let offset = ((tick - self.from).max(0.0) / self.tps + FRAME_EPSILON) as u32;
@@ -526,52 +548,24 @@ fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
     }
 }
 
-/// Sample each oscillator at the start of this span, or restore its knob
-/// when it stops. A target that continues in the next snapshot stays live.
-fn modulate(
-    snap: &PlaybackSnapshot,
-    tick: Option<f64>,
-    next: Option<&PlaybackSnapshot>,
-    frame: u32,
-    out: &mut Events,
-) {
-    for lane in &snap.modulators {
-        let ModTarget::Param { insert, id } = lane.target else {
-            continue;
-        };
-        if next.is_some_and(|s| {
-            s.modulators
-                .iter()
-                .any(|m| m.track == lane.track && m.target == lane.target)
-        }) {
-            continue;
-        }
-        let value = tick.map(|t| lane.modulator.value_at(t));
-        out.push(OutEvent {
-            frame,
-            track: lane.track,
-            kind: EventKind::ModParam { insert, id, value },
-        });
-    }
-}
-
 fn render_span(
     snap: &PlaybackSnapshot,
     span: &Span,
     state: &mut RenderState,
     out: &mut Events,
+    first: &mut usize,
 ) -> Option<(u32, u64)> {
     let swing = snap.tempo.swing;
     if span.from >= span.to {
         return None;
     }
     let Some(song) = &snap.song else {
-        modulate(snap, Some(span.from), None, span.frame, out);
         for track in &snap.tracks {
             automate(track, track.launch, span, out);
             start_notes(track, track.launch, swing, span, state, out);
         }
         end_notes(span, state, out);
+        state.gates.render(snap, span, first, out, true);
         return None;
     };
     let mut from = span.from;
@@ -580,7 +574,6 @@ fn render_span(
         if !song.timeline && !song.looped && tick >= song.start + song.length {
             return Some((span.frame_of(from), song.start + song.length));
         }
-        modulate(snap, Some(from), None, span.frame_of(from), out);
         let to = song
             .next_boundary(tick)
             .map_or(span.to, |b| span.to.min(b as f64));
@@ -622,6 +615,7 @@ fn render_span(
             }
         }
         end_notes(&piece, state, out);
+        state.gates.render(snap, &piece, first, out, true);
         from = to;
     }
     None
@@ -640,9 +634,35 @@ pub fn render_block(
     sample_rate: f64,
     out: &mut Events,
 ) -> Option<u32> {
+    render_with_live(
+        cur,
+        next,
+        state,
+        frames,
+        sample_rate,
+        out,
+        std::iter::empty(),
+    )
+}
+
+/// Routed live notes enter the same render span as sequenced notes, including
+/// while the transport is stopped. They are never added to a clip here.
+pub fn render_with_live(
+    cur: &PlaybackSnapshot,
+    next: Option<&PlaybackSnapshot>,
+    state: &mut RenderState,
+    frames: u32,
+    sample_rate: f64,
+    out: &mut Events,
+    live: impl Iterator<Item = OutEvent>,
+) -> Option<u32> {
     out.clear();
+    for note in live {
+        out.add(note);
+    }
+    let mut first = 0;
     if std::mem::take(&mut state.release_modulators) {
-        modulate(cur, None, None, 0, out);
+        modulation::release(cur, None, 0, out);
     }
     if std::mem::take(&mut state.recheck_mutes) {
         release_changed(cur, state, state.tick().max(0.0) as u64, 0, out);
@@ -652,6 +672,21 @@ pub fn render_block(
             note_off(state, state.sounding.len() - 1, 0, out);
         }
         if !state.playing {
+            let snap = next.unwrap_or(cur);
+            if next.is_some() {
+                modulation::release(cur, next, 0, out);
+            }
+            let tps = ticks_per_sample(snap.tempo.bpm, sample_rate);
+            let span = Span {
+                from: state.idle_tick,
+                to: state.idle_tick + f64::from(frames) * tps,
+                frame: 0,
+                end: frames,
+                tps,
+            };
+            state.gates.render(snap, &span, &mut first, out, false);
+            state.idle_tick = span.to;
+            out.sort();
             return next.map(|_| 0);
         }
     }
@@ -700,7 +735,7 @@ pub fn render_block(
             end: to_frame.max(frame + 1).min(frames),
             tps: state.tps,
         };
-        let stop = render_span(snap, &span, state, out)
+        let stop = render_span(snap, &span, state, out, &mut first)
             .map(|(frame, tick)| (frame, tick as f64))
             .or(ending.then_some((to_frame, to)));
         if let Some((stop_frame, tick)) = stop {
@@ -711,12 +746,12 @@ pub fn render_block(
             state.anchor(state.sample, tick, state.tps);
             state.stop();
             state.release_modulators = false;
-            modulate(snap, None, None, stop_frame, out);
+            modulation::release(snap, None, stop_frame, out);
             break;
         }
         frame = to_frame;
         if let Some((n, at)) = switch {
-            modulate(snap, None, Some(n), frame.min(frames - 1), out);
+            modulation::release(snap, Some(n), frame.min(frames - 1), out);
             snap = n;
             release_changed(n, state, at as u64, frame.min(frames - 1), out);
             switched = Some(frame.min(frames - 1));
@@ -734,6 +769,6 @@ pub fn render_block(
 fn pitch_of(e: &OutEvent) -> u8 {
     match e.kind {
         EventKind::NoteOn { pitch, .. } | EventKind::NoteOff { pitch } => pitch,
-        EventKind::Param { .. } | EventKind::ModParam { .. } => 0,
+        EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. } => 0,
     }
 }

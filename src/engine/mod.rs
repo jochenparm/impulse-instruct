@@ -35,7 +35,9 @@ use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
 use crate::model::{PPQ, bar_ticks};
-use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
+use crate::sequencer::render::{
+    EventKind, Events, PlaybackSnapshot, RenderState, render_with_live,
+};
 
 /// Share of a block's period the engine waits for the chains.
 pub const DEADLINE: f64 = 0.85;
@@ -276,23 +278,15 @@ impl Engine {
             _ => self.next.as_deref(),
         };
         let was_playing = self.state.playing;
-        let switched = render_block(
+        let switched = render_with_live(
             cur,
             next,
             &mut self.state,
             frames as u32,
             sr,
             &mut self.events,
+            std::iter::from_fn(|| self.clock.live.pop().ok()),
         );
-        // Notes routed to tracks play from this block's first frame.
-        let mut live = false;
-        while let Ok(note) = self.clock.live.pop() {
-            self.events.add(note);
-            live = true;
-        }
-        if live {
-            self.events.sort();
-        }
         if was_playing && !self.state.playing {
             self.shared
                 .clock
@@ -311,7 +305,10 @@ impl Engine {
             rate,
         });
         for e in self.events.as_slice() {
-            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }) {
+            if matches!(
+                e.kind,
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::ModCc { .. }
+            ) {
                 let _ = self.midi.push(Timed {
                     due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
                     track: e.track,

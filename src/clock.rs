@@ -14,7 +14,9 @@ use rtrb::Producer;
 
 use crate::conductor::{ClockMsg, ClockPorts, Shared};
 use crate::model::TrackId;
-use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
+use crate::sequencer::render::{
+    EventKind, Events, PlaybackSnapshot, RenderState, render_with_live,
+};
 
 pub const SAMPLE_RATE: f64 = 48_000.0;
 pub const BLOCK: u32 = 128;
@@ -98,31 +100,32 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         let start_tick = state.tick();
         let bpm = snap.tempo.bpm;
         let was_playing = state.playing;
-        let switched = render_block(
+        let switched = render_with_live(
             snap,
             next.as_deref(),
             &mut state,
             BLOCK,
             SAMPLE_RATE,
             &mut out,
+            std::iter::from_fn(|| ports.live.pop().ok()),
         );
-        let mut live = false;
-        while let Ok(note) = ports.live.pop() {
-            out.add(note);
-            live = true;
-        }
-        if live {
-            out.sort();
-        }
         if was_playing && !state.playing {
             shared
                 .clock
                 .song_finished
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        let heard = if was_playing {
+            due(origin, start, SAMPLE_RATE)
+        } else {
+            Instant::now()
+        };
         for e in out.as_slice() {
+            if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. }) {
+                continue;
+            }
             let timed = Timed {
-                due: due(origin, start + u64::from(e.frame), SAMPLE_RATE),
+                due: due(heard, u64::from(e.frame), SAMPLE_RATE),
                 track: e.track,
                 kind: e.kind,
             };

@@ -22,6 +22,8 @@ fn record(at: u64, port: i32, msg: Msg) -> Record {
         port,
         msg: crate::midi::monitor::Observed::Midi(msg),
         parameter: None,
+        decoded: None,
+        sysex: Vec::new(),
     }
 }
 
@@ -141,6 +143,8 @@ fn the_log_keeps_the_newest_numbers_them_and_captures_to_a_file() {
         port: 0,
         msg: crate::midi::monitor::Observed::Midi(Msg::Clock),
         parameter: None,
+        profile: None,
+        sysex: Vec::new(),
     };
     monitor.push((0..3).map(tap));
     monitor.capture(None).unwrap();

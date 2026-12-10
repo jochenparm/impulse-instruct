@@ -180,10 +180,20 @@ impl MonitorPanel {
                     let mut message = match r.msg {
                         crate::midi::monitor::Observed::Midi(msg) => describe(&msg),
                         crate::midi::monitor::Observed::SysEx { sysex_bytes } => {
-                            format!("SysEx ({sysex_bytes} bytes)")
+                            use std::fmt::Write as _;
+                            let mut raw = format!("SysEx ({sysex_bytes} bytes)");
+                            for byte in r.sysex.iter().take(16) {
+                                let _ = write!(raw, " {byte:02X}");
+                            }
+                            if sysex_bytes > 16 && !r.sysex.is_empty() {
+                                raw.push_str(" …");
+                            }
+                            raw
                         }
                     };
-                    if let Some(name) = &r.parameter {
+                    if let Some(decoded) = &r.decoded {
+                        message = format!("{decoded}  ·  {message}");
+                    } else if let Some(name) = &r.parameter {
                         message.push_str("  ");
                         message.push_str(name);
                     }

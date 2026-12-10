@@ -13,6 +13,7 @@ pub struct Devices {
     selected: Option<String>,
     profile: Option<device::DeviceProfile>,
     destination: Option<String>,
+    monitor_port: Option<String>,
     parameter: String,
     channel: u8,
     value: u16,
@@ -61,6 +62,39 @@ impl Devices {
                     Vec::new()
                 }),
             );
+        }
+        if refresh
+            && !studio.profiles.is_empty()
+            && let Err(why) = studio::edit(shared, |_| {})
+        {
+            self.message = why;
+        }
+        port_picker(
+            ui,
+            "Monitor port",
+            &mut self.monitor_port,
+            ports.iter().map(|p| p.name.as_str()),
+        );
+        if let Some(port) = &self.monitor_port {
+            let previous = studio.profiles.get(port).cloned();
+            let mut selected = previous.clone();
+            port_picker(
+                ui,
+                "Monitor profile",
+                &mut selected,
+                self.profiles.iter().flatten().map(String::as_str),
+            );
+            if previous != selected {
+                self.message = studio::edit(shared, |studio| {
+                    if let Some(id) = selected {
+                        studio.profiles.insert(port.clone(), id);
+                    } else {
+                        studio.profiles.remove(port);
+                    }
+                })
+                .err()
+                .unwrap_or_default();
+            }
         }
         let previous = self.selected.clone();
         ComboBox::from_label("Device profile")

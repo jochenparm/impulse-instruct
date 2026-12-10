@@ -267,7 +267,7 @@ pub(super) fn apply(
                 project.modulators.push(Modulation {
                     track: *track,
                     target: *target,
-                    modulator: *m,
+                    modulator: m.clone(),
                 });
             }
         }

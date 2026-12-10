@@ -7,7 +7,7 @@ use egui::{ComboBox, DragValue, Slider, Ui};
 use crate::command::Command;
 use crate::conductor::Handle;
 use crate::engine::params::Parameters;
-use crate::model::{InsertId, ModTarget, Modulator, PPQ, TrackId, modulation::Shape};
+use crate::model::{InsertId, ModTarget, Modulator, TrackId, modulation::Shape};
 
 #[derive(Default)]
 pub(super) struct Modulators {
@@ -17,8 +17,8 @@ pub(super) struct Modulators {
 }
 
 struct Edit {
-    key: (TrackId, ModTarget),
-    original: Modulator,
+    key: (u64, TrackId, ModTarget),
+    original: Option<Modulator>,
     value: Modulator,
 }
 
@@ -129,7 +129,7 @@ impl Modulators {
         }
         let saved = existing()
             .find(|m| m.target == *target)
-            .map(|m| m.modulator);
+            .map(|m| &m.modulator);
         let bounds = match *target {
             ModTarget::Cc { .. } => Some((0.0, 127.0, 127)),
             ModTarget::Param { insert, id } => param(insert, id)
@@ -137,35 +137,21 @@ impl Modulators {
                 .map(|(_, p)| (p.min, p.max, p.steps)),
         };
         if let Some((min, max, steps)) = bounds {
-            let initial = saved.unwrap_or(Modulator {
-                shape: Shape::Sine,
-                period_ticks: PPQ,
-                min,
-                max,
-            });
-            let key = (track.id, *target);
+            let key = (view.epoch(), track.id, *target);
             let fresh = || Edit {
                 key,
-                original: initial,
-                value: initial,
+                original: saved.cloned(),
+                value: saved.cloned().unwrap_or_else(|| Modulator {
+                    min,
+                    max,
+                    ..Modulator::default()
+                }),
             };
             let edit = self.edit.get_or_insert_with(fresh);
-            if edit.key != key || edit.value == edit.original || edit.value == initial {
+            if edit.key != key || edit.original.as_ref() != saved {
                 *edit = fresh();
             }
-            ComboBox::from_label("Shape")
-                .selected_text(format!("{:?}", edit.value.shape))
-                .show_ui(ui, |ui| {
-                    for shape in [Shape::Sine, Shape::Triangle, Shape::Square, Shape::Saw] {
-                        ui.selectable_value(&mut edit.value.shape, shape, format!("{shape:?}"));
-                    }
-                });
-            ui.add(
-                DragValue::new(&mut edit.value.period_ticks)
-                    .range(1..=u32::MAX)
-                    .prefix("Period ")
-                    .suffix(" ticks"),
-            );
+            shape_controls(ui, &mut edit.value);
             for (label, value) in [
                 ("Minimum", &mut edit.value.min),
                 ("Maximum", &mut edit.value.max),
@@ -176,7 +162,7 @@ impl Modulators {
                 }
                 ui.add(slider);
             }
-            let changed = saved != Some(edit.value) && edit.value.min <= edit.value.max;
+            let changed = saved != Some(&edit.value) && edit.value.check(*target).is_ok();
             if ui
                 .add_enabled(changed, egui::Button::new("Set modulator"))
                 .clicked()
@@ -186,7 +172,7 @@ impl Modulators {
                     Command::SetModulator {
                         track: id,
                         target: *target,
-                        modulator: Some(edit.value),
+                        modulator: Some(edit.value.clone()),
                     },
                 );
             }
@@ -204,5 +190,77 @@ impl Modulators {
             );
             self.edit = None;
         }
+    }
+}
+
+fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
+    let choices = [
+        (Shape::Sine, "Sine"),
+        (Shape::Triangle, "Triangle"),
+        (Shape::Square, "Square"),
+        (Shape::Saw, "Saw"),
+        (Shape::Random, "Random (sample and hold)"),
+        (Shape::Step, "Step"),
+        (Shape::Envelope, "Note envelope"),
+    ];
+    ComboBox::from_label("Shape")
+        .selected_text(choices.iter().find(|(s, _)| *s == m.shape).unwrap().1)
+        .show_ui(ui, |ui| {
+            for (shape, label) in choices {
+                if ui.selectable_value(&mut m.shape, shape, label).changed()
+                    && shape == Shape::Step
+                    && m.steps.is_empty()
+                {
+                    m.steps = vec![0.0, 1.0];
+                }
+            }
+        });
+    if m.shape == Shape::Envelope {
+        for (label, ticks) in [
+            ("Attack", &mut m.envelope.attack_ticks),
+            ("Decay", &mut m.envelope.decay_ticks),
+            ("Release", &mut m.envelope.release_ticks),
+        ] {
+            ui.add(
+                DragValue::new(ticks)
+                    .prefix(format!("{label} "))
+                    .suffix(" ticks"),
+            );
+        }
+        ui.add(Slider::new(&mut m.envelope.sustain, 0.0..=1.0).text("Sustain"));
+        return;
+    }
+    let period = match m.shape {
+        Shape::Random => "Hold ",
+        Shape::Step => "Step length ",
+        _ => "Period ",
+    };
+    ui.add(
+        DragValue::new(&mut m.period_ticks)
+            .range(1..=u32::MAX)
+            .prefix(period)
+            .suffix(" ticks"),
+    );
+    match m.shape {
+        Shape::Random => {
+            ui.add(DragValue::new(&mut m.seed).prefix("Seed "));
+        }
+        Shape::Step => {
+            for (i, level) in m.steps.iter_mut().enumerate() {
+                ui.add(Slider::new(level, 0.0..=1.0).text(format!("Step {}", i + 1)));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add step").clicked() {
+                    m.steps.push(*m.steps.last().unwrap_or(&0.0));
+                }
+                if ui
+                    .add_enabled(m.steps.len() > 1, egui::Button::new("Remove last step"))
+                    .clicked()
+                {
+                    m.steps.pop();
+                }
+            });
+        }
+        _ => {}
     }
 }

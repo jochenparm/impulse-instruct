@@ -86,12 +86,18 @@ pub struct Client {
 }
 
 /// What arrived at the client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     /// A client or port appeared or changed.
     Changed,
     /// The kernel dropped a port, or all ports of a client.
     Removed { client: i32, port: Option<i32> },
+    /// A variable-length packet for the monitor (never forwarded by a route).
+    SysEx {
+        from: Addr,
+        bytes: Vec<u8>,
+        time: Option<Duration>,
+    },
     /// MIDI from `from`, arrived at our port `at`, at queue time `time`
     /// when the kernel stamped it.
     Midi {
@@ -399,14 +405,27 @@ impl Client {
                         _ => Input::Changed,
                     });
                 }
+                let stamp = ev.flags & sys::SND_SEQ_TIME_STAMP_MASK;
+                let ours = i32::from(ev.queue) == self.queue;
+                let time = (stamp == sys::SND_SEQ_TIME_STAMP_REAL && ours).then(|| {
+                    let real = ev.time.time;
+                    Duration::new(u64::from(real.tv_sec), real.tv_nsec)
+                });
+                if ty == sys::SND_SEQ_EVENT_SYSEX
+                    && ev.flags & sys::SND_SEQ_EVENT_LENGTH_MASK
+                        == sys::SND_SEQ_EVENT_LENGTH_VARIABLE
+                {
+                    // ALSA owns the variable-length event data until the next read.
+                    let ext = ev.data.ext;
+                    if !ext.ptr.is_null() && ext.len != 0 {
+                        let bytes =
+                            std::slice::from_raw_parts(ext.ptr.cast::<u8>(), ext.len as usize)
+                                .to_vec();
+                        return Some(Input::SysEx { from, bytes, time });
+                    }
+                }
                 if let Some(msg) = decode(ev) {
                     let at = i32::from(ev.dest.port);
-                    let stamp = ev.flags & sys::SND_SEQ_TIME_STAMP_MASK;
-                    let ours = i32::from(ev.queue) == self.queue;
-                    let time = (stamp == sys::SND_SEQ_TIME_STAMP_REAL && ours).then(|| {
-                        let real = ev.time.time;
-                        Duration::new(u64::from(real.tv_sec), real.tv_nsec)
-                    });
                     return Some(Input::Midi {
                         at,
                         from,

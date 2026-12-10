@@ -971,7 +971,6 @@ impl Conductor {
             let owner = project.clip(active.clip).map(|(owner, _)| owner.id);
             owner == Some(*track)
         });
-        let was_playing = self.session.perf.playing;
         self.log.push(LogEntry {
             rev: self.last_rev,
             author,
@@ -989,9 +988,8 @@ impl Conductor {
         self.shared.publish_controls(std::iter::empty());
         self.shared.publish_insert_controls(std::iter::empty());
         self.send_snapshot(None);
-        if was_playing {
-            self.unsent.push_back(ClockMsg::Stop);
-        }
+        // Routed live notes can be driving envelopes even with the transport stopped.
+        self.unsent.push_back(ClockMsg::Stop);
         self.publish();
         self.last_rev
     }

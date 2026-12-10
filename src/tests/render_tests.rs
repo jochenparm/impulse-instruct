@@ -86,7 +86,7 @@ fn play(
             let (on, pitch) = match e.kind {
                 EventKind::NoteOn { pitch, .. } => (true, pitch),
                 EventKind::NoteOff { pitch } => (false, pitch),
-                EventKind::ModParam { .. } | EventKind::Param { .. } => {
+                EventKind::ModParam { .. } | EventKind::ModCc { .. } | EventKind::Param { .. } => {
                     panic!("no automation here")
                 }
             };
@@ -327,6 +327,7 @@ fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
             period_ticks: 960,
             min: 0.0,
             max: 1.0,
+            ..Modulator::default()
         },
     });
     for block in [64, 77, 128, 1000] {
@@ -351,7 +352,9 @@ fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
                         }
                         continue;
                     }
-                    EventKind::Param { .. } => panic!("no automation here"),
+                    EventKind::Param { .. } | EventKind::ModCc { .. } => {
+                        panic!("no automation here")
+                    }
                 };
                 events.push((sample, on, pitch));
             }

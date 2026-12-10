@@ -39,7 +39,7 @@ pub enum Observed {
 
 /// What the MIDI thread saw: when, which way, and the other side's port
 /// (one of Kapellmeister's own virtual ports for what it sends there).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Tap {
     pub at: Instant,
     pub dir: Dir,
@@ -47,6 +47,8 @@ pub struct Tap {
     pub port: i32,
     pub msg: Observed,
     pub parameter: Option<std::sync::Arc<str>>,
+    pub profile: Option<std::sync::Arc<super::device_monitor::PortProfile>>,
+    pub sysex: Vec<u8>,
 }
 
 /// One message in the log.
@@ -62,6 +64,11 @@ pub struct Record {
     pub msg: Observed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameter: Option<std::sync::Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<super::device_monitor::Decoded>,
+    /// First 256 wire bytes. msg.sysex_bytes gives the full frame size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sysex: Vec<u8>,
 }
 
 /// Which records to show: those `when` matches, one way, from or to one
@@ -265,7 +272,16 @@ impl Monitor {
             next,
             capture,
         } = &mut *log;
-        for tap in taps {
+        for mut tap in taps {
+            let decoded = tap
+                .profile
+                .as_ref()
+                .and_then(|p| p.decode(tap.dir, tap.msg, &tap.sysex));
+            // Keep large patch dumps out of the ring of 20,000 historical records.
+            if tap.sysex.len() > 256 {
+                tap.sysex.truncate(256);
+                tap.sysex.shrink_to_fit();
+            }
             let record = Record {
                 seq: *next,
                 at: self.ns(tap.at),
@@ -274,6 +290,8 @@ impl Monitor {
                 port: tap.port,
                 msg: tap.msg,
                 parameter: tap.parameter,
+                decoded,
+                sysex: tap.sysex,
             };
             *next += 1;
             if let Some((path, file)) = capture.as_mut() {

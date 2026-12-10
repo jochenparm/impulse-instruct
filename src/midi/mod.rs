@@ -3,6 +3,7 @@
 
 pub mod clock_sync;
 pub mod device;
+pub mod device_monitor;
 pub mod file;
 pub mod io;
 pub mod modulation;
