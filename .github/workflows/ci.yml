@@ -77,6 +77,5 @@ jobs:
           cargo test --workspace
           cargo test -p km-host --features lv2
 
-      - name: Build with Ableton Link
-        # Link is compiled from C++ through cmake; make sure that keeps working.
-        run: cargo check --features link
+      - name: Build without Ableton Link
+        run: cargo check -p kapellmeister --no-default-features
