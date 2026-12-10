@@ -53,6 +53,8 @@ pub const IDS_MOVED: &str = "the project changed while this was prepared, so not
 pub struct Done {
     pub rev: u64,
     pub created: Vec<Created>,
+    /// Absolute tick of the snapshot switch, or None for an immediate commit.
+    pub landing_bar: Option<u64>,
 }
 
 pub type Reply = Sender<Result<Done, Refusal>>;
@@ -427,6 +429,55 @@ impl Handle {
     /// Whether the clock plays, and its song position in ticks.
     pub fn clock(&self) -> (bool, f64) {
         self.shared.clock.get()
+    }
+
+    /// Wait on an agent worker thread for an accepted snapshot's bar. The
+    /// render head leads the speakers. Only a block whose starting tick
+    /// reaches the bar (or a stopped block, which flushes pending edits)
+    /// establishes a time by which the edit is audible.
+    pub fn wait_for_audible_bar(&self, bar: u64, timeout: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        let mut previous = None;
+        let mut first_block = None;
+        loop {
+            let now = Instant::now();
+            let (playing, rendered) = self.clock();
+            let mut wait = POLL;
+            if let Some(anchor) = self.shared.clock.anchor() {
+                if playing
+                    && let Some((old_head, old_tick)) = previous
+                    && (rendered < old_head || anchor.tick < old_tick)
+                {
+                    return Err("transport moved backwards before the device change".into());
+                }
+                previous = playing.then_some((rendered, anchor.tick));
+                let reached = if playing {
+                    anchor.rate > 0.0 && anchor.tick >= bar as f64 && rendered >= anchor.tick
+                } else {
+                    anchor.rate == 0.0
+                };
+                if reached {
+                    // Newer blocks can all have future timestamps. Remember
+                    // the first qualifying block while the transport agrees.
+                    let heard_by = match first_block {
+                        Some((was_playing, at)) if was_playing == playing => at,
+                        _ => anchor.at,
+                    };
+                    if now >= heard_by {
+                        return Ok(());
+                    }
+                    first_block = Some((playing, heard_by));
+                    wait = wait.min(heard_by - now);
+                } else {
+                    first_block = None;
+                }
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err("timed out waiting for the audible bar".into());
+            }
+            std::thread::sleep(wait.min(remaining));
+        }
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -946,6 +997,7 @@ impl Conductor {
             Done {
                 rev: self.session.project.rev,
                 created: applied.created,
+                landing_bar: bar,
             }
         });
         if let Err(refusal) = &outcome {

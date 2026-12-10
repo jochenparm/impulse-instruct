@@ -622,7 +622,7 @@ fn edit_clip(
 }
 
 /// The track `id`, after checking `author` may change it.
-fn writable_track<'p>(
+pub(crate) fn writable_track<'p>(
     project: &'p Project,
     author: &Author,
     id: TrackId,
