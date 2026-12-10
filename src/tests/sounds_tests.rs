@@ -139,6 +139,7 @@ fn sounds_are_kept_by_name_and_never_written_over() {
     // One edited by hand with no tags still reads.
     let by_hand = r#"{"name":"Mine","plugin":"clap:test.synth","role":"lead"}"#;
     std::fs::write(dir.join("sounds/mine.json"), by_hand).unwrap();
+    std::fs::write(dir.join("sounds/mine.state"), b"patch").unwrap();
     assert!(
         sounds
             .list()
@@ -356,19 +357,19 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
             assert_eq!(at, ListenPoint::Track(TrackId(0)));
             Ok(heard(seconds, |t| [sine(110.0, 0.3, t); 2]))
         }),
-        state: Arc::new(|track| match track {
+        state: Arc::new(|track, _| match track {
             TrackId(0) => Ok(b"patch".to_vec()),
             other => Err(format!("{other} runs no plugin")),
         }),
         set_state: Arc::new({
             let loaded = loaded.clone();
-            move |track, state| {
+            move |track, _, state| {
                 loaded.lock().unwrap().push((track, state));
                 Ok(())
             }
         }),
-        presets: Arc::new(|_| Ok(shipped())),
-        load_preset: Arc::new(move |track, id| {
+        presets: Arc::new(|_, _| Ok(shipped())),
+        load_preset: Arc::new(move |track, _, id| {
             loaded.lock().unwrap().push((track, id.into_bytes()));
             Ok(())
         }),
@@ -386,7 +387,7 @@ fn saving_a_stopped_instrument_tags_its_saved_patch() {
     let registry = Registry::with(vec![sine_entry(plugin)]);
     let dir = home("offline-tags");
     let mut outside = engine(dir.clone(), Arc::new(Mutex::new(Vec::new())));
-    outside.state = Arc::new(|_| Ok(sine_state(0.25, 0.0)));
+    outside.state = Arc::new(|_, _| Ok(sine_state(0.25, 0.0)));
     outside.ears = Arc::new(|_, _| panic!("the stopped track cannot supply the audition"));
     let patch = Sound {
         plugin: SINE.into(),
@@ -641,6 +642,25 @@ fn loading_a_sound_resets_the_instrument_and_waits_for_the_turn() {
     assert!(drummer.cmds.is_empty() && drummer.effects.is_empty());
 }
 
+#[test]
+fn a_turn_keeps_and_replaces_the_same_instrument_in_separate_steps() {
+    let save = || {
+        (
+            "save_sound",
+            json!({ "track": 0, "name": "Mine", "role": "lead", "tags": [] }),
+        )
+    };
+    let load = || ("load_sound", json!({ "track": 0, "sound": "rubber-bass" }));
+    for [first, second] in [[save(), load()], [load(), save()]] {
+        let mut stage = Stage::for_player(rig(), "Bassist");
+        assert!(tool(&mut stage, first.0, first.1).0);
+        let before = (stage.cmds.len(), stage.effects.clone());
+        let (ok, why) = tool(&mut stage, second.0, second.1);
+        assert!(!ok && why.contains("separate turns"), "{why}");
+        assert_eq!((stage.cmds.len(), stage.effects), before);
+    }
+}
+
 // ─── a whole turn ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -669,8 +689,26 @@ fn a_turn_that_only_keeps_a_sound_still_carries_it_out() {
 fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
     let dir = home("leader");
     let loaded = Arc::new(Mutex::new(Vec::new()));
-    let outside = engine(dir.clone(), loaded.clone());
-    let conductor = spawn(rig(), Box::new(|_| true)).0;
+    let mut outside = engine(dir.clone(), loaded.clone());
+    let set_state = outside.set_state.clone();
+    let (observed, entered) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    outside.set_state = Arc::new(move |track, plugin, state| {
+        observed
+            .send((track, state.clone()))
+            .map_err(|e| e.to_string())?;
+        if track == TrackId(2) && state == b"patch" {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+        }
+        set_state(track, plugin, state)
+    });
+    let mut session = rig();
+    Arc::make_mut(&mut session.project.tracks[0]).owner = None;
+    let conductor = spawn(session, Box::new(|_| true)).0;
     // A model is made for each turn: the first keeps the sound, the next
     // loads it.
     let turn = Arc::new(AtomicU32::new(0));
@@ -683,10 +721,11 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
             Ok(says("Kept it.")),
         ];
         let loads = [
-            Ok(calls(&[(
-                "load_sound",
-                json!({ "track": 2, "sound": "rubber" }),
-            )])),
+            Ok(calls(&[
+                ("load_sound", json!({ "track": 2, "sound": "rubber" })),
+                ("load_sound", json!({ "track": 2, "sound": "bright" })),
+                ("load_sound", json!({ "track": 0, "sound": "bright" })),
+            ])),
             Ok(says("Loaded it.")),
         ];
         let script = match turn.fetch_add(1, Ordering::Relaxed) {
@@ -735,15 +774,51 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
 
     // The library is read when a turn begins, so the next one finds it.  No
     // engine runs here: the test says that the plugin has started.
+    Sounds::at(&dir)
+        .save(&sound("Bright", "lead", &[]), b"bright")
+        .unwrap();
     let started = Arc::new(Parameters::new(SYNTH.into(), Vec::new()));
     conductor
         .shared()
-        .publish_controls([(TrackId(2), started)].into_iter());
-    agents.prompt("put it on the empty track");
-    until("loaded sound", &|| {
-        said("Loaded the sound rubber on track 2.")
+        .publish_controls([(TrackId(2), started.clone()), (TrackId(0), started)].into_iter());
+    agents.prompt("put the sounds on the tracks");
+    // While the first load is held, only the other track can enter its plugin.
+    let mut started: Vec<_> = (0..2)
+        .map(|_| {
+            entered
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "load did not enter: {e}: {:?}",
+                        agents.status(|s| s.lines.clone())
+                    )
+                })
+        })
+        .collect();
+    started.sort();
+    assert_eq!(
+        started,
+        [
+            (TrackId(0), b"bright".to_vec()),
+            (TrackId(2), b"patch".to_vec())
+        ]
+    );
+    assert!(matches!(
+        entered.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    release.send(()).unwrap();
+    until("ordered loads", &|| {
+        said("Loaded the sound bright on track 2.")
     });
-    assert_eq!(*loaded.lock().unwrap(), [(TrackId(2), b"patch".to_vec())]);
+    let sequence: Vec<_> = loaded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(track, _)| *track == TrackId(2))
+        .map(|(_, state)| state.clone())
+        .collect();
+    assert_eq!(sequence, [b"patch".to_vec(), b"bright".to_vec()]);
     let view = conductor.view();
     let instrument = view.session.project.tracks[2].instrument.as_ref();
     assert_eq!(instrument.unwrap().plugin, SYNTH);
@@ -814,4 +889,137 @@ fn sound_integrity_incomplete_writes_stay_out_of_the_library() {
     std::fs::write(store.join("orphan.state"), b"no description").unwrap();
     assert!(library.source("orphan").is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sound_integrity_pending_work_cannot_save_or_load_a_replacement_instrument() {
+    use super::engine_tests::sine_rig;
+    let Some(rig) = sine_rig() else { return };
+    let dir = home("replaced-instrument");
+    let library = Sounds::at(&dir);
+    let outside = Outside::new(Some(rig.supervisor.clone()), dir.clone());
+    let track = TrackId(0);
+    // The queued request named the VST3. The CLAP on this track accepts the same state bytes.
+    let patch = Sound {
+        plugin: "vst3:4B4D544553542053494E452056535433".into(),
+        ..sound("Tone", "lead", &[])
+    };
+    let before = rig.supervisor.state(track).unwrap();
+    let quiet = [0.25f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+    assert_ne!(before, quiet);
+    let id = library.save(&patch, &quiet).unwrap();
+    let captured = keep(&outside, &Registry::default(), false, track, patch);
+    let loaded = put(&outside, track, &id);
+    let unchanged = rig.supervisor.state(track).unwrap() == before;
+    assert!(
+        captured.is_err() && loaded.is_err() && unchanged,
+        "save={captured:?}, load={loaded:?}, original patch preserved={unchanged}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sound_readiness_rejects_a_stale_control_bank_and_an_unstarted_plugin() {
+    let conductor = spawn(rig(), Box::new(|_| true)).0;
+    let controls = Arc::new(Parameters::new(SYNTH.into(), vec![]));
+    conductor
+        .shared()
+        .publish_controls([(TrackId(1), controls.clone())].into_iter());
+    let ready =
+        |track| agent::wait_for_instrument(&conductor, TrackId(track), SYNTH, Duration::ZERO);
+    assert!(ready(1).unwrap_err().contains("clap:drums"));
+    assert!(ready(0).unwrap_err().contains("did not start"));
+    conductor
+        .shared()
+        .publish_controls([(TrackId(0), controls)].into_iter());
+    ready(0).unwrap();
+}
+
+/// Track 0's engine refuses the guard while its old control bank is still
+/// published. The drums on track 1 mark the next scan, so repeated requests
+/// for the old bank are observable without guessing when the leader woke up.
+fn preset_index_recovers_on(replacement: TrackId) {
+    let dir = home("index-retry");
+    let known = |plugin: &str| Arc::new(Parameters::new(plugin.into(), Vec::new()));
+    let old = known(SYNTH);
+    let drums = known("clap:drums");
+    let setup = Transaction {
+        author: Author::User,
+        label: "second synth".into(),
+        at: At::Now,
+        cmds: vec![Command::SetInstrument {
+            track: TrackId(2),
+            plugin: Some(SYNTH.into()),
+        }],
+    };
+    let session = apply_tx(rig(), &setup, 0).unwrap().session;
+    let conductor = spawn(session, Box::new(|_| true)).0;
+    let shared = conductor.shared();
+    shared.publish_controls([(TrackId(0), old.clone()), (TrackId(1), drums.clone())].into_iter());
+
+    let (observed, calls) = crossbeam_channel::bounded(1);
+    let stale = old.clone();
+    let engine = conductor.clone();
+    let outside = Outside {
+        presets: Arc::new(move |track, plugin| {
+            let bank = engine
+                .shared()
+                .controls(track, plugin)
+                .ok_or("wrong plugin")?;
+            observed
+                .send((track, plugin.to_owned()))
+                .map_err(|e| e.to_string())?;
+            if Arc::ptr_eq(&bank, &stale) {
+                return Err("instrument changed before preset discovery".into());
+            }
+            Ok(shipped())
+        }),
+        ..Outside::new(None, dir.clone()).without_provider()
+    };
+    let _agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::with(Vec::new()),
+        agent::models(true),
+        outside,
+    );
+    let next = || {
+        calls
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no preset discovery")
+    };
+    assert_eq!(next(), (TrackId(0), SYNTH.into()));
+    assert_eq!(next(), (TrackId(1), "clap:drums".into()));
+    let sounds = Sounds::at(&dir);
+    assert!(!sounds.indexed(SYNTH));
+
+    let mut banks = vec![(TrackId(1), drums), (replacement, known(SYNTH))];
+    if replacement != TrackId(0) {
+        banks.push((TrackId(0), old));
+    }
+    shared.publish_controls(banks.into_iter());
+    assert_eq!(next(), (replacement, SYNTH.into()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sounds.indexed(SYNTH) {
+        assert!(
+            Instant::now() < deadline,
+            "the fresh synth's presets were not indexed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sounds
+            .list()
+            .iter()
+            .any(|(_, sound)| sound.plugin == SYNTH && sound.name == "Sub One")
+    );
+}
+
+#[test]
+fn preset_index_retries_a_new_bank_on_the_same_track() {
+    preset_index_recovers_on(TrackId(0));
+}
+
+#[test]
+fn preset_index_failure_on_one_track_does_not_mask_a_second_instance() {
+    preset_index_recovers_on(TrackId(2));
 }

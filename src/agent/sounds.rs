@@ -35,6 +35,17 @@ pub struct Sound {
     pub tags: Vec<String>,
 }
 
+impl Sound {
+    fn read(path: &Path) -> Option<Self> {
+        if !path.with_extension("state").is_file() {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(path).ok()?)
+            .map_err(|e| log::warn!("{}: {e}", path.display()))
+            .ok()
+    }
+}
+
 /// The sounds on disk.
 #[derive(Clone)]
 pub struct Sounds {
@@ -150,12 +161,7 @@ impl Sounds {
                     .to_str()?
                     .strip_suffix(".json")?
                     .to_string();
-                if !path.with_extension("state").is_file() {
-                    return None;
-                }
-                let sound = serde_json::from_slice(&std::fs::read(&path).ok()?)
-                    .map_err(|e| log::warn!("sound {id}: {e}"))
-                    .ok()?;
+                let sound = Sound::read(&path)?;
                 Some((id, sound))
             })
             .collect();
@@ -254,12 +260,18 @@ impl Sounds {
 
     /// What the sound `id` is loaded from.
     pub fn source(&self, id: &str) -> Result<Source, String> {
+        self.resolve(id).map(|(_, source)| source)
+    }
+
+    fn resolve(&self, id: &str) -> Result<(String, Source), String> {
         let unknown = || format!("there is no sound {id}");
-        // A saved patch needs both the published description and its state.
-        if !id.is_empty() && id == slug(id) && self.dir.join(format!("{id}.json")).is_file() {
-            return std::fs::read(self.dir.join(format!("{id}.state")))
-                .map(Source::State)
-                .map_err(|e| format!("cannot read saved sound {id}: {e}"));
+        if !id.is_empty()
+            && id == slug(id)
+            && let Some(sound) = Sound::read(&self.dir.join(format!("{id}.json")))
+        {
+            let state = std::fs::read(self.dir.join(format!("{id}.state")))
+                .map_err(|e| format!("cannot read saved sound {id}: {e}"))?;
+            return Ok((sound.plugin, Source::State(state)));
         }
         let (file, n) =
             preset_slot(id.strip_prefix("preset:").unwrap_or(id)).ok_or_else(unknown)?;
@@ -268,7 +280,7 @@ impl Sounds {
             .pop()
             .ok_or_else(unknown)?;
         let preset = shipped.presets.get(n).ok_or_else(unknown)?;
-        Ok(Source::Preset(preset.id.clone()))
+        Ok((shipped.plugin, Source::Preset(preset.id.clone())))
     }
 }
 
@@ -344,7 +356,7 @@ pub fn keep(
     track: TrackId,
     mut sound: Sound,
 ) -> Result<String, String> {
-    let state = (outside.state)(track)?;
+    let state = (outside.state)(track, &sound.plugin)?;
     let heard = audition(registry, &sound.plugin, &state).or_else(|| {
         if playing {
             (outside.ears)(ListenPoint::Track(track), HEARD).ok()
@@ -364,8 +376,25 @@ pub fn keep(
 
 /// Put the sound `id` into the instrument on `track`.
 pub fn put(outside: &Outside, track: TrackId, id: &str) -> Result<(), String> {
-    match Sounds::at(&outside.home).source(id)? {
-        Source::State(state) => (outside.set_state)(track, state),
-        Source::Preset(preset) => (outside.load_preset)(track, preset),
+    put_for(outside, track, id, None)
+}
+
+pub(super) fn put_for(
+    outside: &Outside,
+    track: TrackId,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let (plugin, source) = Sounds::at(&outside.home).resolve(id)?;
+    if let Some(expected) = expected
+        && expected != plugin
+    {
+        return Err(format!(
+            "the sound {id} now belongs to {plugin}; this request was for {expected}"
+        ));
+    }
+    match source {
+        Source::State(state) => (outside.set_state)(track, &plugin, state),
+        Source::Preset(preset) => (outside.load_preset)(track, &plugin, preset),
     }
 }
