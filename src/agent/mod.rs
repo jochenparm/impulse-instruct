@@ -8,6 +8,7 @@
 //! the same locks, the same undo and the same log.
 
 pub mod context;
+pub mod schedule;
 pub mod tools;
 pub mod turn;
 
