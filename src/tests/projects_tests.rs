@@ -292,6 +292,56 @@ fn a_restart_takes_up_what_another_instance_saved_since() {
 }
 
 #[test]
+fn a_clean_restart_keeps_the_newest_plugin_patch() {
+    use crate::engine::supervisor::SlotKey;
+    use crate::model::TrackId;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU8;
+
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    let patch = move |byte| vec![(slot, "clap:test.synth".into(), vec![byte])];
+
+    for saved_elsewhere in [false, true] {
+        let data = home("restart-patch");
+        {
+            let session = super::project_file_tests::full();
+            let conductor = spawn(session, Box::new(|_| true)).0;
+            let first = Handle::start(conductor, data.clone());
+            let byte = Arc::new(AtomicU8::new(1));
+            let live = byte.clone();
+            first.engine(Arc::new(move |_| Ok(patch(live.load(Ordering::Relaxed)))));
+            first.save_as("Song", false).unwrap();
+            if saved_elsewhere {
+                let (_, second) = restart(&data);
+                second.open("Song", false, Author::User).unwrap();
+                second.engine(Arc::new(move |_| Ok(patch(2))));
+                second.save().unwrap();
+            } else {
+                byte.store(2, Ordering::Relaxed);
+                first.autosave().unwrap();
+            }
+        }
+        // The retiring autosave thread may still hold the old instance's lock.
+        std::fs::File::open(data.join("autosave.lock"))
+            .unwrap()
+            .lock()
+            .unwrap();
+        let (conductor, projects) = restart(&data);
+        assert!(projects.autosaves());
+        assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(2));
+        projects.save().unwrap();
+        let bytes = std::fs::read(data.join("projects/Song.kmproj")).unwrap();
+        assert_eq!(
+            crate::projects::file::decode(&bytes)
+                .unwrap()
+                .content
+                .states,
+            patch(2)
+        );
+    }
+}
+
+#[test]
 fn unsaved_changes_from_before_a_restart_do_not_write_over_a_newer_save() {
     let data = home("restart-conflict");
     {
