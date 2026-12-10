@@ -55,14 +55,14 @@ fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: boo
     let world = World {
         plugins: &plugins,
         params: &|_, _| None,
+        players: &[],
     };
     run_turn(
         backend,
         context::PRODUCER,
         &producer_tools(),
         &world,
-        base,
-        producer(),
+        Stage::new(base, producer()),
         "The user asks:\nmake a beat".into(),
         limits,
         &AtomicBool::new(cancel),
@@ -231,6 +231,7 @@ fn run(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
     let world = World {
         plugins: &plugins,
         params: &|_, _| None,
+        players: &["Drummer".to_string()],
     };
     let result = run_tool(stage, &world, &call(name, args));
     (result.ok, result.content)

@@ -8,8 +8,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::agent::tools::{Stage, World, run_tool};
-use crate::command::{Author, Command, Created, Session};
+use crate::agent::tools::{Effect, Stage, World, run_tool};
+use crate::command::{Command, Created};
 use crate::llm::backend::BackendError;
 use crate::llm::chat::{ChatBackend, Item, Request, Stop, ToolDef};
 
@@ -28,6 +28,18 @@ impl Limits {
         rounds: 8,
         calls: 40,
         max_output_tokens: 4000,
+    };
+    /// A player writing its part for the next section.
+    pub const PLAYER: Limits = Limits {
+        rounds: 5,
+        calls: 12,
+        max_output_tokens: 8000,
+    };
+    /// A player's small change inside the playing section.
+    pub const TOUCH: Limits = Limits {
+        rounds: 2,
+        calls: 3,
+        max_output_tokens: 1500,
     };
 }
 
@@ -51,6 +63,8 @@ pub struct Turn {
     pub cmds: Vec<Command>,
     /// What those commands created on the turn's copy, in order.
     pub created: Vec<Created>,
+    /// What the turn decided about the band, kept like the commands.
+    pub effects: Vec<Effect>,
     /// What the model said, across all rounds.
     pub text: String,
     /// Calls that were refused or malformed.
@@ -59,20 +73,19 @@ pub struct Turn {
     pub end: TurnEnd,
 }
 
-/// Run one turn for `author` on a copy of `base`, starting from `message`.
+/// Run one turn on `stage`, the agent's private copy of the session,
+/// starting from `message`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn(
     backend: &mut dyn ChatBackend,
     system: &str,
     tools: &[ToolDef],
     world: &World<'_>,
-    base: Session,
-    author: Author,
+    mut stage: Stage,
     message: String,
     limits: Limits,
     cancel: &AtomicBool,
 ) -> Turn {
-    let mut stage = Stage::new(base, author);
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
     let end = loop {
@@ -136,6 +149,7 @@ pub fn run_turn(
     Turn {
         cmds: if keep { stage.cmds } else { Vec::new() },
         created: if keep { stage.created } else { Vec::new() },
+        effects: if keep { stage.effects } else { Vec::new() },
         text,
         refused: stage.refused,
         rounds,
