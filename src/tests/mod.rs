@@ -35,6 +35,7 @@ mod secrets_tests;
 mod seed_patterns_tests;
 mod senses_tests;
 mod seq_aux_tests;
+mod sounds_tests;
 mod spectrum_onset_tests;
 mod style_resolve_tests;
 mod theme_color_tests;

@@ -16,6 +16,7 @@ pub mod listen;
 pub mod outside;
 pub mod profile;
 pub mod schedule;
+pub mod sounds;
 pub mod tools;
 pub mod turn;
 
@@ -58,6 +59,10 @@ const REMEMBERED: usize = 4;
 const TICK: Duration = Duration::from_millis(40);
 /// Turns that may run at the same time.
 const MAX_TURNS: usize = 6;
+/// How long after a turn landed its changes have reached the plugins.
+const SETTLE: Duration = Duration::from_millis(500);
+/// How long a sound waits for its plugin to start before it is given up.
+const PLUGIN_START: Duration = Duration::from_secs(15);
 /// How often the band leader looks for plugins it does not know.
 const SCAN: Duration = Duration::from_secs(1);
 
@@ -261,6 +266,7 @@ pub fn take_turn(
     let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
     let insert_params = |insert| conductor.shared().insert_controls(insert);
+    let library = sounds::Sounds::at(&outside.home).list();
     // What is known about the plugins this agent can shape goes with it.
     let mine = match job.scope {
         Scope::Producer => None,
@@ -296,6 +302,7 @@ pub fn take_turn(
         players: &players,
         listen: &listen,
         insert_params: &insert_params,
+        sounds: &library,
     };
     let stage_on = |session: Session| match job.scope {
         Scope::Producer => Stage::new(session, author.clone()),
@@ -367,10 +374,14 @@ pub fn take_turn(
             }
         };
         for effect in &mut effects {
-            if let Effect::Plan { scene, .. } = effect
-                && let Some(&new) = ids.get(&u64::from(scene.0))
-            {
-                scene.0 = new as u32;
+            // An effect may name something this turn made: its id moved too.
+            let id = match effect {
+                Effect::Plan { scene, .. } => &mut scene.0,
+                Effect::SaveSound { track, .. } | Effect::LoadSound { track, .. } => &mut track.0,
+                Effect::Hire { .. } | Effect::Dismiss { .. } => continue,
+            };
+            if let Some(&new) = ids.get(&u64::from(*id)) {
+                *id = new as u32;
             }
         }
         let tx = Transaction {
@@ -965,6 +976,36 @@ impl Leader {
                     }
                 }
                 Effect::Plan { .. } => {}
+                Effect::SaveSound { track, sound } => {
+                    let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
+                    let (track, sound) = (*track, sound.clone());
+                    self.start(move || {
+                        // What the turn changed reaches the plugin a moment after it lands.
+                        std::thread::sleep(SETTLE);
+                        let name = sound.name.clone();
+                        let kept = sounds::keep(&outside, conductor.clock().0, track, sound);
+                        Finished::Note(vec![note(match kept {
+                            Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),
+                            Err(why) => format!("Could not keep the sound of {track}: {why}."),
+                        })])
+                    });
+                }
+                Effect::LoadSound { track, plugin, id } => {
+                    let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
+                    let (track, plugin, id) = (*track, plugin.clone(), id.clone());
+                    self.start(move || {
+                        // The plugin may have to start first.
+                        let asked = Instant::now();
+                        let runs = || conductor.shared().controls(track, &plugin).is_some();
+                        while !runs() && asked.elapsed() < PLUGIN_START {
+                            std::thread::sleep(SETTLE / 5);
+                        }
+                        Finished::Note(vec![note(match sounds::put(&outside, track, &id) {
+                            Ok(()) => format!("Loaded the sound {id} on {track}."),
+                            Err(why) => format!("Could not load the sound {id} on {track}: {why}."),
+                        })])
+                    });
+                }
             }
         }
     }
@@ -1014,6 +1055,7 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Compose(player, outcome) => {
+                self.band_changes(&outcome.effects);
                 let view = self.conductor.view();
                 let scene = self.jam.as_ref().and_then(|jam| jam.next_scene);
                 if scene.is_some_and(|s| jam::composed(&view.session.project, s, &player)) {
@@ -1026,6 +1068,7 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Touch(player, outcome) => {
+                self.band_changes(&outcome.effects);
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
             }
