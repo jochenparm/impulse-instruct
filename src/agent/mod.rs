@@ -39,7 +39,7 @@ use crate::engine::supervisor::{ListenPoint, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
 use crate::llm::chat::ChatBackend;
 use crate::llm::mock::MockBackend;
-use crate::model::SceneId;
+use crate::model::{SceneId, TrackId};
 use crate::paths;
 
 use context::Exchange;
@@ -534,6 +534,49 @@ pub fn prompt_turn(
     outcome
 }
 
+fn check_instrument(
+    conductor: &conductor::Handle,
+    track: TrackId,
+    plugin: &str,
+) -> Result<(), String> {
+    let view = conductor.view();
+    match view
+        .session
+        .project
+        .track(track)
+        .and_then(|t| t.instrument.as_ref())
+    {
+        Some(instrument) if instrument.plugin == plugin => Ok(()),
+        Some(instrument) => Err(format!(
+            "{track} now has {} (expected {plugin})",
+            instrument.plugin
+        )),
+        None => Err(format!("{track} no longer has {plugin}")),
+    }
+}
+
+pub(crate) fn wait_for_instrument(
+    conductor: &conductor::Handle,
+    track: TrackId,
+    plugin: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        check_instrument(conductor, track, plugin)?;
+        if conductor.shared().controls(track, plugin).is_some() {
+            return Ok(());
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(format!("{plugin} did not start on {track} in time"));
+        }
+        std::thread::sleep(remaining.min(SETTLE / 5));
+    }
+}
+
+type SoundJob = Box<dyn FnOnce() -> Line + Send>;
+
 /// A turn that finished on its own thread.
 enum Finished {
     Prompt(Outcome, Memory),
@@ -544,6 +587,7 @@ enum Finished {
     Note(Vec<Line>),
     /// What the user said, in words.
     Heard(Result<String, String>),
+    Sound(TrackId, Line),
 }
 
 /// Start the agents.  With `mock` they never call a provider; without a
@@ -595,6 +639,7 @@ pub fn spawn_with(
         done,
         memory: Some(Memory::default()),
         prompts: VecDeque::new(),
+        sound_jobs: BTreeMap::new(),
         styles: BTreeMap::new(),
         heat: 0.5,
         jam: None,
@@ -629,6 +674,8 @@ struct Leader {
     /// The Producer's memory; away while its prompt turn runs.
     memory: Option<Memory>,
     prompts: VecDeque<String>,
+    /// A track appears while a sound job runs; later jobs on that track wait their turn.
+    sound_jobs: BTreeMap<TrackId, VecDeque<SoundJob>>,
     /// How each player plays, as the Producer described it when hiring.
     styles: BTreeMap<String, String>,
     heat: f32,
@@ -801,7 +848,7 @@ impl Leader {
             .map_or_else(|| plugin.clone(), |entry| entry.desc.name.clone());
         let presets = self.outside.presets.clone();
         self.start(move || {
-            let listed = presets(track)
+            let listed = presets(track, &plugin)
                 .and_then(|presets| Ok((library.index(&plugin, &presets)?, presets.len())));
             Finished::Note(match listed {
                 Ok((true, count)) => vec![note(format!(
@@ -1102,6 +1149,15 @@ impl Leader {
         }
     }
 
+    fn sound_job(&mut self, track: TrackId, work: impl FnOnce() -> Line + Send + 'static) {
+        if let Some(waiting) = self.sound_jobs.get_mut(&track) {
+            waiting.push_back(Box::new(work));
+        } else {
+            self.sound_jobs.insert(track, VecDeque::new());
+            self.start(move || Finished::Sound(track, work()));
+        }
+    }
+
     /// Apply the effects of a completed turn.
     fn band_changes(&mut self, effects: &[Effect]) {
         for effect in effects {
@@ -1121,16 +1177,18 @@ impl Leader {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
                     let registry = self.registry.clone();
                     let (track, sound) = (*track, sound.clone());
-                    self.start(move || {
+                    self.sound_job(track, move || {
                         // What the turn changed reaches the plugin a moment after it lands.
                         std::thread::sleep(SETTLE);
                         let name = sound.name.clone();
                         let kept =
-                            sounds::keep(&outside, &registry, conductor.clock().0, track, sound);
-                        Finished::Note(vec![note(match kept {
+                            check_instrument(&conductor, track, &sound.plugin).and_then(|()| {
+                                sounds::keep(&outside, &registry, conductor.clock().0, track, sound)
+                            });
+                        note(match kept {
                             Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),
                             Err(why) => format!("Could not keep the sound of {track}: {why}."),
-                        })])
+                        })
                     });
                 }
                 Effect::Say { track, text } => {
@@ -1156,17 +1214,13 @@ impl Leader {
                 Effect::LoadSound { track, plugin, id } => {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
                     let (track, plugin, id) = (*track, plugin.clone(), id.clone());
-                    self.start(move || {
-                        // The plugin may have to start first.
-                        let asked = Instant::now();
-                        let runs = || conductor.shared().controls(track, &plugin).is_some();
-                        while !runs() && asked.elapsed() < PLUGIN_START {
-                            std::thread::sleep(SETTLE / 5);
-                        }
-                        Finished::Note(vec![note(match sounds::put(&outside, track, &id) {
+                    self.sound_job(track, move || {
+                        let loaded = wait_for_instrument(&conductor, track, &plugin, PLUGIN_START)
+                            .and_then(|()| sounds::put_for(&outside, track, &id, Some(&plugin)));
+                        note(match loaded {
                             Ok(()) => format!("Loaded the sound {id} on {track}."),
                             Err(why) => format!("Could not load the sound {id} on {track}: {why}."),
-                        })])
+                        })
                     });
                 }
                 Effect::Device(control) => {
@@ -1250,6 +1304,18 @@ impl Leader {
                     Ok(words) if words.is_empty() => self.say(vec![note("Heard no words.")]),
                     Ok(words) => self.prompts.push_back(words + voice::SPOKEN),
                     Err(why) => self.say(vec![note(format!("Could not hear you: {why}."))]),
+                }
+            }
+            Finished::Sound(track, line) => {
+                self.say(vec![line]);
+                if let Some(next) = self
+                    .sound_jobs
+                    .get_mut(&track)
+                    .and_then(VecDeque::pop_front)
+                {
+                    self.start(move || Finished::Sound(track, next()));
+                } else {
+                    self.sound_jobs.remove(&track);
                 }
             }
         }
