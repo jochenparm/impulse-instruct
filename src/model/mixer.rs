@@ -1,0 +1,146 @@
+//! The mixer: effect inserts on tracks, buses and the master; sends from
+//! tracks (after their fader) to buses; and clips' automation of plugin
+//! parameters.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{StripMix, TrackId};
+
+/// Inserts one chain holds at most, after its instrument if it has one.
+pub const MAX_INSERTS: usize = 7;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct InsertId(pub u32);
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct BusId(pub u32);
+
+impl std::fmt::Display for InsertId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "insert {}", self.0)
+    }
+}
+
+impl std::fmt::Display for BusId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bus {}", self.0)
+    }
+}
+
+/// An effect plugin in a chain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Insert {
+    pub id: InsertId,
+    /// A key from the plugin registry, `<format>:<id>`.
+    pub plugin: String,
+    /// Explicit values in plugin units, by the plugin's parameter id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<u32, f64>,
+    /// Kept loaded, but the signal passes it by.
+    #[serde(default)]
+    pub bypass: bool,
+}
+
+/// Part of a track's signal, after its fader and pan, to a bus.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Send {
+    pub bus: BusId,
+    /// Linear, 0..=2.
+    pub level: f32,
+}
+
+/// A group strip: what tracks send to it, through its inserts and fader,
+/// into the master.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bus {
+    pub id: BusId,
+    pub name: String,
+    #[serde(default)]
+    pub inserts: Vec<Insert>,
+    /// Gain, pan and mute (solo is a track's).
+    #[serde(default)]
+    pub mix: StripMix,
+}
+
+/// Every track and bus, through the master's inserts and gain, then the
+/// safety limiter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Master {
+    pub inserts: Vec<Insert>,
+    /// Linear, 0..=2.
+    pub gain: f32,
+}
+
+impl Default for Master {
+    fn default() -> Self {
+        Master {
+            inserts: Vec::new(),
+            gain: 1.0,
+        }
+    }
+}
+
+/// A strip that holds inserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StripRef {
+    Track { track: TrackId },
+    Bus { bus: BusId },
+    Master,
+}
+
+/// A parameter a clip can automate: of its track's instrument, or of one
+/// of the track's inserts.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ParamTarget {
+    /// `None` is the instrument.
+    pub insert: Option<InsertId>,
+    pub id: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AutoPoint {
+    /// Ticks from the clip's start.
+    pub tick: u32,
+    /// Plugin units.
+    pub value: f64,
+}
+
+/// One parameter's course through a clip: straight lines between points
+/// (sorted by tick), the first point's value before it and the last one's
+/// after it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Automation {
+    pub target: ParamTarget,
+    pub points: Vec<AutoPoint>,
+}
+
+impl Automation {
+    /// The value at clip tick `tick`; `None` without points.
+    pub fn value_at(&self, tick: f64) -> Option<f64> {
+        let (first, last) = (self.points.first()?, self.points.last()?);
+        if tick <= f64::from(first.tick) {
+            return Some(first.value);
+        }
+        if tick >= f64::from(last.tick) {
+            return Some(last.value);
+        }
+        let after = self.points.partition_point(|p| f64::from(p.tick) <= tick);
+        let (a, b) = (self.points[after - 1], self.points[after]);
+        let span = f64::from(b.tick - a.tick);
+        let along = (tick - f64::from(a.tick)) / span;
+        Some(a.value + (b.value - a.value) * along)
+    }
+}
