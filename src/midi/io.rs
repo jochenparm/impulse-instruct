@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
+use super::clock_sync::{Follower, Motion, Sender as ClockSender};
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, PortInfo, RouterStatus, Table, VirtualPort};
@@ -19,7 +20,7 @@ use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
 use crate::command::{At, Author, Command, Transaction};
-use crate::conductor::{Handle, Shared};
+use crate::conductor::{ClockSource, Handle, Shared};
 use crate::model::ParamTarget;
 use crate::model::routing::{Binding, Endpoint, Kind, Match, Msg, Range, Route};
 use crate::model::{Project, TrackId};
@@ -124,7 +125,7 @@ pub fn route(
             Some((addr, Message::NoteOff { channel, pitch }))
         }
         // Plugin parameters do not go out as MIDI.
-        EventKind::Param { .. } => None,
+        EventKind::Param { .. } | EventKind::ModParam { .. } => None,
     }
 }
 
@@ -183,6 +184,10 @@ impl Output {
 /// What others ask of the MIDI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MidiRequest {
+    Device {
+        port: String,
+        param: super::device::ParameterSend,
+    },
     /// Send these to `to` now.
     Send { to: Endpoint, msgs: Vec<Msg> },
     /// Take these as if they had just arrived from `from`: through its
@@ -216,6 +221,10 @@ const TAPS: usize = 8192;
 
 /// The routes as the MIDI thread runs them.
 struct Routing {
+    clock_in: Option<Addr>,
+    clock_out: Option<Addr>,
+    follower: Follower,
+    clock_sender: ClockSender,
     /// Everything that comes in or goes out, for the monitor.
     taps: Producer<Tap>,
     /// Notes for tracks' instruments, to the engine.
@@ -251,6 +260,10 @@ impl Routing {
     fn new(taps: Producer<Tap>, handle: Handle) -> Routing {
         let shared = handle.shared().clone();
         Routing {
+            clock_in: None,
+            clock_out: None,
+            follower: Follower::default(),
+            clock_sender: ClockSender::default(),
             taps,
             live: shared.take_live_in(),
             shared,
@@ -281,14 +294,22 @@ impl Routing {
             dir,
             client,
             port,
-            msg,
+            msg: super::monitor::Observed::Midi(msg),
+            parameter: None,
         });
     }
 
     /// Follow changed routes or ports: end the notes of routes that moved
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
-    fn update(&mut self, client: &Client, shared: &Shared, project: &Project) {
+    fn update(
+        &mut self,
+        client: &Client,
+        handle: &Handle,
+        project: &Project,
+        origin: (Instant, Duration),
+    ) {
+        let shared = handle.shared();
         let whole = project;
         let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
         let (project, tracks) = (&project.routes[..], tracks);
@@ -352,6 +373,32 @@ impl Routing {
             })
             .collect();
         self.bindings = whole.bindings.clone();
+        let clock_in = studio
+            .clock
+            .input
+            .as_ref()
+            .and_then(|name| super::router::find(self.ports.iter().filter(|p| p.input), name));
+        let clock_out = studio
+            .clock
+            .output
+            .as_ref()
+            .and_then(|name| super::router::find(self.ports.iter().filter(|p| p.output), name))
+            .filter(|addr| Some(*addr) != clock_in);
+        if self.clock_in != clock_in {
+            handle.clock_lost(ClockSource::Midi);
+            self.follower = Follower::default();
+            self.clock_in = clock_in;
+        }
+        if self.clock_out != clock_out {
+            if let Some(old) = self.clock_out {
+                let mut sender = std::mem::take(&mut self.clock_sender);
+                sender.stop(Instant::now(), |at, msg| {
+                    self.queue_clock(client, old, origin, at, msg)
+                });
+                let _ = client.drain();
+            }
+            self.clock_out = clock_out;
+        }
         self.table = next;
         self.subscribe(client);
         self.studio = Some(studio);
@@ -372,10 +419,11 @@ impl Routing {
         });
     }
 
-    /// Take MIDI from the ports routes and bindings start at, and while
+    /// Take MIDI from the clock, route and binding sources, and while
     /// learning from every port that sends any.
     fn subscribe(&mut self, client: &Client) {
         let mut wanted = self.table.sources();
+        wanted.extend(self.clock_in);
         wanted.extend(self.riding.iter().filter_map(|r| match r.from {
             End::Port(addr) => Some(addr),
             End::Virtual(_) | End::Track(_) => None,
@@ -420,6 +468,60 @@ impl Routing {
         self.route(client, &origin, msg, when);
     }
 
+    fn receive_clock(&mut self, handle: &Handle, from: Addr, at: Instant, msg: Msg) {
+        if self.clock_in != Some(from) {
+            return;
+        }
+        let change = self
+            .follower
+            .receive(at, msg, handle.shared().clock.anchor());
+        if let Some(bpm) = change.tempo {
+            handle.external_tempo(ClockSource::Midi, Some(bpm));
+        }
+        match change.transport {
+            Some(Motion::Play(tick)) => handle.external_play_from(ClockSource::Midi, tick),
+            Some(Motion::Stop) => handle.external_stop(ClockSource::Midi),
+            None => {}
+        }
+    }
+
+    fn queue_clock(
+        &mut self,
+        client: &Client,
+        to: Addr,
+        origin: (Instant, Duration),
+        due: Instant,
+        msg: Msg,
+    ) {
+        match client.send_at(to, queue_time(origin, due), msg) {
+            Ok(()) => self.tap(due, Dir::Out, to, msg),
+            Err(e) => log::debug!("MIDI clock: {e}"),
+        }
+    }
+
+    fn drive_clock(&mut self, handle: &Handle, output: &Output) -> bool {
+        let now = Instant::now();
+        if self.follower.expired(now) {
+            handle.clock_lost(ClockSource::Midi);
+        }
+        let (Some(to), Some(mut anchor)) = (self.clock_out, handle.shared().clock.anchor()) else {
+            return false;
+        };
+        let view = handle.view();
+        let whole_tick = anchor.tick.floor().max(0.0) as u64;
+        if let Some(song_tick) = view.timeline_position(whole_tick) {
+            anchor.tick = song_tick as f64 + anchor.tick.fract();
+        }
+        let mut sender = std::mem::take(&mut self.clock_sender);
+        let mut queued = false;
+        sender.schedule(now, anchor, |at, msg| {
+            self.queue_clock(&output.out, to, output.origin, at, msg);
+            queued = true;
+        });
+        self.clock_sender = sender;
+        queued
+    }
+
     /// Where `endpoint` is now, as a source or a destination.
     fn resolve(&self, endpoint: &Endpoint, sending: bool) -> Option<End> {
         match endpoint {
@@ -454,7 +556,13 @@ impl Routing {
     }
 
     /// Carry out a request; why it could not be, if it could not.
-    fn request(&mut self, client: &Client, request: MidiRequest, sounding: &mut Sounding) {
+    fn request(
+        &mut self,
+        client: &Client,
+        handle: &Handle,
+        request: MidiRequest,
+        sounding: &mut Sounding,
+    ) {
         match request {
             MidiRequest::Send { to, msgs } => match self.resolve(&to, false) {
                 Some(end) => msgs.into_iter().for_each(|m| self.send(client, &end, m)),
@@ -465,6 +573,9 @@ impl Routing {
                     let shown = self.shown(client, &origin).unwrap_or(client.addr());
                     let when = at.unwrap_or_else(Instant::now);
                     for msg in msgs {
+                        if let End::Port(addr) = origin {
+                            self.receive_clock(handle, addr, when, msg);
+                        }
                         self.tap(when, Dir::In, shown, msg);
                         self.ride(&origin, msg);
                         self.route(client, &origin, msg, when);
@@ -472,12 +583,48 @@ impl Routing {
                 }
                 None => log::warn!("MIDI: nothing arrives from: no {from}"),
             },
+            MidiRequest::Device { port, param } => {
+                if let Err(why) = self.send_parameter(client, &port, param) {
+                    log::warn!("MIDI device parameter: {why}");
+                }
+            }
             MidiRequest::Panic => self.panic(client, sounding),
             MidiRequest::Learn(target) => {
                 self.learning = target;
                 self.subscribe(client);
             }
         }
+    }
+
+    fn send_parameter(
+        &mut self,
+        client: &Client,
+        port: &str,
+        param: super::device::ParameterSend,
+    ) -> Result<(), String> {
+        use super::monitor::Observed;
+        let addr = super::router::find(self.ports.iter().filter(|p| p.output), port)
+            .ok_or_else(|| format!("no MIDI output destination named {port}"))?;
+        for bytes in param.messages {
+            let msg = if let Some(msg) = Msg::from_bytes(&bytes) {
+                client.send_now(client.addr().port, Some(addr), msg)?;
+                Observed::Midi(msg)
+            } else {
+                client.send_sysex(addr, &bytes)?;
+                Observed::SysEx {
+                    sysex_bytes: bytes.len(),
+                }
+            };
+            let _ = self.taps.push(Tap {
+                at: Instant::now(),
+                dir: Dir::Out,
+                client: addr.client,
+                port: addr.port,
+                msg,
+                parameter: Some(param.label.clone()),
+            });
+        }
+        Ok(())
     }
 
     fn panic(&mut self, client: &Client, sounding: &mut Sounding) {
@@ -763,6 +910,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let (taps, drained) = rtrb::RingBuffer::new(TAPS);
             spawn_monitor(drained, shared.clone());
             let mut routing = Routing::new(taps, handle.clone());
+            let mut controllers = super::modulation::ControllerOutput::default();
             let mut output = Output {
                 out,
                 origin,
@@ -785,21 +933,46 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         } => {
                             let when =
                                 time.map_or_else(Instant::now, |t| arrival(output.origin, t));
+                            if at == output.out.input_port() {
+                                routing.receive_clock(&handle, from, when, msg);
+                            }
                             routing.arrived(&output.out, at, from, msg, when);
                         }
                     }
                 }
                 if routing.rescan {
+                    controllers.reset();
                     // Track outputs look their ports up again as well.
                     output.ports.clear();
                     output.scanned = None;
                 }
                 let view = handle.view();
-                routing.update(&output.out, &shared, &view.session.project);
+                routing.update(&output.out, &handle, &view.session.project, output.origin);
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
-                    routing.request(&output.out, request, &mut output.sounding);
+                    routing.request(&output.out, &handle, request, &mut output.sounding);
                 }
-                let mut sent = false;
+                let now = Instant::now();
+                let tick = shared
+                    .clock
+                    .anchor()
+                    .filter(|a| a.rate > 0.0)
+                    .map(|a| a.tick_at(now))
+                    .filter(|&t| t >= 0.0);
+                let audible = tick.map_or(&view.session.project, |t| view.project_at(t));
+                controllers.update(audible, tick, |dest, controller, value| {
+                    if let Some(addr) = output.resolve(&dest.port) {
+                        routing.send(
+                            &output.out,
+                            &End::Port(addr),
+                            Msg::Control {
+                                channel: dest.channel,
+                                controller,
+                                value,
+                            },
+                        );
+                    }
+                });
+                let mut sent = routing.drive_clock(&handle, &output);
                 while let Ok(ev) = events.pop() {
                     let dest = view
                         .session

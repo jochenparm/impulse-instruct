@@ -203,20 +203,15 @@ impl Client {
     ///
     /// [`drain`]: Client::drain
     pub fn send(&self, dest: Addr, at: Duration, message: Message) -> Result<(), String> {
-        let (kind, channel, pitch, vel) = match message {
-            Message::NoteOn {
-                channel,
-                pitch,
-                vel,
-            } => (sys::SND_SEQ_EVENT_NOTEON, channel, pitch, vel),
-            Message::NoteOff { channel, pitch } => (sys::SND_SEQ_EVENT_NOTEOFF, channel, pitch, 0),
-        };
-        // SAFETY: an all-zero event is valid; the fields set make it a note
-        // event at an absolute real time on this client's queue, which
-        // alsa-lib copies into its output buffer.
+        self.send_at(dest, at, message.into())
+    }
+
+    pub fn send_at(&self, dest: Addr, at: Duration, msg: Msg) -> Result<(), String> {
+        // SAFETY: encode fills a fixed-length event and ALSA copies it into
+        // the queue before the local value goes away.
         unsafe {
             let mut ev: sys::snd_seq_event_t = std::mem::zeroed();
-            ev.type_ = kind as u8;
+            encode(msg, &mut ev);
             ev.flags = sys::SND_SEQ_TIME_STAMP_REAL | sys::SND_SEQ_TIME_MODE_ABS;
             ev.queue = self.queue as u8;
             ev.time.time = sys::snd_seq_real_time {
@@ -226,13 +221,6 @@ impl Client {
             ev.source.port = self.port as u8;
             ev.dest.client = dest.client as u8;
             ev.dest.port = dest.port as u8;
-            ev.data.note = sys::snd_seq_ev_note {
-                channel: channel & 0x0F,
-                note: pitch & 0x7F,
-                velocity: vel & 0x7F,
-                off_velocity: 0,
-                duration: 0,
-            };
             check("output", sys::snd_seq_event_output(self.seq, &mut ev)).map(|_| ())
         }
     }
@@ -319,6 +307,30 @@ impl Client {
                 }
             }
             check("send", sys::snd_seq_event_output_direct(self.seq, &mut ev)).map(|_| ())
+        }
+    }
+
+    /// Deliver one complete, reviewed device template directly from our output port.
+    pub(super) fn send_sysex(&self, dest: Addr, bytes: &[u8]) -> Result<(), String> {
+        let len = u32::try_from(bytes.len()).map_err(|_| "SysEx message too large")?;
+        // SAFETY: ALSA copies the payload before the direct output call returns.
+        unsafe {
+            let mut ev: sys::snd_seq_event_t = std::mem::zeroed();
+            ev.type_ = sys::SND_SEQ_EVENT_SYSEX as u8;
+            ev.flags = sys::SND_SEQ_EVENT_LENGTH_VARIABLE;
+            ev.queue = sys::SND_SEQ_QUEUE_DIRECT;
+            ev.source.port = self.port as u8;
+            ev.dest.client = dest.client as u8;
+            ev.dest.port = dest.port as u8;
+            ev.data.ext = sys::snd_seq_ev_ext_t {
+                len,
+                ptr: bytes.as_ptr().cast_mut().cast(),
+            };
+            check(
+                "send SysEx",
+                sys::snd_seq_event_output_direct(self.seq, &mut ev),
+            )
+            .map(|_| ())
         }
     }
 

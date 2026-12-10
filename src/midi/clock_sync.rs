@@ -1,0 +1,185 @@
+//! MIDI clock positions are sixteenths for Song Position Pointer and 24
+//! pulses per quarter for timing clock. All positions here are song ticks.
+
+use std::time::{Duration, Instant};
+
+use crate::conductor::Anchor;
+use crate::model::{PPQ, SIXTEENTH, routing::Msg};
+
+const PULSE: u64 = PPQ as u64 / 24;
+const SILENCE: Duration = Duration::from_millis(500);
+const LOOKAHEAD: Duration = Duration::from_millis(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Change {
+    pub tempo: Option<f64>,
+    pub transport: Option<Motion>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Play(u64),
+    Stop,
+}
+
+#[derive(Default)]
+pub struct Follower {
+    /// Position of the next clock pulse.
+    next: u64,
+    running: bool,
+    start_pending: bool,
+    last: Option<Instant>,
+    /// Measure over six intervals to reject single-pulse dispatch jitter.
+    window: Option<(Instant, u8)>,
+    last_bpm: Option<f64>,
+}
+
+impl Follower {
+    pub fn receive(&mut self, at: Instant, msg: Msg, anchor: Option<Anchor>) -> Change {
+        let mut change = Change::default();
+        match msg {
+            Msg::Start | Msg::Continue => {
+                if msg == Msg::Start {
+                    self.next = 0;
+                }
+                // MIDI Start/Continue takes effect on the following timing clock.
+                self.start_pending = true;
+            }
+            Msg::SongPosition { sixteenths } => {
+                self.next = u64::from(sixteenths) * u64::from(SIXTEENTH);
+                self.start_pending |= self.running;
+            }
+            Msg::Stop => {
+                self.running = false;
+                self.start_pending = false;
+                change.transport = Some(Motion::Stop);
+            }
+            Msg::Clock => {
+                if self
+                    .last
+                    .is_none_or(|last| at.saturating_duration_since(last) >= SILENCE)
+                {
+                    self.window = None;
+                }
+                self.last = Some(at);
+                if self.start_pending {
+                    self.running = true;
+                    self.start_pending = false;
+                    change.transport = Some(Motion::Play(self.next));
+                }
+
+                let (since, count) = self.window.get_or_insert((at, 0));
+                if *count == 6 {
+                    let seconds = at.saturating_duration_since(*since).as_secs_f64();
+                    let measured = 60.0 / (4.0 * seconds);
+                    if (19.9..=400.1).contains(&measured) {
+                        // Gently close the phase error accumulated by the local
+                        // oscillator, including its initial device latency.
+                        let error = anchor
+                            .filter(|a| self.running && a.rate > 0.0)
+                            .map_or(0.0, |a| self.next as f64 - a.tick_at(at));
+                        let correction = (error * 60.0 / f64::from(PPQ))
+                            .clamp(-measured * 0.05, measured * 0.05);
+                        let bpm = ((measured + correction) * 10.0)
+                            .round()
+                            .clamp(200.0, 4000.0)
+                            / 10.0;
+                        if self.last_bpm != Some(bpm) {
+                            self.last_bpm = Some(bpm);
+                            change.tempo = Some(bpm);
+                        }
+                    }
+                    *since = at;
+                    *count = 0;
+                }
+                *count += 1;
+                if self.running {
+                    self.next = self.next.saturating_add(PULSE);
+                }
+            }
+            _ => {}
+        }
+        change
+    }
+
+    /// The external source disappeared. Signal the loss once.
+    pub fn expired(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= SILENCE)
+        {
+            *self = Self::default();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Sender {
+    previous: Option<Anchor>,
+    next_pulse: u64,
+    starting: bool,
+    last_due: Option<Instant>,
+}
+
+impl Sender {
+    pub fn stop(&mut self, now: Instant, mut send: impl FnMut(Instant, Msg)) {
+        if let Some(at) = self.last_due {
+            send(at.max(now), Msg::Stop);
+        }
+        *self = Self::default();
+    }
+
+    pub fn schedule(&mut self, now: Instant, anchor: Anchor, mut send: impl FnMut(Instant, Msg)) {
+        if anchor.rate <= 0.0 {
+            self.stop(now.max(anchor.at), send);
+            return;
+        }
+
+        let tick_now = anchor.tick_at(now);
+        // Follow a locate/loop, and recover from a suspended MIDI thread
+        // without sending a burst of stale pulses.
+        let jumped = self
+            .previous
+            .is_some_and(|old| (anchor.tick - old.tick_at(anchor.at)).abs() >= PULSE as f64);
+        if self.previous.is_none()
+            || jumped
+            || (self.next_pulse as f64 + 2.0) * (PULSE as f64) < tick_now
+        {
+            self.stop(now, &mut send);
+            let tick = anchor.tick.max(tick_now).max(0.0);
+            // The first anchor can arrive just after the boundary. Keep
+            // that position if its pulse is still the current pulse.
+            let boundary = (tick / f64::from(SIXTEENTH)).floor() as u64;
+            let late = tick - boundary as f64 * f64::from(SIXTEENTH);
+            let sixteenths = boundary + u64::from(late >= PULSE as f64);
+            self.next_pulse = sixteenths.saturating_mul(6);
+            self.starting = true;
+        }
+        self.previous = Some(anchor);
+        let horizon = now + LOOKAHEAD;
+        while (self.next_pulse as f64) * (PULSE as f64) <= anchor.tick_at(horizon) {
+            let seconds = (self.next_pulse as f64 * PULSE as f64 - tick_now) / anchor.rate;
+            let due = now + Duration::from_secs_f64(seconds.max(0.0));
+            if self.starting {
+                if self.next_pulse == 0 {
+                    send(due, Msg::Start);
+                } else {
+                    send(
+                        due,
+                        Msg::SongPosition {
+                            sixteenths: (self.next_pulse / 6).min(16383) as u16,
+                        },
+                    );
+                    send(due, Msg::Continue);
+                }
+                self.starting = false;
+            }
+            send(due, Msg::Clock);
+            self.last_due = Some(due);
+            self.next_pulse += 1;
+        }
+    }
+}

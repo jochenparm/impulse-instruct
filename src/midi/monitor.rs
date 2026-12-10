@@ -29,19 +29,28 @@ pub enum Dir {
     Out,
 }
 
+/// The monitor can describe a variable-length SysEx without keeping its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Observed {
+    Midi(Msg),
+    SysEx { sysex_bytes: usize },
+}
+
 /// What the MIDI thread saw: when, which way, and the other side's port
 /// (one of Kapellmeister's own virtual ports for what it sends there).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tap {
     pub at: Instant,
     pub dir: Dir,
     pub client: i32,
     pub port: i32,
-    pub msg: Msg,
+    pub msg: Observed,
+    pub parameter: Option<std::sync::Arc<str>>,
 }
 
 /// One message in the log.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     /// Its place in the log, from 1.
     pub seq: u64,
@@ -50,7 +59,9 @@ pub struct Record {
     pub dir: Dir,
     pub client: i32,
     pub port: i32,
-    pub msg: Msg,
+    pub msg: Observed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<std::sync::Arc<str>>,
 }
 
 /// Which records to show: those `when` matches, one way, from or to one
@@ -70,7 +81,10 @@ impl Filter {
         self.dir.is_none_or(|d| d == r.dir)
             && self.client.is_none_or(|c| c == r.client)
             && self.port.is_none_or(|p| p == r.port)
-            && self.when.matches(&r.msg)
+            && match r.msg {
+                Observed::Midi(msg) => self.when.matches(&msg),
+                Observed::SysEx { .. } => self.when == Match::default(),
+            }
     }
 }
 
@@ -155,8 +169,12 @@ pub fn stats(records: &[Record], now: u64, hanging_after: u64) -> Vec<PortStats>
     for r in records {
         let acc = ports.entry((r.dir, r.client, r.port)).or_default();
         acc.messages += 1;
-        *acc.kinds.entry(kind_name(r.msg.kind())).or_default() += 1;
-        match r.msg {
+        let Observed::Midi(msg) = r.msg else {
+            *acc.kinds.entry("sysex".into()).or_default() += 1;
+            continue;
+        };
+        *acc.kinds.entry(kind_name(msg.kind())).or_default() += 1;
+        match msg {
             Msg::Clock => {
                 if acc
                     .clock
@@ -255,6 +273,7 @@ impl Monitor {
                 client: tap.client,
                 port: tap.port,
                 msg: tap.msg,
+                parameter: tap.parameter,
             };
             *next += 1;
             if let Some((path, file)) = capture.as_mut() {
@@ -279,7 +298,7 @@ impl Monitor {
             .records
             .iter()
             .filter(|r| r.seq > seq && filter.keeps(r))
-            .copied()
+            .cloned()
             .collect();
         let skip = kept.len().saturating_sub(limit);
         kept[skip..].to_vec()
@@ -287,7 +306,7 @@ impl Monitor {
 
     /// Statistics over the whole log; notes held a second count as hanging.
     pub fn stats(&self) -> Vec<PortStats> {
-        let records: Vec<Record> = self.log().records.iter().copied().collect();
+        let records: Vec<Record> = self.log().records.iter().cloned().collect();
         stats(&records, self.now(), 1_000_000_000)
     }
 

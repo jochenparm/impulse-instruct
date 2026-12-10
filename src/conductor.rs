@@ -61,7 +61,17 @@ pub type Reply = Sender<Result<Done, Refusal>>;
 /// only those.
 pub type Known = Box<dyn Fn(&str) -> bool + Send>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSource {
+    Midi,
+    Link,
+}
+
 pub enum Request {
+    ExternalTempo(ClockSource, Option<f64>),
+    ExternalPlay(ClockSource, u64),
+    ExternalStop(ClockSource),
+    ClockLost(ClockSource),
     Tx(Transaction, Option<Reply>, Option<f64>),
     /// A transaction prepared on a copy of the project, with what it created
     /// there.  It is refused whole if it would create anything else here.
@@ -88,15 +98,27 @@ pub enum ClockMsg {
 /// What readers see.
 #[derive(Clone, Debug, Default)]
 pub struct View {
+    /// Playback tempo, including an external clock while following one.
+    pub effective_bpm: f64,
+    pub tempo_source: Option<ClockSource>,
     pub session: Session,
     /// Labels of what undo and redo would do.
     pub undo: Option<String>,
     pub redo: Option<String>,
     pub log: Arc<Vec<LogEntry>>,
     song: Option<Arc<SongPlay>>,
+    before_bar: Option<(u64, Project)>,
 }
 
 impl View {
+    /// The project audible at this tick, including a queued bar-line change.
+    pub fn project_at(&self, tick: f64) -> &Project {
+        match &self.before_bar {
+            Some((bar, project)) if tick < *bar as f64 => project,
+            _ => &self.session.project,
+        }
+    }
+
     pub fn active_at(&self, track: TrackId, tick: u64) -> Option<crate::model::Active> {
         self.song
             .as_ref()
@@ -232,6 +254,7 @@ pub struct Shared {
     controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
     insert_controls: RwLock<BTreeMap<InsertId, Arc<Parameters>>>,
     studio: RwLock<Arc<Studio>>,
+    pub(crate) studio_edit: std::sync::Mutex<()>,
     /// Where the studio is saved; `None` keeps it in memory.
     studio_file: RwLock<Option<PathBuf>>,
     routing: RwLock<Arc<RouterStatus>>,
@@ -375,6 +398,24 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Follow the source's measured tempo without editing the saved project.
+    pub fn external_tempo(&self, source: ClockSource, bpm: Option<f64>) {
+        let _ = self.requests.send(Request::ExternalTempo(source, bpm));
+    }
+
+    pub fn external_play_from(&self, source: ClockSource, tick: u64) {
+        let _ = self.requests.send(Request::ExternalPlay(source, tick));
+    }
+
+    /// Release the vanished clock and stop only playback it started.
+    pub fn clock_lost(&self, source: ClockSource) {
+        let _ = self.requests.send(Request::ClockLost(source));
+    }
+
+    pub fn external_stop(&self, source: ClockSource) {
+        let _ = self.requests.send(Request::ExternalStop(source));
+    }
+
     pub fn view(&self) -> Arc<View> {
         self.shared
             .view
@@ -454,6 +495,8 @@ impl Handle {
 }
 
 struct Conductor {
+    tempo_source: Option<(ClockSource, f64)>,
+    transport_source: Option<ClockSource>,
     song: Option<Arc<SongPlay>>,
     /// The still-audible state while a bar-line snapshot is in flight.
     before_bar: Option<(u64, Session)>,
@@ -487,6 +530,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         controls: RwLock::default(),
         insert_controls: RwLock::default(),
         studio: RwLock::default(),
+        studio_edit: std::sync::Mutex::new(()),
         studio_file: RwLock::default(),
         routing: RwLock::default(),
         monitor: Monitor::default(),
@@ -499,6 +543,8 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         shared: shared.clone(),
     };
     let mut conductor = Conductor {
+        tempo_source: None,
+        transport_source: None,
         song: None,
         before_bar: None,
         requests,
@@ -565,6 +611,28 @@ impl Conductor {
 
     fn serve(&mut self, request: Request) {
         match request {
+            Request::ExternalTempo(source, bpm) => self.set_clock_tempo(source, bpm),
+            Request::ClockLost(source) => {
+                if self.transport_source == Some(source) && self.session.perf.playing {
+                    self.external_transport(Command::Stop, None);
+                }
+                self.set_clock_tempo(source, None);
+            }
+            Request::ExternalPlay(source, from_tick)
+                if self.follows(source)
+                    && (source == ClockSource::Midi || self.session.perf.playing) =>
+            {
+                // A locate changes the meaning of the previously queued bar.
+                self.before_bar = None;
+                self.external_transport(Command::Play, Some(from_tick));
+                if source == ClockSource::Midi {
+                    self.transport_source = Some(source);
+                }
+            }
+            Request::ExternalStop(source) if self.follows(source) => {
+                self.external_transport(Command::Stop, None);
+            }
+            Request::ExternalPlay(..) | Request::ExternalStop(_) => {}
             Request::Tx(tx, reply, gesture_start) => {
                 self.schedule(tx, reply, gesture_start, None);
             }
@@ -615,8 +683,45 @@ impl Conductor {
         if playing && on_bar {
             self.pending.push((tx, reply, expect));
         } else {
-            self.commit(tx, reply, None, gesture_start, expect);
+            self.commit(tx, reply, None, gesture_start, expect, None);
         }
+    }
+
+    fn set_clock_tempo(&mut self, source: ClockSource, bpm: Option<f64>) {
+        let next = match bpm {
+            Some(b) if self.follows(source) && (20.0..=400.0).contains(&b) => Some((source, b)),
+            None if self
+                .tempo_source
+                .is_some_and(|(active, _)| source == active) =>
+            {
+                None
+            }
+            _ => return,
+        };
+        if self.tempo_source != next {
+            self.tempo_source = next;
+            self.send_snapshot(None);
+            self.publish();
+        }
+    }
+
+    fn follows(&self, source: ClockSource) -> bool {
+        (source == ClockSource::Midi) == self.shared.studio().clock.input.is_some()
+    }
+
+    fn external_transport(&mut self, cmd: Command, from_tick: Option<u64>) {
+        let tx = Transaction {
+            author: Author::User,
+            label: "External transport".into(),
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        self.commit(tx, None, None, None, None, from_tick);
+    }
+
+    fn effective_bpm(&self) -> f64 {
+        self.tempo_source
+            .map_or(self.session.project.tempo.bpm, |(_, b)| b)
     }
 
     /// Apply bar-line transactions once their bar line is near.
@@ -633,19 +738,20 @@ impl Conductor {
         let pending = std::mem::take(&mut self.pending);
         if !playing {
             for (tx, reply, expect) in pending {
-                self.commit(tx, reply, None, None, expect);
+                self.commit(tx, reply, None, None, expect, None);
             }
             return;
         }
         let tempo = self.session.project.tempo;
         let bar = next_bar(tick, tempo.bar_ticks());
-        let ahead = Duration::from_secs_f64(seconds_between(tick, bar, tempo.bpm).max(0.0));
+        let ahead =
+            Duration::from_secs_f64(seconds_between(tick, bar, self.effective_bpm()).max(0.0));
         if !(MIN_LEAD..=LEAD).contains(&ahead) {
             self.pending = pending;
             return;
         }
         for (tx, reply, expect) in pending {
-            self.commit(tx, reply, Some(bar), None, expect);
+            self.commit(tx, reply, Some(bar), None, expect, None);
         }
     }
 
@@ -657,7 +763,7 @@ impl Conductor {
         before: &mut Project,
         gesture_start: Option<f64>,
     ) -> Result<(), Refusal> {
-        for cmd in &tx.cmds {
+        for (index, cmd) in tx.cmds.iter().enumerate() {
             match cmd {
                 Command::SetInstrument {
                     plugin: Some(plugin),
@@ -669,6 +775,44 @@ impl Conductor {
                     return Err(Refusal::Invalid(format!(
                         "no plugin {plugin}; GET /api/plugins lists the keys"
                     )));
+                }
+                Command::SetModulator {
+                    track,
+                    target: crate::model::ModTarget::Param { insert, id },
+                    modulator: Some(m),
+                } => {
+                    let bank = match insert {
+                        Some(i) => self.shared.insert_controls(*i),
+                        None => {
+                            // A transaction may replace the instrument before configuring the lane.
+                            let current = before
+                                .track(*track)
+                                .and_then(|t| t.instrument.as_ref())
+                                .map(|i| i.plugin.as_str());
+                            let plugin = tx.cmds[..index]
+                                .iter()
+                                .rev()
+                                .find_map(|prior| match prior {
+                                    Command::SetInstrument { track: t, plugin } if t == track => {
+                                        Some(plugin.as_deref())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(current);
+                            plugin.and_then(|key| self.shared.controls(*track, key))
+                        }
+                    }
+                    .ok_or_else(|| {
+                        Refusal::Invalid(format!("{track} has no running modulation target"))
+                    })?;
+                    let p = bank.get(*id).filter(|p| p.automatable).ok_or_else(|| {
+                        Refusal::Invalid(format!(
+                            "{} has no automatable parameter {id}",
+                            bank.plugin
+                        ))
+                    })?;
+                    check_value(p, m.min)?;
+                    check_value(p, m.max)?;
                 }
                 Command::SetInsertParam { insert, id, value } => {
                     let bank = self
@@ -744,6 +888,7 @@ impl Conductor {
         bar: Option<u64>,
         gesture_start: Option<f64>,
         expect: Option<Vec<Created>>,
+        from_tick: Option<u64>,
     ) {
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
@@ -761,6 +906,16 @@ impl Conductor {
             });
         let outcome = outcome.map(|applied| {
             let mut session = applied.session;
+            if from_tick.is_none()
+                && tx.cmds.iter().any(|cmd| {
+                    matches!(
+                        cmd,
+                        Command::Play | Command::Stop | Command::PlaySong | Command::PlayTimeline
+                    )
+                })
+            {
+                self.transport_source = None;
+            }
             if applied.edited {
                 self.last_rev = session.project.rev;
                 self.history.push(tx.label.clone(), before.project.clone());
@@ -812,7 +967,11 @@ impl Conductor {
             }
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {
-                (false, true) => self.unsent.push_back(ClockMsg::Play { from_tick: 0.0 }),
+                (_, true) if !before.perf.playing || from_tick.is_some() => {
+                    self.unsent.push_back(ClockMsg::Play {
+                        from_tick: from_tick.unwrap_or(0) as f64,
+                    });
+                }
                 (true, false) => self.unsent.push_back(ClockMsg::Stop),
                 _ => {}
             }
@@ -863,15 +1022,18 @@ impl Conductor {
 
     fn send_snapshot(&mut self, bar: Option<u64>) {
         let pending = self.before_bar.as_ref().filter(|_| bar.is_none());
-        let snap = compile_playback(
-            &self.session.project,
-            &self.session.perf,
-            bar.or_else(|| pending.map(|(at, _)| *at)),
-        );
+        let compile = |session: &Session, switch_at| {
+            let mut snap = compile_playback(&session.project, &session.perf, switch_at);
+            if let Some((_, bpm)) = self.tempo_source {
+                snap.tempo.bpm = bpm;
+            }
+            snap
+        };
+        let snap = compile(&self.session, bar.or_else(|| pending.map(|(at, _)| *at)));
         self.song = snap.song.clone();
         let msg = match pending {
             Some((_, audible)) => ClockMsg::BeforeBar {
-                now: Box::new(compile_playback(&audible.project, &audible.perf, None)),
+                now: Box::new(compile(audible, None)),
                 on_bar: Box::new(snap),
             },
             None => ClockMsg::Snapshot(Box::new(snap)),
@@ -896,8 +1058,14 @@ impl Conductor {
 
     fn publish(&self) {
         let view = View {
+            effective_bpm: self.effective_bpm(),
+            tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),
             session: self.session.clone(),
+            before_bar: self
+                .before_bar
+                .as_ref()
+                .map(|(bar, s)| (*bar, s.project.clone())),
             undo: self.history.undo_label().map(str::to_owned),
             redo: self.history.redo_label().map(str::to_owned),
             log: Arc::new(self.log.clone()),
