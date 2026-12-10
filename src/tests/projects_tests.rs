@@ -248,6 +248,61 @@ fn restart(data: &std::path::Path) -> (Conductor, Handle) {
 }
 
 #[test]
+fn replacing_a_project_checkpoints_the_selected_content_before_returning() {
+    use crate::projects::file::{Content, decode, encode};
+
+    let data = home("replace-checkpoint");
+    let (_, projects) = restart(&data);
+    let session = super::project_file_tests::full();
+    let track = crate::engine::supervisor::SlotKey::Instrument {
+        track: crate::model::TrackId(0),
+    };
+    let patch = (track, "clap:test.synth".into(), vec![0, 7, 255]);
+    let song = Content::of(&session.project, &session.perf, vec![patch]);
+    let outside = data.join("outside.kmproj");
+    std::fs::write(&outside, encode(&song, None, false).unwrap()).unwrap();
+    let recovery = || decode(&std::fs::read(data.join("autosave.kmproj")).unwrap()).unwrap();
+
+    projects.import(&outside, false).unwrap();
+    let imported = recovery();
+    assert!(imported.name.is_none() && imported.unsaved);
+    assert_eq!(imported.content, song);
+    projects.save_as("First", false).unwrap();
+
+    projects.new_project(false, Author::User).unwrap();
+    let empty = recovery();
+    assert!(empty.name.is_none() && !empty.unsaved);
+    assert_eq!(empty.content, Content::default());
+
+    projects.open("First", false, Author::User).unwrap();
+    let opened = recovery();
+    assert_eq!(opened.name.as_deref(), Some("First"));
+    assert!(!opened.unsaved);
+    assert_eq!(opened.content, song);
+}
+
+#[test]
+fn an_open_reports_when_only_the_recovery_write_failed() {
+    let data = home("open-recovery-error");
+    let (conductor, projects) = restart(&data);
+    projects.save_as("First", false).unwrap();
+    add_track(&conductor, "Second");
+    projects.save_as("Second", false).unwrap();
+    let path = data.join("autosave.kmproj");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let error = projects.open("First", false, Author::User).unwrap_err();
+    assert!(error.contains("took effect"), "{error}");
+    assert_eq!(projects.status().name.as_deref(), Some("First"));
+    assert!(conductor.view().session.project.tracks.is_empty());
+    std::fs::remove_dir(&path).unwrap();
+    projects.autosave().unwrap();
+    let saved = crate::projects::file::decode(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.name.as_deref(), Some("First"));
+}
+
+#[test]
 fn a_restart_keeps_unsaved_changes_unsaved() {
     let data = home("restart-unsaved");
     {
