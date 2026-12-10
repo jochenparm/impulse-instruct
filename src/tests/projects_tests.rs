@@ -177,3 +177,109 @@ fn a_project_is_saved_under_a_name_and_opened_again() {
         (Some("First"), false)
     );
 }
+
+// ─── the Producer's project tools ─────────────────────────────────────────────
+
+mod producer {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::agent::project_files;
+    use crate::agent::tools::{Effect, PluginInfo, Stage, World, run_tool};
+    use crate::llm::chat::ToolCall;
+
+    fn tool(stage: &mut Stage, projects: &Handle, name: &str, args: Value) -> (bool, String) {
+        let world = World {
+            plugins: &[] as &[PluginInfo],
+            params: &|_, _| None,
+            players: &[],
+            listen: &|_, _| Err("no engine".into()),
+            insert_params: &|_| None,
+            sounds: &[],
+            device_dir: std::path::Path::new("/nonexistent"),
+            projects: Some(projects),
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            args,
+        };
+        let result = run_tool(stage, &world, &call);
+        (result.ok, result.content)
+    }
+
+    #[test]
+    fn the_producer_saves_and_opens_projects_once_its_turn_is_over() {
+        let conductor = conductor();
+        let projects = Handle::start(conductor.clone(), home("producer"));
+        add_track(&conductor, "Bass");
+        let producer = Author::Agent(crate::agent::PRODUCER.into());
+        let mut stage = Stage::new(conductor.view().session.clone(), producer);
+
+        let (ok, said) = tool(
+            &mut stage,
+            &projects,
+            "open_project",
+            json!({"name": "Song"}),
+        );
+        assert!(!ok && said.contains("no project named"), "{said}");
+        let (ok, said) = tool(
+            &mut stage,
+            &projects,
+            "save_project",
+            json!({"name": "../x"}),
+        );
+        assert!(!ok, "{said}");
+        let (ok, _) = tool(
+            &mut stage,
+            &projects,
+            "save_project",
+            json!({"name": "Song"}),
+        );
+        assert!(ok);
+        let (ok, _) = tool(&mut stage, &projects, "new_project", json!({}));
+        assert!(ok);
+        let (ok, said) = tool(&mut stage, &projects, "save_project", json!({"name": null}));
+        assert!(!ok && said.contains("already replaces"), "{said}");
+        assert_eq!(
+            stage.effects,
+            [
+                Effect::SaveProject {
+                    name: Some("Song".into())
+                },
+                Effect::NewProject
+            ]
+        );
+        let mut player = Stage::for_player(conductor.view().session.clone(), "Drummer");
+        let (ok, _) = tool(
+            &mut player,
+            &projects,
+            "save_project",
+            json!({"name": null}),
+        );
+        assert!(!ok, "a player has no project tools");
+
+        // Once the turn is over: in order, for the project it was for.
+        let epoch = conductor.view().epoch();
+        let lines = project_files(&projects.in_epoch(epoch), stage.effects.clone());
+        let said: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "Did save the project as \"Song\".",
+                "Did start a new project."
+            ]
+        );
+        assert!(conductor.view().session.project.tracks.is_empty());
+        let (ok, listed) = tool(&mut stage, &projects, "list_projects", json!({}));
+        assert!(ok && listed.contains("Song"), "{listed}");
+        // What was asked for the project before does nothing now.
+        let save = vec![Effect::SaveProject { name: None }];
+        let lines = project_files(&projects.in_epoch(epoch), save);
+        assert!(
+            lines[0].text.starts_with("Could not save"),
+            "{:?}",
+            lines[0]
+        );
+    }
+}

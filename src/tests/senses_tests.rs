@@ -283,6 +283,7 @@ fn listen(
         listen: &ears,
         insert_params: &|_| None,
         sounds: &[],
+        projects: None,
     };
     let call = ToolCall {
         id: "c".into(),
