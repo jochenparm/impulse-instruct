@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Cached build products can move between runners with different CPUs.
+  RUSTFLAGS: "-C target-cpu=x86-64"
 
 jobs:
   # ── Format, lint, unit tests (runs on every push/PR to main and develop) ───
@@ -44,9 +46,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-portable-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-portable-
 
       - name: Check formatting
         run: cargo fmt --all --check
