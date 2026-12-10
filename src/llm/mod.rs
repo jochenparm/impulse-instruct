@@ -23,6 +23,7 @@ pub mod planner_jam;
 pub mod prompt_summary;
 pub mod schema;
 pub mod styles;
+pub mod tool_schema;
 pub mod tts;
 pub mod tts_effects;
 pub mod types;
