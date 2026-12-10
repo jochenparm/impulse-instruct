@@ -165,6 +165,24 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         ),
         Command::LaunchScene { scene } => format!("launched scene {}", scene.0),
         Command::PlaySong => "played the song chain".into(),
+        Command::PlaceClip { clip, start, len } => {
+            format!("placed {} at {start} for {len} ticks", clip_name(*clip))
+        }
+        Command::RemovePlacement { track, start } => {
+            format!("removed the placement at {start} on {}", track_name(*track))
+        }
+        Command::SetLoopRegion { region } => match region {
+            Some(r) => format!("looped timeline ticks {} to {}", r.start, r.end),
+            None => "turned off the timeline loop".into(),
+        },
+        Command::AppendSection { scene, bars } => {
+            format!("appended {bars} bars of scene {}", scene.0)
+        }
+        Command::PlayTimeline => "played the timeline".into(),
+        Command::ImportMidi { .. } => "imported a MIDI file".into(),
+        Command::BackToTimeline { track } => {
+            format!("returned {} to the timeline", track_name(*track))
+        }
         Command::Play => "started playback".into(),
         Command::Stop => "stopped playback".into(),
     }

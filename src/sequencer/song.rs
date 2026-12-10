@@ -11,12 +11,17 @@ pub struct SongPlay {
     pub start: u64,
     pub length: u64,
     pub looped: bool,
+    pub timeline: bool,
+    loop_from: u64,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
 }
 
 impl SongPlay {
     pub fn compile(project: &Project, transport: &SongTransport, any_solo: bool) -> Option<Self> {
+        if transport.timeline {
+            return Some(Self::timeline(project, transport, any_solo));
+        }
         let bar = u64::from(project.tempo.bar_ticks());
         let mut length = 0;
         let mut boundaries = Vec::new();
@@ -42,6 +47,7 @@ impl SongPlay {
                             len: c.len.max(1),
                             notes: c.notes.clone(),
                             launch: length,
+                            duration: None,
                         });
                     }
                 }
@@ -52,15 +58,72 @@ impl SongPlay {
             start: transport.start,
             length,
             looped: project.song.looped,
+            timeline: false,
+            loop_from: 0,
             boundaries,
             lanes,
         })
     }
 
+    fn timeline(project: &Project, transport: &SongTransport, any_solo: bool) -> Self {
+        let region = project.loop_region.filter(|r| r.start < r.end);
+        let mut boundaries = Vec::new();
+        let mut lanes = BTreeMap::new();
+        for track in &project.tracks {
+            if transport.overrides.contains(&track.id) || !track.mix.audible(any_solo) {
+                continue;
+            }
+            let mut lane = Vec::new();
+            for p in &track.timeline {
+                if let Some(clip) = track.clips.iter().find(|c| c.id == p.clip) {
+                    boundaries.extend([u64::from(p.start), u64::from(p.end())]);
+                    lane.push(TrackPlay {
+                        track: track.id,
+                        clip: clip.id,
+                        len: clip.len.max(1),
+                        launch: u64::from(p.start),
+                        duration: Some(p.len),
+                        notes: clip.notes.clone(),
+                    });
+                }
+            }
+            if !lane.is_empty() {
+                lanes.insert(track.id, lane);
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        Self {
+            start: transport.start,
+            length: u64::from(region.map_or_else(|| project.timeline_end(), |r| r.end)),
+            loop_from: region.map_or(0, |r| u64::from(r.start)),
+            looped: region.is_some(),
+            timeline: true,
+            boundaries,
+            lanes,
+        }
+    }
+
     fn cycle(&self, tick: u64) -> Option<(u64, u64)> {
         let elapsed = tick.checked_sub(self.start)?;
-        let within = elapsed % self.length;
-        (self.looped || elapsed < self.length).then_some((tick - within, within))
+        if elapsed < self.length || (self.timeline && !self.looped) {
+            return Some((self.start, elapsed));
+        }
+        if !self.looped {
+            return None;
+        }
+        let within = self.loop_from + (elapsed - self.length) % (self.length - self.loop_from);
+        Some((tick - within, within))
+    }
+
+    pub fn position(&self, tick: u64) -> Option<u64> {
+        self.cycle(tick).map(|(_, within)| within)
+    }
+
+    pub(super) fn wraps_at(&self, tick: u64) -> bool {
+        self.looped
+            && tick >= self.start + self.length
+            && (tick - self.start - self.length).is_multiple_of(self.length - self.loop_from)
     }
 
     pub fn next_boundary(&self, tick: u64) -> Option<u64> {
@@ -69,7 +132,11 @@ impl SongPlay {
         }
         let (base, within) = self.cycle(tick)?;
         let next = self.boundaries.partition_point(|&b| b <= within);
-        Some(base + self.boundaries.get(next).copied().unwrap_or(self.length))
+        let boundary = self.boundaries.get(next).copied();
+        if self.timeline && !self.looped {
+            return boundary.map(|b| base + b);
+        }
+        Some(base + boundary.unwrap_or(self.length).min(self.length))
     }
 
     /// The clip and absolute launch tick, including one carried into the next cycle.
@@ -78,8 +145,10 @@ impl SongPlay {
         let count = lane.partition_point(|p| p.launch <= within);
         if count > 0 {
             let p = &lane[count - 1];
-            Some((p, base + p.launch))
-        } else if base > self.start {
+            p.duration
+                .is_none_or(|d| within < p.launch + u64::from(d))
+                .then_some((p, base + p.launch))
+        } else if !self.timeline && base > self.start {
             let p = lane.last()?;
             Some((p, base - self.length + p.launch))
         } else {

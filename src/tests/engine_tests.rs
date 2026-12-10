@@ -400,6 +400,7 @@ fn the_mix_plan_follows_the_project_track_order() {
                 mix: Default::default(),
                 midi_out: None,
                 clips: Vec::new(),
+                timeline: Vec::new(),
             }));
     }
     let running = |id: u32| Running {

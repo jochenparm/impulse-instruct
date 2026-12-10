@@ -25,6 +25,8 @@ pub struct TrackPlay {
     pub len: u32,
     /// Song tick at which the clip's first pass began.
     pub launch: u64,
+    /// Length of a linear placement. A live or scene clip keeps playing until replaced.
+    pub duration: Option<u32>,
     pub notes: Arc<Vec<Note>>,
 }
 
@@ -58,6 +60,11 @@ pub fn compile_playback(
     let tracks = perf
         .active
         .iter()
+        .filter(|(id, _)| {
+            perf.song
+                .as_ref()
+                .is_none_or(|s| !s.timeline || s.overrides.contains(id))
+        })
         .filter_map(|(track, active)| {
             let (owner, clip) = project.clip(active.clip)?;
             (owner.id == *track && owner.mix.audible(any_solo)).then(|| TrackPlay {
@@ -65,6 +72,7 @@ pub fn compile_playback(
                 clip: clip.id,
                 len: clip.len.max(1),
                 launch: active.launch,
+                duration: None,
                 notes: clip.notes.clone(),
             })
         })
@@ -133,6 +141,8 @@ impl Events {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sounding {
     track: TrackId,
+    clip: ClipId,
+    launch: u64,
     pitch: u8,
     /// Song tick of its note-off.
     end: f64,
@@ -262,12 +272,34 @@ fn note_off(state: &mut RenderState, at: usize, frame: u32, out: &mut Events) {
     });
 }
 
-fn release_muted(snap: &PlaybackSnapshot, state: &mut RenderState, frame: u32, out: &mut Events) {
-    if !snap.muted.is_empty() {
-        for i in (0..state.sounding.len()).rev() {
-            if snap.muted.contains(&state.sounding[i].track) {
-                note_off(state, i, frame, out);
-            }
+fn release_changed(
+    snap: &PlaybackSnapshot,
+    state: &mut RenderState,
+    tick: u64,
+    frame: u32,
+    out: &mut Events,
+) {
+    let timeline = snap.song.as_ref().filter(|s| s.timeline);
+    if snap.muted.is_empty() && timeline.is_none() {
+        return;
+    }
+    for i in (0..state.sounding.len()).rev() {
+        let held = state.sounding[i];
+        let replaced = timeline.is_some_and(|s| {
+            let active = s
+                .lanes
+                .get(&held.track)
+                .and_then(|lane| s.active(lane, tick))
+                .or_else(|| {
+                    snap.tracks
+                        .iter()
+                        .find(|t| t.track == held.track)
+                        .map(|t| (t, t.launch))
+                });
+            active.is_none_or(|(t, launch)| t.clip != held.clip || launch != held.launch)
+        });
+        if replaced || snap.muted.contains(&held.track) {
+            note_off(state, i, frame, out);
         }
     }
 }
@@ -346,8 +378,14 @@ fn start_notes(
                 let tick = pass_start + on;
                 let sounding = Sounding {
                     track: track.track,
+                    clip: track.clip,
+                    launch: launch as u64,
                     pitch: note.pitch,
-                    end: tick + sound.max(1.0),
+                    end: (tick + sound.max(1.0)).min(
+                        track
+                            .duration
+                            .map_or(f64::INFINITY, |d| launch + f64::from(d)),
+                    ),
                 };
                 note_on(state, sounding, note.vel, span.frame_of(tick), out);
             }
@@ -385,7 +423,7 @@ fn render_span(
     let mut from = span.from;
     while from < span.to {
         let tick = from.floor().max(0.0) as u64;
-        if !song.looped && tick >= song.start + song.length {
+        if !song.timeline && !song.looped && tick >= song.start + song.length {
             let frame = span.frame_of(from);
             while !state.sounding.is_empty() {
                 note_off(state, state.sounding.len() - 1, frame, out);
@@ -396,6 +434,13 @@ fn render_span(
             .next_boundary(tick)
             .map_or(span.to, |b| span.to.min(b as f64));
         let frame = span.frame_of(from);
+        if song.timeline && song.wraps_at(tick) && from == tick as f64 {
+            for i in (0..state.sounding.len()).rev() {
+                if song.lanes.contains_key(&state.sounding[i].track) {
+                    note_off(state, i, frame, out);
+                }
+            }
+        }
         let end = if to == span.to {
             span.end
         } else {
@@ -444,7 +489,7 @@ pub fn render_block(
 ) -> Option<u32> {
     out.clear();
     if std::mem::take(&mut state.recheck_mutes) {
-        release_muted(cur, state, 0, out);
+        release_changed(cur, state, state.tick().max(0.0) as u64, 0, out);
     }
     if !state.playing {
         while !state.sounding.is_empty() {
@@ -497,7 +542,7 @@ pub fn render_block(
         frame = to_frame;
         if let Some((n, at)) = switch {
             snap = n;
-            release_muted(n, state, frame.min(frames - 1), out);
+            release_changed(n, state, at as u64, frame.min(frames - 1), out);
             switched = Some(frame.min(frames - 1));
             let tps = ticks_per_sample(n.tempo.bpm, sample_rate);
             state.anchor(block_start + u64::from(frame), at, tps);

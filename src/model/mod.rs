@@ -180,6 +180,51 @@ pub struct Track {
     #[serde(default)]
     pub mix: StripMix,
     pub clips: Vec<Arc<Clip>>,
+    #[serde(default)]
+    pub timeline: Vec<Placement>,
+}
+
+impl Track {
+    pub fn new(id: TrackId, name: String, role: Role) -> Self {
+        Self {
+            id,
+            name,
+            role,
+            owner: None,
+            instrument: None,
+            midi_out: None,
+            mix: Default::default(),
+            clips: Vec::new(),
+            timeline: Vec::new(),
+        }
+    }
+}
+
+/// Keep the original file so untouched events retain their own resolution and encoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiFile {
+    pub first_id: u32,
+    pub data: String,
+}
+
+/// One clip repeats or is trimmed to fill this interval on its track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Placement {
+    pub clip: ClipId,
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Placement {
+    pub fn end(self) -> u32 {
+        self.start.saturating_add(self.len)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoopRegion {
+    pub start: u32,
+    pub end: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -235,6 +280,10 @@ pub struct Project {
     pub scenes: Vec<Arc<Scene>>,
     #[serde(default)]
     pub song: Arc<Song>,
+    #[serde(default)]
+    pub loop_region: Option<LoopRegion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_files: Vec<Arc<MidiFile>>,
     /// The id the next track, clip or scene gets.
     pub next_id: u32,
     /// Bumped once by every change.
@@ -242,6 +291,15 @@ pub struct Project {
 }
 
 impl Project {
+    pub fn timeline_end(&self) -> u32 {
+        self.tracks
+            .iter()
+            .flat_map(|t| t.timeline.last())
+            .map(|p| p.end())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn scene(&self, id: SceneId) -> Option<&Scene> {
         self.scenes.iter().find(|s| s.id == id).map(Arc::as_ref)
     }
