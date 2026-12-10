@@ -1,0 +1,270 @@
+//! What the callback mixes: the plan the supervisor sends it, the delay
+//! lines that keep every path equally late, and how one chain of plugins
+//! runs for one block.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use km_ipc::handover::{chain_idle, finish_cycle, start_cycle, write_events, write_transport};
+use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, MAX_FRAMES, TAIL, Transport};
+
+use super::StripStatus;
+use super::params::Parameters;
+use crate::model::{BusId, InsertId, TrackId};
+use crate::sequencer::render::{EventKind, OutEvent};
+
+/// One plugin of a chain, as the callback runs it.
+pub struct Stage {
+    /// Its place in the chain's shared memory, fixed while its helper lives.
+    pub slot: usize,
+    /// Its controls, drained into its events every block.
+    pub parameters: Arc<Parameters>,
+    /// Which insert it is; `None` for an instrument.
+    pub insert: Option<InsertId>,
+}
+
+/// Plugins in helper processes that run one after another through one
+/// block of shared memory.
+pub struct ChainPlan {
+    pub chain: Arc<Chain>,
+    /// The stages the signal passes, in order; bypassed and stopped ones
+    /// are left out.
+    pub stages: Vec<Stage>,
+    pub status: Arc<StripStatus>,
+}
+
+/// A stereo delay line for delay compensation, read at two points.
+pub struct Delay {
+    ring: [Vec<f32>; 2],
+    write: usize,
+    /// Frames to the near and the far output.
+    pub near: usize,
+    pub far: usize,
+}
+
+impl Delay {
+    pub fn new(near: usize, far: usize) -> Delay {
+        let len = (near.max(far) + MAX_FRAMES).next_power_of_two();
+        Delay {
+            ring: [vec![0.0; len], vec![0.0; len]],
+            write: 0,
+            near,
+            far,
+        }
+    }
+
+    /// Whether `other` delays the same, so it can take over this line's
+    /// contents.
+    fn same(&self, other: &Delay) -> bool {
+        (self.near, self.far, self.ring[0].len()) == (other.near, other.far, other.ring[0].len())
+    }
+
+    /// Write `input`, and read the same frames back `near` and `far` frames
+    /// late.
+    pub(super) fn run(&mut self, input: [&[f32]; 2], near: [&mut [f32]; 2], far: [&mut [f32]; 2]) {
+        let mask = self.ring[0].len() - 1;
+        let frames = input[0].len();
+        for (((ring, input), near), far) in self.ring.iter_mut().zip(input).zip(near).zip(far) {
+            for i in 0..frames {
+                let at = (self.write + i) & mask;
+                ring[at] = input[i];
+                near[i] = ring[(at + mask + 1 - self.near) & mask];
+                far[i] = ring[(at + mask + 1 - self.far) & mask];
+            }
+        }
+        self.write = (self.write + frames) & mask;
+    }
+}
+
+/// A track: its instrument and inserts, its fader, its sends.
+pub struct Strip {
+    pub track: TrackId,
+    pub chain: ChainPlan,
+    /// Left and right linear gains after the chain (fader and pan).
+    pub gains: [f32; 2],
+    /// Post-fader sends: a bus's place in [`MixPlan::buses`], and the
+    /// level.
+    pub sends: Vec<(usize, f32)>,
+    /// Near: to the sends; far: to the master.
+    pub delay: Delay,
+}
+
+/// A bus: what tracks send it, through its inserts and fader.
+pub struct BusStrip {
+    pub bus: BusId,
+    /// `None` when no insert of it runs.
+    pub chain: Option<ChainPlan>,
+    pub gains: [f32; 2],
+    /// Near and far alike: to the master.
+    pub delay: Delay,
+    /// What the tracks send it this block.
+    pub(super) input: [Vec<f32>; 2],
+}
+
+impl BusStrip {
+    pub fn new(bus: BusId, chain: Option<ChainPlan>, gains: [f32; 2], delay: Delay) -> BusStrip {
+        BusStrip {
+            bus,
+            chain,
+            gains,
+            delay,
+            input: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+        }
+    }
+}
+
+/// The master's inserts and gain, before the safety limiter.
+pub struct MasterStrip {
+    pub chain: Option<ChainPlan>,
+    pub gain: f32,
+}
+
+/// Everything the callback mixes; replaced whole by the supervisor.
+pub struct MixPlan {
+    pub strips: Vec<Strip>,
+    pub buses: Vec<BusStrip>,
+    pub master: MasterStrip,
+    /// Frames between a note going in and its sound leaving the mix.
+    pub latency: usize,
+}
+
+impl Default for MixPlan {
+    fn default() -> Self {
+        MixPlan {
+            strips: Vec::new(),
+            buses: Vec::new(),
+            master: MasterStrip {
+                chain: None,
+                gain: 1.0,
+            },
+            latency: 0,
+        }
+    }
+}
+
+impl MixPlan {
+    /// Take over the contents of `old`'s delay lines that delay the same,
+    /// so a new plan (a moved fader, say) does not click.  Swaps buffers:
+    /// allocates nothing.
+    pub fn adopt(&mut self, old: &mut MixPlan) {
+        for strip in &mut self.strips {
+            let before = old.strips.iter_mut().find(|o| o.track == strip.track);
+            if let Some(before) = before.filter(|o| o.delay.same(&strip.delay)) {
+                std::mem::swap(&mut strip.delay, &mut before.delay);
+            }
+        }
+        for bus in &mut self.buses {
+            let before = old.buses.iter_mut().find(|o| o.bus == bus.bus);
+            if let Some(before) = before.filter(|o| o.delay.same(&bus.delay)) {
+                std::mem::swap(&mut bus.delay, &mut before.delay);
+            }
+        }
+    }
+}
+
+/// What one block hands every chain.
+pub(super) struct Cycle<'a> {
+    pub number: u32,
+    pub transport: Transport,
+    pub deadline: Instant,
+    pub frames: usize,
+    pub events: &'a [OutEvent],
+}
+
+impl ChainPlan {
+    /// Run the chain for one block: `track`'s notes to its instrument, its
+    /// automation and controls to each stage, `input` (if given) into the
+    /// first stage.  The stereo buffer holding the output, or `None` when
+    /// the chain is still busy, late, or out of time.
+    pub(super) fn run(
+        &self,
+        track: Option<TrackId>,
+        input: Option<[&[f32]; 2]>,
+        cycle: &Cycle<'_>,
+        scratch: &mut Vec<Event>,
+    ) -> Option<usize> {
+        let last = self.status.started.load(Ordering::Relaxed);
+        if !chain_idle(&self.chain, last) {
+            // Still busy with an earlier block: it stays silent.
+            self.status.late();
+            return None;
+        }
+        let first = self.stages.first()?;
+        if Instant::now() >= cycle.deadline {
+            // Out of time because of other chains: skipped, not late.
+            return None;
+        }
+        for (k, stage) in self.stages.iter().enumerate() {
+            let words = &self.chain.stages[stage.slot];
+            // The k-th stage reads buffer k % 2 and writes the other one.
+            words.io.store((k % 2) as u32, Ordering::Relaxed);
+            let next = self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32);
+            words.next.store(next, Ordering::Relaxed);
+            scratch.clear();
+            for e in cycle.events.iter().filter(|e| Some(e.track) == track) {
+                let event = match e.kind {
+                    EventKind::NoteOn { pitch, vel } if stage.insert.is_none() => Event {
+                        offset: e.frame,
+                        kind: EV_NOTE_ON,
+                        key: pitch,
+                        value: f64::from(vel) / 127.0,
+                        ..Event::default()
+                    },
+                    EventKind::NoteOff { pitch } if stage.insert.is_none() => Event {
+                        offset: e.frame,
+                        kind: EV_NOTE_OFF,
+                        key: pitch,
+                        ..Event::default()
+                    },
+                    EventKind::Param { insert, id, value } if insert == stage.insert => Event {
+                        offset: e.frame,
+                        kind: EV_PARAM,
+                        id,
+                        value,
+                        ..Event::default()
+                    },
+                    _ => continue,
+                };
+                if scratch.len() < scratch.capacity() {
+                    scratch.push(event);
+                }
+            }
+            stage.parameters.drain(scratch);
+            // SAFETY: the chain is idle (checked above), so the app owns
+            // every stage's events.
+            unsafe { write_events(&self.chain, stage.slot, scratch) };
+        }
+        if let Some([left, right]) = input {
+            // SAFETY: as above, the app owns the buffers while it is idle.
+            let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
+            buffer[0][..cycle.frames].copy_from_slice(&left[..cycle.frames]);
+            buffer[1][..cycle.frames].copy_from_slice(&right[..cycle.frames]);
+        }
+        // SAFETY: as above.
+        unsafe { write_transport(&self.chain, cycle.transport) };
+        self.status.started.store(cycle.number, Ordering::Relaxed);
+        start_cycle(&self.chain, cycle.number, first.slot);
+        if !finish_cycle(
+            &self.chain,
+            cycle.number,
+            Duration::ZERO,
+            Some(cycle.deadline),
+        ) {
+            self.status.late();
+            return None;
+        }
+        self.status.late_since.store(0, Ordering::Relaxed);
+        Some(self.stages.len() % 2)
+    }
+
+    /// The stereo buffer the last [`run`](Self::run) wrote.
+    ///
+    /// # Safety
+    /// The chain is idle: `run` returned `index` and nothing started it
+    /// since.
+    pub(super) unsafe fn output(&self, index: usize) -> &[[f32; MAX_FRAMES]; 2] {
+        // SAFETY: the caller guarantees the chain is idle.
+        unsafe { &*self.chain.buffer_ptr(index) }
+    }
+}

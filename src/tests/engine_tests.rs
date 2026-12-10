@@ -15,11 +15,15 @@ use crate::command::{At, Author, Command, NoteSpec, Session, Transaction};
 use crate::conductor::{self, Handle};
 use crate::engine::device::{DeviceInfo, names_device, parse_cpu_list, pick_cpu};
 use crate::engine::registry::{self, Blocked, Cache, Entry, Found, Registry, Scanned};
-use crate::engine::supervisor::{self, Config, Running, SlotState, StripInfo, Supervisor};
+use crate::engine::supervisor::{
+    self, Config, Running, RunningStage, SlotState, StripInfo, Supervisor,
+};
 use crate::engine::{Engine, StripStatus, plan_rings};
-use crate::model::TrackId;
+use crate::model::{InsertId, StripRef, TrackId};
 
 pub(super) const SINE: &str = "clap:kapellmeister.test.sine";
+/// The test plugin's effect: a 100-frame delay with a gain.
+pub(super) const DELAY: &str = "clap:kapellmeister.test.delay";
 const RATE: u32 = 48_000;
 /// The safety limiter's delay at 48 kHz (0.5 ms).
 const LIMITER_DELAY: usize = 24;
@@ -29,6 +33,8 @@ const TRACK: TrackId = TrackId(0);
 
 #[path = "p4_engine_tests.rs"]
 mod p4;
+#[path = "p9_engine_tests.rs"]
+mod p9;
 
 /// The helper and the test plugin as cargo built them, or `None` when the
 /// helper is missing.
@@ -66,6 +72,19 @@ pub(super) fn sine_entry(path: PathBuf) -> Entry {
     }
 }
 
+pub(super) fn delay_entry(path: PathBuf) -> Entry {
+    Entry {
+        key: DELAY.into(),
+        format: Format::Clap,
+        path,
+        desc: PluginDesc {
+            id: "kapellmeister.test.delay".into(),
+            name: "KM Test Delay".into(),
+            ..PluginDesc::default()
+        },
+    }
+}
+
 /// The test plugin's state: gain, then octave, as little-endian `f64`s.
 fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
     [gain.to_le_bytes(), octave.to_le_bytes()].concat()
@@ -78,31 +97,33 @@ struct Rig {
     engine: Engine,
     supervisor: Supervisor,
     frames: usize,
+    /// Frames since the song started.
+    song: usize,
     _midi: rtrb::Consumer<crate::clock::Timed>,
 }
 
+/// A bar at 120 BPM and 48 kHz, in frames.
+const BAR: usize = 4 * 960 * SAMPLES_PER_TICK;
+
 impl Rig {
-    /// The test plugin, or `None` when the helper is missing.
+    /// The test plugin's instrument (its effect known as well), or `None`
+    /// when the helper is missing.
     fn start(frames: usize, deadline: f64, notes: Vec<NoteSpec>) -> Option<Rig> {
         let (helper, plugin) = fixtures()?;
-        Some(Rig::with(
-            helper,
-            sine_entry(plugin),
-            frames,
-            deadline,
-            notes,
-        ))
+        let entries = vec![sine_entry(plugin.clone()), delay_entry(plugin)];
+        Some(Rig::with(helper, entries, frames, deadline, notes))
     }
 
+    /// The first of `entries` as the instrument.
     fn with(
         helper: PathBuf,
-        entry: Entry,
+        entries: Vec<Entry>,
         frames: usize,
         deadline: f64,
         notes: Vec<NoteSpec>,
     ) -> Rig {
-        let key = entry.key.clone();
-        let registry = Registry::with(vec![entry]);
+        let key = entries[0].key.clone();
+        let registry = Registry::with(entries);
         let known: conductor::Known = {
             let registry = registry.clone();
             Box::new(move |key: &str| registry.get(key).is_some())
@@ -129,6 +150,7 @@ impl Rig {
             engine,
             supervisor,
             frames,
+            song: 0,
             _midi: midi_rx,
         };
         rig.submit(vec![
@@ -156,7 +178,7 @@ impl Rig {
         rig
     }
 
-    fn submit(&self, cmds: Vec<Command>) {
+    fn submit(&self, cmds: Vec<Command>) -> conductor::Done {
         let tx = Transaction {
             author: Author::User,
             label: "test".into(),
@@ -165,7 +187,7 @@ impl Rig {
         };
         let done = self.handle.submit(tx).recv_timeout(Duration::from_secs(5));
         done.expect("the conductor answers")
-            .expect("the commands apply");
+            .expect("the commands apply")
     }
 
     /// Run `blocks` blocks and return the left channel.
@@ -176,7 +198,28 @@ impl Rig {
             self.engine.process(&mut out, 2, Duration::ZERO);
             left.extend(out.as_chunks::<2>().0.iter().map(|[l, _]| *l));
         }
+        self.song += blocks * self.frames;
         left
+    }
+
+    /// Run on to bar `n` (counted from 0) and return its left channel.
+    fn bar(&mut self, n: usize) -> Vec<f32> {
+        assert!(self.song <= n * BAR, "bar {n} has begun");
+        self.run((n * BAR - self.song) / self.frames);
+        assert_eq!(self.song, n * BAR, "bars start on a block");
+        self.run(BAR / self.frames)
+    }
+
+    /// Wait until the supervisor has sent the engine a plan for the
+    /// project as it is now, and run the block that takes it.  (It answers
+    /// a question only after sending one; the question is about a plugin
+    /// that does not exist.)
+    fn sync(&mut self) {
+        let nobody = supervisor::SlotKey::Insert {
+            insert: InsertId(u32::MAX),
+        };
+        assert!(self.supervisor.slot_reload(nobody).is_err());
+        self.run(1);
     }
 
     /// Start playing; returns the left channel from the song's first frame.
@@ -187,6 +230,7 @@ impl Rig {
             // The block that took the Play message starts the song.
             let first = self.run(1);
             if self.handle.clock().0 {
+                self.song = self.frames;
                 let mut left = first;
                 left.extend(self.run(blocks - 1));
                 return left;
@@ -283,7 +327,7 @@ fn a_state_survives_a_crash_and_a_reload() {
     let state = sine_state(0.25, 0.0);
     rig.supervisor.set_state(TRACK, state.clone()).unwrap();
     assert_eq!(rig.supervisor.state(TRACK).unwrap(), state);
-    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    let bar = BAR;
     let before = rig.play(bar / 128 + 1);
     assert!(
         (peak(&before) - 0.25).abs() < 1e-3,
@@ -311,7 +355,7 @@ fn a_stuck_helper_is_stopped_and_its_track_goes_silent() {
     let Some(mut rig) = Rig::start(128, crate::engine::DEADLINE, a4_all_bar()) else {
         return;
     };
-    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    let bar = BAR;
     assert!(peak(&rig.play(bar / 128)) > 0.4);
     let pid = rig.strip().pid.unwrap();
     signal(pid, rustix::process::Signal::STOP);
@@ -385,45 +429,125 @@ fn the_conductor_refuses_plugins_the_registry_lacks() {
     handle.submit(tx(SINE)).recv_timeout(wait).unwrap().unwrap();
 }
 
+fn track(id: u32, name: &str) -> crate::model::Track {
+    let role = crate::model::Role::default();
+    let mut track = crate::model::Track::new(TrackId(id), name.into(), role);
+    track.instrument = Some(crate::model::Instrument {
+        plugin: SINE.into(),
+        params: Default::default(),
+    });
+    track
+}
+
+/// A chain on `strip` running `stages` (insert, latency).
+fn running(strip: StripRef, stages: &[(Option<InsertId>, u32)]) -> Running {
+    Running {
+        strip,
+        chain: std::sync::Arc::new(Chain::create().unwrap().0),
+        status: std::sync::Arc::new(StripStatus::default()),
+        stages: stages
+            .iter()
+            .enumerate()
+            .map(|(slot, &(insert, latency))| RunningStage {
+                insert,
+                slot,
+                latency,
+                parameters: Default::default(),
+            })
+            .collect(),
+    }
+}
+
+fn on_track(id: u32) -> StripRef {
+    StripRef::Track { track: TrackId(id) }
+}
+
 #[test]
 fn the_mix_plan_follows_the_project_track_order() {
     let mut project = crate::model::Project::default();
     for (id, name) in [(2, "Bass"), (0, "Lead")] {
-        project
-            .tracks
-            .push(std::sync::Arc::new(crate::model::Track {
-                id: TrackId(id),
-                name: name.into(),
-                role: crate::model::Role::default(),
-                owner: None,
-                instrument: None,
-                mix: Default::default(),
-                midi_out: None,
-                inserts: Vec::new(),
-                sends: Vec::new(),
-                clips: Vec::new(),
-                timeline: Vec::new(),
-            }));
+        project.tracks.push(std::sync::Arc::new(track(id, name)));
     }
-    let running = |id: u32| Running {
-        track: TrackId(id),
-        chain: std::sync::Arc::new(Chain::create().unwrap().0),
-        stages: 1,
-        status: std::sync::Arc::new(StripStatus::default()),
-        parameters: Default::default(),
-    };
+    let instrument = [(None, 0)];
     // Track 7 left the project; its chain is not mixed.
-    let plan = supervisor::mix_plan(&project, &[running(0), running(7), running(2)]);
-    let order: Vec<TrackId> = plan.iter().map(|s| s.track).collect();
+    let chains = [
+        running(on_track(0), &instrument),
+        running(on_track(7), &instrument),
+        running(on_track(2), &instrument),
+    ];
+    let plan = supervisor::mix_plan(&project, &chains);
+    let order: Vec<TrackId> = plan.strips.iter().map(|s| s.track).collect();
     assert_eq!(order, [TrackId(2), TrackId(0)]);
-    assert!(plan.iter().all(|s| s.gains == [1.0; 2] && s.stages == 1));
+    assert!(
+        plan.strips
+            .iter()
+            .all(|s| s.gains == [1.0; 2] && s.chain.stages.len() == 1)
+    );
     let bass = &mut std::sync::Arc::make_mut(&mut project.tracks[0]).mix;
     bass.solo = true;
     bass.gain = 0.5;
     bass.pan = 1.0;
-    let plan = supervisor::mix_plan(&project, &[running(0), running(2)]);
-    assert_eq!(plan[0].gains, [0.0, 0.5]);
-    assert_eq!(plan[1].gains, [0.0; 2]);
+    let plan = supervisor::mix_plan(&project, &chains);
+    assert_eq!(plan.strips[0].gains, [0.0, 0.5]);
+    assert_eq!(plan.strips[1].gains, [0.0; 2]);
+}
+
+#[test]
+fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
+    use crate::model::{Bus, BusId, Insert, Send};
+    let insert = |id, bypass| Insert {
+        id: InsertId(id),
+        plugin: "clap:kapellmeister.test.delay".into(),
+        params: Default::default(),
+        bypass,
+    };
+    let mut project = crate::model::Project::default();
+    let dry = track(0, "Dry");
+    let mut wet = track(1, "Wet");
+    wet.inserts = vec![insert(10, false), insert(11, true)];
+    wet.sends = vec![Send {
+        bus: BusId(20),
+        level: 0.5,
+    }];
+    project.tracks = vec![std::sync::Arc::new(dry), std::sync::Arc::new(wet)];
+    project.buses = vec![std::sync::Arc::new(Bus {
+        id: BusId(20),
+        name: "Echo".into(),
+        inserts: vec![insert(21, false)],
+        mix: Default::default(),
+    })];
+    project.master.inserts = vec![insert(30, false)];
+    let chains = [
+        running(on_track(0), &[(None, 0)]),
+        // The bypassed insert would add 1000 frames.
+        running(
+            on_track(1),
+            &[
+                (None, 10),
+                (Some(InsertId(10)), 100),
+                (Some(InsertId(11)), 1000),
+            ],
+        ),
+        running(
+            StripRef::Bus { bus: BusId(20) },
+            &[(Some(InsertId(21)), 50)],
+        ),
+        running(StripRef::Master, &[(Some(InsertId(30)), 7)]),
+    ];
+    let plan = supervisor::mix_plan(&project, &chains);
+    let delays: Vec<(usize, usize)> = plan
+        .strips
+        .iter()
+        .map(|s| (s.delay.near, s.delay.far))
+        .collect();
+    // Tracks wait for the latest track (110) to the sends, and for the bus
+    // (50) as well to the master.
+    assert_eq!(delays, [(110, 160), (0, 50)]);
+    assert_eq!(plan.strips[1].chain.stages.len(), 2, "bypassed: left out");
+    assert_eq!(plan.strips[1].sends, [(0, 0.5)]);
+    assert_eq!((plan.buses[0].delay.near, plan.buses[0].delay.far), (0, 0));
+    assert!(plan.master.chain.is_some());
+    assert_eq!(plan.latency, 110 + 50 + 7);
 }
 
 fn found(path: &str, mtime: u64) -> Found {
@@ -595,10 +719,10 @@ fn surge_xt_plays_a4_through_the_engine() {
         surge.iter().any(|e| e.format == Format::Clap),
         "Surge XT CLAP is scanned: {surge:?}"
     );
-    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    let bar = BAR;
     for entry in surge {
         let key = entry.key.clone();
-        let mut rig = Rig::with(helper.clone(), entry, 128, 50.0, a4_all_bar());
+        let mut rig = Rig::with(helper.clone(), vec![entry], 128, 50.0, a4_all_bar());
         let params = rig.supervisor.params(TRACK).expect("parameters");
         let left = rig.play(bar / 128);
         // Past the attack, before the note ends.

@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::conductor::Handle;
 use crate::engine::device::{self, AudioInfo};
 use crate::engine::registry::{self, Registry};
-use crate::engine::supervisor::{StripInfo, Supervisor};
+use crate::engine::supervisor::{SlotKey, StripInfo, Supervisor};
 use crate::model::TrackId;
 
 /// What the engine routes reach.  The default has no plugins and no sound.
@@ -103,7 +103,10 @@ async fn supervised<T: Serialize + Send + 'static>(
 /// The track's instrument as the supervisor sees it now.
 fn strip(supervisor: &Supervisor, track: TrackId) -> Result<StripInfo, String> {
     let status = supervisor.status();
-    let found = status.iter().find(|s| s.track == track).cloned();
+    let found = status
+        .iter()
+        .find(|s| s.slot == SlotKey::Instrument { track })
+        .cloned();
     found.ok_or_else(|| format!("track {} has no instrument", track.0))
 }
 

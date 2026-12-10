@@ -163,6 +163,17 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner());
         banks.get(&insert).cloned()
     }
+
+    pub(crate) fn publish_insert_controls(
+        &self,
+        banks: impl Iterator<Item = (InsertId, Arc<Parameters>)>,
+    ) {
+        let mut published = self
+            .insert_controls
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *published = banks.collect();
+    }
 }
 
 /// Whether `value` is one `p` can take: inside its range, and on one of its
