@@ -22,6 +22,7 @@ use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
 use crate::engine::params::Parameters;
 use crate::history::History;
+use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
@@ -149,6 +150,9 @@ pub struct Shared {
     routing: RwLock<Arc<RouterStatus>>,
     /// Every MIDI message the MIDI thread takes in or sends out.
     pub monitor: Monitor,
+    midi_requests: Sender<MidiRequest>,
+    /// Taken by the MIDI thread when it starts.
+    midi_inbox: std::sync::Mutex<Option<Receiver<MidiRequest>>>,
 }
 
 impl Shared {
@@ -175,6 +179,23 @@ impl Shared {
     /// Keep the studio in `file` from now on.
     pub fn set_studio_file(&self, file: Option<PathBuf>) {
         *self.studio_file.write().unwrap_or_else(|e| e.into_inner()) = file;
+    }
+
+    /// Ask the MIDI thread to send, take in or silence MIDI.
+    pub fn midi(&self, request: MidiRequest) -> Result<(), String> {
+        if self.routing().client.is_none() {
+            return Err("MIDI is not running: no ALSA sequencer".into());
+        }
+        self.midi_requests
+            .try_send(request)
+            .map_err(|_| "the MIDI thread is busy; try again".to_string())
+    }
+
+    pub(crate) fn take_midi_inbox(&self) -> Option<Receiver<MidiRequest>> {
+        self.midi_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// The MIDI routes as the MIDI thread last found them.
@@ -360,6 +381,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     let (requests_tx, requests) = unbounded();
     let (to_clock, from_conductor) = RingBuffer::new(RING);
     let (retire, retired) = RingBuffer::new(RING);
+    let (midi_requests, midi_inbox) = bounded(256);
     let shared = Arc::new(Shared {
         view: RwLock::new(Arc::new(View::default())),
         clock: ClockStatus::default(),
@@ -369,6 +391,8 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         studio_file: RwLock::default(),
         routing: RwLock::default(),
         monitor: Monitor::default(),
+        midi_requests,
+        midi_inbox: std::sync::Mutex::new(Some(midi_inbox)),
     });
     let handle = Handle {
         requests: requests_tx,
