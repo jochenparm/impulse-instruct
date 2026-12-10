@@ -75,7 +75,7 @@ pub struct Listed {
 
 /// How everyone saves and opens projects.
 #[derive(Clone)]
-pub struct Handle(Arc<Inner>);
+pub struct Handle(Arc<Inner>, Option<u64>);
 
 struct Inner {
     conductor: conductor::Handle,
@@ -136,15 +136,18 @@ impl Handle {
                 home.display()
             );
         }
-        let handle = Handle(Arc::new(Inner {
-            conductor,
-            home,
-            engine: OnceLock::new(),
-            op: Mutex::new(()),
-            busy: AtomicBool::new(false),
-            state: Mutex::new(State::default()),
-            lock,
-        }));
+        let handle = Handle(
+            Arc::new(Inner {
+                conductor,
+                home,
+                engine: OnceLock::new(),
+                op: Mutex::new(()),
+                busy: AtomicBool::new(false),
+                state: Mutex::new(State::default()),
+                lock,
+            }),
+            None,
+        );
         if handle.0.lock.is_some() {
             handle.reopen();
             let inner = Arc::downgrade(&handle.0);
@@ -156,6 +159,11 @@ impl Handle {
             }
         }
         handle
+    }
+
+    /// Bind a delayed operation or a confirmation to the project it was prepared for.
+    pub fn in_epoch(&self, epoch: u64) -> Handle {
+        Handle(self.0.clone(), Some(epoch))
     }
 
     /// Where plugin states come from, once an engine runs.  Without one a
@@ -211,7 +219,7 @@ impl Handle {
     pub fn save(&self) -> Result<String, String> {
         // The name is read under the operation lock: an open that was
         // under way must not make this write one project over another.
-        let _op = self.op();
+        let _op = self.op()?;
         let name = self.state().name.clone();
         let name = name.ok_or("this project has no name yet: save it under one")?;
         self.save_locked(&name, true)
@@ -220,8 +228,8 @@ impl Handle {
     /// Save the project as `name` from now on.  Another project of that
     /// name is kept unless `replace` says otherwise.
     pub fn save_as(&self, name: &str, replace: bool) -> Result<String, String> {
+        let _op = self.op()?;
         valid_name(name)?;
-        let _op = self.op();
         self.save_locked(name, replace)
     }
 
@@ -251,8 +259,8 @@ impl Handle {
     /// Open the project `name` in place of the session.  A project with
     /// unsaved changes is kept unless `discard` says otherwise.
     pub fn open(&self, name: &str, discard: bool, author: Author) -> Result<u64, String> {
+        let _op = self.op()?;
         valid_name(name)?;
-        let _op = self.op();
         let bytes = std::fs::read(self.path(name)).map_err(|e| match e.kind() {
             ErrorKind::NotFound => format!("there is no project named \"{name}\""),
             _ => format!("\"{name}\" cannot be read: {e}"),
@@ -267,7 +275,7 @@ impl Handle {
 
     /// Start an empty project in place of the session.
     pub fn new_project(&self, discard: bool, author: Author) -> Result<u64, String> {
-        let _op = self.op();
+        let _op = self.op()?;
         self.replace(
             Content::default(),
             None,
@@ -281,7 +289,7 @@ impl Handle {
     /// Write a copy of the project to `path`.  For the window only: no
     /// agent and no API call may name a path.
     pub fn export(&self, path: &Path, replace: bool) -> Result<(), String> {
-        let _op = self.op();
+        let _op = self.op()?;
         let (_, content) = self.snapshot()?;
         self.write(path, &content, None, false, replace)
             .map_err(|e| format!("{} was not written: {e}", path.display()))
@@ -290,7 +298,7 @@ impl Handle {
     /// Open the project file at `path` as a project without a name yet.
     /// For the window only, as [`Handle::export`].
     pub fn import(&self, path: &Path, discard: bool) -> Result<u64, String> {
-        let _op = self.op();
+        let _op = self.op()?;
         let bytes =
             std::fs::read(path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
         let content = decode(&bytes)
@@ -307,7 +315,7 @@ impl Handle {
         if self.0.lock.is_none() {
             return Ok(false);
         }
-        let _op = self.op();
+        let _op = self.op()?;
         let (rev, content) = self.snapshot()?;
         self.write_autosave(rev, content)
     }
@@ -316,13 +324,18 @@ impl Handle {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn op(&self) -> Op<'_> {
+    fn op(&self) -> Result<Op<'_>, String> {
         let guard = self.0.op.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = self.1
+            && self.0.conductor.view().epoch() != expected
+        {
+            return Err(conductor::REPLACED.into());
+        }
         self.0.busy.store(true, Ordering::Release);
-        Op {
+        Ok(Op {
             _one_at_a_time: guard,
             busy: &self.0.busy,
-        }
+        })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -568,7 +581,7 @@ fn autosaver(inner: Weak<Inner>) {
         let Some(inner) = inner.upgrade() else {
             return;
         };
-        let handle = Handle(inner);
+        let handle = Handle(inner, None);
         let minute = looked.elapsed() >= EVERY;
         if !handle.due(minute) {
             continue;

@@ -13,6 +13,40 @@ use crate::projects::{Handle, UNSAVED};
 
 const WAIT: Duration = Duration::from_secs(2);
 
+#[test]
+fn a_confirmation_from_another_project_cannot_replace_or_write_the_current_song() {
+    let conductor = conductor();
+    let dir = home("old-confirmation");
+    let projects = Handle::start(conductor.clone(), dir.clone());
+    let first = projects.in_epoch(conductor.view().epoch());
+    add_track(&conductor, "First track");
+    first.save_as("First", false).unwrap();
+    let copy = dir.join("copy.kmproj");
+    first.export(&copy, false).unwrap();
+    let original = std::fs::read(&copy).unwrap();
+
+    projects.new_project(false, Author::User).unwrap();
+    add_track(&conductor, "Second track");
+    projects.save_as("Second", false).unwrap();
+    add_track(&conductor, "Unsaved track");
+    let view = conductor.view();
+    let status = projects.status();
+    for error in [
+        first.save().unwrap_err(),
+        first.save_as("First", true).unwrap_err(),
+        first.export(&copy, true).unwrap_err(),
+        first.new_project(true, Author::User).unwrap_err(),
+        first.open("First", true, Author::User).unwrap_err(),
+        first.import(&copy, true).unwrap_err(),
+    ] {
+        assert_eq!(error, crate::conductor::REPLACED);
+    }
+    assert_eq!(projects.status(), status);
+    assert_eq!(conductor.view().epoch(), view.epoch());
+    assert_eq!(conductor.view().session.project, view.session.project);
+    assert_eq!(std::fs::read(copy).unwrap(), original);
+}
+
 /// A data folder of this test's own.
 pub(super) fn home(test: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
