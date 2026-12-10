@@ -40,6 +40,14 @@ impl ProducerPanel {
             talk_error: String::new(),
         }
     }
+
+    pub(super) fn reset_project(&mut self, brief: &str) {
+        self.input.clear();
+        self.brief = brief.to_owned();
+        // Dropping a held take closes the microphone. A fresh press starts the next take.
+        self.take = None;
+        self.talk_error.clear();
+    }
 }
 
 /// What the session has spent, and its limit if it has one.
