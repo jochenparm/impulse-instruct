@@ -241,10 +241,16 @@ pub fn launch(scene: SceneId, scene_name: &str, bars: u32) -> Transaction {
 
 /// A dismissed player gives its tracks back: only an owner can.
 pub fn release(project: &Project, player: &str) -> Option<Transaction> {
-    let cmds: Vec<Command> = tracks_of(project, player)
+    let mut cmds: Vec<Command> = tracks_of(project, player)
         .into_iter()
         .map(|track| Command::SetOwner { track, owner: None })
         .collect();
+    if project.styles.contains_key(player) {
+        cmds.push(Command::SetStyle {
+            player: player.into(),
+            style: None,
+        });
+    }
     (!cmds.is_empty()).then(|| Transaction {
         author: Author::Agent(player.into()),
         label: format!("{player} leaves the band"),
