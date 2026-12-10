@@ -68,6 +68,11 @@ fn wide(field: &[u16]) -> String {
     String::from_utf16_lossy(&field[..len])
 }
 
+/// The ids of every plugin in the module at `path`.
+pub fn ids(path: &Path) -> Result<Vec<String>, String> {
+    Ok(Module::load(path)?.class_ids())
+}
+
 pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     // Before the module, so that it is dropped after it on every path.
     let host_app = ComWrapper::new(HostApp);
