@@ -1,0 +1,420 @@
+//! The clock's view of the session, and the block renderer.
+//!
+//! [`compile_playback`] turns the project and what is playing into a
+//! [`PlaybackSnapshot`] off the audio thread.  [`render_block`] runs on it:
+//! for one block of audio it emits the note events of every playing track
+//! with their sample offsets.  It is allocation-free and depends only on its
+//! arguments: probability, ratchet and condition are worked out per note
+//! from the pass it is on, and note-offs come from a table of sounding notes,
+//! so no edit can leave a note hanging.
+
+use std::sync::Arc;
+
+use crate::model::{ClipId, Note, PPQ, Performance, Project, SIXTEENTH, Tempo, TrackId};
+use crate::sequencer::prob_hit;
+
+/// Notes that can sound at once across all tracks; more are not started.
+pub const MAX_SOUNDING: usize = 512;
+
+/// One track's playing clip, as the renderer needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackPlay {
+    pub track: TrackId,
+    pub clip: ClipId,
+    /// Loop length in ticks.
+    pub len: u32,
+    /// Song tick at which the clip's first pass began.
+    pub launch: u64,
+    pub notes: Arc<Vec<Note>>,
+}
+
+/// Everything the renderer reads; replaced whole, never edited in place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackSnapshot {
+    pub rev: u64,
+    pub tempo: Tempo,
+    pub tracks: Vec<TrackPlay>,
+    /// When the renderer switches to this snapshot: at once (`None`), or
+    /// when the song position reaches this tick (a bar line).
+    pub switch_at: Option<u64>,
+}
+
+/// The snapshot for `project` as `perf` plays it.
+pub fn compile_playback(
+    project: &Project,
+    perf: &Performance,
+    switch_at: Option<u64>,
+) -> PlaybackSnapshot {
+    let tracks = perf
+        .active
+        .iter()
+        .filter_map(|(track, active)| {
+            let (owner, clip) = project.clip(active.clip)?;
+            (owner.id == *track).then(|| TrackPlay {
+                track: *track,
+                clip: clip.id,
+                len: clip.len.max(1),
+                launch: active.launch,
+                notes: clip.notes.clone(),
+            })
+        })
+        .collect();
+    PlaybackSnapshot {
+        rev: project.rev,
+        tempo: project.tempo,
+        tracks,
+        switch_at,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    NoteOn { pitch: u8, vel: u8 },
+    NoteOff { pitch: u8 },
+}
+
+/// A note event at a sample offset within the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutEvent {
+    pub frame: u32,
+    pub track: TrackId,
+    pub kind: EventKind,
+}
+
+/// A fixed-capacity event list: pushing never allocates; when full, events
+/// are counted as dropped.
+pub struct Events {
+    list: Vec<OutEvent>,
+    pub dropped: u32,
+}
+
+impl Events {
+    pub fn with_capacity(capacity: usize) -> Events {
+        Events {
+            list: Vec::with_capacity(capacity),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, event: OutEvent) {
+        if self.list.len() < self.list.capacity() {
+            self.list.push(event);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    pub fn as_slice(&self) -> &[OutEvent] {
+        &self.list
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.dropped = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sounding {
+    track: TrackId,
+    pitch: u8,
+    /// Song tick of its note-off.
+    end: f64,
+}
+
+/// What the renderer carries from block to block.
+///
+/// The song position is not summed block by block, which would drift: it is
+/// the tick of an anchor plus whole samples since then at the anchor's
+/// tempo, re-anchored when a snapshot with another tempo takes over.
+pub struct RenderState {
+    pub playing: bool,
+    /// Samples rendered since playback started.
+    sample: u64,
+    anchor_sample: u64,
+    anchor_tick: f64,
+    /// Ticks per sample since the anchor.
+    tps: f64,
+    sounding: Vec<Sounding>,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        RenderState {
+            playing: false,
+            sample: 0,
+            anchor_sample: 0,
+            anchor_tick: 0.0,
+            tps: 0.0,
+            sounding: Vec::with_capacity(MAX_SOUNDING),
+        }
+    }
+}
+
+impl RenderState {
+    /// Start playing from song tick `tick`.
+    pub fn play_from(&mut self, tick: f64) {
+        self.playing = true;
+        self.sample = 0;
+        self.anchor_sample = 0;
+        self.anchor_tick = tick;
+    }
+
+    pub fn stop(&mut self) {
+        self.playing = false;
+    }
+
+    /// The song position, in ticks, at the end of the last block.
+    pub fn tick(&self) -> f64 {
+        self.tick_at(self.sample)
+    }
+
+    /// Samples rendered since playback started.
+    pub fn sample(&self) -> u64 {
+        self.sample
+    }
+
+    fn tick_at(&self, sample: u64) -> f64 {
+        self.anchor_tick + (sample - self.anchor_sample) as f64 * self.tps
+    }
+
+    /// Move the anchor to `sample` at `tick`, with `tps` from there on.
+    fn anchor(&mut self, sample: u64, tick: f64, tps: f64) {
+        self.anchor_sample = sample;
+        self.anchor_tick = tick;
+        self.tps = tps;
+    }
+
+    /// Notes sounding now.
+    pub fn sounding(&self) -> usize {
+        self.sounding.len()
+    }
+}
+
+/// Ticks per sample at `bpm`.
+pub fn ticks_per_sample(bpm: f64, sample_rate: f64) -> f64 {
+    bpm * f64::from(PPQ) / (60.0 * sample_rate)
+}
+
+/// Where a clip-local tick lands with swing: each pair of sixteenths keeps
+/// its length, the first grows by `swing / 2` and the second shrinks by as
+/// much (0.5 puts the off-beat at 62.5 % of the pair, 1.0 at 75 %).
+pub fn swing_tick(tick: f64, swing: f32) -> f64 {
+    let s = f64::from(SIXTEENTH);
+    let pair = 2.0 * s;
+    let base = (tick / pair).floor() * pair;
+    let x = tick - base;
+    let k = f64::from(swing.clamp(0.0, 1.0)) * 0.5;
+    let warped = if x < s {
+        x * (1.0 + k)
+    } else {
+        s * (1.0 + k) + (x - s) * (1.0 - k)
+    };
+    base + warped
+}
+
+/// Tolerance, in samples, for turning tick positions into frames: tempo
+/// ratios are rarely exact in binary (120 BPM at 48 kHz is 0.04 ticks per
+/// sample), and a note on a sample boundary must not slip to the one before.
+const FRAME_EPSILON: f64 = 1e-6;
+
+/// The span of song ticks `[from, to)`, block frames `[frame, end)`.
+struct Span {
+    from: f64,
+    to: f64,
+    frame: u32,
+    end: u32,
+    tps: f64,
+}
+
+impl Span {
+    /// The block frame of song tick `tick` (which lies in the span).
+    fn frame_of(&self, tick: f64) -> u32 {
+        let offset = ((tick - self.from).max(0.0) / self.tps + FRAME_EPSILON) as u32;
+        (self.frame + offset).min(self.end.saturating_sub(1).max(self.frame))
+    }
+}
+
+fn note_off(state: &mut RenderState, at: usize, frame: u32, out: &mut Events) {
+    let s = state.sounding.swap_remove(at);
+    out.push(OutEvent {
+        frame,
+        track: s.track,
+        kind: EventKind::NoteOff { pitch: s.pitch },
+    });
+}
+
+/// Start a note, ending an earlier one of the same pitch on the track first.
+fn note_on(state: &mut RenderState, sounding: Sounding, vel: u8, frame: u32, out: &mut Events) {
+    if let Some(at) = state
+        .sounding
+        .iter()
+        .position(|s| s.track == sounding.track && s.pitch == sounding.pitch)
+    {
+        note_off(state, at, frame, out);
+    }
+    if state.sounding.len() == MAX_SOUNDING {
+        out.dropped += 1;
+        return;
+    }
+    state.sounding.push(sounding);
+    out.push(OutEvent {
+        frame,
+        track: sounding.track,
+        kind: EventKind::NoteOn {
+            pitch: sounding.pitch,
+            vel,
+        },
+    });
+}
+
+/// Emit the note-ons of `track` in the span, then nothing else.
+fn start_notes(
+    track: &TrackPlay,
+    swing: f32,
+    span: &Span,
+    state: &mut RenderState,
+    out: &mut Events,
+) {
+    let (len, launch) = (f64::from(track.len), track.launch as f64);
+    let from = span.from.max(launch);
+    if from >= span.to {
+        return;
+    }
+    let first = ((from - launch) / len).floor() as u64;
+    let last = ((span.to - launch) / len).ceil() as u64;
+    for pass in first..last {
+        let pass_start = launch + pass as f64 * len;
+        // Clip-local window of this pass inside the span.
+        let lo = from.max(pass_start) - pass_start;
+        let hi = span.to.min(pass_start + len) - pass_start;
+        if lo >= hi {
+            continue;
+        }
+        for note in track.notes.iter() {
+            if !note.cond.plays(pass)
+                || !prob_hit(note.prob, note.id as usize, pass as u32, track.track.0)
+            {
+                continue;
+            }
+            let start = swing_tick(f64::from(note.start), swing);
+            let slot = f64::from(note.len) / f64::from(note.ratchet.max(1));
+            // A ratchet's repeats each sound for half their slot.
+            let sound = if note.ratchet > 1 { slot * 0.5 } else { slot };
+            for r in 0..note.ratchet.max(1) {
+                let on = start + f64::from(r) * slot;
+                if on < lo || on >= hi {
+                    continue;
+                }
+                let tick = pass_start + on;
+                let sounding = Sounding {
+                    track: track.track,
+                    pitch: note.pitch,
+                    end: tick + sound.max(1.0),
+                };
+                note_on(state, sounding, note.vel, span.frame_of(tick), out);
+            }
+        }
+    }
+}
+
+/// End every sounding note whose note-off falls before the span's end.
+fn end_notes(span: &Span, state: &mut RenderState, out: &mut Events) {
+    let mut at = 0;
+    while at < state.sounding.len() {
+        let end = state.sounding[at].end;
+        if end < span.to {
+            note_off(state, at, span.frame_of(end), out);
+        } else {
+            at += 1;
+        }
+    }
+}
+
+fn render_span(snap: &PlaybackSnapshot, span: &Span, state: &mut RenderState, out: &mut Events) {
+    for track in &snap.tracks {
+        start_notes(track, snap.tempo.swing, span, state, out);
+    }
+    end_notes(span, state, out);
+}
+
+/// Render one block of `frames` samples.  `next`, if given, takes over at its
+/// `switch_at` tick (or at once) and from that frame on its tempo and notes
+/// apply; the frame is returned.  Events come out sorted by frame, note-offs
+/// before note-ons at the same frame.  While stopped, every sounding note
+/// ends at frame 0 and any `next` takes over at once.
+pub fn render_block(
+    cur: &PlaybackSnapshot,
+    next: Option<&PlaybackSnapshot>,
+    state: &mut RenderState,
+    frames: u32,
+    sample_rate: f64,
+    out: &mut Events,
+) -> Option<u32> {
+    out.clear();
+    if !state.playing {
+        while !state.sounding.is_empty() {
+            note_off(state, state.sounding.len() - 1, 0, out);
+        }
+        return next.map(|_| 0);
+    }
+    let tps = ticks_per_sample(cur.tempo.bpm, sample_rate);
+    if state.tps != tps {
+        // First block, or the tempo of `cur` differs from the anchor's.
+        let now = state.tick_at(state.sample);
+        state.anchor(state.sample, now, tps);
+    }
+    let block_start = state.sample;
+    let block_end = block_start + u64::from(frames);
+    let mut snap = cur;
+    let mut frame = 0;
+    let mut switched = None;
+    while frame < frames {
+        let from = state.tick_at(block_start + u64::from(frame));
+        let end = state.tick_at(block_end);
+        // Does `next` take over inside the rest of the block?
+        let switch = match (switched, next) {
+            (None, Some(n)) => {
+                let at = n.switch_at.map_or(from, |t| t as f64).max(from);
+                (at < end).then_some((n, at))
+            }
+            _ => None,
+        };
+        let (to, to_frame) = match switch {
+            Some((_, at)) => {
+                let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
+                (at, frame + left.min(frames - frame))
+            }
+            None => (end, frames),
+        };
+        let span = Span {
+            from,
+            to,
+            frame,
+            end: to_frame.max(frame + 1).min(frames),
+            tps: state.tps,
+        };
+        render_span(snap, &span, state, out);
+        frame = to_frame;
+        if let Some((n, at)) = switch {
+            snap = n;
+            switched = Some(frame.min(frames - 1));
+            let tps = ticks_per_sample(n.tempo.bpm, sample_rate);
+            state.anchor(block_start + u64::from(frame), at, tps);
+        }
+    }
+    state.sample = block_end;
+    let rank = |e: &OutEvent| match e.kind {
+        EventKind::NoteOff { .. } => 0,
+        EventKind::NoteOn { .. } => 1,
+    };
+    out.list
+        .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
+    switched
+}
+
+fn pitch_of(e: &OutEvent) -> u8 {
+    match e.kind {
+        EventKind::NoteOn { pitch, .. } | EventKind::NoteOff { pitch } => pitch,
+    }
+}

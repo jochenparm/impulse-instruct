@@ -28,7 +28,7 @@ base64 = "0.22"
 midly = "0.5"
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 schemars = "1"
 

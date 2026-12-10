@@ -1,0 +1,384 @@
+// ─── tests/command_tests.rs ──────────────────────────────────────────────────
+// The command set: transactions are all-or-nothing, locks refuse everyone but
+// the user, players write only their own tracks, notes are checked, and undo
+// is keeping the old project.
+
+use crate::command::{
+    Applied, At, Author, Command, Created, NoteSpec, Refusal, Session, Transaction, apply, apply_tx,
+};
+use crate::history::History;
+use crate::model::{ClipId, Cond, LockTarget, Role, TrackId};
+
+fn tx(author: Author, cmds: Vec<Command>) -> Transaction {
+    Transaction {
+        author,
+        label: "test".into(),
+        at: At::Now,
+        cmds,
+    }
+}
+
+fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, Refusal> {
+    apply_tx(session, &tx(author, cmds), 0)
+}
+
+fn note(start: u32, pitch: u8) -> NoteSpec {
+    NoteSpec {
+        start,
+        len: 240,
+        pitch,
+        vel: None,
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }
+}
+
+/// A session with track 0 "Bass" and its one-bar clip 1.
+fn bass() -> Session {
+    let cmds = vec![
+        Command::AddTrack {
+            name: "Bass".into(),
+            role: Some(Role::Bass),
+        },
+        Command::AddClip {
+            track: TrackId(0),
+            name: Some("A".into()),
+            bars: None,
+            notes: Some(vec![note(480, 36), note(0, 36)]),
+            launch: Some(true),
+        },
+    ];
+    run(Session::default(), Author::User, cmds).unwrap().session
+}
+
+#[test]
+fn a_transaction_creates_ids_and_bumps_the_revision_once() {
+    let applied = run(
+        Session::default(),
+        Author::User,
+        vec![
+            Command::AddTrack {
+                name: "Drums".into(),
+                role: Some(Role::Drums),
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: None,
+                bars: Some(2),
+                notes: None,
+                launch: None,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        applied.created,
+        [Created::Track(TrackId(0)), Created::Clip(ClipId(1))]
+    );
+    let p = &applied.session.project;
+    assert_eq!(p.rev, 1);
+    assert_eq!(p.tracks[0].clips[0].len, 2 * 3840);
+    assert_eq!(p.tracks[0].clips[0].name, "Clip 1");
+}
+
+#[test]
+fn a_failing_command_leaves_the_whole_transaction_unapplied() {
+    let before = bass();
+    let result = run(
+        before.clone(),
+        Author::User,
+        vec![
+            Command::SetTempo { bpm: 140.0 },
+            Command::RemoveClip { clip: ClipId(99) },
+        ],
+    );
+    assert_eq!(result.unwrap_err(), Refusal::NoClip(ClipId(99)));
+    // The caller still holds `before`: nothing changed it.
+    assert_eq!(before.project.tempo.bpm, 120.0);
+}
+
+#[test]
+fn notes_are_sorted_and_numbered_in_order_of_writing() {
+    let s = bass();
+    let clip = &s.project.tracks[0].clips[0];
+    let starts: Vec<(u32, u32)> = clip.notes.iter().map(|n| (n.id, n.start)).collect();
+    assert_eq!(starts, [(2, 0), (1, 480)]);
+    let s = run(
+        s,
+        Author::User,
+        vec![Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![note(240, 38)],
+        }],
+    )
+    .unwrap()
+    .session;
+    let ids: Vec<u32> = s.project.tracks[0].clips[0]
+        .notes
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(ids, [2, 3, 1]);
+}
+
+#[test]
+fn bad_notes_are_refused_with_a_reason() {
+    let bad = [
+        NoteSpec {
+            pitch: 128,
+            ..note(0, 0)
+        },
+        NoteSpec {
+            vel: Some(0),
+            ..note(0, 60)
+        },
+        NoteSpec {
+            prob: Some(1.5),
+            ..note(0, 60)
+        },
+        NoteSpec {
+            ratchet: Some(9),
+            ..note(0, 60)
+        },
+        NoteSpec {
+            cond: Some(Cond { a: 3, b: 2 }),
+            ..note(0, 60)
+        },
+        NoteSpec {
+            len: 0,
+            ..note(0, 60)
+        },
+        note(3840, 60),
+    ];
+    for spec in bad {
+        let result = run(
+            bass(),
+            Author::User,
+            vec![Command::AddNotes {
+                clip: ClipId(1),
+                notes: vec![spec],
+            }],
+        );
+        assert!(matches!(result, Err(Refusal::Invalid(_))), "{spec:?}");
+    }
+}
+
+#[test]
+fn locks_refuse_every_author_but_the_user() {
+    let s = run(
+        bass(),
+        Author::User,
+        vec![Command::Lock {
+            target: LockTarget::Clip(ClipId(1)),
+        }],
+    )
+    .unwrap()
+    .session;
+    let write = Command::WriteNotes {
+        clip: ClipId(1),
+        notes: vec![],
+    };
+    for author in [Author::Agent("Producer".into()), Author::Api, Author::Mcp] {
+        let refused = run(s.clone(), author, vec![write.clone()]);
+        assert_eq!(
+            refused.unwrap_err(),
+            Refusal::Locked(LockTarget::Clip(ClipId(1)))
+        );
+    }
+    assert!(run(s.clone(), Author::User, vec![write]).is_ok());
+    // Nobody but the user may unlock either.
+    let unlock = Command::Unlock {
+        target: LockTarget::Clip(ClipId(1)),
+    };
+    assert_eq!(
+        run(s, Author::Api, vec![unlock]).unwrap_err(),
+        Refusal::UserOnly
+    );
+}
+
+#[test]
+fn a_locked_track_also_refuses_launching_and_removing() {
+    let s = run(
+        bass(),
+        Author::User,
+        vec![Command::Lock {
+            target: LockTarget::Track(TrackId(0)),
+        }],
+    )
+    .unwrap()
+    .session;
+    let agent = Author::Agent("Producer".into());
+    for cmd in [
+        Command::StopClip { track: TrackId(0) },
+        Command::LaunchClip { clip: ClipId(1) },
+        Command::RemoveTrack { track: TrackId(0) },
+        Command::RenameTrack {
+            track: TrackId(0),
+            name: "x".into(),
+        },
+    ] {
+        assert!(
+            matches!(
+                run(s.clone(), agent.clone(), vec![cmd.clone()]),
+                Err(Refusal::Locked(_))
+            ),
+            "{cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn players_write_only_their_own_tracks() {
+    let mut s = bass();
+    let mut track = crate::model::Track::clone(&s.project.tracks[0]);
+    track.owner = Some("Bassist".into());
+    s.project.tracks[0] = std::sync::Arc::new(track);
+    let write = vec![Command::WriteNotes {
+        clip: ClipId(1),
+        notes: vec![note(0, 40)],
+    }];
+    let refused = run(s.clone(), Author::Agent("Drummer".into()), write.clone());
+    assert_eq!(
+        refused.unwrap_err(),
+        Refusal::NotYours {
+            track: TrackId(0),
+            owner: "Bassist".into()
+        }
+    );
+    assert!(run(s.clone(), Author::Agent("Bassist".into()), write.clone()).is_ok());
+    assert!(run(s, Author::User, write).is_ok());
+}
+
+#[test]
+fn moving_notes_stays_inside_the_clip_and_the_midi_range() {
+    let s = bass();
+    let up = |semitones, ticks| Command::MoveNotes {
+        clip: ClipId(1),
+        ids: vec![1],
+        ticks,
+        semitones,
+    };
+    let moved = run(s.clone(), Author::User, vec![up(12, -480)])
+        .unwrap()
+        .session;
+    let notes = &moved.project.tracks[0].clips[0].notes;
+    let n = *notes.iter().find(|n| n.id == 1).unwrap();
+    assert_eq!((n.id, n.start, n.pitch), (1, 0, 48));
+    assert!(run(s.clone(), Author::User, vec![up(100, 0)]).is_err());
+    assert!(run(s, Author::User, vec![up(0, -481)]).is_err());
+}
+
+#[test]
+fn shortening_a_clip_drops_the_notes_past_its_end() {
+    let s = run(
+        bass(),
+        Author::User,
+        vec![Command::SetClipLength {
+            clip: ClipId(1),
+            len: 480,
+        }],
+    )
+    .unwrap()
+    .session;
+    let clip = &s.project.tracks[0].clips[0];
+    assert_eq!(clip.len, 480);
+    assert_eq!(clip.notes.len(), 1);
+}
+
+#[test]
+fn removing_a_track_takes_its_locks_and_playing_clip_with_it() {
+    let s = run(
+        bass(),
+        Author::User,
+        vec![
+            Command::Lock {
+                target: LockTarget::Clip(ClipId(1)),
+            },
+            Command::RemoveTrack { track: TrackId(0) },
+        ],
+    )
+    .unwrap()
+    .session;
+    assert!(s.project.tracks.is_empty());
+    assert!(s.project.locks.is_empty());
+    assert!(s.perf.active.is_empty());
+}
+
+#[test]
+fn playing_and_launching_change_no_revision() {
+    let s = bass();
+    let rev = s.project.rev;
+    let applied = apply_tx(
+        s,
+        &tx(
+            Author::User,
+            vec![Command::Play, Command::LaunchClip { clip: ClipId(1) }],
+        ),
+        7680,
+    )
+    .unwrap();
+    assert!(!applied.edited);
+    assert_eq!(applied.session.project.rev, rev);
+    assert!(applied.session.perf.playing);
+    assert_eq!(applied.session.perf.active[&TrackId(0)].launch, 7680);
+}
+
+#[test]
+fn global_settings_are_checked() {
+    for cmd in [
+        Command::SetTempo { bpm: 10.0 },
+        Command::SetMeter { num: 4, den: 3 },
+        Command::SetSwing { swing: 1.5 },
+        Command::SetMidiOut {
+            track: TrackId(0),
+            port: Some("x:0".into()),
+            channel: Some(16),
+        },
+    ] {
+        assert!(matches!(
+            apply(bass(), &cmd, &Author::User, 0),
+            Err(Refusal::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn undo_restores_the_project_before_a_transaction() {
+    let before = bass();
+    let mut history = History::new(50);
+    let applied = run(
+        before.clone(),
+        Author::User,
+        vec![Command::SetTempo { bpm: 90.0 }],
+    )
+    .unwrap();
+    history.push("Set tempo", before.project.clone());
+    let restored = history.undo(applied.session.project.clone()).unwrap();
+    assert_eq!(restored.label, "Set tempo");
+    assert_eq!(restored.state.tempo.bpm, 120.0);
+    assert_eq!(restored.state, before.project);
+}
+
+#[test]
+fn commands_read_from_json_with_optional_fields_left_out() {
+    let cmd: Command = serde_json::from_str(
+        r#"{"cmd": "add_notes", "clip": 1, "notes": [{"start": 0, "len": 240, "pitch": 60}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cmd,
+        Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![note(0, 60)]
+        }
+    );
+    let lock: Command =
+        serde_json::from_str(r#"{"cmd": "lock", "target": {"kind": "track", "id": 3}}"#).unwrap();
+    assert_eq!(
+        lock,
+        Command::Lock {
+            target: LockTarget::Track(TrackId(3))
+        }
+    );
+}
