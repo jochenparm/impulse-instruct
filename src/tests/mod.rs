@@ -2,17 +2,21 @@
 // Unit tests, one file per area; no network, no audio device, no display.
 
 mod analysis_tests;
+mod api_cmd_tests;
 mod api_guard_tests;
 mod audio_analysis_tests;
 mod backend_tests;
 mod command_tests;
 mod conditional_trigger_tests;
+mod conductor_tests;
 mod digest_tests;
 mod history_tests;
 mod json_repair_tests;
 mod limiter_tests;
 mod midi_export_tests;
 mod midi_import_tests;
+mod midi_io_tests;
+mod midi_loopback_tests;
 mod music_api_tests;
 mod music_tests;
 mod render_tests;

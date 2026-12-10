@@ -1,0 +1,144 @@
+//! Commands over HTTP: the same transactions the window and the agents
+//! send, with the author "API".
+
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get, routing::post};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::command::digest::describe;
+use crate::command::{At, Author, Command, Transaction};
+use crate::conductor::Handle;
+
+/// How long a request waits for its transaction (a bar line at 20 BPM in
+/// 32/4 is under 100 s; anything slower is answered as pending).
+const WAIT: Duration = Duration::from_secs(30);
+
+/// Either one command, or a transaction of several.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CmdBody {
+    Tx {
+        cmds: Vec<Command>,
+        label: Option<String>,
+        at: Option<At>,
+    },
+    One(Command),
+}
+
+fn refused(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+async fn post_cmd(State(handle): State<Handle>, Json(body): Json<CmdBody>) -> Response {
+    let (cmds, label, at) = match body {
+        CmdBody::Tx { cmds, label, at } => (cmds, label, at.unwrap_or_default()),
+        CmdBody::One(cmd) => (vec![cmd], None, At::Now),
+    };
+    let Some(first) = cmds.first() else {
+        return refused(StatusCode::BAD_REQUEST, "no commands");
+    };
+    let label = label.unwrap_or_else(|| {
+        let what = describe(first, &handle.view().session.project);
+        match cmds.len() {
+            1 => what,
+            n => format!("{what} (+{} more)", n - 1),
+        }
+    });
+    let tx = Transaction {
+        author: Author::Api,
+        label,
+        at,
+        cmds,
+    };
+    let outcome = handle.submit(tx);
+    let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
+    match waited {
+        Ok(Ok(Ok(done))) => {
+            Json(json!({ "rev": done.rev, "created": done.created })).into_response()
+        }
+        Ok(Ok(Err(refusal))) => refused(StatusCode::CONFLICT, refusal.to_string()),
+        _ => refused(StatusCode::ACCEPTED, "pending: not applied yet"),
+    }
+}
+
+#[derive(Serialize)]
+struct ProjectBody<'a> {
+    project: &'a crate::model::Project,
+    performance: &'a crate::model::Performance,
+    undo: Option<&'a str>,
+    redo: Option<&'a str>,
+}
+
+async fn get_project(State(handle): State<Handle>) -> Response {
+    let view = handle.view();
+    Json(ProjectBody {
+        project: &view.session.project,
+        performance: &view.session.perf,
+        undo: view.undo.as_deref(),
+        redo: view.redo.as_deref(),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct Since {
+    since: Option<u64>,
+}
+
+async fn get_log(State(handle): State<Handle>, Query(q): Query<Since>) -> Response {
+    let view = handle.view();
+    let since = q.since.unwrap_or(0);
+    let entries: Vec<_> = view.log.iter().filter(|e| e.rev > since).collect();
+    Json(entries).into_response()
+}
+
+async fn undo_redo(handle: Handle, redo: bool) -> Response {
+    let outcome = if redo { handle.redo() } else { handle.undo() };
+    let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
+    match waited {
+        Ok(Ok(Some(label))) => Json(json!({ "label": label })).into_response(),
+        _ => refused(
+            StatusCode::CONFLICT,
+            if redo {
+                "nothing to redo"
+            } else {
+                "nothing to undo"
+            },
+        ),
+    }
+}
+
+async fn post_undo(State(handle): State<Handle>) -> Response {
+    undo_redo(handle, false).await
+}
+
+async fn post_redo(State(handle): State<Handle>) -> Response {
+    undo_redo(handle, true).await
+}
+
+async fn get_midi_ports() -> Response {
+    match tokio::task::spawn_blocking(|| crate::midi::io::scan(None)).await {
+        Ok(Ok(ports)) => {
+            let names: Vec<String> = ports.into_iter().map(|p| p.name).collect();
+            Json(names).into_response()
+        }
+        Ok(Err(e)) => refused(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The command routes, for the guarded router.
+pub fn routes() -> Router<Handle> {
+    Router::new()
+        .route("/api/cmd", post(post_cmd))
+        .route("/api/project", get(get_project))
+        .route("/api/log", get(get_log))
+        .route("/api/undo", post(post_undo))
+        .route("/api/redo", post(post_redo))
+        .route("/api/midi/ports", get(get_midi_ports))
+}

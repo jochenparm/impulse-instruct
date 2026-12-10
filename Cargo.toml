@@ -24,8 +24,17 @@ ureq = { version = "3", features = ["json"] }
 tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 base64 = "0.22"
 
-# Standard MIDI File parser (pure Rust, zero-copy)
+# MIDI: Standard MIDI File parser (pure Rust, zero-copy); the ALSA
+# sequencer for MIDI in and out (`alsa`), plus the queue-timer calls the
+# `alsa` crate does not wrap (`alsa-sys`).
 midly = "0.5"
+alsa = "0.11"
+alsa-sys = "0.4"
+
+# Threads: the conductor's request channel; lock-free rings to and from the
+# real-time clock.
+crossbeam-channel = "0.5"
+rtrb = "0.4"
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
