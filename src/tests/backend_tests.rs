@@ -1,14 +1,15 @@
 // ─── tests/backend_tests.rs ───────────────────────────────────────────────────
-// Pure request / reply helpers of the cloud backend (src/llm/backend.rs) and
-// the provider / model helpers in src/config.rs.  No network.
+// Pure helpers of the cloud backend (src/llm/backend.rs) and the provider,
+// model, role and price helpers in src/config.rs.  No network.  The wire
+// formats are in chat_wire_tests.rs.
 
+use crate::config::Price;
 use crate::config::{
     Config, ProviderKind, allowed_model, model_short, parse_config, provider_for, resolve_model,
     usable_models,
 };
 use crate::llm::backend::{
-    BackendError, Usage, budget_left, build_body, classify_status, endpoint, merge_extra,
-    parse_reply, retry_delay_ms,
+    BackendError, Usage, classify_status, endpoint, merge_extra, retry_delay_ms, within_budget,
 };
 use serde_json::json;
 
@@ -93,7 +94,7 @@ fn old_config_file_inherits_default_providers_and_models() {
     assert_eq!(cfg.tts_voices, vec!["only this".to_string()]);
     assert!(!cfg.providers.is_empty());
     assert!(!cfg.models.is_empty());
-    assert!(cfg.token_budget > 0);
+    assert!(cfg.budget_usd > 0.0);
 }
 
 #[test]
@@ -113,7 +114,7 @@ fn malformed_config_falls_back_to_embedded_defaults() {
 fn endpoints_per_wire_format() {
     assert_eq!(
         endpoint(ProviderKind::Openai, "https://api.openai.com/v1/"),
-        "https://api.openai.com/v1/chat/completions"
+        "https://api.openai.com/v1/responses"
     );
     assert_eq!(
         endpoint(ProviderKind::Anthropic, "https://api.anthropic.com/v1"),
@@ -136,165 +137,6 @@ fn merge_extra_deep_merges_and_null_deletes() {
     merge_extra(&mut base, &json!(null));
     assert_eq!(base["a"], 1);
 }
-
-#[test]
-fn anthropic_body_has_top_level_system_schema_and_no_sampling_keys() {
-    let schema = json!({ "type": "object", "required": ["bpm"] });
-    let body = build_body(
-        ProviderKind::Anthropic,
-        "claude-haiku-5-5",
-        "SYSTEM",
-        "USER",
-        &schema,
-        &json!({ "output_config": { "effort": "low" } }),
-    );
-    assert_eq!(body["model"], "claude-haiku-5-5");
-    assert!(body["max_tokens"].as_u64().unwrap() > 0);
-    let system = body["system"].as_str().unwrap();
-    assert!(system.starts_with("SYSTEM"));
-    assert!(
-        system.contains(r#""required":["bpm"]"#),
-        "schema embedded: {system}"
-    );
-    assert_eq!(
-        body["messages"],
-        json!([{ "role": "user", "content": "USER" }])
-    );
-    assert_eq!(body["output_config"]["effort"], "low");
-    for key in ["temperature", "top_p", "top_k", "seed", "thinking"] {
-        assert!(body.get(key).is_none(), "{key} must not be sent");
-    }
-}
-
-#[test]
-fn openai_body_is_minimal_and_extra_is_merged() {
-    let body = build_body(
-        ProviderKind::Openai,
-        "gpt-x",
-        "SYSTEM",
-        "USER",
-        &json!({ "type": "object" }),
-        &json!({ "reasoning_effort": "low" }),
-    );
-    assert_eq!(body["model"], "gpt-x");
-    assert_eq!(body["messages"][0]["role"], "system");
-    assert!(
-        body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("OUTPUT SCHEMA")
-    );
-    assert_eq!(
-        body["messages"][1],
-        json!({ "role": "user", "content": "USER" })
-    );
-    assert_eq!(body["reasoning_effort"], "low");
-    for key in [
-        "temperature",
-        "top_p",
-        "top_k",
-        "seed",
-        "max_tokens",
-        "cache_prompt",
-    ] {
-        assert!(body.get(key).is_none(), "{key} must not be sent");
-    }
-}
-
-// ─── replies ──────────────────────────────────────────────────────────────────
-
-#[test]
-fn anthropic_reply_skips_thinking_blocks_and_counts_cache_tokens() {
-    let reply = json!({
-        "stop_reason": "end_turn",
-        "content": [
-            { "type": "thinking", "thinking": "" },
-            { "type": "text", "text": "{\"bpm\":" },
-            { "type": "text", "text": "140}" }
-        ],
-        "usage": {
-            "input_tokens": 100, "cache_creation_input_tokens": 20,
-            "cache_read_input_tokens": 3, "output_tokens": 40
-        }
-    });
-    let (usage, text) = parse_reply(ProviderKind::Anthropic, &reply);
-    assert_eq!(
-        usage,
-        Usage {
-            input: 123,
-            output: 40
-        }
-    );
-    assert_eq!(text.unwrap(), "{\"bpm\":140}");
-}
-
-#[test]
-fn anthropic_refusal_and_max_tokens_are_errors_that_still_bill() {
-    for (stop, want) in [
-        ("refusal", BackendError::Refusal),
-        ("max_tokens", BackendError::MaxTokens),
-    ] {
-        let reply = json!({
-            "stop_reason": stop,
-            "content": [{ "type": "text", "text": "{\"partial\":" }],
-            "usage": { "input_tokens": 10, "output_tokens": 16000 }
-        });
-        let (usage, text) = parse_reply(ProviderKind::Anthropic, &reply);
-        assert_eq!(usage.total(), 16010);
-        assert_eq!(text.unwrap_err(), want);
-    }
-}
-
-#[test]
-fn openai_reply_reads_choice_usage_and_stop_conditions() {
-    let ok = json!({
-        "choices": [{ "finish_reason": "stop", "message": { "content": "{\"bpm\":140}", "refusal": null } }],
-        "usage": { "prompt_tokens": 50, "completion_tokens": 7, "total_tokens": 57 }
-    });
-    let (usage, text) = parse_reply(ProviderKind::Openai, &ok);
-    assert_eq!(
-        usage,
-        Usage {
-            input: 50,
-            output: 7
-        }
-    );
-    assert_eq!(text.unwrap(), "{\"bpm\":140}");
-
-    let cases = [
-        (
-            json!({ "finish_reason": "length", "message": { "content": "{" } }),
-            BackendError::MaxTokens,
-        ),
-        (
-            json!({ "finish_reason": "content_filter", "message": { "content": "" } }),
-            BackendError::Refusal,
-        ),
-        (
-            json!({ "finish_reason": "stop", "message": { "content": null, "refusal": "no" } }),
-            BackendError::Refusal,
-        ),
-        (
-            json!({ "finish_reason": "stop", "message": { "content": "  " } }),
-            BackendError::Empty,
-        ),
-    ];
-    for (choice, want) in cases {
-        let (_, text) = parse_reply(ProviderKind::Openai, &json!({ "choices": [choice] }));
-        assert_eq!(text.unwrap_err(), want);
-    }
-}
-
-#[test]
-fn empty_or_malformed_reply_is_an_error_not_a_panic() {
-    for kind in [ProviderKind::Openai, ProviderKind::Anthropic] {
-        let (usage, text) = parse_reply(kind, &json!({}));
-        assert_eq!(usage, Usage::default());
-        assert_eq!(text.unwrap_err(), BackendError::Empty);
-    }
-}
-
-// ─── errors, retry, budget ────────────────────────────────────────────────────
 
 #[test]
 fn classify_status_maps_auth_rate_limit_and_overload() {
@@ -357,37 +199,76 @@ fn retry_delay_honours_and_caps_retry_after() {
     for no_retry in [
         BackendError::Auth(401, String::new()),
         BackendError::BudgetExhausted,
-        BackendError::Refusal,
-        BackendError::MaxTokens,
+        BackendError::Http(400, String::new()),
     ] {
         assert_eq!(retry_delay_ms(&no_retry), None, "{no_retry}");
     }
 }
 
 #[test]
-fn only_garbled_or_empty_replies_are_worth_a_second_paid_call() {
-    assert!(BackendError::NonJson("x".into()).worth_retry());
-    assert!(BackendError::Empty.worth_retry());
-    for no in [
-        BackendError::MaxTokens,
-        BackendError::Refusal,
-        BackendError::Auth(401, String::new()),
-        BackendError::RateLimited(None),
-        BackendError::BudgetExhausted,
-    ] {
-        assert!(!no.worth_retry(), "{no}");
-    }
-}
-
-#[test]
-fn budget_left_zero_budget_means_unlimited() {
-    assert_eq!(budget_left(0, 1_000_000), None);
-    assert_eq!(budget_left(1000, 400), Some(600));
-    assert_eq!(budget_left(1000, 5000), Some(0));
-}
-
-#[test]
 fn missing_key_error_names_the_variable() {
     let err = BackendError::MissingKey("OPENAI_API_KEY".into());
     assert!(err.to_string().contains("OPENAI_API_KEY"));
+}
+
+// ─── money ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn tokens_times_price_is_millionths_of_a_dollar() {
+    let usage = Usage {
+        input: 12_000,
+        output: 800,
+    };
+    let price = Price {
+        input: 1.0,
+        output: 5.0,
+    };
+    // 12,000 tokens at 1 $/M = 0.012 $; 800 at 5 $/M = 0.004 $.
+    assert_eq!(usage.micro_usd(Some(price)), 16_000);
+    assert_eq!(usage.micro_usd(None), 0, "an unpriced model counts as free");
+    assert_eq!(Usage::default().micro_usd(Some(price)), 0);
+}
+
+#[test]
+fn the_spending_limit_stops_at_the_limit_and_zero_means_none() {
+    assert!(within_budget(2.0, 0.0));
+    assert!(within_budget(2.0, 1.999));
+    assert!(!within_budget(2.0, 2.0));
+    assert!(!within_budget(2.0, 7.5));
+    assert!(within_budget(0.0, 1_000_000.0));
+}
+
+#[test]
+fn shipped_models_are_priced_and_the_roles_name_shipped_models() {
+    let cfg = cfg();
+    assert!(
+        cfg.models
+            .iter()
+            .all(|m| m.price.is_some_and(|p| p.input > 0.0 && p.output > 0.0))
+    );
+    for role in [&cfg.roles.producer, &cfg.roles.player] {
+        assert!(cfg.models.iter().any(|m| &m.id == role), "{role}");
+    }
+    // The player is the cheaper of the two.
+    let price = |id: &str| crate::config::price_of(&cfg, id).unwrap().output;
+    assert!(price(&cfg.roles.player) < price(&cfg.roles.producer));
+}
+
+#[test]
+fn a_role_without_a_usable_model_falls_back_to_the_first_usable_one() {
+    let cfg = cfg();
+    let usable = vec!["openai:gpt-6-luna".to_string()];
+    assert_eq!(
+        crate::config::role_model(&cfg, "openai:gpt-6.1-terra", &usable),
+        "openai:gpt-6.1-terra",
+        "a configured id is kept even when its key is absent: the turn then says so"
+    );
+    assert_eq!(
+        crate::config::role_model(&cfg, "", &usable),
+        "openai:gpt-6-luna"
+    );
+    assert_eq!(
+        crate::config::role_model(&cfg, "nonsense", &usable),
+        "openai:gpt-6-luna"
+    );
 }

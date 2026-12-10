@@ -1,8 +1,9 @@
-//! Cloud models: the HTTP backend and its accounting, reply repair, strict
-//! tool schemas, style briefs, and speech.
+//! Cloud models: the tool-calling conversation and its two wire formats,
+//! the HTTP backend and its accounting, strict tool schemas, style briefs,
+//! and speech.
 
 pub mod backend;
-pub mod json_repair;
+pub mod chat;
 pub mod styles;
 pub mod tool_schema;
 pub mod tts;
