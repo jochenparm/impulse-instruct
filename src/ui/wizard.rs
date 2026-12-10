@@ -1,5 +1,5 @@
 // ─── ui/wizard.rs ─────────────────────────────────────────────────────────────
-// First-launch startup wizard: GPU detection, agent preset selector, VRAM budget.
+// First-launch startup wizard: rack / style choice and agent preset selector.
 
 use crate::ui::{ImpulseApp, theme};
 
@@ -12,22 +12,7 @@ impl ImpulseApp {
             return;
         }
 
-        // Lazy-load available models for the wizard.
-        if self.available_models.is_empty() {
-            self.available_models = super::scan_models();
-        }
-
-        let si = self
-            .sys_info
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let statuses = crate::llm::vram::check_presets(si.vram_total_mb, &self.available_models);
-        // A cloud global model needs neither a GGUF file nor VRAM.
-        let cloud = crate::config::provider_for(crate::config::get(), &self.state.read().llm.model)
-            .is_some();
+        let presets = crate::state::AGENT_PRESETS;
         let active_style = self.state.read().llm.active_style.clone();
 
         // Keyboard: Enter submits, Up/Down or W/S navigate presets
@@ -42,7 +27,7 @@ impl ImpulseApp {
         let prior_agent_count = self.state.read().llm_agents.len();
 
         // Keyboard navigation: Up/Down cycles through options
-        let n_presets = statuses.len();
+        let n_presets = presets.len();
         if nav_down {
             if self.wizard_selected == Self::WIZARD_RESUME {
                 self.wizard_selected = 0; // resume → first preset
@@ -146,34 +131,14 @@ impl ImpulseApp {
                         }
                         right.separator();
                     }
-                    for (i, status) in statuses.iter().enumerate() {
-                        let available = cloud || (status.fits_vram && status.models_available);
+                    for (i, preset) in presets.iter().enumerate() {
                         let style = self.wizard_style_id.as_deref().or(active_style.as_deref());
-                        let name = crate::llm::vram::styled_preset_name(status.preset.name, style);
-                        let label = format!(
-                            "{}   ·   {} agents   ·   {:.1} GB",
-                            name,
-                            status.preset.agents.len(),
-                            status.preset.total_vram_mb as f64 / 1024.0
-                        );
-                        let hint = if !status.models_available {
-                            format!(
-                                "{}\nDownload required: {}",
-                                status.preset.description,
-                                status.missing_models.join(", ")
-                            )
-                        } else if !status.fits_vram {
-                            format!(
-                                "{}\nExceeds available GPU memory",
-                                status.preset.description
-                            )
-                        } else {
-                            status.preset.description.to_string()
-                        };
+                        let name = crate::state::styled_preset_name(preset.name, style);
+                        let label = format!("{}   ·   {} agents", name, preset.agents.len());
+                        let hint = preset.description;
                         let selected = self.wizard_selected == i;
                         if right
-                            .add_enabled(
-                                available,
+                            .add(
                                 egui::Button::new(
                                     egui::RichText::new(format!(
                                         "{}  {label}",
@@ -201,24 +166,27 @@ impl ImpulseApp {
                     }
                     right.add_space(10.0);
                     right.separator();
-                    let hardware = if si.gpu_name.is_empty() {
-                        "CPU inference".to_string()
-                    } else {
-                        format!(
-                            "{} · {} VRAM",
-                            si.gpu_name,
-                            crate::sysinfo::fmt_mb(si.vram_total_mb)
-                        )
+                    let model_line = {
+                        let s = self.state.read();
+                        if s.llm.is_mock {
+                            "No usable API key — mock mode. Put OPENAI_API_KEY=… or \
+                             ANTHROPIC_API_KEY=… in .env and restart."
+                                .to_string()
+                        } else {
+                            format!("Model: {}", s.llm.model)
+                        }
                     };
-                    right.label(egui::RichText::new(hardware).size(10.0).color(theme::SMOKE));
+                    right.label(
+                        egui::RichText::new(model_line)
+                            .size(10.0)
+                            .color(theme::SMOKE),
+                    );
                 });
                 ui.add_space(12.0);
                 ui.separator();
                 let resume = self.wizard_selected == Self::WIZARD_RESUME;
-                let can_apply = (resume && has_prior_agents)
-                    || statuses.get(self.wizard_selected).is_some_and(|status| {
-                        cloud || (status.fits_vram && status.models_available)
-                    });
+                let can_apply =
+                    (resume && has_prior_agents) || presets.get(self.wizard_selected).is_some();
                 let selection = if resume {
                     "Last session".to_string()
                 } else if let Some(id) = &self.wizard_style_id {
@@ -231,9 +199,9 @@ impl ImpulseApp {
                         .name
                         .to_string()
                 };
-                let selection = if let Some(status) = statuses.get(self.wizard_selected) {
-                    let agents = crate::llm::vram::styled_preset_name(
-                        status.preset.name,
+                let selection = if let Some(preset) = presets.get(self.wizard_selected) {
+                    let agents = crate::state::styled_preset_name(
+                        preset.name,
                         self.wizard_style_id.as_deref().or(active_style.as_deref()),
                     );
                     format!("{selection} · {agents}")
@@ -278,10 +246,9 @@ impl ImpulseApp {
     }
 
     /// Apply a wizard preset: rebuild the rack from the rack preset, then
-    /// spawn agents with the right models/personas/scopes.
+    /// spawn agents with the right personas/scopes.
     fn apply_wizard_preset(&mut self, agent_preset_idx: usize) {
-        use crate::llm::vram::{PRESETS, find_model};
-        let agent_preset = match PRESETS.get(agent_preset_idx) {
+        let agent_preset = match crate::state::AGENT_PRESETS.get(agent_preset_idx) {
             Some(p) => p,
             None => return,
         };
@@ -361,34 +328,13 @@ impl ImpulseApp {
             }
         }
 
-        // Spawn agents from the agent preset.
-        //
-        // Pattern resolution:
-        //   * If the preset's `model_pattern` already matches the user's
-        //     selected global model, leave `model_path = None` so the
-        //     agent inherits — avoids loading a SECOND llama-server for
-        //     a model the user didn't pick (e.g. preset says "gemma",
-        //     global is `gemma-4-E4B-it-Q4_K_M.gguf`, and a stale
-        //     `gemma-4-26B-A4B-it-UD-IQ2_XXS.gguf` happens to sort
-        //     alphabetically first → `find_model("gemma", ...)` would
-        //     pin every agent to IQ2 + spin up a second server).
-        //   * Only when the pattern does NOT match the global does the
-        //     preset really want a different model — then we resolve
-        //     explicitly.  None of the curated presets do this today,
-        //     but the affordance is preserved for future per-agent
-        //     model assignments.
-        let global_model_lower = self.state.read().llm.model.to_ascii_lowercase();
+        // Spawn agents from the agent preset; each inherits the global model.
         for pa in agent_preset.agents {
-            let model_path = if global_model_lower.contains(pa.model_pattern) {
-                None
-            } else {
-                find_model(pa.model_pattern, &self.available_models)
-            };
             let scope: Vec<String> = pa.scope.iter().map(|s| s.to_string()).collect();
 
             let snapshot = self.state.read().clone();
             let (new_state, _id) =
-                crate::state::spawn_agent(snapshot, pa.persona, &scope, pa.role, model_path);
+                crate::state::spawn_agent(snapshot, pa.persona, &scope, pa.role, None);
             *self.state.write() = new_state;
         }
 

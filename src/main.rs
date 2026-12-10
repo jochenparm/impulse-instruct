@@ -7,14 +7,14 @@
 // Options:
 //   --no-api           Disable HTTP/MCP API (default: on, port 8765)
 //   --port <N>         HTTP port (default 8765)
-//   --model <path>     Path to GGUF model file
+//   --model <id>       Model id, <provider>:<model>
 //   --log <level>      Log level: error/warn/info/debug (default info)
 //   --mock             Run with mock LLM responses (no real model needed)
 //
 // Thread model:
 //   Main/UI:  eframe runs here (required by macOS/Windows)
 //   Audio:    cpal callback (real-time, elevated by OS)
-//   LLM:      std::thread (blocking inference, spawns llama-server subprocess)
+//   LLM:      std::thread (blocking HTTPS calls to the configured cloud model)
 //   HTTP:     tokio runtime in separate OS thread (disabled by --no-api)
 
 use impulse_instruct::midi::MidiEvent;
@@ -96,7 +96,7 @@ impl Args {
                         "  --no-api           Disable HTTP/MCP API (default: on, port {DEFAULT_API_PORT})"
                     );
                     println!("  --port <N>         HTTP port (default: {DEFAULT_API_PORT})");
-                    println!("  --model <path>     GGUF model path");
+                    println!("  --model <id>       Model id, <provider>:<model>");
                     println!("  --log <level>      Log level (default: info)");
                     println!("  --mock             Run without LLM (mock responses only)");
                     println!("  --skip-wizard      Skip the setup wizard on launch");
@@ -191,11 +191,6 @@ fn run() -> anyhow::Result<()> {
         log::error!("PANIC: {}\n{}", info, bt);
     }));
 
-    // Install SIGINT/SIGTERM handler BEFORE spawning any threads so the
-    // signal mask is inherited everywhere. Without this, Ctrl-C leaves
-    // llama-server children orphaned (Rust Drop doesn't run on signals).
-    install_signal_handler();
-
     let args = Args::parse();
 
     // Resolve log level: CLI --log overrides persisted setting, which overrides "info"
@@ -270,15 +265,10 @@ fn run() -> anyhow::Result<()> {
         log::info!("Session restored from session.json");
     }
 
-    // Apply --model override, falling back to the last-used model from session / settings.json
-    if let Some(ref model_path) = args.model {
-        app_state.write().llm.model = model_path.clone();
-        log::info!("Model (CLI): {}", model_path);
-    } else if app_state.read().llm.model.is_empty()
-        && let Some(saved) = impulse_instruct::state::load_model_setting()
-    {
-        app_state.write().llm.model = saved.clone();
-        log::info!("Model (settings): {}", saved);
+    // Apply --model override; otherwise the session's model stands.
+    if let Some(ref model) = args.model {
+        app_state.write().llm.model = model.clone();
+        log::info!("Model (CLI): {}", model);
     }
     // Model ids are `<provider>:<model>`; anything else (a GGUF path from an
     // older session) is replaced by the first usable configured model.
@@ -485,63 +475,6 @@ fn run() -> anyhow::Result<()> {
     log::info!("eframe::run_native returned — window closed normally");
 
     Ok(())
-}
-
-/// Install SIGINT/SIGTERM handler on unix. Rust's Drop doesn't run when
-/// the process is killed by a signal, which orphaned our llama-server
-/// children. Here we block the signals on the main thread so spawned
-/// threads inherit the block, then spin a dedicated thread that
-/// sigwait()s, kills llama-server children, and exits the process.
-#[cfg(unix)]
-fn install_signal_handler() {
-    use std::mem::MaybeUninit;
-    unsafe {
-        let mut mask: MaybeUninit<libc::sigset_t> = MaybeUninit::uninit();
-        libc::sigemptyset(mask.as_mut_ptr());
-        libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
-        libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut());
-    }
-    std::thread::Builder::new()
-        .name("signal-handler".into())
-        .spawn(|| {
-            let mut sig: i32 = 0;
-            unsafe {
-                let mut mask: MaybeUninit<libc::sigset_t> = MaybeUninit::uninit();
-                libc::sigemptyset(mask.as_mut_ptr());
-                libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
-                libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
-                libc::sigwait(mask.as_ptr(), &mut sig);
-            }
-            let name = match sig {
-                libc::SIGINT => "SIGINT",
-                libc::SIGTERM => "SIGTERM",
-                _ => "signal",
-            };
-            eprintln!("\n{name} received — shutting down, killing llama-server children");
-            log::warn!("{name} received — initiating shutdown");
-            // `.*` must not sit between two literal spaces: the server is
-            // spawned as `llama-server --model …` (one space), which the old
-            // `llama-server .* --model` never matched — every Ctrl-C left the
-            // server running with its VRAM held.
-            const PATTERN: &str = "llama-server.* --model";
-            let _ = std::process::Command::new("pkill")
-                .args(["-TERM", "-f", PATTERN])
-                .status();
-            // Short grace period so pkill lands before we exit.
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let _ = std::process::Command::new("pkill")
-                .args(["-KILL", "-f", PATTERN])
-                .status();
-            std::process::exit(128 + sig);
-        })
-        .expect("failed to spawn signal-handler thread");
-}
-
-#[cfg(not(unix))]
-fn install_signal_handler() {
-    // Windows: no equivalent without adding a crate; ctrl-C just kills the
-    // process. The demo script already sweeps llama-server itself there.
 }
 
 /// Generate the window icon pixel buffer.

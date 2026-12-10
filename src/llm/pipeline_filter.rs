@@ -54,10 +54,9 @@ pub fn lane_in_scope(lane: LaneKind, scope: &[String]) -> bool {
     scope.is_empty() || scope.iter().any(|s| s == name)
 }
 
-/// Strip JSON fields that aren't in this lane's scope.  The schema +
-/// grammar should already enforce this, but a belt-and-suspenders
-/// filter keeps us honest when the server is loose (e.g. older
-/// llama-server builds that ignore `additionalProperties: false`).
+/// Strip JSON fields that aren't in this lane's scope.  The schema is only
+/// guidance in the prompt (it is not grammar-enforced), so this filter is
+/// what actually keeps a lane from writing outside its keys.
 ///
 /// Top-level keys outside `output_keys()` are dropped.  Inside
 /// `sequencer`, only the lane's `sequencer_subkeys()` survive.

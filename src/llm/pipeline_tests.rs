@@ -5,7 +5,6 @@
 // is the module body itself (no enclosing `mod tests { }` wrapper).
 
 use super::*;
-use crate::llm::SamplingParams;
 use crate::llm::lanes::LaneKind;
 use crate::llm::pipeline_filter::filter_lane_output;
 use crate::state::{
@@ -26,9 +25,6 @@ struct MockBackend {
     /// assert that the right system prompt / schema was sent without
     /// doing full-string comparison.
     calls: Vec<(String, Value)>,
-    /// Records the temperature seen on each call so retry tests
-    /// can assert the bump took effect on the second attempt.
-    seen_temps: Vec<f32>,
 }
 
 /// Queue entry — either a JSON response or an explicit failure to
@@ -48,7 +44,6 @@ impl MockBackend {
         Self {
             queue: responses.into_iter().map(MockResp::Ok).collect(),
             calls: Vec::new(),
-            seen_temps: Vec::new(),
         }
     }
 
@@ -59,7 +54,6 @@ impl MockBackend {
         Self {
             queue: responses.into_iter().collect(),
             calls: Vec::new(),
-            seen_temps: Vec::new(),
         }
     }
 }
@@ -70,10 +64,8 @@ impl PipelineBackend for MockBackend {
         system: &str,
         _user: &str,
         schema: &Value,
-        sampling: &SamplingParams,
     ) -> anyhow::Result<Value> {
         self.calls.push((system.to_string(), schema.clone()));
-        self.seen_temps.push(sampling.temperature);
         match self.queue.pop_front() {
             Some(MockResp::Ok(v)) => Ok(v),
             Some(MockResp::Err) => Err(anyhow::anyhow!("mock injected failure")),
@@ -232,7 +224,6 @@ fn pipeline_applies_each_lane_in_order() {
         state,
         "write a fresh acid bassline with subtle reverb",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false, // is_jam — user turn, exercise planner path
         None,  // no live_state — snapshot-only behaviour
@@ -290,7 +281,6 @@ fn pipeline_falls_back_when_planner_fails() {
         state,
         "start a jam",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false, // is_jam — exercise planner fallback path
         None,  // no live_state — snapshot-only behaviour
@@ -338,7 +328,6 @@ fn pipeline_continues_after_lane_failure() {
         state,
         "set the jam up",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false, // is_jam — exercise planner path
         None,  // no live_state — snapshot-only behaviour
@@ -397,7 +386,6 @@ fn pipeline_passes_bass_context_forward() {
         state,
         "two-voice acid bass",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false, // is_jam — exercise planner path
         None,  // no live_state — snapshot-only behaviour
@@ -481,7 +469,6 @@ fn pipeline_skips_lane_when_module_removed_mid_cycle() {
         base,
         prompt,
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false,
         Some(&live_state),
@@ -530,7 +517,6 @@ fn pipeline_without_live_state_keeps_snapshot_behaviour() {
         state,
         prompt,
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false,
         None, // opt-out of mid-pipeline checks
@@ -554,11 +540,9 @@ fn pipeline_without_live_state_keeps_snapshot_behaviour() {
 // ─── Auto-retry with temperature bump ────────────────────────────────────
 
 #[test]
-fn lane_retry_succeeds_on_second_attempt_with_bumped_temp() {
-    // Planner picks settings; settings lane's first inference fails,
-    // retry succeeds with a +0.1 temperature bump.  Final state
-    // shows the BPM update and the retry call must have run at the
-    // bumped temperature.
+fn lane_retry_succeeds_on_second_attempt() {
+    // Planner picks settings; settings lane's first inference fails and
+    // the retry succeeds.  Final state shows the BPM update.
     let state = bass_only_state();
     let mut backend = MockBackend::with_results(vec![
         // 1. Planner — picks settings only.
@@ -568,16 +552,11 @@ fn lane_retry_succeeds_on_second_attempt_with_bumped_temp() {
         // 3. Settings lane retry — succeeds.
         MockResp::Ok(serde_json::json!({ "sequencer": { "bpm": 142.0 } })),
     ]);
-    let sampling = SamplingParams {
-        temperature: 0.7,
-        ..SamplingParams::default()
-    };
     let events = std::cell::RefCell::new(Vec::new());
     let new_state = run_pipeline(
         state,
         "tempo to 142",
         &mut backend,
-        &sampling,
         &[],
         false,
         None,
@@ -595,16 +574,7 @@ fn lane_retry_succeeds_on_second_attempt_with_bumped_temp() {
         .filter(|e| matches!(e, PipelineEvent::LaneFailed { .. }))
         .count();
     assert_eq!(failed, 0, "retry success should not fire LaneFailed");
-    // 3rd call is the retry; temperature must be bumped.  Planner
-    // overrides temperature to 0.4, so the lane's two calls are
-    // calls 2 (first attempt @ 0.7) and 3 (retry @ 0.7 + bump).
-    let retry_temp = backend.seen_temps[2];
-    assert!(
-        (retry_temp - (0.7 + LANE_RETRY_TEMP_BUMP)).abs() < 1e-5,
-        "retry should run at temp+{}, got {}",
-        LANE_RETRY_TEMP_BUMP,
-        retry_temp
-    );
+    assert_eq!(backend.calls.len(), 3, "planner + first attempt + retry");
 }
 
 #[test]
@@ -623,7 +593,6 @@ fn lane_retry_propagates_failure_when_both_attempts_fail() {
         state,
         "tempo to 142",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false,
         None,
@@ -637,39 +606,6 @@ fn lane_retry_propagates_failure_when_both_attempts_fail() {
         .filter(|e| matches!(e, PipelineEvent::LaneFailed { .. }))
         .count();
     assert_eq!(failed, 1, "expected exactly one LaneFailed event");
-}
-
-#[test]
-fn lane_retry_temp_bump_clamps_to_two() {
-    // llama-server accepts temperature in [0, 2].  Bumping a 1.95
-    // base would land at 2.05; guard with a clamp at 2.0.
-    let state = bass_only_state();
-    let mut backend = MockBackend::with_results(vec![
-        MockResp::Ok(serde_json::json!({ "lanes": ["settings"] })),
-        MockResp::Err,
-        MockResp::Ok(serde_json::json!({ "sequencer": { "bpm": 130.0 } })),
-    ]);
-    let sampling = SamplingParams {
-        temperature: 1.95,
-        ..SamplingParams::default()
-    };
-    let _ = run_pipeline(
-        state,
-        "tempo to 130",
-        &mut backend,
-        &sampling,
-        &[],
-        false,
-        None,
-        |_| {},
-        |_, _| {},
-    );
-    let retry_temp = backend.seen_temps[2];
-    assert!(
-        (retry_temp - 2.0).abs() < 1e-5,
-        "retry temp should clamp to 2.0, got {}",
-        retry_temp
-    );
 }
 
 #[test]
@@ -688,7 +624,6 @@ fn lane_success_on_first_attempt_does_not_retry() {
         state,
         "tempo to 100",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false,
         None,

@@ -1,11 +1,5 @@
 // ─── llm/types.rs ────────────────────────────────────────────────────────────
-// Shared message + param / output structs for the LLM thread, plus the
-// `LlmBackend` trait that inference implementations (llama-server pool,
-// mock) implement.  Extracted from mod.rs so the module entry point
-// stays comfortably under the 1000-line cap — the core is `run_llm_loop`
-// there; the types here are read and emitted across every branch.
-
-use anyhow::Result;
+// Shared message and output structs for the LLM thread.
 
 use crate::state::AppState;
 
@@ -19,26 +13,10 @@ pub enum LlmInput {
         agent_id: Option<u32>,
     },
     /// Change the global (console) model.  Resets every agent override to
-    /// `None` so all agents inherit the new global, and unloads every other
-    /// model server.  Agents wanting their own model can re-pick via the
-    /// agent dropdown afterwards.
+    /// `None` so all agents inherit the new global; an agent wanting its own
+    /// model re-picks via its dropdown (the UI writes that straight to state,
+    /// and the model is resolved per turn).
     SwitchModel(String),
-    /// Change a single agent's model override.  `new_path = None` re-inherits
-    /// the global model; `Some(path)` adds a per-agent override (separate
-    /// llama-server load).  The pool is updated synchronously so the old
-    /// model's server unloads if no other agent or the global still need it.
-    ///
-    /// `old_path` is the agent's previous override snapshotted by the UI at
-    /// the moment of the click — included in the message because the UI
-    /// optimistically writes the new value to state before the LLM thread
-    /// receives this, so reading `state.llm_agents[…].model` here
-    /// would always see the new value.
-    SwitchAgentModel {
-        agent_id: u32,
-        old_path: Option<String>,
-        new_path: Option<String>,
-    },
-    ResetContext,
 }
 
 /// Actions the LLM can request the UI perform beyond a simple param update.
@@ -102,41 +80,4 @@ pub struct LlmOutput {
     pub actions: Vec<LlmAction>,
     /// Which agent produced this output (None = singleton/legacy).
     pub agent_id: Option<u32>,
-}
-
-/// Sampling parameters threaded through every inference call — the llama-server
-/// backend maps these onto its HTTP body; the mock backend uses `heat` for
-/// response variation.
-#[derive(Clone, Debug)]
-pub struct SamplingParams {
-    pub heat: f32, // 0–1: jam mutation intensity (used for top_p widening and mock responses)
-    pub temperature: f32, // 0–2: inference sampling temperature sent directly to llama-server
-    pub top_k: i32, // 0 = disabled; Gemma default 64
-    pub top_p: f32, // 0.0–1.0 nucleus; Gemma default 0.95
-    pub min_p: f32, // 0.0–1.0 min prob floor; llama.cpp default 0.05
-    pub repeat_penalty: f32, // 1.0 = off; >1.0 penalises repeats
-    pub frequency_penalty: f32, // 0.0 = off (OpenAI-compat)
-    pub seed: i64, // -1 = random
-}
-
-impl Default for SamplingParams {
-    fn default() -> Self {
-        Self {
-            heat: 0.4,
-            temperature: 0.9,
-            top_k: 64,
-            top_p: 0.95,
-            min_p: 0.05,
-            repeat_penalty: 1.0,
-            frequency_penalty: 0.0,
-            seed: -1,
-        }
-    }
-}
-
-/// Trait implemented by each inference backend (llama-server pool, mock).
-/// Keeps the backend choice pluggable without leaking implementation
-/// details into the LLM thread.
-pub trait LlmBackend: Send {
-    fn infer(&mut self, system: &str, user: &str, sampling: &SamplingParams) -> Result<LlmOutput>;
 }

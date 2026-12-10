@@ -21,9 +21,7 @@ mod session_data_tests {
             log_level_idx: Some(2),
             autosave_interval: Some(AutosaveInterval::FiveSec),
             wasd_as_arrows: Some(true),
-            enable_thinking: Some(true),
             show_thinking_in_log: Some(false),
-            temperature: Some(0.7),
             wizard_done: Some(true),
             ..Default::default()
         };
@@ -41,9 +39,7 @@ mod session_data_tests {
         assert_eq!(loaded.log_level_idx, Some(2));
         assert_eq!(loaded.autosave_interval, Some(AutosaveInterval::FiveSec));
         assert_eq!(loaded.wasd_as_arrows, Some(true));
-        assert_eq!(loaded.enable_thinking, Some(true));
         assert_eq!(loaded.show_thinking_in_log, Some(false));
-        assert_eq!(loaded.temperature, Some(0.7));
         assert_eq!(loaded.wizard_done, Some(true));
     }
 
@@ -67,7 +63,6 @@ mod session_data_tests {
         assert!(loaded.rack_flipped.is_none());
         assert!(loaded.wasd_as_arrows.is_none());
         assert!(loaded.wizard_done.is_none());
-        assert!(loaded.temperature.is_none());
     }
 }
 
@@ -238,18 +233,14 @@ mod apply_session_tests {
     }
 
     #[test]
-    fn apply_session_llm_thinking_and_temperature() {
+    fn apply_session_show_thinking_in_log() {
         let mut state = AppState::default();
         let data = SessionData {
-            enable_thinking: Some(true),
             show_thinking_in_log: Some(true),
-            temperature: Some(0.9),
             ..Default::default()
         };
         apply_session(&mut state, data);
-        assert!(state.llm.enable_thinking);
         assert!(state.llm.show_thinking_in_log);
-        assert!((state.llm.temperature - 0.9).abs() < 1e-4);
     }
 
     #[test]
@@ -576,4 +567,92 @@ fn normalize_models_replaces_gguf_paths_and_clears_unknown_agent_overrides() {
     };
     assert_eq!(model_of(keep).as_deref(), Some("anthropic:custom"));
     assert_eq!(model_of(drop), None);
+}
+
+// ─── files written before the cloud fork ──────────────────────────────────────
+
+#[test]
+fn old_session_file_with_removed_fields_still_loads_and_resolves() {
+    use crate::state::persistence::SessionData;
+    use crate::state::{AppState, LlmAgentState, apply_session, normalize_models};
+    // An agent as an older build wrote it: `model_path` instead of `model`,
+    // plus keys this fork no longer has.  They must be ignored, not rejected.
+    let mut agent = serde_json::to_value(LlmAgentState::new_default(9)).unwrap();
+    let obj = agent.as_object_mut().unwrap();
+    obj.remove("model");
+    for (key, value) in [
+        ("model_path", serde_json::json!("models/qwen.gguf")),
+        ("temperature", serde_json::json!(1.2)),
+        ("seed", serde_json::json!(42)),
+        ("seed_locked", serde_json::json!(true)),
+        ("enable_thinking", serde_json::json!(false)),
+        ("system_prompt_override", serde_json::json!("x")),
+    ] {
+        obj.insert(key.to_string(), value);
+    }
+    let json = serde_json::json!({
+        "model_path": "models/gemma-4-E4B-it-Q4_K_M.gguf",
+        "enable_thinking": true,
+        "temperature": 0.7,
+        "llm_agents": [agent],
+    });
+    let data: SessionData = serde_json::from_value(json).expect("old session.json must parse");
+    assert_eq!(
+        data.llm_agents.as_ref().unwrap()[0].model.as_deref(),
+        Some("models/qwen.gguf"),
+        "alias reads the old key"
+    );
+    let mut state = AppState::default();
+    apply_session(&mut state, data);
+    let usable = vec!["openai:gpt-x".to_string()];
+    let state = normalize_models(state, &crate::config::parse_config(None), &usable);
+    assert_eq!(state.llm.model, "openai:gpt-x");
+    assert!(state.llm_agents.iter().all(|a| a.model.is_none()));
+}
+
+#[test]
+fn old_project_file_with_removed_llm_fields_still_loads() {
+    use crate::state::AppState;
+    let mut json = serde_json::to_value(AppState::default()).unwrap();
+    let llm = json["llm"].as_object_mut().unwrap();
+    llm.remove("model");
+    for (key, value) in [
+        ("model_path", serde_json::json!("models/old.gguf")),
+        ("temperature", serde_json::json!(0.9)),
+        ("top_k", serde_json::json!(64)),
+        ("seed", serde_json::json!(-1)),
+        ("context_max", serde_json::json!(65536)),
+        ("use_pipeline", serde_json::json!(false)),
+        ("enable_thinking", serde_json::json!(true)),
+    ] {
+        llm.insert(key.to_string(), value);
+    }
+    let state: AppState = serde_json::from_value(json).expect("old project file must parse");
+    assert_eq!(
+        state.llm.model, "models/old.gguf",
+        "alias keeps the stored value for normalising"
+    );
+}
+
+#[test]
+fn carry_llm_runtime_keeps_model_mock_flag_and_spend_counters() {
+    use crate::state::{AppState, carry_llm_runtime};
+    let mut live = AppState::default();
+    live.llm.model = "openai:gpt-x".to_string();
+    live.llm.is_mock = false;
+    live.llm.llm_initializing = false;
+    live.llm.tokens_used = 12_345;
+    live.llm.call_failures = 2;
+    let mut loaded = AppState::default();
+    loaded.llm.model = "anthropic:other".to_string();
+    loaded.llm.is_mock = true;
+    loaded.llm.heat = 0.9;
+    let out = carry_llm_runtime(loaded, &live);
+    assert_eq!(out.llm.model, "openai:gpt-x");
+    assert!(!out.llm.is_mock && !out.llm.llm_initializing);
+    assert_eq!((out.llm.tokens_used, out.llm.call_failures), (12_345, 2));
+    assert_eq!(
+        out.llm.heat, 0.9,
+        "everything else comes from the loaded state"
+    );
 }

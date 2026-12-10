@@ -25,7 +25,7 @@ pub fn print_banner() {
         // ASCII-safe fallback for non-UTF-8 terminals
         println!();
         println!("  IMPULSE INSTRUCT");
-        println!("  a synthesizer with a tiny LLM living inside of it | Rust | llama.cpp");
+        println!("  a synthesizer with LLM agents living inside of it | Rust | cloud models");
         println!("  (set LANG=en_US.UTF-8 for the full graphical banner)");
         println!();
         return;
@@ -39,7 +39,7 @@ pub fn print_banner() {
         "{SUBGRAY}  ▁▂▄▅▇██▇▅▄▂▁▁▂▄▅▇█{GRAY} I M P U L S E • I N S T R U C T {SUBGRAY}█▇▅▄▂▁▁▂▄▅▇██▇▅▄▂▁{RESET}"
     );
     println!(
-        "{SUBGRAY}   a synthesizer with a tiny LLM living inside of it · Rust · llama.cpp{RESET}"
+        "{SUBGRAY}   a synthesizer with LLM agents living inside of it · Rust · cloud models{RESET}"
     );
 
     // ── Huth-colored keyboard (2 octaves, 7 rows) ────────────────────────────

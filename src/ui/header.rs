@@ -293,7 +293,7 @@ impl ImpulseApp {
 
     fn draw_header_bar(&mut self, root: &mut egui::Ui) {
         // Chip column layout (must sum to HEADER_TOTAL_COLS = 105).
-        // [TITLE 18][STATUS 7][WARN 5][BPM 6][TRANSPORT 6][HEAT 24][TEMP 8][MUTE+MON 21][VRAM/RAM 10]
+        // [TITLE 18][STATUS 7][WARN 5][BPM 6][TRANSPORT 6][HEAT 24][TEMP 8][MUTE+MON 21][RAM 10]
         const C_TITLE: u32 = 18;
         const C_STATUS: u32 = 7;
         const C_WARN: u32 = 5;
@@ -302,7 +302,7 @@ impl ImpulseApp {
         const C_HEAT: u32 = 24;
         const C_TEMP: u32 = 8;
         const C_MUTE_MON: u32 = 21;
-        const C_VRAM_RAM: u32 = 10;
+        const C_RAM: u32 = 10;
 
         egui::Panel::top("header")
             .frame(
@@ -672,23 +672,14 @@ impl ImpulseApp {
                     });
                 });
 
-                // ── VRAM / RAM ───────────────────────────────────────────────
-                let r = cell(col, C_VRAM_RAM);
+                // ── RAM ──────────────────────────────────────────────────────
+                let r = cell(col, C_RAM);
                 let _ = col;
-                let (has_vram, has_ram, vram_used, vram_total, ram_used, ram_total) = self
+                let (ram_used, ram_total) = self
                     .sys_info
                     .lock()
-                    .map(|si| {
-                        (
-                            si.vram_total_mb > 0,
-                            si.ram_total_mb > 0,
-                            si.vram_used_mb,
-                            si.vram_total_mb,
-                            si.ram_used_mb,
-                            si.ram_total_mb,
-                        )
-                    })
-                    .unwrap_or((false, false, 0, 0, 0, 0));
+                    .map(|si| (si.ram_used_mb, si.ram_total_mb))
+                    .unwrap_or((0, 0));
                 theme::screen_chip_at(ui, r, theme::VOID, |ui| {
                     // Tight stack at the top of the chip — no inter-bar gap,
                     // no top padding beyond the bezel inset.
@@ -722,10 +713,7 @@ impl ImpulseApp {
                             );
                         });
                     };
-                    if has_vram {
-                        bar(ui, "VRAM", vram_used as f32 / vram_total as f32);
-                    }
-                    if has_ram {
+                    if ram_total > 0 {
                         bar(ui, "RAM", ram_used as f32 / ram_total as f32);
                     }
                 });

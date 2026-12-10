@@ -40,7 +40,7 @@ impl ImpulseApp {
                     // ── Tab 0: AI ─────────────────────────────────────────────
                     0 => {
                         // ── AI sub-tab strip ──────────────────────────────────
-                        let ai_tabs = ["Model", "Sampling", "Personality", "TTS"];
+                        let ai_tabs = ["Model", "Personality", "TTS"];
                         ui.horizontal(|ui| {
                             for (i, label) in ai_tabs.iter().enumerate() {
                                 let active = self.llm_tab == i;
@@ -61,128 +61,46 @@ impl ImpulseApp {
                             0 => {
                                 widgets::section_header(ui, "MODEL");
                                 ui.label(
-                                    egui::RichText::new("Selected in the header dropdown. Restart required for path changes.")
+                                    egui::RichText::new("Selected in the console dropdown. Providers and models are listed in config.json; API keys come from the environment or a .env file.")
                                         .monospace()
                                         .size(8.0)
                                         .color(theme::IRON),
                                 );
                                 ui.add_space(6.0);
-
-                                // ctx_size
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("ctx_size").monospace().size(9.0).color(theme::FOG));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let mut v = self.state.read().llm.context_max;
-                                        if ui.add(egui::DragValue::new(&mut v).range(4096..=131072).speed(256)).changed() {
-                                            v = (v / 256) * 256;
-                                            if v < 4096 { v = 4096; }
-                                            self.state.write().llm.context_max = v;
-                                        }
-                                    });
-                                });
-                                ui.label(egui::RichText::new("tokens; takes effect on next model restart — more VRAM for larger values").monospace().size(7.5).color(theme::IRON));
-
-                                // seed
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("seed").monospace().size(9.0).color(theme::FOG));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let mut v = self.state.read().llm.seed;
-                                        if ui.add(egui::DragValue::new(&mut v).range(-1..=i64::MAX).speed(1)).changed() {
-                                            self.state.write().llm.seed = v;
-                                        }
-                                    });
-                                });
-                                ui.label(egui::RichText::new("-1 = random each call; fixed seed gives reproducible outputs").monospace().size(7.5).color(theme::IRON));
-                                ui.add_space(8.0);
-
-                                widgets::section_header(ui, "INFERENCE");
-                                let is_mock = self.state.read().llm.is_mock;
-                                ui.add_enabled_ui(!is_mock, |ui| {
+                                let cfg = crate::config::get();
+                                for provider in &cfg.providers {
+                                    let has_key = crate::secrets::get(&provider.key_env).is_some();
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Reasoning mode (/think)")
-                                                .monospace()
-                                                .size(9.5)
-                                                .color(if is_mock { theme::IRON } else { theme::FOG }),
-                                        );
+                                        ui.label(egui::RichText::new(&provider.name).monospace().size(9.0).color(theme::FOG));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let mut thinking = self.state.read().llm.enable_thinking;
-                                            if widgets::toggle_button(ui, if thinking { "ON" } else { "OFF" }, &mut thinking) {
-                                                self.state.write().llm.enable_thinking = thinking;
-                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} {}",
+                                                    provider.key_env,
+                                                    if has_key { "set" } else { "missing" }
+                                                ))
+                                                .monospace()
+                                                .size(8.5)
+                                                .color(if has_key { theme::FOG } else { theme::IRON }),
+                                            );
                                         });
                                     });
-                                    ui.label(
-                                        egui::RichText::new("Qwen3: slower, deeper reasoning — off for quick commands")
-                                            .monospace()
-                                            .size(8.0)
-                                            .color(theme::IRON),
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Show reasoning in log").monospace().size(9.5).color(theme::FOG));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let mut show = self.state.read().llm.show_thinking_in_log;
-                                        if widgets::toggle_button(ui, if show { "ON" } else { "OFF" }, &mut show) {
-                                            self.state.write().llm.show_thinking_in_log = show;
-                                        }
-                                    });
-                                });
-                                if is_mock {
-                                    ui.label(
-                                        egui::RichText::new("  (unavailable in mock mode)")
-                                            .monospace()
-                                            .size(8.0)
-                                            .color(theme::IRON),
-                                    );
                                 }
-                            }
-
-                            // ── Sampling ──────────────────────────────────────
-                            1 => {
-                                widgets::section_header(ui, "SAMPLING  [experimental]");
+                                ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new("Gemma defaults: top_k 64, top_p 0.95, min_p 0.05")
-                                        .monospace()
-                                        .size(8.0)
-                                        .color(theme::IRON),
+                                    egui::RichText::new(if cfg.token_budget > 0 {
+                                        format!("Session token budget: {} (token_budget in config.json)", super::fmt_tokens(cfg.token_budget))
+                                    } else {
+                                        "Session token budget: unlimited (token_budget in config.json)".to_string()
+                                    })
+                                    .monospace()
+                                    .size(8.0)
+                                    .color(theme::IRON),
                                 );
-                                ui.add_space(4.0);
-
-                                macro_rules! sampling_row {
-                                    ($label:expr, $field:ident, $min:expr, $max:expr, $speed:expr, $hint:expr) => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new($label).monospace().size(9.0).color(theme::FOG));
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                let mut v = self.state.read().llm.$field;
-                                                if ui.add(egui::DragValue::new(&mut v).range($min..=$max).speed($speed).max_decimals(3)).changed() {
-                                                    self.state.write().llm.$field = v;
-                                                }
-                                            });
-                                        });
-                                        ui.label(egui::RichText::new($hint).monospace().size(7.5).color(theme::IRON));
-                                    };
-                                }
-
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("top_k").monospace().size(9.0).color(theme::FOG));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let mut v = self.state.read().llm.top_k;
-                                        if ui.add(egui::DragValue::new(&mut v).range(0..=200).speed(1)).changed() {
-                                            self.state.write().llm.top_k = v;
-                                        }
-                                    });
-                                });
-                                ui.label(egui::RichText::new("0 = disabled; Gemma default 64").monospace().size(7.5).color(theme::IRON));
-                                sampling_row!("top_p", top_p, 0.0_f32, 1.0_f32, 0.01, "nucleus cutoff — Gemma default 0.95");
-                                sampling_row!("min_p", min_p, 0.0_f32, 0.5_f32, 0.005, "min-prob floor — 0.05 default, 0 to disable");
-                                sampling_row!("repeat_penalty", repeat_penalty, 1.0_f32, 2.0_f32, 0.01, "1.0 = off; >1.0 penalises repeated tokens");
-                                sampling_row!("freq_penalty", frequency_penalty, 0.0_f32, 2.0_f32, 0.01, "0.0 = off; reduces repetitive phrasing");
                             }
 
                             // ── Personality ───────────────────────────────────
-                            2 => {
+                            1 => {
                                 widgets::section_header(ui, "PERSONA");
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("Name").monospace().size(9.5).color(theme::FOG));
@@ -241,27 +159,6 @@ impl ImpulseApp {
                                         }
                                     });
                                 });
-                                ui.add_space(8.0);
-
-                                widgets::section_header(ui, "SYSTEM PROMPT");
-                                ui.label(
-                                    egui::RichText::new("Override: replaces the generated prompt entirely.")
-                                        .monospace()
-                                        .size(8.0)
-                                        .color(theme::IRON),
-                                );
-                                ui.add_space(2.0);
-                                let mut sp_override = self.state.read().llm.system_prompt_override.clone();
-                                let sp_resp = ui.add(
-                                    egui::TextEdit::multiline(&mut sp_override)
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY)
-                                        .font(egui::TextStyle::Monospace)
-                                        .hint_text("Leave empty for auto-generated system prompt…"),
-                                );
-                                if sp_resp.changed() {
-                                    self.state.write().llm.system_prompt_override = sp_override;
-                                }
                                 ui.add_space(8.0);
 
                                 // ── Style overrides (mc_lines / themes) ──────

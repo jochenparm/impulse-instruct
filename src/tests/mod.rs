@@ -5,6 +5,7 @@
 
 mod additive_tests;
 mod agent_budget_sleep_tests;
+mod agent_presets_tests;
 mod amen_sequencer_tests;
 mod analysis_tests;
 mod api_tests;
@@ -138,8 +139,6 @@ mod tuning_tests;
 mod ui_prefs_tests;
 mod vocal_tests;
 mod voice_meter_strip_tests;
-mod vram_helpers_tests;
-mod vram_tests;
 mod wavetable_tests;
 mod ws_state_tests;
 mod zoom_helpers_tests;

@@ -11,7 +11,7 @@ use crate::llm::lanes::LaneKind;
 use crate::llm::pipeline::{PipelineBackend, PipelineEvent, filter_lane_output, run_pipeline};
 use crate::llm::pipeline_filter::lane_in_scope;
 use crate::llm::planner_heuristic::heuristic_plan;
-use crate::llm::{LlmAction, LlmOutput, SamplingParams};
+use crate::llm::{LlmAction, LlmOutput};
 use crate::state::{AppState, ConversationMode};
 use serde_json::{Value, json};
 
@@ -27,7 +27,6 @@ impl PipelineBackend for Fixed {
         _system: &str,
         _user: &str,
         _schema: &Value,
-        _sampling: &SamplingParams,
     ) -> anyhow::Result<Value> {
         self.calls += 1;
         self.reply.clone().map_err(Into::into)
@@ -145,7 +144,6 @@ fn scoped_agent_only_runs_lanes_its_cables_reach() {
         AppState::default(),
         "start a jam",
         &mut backend,
-        &SamplingParams::default(),
         &scope,
         false,
         None,
@@ -174,7 +172,6 @@ fn scoped_agent_jam_cycle_falls_back_to_one_of_its_own_lanes() {
             state,
             "jam",
             &mut backend,
-            &SamplingParams::default(),
             &scope,
             true,
             None,
@@ -198,7 +195,6 @@ fn lane_calls(reply: Result<Value, BackendError>) -> usize {
         "system",
         "user",
         &json!({}),
-        &SamplingParams::default(),
         LaneKind::Fx,
         false,
     );
@@ -378,7 +374,6 @@ fn live_action_prompt_reaches_the_settings_lane() {
         state,
         "spawn a drum specialist agent called DRUMS",
         &mut backend,
-        &SamplingParams::default(),
         &[],
         false,
         None,

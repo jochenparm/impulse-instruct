@@ -43,7 +43,7 @@ impl ImpulseApp {
                         .color(theme::ASH),
                     );
                     ui.label(
-                        egui::RichText::new("LLM: llama.cpp · Gemma 4")
+                        egui::RichText::new("LLM: OpenAI / Anthropic cloud models (your API key)")
                             .monospace()
                             .size(8.0)
                             .color(theme::ASH),

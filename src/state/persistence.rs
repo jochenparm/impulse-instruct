@@ -4,10 +4,8 @@
 use super::{AppState, ModuleKind};
 use serde::{Deserialize, Serialize};
 
-pub const SETTINGS_PATH: &str = "settings.json";
 pub const SESSION_PATH: &str = "session.json";
 
-/// Write the model path to `settings.json` so it persists across restarts.
 /// Replace model ids this fork cannot run.  A global id without a configured
 /// `<provider>:` prefix (legacy GGUF path, empty) becomes the first usable
 /// model; an agent override that is not a configured provider id falls back
@@ -28,26 +26,18 @@ pub fn normalize_models(
     state
 }
 
-pub fn save_model_setting(model_path: &str) {
-    let json = format!(
-        "{{\"model_path\":{}}}\n",
-        serde_json::to_string(model_path).unwrap_or_default()
-    );
-    if let Err(e) = std::fs::write(SETTINGS_PATH, json) {
-        log::warn!("Could not write {SETTINGS_PATH}: {e}");
-    }
-}
-
-/// Read the saved model path from `settings.json`, if it exists and is valid.
-pub fn load_model_setting() -> Option<String> {
-    let json = std::fs::read_to_string(SETTINGS_PATH).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
-    let path = v.get("model_path")?.as_str()?.to_string();
-    if std::path::Path::new(&path).exists() {
-        Some(path)
-    } else {
-        None
-    }
+/// Carry what the running LLM thread and this session own into a state that
+/// is about to replace the live one (project load, API reset): which model
+/// is in use, whether it is usable, and the session's spend counters.  A
+/// loaded file must not be able to reset the token budget or re-enter a
+/// "loading" state the LLM thread will never clear.  Pure.
+pub fn carry_llm_runtime(mut fresh: AppState, live: &AppState) -> AppState {
+    fresh.llm.model = live.llm.model.clone();
+    fresh.llm.is_mock = live.llm.is_mock;
+    fresh.llm.llm_initializing = live.llm.llm_initializing;
+    fresh.llm.tokens_used = live.llm.tokens_used;
+    fresh.llm.call_failures = live.llm.call_failures;
+    fresh
 }
 
 // ─── Session persistence (auto-save on change) ───────────────────────────────
@@ -94,11 +84,7 @@ pub struct SessionData {
     #[serde(default)]
     pub autosync_rack_on_start: Option<bool>,
     #[serde(default)]
-    pub enable_thinking: Option<bool>,
-    #[serde(default)]
     pub show_thinking_in_log: Option<bool>,
-    #[serde(default)]
-    pub temperature: Option<f32>,
     #[serde(default)]
     pub wizard_done: Option<bool>,
     #[serde(default)]
@@ -138,9 +124,7 @@ pub fn save_session_ext(
         autosave_interval: Some(state.ui_prefs.autosave_interval),
         wasd_as_arrows: Some(state.ui_prefs.wasd_as_arrows),
         autosync_rack_on_start: Some(state.ui_prefs.autosync_rack_on_start),
-        enable_thinking: Some(state.llm.enable_thinking),
         show_thinking_in_log: Some(state.llm.show_thinking_in_log),
-        temperature: Some(state.llm.temperature),
         wizard_done,
         module_scales: None, // populated by caller when available
     };
@@ -249,14 +233,8 @@ pub fn apply_session(state: &mut AppState, data: SessionData) {
     {
         state.llm_agents = agents;
     }
-    if let Some(v) = data.enable_thinking {
-        state.llm.enable_thinking = v;
-    }
     if let Some(v) = data.show_thinking_in_log {
         state.llm.show_thinking_in_log = v;
-    }
-    if let Some(v) = data.temperature {
-        state.llm.temperature = v;
     }
 
     // ── Migration: ensure LlmConsole + at least one LlmAgent exist ───────

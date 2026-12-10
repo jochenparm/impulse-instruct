@@ -1,5 +1,5 @@
 // ─── sysinfo.rs ──────────────────────────────────────────────────────────────
-// Background system info poller: GPU VRAM, RAM, driver version.
+// Background system info poller: RAM usage.
 // Runs in its own thread, updates shared state every few seconds.
 
 use std::sync::{Arc, Mutex};
@@ -7,11 +7,6 @@ use std::time::Duration;
 
 #[derive(Clone, Default)]
 pub struct SysInfo {
-    pub gpu_name: String,
-    pub driver_version: String,
-    pub cuda_version: String,
-    pub vram_used_mb: u64,
-    pub vram_total_mb: u64,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
 }
@@ -36,64 +31,6 @@ pub fn spawn_poller(shared: Arc<Mutex<SysInfo>>, interval_secs: u64) {
 
 fn poll_once() -> SysInfo {
     let mut info = SysInfo::default();
-
-    // ── GPU: name, driver, VRAM ──────────────────────────────────────────────
-    if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,driver_version,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let parts: Vec<&str> = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .map(str::trim)
-            .collect();
-        if parts.len() >= 4 {
-            info.gpu_name = parts[0].to_string();
-            info.driver_version = parts[1].to_string();
-            info.vram_used_mb = parts[2].parse().unwrap_or(0);
-            info.vram_total_mb = parts[3].parse().unwrap_or(0);
-        }
-    }
-
-    // ── CUDA version ─────────────────────────────────────────────────────────
-    // nvidia-smi reports it in the top-right of its default output; easier to
-    // grab from nvcc if present, or fall back to the smi `cuda_version` field.
-    if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let cc = text.trim().to_string();
-        if !cc.is_empty() {
-            info.cuda_version = format!("sm_{}", cc.replace('.', ""));
-        }
-    }
-    // Try nvcc --version for the actual CUDA toolkit version (overrides sm_xx)
-    if let Ok(out) = std::process::Command::new("nvcc").arg("--version").output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        // Line like: "Cuda compilation tools, release 12.4, V12.4.131"
-        for line in text.lines() {
-            if line.contains("release")
-                && let Some(start) = line.find("release ")
-            {
-                let rest = &line[start + 8..];
-                let ver = rest.split(',').next().unwrap_or("").trim();
-                if !ver.is_empty() {
-                    info.cuda_version = format!("CUDA {}", ver);
-                }
-            }
-        }
-    }
 
     // ── RAM from /proc/meminfo ────────────────────────────────────────────────
     if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {

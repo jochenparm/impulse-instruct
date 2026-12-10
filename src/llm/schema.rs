@@ -2,7 +2,7 @@
 // JSON Schema for grammar-constrained LLM generation.
 // Extracted from prompt.rs to stay under the line limit.
 
-/// JSON Schema for grammar-constrained generation (used by llama-cpp-2).
+/// JSON Schema of every LLM-writable parameter (served by `GET /api/schema`).
 pub fn param_json_schema() -> serde_json::Value {
     let bool_array =
         serde_json::json!({ "type": "array", "items": { "type": "boolean" }, "maxItems": 64 });

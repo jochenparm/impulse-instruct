@@ -90,16 +90,6 @@ pub async fn post_ui_prefs(
             s.llm.show_thinking_in_log = v;
             touched.push(format!("show_thinking_in_log={v}"));
         }
-        if let Some(v) = obj.get("enable_thinking").and_then(|v| v.as_bool()) {
-            s.llm.enable_thinking = v;
-            // Propagate to every agent so jam cycles pick up the flag
-            // immediately instead of waiting for the next explicit
-            // per-agent toggle.
-            for a in &mut s.llm_agents {
-                a.enable_thinking = v;
-            }
-            touched.push(format!("enable_thinking={v}"));
-        }
     }
 
     let msg = if touched.is_empty() {

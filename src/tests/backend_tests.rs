@@ -298,6 +298,15 @@ fn empty_or_malformed_reply_is_an_error_not_a_panic() {
 
 #[test]
 fn classify_status_maps_auth_rate_limit_and_overload() {
+    // Pretty-printed error bodies collapse to one readable line.
+    assert_eq!(
+        classify_status(
+            401,
+            None,
+            "{\n  \"error\": {\n    \"message\": \"bad key\" } }"
+        ),
+        BackendError::Auth(401, r#"{ "error": { "message": "bad key" } }"#.to_string())
+    );
     assert!(matches!(
         classify_status(401, None, "bad key"),
         BackendError::Auth(401, _)

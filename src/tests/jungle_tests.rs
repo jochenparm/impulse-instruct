@@ -138,18 +138,12 @@ fn jungle_live_lane_smoke() {
             crate::ui::util::sample_bpm_hint(&path).expect("BPM-labelled test break");
         s.amen.path = path;
     }
-    let sampling = crate::llm::SamplingParams {
-        seed: 42,
-        temperature: 0.6,
-        ..Default::default()
-    };
     for lane in [LaneKind::Amen, LaneKind::KitA, LaneKind::Bass(0)] {
         let result = crate::llm::pipeline::infer_lane_with_retry(
             &mut backend,
             &build_lane_prompt(&s, lane),
             "Create an authentic Jungle groove in the current key.",
             &composition_schema(&s, lane),
-            &sampling,
             lane,
             true,
         )
@@ -229,7 +223,6 @@ fn jungle_rhythm_retry_is_corrective_and_bounded() {
             _: &str,
             user: &str,
             _: &serde_json::Value,
-            _: &crate::llm::SamplingParams,
         ) -> anyhow::Result<serde_json::Value> {
             self.calls += 1;
             if self.calls > 1 {
@@ -252,7 +245,6 @@ fn jungle_rhythm_retry_is_corrective_and_bounded() {
             "system",
             "jungle",
             &json!({}),
-            &Default::default(),
             LaneKind::Amen,
             true,
         );

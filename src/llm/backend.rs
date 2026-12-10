@@ -19,7 +19,6 @@
 // `tests/backend_tests.rs`.
 
 use crate::config::{Config, ProviderKind};
-use crate::llm::SamplingParams;
 use crate::llm::json_repair::{repair_json, split_thinking};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -226,7 +225,14 @@ pub fn parse_reply(kind: ProviderKind, reply: &Value) -> (Usage, Result<String, 
 
 /// Map a non-2xx status to an error.  `retry_after` is the header in seconds.
 pub fn classify_status(code: u16, retry_after: Option<u64>, body: &str) -> BackendError {
-    let msg: String = body.chars().take(200).collect();
+    // One line, bounded: provider error bodies are pretty-printed JSON.
+    let msg: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
     // A 429 that means "out of credit" will not clear by waiting.
     let no_credit =
         body.contains("insufficient_quota") || body.contains("enforced_spend_limit_reached");
@@ -336,7 +342,6 @@ impl crate::llm::pipeline::PipelineBackend for HttpBackend {
         system: &str,
         user: &str,
         schema: &Value,
-        _sampling: &SamplingParams,
     ) -> anyhow::Result<Value> {
         if let Some(err) = &self.fatal {
             return Err(err.clone().into());

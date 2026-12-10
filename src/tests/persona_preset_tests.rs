@@ -56,9 +56,6 @@ mod round_trip {
         a.role = AgentRole::Producer;
         a.conversation_mode = ConversationMode::Mc;
         a.user_instructions = "lean on the resonance".to_string();
-        a.system_prompt_override = "you are a 303 surgeon".to_string();
-        a.temperature = 1.4;
-        a.enable_thinking = true;
         a.scope = vec!["bass".to_string()];
         a.model = Some("models/some.gguf".to_string());
         a
@@ -74,9 +71,6 @@ mod round_trip {
         assert_eq!(b.role, AgentRole::Producer);
         assert_eq!(b.conversation_mode, ConversationMode::Mc);
         assert_eq!(b.user_instructions, "lean on the resonance");
-        assert_eq!(b.system_prompt_override, "you are a 303 surgeon");
-        assert!((b.temperature - 1.4).abs() < 1e-6);
-        assert!(b.enable_thinking);
     }
 
     #[test]
@@ -95,20 +89,6 @@ mod round_trip {
     }
 
     #[test]
-    fn temperature_clamps_to_0_2_range_on_apply() {
-        let mut preset = PersonaPreset::default();
-        preset.temperature = 5.0;
-        let mut a = LlmAgentState::new_default(1);
-        preset.apply_to(&mut a);
-        assert!(a.temperature <= 2.0);
-        let mut preset_neg = PersonaPreset::default();
-        preset_neg.temperature = -1.0;
-        let mut a = LlmAgentState::new_default(1);
-        preset_neg.apply_to(&mut a);
-        assert!(a.temperature >= 0.0);
-    }
-
-    #[test]
     fn json_round_trip_preserves_all_fields() {
         let p = PersonaPreset::from_agent(&agent_with_personality());
         let s = serde_json::to_string(&p).unwrap();
@@ -123,7 +103,6 @@ mod round_trip {
         // an older format" path against future field additions.
         let p: PersonaPreset = serde_json::from_str(r#"{ "name": "MINIMAL" }"#).unwrap();
         assert_eq!(p.name, "MINIMAL");
-        assert!((p.temperature - 0.9).abs() < 1e-6);
         assert_eq!(p.role, AgentRole::default());
         assert_eq!(p.user_instructions, "");
     }
@@ -178,7 +157,6 @@ mod fs_io {
         let mut p = PersonaPreset::default();
         p.name = "BASS MC".to_string();
         p.user_instructions = "lean on the bass".to_string();
-        p.temperature = 1.2;
         let path = save_preset_to_dir(&dir, &p).expect("save");
         // file stem comes from slugify("BASS MC") = "bass_mc".
         assert_eq!(path.file_stem().unwrap().to_string_lossy(), "bass_mc");

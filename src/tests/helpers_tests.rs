@@ -415,45 +415,6 @@ mod push_agent_recent_output_tests {
 }
 
 #[cfg(test)]
-mod propagate_seed_tests {
-    use crate::state::{AgentRole, AppState, propagate_seed, spawn_agent};
-
-    #[test]
-    fn updates_global_seed_and_unlocked_agents() {
-        // Spawn two agents; seed-lock the second.  propagate_seed must
-        // push the new seed to the global + first agent only.
-        let (s, id1) = spawn_agent(AppState::default(), "A", &[], AgentRole::Producer, None);
-        let (mut s, id2) = spawn_agent(s, "B", &[], AgentRole::Producer, None);
-        let old_b = s.llm_agents.iter().find(|a| a.id == id2).unwrap().seed;
-        s.llm_agents
-            .iter_mut()
-            .find(|a| a.id == id2)
-            .unwrap()
-            .seed_locked = true;
-        let s = propagate_seed(s, 42);
-        assert_eq!(s.llm.seed, 42);
-        let a = s.llm_agents.iter().find(|a| a.id == id1).unwrap();
-        assert_eq!(a.seed, 42, "unlocked agent follows the global seed");
-        let b = s.llm_agents.iter().find(|a| a.id == id2).unwrap();
-        assert_eq!(
-            b.seed, old_b,
-            "seed-locked agent keeps its own seed independent of the global"
-        );
-    }
-
-    #[test]
-    fn random_seed_minus_one_propagates() {
-        let (s, id) = spawn_agent(AppState::default(), "R", &[], AgentRole::Producer, None);
-        let mut s = propagate_seed(s, 123);
-        assert_eq!(s.llm_agents.iter().find(|a| a.id == id).unwrap().seed, 123);
-        // -1 is the "random each call" sentinel; propagate like any other value.
-        s = propagate_seed(s, -1);
-        assert_eq!(s.llm.seed, -1);
-        assert_eq!(s.llm_agents.iter().find(|a| a.id == id).unwrap().seed, -1);
-    }
-}
-
-#[cfg(test)]
 mod per_voice_bass_step_tests {
     // set_bass_step_voice / toggle_bass_accent_voice / toggle_bass_slide_voice
     // — the per-voice bass writers that drive voices 1..=3 *and* mirror
