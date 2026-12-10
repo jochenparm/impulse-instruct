@@ -1,6 +1,6 @@
 //! The plugin engine over HTTP: the plugins this machine has, the state of
-//! each track's instrument, its window and its parameters, and the audio
-//! devices.
+//! each plugin the project runs (a track's instrument or an insert), its
+//! window and its parameters, and the audio devices.
 
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ use crate::conductor::Handle;
 use crate::engine::device::{self, AudioInfo};
 use crate::engine::registry::{self, Registry};
 use crate::engine::supervisor::{SlotKey, StripInfo, Supervisor};
-use crate::model::TrackId;
+use crate::model::{InsertId, TrackId};
 
 /// What the engine routes reach.  The default has no plugins and no sound.
 #[derive(Clone, Default)]
@@ -100,56 +100,83 @@ async fn supervised<T: Serialize + Send + 'static>(
     }
 }
 
-/// The track's instrument as the supervisor sees it now.
-fn strip(supervisor: &Supervisor, track: TrackId) -> Result<StripInfo, String> {
+/// The plugin as the supervisor sees it now.
+fn strip(supervisor: &Supervisor, slot: SlotKey) -> Result<StripInfo, String> {
     let status = supervisor.status();
-    let found = status
-        .iter()
-        .find(|s| s.slot == SlotKey::Instrument { track })
-        .cloned();
-    found.ok_or_else(|| format!("track {} has no instrument", track.0))
+    let found = status.iter().find(|s| s.slot == slot).cloned();
+    found.ok_or_else(|| match slot {
+        SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
+        SlotKey::Insert { insert } => format!("{insert} is not running"),
+    })
+}
+
+/// A plugin: a track's instrument, or an insert.
+#[derive(Deserialize)]
+struct SlotBody {
+    track: Option<TrackId>,
+    insert: Option<InsertId>,
+}
+
+impl SlotBody {
+    fn slot(&self) -> Option<SlotKey> {
+        match (self.track, self.insert) {
+            (Some(track), None) => Some(SlotKey::Instrument { track }),
+            (None, Some(insert)) => Some(SlotKey::Insert { insert }),
+            _ => None,
+        }
+    }
+}
+
+fn no_slot() -> Response {
+    let why = "name a track (for its instrument) or an insert";
+    refused(StatusCode::BAD_REQUEST, why)
 }
 
 #[derive(Deserialize)]
 struct EditorBody {
-    track: TrackId,
+    #[serde(flatten)]
+    plugin: SlotBody,
     open: bool,
 }
 
-/// Open or close the plugin's window; answers with the instrument.
+/// Open or close the plugin's window; answers with the plugin.
 async fn post_editor(
     Extension(engine): Extension<EngineApi>,
     Json(body): Json<EditorBody>,
 ) -> Response {
+    let Some(slot) = body.plugin.slot() else {
+        return no_slot();
+    };
     supervised(engine, move |s| {
-        s.editor(body.track, body.open)?;
-        strip(s, body.track)
+        s.slot_editor(slot, body.open)?;
+        strip(s, slot)
     })
     .await
 }
 
-#[derive(Deserialize)]
-struct TrackBody {
-    track: TrackId,
-}
-
-/// Restart a crashed or failed instrument; answers with the instrument.
+/// Restart a crashed or failed plugin; answers with the plugin.
 async fn post_reload(
     Extension(engine): Extension<EngineApi>,
-    Json(body): Json<TrackBody>,
+    Json(body): Json<SlotBody>,
 ) -> Response {
+    let Some(slot) = body.slot() else {
+        return no_slot();
+    };
     supervised(engine, move |s| {
-        s.reload(body.track)?;
-        strip(s, body.track)
+        s.slot_reload(slot)?;
+        strip(s, slot)
     })
     .await
 }
 
 async fn get_params(
     Extension(engine): Extension<EngineApi>,
-    Query(q): Query<TrackBody>,
+    Query(q): Query<SlotBody>,
 ) -> Response {
-    supervised(engine, move |s| s.params(q.track)).await
+    let Some(slot) = q.slot() else {
+        return no_slot();
+    };
+    supervised(engine, move |s| s.slot_params(slot)).await
 }
 
 async fn get_devices() -> Response {

@@ -1,13 +1,13 @@
 // ─── tests/api_engine_tests.rs ───────────────────────────────────────────────
-// The plugin engine over HTTP: the plugin list, the instruments' state,
-// their parameters and reloads.
+// The plugin engine over HTTP: the plugin list, the state of instruments
+// and inserts, their parameters and reloads.
 
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::api_cmd_tests::call;
-use super::engine_tests::{SINE, fixtures, sine_entry};
+use super::engine_tests::{SINE, delay_entry, fixtures, sine_entry};
 use crate::api::EngineApi;
 use crate::api::guard::Guard;
 use crate::command::{At, Author, Command, Session, Transaction};
@@ -81,7 +81,7 @@ async fn a_running_instrument_reports_its_state_and_parameters() {
     let Some((helper, plugin)) = fixtures() else {
         return;
     };
-    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let registry = Registry::with(vec![sine_entry(plugin.clone()), delay_entry(plugin)]);
     let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let (plans, _plan_ports) = crate::engine::plan_rings();
     let config = Config {
@@ -140,4 +140,36 @@ async fn a_running_instrument_reports_its_state_and_parameters() {
     let (status, body) = call(addr, "GET", "/api/engine/params?track=5", "").await;
     assert_eq!(status, 409);
     assert_eq!(body["error"], "track 5 has no instrument");
+
+    // An insert answers like an instrument.
+    let add = r#"{"cmd": "add_insert", "strip": {"kind": "track", "track": 0},
+                  "plugin": "clap:kapellmeister.test.delay"}"#;
+    let (status, body) = call(addr, "POST", "/api/cmd", add).await;
+    assert_eq!(status, 200, "{body}");
+    let insert = body["created"][0]["insert"].as_u64().expect("an insert id");
+    let slot = json!({ "kind": "insert", "insert": insert });
+    let until = Instant::now() + Duration::from_secs(20);
+    let entry = loop {
+        let (_, body) = call(addr, "GET", "/api/engine", "").await;
+        let strips = body["strips"].as_array().unwrap();
+        let found = strips.iter().find(|s| s["slot"] == slot);
+        if let Some(entry) = found.filter(|s| s["state"] == "running") {
+            break entry.clone();
+        }
+        assert!(Instant::now() < until, "{body}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(entry["strip"], json!({ "kind": "track", "track": 0 }));
+    assert_eq!(entry["latency"], 100);
+    let params = format!("/api/engine/params?insert={insert}");
+    let (status, body) = call(addr, "GET", &params, "").await;
+    assert_eq!((status, &body[0]["name"]), (200, &Value::from("gain")));
+    let reload = format!(r#"{{"insert": {insert}}}"#);
+    let (status, body) = call(addr, "POST", "/api/engine/reload", &reload).await;
+    assert_eq!((status, &body["slot"]), (200, &slot));
+    let both = format!("/api/engine/params?track=0&insert={insert}");
+    for path in [both.as_str(), "/api/engine/params"] {
+        let (status, body) = call(addr, "GET", path, "").await;
+        assert_eq!(status, 400, "{path}: {body}");
+    }
 }
