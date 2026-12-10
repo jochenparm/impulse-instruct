@@ -104,6 +104,8 @@ pub(super) fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
 /// track 0 playing `notes` in a one-bar loop.
 pub(super) struct Rig {
     handle: Handle,
+    /// The plugins the supervisor and the conductor know.
+    pub(super) registry: Registry,
     engine: Engine,
     pub(super) supervisor: Supervisor,
     frames: usize,
@@ -154,8 +156,9 @@ impl Rig {
             sample_rate: RATE,
             cpu: None,
         };
-        let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry, plans);
+        let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
         let mut rig = Rig {
+            registry,
             handle,
             engine,
             supervisor,
