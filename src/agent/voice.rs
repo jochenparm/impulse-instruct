@@ -85,12 +85,16 @@ pub fn no_provider() -> (Synth, Hears) {
 /// between lines, so that what its effects still ring out is not cut off.
 pub fn player(supervisor: Option<Supervisor>) -> Gives<Speech> {
     let inputs: Mutex<BTreeMap<TrackId, PcmInput>> = Mutex::default();
-    Arc::new(move |track, speech| {
+    Arc::new(move |track, speech, epoch| {
         let Some(supervisor) = &supervisor else {
             return Err("the app runs without an audio device, so nothing can be said".into());
         };
         // One line at a time: a second one waits for the first to be queued.
         let mut inputs = inputs.lock().unwrap_or_else(|e| e.into_inner());
+        // A line for a project that went while it waited is not said.
+        if epoch.is_some_and(|e| e != supervisor.epoch()) {
+            return Err(crate::conductor::REPLACED.into());
+        }
         let mut rest = speech.samples.as_slice();
         let (mut moved, mut reopened) = (Instant::now(), false);
         // An input kept from the project before is not this track's.
@@ -100,7 +104,7 @@ pub fn player(supervisor: Option<Supervisor>) -> Gives<Speech> {
         while !rest.is_empty() {
             let input = match inputs.entry(track) {
                 Entry::Occupied(input) => input.into_mut(),
-                Entry::Vacant(slot) => slot.insert(supervisor.pcm_input(track)?),
+                Entry::Vacant(slot) => slot.insert(supervisor.pcm_input_in(epoch, track)?),
             };
             if input.retired() {
                 // Another project was opened while this line played.

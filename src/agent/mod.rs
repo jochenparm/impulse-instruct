@@ -1384,7 +1384,7 @@ impl Leader {
                         let said =
                             (outside.synth)(&text, &voice).and_then(|speech| {
                                 match conductor.view().epoch() == epoch {
-                                    true => (outside.speak)(track, speech),
+                                    true => (outside.speak)(track, speech, Some(epoch)),
                                     false => Err(conductor::REPLACED.into()),
                                 }
                             });
