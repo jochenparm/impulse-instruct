@@ -22,6 +22,7 @@ use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
 use crate::engine::params::Parameters;
 use crate::history::History;
+use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
 use crate::model::{InsertId, LockTarget, PPQ, Project, TrackId};
@@ -146,6 +147,8 @@ pub struct Shared {
     /// Where the studio is saved; `None` keeps it in memory.
     studio_file: RwLock<Option<PathBuf>>,
     routing: RwLock<Arc<RouterStatus>>,
+    /// Every MIDI message the MIDI thread takes in or sends out.
+    pub monitor: Monitor,
 }
 
 impl Shared {
@@ -365,6 +368,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         studio: RwLock::default(),
         studio_file: RwLock::default(),
         routing: RwLock::default(),
+        monitor: Monitor::default(),
     });
     let handle = Handle {
         requests: requests_tx,

@@ -3,6 +3,7 @@
 
 pub mod file;
 pub mod io;
+pub mod monitor;
 pub mod router;
 pub mod rules;
 pub mod seq;
