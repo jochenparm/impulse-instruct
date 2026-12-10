@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 # ─── run-tests.sh ─────────────────────────────────────────────────────────────
-# Run tests with optional coverage reporting.
-#
-# Usage:
-#   ./run-tests.sh              # run unit tests only (CI-safe)
-#   ./run-tests.sh --coverage   # run tests + generate HTML coverage report
-#   ./run-tests.sh --watch      # re-run on file changes (needs cargo-watch)
-#   ./run-tests.sh -- sequencer # run only tests matching "sequencer"
+# Run tests with optional coverage reporting. See --help for test modes.
 #
 # Billed live checks are #[ignore]d; run them explicitly with
 #   cargo test live_ -- --ignored
@@ -20,6 +14,35 @@
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+  cat <<'USAGE'
+./scripts/run-tests.sh                   # unit tests
+./scripts/run-tests.sh --plugins [NAME]  # real Surge XT suites on a virtual display
+./scripts/run-tests.sh --coverage        # HTML coverage report
+./scripts/run-tests.sh --watch           # re-run on file changes
+./scripts/run-tests.sh -- sequencer      # tests matching "sequencer"
+USAGE
+  exit 0
+fi
+
+if [[ ${1:-} == --plugins ]]; then
+  shift
+  # VST3 and LV2 tests skip missing bundles. A full run needs every fixture.
+  if (( $# == 0 )); then
+    for format in clap vst3 lv2; do
+      for plugin in 'Surge XT' 'Surge XT Effects'; do
+        bundle="$HOME/.$format/$plugin.$format"
+        if [[ ! -e "$bundle" ]]; then
+          echo "Missing plugin for the full integration suite: $bundle" >&2
+          exit 1
+        fi
+      done
+    done
+  fi
+  exec ./scripts/with-xvfb.sh cargo test -p km-host --features lv2 \
+    --test clap --test vst3 --test lv2 -- --ignored --test-threads=1 --nocapture "$@"
+fi
 
 COVERAGE=false
 WATCH=false
