@@ -136,7 +136,7 @@ Note colours follow Ch. A. B. Huth's *Farbige Noten* (Hamburg 1888–1889), whic
 
 MIT - see [LICENSE](LICENSE). Original project: [Tok/impulse-instruct](https://github.com/Tok/impulse-instruct), © Lukas Steiger. Use of the model providers' APIs is subject to their terms.
 
-The optional `link` feature compiles Ableton Link, which is GPL-2.0-or-later: a binary built with it falls under the GPL. The source stays MIT.
+The default build includes Ableton Link (GPL-2.0-or-later). Binaries built with Link fall under the GPL. Kapellmeister source is MIT-licensed. To build without Link, run `cargo build -p kapellmeister --no-default-features`.
 
 ## Further reading
 

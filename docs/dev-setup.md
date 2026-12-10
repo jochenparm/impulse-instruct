@@ -6,8 +6,8 @@
 |---|---|
 | **OS** | Linux (Ubuntu 22.04 or later). Plugin windows need X11 or XWayland. |
 | **Rust** | The toolchain pinned in `rust-toolchain.toml` (rustup picks it up). |
-| **System packages** | `sudo apt install build-essential pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
-| **Ableton Link** (optional `link` feature) | `cmake` and a C++ compiler |
+| **System packages** | `sudo apt install build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
+| **Ableton Link** (default `link` feature) | `cmake` and a C++ compiler |
 
 ## Quick start
 
@@ -72,7 +72,7 @@ The repository is a Cargo workspace.
 | `src/history.rs` | Labelled undo and redo over snapshots |
 | `src/music/`, `src/sequencer/`, `src/midi/` | Scales and chords; rhythm helpers; MIDI output and routes through the ALSA sequencer (`seq.rs`, `io.rs`, `router.rs`, `rules.rs`, `studio.rs`), Standard MIDI File and MIDI clock helpers |
 | `src/audio/` | Audio analysis and the master's safety limiter |
-| `src/sync/link.rs` | Ableton Link (optional `link` feature) |
+| `src/sync/link.rs` | Ableton Link (default `link` feature) |
 | `crates/km-ipc` | Control socket protocol and the shared-memory hand-over between app and helper; the only engine crate the app links |
 | `crates/km-host` | The helper process: hosts one CLAP, VST3 or LV2 plugin (`lv2` feature), its audio thread and its editor window |
 | `crates/km-test-plugin` | The test instrument as CLAP, VST3 and LV2 from one library (no real plugin can be installed in CI); the tests build the VST3 and LV2 bundles around it |
