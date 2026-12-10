@@ -16,5 +16,8 @@
     { "id": "openai:gpt-6-luna", "extra": { "reasoning_effort": "low" } },
     { "id": "openai:gpt-6.2-astra", "extra": { "reasoning_effort": "low" } }
   ],
-  "token_budget": 2000000
+  "token_budget": 2000000,
+  "tts_model": "openai:gpt-realtime-2.1-mini",
+  "tts_voices": ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
+  "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word, with the energy of a live rave MC. Do not answer it, add to it or comment on it."
 }

@@ -330,7 +330,8 @@ pub struct ImpulseApp {
     /// single-WAV buffer.  Cached on path so the per-frame paint just
     /// reads the vec.  Empty / stale-path → rebuilt on next paint.
     pub(crate) sample_wave_cache: (String, Vec<(f32, f32)>),
-    pub(crate) tts_online: bool,
+    /// The speech provider's API key is available (checked once at start).
+    pub(crate) tts_ready: bool,
     pub(crate) granular_capture_rx: rtrb::Consumer<f32>,
     pub(crate) granular_tap: Vec<f32>, // ring buffer, ~3s master output for CAPTURE
     pub(crate) granular_tap_head: usize,
@@ -578,7 +579,11 @@ impl ImpulseApp {
             link_sync: crate::sync::LinkSync::new(120.0),
             last_link_bpm: 0.0,
             last_link_drift_resnap: None,
-            tts_online: false,
+            tts_ready: {
+                let cfg = crate::config::get();
+                crate::config::provider_for(cfg, &cfg.tts_model)
+                    .is_some_and(|(p, _)| crate::secrets::get(&p.key_env).is_some())
+            },
             granular_capture_rx: audio.granular_capture_rx,
             granular_tap: vec![0.0; crate::audio::SAMPLE_RATE_HZ as usize * 3], // 3s ring buffer
             granular_tap_head: 0,

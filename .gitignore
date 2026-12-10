@@ -18,10 +18,6 @@ cobertura.xml
 /demo/tts_cache/
 # Runtime-generated subtitle playlist used by the demo recorder.
 /demo/.narration_playlist
-.tts-venv/
-.tts-venv/
-.neutts-venv/
-voices/*.wav
 # User-dropped sample packs (see samples/README.md).  The dir + README
 # + .gitkeep stubs are tracked; the .wav contents are not.
 samples/**/*.wav

@@ -1,15 +1,26 @@
 // ─── llm/tts.rs ───────────────────────────────────────────────────────────────
-// TTS output via Qwen3-TTS server.
-//   speak_tts() — POST text + voice params to the TTS server, push rendered
-//                 audio samples to the ring buffer for DSP FX routing.
+// Speech through OpenAI's Realtime API (WebSocket): connect, send one line of
+// text, collect the audio the model speaks, push it to the audio ring buffer.
+//
+//   speak_tts() — spawns a worker; FX (reverb, bitcrush, …) are applied
+//                 downstream by the DSP via the Tts rack voice route.
+//
+// The classic one-shot speech endpoint's models are being retired, so this
+// uses the session API even though it only ever sends a single line.
+// shortcut: one connection per line; keep a session open if latency matters.
 
 use crate::audio::TtsSink;
-use crate::state::{TtsModuleState, tts_types::TTS_PORT};
+use crate::state::TtsModuleState;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Realtime `audio/pcm` output: 16-bit little-endian mono at this rate.
+const REALTIME_RATE: u32 = 24_000;
+/// Refuse to buffer more than ~3 minutes of speech for one line.
+const MAX_PCM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Prepare LLM text for synthesis: drop control characters (newlines,
-/// tabs, escape codes) and cap at 200 characters.  Any printable Unicode
-/// is kept — Qwen3-TTS reads 10 languages, unlike the ASCII-only NeuTTS
-/// path this replaced.  Pure.
+/// tabs, escape codes) and cap at 200 characters.  Pure.
 pub fn sanitize_tts_text(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -20,31 +31,280 @@ pub fn sanitize_tts_text(text: &str) -> String {
         .to_string()
 }
 
-/// Speak `text` via the Qwen3-TTS server, pushing rendered PCM samples to the
-/// audio ring buffer.  FX (reverb, bitcrush, etc.) are applied downstream by
-/// the DSP via the Tts rack voice route.
-///
-/// Starts the installed TTS server on demand; logs startup/synthesis failures.
+// ── Realtime wire format (pure) ───────────────────────────────────────────────
+
+/// `https://api.openai.com/v1` + model → `wss://api.openai.com/v1/realtime?model=…`.
+pub fn realtime_url(base_url: &str, model: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let ws = match base.strip_prefix("https://") {
+        Some(rest) => format!("wss://{rest}"),
+        None => format!("ws://{}", base.strip_prefix("http://").unwrap_or(base)),
+    };
+    format!("{ws}/realtime?model={model}")
+}
+
+/// Session setup: audio out only, 24 kHz PCM, the chosen voice, and no
+/// turn detection so the server never waits for microphone input.
+pub fn session_update(voice: &str, instructions: &str) -> Value {
+    json!({
+        "type": "session.update",
+        "session": {
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "instructions": instructions,
+            "audio": {
+                "input": { "turn_detection": null },
+                "output": {
+                    "format": { "type": "audio/pcm", "rate": REALTIME_RATE },
+                    "voice": voice
+                }
+            }
+        }
+    })
+}
+
+/// The line to speak, as a user text message.
+pub fn user_text_item(text: &str) -> Value {
+    json!({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text }]
+        }
+    })
+}
+
+/// What one server event means for a client that only wants the audio.
+#[derive(Debug, PartialEq)]
+pub enum SpeechEvent {
+    /// A chunk of PCM16 audio.
+    Audio(Vec<u8>),
+    /// What the model actually said (it is a speech model, not a reader:
+    /// this is how a paraphrase gets noticed).
+    Transcript(String),
+    /// The response finished; carries the tokens it was billed.
+    Done(u64),
+    Failed(String),
+    /// Anything else (session events, transcripts, …).
+    Other,
+}
+
+pub fn parse_speech_event(event: &Value) -> SpeechEvent {
+    use base64::Engine as _;
+    match event["type"].as_str() {
+        Some("response.output_audio.delta") => event["delta"]
+            .as_str()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .map_or(SpeechEvent::Other, SpeechEvent::Audio),
+        Some("response.output_audio_transcript.done") => event["transcript"]
+            .as_str()
+            .map_or(SpeechEvent::Other, |t| {
+                SpeechEvent::Transcript(t.to_string())
+            }),
+        Some("response.done") => {
+            let response = &event["response"];
+            match response["status"].as_str() {
+                Some("completed") => {
+                    SpeechEvent::Done(response["usage"]["total_tokens"].as_u64().unwrap_or(0))
+                }
+                status => {
+                    let details = &response["status_details"];
+                    let why = details["error"]["message"]
+                        .as_str()
+                        .or_else(|| details["reason"].as_str())
+                        .unwrap_or("no reason given");
+                    SpeechEvent::Failed(format!(
+                        "response {}: {why}",
+                        status.unwrap_or("ended without a status")
+                    ))
+                }
+            }
+        }
+        Some("error") => SpeechEvent::Failed(
+            event["error"]["message"]
+                .as_str()
+                .unwrap_or("unspecified error")
+                .to_string(),
+        ),
+        _ => SpeechEvent::Other,
+    }
+}
+
+/// PCM16 little-endian frames → mono f32 at `target_sr` (channels averaged,
+/// linear-interpolation resample).  A trailing partial frame is ignored.
+pub(crate) fn pcm16_to_mono_f32(
+    pcm: &[u8],
+    channels: u16,
+    src_rate: u32,
+    target_sr: u32,
+) -> Vec<f32> {
+    let frame_bytes = channels.max(1) as usize * 2;
+    let mono: Vec<f32> = pcm
+        .chunks_exact(frame_bytes)
+        .map(|frame| {
+            let sum: f32 = frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| crate::audio::audio_load::i16_pcm_to_f32(i16::from_le_bytes(*s)))
+                .sum();
+            sum / channels.max(1) as f32
+        })
+        .collect();
+    if src_rate == target_sr || mono.is_empty() || src_rate == 0 {
+        return mono;
+    }
+    let ratio = target_sr as f64 / src_rate as f64;
+    let new_len = ((mono.len() as f64) * ratio).round() as usize;
+    let step = 1.0 / ratio; // src-sample step per output-sample
+    (0..new_len)
+        .map(|i| {
+            let src_pos = i as f64 * step;
+            let idx = src_pos as usize;
+            let frac = (src_pos - idx as f64) as f32;
+            let a = mono.get(idx).copied().unwrap_or(0.0);
+            let b = mono.get(idx + 1).copied().unwrap_or(a);
+            a + (b - a) * frac
+        })
+        .collect()
+}
+
+// ── Realtime call (the only network code) ─────────────────────────────────────
+
+/// Letters and digits only, lower-cased: enough to tell "said the line"
+/// from "said something else".  Pure.
+pub fn same_words(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+/// One spoken line as it came back from the model.
+pub(crate) struct Spoken {
+    /// PCM16 little-endian mono at `REALTIME_RATE`.
+    pub pcm: Vec<u8>,
+    /// Tokens billed for the response.
+    pub tokens: u64,
+    /// What the model said, per its own transcript.
+    pub transcript: String,
+}
+
+/// Speak `text` once over a fresh Realtime connection.
+pub(crate) fn realtime_speak(
+    url: &str,
+    key: &str,
+    voice: &str,
+    instructions: &str,
+    text: &str,
+) -> Result<Spoken, String> {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::{Message, connect};
+
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {key}")
+            .parse()
+            .map_err(|_| "API key is not a valid header value".to_string())?,
+    );
+    let (mut ws, _) = connect(request).map_err(|e| format!("connect: {e}"))?;
+    // A stalled server must not hold the speech lock forever.
+    let timeout = Some(Duration::from_secs(30));
+    match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(timeout).ok(),
+        MaybeTlsStream::Rustls(s) => s.get_mut().set_read_timeout(timeout).ok(),
+        _ => None,
+    };
+    for event in [
+        session_update(voice, instructions),
+        user_text_item(text),
+        json!({ "type": "response.create" }),
+    ] {
+        ws.send(Message::text(event.to_string()))
+            .map_err(|e| format!("send: {e}"))?;
+    }
+    let mut pcm = Vec::new();
+    let mut transcript = String::new();
+    let tokens = loop {
+        let message = ws.read().map_err(|e| format!("read: {e}"))?;
+        let Message::Text(body) = message else {
+            if message.is_close() {
+                return Err("server closed the connection".into());
+            }
+            continue;
+        };
+        let event: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        match parse_speech_event(&event) {
+            SpeechEvent::Audio(chunk) => {
+                pcm.extend_from_slice(&chunk);
+                if pcm.len() > MAX_PCM_BYTES {
+                    return Err("audio exceeded the per-line limit".into());
+                }
+            }
+            SpeechEvent::Transcript(said) => {
+                if !same_words(&said, text) {
+                    log::warn!("TTS: asked for \"{text}\" but the model said \"{said}\"");
+                }
+                transcript = said;
+            }
+            SpeechEvent::Done(tokens) => break tokens,
+            SpeechEvent::Failed(why) => return Err(why),
+            SpeechEvent::Other => {}
+        }
+    };
+    let _ = ws.close(None);
+    Ok(Spoken {
+        pcm,
+        tokens,
+        transcript,
+    })
+}
+
+/// Speak `text` through the module's voice, pushing the rendered samples to
+/// the audio ring buffer.  A module without a configured voice stays silent:
+/// speech is opt-in per module.  Failures are logged, never fatal.
 pub fn speak_tts(text: &str, tts: &TtsModuleState, tts_tx: &TtsSink) {
     let clean = sanitize_tts_text(text);
     if clean.is_empty() {
         return;
     }
-
-    // Build JSON payload for Qwen3-TTS.
-    let payload = serde_json::json!({
-        "text": clean,
-        "voice_ref": tts.voice_ref,
-        "temperature": tts.temperature,
-        "top_k": tts.top_k,
-        "top_p": tts.top_p,
-    });
-
-    let url = format!("http://127.0.0.1:{}/synthesize", TTS_PORT);
+    let cfg = crate::config::get();
+    let Some(voice) = crate::state::tts_types::tts_voice(&cfg.tts_voices, &tts.voice_ref) else {
+        log::info!(
+            "TTS: module {} has no voice selected — pick one in its panel to hear: {clean}",
+            tts.id
+        );
+        return;
+    };
+    let Some((provider, model)) = crate::config::provider_for(cfg, &cfg.tts_model) else {
+        log::warn!(
+            "TTS: tts_model '{}' in config.json is not <provider>:<model>",
+            cfg.tts_model
+        );
+        return;
+    };
+    let Some(key) = crate::secrets::get(&provider.key_env) else {
+        log::warn!("TTS: {} is not set (environment or .env)", provider.key_env);
+        return;
+    };
+    if crate::state::jam_tools::budget_exhausted(
+        crate::llm::backend::session_tokens(),
+        cfg.token_budget,
+    ) {
+        log::warn!("TTS: session token budget reached — not speaking");
+        return;
+    }
+    let url = realtime_url(&provider.base_url, model);
+    let voice = voice.to_string();
 
     // Spawn a blocking thread so we don't block the LLM inference loop.
     let sink = tts_tx.clone();
-    let pitch_snap = tts.pitch_snap;
     let mic = tts.clone();
     let root_note = 0u8; // caller can extend later
     let scale = crate::state::Scale::default();
@@ -54,159 +314,42 @@ pub fn speak_tts(text: &str, tts: &TtsModuleState, tts_tx: &TtsSink) {
             log::debug!("TTS: skipped overlapping speech request");
             return;
         };
-        if !super::tts_service::ensure_server() {
-            return;
-        }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(2)))
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let client = match agent.post(&url).send_json(&payload) {
-            Ok(resp) if resp.status().is_success() => resp,
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let body = resp.into_body().read_to_string().unwrap_or_default();
-                log::warn!(
-                    "TTS /synthesize returned {} — voice_ref may be missing or invalid. Body: {}",
-                    code,
-                    body.chars().take(200).collect::<String>()
-                );
-                return;
-            }
+        let Spoken {
+            pcm,
+            tokens,
+            transcript,
+        } = match realtime_speak(&url, &key, &voice, &cfg.tts_instructions, &clean) {
+            Ok(spoken) => spoken,
             Err(e) => {
-                log::warn!("TTS server unreachable: {}", e);
+                log::warn!("TTS: {e}");
                 return;
             }
         };
-
-        // Read WAV bytes from response body.
-        let mut wav_bytes = Vec::new();
-        if let Err(e) =
-            std::io::Read::read_to_end(&mut client.into_body().into_reader(), &mut wav_bytes)
-        {
-            log::warn!("TTS: failed to read response body: {}", e);
-            return;
-        }
-        if wav_bytes.is_empty() {
-            log::warn!("TTS: server returned empty body");
-            return;
-        }
-
+        crate::llm::backend::add_session_tokens(tokens);
         let target_sr = sink.target_sr;
-        if let Some(mut samples) = read_wav_f32_bytes(&wav_bytes, target_sr) {
-            if samples.is_empty() {
-                log::warn!("TTS: returned WAV decoded to zero samples");
-                return;
-            }
-            if pitch_snap && let Some(hz) = detect_pitch_hz(&samples, target_sr as f32) {
-                let detected_midi = crate::audio::dsp::hz_to_midi(hz).round() as u8;
-                let snapped_midi = crate::state::snap_to_scale(detected_midi, root_note, scale);
-                let shift = snapped_midi as f32 - detected_midi as f32;
-                samples = resample_pitch_shift(&samples, shift);
-            }
-            if mic.pitch_st.abs() > 0.01 {
-                samples = resample_pitch_shift(&samples, mic.pitch_st.clamp(-12.0, 12.0));
-            }
-            samples =
-                super::tts_effects::process_mic(&samples, target_sr, mic.mic_drive, mic.room_mix);
-            let sample_count = samples.len();
-            let mut tx = sink.tx.lock();
-            let mut pushed = 0usize;
-            for s in &samples {
-                if tx.push(*s).is_ok() {
-                    pushed += 1;
-                }
-            }
-            log::info!(
-                "TTS: pushed {}/{} samples to ring buffer (target_sr={}Hz)",
-                pushed,
-                sample_count,
-                target_sr,
-            );
-        } else {
-            log::warn!(
-                "TTS: failed to decode WAV response ({} bytes)",
-                wav_bytes.len()
-            );
+        let mut samples = pcm16_to_mono_f32(&pcm, 1, REALTIME_RATE, target_sr);
+        if samples.is_empty() {
+            log::warn!("TTS: the model returned no audio");
+            return;
         }
+        if mic.pitch_snap
+            && let Some(hz) = detect_pitch_hz(&samples, target_sr as f32)
+        {
+            let detected_midi = crate::audio::dsp::hz_to_midi(hz).round() as u8;
+            let snapped_midi = crate::state::snap_to_scale(detected_midi, root_note, scale);
+            samples = resample_pitch_shift(&samples, snapped_midi as f32 - detected_midi as f32);
+        }
+        if mic.pitch_st.abs() > 0.01 {
+            samples = resample_pitch_shift(&samples, mic.pitch_st.clamp(-12.0, 12.0));
+        }
+        samples = super::tts_effects::process_mic(&samples, target_sr, mic.mic_drive, mic.room_mix);
+        let mut tx = sink.tx.lock();
+        let pushed = samples.iter().filter(|s| tx.push(**s).is_ok()).count();
+        log::info!(
+            "TTS: '{voice}' said \"{transcript}\" ({pushed}/{} samples queued, {tokens} tokens)",
+            samples.len()
+        );
     });
-}
-
-/// Minimal PCM-16 WAV reader from in-memory bytes — returns mono f32 samples
-/// resampled to `target_sr` Hz.  Stereo is folded to mono by averaging.
-/// Returns `None` on any parse error (not a valid RIFF/WAV).
-fn read_wav_f32_bytes(bytes: &[u8], target_sr: u32) -> Option<Vec<f32>> {
-    if bytes.len() < 44 {
-        return None;
-    }
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-
-    let mut pos = 12usize;
-    let mut channels = 1u16;
-    let mut src_rate = 22050u32;
-    let mut bits = 16u16;
-    let mut data_start = 0usize;
-    let mut data_len = 0usize;
-
-    while pos + 8 <= bytes.len() {
-        let tag = &bytes[pos..pos + 4];
-        let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
-        pos += 8;
-        if tag == b"fmt " && chunk_len >= 16 {
-            channels = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().ok()?);
-            src_rate = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
-            bits = u16::from_le_bytes(bytes[pos + 14..pos + 16].try_into().ok()?);
-        } else if tag == b"data" {
-            data_start = pos;
-            data_len = chunk_len;
-            break;
-        }
-        pos += chunk_len + (chunk_len & 1);
-    }
-
-    if data_start == 0 || bits != 16 {
-        return None;
-    }
-
-    let frame_bytes = (channels as usize) * 2;
-    let n_frames = data_len / frame_bytes;
-    let mut mono = Vec::with_capacity(n_frames);
-
-    for i in 0..n_frames {
-        let base = data_start + i * frame_bytes;
-        let mut sum = 0.0f32;
-        for ch in 0..channels as usize {
-            let off = base + ch * 2;
-            if off + 2 > bytes.len() {
-                break;
-            }
-            let raw = i16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
-            sum += crate::audio::audio_load::i16_pcm_to_f32(raw);
-        }
-        mono.push(sum / channels as f32);
-    }
-
-    // Resample to target_sr using linear interpolation.
-    if src_rate == target_sr || mono.is_empty() {
-        return Some(mono);
-    }
-    let ratio = target_sr as f64 / src_rate as f64;
-    let new_len = ((mono.len() as f64) * ratio).round() as usize;
-    let mut out = Vec::with_capacity(new_len);
-    let step = 1.0 / ratio; // src-sample step per output-sample
-    for i in 0..new_len {
-        let src_pos = i as f64 * step;
-        let idx = src_pos as usize;
-        let frac = (src_pos - idx as f64) as f32;
-        let a = mono.get(idx).copied().unwrap_or(0.0);
-        let b = mono.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
-    }
-    Some(out)
 }
 
 /// Detect the dominant fundamental frequency (Hz) of `samples` at `sample_rate` Hz.

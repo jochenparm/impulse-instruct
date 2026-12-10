@@ -259,6 +259,21 @@ pub fn budget_left(budget: u64, spent: u64) -> Option<u64> {
     (budget > 0).then(|| budget.saturating_sub(spent))
 }
 
+// ── Session spend ─────────────────────────────────────────────────────────────
+
+/// Tokens billed this session by inference and speech.  Process-wide and
+/// outside `AppState` on purpose: state is rolled back by undo, reset and
+/// project load, and none of those may refill the budget.
+static SESSION_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn session_tokens() -> u64 {
+    SESSION_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn add_session_tokens(tokens: u64) {
+    SESSION_TOKENS.fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+}
+
 // ── Backend ───────────────────────────────────────────────────────────────────
 
 /// Holds the API key, so deliberately not `Debug`.
@@ -302,12 +317,17 @@ impl HttpBackend {
     }
 
     fn post(&self, body: &Value) -> Result<Value, BackendError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        // One client for the whole process: its connection pool keeps the
+        // TLS session to the provider open between lanes and turns.
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(|| {
+            ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_global(Some(Duration::from_secs(120)))
+                .http_status_as_error(false)
+                .build()
+                .into()
+        });
         let request = agent.post(&self.url);
         let request = match self.kind {
             ProviderKind::Openai => request.header("authorization", format!("Bearer {}", self.key)),

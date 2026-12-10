@@ -27,9 +27,6 @@ pub fn configure(mut state: AppState) -> AppState {
         .iter_mut()
         .find(|t| t.id == tts_id)
         .unwrap();
-    if tts.voice_ref == "default" {
-        tts.voice_ref = "mc".into();
-    }
     tts.pitch_st = -2.0;
     tts.mic_drive = 1.0;
     tts.room_mix = 0.12;

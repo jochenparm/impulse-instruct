@@ -25,7 +25,6 @@ pub mod schema;
 pub mod styles;
 pub mod tts;
 pub mod tts_effects;
-pub mod tts_service;
 pub mod types;
 
 pub use json_repair::extract_llm_actions;
@@ -154,9 +153,6 @@ pub fn run_llm_loop(
     let cfg = crate::config::get();
     announce_model(&state, &output_tx, mock, cfg);
 
-    // Session token spend.  Owned by this thread because AppState is rolled
-    // back by undo / reset / project load; `llm.tokens_used` only mirrors it.
-    let mut spent: u64 = 0;
     let mut last_mc_call: Option<Instant> = None;
     let mut mc_call_index = 0usize;
 
@@ -195,7 +191,8 @@ pub fn run_llm_loop(
         } = turn_context(&state.read(), agent_id);
 
         // No usable model (--mock, no key, unknown id) → canned mock turn.
-        let left = backend::budget_left(cfg.token_budget, spent);
+        // `llm.tokens_used` only mirrors the session counter for display.
+        let left = backend::budget_left(cfg.token_budget, backend::session_tokens());
         let ready = match HttpBackend::for_model(&model, cfg, left) {
             Ok(_) if left == Some(0) => Err(BackendError::BudgetExhausted),
             other => other,
@@ -315,7 +312,7 @@ pub fn run_llm_loop(
             }
         }
 
-        spent += backend.usage.total();
+        backend::add_session_tokens(backend.usage.total());
         {
             let mut s = state.write();
             // Belt-and-braces: PipelineDone clears `pipeline_progress`, but an
@@ -326,7 +323,7 @@ pub fn run_llm_loop(
                 a.is_inferring = false;
                 a.pipeline_progress = None;
             }
-            s.llm.tokens_used = spent;
+            s.llm.tokens_used = backend::session_tokens();
             s.llm.prompt_tokens = backend.usage.input as usize;
             s.llm.completion_tokens = backend.usage.output as usize;
             // A turn that applied nothing because the provider failed feeds
