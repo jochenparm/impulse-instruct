@@ -75,9 +75,7 @@ pub(crate) fn mode_char(mode: ParamMode) -> &'static str {
 pub(crate) fn mode_tooltip(mode: ParamMode) -> Option<&'static str> {
     match mode {
         ParamMode::Free => None,
-        ParamMode::UserOwned => Some(
-            "Locked - LLM ignores this param, you still control it.\nCtrl+click to cycle: U → F → ·",
-        ),
+        ParamMode::UserOwned => Some("Locked for agents. Ctrl+click to unlock."),
         ParamMode::LlmFocus => {
             Some("Focused - model will actively drive this param.\nCtrl+click to cycle: F → · → U")
         }

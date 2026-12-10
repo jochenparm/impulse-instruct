@@ -14,11 +14,11 @@ The built-in synthesizer, its effects and the old agent pipeline are gone. What 
 
 - **The project and its command set**: tracks, clips and notes (with probability, ratchets and A:B conditions), tempo, swing and locks. Every change, whoever makes it, is a command in a transaction: applied now or on the next bar line, one undo step each, logged with its author.
 - **The clock and MIDI out**: clips loop sample-accurately and each track can send its notes to any ALSA MIDI port, scheduled on the kernel's high-resolution queue.
-- **The window**: transport bar (play, stop, tempo, position), track list, arrangement, mixer and console panes. The editors are still to come.
+- **The window** lets you add tracks and clips, draw or move notes on a sixteenth-note grid, and launch a clip from the track list. The mixer has gain, pan, mute and solo for each track.
 - **Plugins that play**: each track can have an instrument, a CLAP, VST3 or LV2 plugin running in a helper process of its own. The sound card's callback hands it the track's notes through shared memory, to the sample, and mixes the tracks through a safety limiter. A plugin that crashes or hangs goes silent instead of taking the program down, and a reload brings it back with its last sound. Plugin windows open from the API. [docs/p0-probe-results.md](docs/p0-probe-results.md) has what the hand-over costs.
 - **The HTTP API** behind its access guard: commands, plugins, the engine and audio devices.
 
-Next come the editors (piano roll, mixer, a panel for any plugin's parameters) and then the agents.
+Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes. The Producer agent comes next.
 
 ## Build and run
 
@@ -87,6 +87,8 @@ curl -s localhost:8765/api/engine/editor -H 'Content-Type: application/json' -d 
 ```
 
 Positions are ticks, 960 to a quarter note.
+
+`set_mix` accepts a track and any of `gain` (0–2, with 1 at unity), `pan` (−1 to 1), `mute` and `solo`. For `set_param`, send the track, its current plugin key, the parameter ID and a value in the plugin's own units. The parameter list for a running instrument gives its IDs, ranges and steps.
 
 ## Tests
 
