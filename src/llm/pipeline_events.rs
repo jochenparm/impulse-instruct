@@ -45,6 +45,7 @@ pub fn handle_pipeline_event(
     output_tx: &Sender<LlmOutput>,
     agent_id: Option<u32>,
     agent_label: &str,
+    is_jam: bool,
     lanes_ran: &mut usize,
 ) {
     match event {
@@ -90,8 +91,25 @@ pub fn handle_pipeline_event(
                 p.current_lane = Some(lane.label().to_string());
             });
         }
-        PipelineEvent::LaneApplied { lane, update, ms } => {
+        PipelineEvent::LaneApplied {
+            lane,
+            mut update,
+            ms,
+        } => {
             *lanes_ran += 1;
+            // The lane's spoken line and agent actions are not parameters:
+            // lift them out so they ride on the output's own fields, where
+            // the UI's existing dispatch picks them up.
+            let (mc_line, actions) = update
+                .as_object_mut()
+                .map(crate::llm::json_repair::take_lane_meta)
+                .unwrap_or_default();
+            let actions = if actions.is_empty() {
+                actions
+            } else {
+                let usable = crate::config::selectable_models();
+                crate::llm::json_repair::sanitize_actions(actions, is_jam, &usable)
+            };
             log::info!("pipeline: {} applied in {}ms", lane.label(), ms);
             with_progress(state, agent_id, |p| {
                 p.lanes_done = p.lanes_done.saturating_add(1);
@@ -130,6 +148,8 @@ pub fn handle_pipeline_event(
             let _ = output_tx.try_send(LlmOutput {
                 text: lane_text,
                 param_update: Some(update),
+                mc_line,
+                actions,
                 agent_id,
                 ..LlmOutput::default()
             });

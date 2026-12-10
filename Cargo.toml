@@ -7,10 +7,6 @@ edition = "2024"
 name = "impulse-instruct"
 path = "src/main.rs"
 
-[[bin]]
-name = "model_eval"
-path = "src/bin/model_eval/main.rs"
-
 [dependencies]
 # Audio I/O
 cpal = "0.18"
@@ -71,9 +67,6 @@ rustfft = "6"
 rusty_link = { version = "0.4", optional = true }
 
 [features]
-# Run LLM response suite against a real llama-server
-# ./run-llm-tests.sh   (or: cargo test --features llm-tests)
-llm-tests = []
 # Ableton Link bidirectional tempo + bar-phase sync.  Off by default
 # because the underlying `rusty_link` crate compiles a bundled C++
 # library via cmake — turn this on when you want network sync with

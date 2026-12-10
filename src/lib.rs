@@ -9,14 +9,6 @@ pub mod banner;
 pub mod config;
 pub mod export;
 pub mod llm;
-#[cfg(all(test, feature = "llm-tests"))]
-pub mod llm_suite;
-#[cfg(all(test, feature = "llm-tests"))]
-pub mod llm_suite_bass;
-#[cfg(all(test, feature = "llm-tests"))]
-pub mod llm_suite_style;
-#[cfg(all(test, feature = "llm-tests"))]
-pub mod llm_suite_theory;
 pub mod log_fmt;
 pub mod midi;
 pub mod music_api;

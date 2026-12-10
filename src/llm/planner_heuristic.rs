@@ -33,6 +33,30 @@ pub fn heuristic_plan(state: &AppState, user_prompt: &str) -> Option<LanePlan> {
         return None;
     }
 
+    // ── Agent actions ────────────────────────────────────────────────────
+    // "spawn a drum agent", "save the project", "switch to mc mode": only
+    // the settings lane can express these.
+    const ACTION_WORDS: &[&str] = &[
+        "spawn",
+        "dismiss",
+        "save project",
+        "save the project",
+        "persona",
+        "mc mode",
+        "dj mode",
+        "producer mode",
+        "hint to",
+        "send a hint",
+    ];
+    if ACTION_WORDS.iter().any(|w| lower.contains(w)) && lane_is_live_pub(state, LaneKind::Settings)
+    {
+        return Some(LanePlan {
+            lanes: vec![LaneKind::Settings],
+            rationale: "agent action → settings (heuristic)".into(),
+            from_retry: false,
+        });
+    }
+
     // ── Single bass voice ────────────────────────────────────────────────
     if let Some(idx) = detect_bass_voice(&lower)
         && lane_is_live_pub(state, LaneKind::Bass(idx))

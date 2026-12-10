@@ -73,11 +73,19 @@ impl LaneKind {
     /// off-topic emission doesn't leak into the wrong lane's state write.
     pub fn output_keys(self) -> &'static [&'static str] {
         match self {
-            // `settings` is NOT included — style is user-owned and must
-            // not be changed by the pipeline.  Settings lane only touches
-            // sequencer globals (bpm/swing/key/scale) plus generative
-            // helpers (music_api / behaviour / ramps).
-            LaneKind::Settings => &["music_api", "behaviour", "ramp", "ramps", "sequencer"],
+            // Sequencer globals (bpm/swing/key/scale), generative helpers
+            // (music_api / behaviour / ramps), and the agent actions
+            // (`settings`, `save_project`) that `take_lane_meta` lifts out
+            // before the update is shown.  No other lane may carry actions.
+            LaneKind::Settings => &[
+                "music_api",
+                "behaviour",
+                "ramp",
+                "ramps",
+                "sequencer",
+                "settings",
+                "save_project",
+            ],
             LaneKind::Bass(_) => &["bass", "bass_voices", "sequencer"],
             LaneKind::KitA | LaneKind::KitB => &["sequencer"],
             LaneKind::Amen => &["amen", "sequencer"],
@@ -170,9 +178,9 @@ impl LaneKind {
         match self {
             LaneKind::Settings => "Set the sequencer globals for this jam: bpm, swing, \
                 root_note, scale, time_sig_num. Emit ONLY the `sequencer` globals \
-                (bpm/steps/swing/time_sig_num/root_note/scale). \
-                NEVER change `style` or write a `settings.style` field — style is user-\
-                owned and must stay fixed. Do not write any voice patterns in this call."
+                (bpm/steps/swing/time_sig_num/root_note/scale), plus a `settings` \
+                object or `save_project` when the user explicitly asks for one of \
+                the ACTIONS above. Do not write any voice patterns in this call."
                 .into(),
             LaneKind::Bass(idx) => {
                 let prefix = if idx == 0 {
@@ -396,7 +404,7 @@ pub fn build_lane_prompt(state: &AppState, lane: LaneKind) -> String {
          The style above is USER-FIXED — if the user prompt says \"pick a style\" or \
          similar, ignore that and write within the style listed above. Emit the \
          required fields plus a one-sentence `_comment` describing what you changed \
-         and why (producer voice, ≤ 80 chars). Skip `_thinking`. Prefer index lists \
+         and why (≤ 80 chars). Skip `_thinking`. Prefer index lists \
          (`[0, 4, 8]`) over inline bool arrays — 4× shorter.\n\
          Use empty rhythm arrays only for intentional silence. Generic examples are \
          subordinate to the style and COMPOSITION guidance above.",
