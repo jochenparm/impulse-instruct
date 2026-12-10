@@ -8,4 +8,6 @@ publish = false
 
 [dependencies]
 alsa = "0.11"
+# Queue timers, which the `alsa` crate does not cover.
+alsa-sys = "0.4"
 cpal = "0.18"
