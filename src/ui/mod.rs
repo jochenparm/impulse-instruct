@@ -8,6 +8,7 @@ pub(crate) mod instrument;
 mod midi_file;
 mod mixer;
 pub mod mixer_routing;
+pub mod monitor;
 pub(crate) mod piano_roll;
 pub mod producer;
 pub mod routing;
