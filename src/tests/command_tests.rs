@@ -444,3 +444,84 @@ fn strip_changes_keep_other_controls_and_validate_permission_and_ranges() {
         StripMix::default()
     );
 }
+
+// ─── who a track belongs to ───────────────────────────────────────────────────
+
+fn give(track: u32, owner: Option<&str>) -> Vec<Command> {
+    vec![Command::SetOwner {
+        track: TrackId(track),
+        owner: owner.map(str::to_string),
+    }]
+}
+
+fn owner_of(session: &Session) -> Option<String> {
+    session.project.tracks[0].owner.clone()
+}
+
+#[test]
+fn an_unowned_track_can_be_given_to_a_player_and_released_by_it() {
+    let producer = Author::Agent("Producer".into());
+    let given = run(bass(), producer.clone(), give(0, Some(" Bassist "))).unwrap();
+    assert_eq!(
+        owner_of(&given.session).as_deref(),
+        Some("Bassist"),
+        "the name is trimmed"
+    );
+    assert!(given.edited, "one undo step");
+    // From now on the Producer cannot write it or take it back ...
+    let taken = run(
+        given.session.clone(),
+        producer.clone(),
+        give(0, Some("Producer")),
+    );
+    assert!(matches!(taken.unwrap_err(), Refusal::NotYours { .. }));
+    let released = run(given.session.clone(), producer, give(0, None));
+    assert!(matches!(released.unwrap_err(), Refusal::NotYours { .. }));
+    // ... but the player can hand it back, and the user can always decide.
+    let back = run(
+        given.session.clone(),
+        Author::Agent("Bassist".into()),
+        give(0, None),
+    )
+    .unwrap();
+    assert_eq!(owner_of(&back.session), None);
+    let user = run(given.session, Author::User, give(0, Some("Drummer"))).unwrap();
+    assert_eq!(owner_of(&user.session).as_deref(), Some("Drummer"));
+}
+
+#[test]
+fn ownership_respects_locks_and_needs_a_real_name_and_track() {
+    let producer = Author::Agent("Producer".into());
+    let lock = vec![Command::Lock {
+        target: LockTarget::Track(TrackId(0)),
+    }];
+    let locked = run(bass(), Author::User, lock).unwrap().session;
+    assert_eq!(
+        run(locked, producer.clone(), give(0, Some("Bassist"))).unwrap_err(),
+        Refusal::Locked(LockTarget::Track(TrackId(0)))
+    );
+    assert!(matches!(
+        run(bass(), producer.clone(), give(0, Some("  "))).unwrap_err(),
+        Refusal::Invalid(_)
+    ));
+    assert_eq!(
+        run(bass(), producer, give(7, Some("Bassist"))).unwrap_err(),
+        Refusal::NoTrack(TrackId(7))
+    );
+}
+
+#[test]
+fn giving_a_track_away_is_a_named_command_with_a_readable_log_line() {
+    use crate::command::catalog::{COMMAND_TOOLS, from_named};
+    use crate::command::digest::describe;
+    let args = serde_json::json!({ "track": 0, "owner": "Bassist" });
+    let cmd = from_named("set_owner", args.as_object().unwrap().clone()).unwrap();
+    assert_eq!(cmd, give(0, Some("Bassist"))[0]);
+    assert!(COMMAND_TOOLS["set_owner"].description.contains("player"));
+    let project = bass().project;
+    assert_eq!(describe(&cmd, &project), "gave track 0 \"Bass\" to Bassist");
+    assert_eq!(
+        describe(&give(0, None)[0], &project),
+        "released track 0 \"Bass\""
+    );
+}
