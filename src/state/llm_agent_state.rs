@@ -50,9 +50,10 @@ pub struct LlmAgentState {
     /// Per-agent system prompt override. Empty = use auto-generated prompt.
     #[serde(default)]
     pub system_prompt_override: String,
-    /// Per-agent model override. `None` = inherit from global `LlmState.model_path`.
+    /// Per-agent model override. `None` = inherit from global `LlmState.model`.
     #[serde(default)]
-    pub model_path: Option<String>,
+    #[serde(alias = "model_path")]
+    pub model: Option<String>,
     // Display-only (updated by inference thread)
     #[serde(default)]
     pub is_inferring: bool,
@@ -151,7 +152,7 @@ impl LlmAgentState {
             user_instructions: String::new(),
             enable_thinking: true,
             system_prompt_override: String::new(),
-            model_path: None,
+            model: None,
             is_inferring: false,
             last_response: String::new(),
             tokens_per_sec: 0.0,
@@ -189,7 +190,7 @@ impl LlmAgentState {
             user_instructions: llm.user_instructions.clone(),
             enable_thinking: llm.enable_thinking,
             system_prompt_override: String::new(),
-            model_path: None,
+            model: None,
             is_inferring: false,
             last_response: String::new(),
             tokens_per_sec: 0.0,

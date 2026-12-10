@@ -261,7 +261,7 @@ impl ImpulseApp {
             let (cur_model, ctx_used, ctx_max, is_mock, is_initializing) = {
                 let s = self.state.read();
                 (
-                    s.llm.model_path.clone(),
+                    s.llm.model.clone(),
                     s.llm.context_used,
                     s.llm.context_max,
                     s.llm.is_mock,
@@ -315,7 +315,7 @@ impl ImpulseApp {
                             {
                                 let mut s = self.state.write();
                                 for a in s.llm_agents.iter_mut() {
-                                    a.model_path = None;
+                                    a.model = None;
                                 }
                                 s.llm.llm_initializing = true;
                             }

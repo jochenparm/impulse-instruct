@@ -90,14 +90,14 @@ fn setup(state: AppState) -> Option<(LlamaServerBackend, String)> {
     let backend = if let Ok(url) = std::env::var("LLAMA_SERVER_URL") {
         LlamaServerBackend::connect(&url)
     } else {
-        LlamaServerBackend::new(&state.llm.model_path, 65536, 18080)
+        LlamaServerBackend::new(&state.llm.model, 65536, 18080)
     };
     if !backend.is_live() {
         eprintln!(
             "\n[llm-suite-bass] SKIP — LLM server not available \
              (model: '{}')\n\
              Run ./scripts/run-llm-tests.sh, or set LLAMA_SERVER_URL.\n",
-            state.llm.model_path
+            state.llm.model
         );
         return None;
     }

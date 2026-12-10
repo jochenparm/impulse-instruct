@@ -272,22 +272,22 @@ fn run() -> anyhow::Result<()> {
 
     // Apply --model override, falling back to the last-used model from session / settings.json
     if let Some(ref model_path) = args.model {
-        app_state.write().llm.model_path = model_path.clone();
+        app_state.write().llm.model = model_path.clone();
         log::info!("Model (CLI): {}", model_path);
-    } else if app_state.read().llm.model_path.is_empty()
+    } else if app_state.read().llm.model.is_empty()
         && let Some(saved) = impulse_instruct::state::load_model_setting()
     {
-        app_state.write().llm.model_path = saved.clone();
+        app_state.write().llm.model = saved.clone();
         log::info!("Model (settings): {}", saved);
     }
     {
         let s = app_state.read();
         log::info!(
             "Model: {}",
-            if s.llm.model_path.is_empty() {
+            if s.llm.model.is_empty() {
                 "(none — mock mode)".to_string()
             } else {
-                s.llm.model_path.clone()
+                s.llm.model.clone()
             }
         );
         log::info!(
@@ -304,7 +304,7 @@ fn run() -> anyhow::Result<()> {
                     a.id,
                     a.persona_name,
                     a.scope,
-                    a.model_path
+                    a.model
                 );
             }
         }

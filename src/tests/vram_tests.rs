@@ -8,7 +8,7 @@ mod vram_budget_tests {
 
     fn agent(model: Option<&str>) -> LlmAgentState {
         let mut a = LlmAgentState::new_default(0);
-        a.model_path = model.map(|s| s.to_string());
+        a.model = model.map(|s| s.to_string());
         a
     }
 
@@ -109,7 +109,7 @@ mod pick_fallback_model_tests {
 
     fn agent(model: Option<&str>) -> LlmAgentState {
         let mut a = LlmAgentState::new_default(0);
-        a.model_path = model.map(|s| s.to_string());
+        a.model = model.map(|s| s.to_string());
         a
     }
 

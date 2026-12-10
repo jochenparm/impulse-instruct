@@ -195,9 +195,9 @@ impl eframe::App for ImpulseApp {
             let model_sig = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                s.llm.model_path.hash(&mut h);
+                s.llm.model.hash(&mut h);
                 for a in &s.llm_agents {
-                    a.model_path.hash(&mut h);
+                    a.model.hash(&mut h);
                 }
                 h.finish()
             };

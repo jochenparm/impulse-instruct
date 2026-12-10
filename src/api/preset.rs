@@ -40,7 +40,7 @@ pub async fn post_preset(
         }
         s.llm_agents.clear();
 
-        let global_model_lower = s.llm.model_path.to_ascii_lowercase();
+        let global_model_lower = s.llm.model.to_ascii_lowercase();
 
         // Spawn agents from the preset (inline, no full-state swap).
         // If the preset's `model_pattern` already matches the user's
@@ -61,7 +61,7 @@ pub async fn post_preset(
             agent.persona_name = pa.persona.to_string();
             agent.scope = scope.clone();
             agent.role = pa.role;
-            agent.model_path = model_path.clone();
+            agent.model = model_path.clone();
 
             let targets: Vec<u32> = if scope.is_empty() {
                 s.rack
@@ -103,7 +103,7 @@ pub async fn post_preset(
             && !global_model_lower.contains(first.model_pattern)
             && let Some(model) = find_model(first.model_pattern, &available_models)
         {
-            s.llm.model_path = model;
+            s.llm.model = model;
         }
     }
 

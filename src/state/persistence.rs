@@ -51,7 +51,8 @@ pub struct SessionData {
     pub custom_style_text: Option<String>,
     pub user_instructions: Option<String>,
     pub persona_name: Option<String>,
-    pub model_path: Option<String>,
+    #[serde(alias = "model_path")]
+    pub model: Option<String>,
     pub show_cables: Option<bool>,
     #[serde(default)]
     pub rack_flipped: Option<bool>,
@@ -102,7 +103,7 @@ pub fn save_session_ext(
         custom_style_text: Some(state.llm.custom_style_text.clone()),
         user_instructions: Some(state.llm.user_instructions.clone()),
         persona_name: Some(state.llm.persona_name.clone()),
-        model_path: Some(state.llm.model_path.clone()),
+        model: Some(state.llm.model.clone()),
         show_cables: Some(show_cables),
         rack_flipped: Some(rack_flipped),
         llm_agents: Some(state.llm_agents.clone()),
@@ -191,10 +192,10 @@ pub fn apply_session(state: &mut AppState, data: SessionData) {
     if let Some(v) = data.persona_name {
         state.llm.persona_name = v;
     }
-    if let Some(v) = data.model_path
+    if let Some(v) = data.model
         && !v.is_empty()
     {
-        state.llm.model_path = v;
+        state.llm.model = v;
     }
     // Prefer the full UiPrefs blob (written by recent versions) — it
     // carries every persistent preference including the per-component

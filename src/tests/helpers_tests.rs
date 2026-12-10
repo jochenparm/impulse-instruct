@@ -66,7 +66,7 @@ mod spawn_agent_tests {
             Some("models/test.gguf".to_string()),
         );
         let agent = s.llm_agents.last().unwrap();
-        assert_eq!(agent.model_path, Some("models/test.gguf".to_string()));
+        assert_eq!(agent.model, Some("models/test.gguf".to_string()));
     }
 
     #[test]

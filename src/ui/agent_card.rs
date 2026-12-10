@@ -57,7 +57,7 @@ fn draw_llm_agent_inner(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32)
             a.tokens_per_sec,
             a.jam_cycle_count,
             a.is_inferring,
-            a.model_path.clone(),
+            a.model.clone(),
             a.conversation_mode.clone(),
             a.active_style.clone(),
             a.enable_thinking,
@@ -173,7 +173,7 @@ fn draw_llm_agent_inner(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32)
                                 // its queue for tens of seconds.  The message
                                 // carries the previous override so the LLM thread
                                 // can release the old model from the pool.
-                                let old = app.state.write().llm_agents[idx].model_path.take();
+                                let old = app.state.write().llm_agents[idx].model.take();
                                 let _ =
                                     app.llm_tx.try_send(crate::llm::LlmInput::SwitchAgentModel {
                                         agent_id: module_id,
@@ -199,8 +199,8 @@ fn draw_llm_agent_inner(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32)
                                 {
                                     let old = {
                                         let mut s = app.state.write();
-                                        let prev = s.llm_agents[idx].model_path.take();
-                                        s.llm_agents[idx].model_path = Some(path.clone());
+                                        let prev = s.llm_agents[idx].model.take();
+                                        s.llm_agents[idx].model = Some(path.clone());
                                         prev
                                     };
                                     let _ = app.llm_tx.try_send(

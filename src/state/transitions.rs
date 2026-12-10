@@ -540,7 +540,7 @@ pub fn spawn_agent(
     agent.scope = scope.to_vec();
     agent.role = role;
     if let Some(m) = model {
-        agent.model_path = Some(m);
+        agent.model = Some(m);
     }
     s.llm_agents.push(agent);
 

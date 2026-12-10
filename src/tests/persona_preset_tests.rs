@@ -60,7 +60,7 @@ mod round_trip {
         a.temperature = 1.4;
         a.enable_thinking = true;
         a.scope = vec!["bass".to_string()];
-        a.model_path = Some("models/some.gguf".to_string());
+        a.model = Some("models/some.gguf".to_string());
         a
     }
 
@@ -87,11 +87,11 @@ mod round_trip {
         let preset = PersonaPreset::from_agent(&agent_with_personality());
         let mut target = LlmAgentState::new_default(123);
         target.scope = vec!["fx".to_string()];
-        target.model_path = Some("models/other.gguf".to_string());
+        target.model = Some("models/other.gguf".to_string());
         preset.apply_to(&mut target);
         assert_eq!(target.id, 123);
         assert_eq!(target.scope, vec!["fx".to_string()]);
-        assert_eq!(target.model_path.as_deref(), Some("models/other.gguf"));
+        assert_eq!(target.model.as_deref(), Some("models/other.gguf"));
     }
 
     #[test]
