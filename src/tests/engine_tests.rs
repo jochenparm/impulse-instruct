@@ -35,6 +35,8 @@ const TRACK: TrackId = TrackId(0);
 mod p4;
 #[path = "p9_engine_tests.rs"]
 mod p9;
+#[path = "preset_engine_tests.rs"]
+mod presets;
 
 /// The helper and the test plugin as cargo built them, or `None` when the
 /// helper is missing.
