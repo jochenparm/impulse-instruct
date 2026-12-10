@@ -56,7 +56,7 @@ impl Timeline {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        view: &View,
+        view: &std::sync::Arc<View>,
         clip: Option<ClipId>,
         handle: &Handle,
         engine: &crate::api::EngineApi,
@@ -64,7 +64,7 @@ impl Timeline {
         let project = &view.session.project;
         let bar = project.tempo.bar_ticks();
         let cursor = view.timeline_position(handle.clock().1.max(0.0) as u64);
-        self.files.show(ui, handle);
+        self.files.show(ui, handle, view);
         self.export.show(ui, &view.session, engine);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Play timeline").clicked() {
