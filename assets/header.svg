@@ -5,12 +5,12 @@
   <!-- Title -->
   <text x="400" y="52"
         font-family="'Courier New', Courier, monospace"
-        font-size="36" fill="#B8B8B8" letter-spacing="8" text-anchor="middle">IMPULSE INSTRUCT</text>
+        font-size="36" fill="#B8B8B8" letter-spacing="8" text-anchor="middle">KAPELLMEISTER</text>
 
   <!-- Tagline -->
   <text x="400" y="78"
         font-family="'Courier New', Courier, monospace"
-        font-size="11" fill="#383838" letter-spacing="3" text-anchor="middle">a synthesizer with a tiny LLM living inside it</text>
+        font-size="11" fill="#383838" letter-spacing="3" text-anchor="middle">an AI-first MIDI sequencer and plugin host</text>
 
   <!-- Horizontal rule: #282828 (R=G=B=40) -->
   <line x1="60" y1="90" x2="740" y2="90" stroke="#282828" stroke-width="1"/>

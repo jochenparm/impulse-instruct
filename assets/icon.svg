@@ -3,16 +3,16 @@
   <rect width="256" height="256" fill="#0C0C0C"/>
 
   <!--
-    Title: "IMPULSE INSTRUCT" bold white, centered, letter-spaced to span
+    Title: "KAPELLMEISTER" bold white, centered, letter-spaced to span
     approximately the same width as the keyboard below (~202px).
-    font-size=15, letter-spacing=4.5 → approx 202px wide.
+    font-size=15, letter-spacing=6.5 → approx 202px wide.
     Baseline at y=36 (top-padding ~20px for ascenders).
   -->
   <text x="128" y="36"
         font-family="'Courier New', Courier, monospace"
         font-size="15" font-weight="bold"
-        fill="#FFFFFF" letter-spacing="4.5"
-        text-anchor="middle">IMPULSE INSTRUCT</text>
+        fill="#FFFFFF" letter-spacing="6.5"
+        text-anchor="middle">KAPELLMEISTER</text>
 
   <!--
     One octave C–B, 7 white keys.

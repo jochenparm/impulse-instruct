@@ -1,4 +1,4 @@
-# Impulse Instruct - UI Design Rules
+# Kapellmeister - UI Design Rules
 
 All UI code lives under `src/ui/`. The visual language is **neumorphic grayscale** -
 dark surfaces, soft embossing, and a strict no-color rule for all chrome. Color appears
@@ -77,32 +77,25 @@ These values must not be modified without updating `docs/colorful-notes.md`.
 See that file for the full color theory and mapping rationale.
 
 **Current usage:**
-- Active bass/hoover/AN1X sequencer steps show note name in Huth color above the velocity dot.
-- Piano display keys use their Huth chromatic color for labels.
-- LLM log output colorizes note names (C4, A#3), frequencies (440 Hz), and MIDI numbers
-  using Huth colors - both in-UI and via ANSI 24-bit terminal escape codes.
-- The window icon (`make_window_icon()` in `main.rs`) uses Huth colors for the keyboard keys.
-- Drum steps always pass `note_color: None` - no note tint on drum rows.
+- Step buttons can show a note name in its Huth colour (`note_label` of `step_button`).
+- The terminal log colours note names (C4, A#3), frequencies (440 Hz) and MIDI numbers
+  with ANSI 24-bit escape codes (`src/log_fmt.rs`).
+- The window icon (`window_icon()` in `src/ui/icon.rs`) uses Huth colours for its keys.
 
 ---
 
 ## Widget Style: Neumorphic Grayscale
 
-The widget set (`src/ui/widgets.rs`) uses **soft neumorphism** - the illusion of
+The widget set (`src/ui/widgets/`) uses **soft neumorphism** - the illusion of
 physical depth through highlight and shadow rather than flat color blocks.
 
-### Knobs (`chrome_knob`)
+### Knobs (`knob`)
 - Circular recess drawn in `PIT` with a `SLATE` border
 - Arc track: inactive in `IRON`, filled in `HAZE`/`CHALK`
 - Pointer: `CHALK` line with a `SMOKE` glow halo
 - No colored ring or LED glow - value communicated by arc position only
 
-### Sliders (`glass_slider`)
-- Track: `PIT` fill, `SLATE` border - looks recessed
-- Thumb: `CHALK` with `SMOKE` shadow beneath, `GHOST` top specular
-- No fill color between zero and thumb - the thumb position is sufficient
-
-### Buttons (`embossed_button`)
+### Buttons (`button_emboss`)
 - Idle: `ASH` face, `IRON` bottom-shadow, `SLATE` top-highlight - raised look
 - Pressed: inverted shadows - face drops to `PIT`, looks pushed in
 - Active/lit: face moves to `HAZE`, top specular at `CHALK`
@@ -112,22 +105,11 @@ physical depth through highlight and shadow rather than flat color blocks.
 - Inactive: `IRON` fill, `SLATE` border
 - Active: `ACTIVE_STEP` fill, `CHALK` border
 - Current (playhead): bright `GHOST` border flash
-- Note dot (bass rows only): small filled circle using `note_color(note)`, centered in button - the *only* color allowed here
+- Note label (melodic rows only): the note name in `note_color(note)` - the *only* colour allowed here
 
 ### LEDs (`led`)
 - Off: `IRON` circle
 - On: `CHALK`/`GHOST` - brightness only, no hue
-
-### XY Pads
-- Background: `PIT`; border: `SLATE`; crosshair: `IRON`
-- Cursor: `CHALK` circle with `SMOKE` shadow
-- Axis labels in `SMOKE`
-
-### Oscilloscope
-- Background: `VOID`; waveform: `FOG` line
-- No colored waveform - the scope reads purely as a level/shape indicator
-
----
 
 ## Typography
 
@@ -167,130 +149,12 @@ Knobs and sliders reflect their lock mode visually, entirely in grayscale:
 |------|-----------|------------|-------------------|-----------|
 | **Free** (default) | Normal (`PIT` / `SLATE`) | `FOG` | Normal (100) | None |
 | **User-owned (U)** | Darker (body -12) | `IRON` dim | Dimmed (60) | None - feels "locked down" |
-| **LLM Focus (F)** | Brighter (body +15) | `CHALK` bright | Shimmering (120-200, 1 Hz) | Slow pulse - "hot" |
+| **Agent focus (F)** | Brighter (body +15) | `CHALK` bright | Shimmering (120-200, 1 Hz) | Slow pulse - "hot" |
 
-The visual contrast tells users at a glance which knobs the LLM will touch (Free),
-which are protected (U), and which the LLM is actively targeting (F).
+The visual contrast tells users at a glance which knobs the agents may touch
+(Free), which are protected (U), and which they are asked to work on (F).
 
-**Interaction:** Ctrl+click any knob to cycle through Free / U / F. Sliders
-have a dedicated ·/U/F mode button at the end of the track.
-
----
-
-## Footer Mode Indicators
-
-The footer strip shows three modifier indicators on the left:
-
-- **Ctrl** - highlights when held; Ctrl+click knob cycles lock mode; Ctrl+scroll wheel zooms (global or per-module); double-click to lock Ctrl on
-- **Tab:BACK** - highlights when rack is flipped to back panel view
-
-All indicators have hover tooltips. The indicators light up from `IRON` (idle)
-to `CHALK` (active), strictly grayscale.
-
----
-
-## Agent Status in Header
-
-The header bar shows a compact round-robin display after the HEAT slider: each
-enabled agent appears as a dot + persona name. The active (inferring) agent
-has a pulsing bright dot and `CHALK` text; idle agents show `IRON`.
-
----
-
-## Round-robin Visualisation
-
-Two complementary widgets show where the LLM pipeline is inside its
-rotation: a **big cycle viz** in the LLM console
-(`src/ui/widgets/llm_cycle.rs`) and a **per-agent mini clock** on each
-agent card (`src/ui/widgets/agent_clock.rs`). They share the same visual
-language - a recessed screen bezel with a guide ring, a 12 o'clock tick,
-a pulsing LED on the currently-inferring slot, and a progress arc whose
-leading edge tracks lane-plan progress.
-
-### Big cycle viz (LLM console, left side)
-
-Think of it as a clock face for the agent rotation, with a radar-style
-sweep layered on top showing progress inside the current turn.
-
-**Static layout (never moves):**
-
-- **Rim LEDs** - one per enabled agent, placed around the rim starting
-  at 12 o'clock and walking clockwise. Each LED has its persona name
-  printed just outside the rim at its slot.
-- **12 o'clock tick** (the short mark just above the top LED) - marks
-  the start of the cycle. The round-robin fires agents clockwise from
-  this tick.
-- **Triangle wedge just outside the rim** - points at the next agent
-  to fire. This is a cursor, not a sweep.
-
-**Dynamic elements:**
-
-- **Pulsing LED + expanding ping rings** on one of the rim slots - the
-  agent currently inferring. Ping rings are independent of pipeline
-  progress so even a slow lane still feels alive.
-- **The progress arc (the "wipe")** and its bright tracer dot - how far
-  the currently-inferring agent has gotten through its lane plan this
-  turn.
-
-**How to read the arc:**
-
-Each agent's turn is a plan of several lanes (e.g. `[Settings, KitA,
-Bass, Fx]` = 4 lanes). The arc represents `lanes_done / total_lanes` of
-the full ring, drawn as a clockwise sweep.
-
-- **Arc start** = the inferring agent's slot on the rim (not 12 o'clock).
-- **Arc span** = the fraction `lanes_done / total_lanes` of the 360° ring.
-- **Bright tracer dot** = the arc's leading edge. This is the wiping
-  point - where the current lane is being written. When the tracer has
-  swept the full loop back to the agent's own slot, the turn is done.
-- **Clockwise motion** = same direction as the round-robin.
-
-One agent's turn = one full 360° sweep. The arc visually "owns" the
-whole ring during that agent's turn, not just the slice between its
-slot and the next agent's slot. If the wipe crosses over another
-agent's slot, that's normal - the LED stays visible through the thin
-arc stroke.
-
-**At a glance:**
-
-| You see | It means |
-|---|---|
-| Bright dot just leaving a rim LED | That agent just started, on lane 1 |
-| Bright dot halfway around the ring | Agent is ~halfway through its plan |
-| Bright dot crossing another agent's slot | Wipe is sweeping past - normal |
-| Arc near full-circle, tracer nearing start | Agent is almost done, next fire imminent |
-| No arc at all | No agent currently inferring |
-
-To read who's active, look at the pulsing LED + ping rings, not the
-arc end point. The arc is about turn progress, not who is active.
-
-**Side elements:**
-
-- **Dots just inside the rim at an agent's slot** - prompt asks queued
-  for that specific agent (e.g. `/api/prompt { agent: "BASS", … }`).
-- **Dots below the centre** - queued asks scoped globally (no specific
-  agent).
-- **Centre text** - `1.2s` (countdown to next scheduled fire), `▶`
-  (inferring), `···` (idle but queue has work), `idle` (nothing pending).
-
-### Per-agent mini clock (each agent card)
-
-The agent card's own round-robin dial shows the same arc + tracer on a
-smaller ring, but scoped to the one agent. Extras over the big cycle:
-
-- A next-fire triangle at 12 o'clock when this specific agent is
-  scheduled next (`jam_next_fire` matches `agent_id`).
-- Centre readout: `1.2s` countdown, `▶` while inferring, `42t/s` on
-  wider cells when actively inferring, `#N` cycle count at rest, `·`
-  when idle.
-
-### Layout discipline
-
-Both widgets live in fixed-size allocations, so their animation never
-reflows surrounding panels. The agent card's lane-progress sub-label
-(`"1/5 bass"`) below the clock is always rendered - "idle" in dim when
-no pipeline is live - so the rows underneath don't jiggle as inference
-starts and stops. Same semantics on the LLM console's `PIPE` row.
+**Interaction:** Ctrl+click a knob to cycle through Free / U / F.
 
 ---
 

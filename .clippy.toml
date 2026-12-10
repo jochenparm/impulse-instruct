@@ -1,4 +1,4 @@
-# Clippy configuration for Impulse Instruct
+# Clippy configuration for Kapellmeister
 # https://doc.rust-lang.org/clippy/configuration.html
 
 # Cognitive complexity limit per function.
