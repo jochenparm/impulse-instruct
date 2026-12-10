@@ -118,6 +118,13 @@ pub struct MidiOut {
     pub channel: u8,
 }
 
+/// The plugin a track's notes play: a key from the plugin registry,
+/// `<format>:<id>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Instrument {
+    pub plugin: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
@@ -125,6 +132,7 @@ pub struct Track {
     pub role: Role,
     /// The player agent that writes this track; `None` = anyone.
     pub owner: Option<String>,
+    pub instrument: Option<Instrument>,
     pub midi_out: Option<MidiOut>,
     pub clips: Vec<Arc<Clip>>,
 }

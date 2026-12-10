@@ -103,3 +103,70 @@ impl Default for Limiter {
         Self::new()
     }
 }
+
+/// The master's safety limiter settings, as for [`Limiter::process`]:
+/// limit only above 0 dBFS, never past -0.36 dBFS, 0.5 ms lookahead.
+pub const SAFETY: (f32, f32, f32, f32) = (1.0, 0.97, 0.2, 0.0);
+
+/// [`Limiter`] for a stereo pair: one gain for both channels, from the
+/// louder of the two, so limiting never shifts the stereo image.  Its
+/// settings are fixed at construction, so `process` does no `powf`.
+pub struct StereoLimiter {
+    buf: Box<[[f32; 2]; LIMITER_BUF]>,
+    write: usize,
+    gain: f32,
+    look: usize,
+    threshold: f32,
+    ceiling: f32,
+    release: f32,
+}
+
+impl StereoLimiter {
+    /// A limiter at sample rate `sr`; the settings mean what they mean for
+    /// [`Limiter::process`].
+    pub fn new((threshold, ceiling, release, lookahead): (f32, f32, f32, f32), sr: f32) -> Self {
+        let look = ((0.0005 + lookahead.clamp(0.0, 1.0) * 0.0095) * sr) as usize;
+        let release_samples = (0.005 + release.clamp(0.0, 1.0) * 0.495) * sr;
+        Self {
+            buf: Box::new([[0.0; 2]; LIMITER_BUF]),
+            write: 0,
+            gain: 1.0,
+            look: look.clamp(2, LIMITER_BUF - 2),
+            threshold: 10.0f32.powf((-24.0 * (1.0 - threshold)) / 20.0),
+            ceiling: 10.0f32.powf((-12.0 * (1.0 - ceiling)) / 20.0),
+            release: (-1.0 / release_samples).exp(),
+        }
+    }
+
+    /// Frames between a frame going in and coming out.
+    pub fn delay(&self) -> usize {
+        self.look
+    }
+
+    /// One frame in, the frame from [`delay`](Self::delay) frames ago out.
+    pub fn process(&mut self, (left, right): (f32, f32)) -> (f32, f32) {
+        const MASK: usize = LIMITER_BUF - 1;
+        self.buf[self.write] = [left, right];
+        let read = (self.write + LIMITER_BUF - self.look) & MASK;
+        let [out_l, out_r] = self.buf[read];
+        // The loudest frame from the one going out to the newest.
+        let mut peak = 0.0f32;
+        for i in 0..=self.look {
+            let [l, r] = self.buf[(read + i) & MASK];
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        let target = if peak > self.threshold {
+            (self.ceiling / peak).min(1.0)
+        } else {
+            1.0
+        };
+        self.gain = if target < self.gain {
+            target
+        } else {
+            target + (self.gain - target) * self.release
+        };
+        self.write = (self.write + 1) & MASK;
+        let limit = |x: f32| (x * self.gain).clamp(-self.ceiling, self.ceiling);
+        (limit(out_l), limit(out_r))
+    }
+}

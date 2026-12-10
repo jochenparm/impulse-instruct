@@ -36,6 +36,14 @@ alsa-sys = "0.4"
 crossbeam-channel = "0.5"
 rtrb = "0.4"
 
+# Audio: the output device; the audio thread's core and real-time priority.
+cpal = "0.18"
+rustix = { version = "1", features = ["thread", "process"] }
+audio_thread_priority = "0.38"
+# The helper protocol and the shared-memory hand-over (the plugin helper
+# `km-host` is a separate binary; see the workspace note below).
+km-ipc = { path = "crates/km-ipc" }
+
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -51,6 +59,11 @@ rustfft = "6"
 # builds skip the C++ toolchain dependency.  Build with
 # `cargo build --features link` (needs cmake + a C++ compiler).
 rusty_link = { version = "0.4", optional = true }
+
+[dev-dependencies]
+# Built as a cdylib beside the test executables; the engine tests load it
+# through real helper processes.
+km-test-plugin = { path = "crates/km-test-plugin" }
 
 [features]
 # Ableton Link tempo and bar-phase sync.  The underlying `rusty_link` crate

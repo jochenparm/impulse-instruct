@@ -11,8 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Active, Clip, ClipId, Cond, LockTarget, MidiOut, Note, Performance, Project, Role, Tempo,
-    Track, TrackId,
+    Active, Clip, ClipId, Cond, Instrument, LockTarget, MidiOut, Note, Performance, Project, Role,
+    Tempo, Track, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -92,6 +92,12 @@ pub enum Command {
     SetRole {
         track: TrackId,
         role: Role,
+    },
+    /// Play the track's notes with a plugin, named by its key from the
+    /// plugin list; no plugin removes the instrument.
+    SetInstrument {
+        track: TrackId,
+        plugin: Option<String>,
     },
     /// Send the track's notes to an ALSA sequencer port ("client:port") as
     /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
@@ -400,6 +406,7 @@ pub fn apply(
                 name: name.clone(),
                 role: role.unwrap_or_default(),
                 owner: None,
+                instrument: None,
                 midi_out: None,
                 clips: Vec::new(),
             }));
@@ -430,6 +437,13 @@ pub fn apply(
         Command::SetRole { track, role } => {
             writable_track(&project, author, *track)?;
             project = edit_track(project, *track, |t| Ok(Track { role: *role, ..t }))?;
+        }
+        Command::SetInstrument { track, plugin } => {
+            writable_track(&project, author, *track)?;
+            let instrument = plugin.as_ref().map(|plugin| Instrument {
+                plugin: plugin.clone(),
+            });
+            project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
         }
         Command::SetMidiOut {
             track,
