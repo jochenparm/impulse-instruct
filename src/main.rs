@@ -297,7 +297,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     eframe::run_native(
         "Kapellmeister",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, api_addr, handle)))),
+        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, api_addr, handle, engine_api)))),
     )
     .map_err(|e| anyhow::anyhow!("UI error: {e}"))?;
     log::info!("window closed");

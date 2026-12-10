@@ -27,6 +27,9 @@ const LIMITER_DELAY: usize = 24;
 const SAMPLES_PER_TICK: usize = 25;
 const TRACK: TrackId = TrackId(0);
 
+#[path = "p4_engine_tests.rs"]
+mod p4;
+
 /// The helper and the test plugin as cargo built them, or `None` when the
 /// helper is missing.
 pub(super) fn fixtures() -> Option<(PathBuf, PathBuf)> {
@@ -404,6 +407,7 @@ fn the_mix_plan_follows_the_project_track_order() {
         chain: std::sync::Arc::new(Chain::create().unwrap().0),
         stages: 1,
         status: std::sync::Arc::new(StripStatus::default()),
+        parameters: Default::default(),
     };
     // Track 7 left the project; its chain is not mixed.
     let plan = supervisor::mix_plan(&project, &[running(0), running(7), running(2)]);

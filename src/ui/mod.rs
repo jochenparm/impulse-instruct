@@ -4,6 +4,7 @@
 //! transactions; what is shown comes from its published view.
 
 pub mod icon;
+pub(crate) mod instrument;
 mod mixer;
 pub(crate) mod piano_roll;
 pub mod theme;
@@ -28,6 +29,8 @@ pub struct Shell {
     /// Where the HTTP API listens; `None` when it is off.
     api: Option<String>,
     handle: Handle,
+    engine: crate::api::EngineApi,
+    instrument: instrument::Panel,
     /// Console lines seen at the last repaint.
     console_seen: u64,
     tempo_drag: Option<f64>,
@@ -37,11 +40,18 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(cc: &eframe::CreationContext<'_>, api: Option<String>, handle: Handle) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        api: Option<String>,
+        handle: Handle,
+        engine: crate::api::EngineApi,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         Self {
             api,
             handle,
+            engine,
+            instrument: Default::default(),
             console_seen: 0,
             tempo_drag: None,
             tracks: Default::default(),
@@ -99,11 +109,30 @@ impl Shell {
                     None => "API off".to_string(),
                 };
                 ui.label(RichText::new(api).color(theme::SMOKE));
+                if let Some(audio) = &self.engine.audio {
+                    let frames = audio
+                        .frames
+                        .map_or_else(|| "auto".into(), |n| n.to_string());
+                    ui.label(format!("{} Hz · {} fr", audio.sample_rate, frames))
+                        .on_hover_text(&audio.device.name);
+                } else {
+                    ui.label("Audio offline");
+                }
             });
         });
     }
 
     fn side(&mut self, ui: &mut egui::Ui) {
+        let view = self.handle.view();
+        if let Some(t) = self
+            .tracks
+            .track
+            .and_then(|id| view.session.project.track(id))
+        {
+            self.instrument.show(ui, t, &self.engine, &self.handle);
+            ui.separator();
+        }
+        self.instrument.finish_drag(ui, &self.handle);
         widgets::section_header(ui, "AGENTS");
         ui.label(RichText::new("No agents.").color(theme::ASH));
         ui.add_space(8.0);
@@ -184,6 +213,7 @@ impl eframe::App for Shell {
         Panel::bottom("mixer")
             .frame(pane)
             .resizable(true)
+            .min_size(150.0)
             .default_size(180.0)
             .show(root, |ui| {
                 if let Some(id) =
@@ -197,6 +227,7 @@ impl eframe::App for Shell {
         Panel::left("tracks")
             .frame(pane)
             .resizable(true)
+            .min_size(168.0)
             .default_size(176.0)
             .max_size(root.available_width() * 0.40)
             .show(root, |ui| self.tracks.show(ui, session, &self.handle));

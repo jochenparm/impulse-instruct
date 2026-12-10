@@ -1,0 +1,170 @@
+//! A running instrument's controls. Writers coalesce knob rides to the last
+//! plain value for each parameter. Only the audio callback drains the bank.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use km_ipc::shm::{EV_PARAM, Event};
+use km_ipc::wire::{Edit, ParamInfo};
+
+struct Value {
+    bits: AtomicU64,
+    pending: AtomicBool,
+}
+
+/// Native editors may send explicit gestures or only a stream of values.
+#[derive(Default)]
+pub(crate) struct Gestures(BTreeMap<u32, Gesture>);
+
+#[derive(Default)]
+struct Gesture {
+    before: f64,
+    value: Option<f64>,
+    last_unbracketed: Option<Instant>,
+}
+
+impl Gestures {
+    pub fn edit(
+        &mut self,
+        id: u32,
+        edit: Edit,
+        before: f64,
+        now: Instant,
+    ) -> Option<(u32, f64, f64)> {
+        match edit {
+            Edit::Begin => {
+                self.0.insert(
+                    id,
+                    Gesture {
+                        before,
+                        ..Gesture::default()
+                    },
+                );
+            }
+            Edit::Value(value) => {
+                let g = self.0.entry(id).or_insert(Gesture {
+                    before,
+                    value: None,
+                    last_unbracketed: Some(now),
+                });
+                g.value = Some(value);
+                if g.last_unbracketed.is_some() {
+                    g.last_unbracketed = Some(now);
+                }
+            }
+            Edit::End => {
+                let g = self.0.remove(&id)?;
+                return g.value.map(|v| (id, g.before, v));
+            }
+        }
+        None
+    }
+
+    pub fn finish(&mut self, now: Instant, closed: bool, out: &mut Vec<(u32, f64, f64)>) {
+        self.0.retain(|&id, g| {
+            let done = closed
+                || g.last_unbracketed
+                    .is_some_and(|last| now.duration_since(last) >= Duration::from_millis(180));
+            if done && let Some(value) = g.value {
+                out.push((id, g.before, value));
+            }
+            !done
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct Parameters {
+    pub plugin: String,
+    pub info: Vec<ParamInfo>,
+    values: Vec<Value>,
+    dirty: AtomicBool,
+}
+
+impl Parameters {
+    pub fn new(plugin: String, mut info: Vec<ParamInfo>) -> Self {
+        info.retain(|p| {
+            p.min.is_finite()
+                && p.max.is_finite()
+                && p.min < p.max
+                && (p.min..=p.max).contains(&p.value)
+        });
+        info.sort_by_key(|p| p.id);
+        info.dedup_by_key(|p| p.id);
+        let values = info
+            .iter()
+            .map(|p| Value {
+                bits: AtomicU64::new(p.value.to_bits()),
+                pending: AtomicBool::new(false),
+            })
+            .collect();
+        Self {
+            plugin,
+            info,
+            values,
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<&ParamInfo> {
+        self.info
+            .binary_search_by_key(&id, |p| p.id)
+            .ok()
+            .map(|i| &self.info[i])
+    }
+
+    /// Current plain value at an index in `info`, including a live ride.
+    pub fn value(&self, index: usize) -> f64 {
+        f64::from_bits(self.values[index].bits.load(Ordering::Acquire))
+    }
+
+    pub fn current(&self, id: u32) -> Option<f64> {
+        self.info
+            .binary_search_by_key(&id, |p| p.id)
+            .ok()
+            .map(|i| self.value(i))
+    }
+
+    /// Queue a value in plugin units for the next block its helper can run.
+    pub fn preview(&self, id: u32, value: f64) -> bool {
+        let Ok(i) = self.info.binary_search_by_key(&id, |p| p.id) else {
+            return false;
+        };
+        if !(self.info[i].min..=self.info[i].max).contains(&value) {
+            return false;
+        }
+        self.values[i]
+            .bits
+            .store(value.to_bits(), Ordering::Release);
+        self.values[i].pending.store(true, Ordering::Release);
+        self.dirty.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn drain(&self, events: &mut Vec<Event>) {
+        if events.len() == events.capacity() || !self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        self.dirty.swap(false, Ordering::AcqRel);
+        let notes = events.len();
+        for (p, value) in self.info.iter().zip(&self.values) {
+            if events.len() == events.capacity() {
+                self.dirty.store(true, Ordering::Release);
+                break;
+            }
+            if value.pending.load(Ordering::Acquire) && value.pending.swap(false, Ordering::AcqRel)
+            {
+                events.push(Event {
+                    kind: EV_PARAM,
+                    id: p.id,
+                    value: f64::from_bits(value.bits.load(Ordering::Acquire)),
+                    ..Event::default()
+                });
+            }
+        }
+        // Existing notes keep their slots. Offset-zero controls precede them.
+        let controls = events.len() - notes;
+        events.rotate_right(controls);
+    }
+}
