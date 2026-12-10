@@ -37,6 +37,7 @@ mod music_api_tests;
 mod music_tests;
 mod piano_roll_tests;
 mod profile_tests;
+mod project_file_tests;
 mod recording_tests;
 mod render_tests;
 mod rhythm_tests;
