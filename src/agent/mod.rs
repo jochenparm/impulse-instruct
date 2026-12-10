@@ -10,6 +10,7 @@
 //! locks, the same undo and the same log.
 
 pub mod context;
+pub mod device_profile;
 pub mod jam;
 pub mod listen;
 pub mod schedule;
