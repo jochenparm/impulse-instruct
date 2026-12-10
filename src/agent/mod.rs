@@ -1114,12 +1114,14 @@ impl Leader {
                 Effect::Plan { .. } => {}
                 Effect::SaveSound { track, sound } => {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
+                    let registry = self.registry.clone();
                     let (track, sound) = (*track, sound.clone());
                     self.start(move || {
                         // What the turn changed reaches the plugin a moment after it lands.
                         std::thread::sleep(SETTLE);
                         let name = sound.name.clone();
-                        let kept = sounds::keep(&outside, conductor.clock().0, track, sound);
+                        let kept =
+                            sounds::keep(&outside, &registry, conductor.clock().0, track, sound);
                         Finished::Note(vec![note(match kept {
                             Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),
                             Err(why) => format!("Could not keep the sound of {track}: {why}."),

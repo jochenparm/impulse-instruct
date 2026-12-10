@@ -14,10 +14,13 @@ use serde::{Deserialize, Serialize};
 use super::listen;
 use super::outside::Outside;
 use super::tools::PluginInfo;
-use crate::engine::supervisor::{ListenPoint, Preset};
+use crate::command::NoteSpec;
+use crate::engine::bounce::render_phrase;
+use crate::engine::registry::Registry;
+use crate::engine::supervisor::{ListenPoint, Listened, Preset};
 use crate::model::TrackId;
 
-/// Seconds of a playing track that a kept sound is described from.
+/// Length of the audition and of the live fallback, in seconds.
 const HEARD: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,16 +253,54 @@ pub fn rows(
         .collect()
 }
 
-/// Keep the sound the instrument on `track` has right now.  While the song
-/// plays, what the track sounds like is added to the tags.
+/// Play the saved patch in its own helper so the tags describe the instrument alone.
+fn audition(registry: &Registry, plugin: &str, state: &[u8]) -> Option<Listened> {
+    registry.get(plugin)?;
+    // Two held Cs one octave apart, each followed by a short release at 120 BPM.
+    let notes = [(0, 48), (1920, 60)].map(|(start, pitch)| NoteSpec {
+        start,
+        len: 1680,
+        pitch,
+        vel: None,
+        prob: None,
+        ratchet: None,
+        cond: None,
+    });
+    let rate = 48_000;
+    let frames = render_phrase(
+        plugin,
+        Some(state),
+        notes.into(),
+        HEARD,
+        rate,
+        &crate::paths::km_host(),
+        registry,
+    )
+    .inspect_err(|why| log::warn!("Could not audition {plugin} for sound tags: {why}"))
+    .ok()?;
+    Some(Listened {
+        sample_rate: rate,
+        frames,
+    })
+}
+
+/// Keep the instrument state and add tags measured from that patch.
 pub fn keep(
     outside: &Outside,
+    registry: &Registry,
     playing: bool,
     track: TrackId,
     mut sound: Sound,
 ) -> Result<String, String> {
     let state = (outside.state)(track)?;
-    if playing && let Ok(heard) = (outside.ears)(ListenPoint::Track(track), HEARD) {
+    let heard = audition(registry, &sound.plugin, &state).or_else(|| {
+        if playing {
+            (outside.ears)(ListenPoint::Track(track), HEARD).ok()
+        } else {
+            None
+        }
+    });
+    if let Some(heard) = heard {
         for tag in listen::tags(&heard) {
             if !sound.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
                 sound.tags.push(tag);
