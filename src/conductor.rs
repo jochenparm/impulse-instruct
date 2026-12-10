@@ -21,7 +21,7 @@ use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
 use crate::engine::params::Parameters;
 use crate::history::History;
-use crate::model::{LockTarget, PPQ, Project, TrackId};
+use crate::model::{InsertId, LockTarget, PPQ, Project, TrackId};
 use crate::sequencer::render::{PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -138,6 +138,7 @@ pub struct Shared {
     view: RwLock<Arc<View>>,
     pub clock: ClockStatus,
     controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
+    insert_controls: RwLock<BTreeMap<InsertId, Arc<Parameters>>>,
 }
 
 impl Shared {
@@ -153,6 +154,34 @@ impl Shared {
     pub(crate) fn publish_controls(&self, banks: impl Iterator<Item = (TrackId, Arc<Parameters>)>) {
         *self.controls.write().unwrap_or_else(|e| e.into_inner()) = banks.collect();
     }
+
+    /// The parameters of a running insert.
+    pub fn insert_controls(&self, insert: InsertId) -> Option<Arc<Parameters>> {
+        let banks = self
+            .insert_controls
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        banks.get(&insert).cloned()
+    }
+}
+
+/// Whether `value` is one `p` can take: inside its range, and on one of its
+/// steps if it has any.
+fn check_value(p: &km_ipc::wire::ParamInfo, value: f64) -> Result<(), Refusal> {
+    if !(p.min..=p.max).contains(&value) {
+        return Err(Refusal::Invalid(format!(
+            "{} must be in {}..={}",
+            p.name, p.min, p.max
+        )));
+    }
+    let step = (value - p.min) / (p.max - p.min) * f64::from(p.steps);
+    if (step.round() - step).abs() > 1e-6 {
+        return Err(Refusal::Invalid(format!(
+            "{} needs a value on one of its {} steps",
+            p.name, p.steps
+        )));
+    }
+    Ok(())
 }
 
 /// The clock's ends of the rings.
@@ -277,6 +306,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         view: RwLock::new(Arc::new(View::default())),
         clock: ClockStatus::default(),
         controls: RwLock::default(),
+        insert_controls: RwLock::default(),
     });
     let handle = Handle {
         requests: requests_tx,
@@ -445,10 +475,23 @@ impl Conductor {
                 Command::SetInstrument {
                     plugin: Some(plugin),
                     ..
-                } if !(self.known)(plugin) => {
+                }
+                | Command::AddInsert { plugin, .. }
+                    if !(self.known)(plugin) =>
+                {
                     return Err(Refusal::Invalid(format!(
                         "no plugin {plugin}; GET /api/plugins lists the keys"
                     )));
+                }
+                Command::SetInsertParam { insert, id, value } => {
+                    let bank = self
+                        .shared
+                        .insert_controls(*insert)
+                        .ok_or_else(|| Refusal::Invalid(format!("{insert} is not running")))?;
+                    let p = bank.get(*id).ok_or_else(|| {
+                        Refusal::Invalid(format!("{insert} has no parameter {id}"))
+                    })?;
+                    check_value(p, *value)?;
                 }
                 Command::SetParam {
                     track,
@@ -462,19 +505,7 @@ impl Conductor {
                     let p = bank.get(*id).ok_or_else(|| {
                         Refusal::Invalid(format!("{plugin} has no parameter {id}"))
                     })?;
-                    if !(p.min..=p.max).contains(value) {
-                        return Err(Refusal::Invalid(format!(
-                            "{} must be in {}..={}",
-                            p.name, p.min, p.max
-                        )));
-                    }
-                    let step = (value - p.min) / (p.max - p.min) * f64::from(p.steps);
-                    if (step.round() - step).abs() > 1e-6 {
-                        return Err(Refusal::Invalid(format!(
-                            "{} needs a value on one of its {} steps",
-                            p.name, p.steps
-                        )));
-                    }
+                    check_value(p, *value)?;
                     if let Some(t) = before.tracks.iter_mut().find(|t| t.id == *track)
                         && let Some(slot) = Arc::make_mut(t)
                             .instrument

@@ -399,6 +399,8 @@ fn the_mix_plan_follows_the_project_track_order() {
                 instrument: None,
                 mix: Default::default(),
                 midi_out: None,
+                inserts: Vec::new(),
+                sends: Vec::new(),
                 clips: Vec::new(),
                 timeline: Vec::new(),
             }));
