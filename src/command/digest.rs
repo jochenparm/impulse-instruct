@@ -181,6 +181,35 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 ),
             }
         }
+        Command::AddRoute { from, to, rules } => match rules.as_deref().unwrap_or_default() {
+            [] => format!("routed {from} to {to}"),
+            rules => format!("routed {from} to {to} through {} rules", rules.len()),
+        },
+        Command::RemoveRoute { route } => match project.routes.iter().find(|r| r.id == *route) {
+            Some(r) => format!("removed the route from {} to {}", r.from, r.to),
+            None => format!("removed {route}"),
+        },
+        Command::SetRoute {
+            route,
+            rules,
+            enabled,
+        } => {
+            let which = match project.routes.iter().find(|r| r.id == *route) {
+                Some(r) => format!("the route from {} to {}", r.from, r.to),
+                None => route.to_string(),
+            };
+            let switch = |on: bool| if on { "on" } else { "off" };
+            match (rules, enabled) {
+                (Some(rules), None) => format!("gave {which} {} rules", rules.len()),
+                (None, Some(on)) => format!("switched {} {which}", switch(*on)),
+                (Some(rules), Some(on)) => format!(
+                    "gave {which} {} rules and switched it {}",
+                    rules.len(),
+                    switch(*on)
+                ),
+                (None, None) => format!("left {which} as it was"),
+            }
+        }
         Command::SetMidiOut { track, port, .. } => match port {
             Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),
             None => format!("stopped the MIDI output of {}", track_name(*track)),

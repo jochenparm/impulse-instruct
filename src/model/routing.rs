@@ -372,10 +372,34 @@ pub enum Endpoint {
     Virtual { name: String },
 }
 
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Port { name } => write!(f, "port \"{name}\""),
+            Endpoint::Virtual { name } => write!(f, "virtual port \"{name}\""),
+        }
+    }
+}
+
+impl Endpoint {
+    pub fn name(&self) -> &str {
+        match self {
+            Endpoint::Port { name } | Endpoint::Virtual { name } => name,
+        }
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
+#[serde(transparent)]
 pub struct RouteId(pub u32);
+
+impl std::fmt::Display for RouteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "route {}", self.0)
+    }
+}
 
 /// MIDI from one endpoint to another, through rules, in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -385,4 +409,139 @@ pub struct Route {
     pub to: Endpoint,
     pub rules: Vec<Rule>,
     pub enabled: bool,
+}
+
+/// Longest endpoint name: ALSA's own limit for client and port names.
+pub const MAX_NAME: usize = 64;
+
+fn check_7bit(what: &str, value: u8) -> Result<(), String> {
+    if value > 127 {
+        return Err(format!("{what} {value} is outside 0..=127"));
+    }
+    Ok(())
+}
+
+fn check_channel(channel: u8) -> Result<(), String> {
+    if channel > 15 {
+        return Err(format!("channel {channel} is outside 0..=15"));
+    }
+    Ok(())
+}
+
+impl Msg {
+    /// Whether every field is in range: channels 0..=15, data 0..=127,
+    /// bends -8192..=8191, positions 0..=16383.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(channel) = self.channel() {
+            check_channel(channel)?;
+        }
+        match *self {
+            Msg::NoteOn { key, velocity, .. } | Msg::NoteOff { key, velocity, .. } => {
+                check_7bit("key", key)?;
+                check_7bit("velocity", velocity)
+            }
+            Msg::PolyPressure { key, value, .. } => {
+                check_7bit("key", key)?;
+                check_7bit("pressure", value)
+            }
+            Msg::Control {
+                controller, value, ..
+            } => {
+                check_7bit("controller", controller)?;
+                check_7bit("value", value)
+            }
+            Msg::Program { program, .. } => check_7bit("program", program),
+            Msg::ChannelPressure { value, .. } => check_7bit("pressure", value),
+            Msg::PitchBend { value, .. } if !(-8192..=8191).contains(&value) => {
+                Err(format!("pitch bend {value} is outside -8192..=8191"))
+            }
+            Msg::SongPosition { sixteenths } if sixteenths > 0x3FFF => {
+                Err(format!("song position {sixteenths} is outside 0..=16383"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Range {
+    fn check(&self, what: &str) -> Result<(), String> {
+        check_7bit(what, self.hi)?;
+        if self.lo > self.hi {
+            return Err(format!("{what} range {}..={} is empty", self.lo, self.hi));
+        }
+        Ok(())
+    }
+}
+
+impl Match {
+    pub fn check(&self) -> Result<(), String> {
+        for &channel in self.channels.iter().flatten() {
+            check_channel(channel)?;
+        }
+        let ranges = [
+            ("key", &self.keys),
+            ("velocity", &self.velocities),
+            ("controller", &self.controllers),
+        ];
+        for (what, range) in ranges {
+            if let Some(range) = range {
+                range.check(what)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Action {
+    pub fn check(&self) -> Result<(), String> {
+        match *self {
+            Action::Channel { channel } => check_channel(channel),
+            Action::MapNote { from, to } => {
+                check_7bit("key", from)?;
+                check_7bit("key", to)
+            }
+            Action::Velocity { min, max, gamma } => {
+                check_7bit("velocity", max)?;
+                if min > max {
+                    return Err(format!("velocity range {min}..={max} is empty"));
+                }
+                if !(gamma.is_finite() && gamma > 0.0) {
+                    return Err(format!("velocity curve {gamma} is not a positive number"));
+                }
+                Ok(())
+            }
+            Action::ToControl { controller } => check_7bit("controller", controller),
+            Action::ToNote { key } => check_7bit("key", key),
+            Action::ToNrpn { parameter } if parameter > 0x3FFF => {
+                Err(format!("NRPN parameter {parameter} is outside 0..=16383"))
+            }
+            Action::Emit { message } => message.check(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Route {
+    /// Whether the route can run: named endpoints that differ, and rules
+    /// whose numbers are in range.
+    pub fn check(&self) -> Result<(), String> {
+        for end in [&self.from, &self.to] {
+            let name = end.name();
+            if name.trim().is_empty() || name.len() > MAX_NAME {
+                return Err(format!(
+                    "an endpoint needs a name of 1 to {MAX_NAME} bytes, not \"{name}\""
+                ));
+            }
+        }
+        if self.from == self.to {
+            return Err(format!("{} cannot be routed to itself", self.from));
+        }
+        for rule in &self.rules {
+            rule.when.check()?;
+            for action in &rule.then {
+                action.check()?;
+            }
+        }
+        Ok(())
+    }
 }
