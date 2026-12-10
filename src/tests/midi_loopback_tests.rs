@@ -1,0 +1,150 @@
+// ─── tests/midi_loopback_tests.rs ────────────────────────────────────────────
+// The whole path, from a transaction to notes arriving on a MIDI port:
+// conductor, clock, MIDI output, the kernel's queue and the loopback port.
+// Needs the ALSA sequencer and its "Midi Through" port (snd-seq-dummy):
+//   cargo test midi_loopback -- --ignored --nocapture
+
+use std::time::{Duration, Instant};
+
+use alsa::seq::{
+    Addr, ClientIter, EvNote, EventType, PortCap, PortInfo, PortSubscribe, PortSubscribeIter,
+    PortType, QuerySubsType, Seq,
+};
+
+use crate::command::{At, Author, Command, NoteSpec, Session, Transaction};
+use crate::model::TrackId;
+
+const THROUGH: &str = "Midi Through:Midi Through Port-0";
+
+/// A client listening on Midi Through port 0, stamping arrivals with its
+/// own queue's real time.
+fn listen() -> (Seq, Addr, Addr) {
+    let seq = Seq::open(None, None, false).expect("ALSA sequencer");
+    seq.set_client_name(c"km loopback test").unwrap();
+    let through = ClientIter::new(&seq)
+        .find(|c| c.get_name().is_ok_and(|n| n == "Midi Through"))
+        .expect("Midi Through (snd-seq-dummy)");
+    let through = Addr {
+        client: through.get_client(),
+        port: 0,
+    };
+    assert!(
+        PortSubscribeIter::new(&seq, through, QuerySubsType::READ)
+            .next()
+            .is_none(),
+        "something listens on Midi Through port 0; not sending test notes there"
+    );
+    let queue = seq.alloc_named_queue(c"km loopback test").unwrap();
+    seq.control_queue(queue, EventType::Start, 0, None).unwrap();
+    seq.drain_output().unwrap();
+    let mut input = PortInfo::empty().unwrap();
+    input.set_name(c"in");
+    input.set_capability(PortCap::WRITE | PortCap::SUBS_WRITE);
+    input.set_type(PortType::MIDI_GENERIC | PortType::APPLICATION);
+    input.set_timestamping(true);
+    input.set_timestamp_real(true);
+    input.set_timestamp_queue(queue);
+    seq.create_port(&input).unwrap();
+    let me = Addr {
+        client: seq.client_id().unwrap(),
+        port: input.get_port(),
+    };
+    let sub = PortSubscribe::empty().unwrap();
+    sub.set_sender(through);
+    sub.set_dest(me);
+    seq.subscribe_port(&sub).unwrap();
+    (seq, through, me)
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer and its Midi Through port"]
+fn midi_loopback_notes_keep_time_within_a_millisecond() {
+    let (seq, through, me) = listen();
+    let (handle, ports, _) = crate::conductor::spawn(Session::default());
+    let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
+    crate::clock::spawn(ports, handle.shared().clone(), to_midi);
+    crate::midi::io::spawn(from_clock, handle.clone());
+
+    // Sixteen sixteenths at 120 BPM: one every 125 ms, pitches 60..76.
+    let notes = (0..16)
+        .map(|i| NoteSpec {
+            start: i * 240,
+            len: 120,
+            pitch: 60 + i as u8,
+            vel: Some(100),
+            prob: None,
+            ratchet: None,
+            cond: None,
+        })
+        .collect();
+    let setup = Transaction {
+        author: Author::User,
+        label: "loopback".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Out".into(),
+                role: None,
+            },
+            Command::SetMidiOut {
+                track: TrackId(0),
+                port: Some(THROUGH.into()),
+                channel: Some(0),
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: None,
+                bars: None,
+                notes: Some(notes),
+                launch: Some(true),
+            },
+            Command::Play,
+        ],
+    };
+    handle
+        .submit(setup)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+
+    let mut ons: Vec<(Duration, u8)> = Vec::new();
+    let mut offs = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut input = seq.input();
+    while ons.len() < 20 && Instant::now() < deadline {
+        if input.event_input_pending(true).unwrap_or(0) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let ev = input.event_input().unwrap();
+        let (Some(note), Some(at)) = (ev.get_data::<EvNote>(), ev.get_time()) else {
+            continue;
+        };
+        match ev.get_type() {
+            EventType::Noteon if note.velocity > 0 => ons.push((at, note.note)),
+            EventType::Noteoff | EventType::Noteon => offs += 1,
+            _ => {}
+        }
+    }
+    handle.user("Stop", Command::Stop);
+    std::thread::sleep(Duration::from_millis(100));
+    seq.unsubscribe_port(through, me).unwrap();
+
+    assert!(ons.len() >= 20, "only {} notes arrived", ons.len());
+    assert!(offs >= 19, "only {offs} note-offs arrived");
+    let pitches: Vec<u8> = ons.iter().map(|o| o.1).collect();
+    assert_eq!(
+        &pitches[..17],
+        &(60..76).chain([60]).collect::<Vec<u8>>()[..]
+    );
+    let worst = ons
+        .windows(2)
+        .map(|w| (w[1].0.as_secs_f64() - w[0].0.as_secs_f64() - 0.125).abs())
+        .fold(0.0, f64::max);
+    println!(
+        "{} notes, worst deviation from 125 ms: {:.0} µs",
+        ons.len(),
+        worst * 1e6
+    );
+    assert!(worst <= 0.001, "worst deviation {:.0} µs", worst * 1e6);
+}

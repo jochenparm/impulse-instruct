@@ -3,7 +3,9 @@
 pub mod api;
 pub mod audio;
 pub mod banner;
+pub mod clock;
 pub mod command;
+pub mod conductor;
 pub mod config;
 pub mod console;
 pub mod history;

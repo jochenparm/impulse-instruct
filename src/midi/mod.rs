@@ -1,5 +1,8 @@
-//! MIDI: Standard MIDI File helpers and MIDI clock arithmetic.
+//! MIDI: output through the ALSA sequencer, Standard MIDI File helpers and
+//! MIDI clock arithmetic.
 
+pub mod alsa_out;
+pub mod io;
 pub mod smf;
 
 /// MIDI timing-clock resolution: 24 pulses per quarter note, as specified by
