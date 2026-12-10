@@ -19,9 +19,12 @@ vst3 = "0.3"
 libloading = "0.8"
 # LV2 needs the system library lilv (`liblilv-dev`), so it is opt-in.
 livi = { version = "0.9", optional = true }
+# The LV2 C structs of the UI, options and URID extensions (livi uses this
+# crate too but does not re-export it).
+lv2-sys = { version = "2", optional = true }
 
 [features]
-lv2 = ["dep:livi"]
+lv2 = ["dep:livi", "dep:lv2-sys"]
 
 [dev-dependencies]
 # Built as a cdylib and loaded through real helper processes in tests.

@@ -28,6 +28,8 @@ jobs:
             libxcb-xkb-dev \
             libxkbcommon-dev \
             libdbus-1-dev \
+            liblilv-dev \
+            lv2-dev \
             pkg-config
 
       - name: Install Rust stable
@@ -56,6 +58,8 @@ jobs:
           # tests and binaries included.
           cargo clippy -p km-ipc -p km-host -p km-probe -p km-probe-io -p km-test-plugin \
             --all-targets -- -D warnings
+          # LV2 hosting is a cargo feature (it links the system's lilv).
+          cargo clippy -p km-host --features lv2 --all-targets -- -D warnings
 
       - name: The app links no plugin-hosting code
         # Plugins run in km-host helper processes.  If a hosting library ever
@@ -69,7 +73,9 @@ jobs:
         # Tests marked #[ignore] need an API key (billed), a display or real
         # plugins; they never run here.  Helper-process tests use the
         # in-repository test plugin and need neither sound nor a display.
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p km-host --features lv2
 
       - name: Build with Ableton Link
         # Link is compiled from C++ through cmake; make sure that keeps working.
