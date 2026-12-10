@@ -3,6 +3,7 @@
 //! [`apply`] and [`apply_tx`] are pure: a session and a command in, a new
 //! session or a [`Refusal`] out.
 
+pub mod catalog;
 pub mod digest;
 
 use std::sync::Arc;
