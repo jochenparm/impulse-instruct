@@ -15,6 +15,7 @@ mod modulators;
 pub mod monitor;
 pub(crate) mod piano_roll;
 pub mod producer;
+mod projects;
 pub mod routing;
 mod scenes;
 pub(crate) mod step_grid;
@@ -55,6 +56,8 @@ pub struct Shell {
     api: Option<String>,
     handle: Handle,
     engine: crate::api::EngineApi,
+    projects: projects::Projects,
+    epoch: u64,
     instrument: instrument::Panel,
     /// Console lines seen at the last repaint.
     console_seen: u64,
@@ -83,10 +86,13 @@ impl Shell {
         agent: crate::agent::Handle,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
+        let epoch = handle.view().epoch();
         Self {
             api,
-            handle,
+            handle: handle.in_epoch(epoch),
             engine,
+            projects: Default::default(),
+            epoch,
             instrument: Default::default(),
             console_seen: 0,
             tempo_drag: None,
@@ -106,13 +112,47 @@ impl Shell {
         }
     }
 
-    fn transport(&mut self, ui: &mut egui::Ui) {
-        let view = self.handle.view();
+    fn project_changed(&mut self, ctx: &egui::Context, view: &crate::conductor::View) {
+        self.epoch = view.epoch();
+        self.handle = self.handle.in_epoch(self.epoch);
+        self.projects.reset_project();
+        self.tempo_drag = None;
+        self.tracks = Default::default();
+        self.instrument = Default::default();
+        self.roll = Default::default();
+        self.automation = Default::default();
+        self.steps = Default::default();
+        self.scenes = Default::default();
+        self.timeline = Default::default();
+        self.mixer = Default::default();
+        self.mixer_routing = Default::default();
+        self.midi_routing = Default::default();
+        self.devices = Default::default();
+        self.monitor = Default::default();
+        self.producer.reset_project(&view.session.project.brief);
+        ctx.stop_dragging();
+        egui::Popup::close_all(ctx);
+        ctx.memory_mut(|mem| {
+            if let Some(id) = mem.focused() {
+                mem.surrender_focus(id);
+            }
+        });
+    }
+
+    fn transport(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &crate::conductor::View,
+        projects: Option<&crate::projects::Handle>,
+    ) {
         let tempo = view.session.project.tempo;
         let playing = view.session.perf.playing;
         let (_, tick) = self.handle.clock();
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("KAPELLMEISTER").strong().color(theme::CHALK));
+            if let Some(projects) = projects {
+                self.projects.menu(ui, projects);
+            }
             ui.add_space(16.0);
             let mut play = playing;
             if widgets::button_emboss(ui, "PLAY", &mut play) {
@@ -177,8 +217,7 @@ impl Shell {
         });
     }
 
-    fn side(&mut self, ui: &mut egui::Ui) {
-        let view = self.handle.view();
+    fn side(&mut self, ui: &mut egui::Ui, view: &crate::conductor::View) {
         if let Some(t) = self
             .tracks
             .track
@@ -220,21 +259,26 @@ fn level_color(level: log::Level) -> egui::Color32 {
 impl Shell {
     /// Ctrl+Z undoes, Ctrl+Shift+Z redoes.
     fn shortcuts(&self, ctx: &egui::Context) {
-        let (undo, redo) = ctx.input(|i| {
-            let z = i.modifiers.command && i.key_pressed(egui::Key::Z);
-            (z && !i.modifiers.shift, z && i.modifiers.shift)
-        });
-        if undo {
-            drop(self.handle.undo());
+        if self.projects.has_dialog() || ctx.text_edit_focused() {
+            return;
         }
-        if redo {
+        let command = egui::Modifiers::COMMAND;
+        if ctx.input_mut(|i| i.consume_key(command | egui::Modifiers::SHIFT, egui::Key::Z)) {
             drop(self.handle.redo());
+        } else if ctx.input_mut(|i| i.consume_key(command, egui::Key::Z)) {
+            drop(self.handle.undo());
         }
     }
 }
 
 impl eframe::App for Shell {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let view = self.handle.view();
+        if view.epoch() != self.epoch {
+            self.project_changed(root.ctx(), &view);
+        }
+        let epoch = self.epoch;
+        let projects = self.engine.projects.as_ref().map(|p| p.in_epoch(epoch));
         let seen = console::pushed();
         if seen != self.console_seen {
             self.console_seen = seen;
@@ -252,15 +296,16 @@ impl eframe::App for Shell {
         Panel::top("transport")
             .frame(bar)
             .exact_size(36.0)
-            .show(root, |ui| self.transport(ui));
+            .show(root, |ui| {
+                ui.push_id(epoch, |ui| self.transport(ui, &view, projects.as_ref()))
+            });
         Panel::right("side")
             .frame(pane)
             .resizable(true)
             .default_size(240.0)
             .max_size(root.available_width() * 0.32)
-            .show(root, |ui| self.side(ui));
+            .show(root, |ui| ui.push_id(epoch, |ui| self.side(ui, &view)));
         self.tracks.poll_created(&self.handle);
-        let view = self.handle.view();
         let session = &view.session;
         self.tracks.reconcile(session);
         Panel::bottom("mixer")
@@ -269,13 +314,15 @@ impl eframe::App for Shell {
             .min_size(150.0)
             .default_size(180.0)
             .show(root, |ui| {
-                if let Some(id) =
-                    self.mixer
-                        .show(ui, &session.project, self.tracks.track, &self.handle)
-                {
-                    self.tracks.track = Some(id);
-                    self.tracks.reconcile(session);
-                }
+                ui.push_id(epoch, |ui| {
+                    if let Some(id) =
+                        self.mixer
+                            .show(ui, &session.project, self.tracks.track, &self.handle)
+                    {
+                        self.tracks.track = Some(id);
+                        self.tracks.reconcile(session);
+                    }
+                })
             });
         Panel::left("tracks")
             .frame(pane)
@@ -283,88 +330,101 @@ impl eframe::App for Shell {
             .min_size(168.0)
             .default_size(176.0)
             .max_size(root.available_width() * 0.40)
-            .show(root, |ui| self.tracks.show(ui, &view, &self.handle));
+            .show(root, |ui| {
+                ui.push_id(epoch, |ui| self.tracks.show(ui, &view, &self.handle))
+            });
         CentralPanel::default()
             .frame(Frame::NONE.fill(theme::VOID).inner_margin(Margin::same(6)))
             .show(root, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
-                    ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
-                    ui.selectable_value(&mut self.editor, Editor::Automation, "Automation");
-                    ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
-                    ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
-                    ui.selectable_value(&mut self.editor, Editor::Monitor, "MIDI monitor");
-                    ui.selectable_value(&mut self.editor, Editor::MixerRouting, "Mixer routing");
-                    ui.selectable_value(&mut self.editor, Editor::MidiRouting, "MIDI routing");
-                    ui.selectable_value(&mut self.editor, Editor::Devices, "Devices");
-                });
-                if self.editor == Editor::Devices {
-                    ScrollArea::vertical().id_salt("devices").show(ui, |ui| {
-                        self.devices.show(ui, &self.handle);
+                ui.push_id(epoch, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
+                        ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
+                        ui.selectable_value(&mut self.editor, Editor::Automation, "Automation");
+                        ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
+                        ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
+                        ui.selectable_value(&mut self.editor, Editor::Monitor, "MIDI monitor");
+                        ui.selectable_value(
+                            &mut self.editor,
+                            Editor::MixerRouting,
+                            "Mixer routing",
+                        );
+                        ui.selectable_value(&mut self.editor, Editor::MidiRouting, "MIDI routing");
+                        ui.selectable_value(&mut self.editor, Editor::Devices, "Devices");
                     });
-                    return;
-                }
-                if self.editor == Editor::MidiRouting {
-                    ScrollArea::vertical()
-                        .id_salt("midi_routing")
-                        .show(ui, |ui| {
-                            self.midi_routing.show(ui, &session.project, &self.handle);
+                    if self.editor == Editor::Devices {
+                        ScrollArea::vertical().id_salt("devices").show(ui, |ui| {
+                            self.devices.show(ui, &self.handle);
                         });
-                    return;
-                }
-                if self.editor == Editor::MixerRouting {
-                    ScrollArea::vertical()
-                        .id_salt("mixer_routing")
-                        .show(ui, |ui| {
-                            self.mixer_routing.show(
-                                ui,
-                                &session.project,
-                                self.tracks.track,
-                                &self.engine,
-                                &self.handle,
-                            );
-                        });
-                    return;
-                }
-                if self.editor == Editor::Timeline {
-                    self.timeline
-                        .show(ui, &view, self.tracks.clip, &self.handle, &self.engine);
-                    return;
-                }
-                if self.editor == Editor::Monitor {
-                    ScrollArea::vertical()
-                        .id_salt("midi_monitor")
-                        .show(ui, |ui| {
-                            self.monitor.show(ui, &session.project, &self.handle);
-                        });
-                    return;
-                }
-                if self.editor == Editor::Scenes {
-                    self.scenes
-                        .show(ui, &session.project, &session.perf, &self.handle);
-                    return;
-                }
-                if let Some((track, clip)) =
-                    self.tracks.clip.and_then(|id| session.project.clip(id))
-                {
-                    let (playing, tick) = self.handle.clock();
-                    let playhead = view
-                        .active_at(track.id, tick.max(0.0) as u64)
-                        .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
-                        .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32);
-                    if self.editor == Editor::Steps {
-                        self.steps.show(ui, clip, playhead, &self.handle);
-                    } else if self.editor == Editor::Automation {
-                        self.automation
-                            .show(ui, track, clip, playhead, &self.handle);
-                    } else if let Some(cmd) =
-                        self.roll.show(ui, clip, session.project.tempo, playhead)
-                    {
-                        self.handle.user("Edit piano roll", cmd);
+                        return;
                     }
-                } else {
-                    self.tracks.editor(ui, &session.project);
-                }
+                    if self.editor == Editor::MidiRouting {
+                        ScrollArea::vertical()
+                            .id_salt("midi_routing")
+                            .show(ui, |ui| {
+                                self.midi_routing.show(ui, &session.project, &self.handle);
+                            });
+                        return;
+                    }
+                    if self.editor == Editor::MixerRouting {
+                        ScrollArea::vertical()
+                            .id_salt("mixer_routing")
+                            .show(ui, |ui| {
+                                self.mixer_routing.show(
+                                    ui,
+                                    &session.project,
+                                    self.tracks.track,
+                                    &self.engine,
+                                    &self.handle,
+                                );
+                            });
+                        return;
+                    }
+                    if self.editor == Editor::Timeline {
+                        self.timeline
+                            .show(ui, &view, self.tracks.clip, &self.handle, &self.engine);
+                        return;
+                    }
+                    if self.editor == Editor::Monitor {
+                        ScrollArea::vertical()
+                            .id_salt("midi_monitor")
+                            .show(ui, |ui| {
+                                self.monitor.show(ui, &session.project, &self.handle);
+                            });
+                        return;
+                    }
+                    if self.editor == Editor::Scenes {
+                        self.scenes
+                            .show(ui, &session.project, &session.perf, &self.handle);
+                        return;
+                    }
+                    if let Some((track, clip)) =
+                        self.tracks.clip.and_then(|id| session.project.clip(id))
+                    {
+                        let (playing, tick) = self.handle.clock();
+                        let playhead = view
+                            .active_at(track.id, tick.max(0.0) as u64)
+                            .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
+                            .map(|a| {
+                                ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32
+                            });
+                        if self.editor == Editor::Steps {
+                            self.steps.show(ui, clip, playhead, &self.handle);
+                        } else if self.editor == Editor::Automation {
+                            self.automation
+                                .show(ui, track, clip, playhead, &self.handle);
+                        } else if let Some(cmd) =
+                            self.roll.show(ui, clip, session.project.tempo, playhead)
+                        {
+                            self.handle.user("Edit piano roll", cmd);
+                        }
+                    } else {
+                        self.tracks.editor(ui, &session.project);
+                    }
+                })
             });
+        if let Some(projects) = &projects {
+            self.projects.show_dialog(root.ctx(), projects, epoch);
+        }
     }
 }
