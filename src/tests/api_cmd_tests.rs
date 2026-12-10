@@ -7,14 +7,17 @@ use crate::api::guard::Guard;
 use crate::command::Session;
 
 async fn serve() -> std::net::SocketAddr {
-    let (handle, _clock, _thread) = crate::conductor::spawn(Session::default());
+    let (handle, _clock, _thread) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let guard = Guard::for_host("127.0.0.1".parse().unwrap(), None).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, crate::api::build_router(guard, handle))
-            .await
-            .unwrap();
+        axum::serve(
+            listener,
+            crate::api::build_router(guard, handle, Default::default()),
+        )
+        .await
+        .unwrap();
     });
     addr
 }

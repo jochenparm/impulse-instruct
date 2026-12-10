@@ -44,6 +44,10 @@ pub struct Done {
 
 pub type Reply = Sender<Result<Done, Refusal>>;
 
+/// Whether a plugin key names a plugin the registry knows: commands may load
+/// only those.
+pub type Known = Box<dyn Fn(&str) -> bool + Send>;
+
 pub enum Request {
     Tx(Transaction, Option<Reply>),
     /// Reply: the label of the change undone, if any.
@@ -173,10 +177,11 @@ struct Conductor {
     /// Messages the full ring did not take yet, oldest first.
     unsent: VecDeque<ClockMsg>,
     retired: Consumer<Box<PlaybackSnapshot>>,
+    known: Known,
 }
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
-pub fn spawn(session: Session) -> (Handle, ClockPorts, JoinHandle<()>) {
+pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<()>) {
     let (requests_tx, requests) = unbounded();
     let (to_clock, from_conductor) = RingBuffer::new(RING);
     let (retire, retired) = RingBuffer::new(RING);
@@ -199,6 +204,7 @@ pub fn spawn(session: Session) -> (Handle, ClockPorts, JoinHandle<()>) {
         to_clock,
         unsent: VecDeque::new(),
         retired,
+        known,
     };
     conductor.publish();
     conductor.send_snapshot(None);
@@ -304,7 +310,20 @@ impl Conductor {
         let before = self.session.clone();
         let mut session = before.clone();
         session.project.rev = self.last_rev;
-        let outcome = apply_tx(session, &tx, at_tick).map(|applied| {
+        let unknown = tx.cmds.iter().find_map(|cmd| match cmd {
+            Command::SetInstrument {
+                plugin: Some(plugin),
+                ..
+            } if !(self.known)(plugin) => Some(plugin),
+            _ => None,
+        });
+        let outcome = match unknown {
+            Some(plugin) => Err(Refusal::Invalid(format!(
+                "no plugin {plugin}; GET /api/plugins lists the keys"
+            ))),
+            None => apply_tx(session, &tx, at_tick),
+        };
+        let outcome = outcome.map(|applied| {
             let mut session = applied.session;
             if applied.edited {
                 self.last_rev = session.project.rev;

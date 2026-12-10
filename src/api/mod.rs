@@ -1,9 +1,13 @@
 //! The HTTP API: bound to loopback unless `--api-host` says otherwise, and
 //! always behind [`guard`].  Commands go to the conductor like any other
-//! author's (see [`cmd`]).
+//! author's (see [`cmd`]); the plugin engine has its own routes
+//! ([`engine`]).
 
 pub mod cmd;
+pub mod engine;
 pub mod guard;
+
+pub use engine::EngineApi;
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
@@ -22,10 +26,15 @@ async fn get_status() -> Json<Status> {
 }
 
 /// Every route, with the guard in front of all of them.
-pub fn build_router(guard: guard::Guard, handle: crate::conductor::Handle) -> Router {
+pub fn build_router(
+    guard: guard::Guard,
+    handle: crate::conductor::Handle,
+    engine: EngineApi,
+) -> Router {
     Router::new()
         .route("/api/status", get(get_status))
         .merge(cmd::routes())
+        .merge(engine::routes(engine))
         .layer(axum::middleware::from_fn_with_state(guard, guard::guard_mw))
         .with_state(handle)
 }
@@ -35,6 +44,7 @@ pub async fn run_server(
     port: u16,
     guard: guard::Guard,
     handle: crate::conductor::Handle,
+    engine: EngineApi,
 ) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::new(host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -46,6 +56,6 @@ pub async fn run_server(
             ""
         }
     );
-    axum::serve(listener, build_router(guard, handle)).await?;
+    axum::serve(listener, build_router(guard, handle, engine)).await?;
     Ok(())
 }
