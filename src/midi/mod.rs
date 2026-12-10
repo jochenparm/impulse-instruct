@@ -2,6 +2,7 @@
 //! MIDI clock arithmetic.
 
 pub mod alsa_out;
+pub mod device;
 pub mod file;
 pub mod io;
 pub mod smf;
