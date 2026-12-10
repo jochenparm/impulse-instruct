@@ -16,6 +16,7 @@ cargo run -- --mock                  # the Producer never calls a provider (a ke
 cargo run -- device-profile "Name" chart.txt   # a hardware profile from MIDI documentation (billed, no window)
 cargo test live_ -- --ignored        # billed live checks, need a key (one Producer turn: a few cents)
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
+cargo test midi_thru -- --ignored       # routes end to end through the ALSA sequencer
 ./scripts/run-tests.sh --coverage    # HTML coverage report
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
 ```
@@ -46,8 +47,12 @@ Linux only.
 | `src/engine/device.rs` | cpal output at the device's rate; `--audio-device`/`--frames`/`--no-audio` and `settings.json`; the core the callback and helpers share. |
 | `src/clock.rs` | Without an audio device: renders blocks 20 ms ahead of real time for the MIDI output. |
 | `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`); the helper binary (`$KM_HOST`, else beside the app). |
-| `src/midi/alsa_out.rs`, `src/midi/io.rs` | MIDI out per track: one ALSA sequencer client, queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. |
+| `src/midi/seq.rs`, `src/midi/io.rs` | The MIDI thread and its one ALSA sequencer client. Track notes: queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. Routes: an input port subscribed to the routes' sources, virtual ports, the kernel's announcements of ports coming and going; routed MIDI leaves at once. |
+| `src/model/routing.rs`, `src/command/routing.rs` | Routes: `Endpoint` (port by name, or virtual), `Rule { when: Match, then: Vec<Action> }`, `Msg` and its bytes; `AddRoute`/`RemoveRoute`/`SetRoute` (never by agents). |
+| `src/midi/rules.rs`, `src/midi/router.rs` | Pure: `process` runs a message through rules (`Held` keeps what each note-on became, so its note-off follows); `Table::compile` resolves routes against the ports there are, `deliver` and `retire` (ends the notes of a route that moved or stopped). |
+| `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. Not mounted in the window yet. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
@@ -131,6 +136,8 @@ POST /api/cmd                    {"label": "...", "at": "next_bar", "cmds": [ ..
 GET  /api/log?since=<rev>        log entries after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
+GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
+GET  /api/midi/studio            the studio's routes; PUT {"routes": [...]} replaces them (checked whole)
 GET  /api/plugins                plugins on this machine: key, name, format, instrument
 POST /api/plugins/rescan
 GET  /api/engine                 audio device; every plugin: slot, strip, state, late, editor, latency
