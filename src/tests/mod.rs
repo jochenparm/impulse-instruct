@@ -13,6 +13,7 @@ mod chat_wire_tests;
 mod command_tests;
 mod conditional_trigger_tests;
 mod conductor_tests;
+mod control_tests;
 mod digest_tests;
 mod engine_tests;
 mod history_tests;
