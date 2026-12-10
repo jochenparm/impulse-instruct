@@ -1,0 +1,404 @@
+//! The mixer's routing, for the window to mount: the selected track's insert
+//! chain and sends, every bus (its fader, pan, mute and inserts), and the
+//! master (its gain and inserts).  Effects come from the plugins this
+//! machine has.  An insert can be moved, bypassed, removed, opened in its
+//! own window, reloaded after a crash, and its parameters set.  A dragged
+//! slider is heard (or shown) at once and becomes one undoable command when
+//! it is let go; everything else is a command at once.
+
+use egui::{ComboBox, RichText, ScrollArea, Slider, TextEdit, Ui};
+
+use crate::api::EngineApi;
+use crate::command::Command;
+use crate::conductor::Handle;
+use crate::engine::params::Parameters;
+use crate::engine::registry::Entry;
+use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
+use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
+use crate::ui::{theme, widgets};
+
+/// A slider being dragged, committed once when it is let go.
+#[derive(Clone, PartialEq)]
+enum Drag {
+    Send {
+        track: TrackId,
+        bus: BusId,
+        level: f32,
+    },
+    BusGain {
+        bus: BusId,
+        gain: f32,
+    },
+    BusPan {
+        bus: BusId,
+        pan: f32,
+    },
+    MasterGain(f32),
+    /// A parameter is heard while it moves: `before` is where it started.
+    Param {
+        insert: InsertId,
+        id: u32,
+        name: String,
+        before: f64,
+        value: f64,
+    },
+}
+
+/// What every part of the panel reads.
+struct Seen<'a> {
+    plugins: &'a [Entry],
+    status: &'a [StripInfo],
+    supervisor: Option<&'a Supervisor>,
+    handle: &'a Handle,
+}
+
+#[derive(Default)]
+pub struct MixerRouting {
+    /// The insert whose parameters are open.
+    open: Option<InsertId>,
+    /// The name for the next bus.
+    new_bus: String,
+    drag: Option<Drag>,
+}
+
+impl MixerRouting {
+    /// The routing of the `selected` track, then every bus, then the master.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        selected: Option<TrackId>,
+        engine: &EngineApi,
+        handle: &Handle,
+    ) {
+        let plugins = engine.registry.list();
+        let status = engine
+            .supervisor
+            .as_ref()
+            .map(Supervisor::status)
+            .unwrap_or_default();
+        let seen = Seen {
+            plugins: &plugins,
+            status: &status,
+            supervisor: engine.supervisor.as_ref(),
+            handle,
+        };
+        if let Some(track) = selected.and_then(|id| project.track(id)) {
+            widgets::section_header(ui, "INSERTS");
+            self.chain(
+                ui,
+                &seen,
+                StripRef::Track { track: track.id },
+                &track.inserts,
+            );
+            widgets::section_header(ui, "SENDS");
+            self.sends(ui, project, track, handle);
+        }
+        widgets::section_header(ui, "BUSES");
+        for bus in &project.buses {
+            ui.push_id(("bus", bus.id), |ui| self.bus(ui, &seen, bus));
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            let name = TextEdit::singleline(&mut self.new_bus)
+                .hint_text("Bus name")
+                .desired_width(110.0);
+            ui.add(name);
+            if ui.small_button("+ Bus").clicked() {
+                let name = match self.new_bus.trim() {
+                    "" => format!("Bus {}", project.buses.len() + 1),
+                    typed => typed.to_string(),
+                };
+                handle.user("Add bus", Command::AddBus { name });
+                self.new_bus.clear();
+            }
+        });
+        widgets::section_header(ui, "MASTER");
+        let mut gain = match self.drag {
+            Some(Drag::MasterGain(gain)) => gain,
+            _ => project.master.gain,
+        };
+        let fader = Slider::new(&mut gain, 0.0..=2.0).text("Gain");
+        if ui.add(fader).changed() {
+            self.drag = Some(Drag::MasterGain(gain));
+        }
+        self.chain(ui, &seen, StripRef::Master, &project.master.inserts);
+        self.finish_drag(ui, handle);
+    }
+
+    /// A strip's inserts, and a menu of effects to add.
+    fn chain(&mut self, ui: &mut Ui, seen: &Seen<'_>, strip: StripRef, inserts: &[Insert]) {
+        for (at, insert) in inserts.iter().enumerate() {
+            ui.push_id(("insert", insert.id), |ui| {
+                self.insert(ui, seen, at, inserts.len(), insert);
+            });
+        }
+        if inserts.len() >= MAX_INSERTS {
+            return;
+        }
+        ComboBox::from_id_salt(("add_insert", strip))
+            .width(ui.available_width().min(200.0))
+            .selected_text("+ Effect")
+            .show_ui(ui, |ui| {
+                for e in seen.plugins.iter().filter(|e| !e.desc.is_instrument) {
+                    if ui.selectable_label(false, &e.desc.name).clicked() {
+                        let plugin = e.key.clone();
+                        let add = Command::AddInsert {
+                            strip,
+                            plugin,
+                            at: None,
+                        };
+                        seen.handle.user("Add insert", add);
+                    }
+                }
+            });
+    }
+
+    fn insert(&mut self, ui: &mut Ui, seen: &Seen<'_>, at: usize, len: usize, insert: &Insert) {
+        let handle = seen.handle;
+        let entry = seen.plugins.iter().find(|e| e.key == insert.plugin);
+        let name = entry.map_or(insert.plugin.as_str(), |e| e.desc.name.as_str());
+        let slot = SlotKey::Insert { insert: insert.id };
+        let info = seen.status.iter().find(|i| i.slot == slot);
+        let running = info.is_some_and(|i| i.state == SlotState::Running);
+        let open = self.open == Some(insert.id);
+        let id = insert.id;
+        ui.horizontal(|ui| {
+            widgets::led(ui, running && !insert.bypass);
+            if ui.selectable_label(open, name).clicked() {
+                self.open = (!open).then_some(id);
+            }
+            if at > 0 && ui.small_button("Up").clicked() {
+                let to = (at - 1) as u32;
+                handle.user("Move insert", Command::MoveInsert { insert: id, to });
+            }
+            if at + 1 < len && ui.small_button("Down").clicked() {
+                let to = (at + 1) as u32;
+                handle.user("Move insert", Command::MoveInsert { insert: id, to });
+            }
+            if ui.selectable_label(insert.bypass, "Bypass").clicked() {
+                let bypass = !insert.bypass;
+                handle.user(
+                    "Bypass insert",
+                    Command::BypassInsert { insert: id, bypass },
+                );
+            }
+            if ui.small_button("Remove").clicked() {
+                handle.user("Remove insert", Command::RemoveInsert { insert: id });
+            }
+        });
+        let (Some(supervisor), Some(info)) = (seen.supervisor, info) else {
+            let why = match seen.supervisor {
+                Some(_) => "Loading…",
+                None => "Audio offline",
+            };
+            ui.label(RichText::new(why).color(theme::SMOKE));
+            return;
+        };
+        match info.state {
+            SlotState::Loading => {
+                ui.label(RichText::new("Loading…").color(theme::SMOKE));
+            }
+            SlotState::Crashed | SlotState::Failed => {
+                ui.horizontal(|ui| {
+                    let why = info.message.as_deref().unwrap_or("unavailable");
+                    ui.label(RichText::new(why).color(theme::CHALK));
+                    if ui.small_button("Reload").clicked() {
+                        let supervisor = supervisor.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = supervisor.slot_reload(slot) {
+                                log::warn!("insert: {e}");
+                            }
+                        });
+                    }
+                });
+            }
+            SlotState::Running => {
+                ui.horizontal(|ui| {
+                    if info.latency > 0 {
+                        ui.small(format!("{} fr latency", info.latency));
+                    }
+                    if info.late {
+                        ui.label("Late");
+                    }
+                    if entry.is_some_and(|e| e.desc.has_editor) {
+                        let show = !info.editor;
+                        let label = if show { "Open editor" } else { "Close editor" };
+                        if ui.small_button(label).clicked() {
+                            let supervisor = supervisor.clone();
+                            std::thread::spawn(move || {
+                                if let Err(e) = supervisor.slot_editor(slot, show) {
+                                    log::warn!("editor: {e}");
+                                }
+                            });
+                        }
+                    }
+                });
+                if open && let Some(bank) = handle.shared().insert_controls(id) {
+                    self.params(ui, id, &bank);
+                }
+            }
+        }
+    }
+
+    /// An open insert's parameters, in plugin units.
+    fn params(&mut self, ui: &mut Ui, insert: InsertId, bank: &Parameters) {
+        if bank.info.is_empty() {
+            ui.label(RichText::new("No parameters.").color(theme::SMOKE));
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt(("insert_params", insert))
+            .max_height(160.0)
+            .show(ui, |ui| {
+                for (i, p) in bank.info.iter().enumerate() {
+                    let held = match &self.drag {
+                        Some(Drag::Param {
+                            insert: on,
+                            id,
+                            before,
+                            value,
+                            ..
+                        }) if *on == insert && *id == p.id => Some((*before, *value)),
+                        _ => None,
+                    };
+                    let before = held.map_or_else(|| bank.value(i), |(before, _)| before);
+                    let mut value = held.map_or_else(|| bank.value(i), |(_, value)| value);
+                    let mut slider = Slider::new(&mut value, p.min..=p.max).text(&p.name);
+                    if p.steps > 0 {
+                        slider = slider.step_by((p.max - p.min) / f64::from(p.steps));
+                    }
+                    if !p.unit.is_empty() {
+                        slider = slider.suffix(format!(" {}", p.unit));
+                    }
+                    if ui.add(slider).changed() && bank.preview(p.id, value) {
+                        self.drag = Some(Drag::Param {
+                            insert,
+                            id: p.id,
+                            name: p.name.clone(),
+                            before,
+                            value,
+                        });
+                    }
+                }
+            });
+    }
+
+    /// The selected track's send to every bus, after its fader.
+    fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Track, handle: &Handle) {
+        if project.buses.is_empty() {
+            ui.label(RichText::new("No buses.").color(theme::SMOKE));
+            return;
+        }
+        for bus in &project.buses {
+            ui.push_id(("send", bus.id), |ui| {
+                ui.horizontal(|ui| {
+                    let send = track.sends.iter().find(|s| s.bus == bus.id);
+                    let mut on = send.is_some();
+                    if ui.checkbox(&mut on, &bus.name).changed() {
+                        let label = if on { "Add send" } else { "Remove send" };
+                        let level = on.then_some(1.0);
+                        let (track, bus) = (track.id, bus.id);
+                        handle.user(label, Command::SetSend { track, bus, level });
+                    }
+                    let Some(send) = send else {
+                        return;
+                    };
+                    let mut level = match self.drag {
+                        Some(Drag::Send {
+                            track: t,
+                            bus: b,
+                            level,
+                        }) if t == track.id && b == bus.id => level,
+                        _ => send.level,
+                    };
+                    let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
+                    if ui.add(fader).changed() {
+                        self.drag = Some(Drag::Send {
+                            track: track.id,
+                            bus: bus.id,
+                            level,
+                        });
+                    }
+                    ui.label(format!("{:.0}%", level * 100.0));
+                });
+            });
+        }
+    }
+
+    /// A bus: its fader, pan and mute, and its inserts.
+    fn bus(&mut self, ui: &mut Ui, seen: &Seen<'_>, bus: &Bus) {
+        let handle = seen.handle;
+        let id = bus.id;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&bus.name).color(theme::HAZE));
+            let mute = bus.mix.mute;
+            if ui.selectable_label(mute, "Mute").clicked() {
+                let cmd = Command::SetBusMix {
+                    bus: id,
+                    gain: None,
+                    pan: None,
+                    mute: Some(!mute),
+                };
+                handle.user("Mute bus", cmd);
+            }
+            if ui.small_button("Remove").clicked() {
+                handle.user("Remove bus", Command::RemoveBus { bus: id });
+            }
+        });
+        let (mut gain, mut pan) = (bus.mix.gain, bus.mix.pan);
+        match self.drag {
+            Some(Drag::BusGain { bus, gain: g }) if bus == id => gain = g,
+            Some(Drag::BusPan { bus, pan: p }) if bus == id => pan = p,
+            _ => {}
+        }
+        if ui
+            .add(Slider::new(&mut gain, 0.0..=2.0).text("Gain"))
+            .changed()
+        {
+            self.drag = Some(Drag::BusGain { bus: id, gain });
+        }
+        if widgets::pan_slider(ui, &mut pan, 104.0) {
+            self.drag = Some(Drag::BusPan { bus: id, pan });
+        }
+        self.chain(ui, seen, StripRef::Bus { bus: id }, &bus.inserts);
+    }
+
+    /// Commit a slider once it is let go.
+    fn finish_drag(&mut self, ui: &Ui, handle: &Handle) {
+        if ui.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        let mix = |bus, gain, pan| Command::SetBusMix {
+            bus,
+            gain,
+            pan,
+            mute: None,
+        };
+        match drag {
+            Drag::Send { track, bus, level } => {
+                let level = Some(level);
+                handle.user("Set send", Command::SetSend { track, bus, level });
+            }
+            Drag::BusGain { bus, gain } => handle.user("Set bus gain", mix(bus, Some(gain), None)),
+            Drag::BusPan { bus, pan } => handle.user("Set bus pan", mix(bus, None, Some(pan))),
+            Drag::MasterGain(gain) => {
+                handle.user("Set master gain", Command::SetMasterGain { gain })
+            }
+            Drag::Param {
+                insert,
+                id,
+                name,
+                before,
+                value,
+            } if before != value => {
+                let cmd = Command::SetInsertParam { insert, id, value };
+                handle.user_edit(&format!("Set {name}"), cmd, Some(before));
+            }
+            Drag::Param { .. } => {}
+        }
+    }
+}
