@@ -444,7 +444,7 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
 
     use crate::engine::params::Parameters;
     use crate::midi::io::MidiRequest;
-    use crate::model::{ParamTarget, TrackId};
+    use crate::model::{ParamTarget, TrackId, routing::Msg};
     let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let shared = handle.shared().clone();
     let setup = Transaction {
@@ -479,7 +479,11 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
     seq.set_client_name(c"km learn test").unwrap();
     let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
     let knobs = seq
-        .create_simple_port(c"knobs", PortCap::READ | PortCap::SUBS_READ, kind)
+        .create_simple_port(
+            c"knobs",
+            PortCap::READ | PortCap::SUBS_READ | PortCap::WRITE | PortCap::SUBS_WRITE,
+            kind,
+        )
         .unwrap();
     let (_events, from_clock) = rtrb::RingBuffer::new(16);
     crate::midi::io::spawn(from_clock, handle.clone());
@@ -503,10 +507,65 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         insert: None,
         id: 7,
     };
-    shared
-        .midi(MidiRequest::Learn(Some((TrackId(0), target))))
+    let port = Endpoint::Port {
+        name: "km learn test:knobs".into(),
+    };
+    let learn = |epoch| {
+        shared
+            .midi(MidiRequest::Learn {
+                epoch,
+                target: Some((TrackId(0), target)),
+            })
+            .unwrap();
+    };
+    let turn_in_queue = |controller| {
+        shared
+            .midi(MidiRequest::Arrive {
+                from: port.clone(),
+                msgs: vec![Msg::Control {
+                    channel: 1,
+                    controller,
+                    value: 64,
+                }],
+                at: None,
+            })
+            .unwrap();
+    };
+    // A note delivered back to our port acknowledges all earlier MIDI requests.
+    let drain = || {
+        shared
+            .midi(MidiRequest::Send {
+                to: port.clone(),
+                msgs: vec![Msg::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 100,
+                }],
+            })
+            .unwrap();
+        assert_eq!(next_note(&seq), (0, 60, 100));
+    };
+
+    let first = handle.view();
+    learn(first.epoch());
+    drain();
+    handle
+        .open(first.session.clone(), Vec::new(), Author::Api, "Open B")
+        .recv_timeout(Duration::from_secs(2))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+
+    turn_in_queue(71); // A's armed learner must not bind B.
+    learn(first.epoch()); // A's delayed request must not arm B.
+    turn_in_queue(72);
+    learn(handle.view().epoch());
+    learn(first.epoch()); // Nor may it replace B's current learner.
+    drain();
+    assert_eq!(
+        handle.redo().recv_timeout(Duration::from_secs(2)).unwrap(),
+        None
+    );
+    assert!(handle.view().session.project.bindings.is_empty());
+
     turn(64);
     let until = Instant::now() + Duration::from_secs(2);
     while handle.view().session.project.bindings.is_empty() {
@@ -514,12 +573,7 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let binding = handle.view().session.project.bindings[0].clone();
-    assert_eq!(
-        binding.from,
-        Endpoint::Port {
-            name: "km learn test:knobs".into()
-        }
-    );
+    assert_eq!(binding.from, port);
     assert_eq!(binding.when.channels, Some(vec![1]));
     assert_eq!(binding.target, target);
 
@@ -532,4 +586,101 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         assert!(Instant::now() < until, "the knob rides nothing");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
+    use crate::conductor::Anchor;
+    use crate::midi::io::MidiRequest;
+    use crate::model::{TrackId, routing::Msg};
+
+    let _alone = alone();
+    let (handle, mut clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared();
+    let keys = Endpoint::Virtual {
+        name: "km project A keys".into(),
+    };
+    let track = TrackId(0);
+    let route = Command::AddRoute {
+        from: keys.clone(),
+        to: Endpoint::Track { track },
+        rules: None,
+    };
+    let apply = |cmds| {
+        handle
+            .submit(Transaction {
+                author: Author::User,
+                label: "setup".into(),
+                at: At::Now,
+                cmds,
+            })
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+    };
+    apply(vec![
+        Command::AddTrack {
+            name: "A".into(),
+            role: None,
+        },
+        route.clone(),
+        Command::Record { track: Some(track) },
+        Command::Play,
+    ]);
+    let mut other = handle.view().session.clone();
+    std::sync::Arc::make_mut(&mut other.project.tracks[0]).name = "B".into();
+    other.project.routes.clear();
+    shared.clock.set_anchor(Anchor {
+        at: Instant::now(),
+        tick: 0.0,
+        rate: 1_920.0,
+    });
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(shared, "A's recording route", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+    shared
+        .midi(MidiRequest::Arrive {
+            from: keys,
+            msgs: vec![Msg::NoteOn {
+                channel: 0,
+                key: 67,
+                velocity: 93,
+            }],
+            at: None,
+        })
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    while clock.live.pop().is_err() {
+        assert!(Instant::now() < until, "A's note never reached the track");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    handle
+        .open(other, Vec::new(), Author::Api, "Open B")
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // Observe two successive MIDI-worker updates after Open, then drain any
+    // transaction it sent to the conductor. The note is still held in A.
+    wait_for(shared, "B's empty routing table", |s| s.routes.is_empty());
+    apply(vec![route]);
+    wait_for(shared, "B's new route", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+    assert_eq!(
+        handle.redo().recv_timeout(Duration::from_secs(2)).unwrap(),
+        None
+    );
+
+    let view = handle.view();
+    let b = view.session.project.track(track).unwrap();
+    assert_eq!(b.name, "B");
+    assert!(
+        b.clips.is_empty(),
+        "A's recorded take entered B: {:?}",
+        b.clips
+    );
 }

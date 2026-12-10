@@ -20,7 +20,7 @@ use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
 use crate::command::{At, Author, Command, Transaction};
-use crate::conductor::{ClockSource, Handle, Shared};
+use crate::conductor::{ClockSource, Handle, Shared, View};
 use crate::model::ParamTarget;
 use crate::model::routing::{Binding, Endpoint, Kind, Match, Msg, Range, Route};
 use crate::model::{Project, TrackId};
@@ -203,7 +203,10 @@ pub enum MidiRequest {
     Panic,
     /// Bind the next controller (or pressure, or bend) to arrive to this
     /// parameter of the track's instrument or insert; `None` stops waiting.
-    Learn(Option<(TrackId, ParamTarget)>),
+    Learn {
+        epoch: u64,
+        target: Option<(TrackId, ParamTarget)>,
+    },
 }
 
 /// A binding as the MIDI thread rides it.
@@ -234,8 +237,9 @@ struct Routing {
     /// The project's bindings, resolved, and the parameter waiting for one.
     riding: Vec<Riding>,
     bindings: Vec<Binding>,
-    learning: Option<(TrackId, ParamTarget)>,
+    learning: Option<(u64, TrackId, ParamTarget)>,
     /// What is being recorded, and where the song was last heard.
+    epoch: u64,
     take: Option<Take>,
     take_end: f64,
     takes: u32,
@@ -260,6 +264,7 @@ impl Routing {
     fn new(taps: Producer<Tap>, handle: Handle) -> Routing {
         let shared = handle.shared().clone();
         Routing {
+            epoch: handle.view().epoch(),
             clock_in: None,
             clock_out: None,
             follower: Follower::default(),
@@ -589,9 +594,11 @@ impl Routing {
                 }
             }
             MidiRequest::Panic => self.panic(client, sounding),
-            MidiRequest::Learn(target) => {
-                self.learning = target;
-                self.subscribe(client);
+            MidiRequest::Learn { epoch, target } => {
+                if handle.view().epoch() == epoch {
+                    self.learning = target.map(|(track, param)| (epoch, track, param));
+                    self.subscribe(client);
+                }
             }
         }
     }
@@ -663,7 +670,7 @@ impl Routing {
     /// What arrived rides the parameters bound to it; while learning, the
     /// first controller binds.
     fn ride(&mut self, origin: &End, msg: Msg) {
-        if let Some((track, target)) = self.learning
+        if let Some((epoch, track, target)) = self.learning
             && let Some(when) = learned(&msg)
             && let Some(from) = self.endpoint(origin)
         {
@@ -682,7 +689,7 @@ impl Routing {
                 at: At::Now,
                 cmds: vec![bind],
             };
-            drop(self.handle.submit(tx));
+            drop(self.handle.submit_in(epoch, tx));
             return;
         }
         let Some(amount) = msg.amount() else {
@@ -743,8 +750,9 @@ impl Routing {
 
     /// Start a take when the song plays with a track armed, and turn it
     /// into a clip when the song stops or the arming changes.
-    fn follow_recording(&mut self, handle: &Handle, armed: Option<TrackId>, playing: bool) {
-        let recording = armed.filter(|_| playing);
+    fn follow_recording(&mut self, view: &View) {
+        let playing = view.session.perf.playing;
+        let recording = view.session.perf.record.filter(|_| playing);
         if let Some(anchor) = self.shared.clock.anchor().filter(|_| playing) {
             self.take_end = anchor.tick_at(Instant::now());
         }
@@ -753,7 +761,7 @@ impl Routing {
         }
         if let Some(take) = self.take.take() {
             let track = take.track;
-            let bar = handle.view().session.project.tempo.bar_ticks();
+            let bar = view.session.project.tempo.bar_ticks();
             if let Some((bars, notes)) = take.finish(self.take_end, bar) {
                 self.takes += 1;
                 let add = Command::AddClip {
@@ -769,7 +777,7 @@ impl Routing {
                     at: At::Now,
                     cmds: vec![add],
                 };
-                drop(handle.submit(tx));
+                drop(self.handle.submit_in(self.epoch, tx));
             }
         }
         self.take = recording.map(Take::new);
@@ -920,8 +928,19 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             };
             loop {
                 output.out.wait(Duration::from_millis(1));
-                let perf = &handle.view().session.perf;
-                routing.follow_recording(&handle, perf.record, perf.playing);
+                let view = handle.view();
+                if routing.epoch != view.epoch() {
+                    // Track IDs can be reused. Opening a project cannot finish the old take in it.
+                    routing.epoch = view.epoch();
+                    routing.take = None;
+                    routing.takes = 0;
+                    routing.take_end = 0.0;
+                    routing.learning = routing
+                        .learning
+                        .filter(|(epoch, _, _)| *epoch == routing.epoch);
+                    routing.rescan = true;
+                }
+                routing.follow_recording(&view);
                 while let Some(input) = output.out.read() {
                     match input {
                         Input::Changed => routing.rescan = true,
@@ -946,7 +965,6 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     output.ports.clear();
                     output.scanned = None;
                 }
-                let view = handle.view();
                 routing.update(&output.out, &handle, &view.session.project, output.origin);
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
                     routing.request(&output.out, &handle, request, &mut output.sounding);
