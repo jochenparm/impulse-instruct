@@ -20,8 +20,9 @@ IMPULSE_LIVE_MODEL=openai:gpt-6-luna cargo test live_ -- --ignored   # billed li
 
 API keys come from the environment or a `.env` file in the working directory
 (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`; see `.env.example`). This is a cloud-only
-fork of Tok/impulse-instruct: there is no local-model path, and `origin` is the
-upstream repository — never push there.
+fork of Tok/impulse-instruct with no local-model path. It never merges back: do not
+push to, or open pull requests against, the original repository. `main` is protected;
+changes land through a pull request on this repository.
 
 Windows equivalents (`.bat` files mirror every `.sh` script):
 ```
