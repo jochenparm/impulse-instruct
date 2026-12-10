@@ -89,8 +89,8 @@ fn model_short_strips_the_provider_and_keeps_dots() {
 
 #[test]
 fn old_config_file_inherits_default_providers_and_models() {
-    let cfg = parse_config(Some(r#"{ "startup_prompts": ["only this"] }"#));
-    assert_eq!(cfg.startup_prompts, vec!["only this".to_string()]);
+    let cfg = parse_config(Some(r#"{ "tts_voices": ["only this"] }"#));
+    assert_eq!(cfg.tts_voices, vec!["only this".to_string()]);
     assert!(!cfg.providers.is_empty());
     assert!(!cfg.models.is_empty());
     assert!(cfg.token_budget > 0);

@@ -1,7 +1,7 @@
 // ─── tests/api_guard_tests.rs ─────────────────────────────────────────────────
 // Who may talk to the HTTP API (src/api/guard.rs): loopback Host / Origin
-// forms, the Bearer token for exposed binds, and one end-to-end check that
-// the guard really sits in front of every route, the WebSocket included.
+// forms, the Bearer token for exposed binds, and end-to-end checks that the
+// guard sits in front of every route.
 
 use crate::api::guard::{
     Guard, bearer_matches, check_request, is_loopback_host, is_loopback_origin, parse_api_host,
@@ -83,7 +83,7 @@ fn api_host_parses_addresses_and_localhost() {
 fn exposing_the_api_requires_a_token() {
     let lan: IpAddr = "0.0.0.0".parse().unwrap();
     let err = Guard::for_host(lan, None).err().expect("must refuse");
-    assert!(err.contains("IMPULSE_API_TOKEN"), "{err}");
+    assert!(err.contains("KAPELLMEISTER_API_TOKEN"), "{err}");
     let guard = Guard::for_host(lan, Some("s3cret".into())).unwrap();
     assert!(!guard.loopback_bind);
     assert_eq!(guard.token.as_deref(), Some("s3cret"));
@@ -181,22 +181,11 @@ fn exposed_bind_needs_the_token_and_still_refuses_foreign_origins() {
 
 // ─── wiring: the guard sits in front of every route ───────────────────────────
 
-fn api() -> crate::api::ApiState {
-    let (llm_tx, _llm_rx) = crossbeam_channel::unbounded();
-    let (api_log_tx, _log_rx) = crossbeam_channel::unbounded();
-    crate::api::ApiState {
-        app_state: std::sync::Arc::new(parking_lot::RwLock::new(crate::state::AppState::default())),
-        llm_tx,
-        api_log_tx,
-        params_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    }
-}
-
 async fn serve(guard: Guard) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, crate::api::build_router(api(), guard))
+        axum::serve(listener, crate::api::build_router(guard))
             .await
             .unwrap();
     });
@@ -219,35 +208,20 @@ async fn status(addr: std::net::SocketAddr, method: &str, path: &str, headers: &
 }
 
 #[tokio::test]
-async fn guard_fronts_http_blind_post_and_websocket_routes() {
+async fn guard_fronts_every_route_and_method() {
     let addr = serve(local()).await;
     let host = format!("Host: 127.0.0.1:{}\r\n", addr.port());
     let evil = format!("{host}Origin: https://evil.example\r\n");
 
-    assert_eq!(status(addr, "GET", "/api/state", &host).await, 200);
-    assert_eq!(status(addr, "GET", "/api/state", &evil).await, 403);
-    // A body-less POST needs no CORS preflight in a browser: it must be refused here.
-    assert_eq!(
-        status(addr, "POST", "/api/sequencer/stop", &evil).await,
-        403
-    );
-    assert_eq!(
-        status(addr, "POST", "/api/sequencer/stop", &host).await,
-        200
-    );
-    // The WebSocket handshake is not covered by CORS at all.
-    let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
-    assert_eq!(
-        status(addr, "GET", "/api/ws/state", &format!("{evil}{ws}")).await,
-        403
-    );
-    assert_eq!(
-        status(addr, "GET", "/api/ws/state", &format!("{host}{ws}")).await,
-        101
-    );
+    assert_eq!(status(addr, "GET", "/api/status", &host).await, 200);
+    assert_eq!(status(addr, "GET", "/api/status", &evil).await, 403);
+    // A body-less POST needs no CORS preflight in a browser: the guard must
+    // refuse it before routing does.
+    assert_eq!(status(addr, "POST", "/api/status", &evil).await, 403);
+    assert_eq!(status(addr, "POST", "/api/status", &host).await, 405);
     // DNS rebinding.
     assert_eq!(
-        status(addr, "GET", "/api/state", "Host: evil.example\r\n").await,
+        status(addr, "GET", "/api/status", "Host: evil.example\r\n").await,
         403
     );
 }
@@ -260,12 +234,12 @@ async fn exposed_server_enforces_the_bearer_token() {
     };
     let addr = serve(guard).await;
     let host = format!("Host: 192.168.1.10:{}\r\n", addr.port());
-    assert_eq!(status(addr, "GET", "/api/state", &host).await, 401);
+    assert_eq!(status(addr, "GET", "/api/status", &host).await, 401);
     assert_eq!(
         status(
             addr,
             "GET",
-            "/api/state",
+            "/api/status",
             &format!("{host}Authorization: Bearer nope\r\n")
         )
         .await,
@@ -275,7 +249,7 @@ async fn exposed_server_enforces_the_bearer_token() {
         status(
             addr,
             "GET",
-            "/api/state",
+            "/api/status",
             &format!("{host}Authorization: Bearer s3cret\r\n")
         )
         .await,

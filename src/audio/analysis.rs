@@ -3,7 +3,7 @@
 // Called from the UI thread when the user clicks "Listen"; never inside the
 // audio callback. Allocation is fine here.
 
-use crate::audio::dsp::db_to_lin;
+use crate::audio::db_to_lin;
 use std::f32::consts::PI;
 
 // ─── Result struct ────────────────────────────────────────────────────────────
@@ -173,72 +173,6 @@ pub fn format_snapshot(a: &AudioAnalysis) -> String {
     )
 }
 
-/// Musical pattern observations from sequencer/mix state.
-/// Returns short warnings that inform the user and nudge agents.
-pub fn pattern_alerts(state: &crate::state::AppState) -> Vec<String> {
-    let mut out = Vec::new();
-    let seq = &state.sequencer;
-    let steps = seq.steps;
-
-    // Bass density
-    let bass_active = seq
-        .bass_pattern
-        .iter()
-        .take(steps)
-        .filter(|s| s.active)
-        .count();
-    let density = if steps > 0 {
-        bass_active as f32 / steps as f32
-    } else {
-        0.0
-    };
-    if bass_active > 0 && density > 0.8 {
-        out.push("bass very dense".into());
-    } else if seq.running && bass_active == 0 {
-        out.push("no bass notes".into());
-    } else if bass_active > 0 && bass_active <= 2 && steps >= 16 {
-        out.push("bass sparse".into());
-    }
-
-    // Monotone bass
-    if bass_active >= 4 {
-        let notes: Vec<u8> = seq
-            .bass_pattern
-            .iter()
-            .take(steps)
-            .filter(|s| s.active)
-            .map(|s| s.note)
-            .collect();
-        if notes.iter().all(|n| *n == notes[0]) {
-            out.push("bass monotone".into());
-        }
-    }
-
-    // Kick check
-    if let Some(kick_pat) = seq.drum_patterns.get(&crate::state::DrumVoice::Kick808) {
-        let kick_active = kick_pat.iter().take(steps).filter(|s| s.active).count();
-        if seq.running && kick_active == 0 {
-            out.push("no kick".into());
-        }
-    }
-
-    // FX extremes
-    if state.fx.reverb_mix > 0.5 {
-        out.push(format!("reverb high ({:.0}%)", state.fx.reverb_mix * 100.0));
-    }
-    if state.fx.delay_feedback > 0.6 {
-        out.push(format!(
-            "delay fb high ({:.0}%)",
-            state.fx.delay_feedback * 100.0
-        ));
-    }
-    if state.fx.distortion_mix > 0.5 && state.fx.distortion_drive > 0.5 {
-        out.push("heavy distortion".into());
-    }
-
-    out
-}
-
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// One-pole IIR low-pass filter applied to `samples`. Returns a new Vec.
@@ -295,7 +229,7 @@ fn to_db(linear: f32) -> f32 {
     if linear <= 1e-9 {
         return -96.0;
     }
-    crate::audio::dsp::lin_to_db(linear).max(-96.0)
+    crate::audio::lin_to_db(linear).max(-96.0)
 }
 
 // ─── Stereo correlation ──────────────────────────────────────────────────────
@@ -472,7 +406,7 @@ pub fn chroma_from_spectrum(mags: &[f32], bin_hz: f32) -> [f32; 12] {
         // fractional MIDI so a 440 Hz peak landing in an off-centre
         // FFT bin (1024-FFT @ 48 kHz has only ~46 Hz resolution)
         // doesn't round into a neighbouring pitch class on its own.
-        let midi = crate::audio::dsp::hz_to_midi(f);
+        let midi = crate::audio::hz_to_midi(f);
         let lo = midi.floor();
         let frac = midi - lo;
         let pc_lo = (lo as i32).rem_euclid(12) as usize;

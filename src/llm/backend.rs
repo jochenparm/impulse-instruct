@@ -356,29 +356,31 @@ impl HttpBackend {
     }
 }
 
-impl crate::llm::pipeline::PipelineBackend for HttpBackend {
-    fn infer_lane_json(
+impl HttpBackend {
+    /// One call that must answer with a JSON object matching `schema`.
+    /// Garbled replies are repaired where possible; provider errors latch.
+    pub fn infer_json(
         &mut self,
         system: &str,
         user: &str,
         schema: &Value,
-    ) -> anyhow::Result<Value> {
+    ) -> Result<Value, BackendError> {
         if let Some(err) = &self.fatal {
-            return Err(err.clone().into());
+            return Err(err.clone());
         }
         if self
             .budget_left
             .is_some_and(|left| self.usage.total() >= left)
         {
             self.fatal = Some(BackendError::BudgetExhausted);
-            return Err(BackendError::BudgetExhausted.into());
+            return Err(BackendError::BudgetExhausted);
         }
         let body = build_body(self.kind, &self.model, system, user, schema, &self.extra);
         let mut result = self.post(&body);
         if let Err(err) = &result
             && let Some(ms) = retry_delay_ms(err)
         {
-            log::warn!("LLM: {err} — retrying once in {ms} ms");
+            log::warn!("LLM: {err} - retrying once in {ms} ms");
             std::thread::sleep(Duration::from_millis(ms));
             result = self.post(&body);
         }
@@ -390,6 +392,6 @@ impl crate::llm::pipeline::PipelineBackend for HttpBackend {
         let (_thinking, json_text) = split_thinking(&text);
         repair_json(json_text.trim())
             .filter(Value::is_object)
-            .ok_or_else(|| BackendError::NonJson(json_text.chars().take(160).collect()).into())
+            .ok_or_else(|| BackendError::NonJson(json_text.chars().take(160).collect()))
     }
 }

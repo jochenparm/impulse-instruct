@@ -1,8 +1,6 @@
 # Tarpaulin coverage configuration.
-# Excludes hardware-dependent I/O layers that cannot run in CI.
-# Only the testable pure-function core is measured:
-#   state transitions, sequencer, DSP math, LLM prompt building,
-#   music API, audio analysis, rack compilation.
+# Excludes I/O layers that cannot run in CI (window, HTTP server, network
+# calls); the pure-function core is what is measured.
 #
 # Note: tarpaulin glob uses * (no ** support), so subdirectories need
 # explicit patterns per level.
@@ -11,16 +9,12 @@
 exclude-files = [
     "src/main.rs",
     "src/banner.rs",
-    "src/bin/*",
+    "src/console.rs",
     "src/ui/*",
-    "src/ui/panels/*",
     "src/ui/widgets/*",
-    "src/audio/mod.rs",
-    "src/midi/*",
-    "src/osc/*",
-    "src/export.rs",
-    "src/api/*",
+    "src/api/mod.rs",
     "src/llm/tts.rs",
+    "crates/*",
 ]
 timeout = "120s"
 out = ["Xml"]

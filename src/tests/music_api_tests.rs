@@ -1,28 +1,9 @@
-// ─── tests/music_api_tests.rs ─────────────────────────────────────────────────
-// Extensive unit tests for src/music_api/mod.rs — every public function,
-// all enum variants, integration with apply_music_api, and edge cases.
+// ─── tests/music_api_tests.rs ────────────────────────────────────────────────
+// Chords, root names, diatonic chords and run directions.
 
-use crate::music_api::{
-    ChordQuality, RunDirection, amen_pattern, apply_music_api, chord, chord_pcs, parse_root,
-    random_diatonic_chord, scale_run,
+use crate::music::{
+    ChordQuality, RunDirection, Scale, chord, chord_pcs, parse_root, random_diatonic_chord,
 };
-use crate::state::{AppState, DrumVoice, Scale};
-
-// Inline copies of the canonical Amen patterns (mirrors private constants in music_api)
-const AMEN_KICK_BASE: [bool; 16] = [
-    true, false, false, false, false, false, true, false, false, false, false, false, false, false,
-    false, false,
-];
-const AMEN_SNARE_BASE: [bool; 16] = [
-    false, false, false, false, true, false, false, false, false, false, false, false, true, false,
-    false, false,
-];
-const AMEN_HIHAT_BASE: [bool; 16] = [
-    true, false, true, false, true, false, true, false, true, false, true, false, true, false,
-    true, false,
-];
-
-// ─── parse_root ───────────────────────────────────────────────────────────────
 
 #[test]
 fn parse_root_naturals() {
@@ -79,8 +60,6 @@ fn parse_root_all_twelve_pitch_classes_covered() {
     }
 }
 
-// ─── ChordQuality::from_str ───────────────────────────────────────────────────
-
 #[test]
 fn chord_quality_all_canonical_names() {
     let cases = [
@@ -126,8 +105,6 @@ fn chord_quality_unknown_returns_none() {
     assert!(ChordQuality::from_str("xyz").is_none());
     assert!(ChordQuality::from_str("").is_none());
 }
-
-// ─── chord() intervals ────────────────────────────────────────────────────────
 
 #[test]
 fn chord_major_intervals() {
@@ -222,8 +199,6 @@ fn chord_all_notes_in_valid_midi_range() {
     }
 }
 
-// ─── chord_pcs ────────────────────────────────────────────────────────────────
-
 #[test]
 fn chord_pcs_c_major() {
     let root = parse_root("C").unwrap();
@@ -240,8 +215,6 @@ fn chord_pcs_all_in_range_0_to_11() {
         assert!(pc < 12, "pitch class {pc} out of range");
     }
 }
-
-// ─── random_diatonic_chord ────────────────────────────────────────────────────
 
 #[test]
 fn random_diatonic_chord_root_in_natural_minor() {
@@ -276,106 +249,6 @@ fn random_diatonic_chord_different_seeds_may_differ() {
     assert!(!all_same, "all 20 seeds produced the same chord root");
 }
 
-// ─── amen_pattern ─────────────────────────────────────────────────────────────
-
-#[test]
-fn amen_heat_zero_canonical_kick() {
-    let (kick, _, _) = amen_pattern(0.0, 0);
-    for (i, &base) in AMEN_KICK_BASE.iter().enumerate() {
-        assert_eq!(kick[i].active, base, "kick[{i}] at heat=0");
-    }
-}
-
-#[test]
-fn amen_heat_zero_canonical_snare() {
-    let (_, snare, _) = amen_pattern(0.0, 0);
-    for (i, &base) in AMEN_SNARE_BASE.iter().enumerate() {
-        assert_eq!(snare[i].active, base, "snare[{i}] at heat=0");
-    }
-}
-
-#[test]
-fn amen_heat_zero_canonical_hihat() {
-    let (_, _, hihat) = amen_pattern(0.0, 0);
-    for (i, &base) in AMEN_HIHAT_BASE.iter().enumerate() {
-        assert_eq!(hihat[i].active, base, "hihat[{i}] at heat=0");
-    }
-}
-
-fn get_kick(state: &AppState) -> &[crate::state::Step] {
-    state
-        .sequencer
-        .drum_patterns
-        .get(&DrumVoice::Kick808)
-        .map_or(&[], |v| v.as_slice())
-}
-fn get_snare(state: &AppState) -> &[crate::state::Step] {
-    state
-        .sequencer
-        .drum_patterns
-        .get(&DrumVoice::Snare808)
-        .map_or(&[], |v| v.as_slice())
-}
-
-#[test]
-fn amen_always_returns_16_steps() {
-    for heat in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-        let (k, s, h) = amen_pattern(heat, 0);
-        assert_eq!(k.len(), 16);
-        assert_eq!(s.len(), 16);
-        assert_eq!(h.len(), 16);
-    }
-}
-
-#[test]
-fn amen_deterministic_at_max_heat() {
-    let (k1, s1, h1) = amen_pattern(1.0, 7777);
-    let (k2, s2, h2) = amen_pattern(1.0, 7777);
-    for i in 0..16 {
-        assert_eq!(k1[i].active, k2[i].active, "kick[{i}]");
-        assert_eq!(s1[i].active, s2[i].active, "snare[{i}]");
-        assert_eq!(h1[i].active, h2[i].active, "hihat[{i}]");
-    }
-}
-
-#[test]
-fn amen_heat_clamped_above_one() {
-    // heat=2.0 should behave same as heat=1.0 (clamped)
-    let (k1, _, _) = amen_pattern(1.0, 42);
-    let (k2, _, _) = amen_pattern(2.0, 42);
-    for i in 0..16 {
-        assert_eq!(k1[i].active, k2[i].active, "step {i}");
-    }
-}
-
-#[test]
-fn amen_active_steps_have_nonzero_velocity() {
-    let (kick, snare, hihat) = amen_pattern(0.5, 12345);
-    for steps in [&kick[..], &snare[..], &hihat[..]] {
-        for step in steps {
-            if step.active {
-                assert!(step.velocity > 0.0, "active step has zero velocity");
-            }
-        }
-    }
-}
-
-#[test]
-fn amen_velocity_in_valid_range() {
-    let (kick, _, _) = amen_pattern(0.9, 99);
-    for step in &kick {
-        if step.active {
-            assert!(
-                step.velocity >= 0.0 && step.velocity <= 1.0,
-                "velocity {} out of range",
-                step.velocity
-            );
-        }
-    }
-}
-
-// ─── RunDirection::from_str ───────────────────────────────────────────────────
-
 #[test]
 fn run_direction_all_variants() {
     assert_eq!(RunDirection::from_str("up"), RunDirection::Up);
@@ -400,237 +273,33 @@ fn run_direction_unknown_defaults_to_up() {
     assert_eq!(RunDirection::from_str("sideways"), RunDirection::Up);
 }
 
-// ─── scale_run ────────────────────────────────────────────────────────────────
-
 #[test]
-fn scale_run_always_16_steps() {
-    for scale in [
-        Scale::Major,
-        Scale::NaturalMinor,
-        Scale::Pentatonic,
-        Scale::Chromatic,
-    ] {
-        for dir in [
-            RunDirection::Up,
-            RunDirection::Down,
-            RunDirection::UpDown,
-            RunDirection::Random,
-        ] {
-            let steps = scale_run(48, scale, dir, 0);
-            assert_eq!(steps.len(), 16, "{scale:?} {dir:?}");
-        }
-    }
+fn scale_run_up_climbs_the_scale_to_the_octave() {
+    let run = crate::music::scale_run(57, Scale::NaturalMinor, RunDirection::Up, 0);
+    assert_eq!(run, [57, 59, 60, 62, 64, 65, 67, 69]);
 }
 
 #[test]
-fn scale_run_all_steps_active() {
-    // scale_run always marks all 16 steps active (pattern repeats)
-    let steps = scale_run(48, Scale::Major, RunDirection::Up, 0);
-    assert!(steps.iter().all(|s| s.active));
+fn scale_run_down_is_up_reversed() {
+    let up = crate::music::scale_run(48, Scale::Dorian, RunDirection::Up, 0);
+    let down = crate::music::scale_run(48, Scale::Dorian, RunDirection::Down, 0);
+    assert_eq!(down, up.into_iter().rev().collect::<Vec<_>>());
 }
 
 #[test]
-fn scale_run_notes_in_scale_up() {
-    // Major scale from C3 (48): C=0,D=2,E=4,F=5,G=7,A=9,B=11,C=0
-    let steps = scale_run(48, Scale::Major, RunDirection::Up, 0);
-    let major_pcs = [0u8, 2, 4, 5, 7, 9, 11];
-    for (i, step) in steps.iter().enumerate() {
-        assert!(
-            major_pcs.contains(&step.note),
-            "step {i} note {} not in C major",
-            step.note
-        );
-    }
+fn scale_run_up_down_does_not_repeat_the_peak() {
+    let run = crate::music::scale_run(60, Scale::Pentatonic, RunDirection::UpDown, 0);
+    assert_eq!(run, [60, 63, 65, 67, 70, 67, 65, 63, 60]);
 }
 
 #[test]
-fn scale_run_down_reverses_up() {
-    let up = scale_run(48, Scale::Major, RunDirection::Up, 0);
-    let down = scale_run(48, Scale::Major, RunDirection::Down, 0);
-    // Both should use notes from the major scale (same note set)
-    let up_notes: std::collections::HashSet<u8> = up.iter().map(|s| s.note).collect();
-    let down_notes: std::collections::HashSet<u8> = down.iter().map(|s| s.note).collect();
-    assert_eq!(up_notes, down_notes, "up and down should use same note set");
-    // The sequences should not be identical (different ordering)
-    let sequences_identical = up.iter().zip(down.iter()).all(|(a, b)| a.note == b.note);
-    assert!(
-        !sequences_identical,
-        "up and down should produce different orderings"
-    );
-}
-
-#[test]
-fn scale_run_random_is_deterministic() {
-    let a = scale_run(48, Scale::NaturalMinor, RunDirection::Random, 42);
-    let b = scale_run(48, Scale::NaturalMinor, RunDirection::Random, 42);
-    for i in 0..16 {
-        assert_eq!(a[i].note, b[i].note, "step {i}");
-    }
-}
-
-#[test]
-fn scale_run_random_different_seeds_differ() {
-    let a = scale_run(48, Scale::NaturalMinor, RunDirection::Random, 1);
-    let b = scale_run(48, Scale::NaturalMinor, RunDirection::Random, 9999);
-    let identical = (0..16).all(|i| a[i].note == b[i].note);
-    assert!(
-        !identical,
-        "different seeds should produce different orderings"
-    );
-}
-
-#[test]
-fn scale_run_updown_returns_correct_length() {
-    // UpDown creates notes + rev(notes[1..]) which may be >16 or <16; output truncates/repeats to 16
-    let steps = scale_run(48, Scale::Major, RunDirection::UpDown, 0);
-    assert_eq!(steps.len(), 16);
-}
-
-#[test]
-fn scale_run_pentatonic_notes_in_scale() {
-    // Minor pentatonic: 0,3,5,7,10 (+ octave = 0)
-    let steps = scale_run(48, Scale::Pentatonic, RunDirection::Up, 0);
-    let penta_pcs = [0u8, 3, 5, 7, 10];
-    for (i, step) in steps.iter().enumerate() {
-        assert!(
-            penta_pcs.contains(&step.note),
-            "step {i} note {} not in minor pentatonic",
-            step.note
-        );
-    }
-}
-
-#[test]
-fn scale_run_all_active() {
-    // scale_run always marks every step active
-    let steps = scale_run(48, Scale::Major, RunDirection::Up, 0);
-    assert!(
-        steps.iter().all(|s| s.active),
-        "every step should be active"
-    );
-}
-
-// ─── apply_music_api integration ─────────────────────────────────────────────
-
-fn json_obj(s: &str) -> serde_json::Map<String, serde_json::Value> {
-    serde_json::from_str::<serde_json::Value>(s)
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .clone()
-}
-
-#[test]
-fn apply_music_api_chord_writes_bass_steps() {
-    let state = AppState::default();
-    let api = json_obj(r#"{ "chord": { "root": "E", "quality": "minor" } }"#);
-    let out = apply_music_api(state, &api);
-    // E minor = [52,55,59] → pcs [4,7,11]; written at positions 0,4,8,12
-    assert!(out.sequencer.bass_pattern[0].active);
-    assert!(out.sequencer.bass_pattern[4].active);
-    assert!(out.sequencer.bass_pattern[8].active);
-    // Step 0 note should be E (pc=4)
-    assert_eq!(out.sequencer.bass_pattern[0].note, 52 % 12); // 4
-}
-
-#[test]
-fn apply_music_api_chord_sets_accent() {
-    let state = AppState::default();
-    let api = json_obj(r#"{ "chord": { "root": "C", "quality": "major" } }"#);
-    let out = apply_music_api(state, &api);
-    assert!(
-        out.sequencer.bass_pattern[0].accent > 0.0,
-        "chord step should have accent"
-    );
-}
-
-#[test]
-fn apply_music_api_amen_writes_kick_pattern() {
-    let state = AppState::default();
-    let api = json_obj(r#"{ "amen_pattern": { "heat": 0.0, "seed": 0 } }"#);
-    let out = apply_music_api(state, &api);
-    // heat=0 → canonical pattern; kick step 0 should be active
-    let kick = get_kick(&out);
-    assert!(kick[0].active, "kick step 0 should be active");
-    // snare step 4 should be active (canonical amen snare)
-    let snare = get_snare(&out);
-    assert!(snare[4].active, "snare step 4 should be active");
-}
-
-#[test]
-fn apply_music_api_amen_pattern_length() {
-    let state = AppState::default();
-    let original_len = get_kick(&state).len();
-    let api = json_obj(r#"{ "amen_pattern": { "heat": 0.5 } }"#);
-    let out = apply_music_api(state, &api);
-    assert_eq!(get_kick(&out).len(), original_len);
-}
-
-#[test]
-fn apply_music_api_scale_run_writes_bass_pattern() {
-    let state = AppState::default();
-    let api =
-        json_obj(r#"{ "scale_run": { "root": "A", "scale": "NaturalMinor", "direction": "up" } }"#);
-    let out = apply_music_api(state, &api);
-    // All 16 steps should be active after a scale run
-    assert!(out.sequencer.bass_pattern[..16].iter().all(|s| s.active));
-}
-
-#[test]
-fn apply_music_api_all_commands_together() {
-    let state = AppState::default();
-    let api = json_obj(
-        r#"{
-        "seed": 42,
-        "chord": { "root": "C", "quality": "major" },
-        "amen_pattern": { "heat": 0.0, "seed": 0 },
-        "scale_run": { "root": "C", "scale": "Major", "direction": "up" }
-    }"#,
-    );
-    // scale_run runs last and overwrites the chord writes to bass_pattern —
-    // just verify it doesn't panic and state is valid
-    let out = apply_music_api(state, &api);
-    assert!(out.sequencer.bass_pattern[0].active); // scale_run
-    assert!(get_kick(&out)[0].active); // amen
-}
-
-#[test]
-fn apply_music_api_unknown_root_is_skipped() {
-    let state = AppState::default();
-    let original_note = state.sequencer.bass_pattern[0].note;
-    let api = json_obj(r#"{ "chord": { "root": "X", "quality": "major" } }"#);
-    let out = apply_music_api(state, &api);
-    // Unknown root → skip; bass pattern unchanged
-    assert_eq!(out.sequencer.bass_pattern[0].note, original_note);
-}
-
-#[test]
-fn apply_music_api_unknown_quality_defaults_to_minor() {
-    let state = AppState::default();
-    let api = json_obj(r#"{ "chord": { "root": "C", "quality": "garbage" } }"#);
-    let out = apply_music_api(state, &api);
-    // Should default to minor and still write
-    assert!(out.sequencer.bass_pattern[0].active);
-}
-
-#[test]
-fn apply_music_api_empty_object_is_noop() {
-    let state = AppState::default();
-    let api = json_obj("{}");
-    let out = apply_music_api(state.clone(), &api);
-    // No panic; state unchanged (note: AppState must implement PartialEq or we check a field)
+fn scale_run_random_is_a_seeded_permutation() {
+    let a = crate::music::scale_run(60, Scale::Major, RunDirection::Random, 7);
     assert_eq!(
-        out.sequencer.bass_pattern[0].active,
-        state.sequencer.bass_pattern[0].active
+        a,
+        crate::music::scale_run(60, Scale::Major, RunDirection::Random, 7)
     );
-}
-
-#[test]
-fn apply_music_api_scale_run_unknown_scale_defaults_to_natural_minor() {
-    let state = AppState::default();
-    let api =
-        json_obj(r#"{ "scale_run": { "root": "A", "scale": "UnknownScale", "direction": "up" } }"#);
-    // Should not panic; falls back to NaturalMinor
-    let out = apply_music_api(state, &api);
-    assert!(out.sequencer.bass_pattern[0].active);
+    let mut sorted = a.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [60, 62, 64, 65, 67, 69, 71]);
 }

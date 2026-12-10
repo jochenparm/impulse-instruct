@@ -1,21 +1,16 @@
 // ─── llm/tts.rs ───────────────────────────────────────────────────────────────
 // Speech through OpenAI's Realtime API (WebSocket): connect, send one line of
-// text, collect the audio the model speaks, push it to the audio ring buffer.
-//
-//   speak_tts() — spawns a worker; FX (reverb, bitcrush, …) are applied
-//                 downstream by the DSP via the Tts rack voice route.
+// text, collect the audio the model speaks.
 //
 // The classic one-shot speech endpoint's models are being retired, so this
 // uses the session API even though it only ever sends a single line.
 // shortcut: one connection per line; keep a session open if latency matters.
 
-use crate::audio::TtsSink;
-use crate::state::TtsModuleState;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Realtime `audio/pcm` output: 16-bit little-endian mono at this rate.
-const REALTIME_RATE: u32 = 24_000;
+pub const REALTIME_RATE: u32 = 24_000;
 /// Refuse to buffer more than ~3 minutes of speech for one line.
 const MAX_PCM_BYTES: usize = 8 * 1024 * 1024;
 
@@ -133,12 +128,7 @@ pub fn parse_speech_event(event: &Value) -> SpeechEvent {
 
 /// PCM16 little-endian frames → mono f32 at `target_sr` (channels averaged,
 /// linear-interpolation resample).  A trailing partial frame is ignored.
-pub(crate) fn pcm16_to_mono_f32(
-    pcm: &[u8],
-    channels: u16,
-    src_rate: u32,
-    target_sr: u32,
-) -> Vec<f32> {
+pub fn pcm16_to_mono_f32(pcm: &[u8], channels: u16, src_rate: u32, target_sr: u32) -> Vec<f32> {
     let frame_bytes = channels.max(1) as usize * 2;
     let mono: Vec<f32> = pcm
         .chunks_exact(frame_bytes)
@@ -147,7 +137,7 @@ pub(crate) fn pcm16_to_mono_f32(
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|s| crate::audio::audio_load::i16_pcm_to_f32(i16::from_le_bytes(*s)))
+                .map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.0)
                 .sum();
             sum / channels.max(1) as f32
         })
@@ -185,7 +175,7 @@ pub fn same_words(a: &str, b: &str) -> bool {
 }
 
 /// One spoken line as it came back from the model.
-pub(crate) struct Spoken {
+pub struct Spoken {
     /// PCM16 little-endian mono at `REALTIME_RATE`.
     pub pcm: Vec<u8>,
     /// Tokens billed for the response.
@@ -195,7 +185,7 @@ pub(crate) struct Spoken {
 }
 
 /// Speak `text` once over a fresh Realtime connection.
-pub(crate) fn realtime_speak(
+pub fn realtime_speak(
     url: &str,
     key: &str,
     voice: &str,
@@ -264,146 +254,4 @@ pub(crate) fn realtime_speak(
         tokens,
         transcript,
     })
-}
-
-/// Speak `text` through the module's voice, pushing the rendered samples to
-/// the audio ring buffer.  A module without a configured voice stays silent:
-/// speech is opt-in per module.  Failures are logged, never fatal.
-pub fn speak_tts(text: &str, tts: &TtsModuleState, tts_tx: &TtsSink) {
-    let clean = sanitize_tts_text(text);
-    if clean.is_empty() {
-        return;
-    }
-    let cfg = crate::config::get();
-    let Some(voice) = crate::state::tts_types::tts_voice(&cfg.tts_voices, &tts.voice_ref) else {
-        log::info!(
-            "TTS: module {} has no voice selected — pick one in its panel to hear: {clean}",
-            tts.id
-        );
-        return;
-    };
-    let Some((provider, model)) = crate::config::provider_for(cfg, &cfg.tts_model) else {
-        log::warn!(
-            "TTS: tts_model '{}' in config.json is not <provider>:<model>",
-            cfg.tts_model
-        );
-        return;
-    };
-    let Some(key) = crate::secrets::get(&provider.key_env) else {
-        log::warn!("TTS: {} is not set (environment or .env)", provider.key_env);
-        return;
-    };
-    if crate::state::jam_tools::budget_exhausted(
-        crate::llm::backend::session_tokens(),
-        cfg.token_budget,
-    ) {
-        log::warn!("TTS: session token budget reached — not speaking");
-        return;
-    }
-    let url = realtime_url(&provider.base_url, model);
-    let voice = voice.to_string();
-
-    // Spawn a blocking thread so we don't block the LLM inference loop.
-    let sink = tts_tx.clone();
-    let mic = tts.clone();
-    let root_note = 0u8; // caller can extend later
-    let scale = crate::state::Scale::default();
-    std::thread::spawn(move || {
-        static SPEECH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let Ok(_guard) = SPEECH.try_lock() else {
-            log::debug!("TTS: skipped overlapping speech request");
-            return;
-        };
-        let Spoken {
-            pcm,
-            tokens,
-            transcript,
-        } = match realtime_speak(&url, &key, &voice, &cfg.tts_instructions, &clean) {
-            Ok(spoken) => spoken,
-            Err(e) => {
-                log::warn!("TTS: {e}");
-                return;
-            }
-        };
-        crate::llm::backend::add_session_tokens(tokens);
-        let target_sr = sink.target_sr;
-        let mut samples = pcm16_to_mono_f32(&pcm, 1, REALTIME_RATE, target_sr);
-        if samples.is_empty() {
-            log::warn!("TTS: the model returned no audio");
-            return;
-        }
-        if mic.pitch_snap
-            && let Some(hz) = detect_pitch_hz(&samples, target_sr as f32)
-        {
-            let detected_midi = crate::audio::dsp::hz_to_midi(hz).round() as u8;
-            let snapped_midi = crate::state::snap_to_scale(detected_midi, root_note, scale);
-            samples = resample_pitch_shift(&samples, snapped_midi as f32 - detected_midi as f32);
-        }
-        if mic.pitch_st.abs() > 0.01 {
-            samples = resample_pitch_shift(&samples, mic.pitch_st.clamp(-12.0, 12.0));
-        }
-        samples = super::tts_effects::process_mic(&samples, target_sr, mic.mic_drive, mic.room_mix);
-        let mut tx = sink.tx.lock();
-        let pushed = samples.iter().filter(|s| tx.push(**s).is_ok()).count();
-        log::info!(
-            "TTS: '{voice}' said \"{transcript}\" ({pushed}/{} samples queued, {tokens} tokens)",
-            samples.len()
-        );
-    });
-}
-
-/// Detect the dominant fundamental frequency (Hz) of `samples` at `sample_rate` Hz.
-fn detect_pitch_hz(samples: &[f32], sample_rate: f32) -> Option<f32> {
-    const WINDOW: usize = 4096;
-    if samples.len() < WINDOW {
-        return None;
-    }
-    let start = (samples.len() / 4).min(samples.len() - WINDOW);
-    let w = &samples[start..start + WINDOW];
-
-    let zero: f32 = w.iter().map(|s| s * s).sum();
-    if zero < 1e-6 {
-        return None;
-    }
-
-    let min_lag = (sample_rate / 500.0) as usize;
-    let max_lag = (sample_rate / 50.0) as usize;
-
-    let mut best_lag = 0usize;
-    let mut best_corr = 0.0_f32;
-
-    for lag in min_lag..=max_lag.min(WINDOW / 2) {
-        let corr: f32 = w[..WINDOW - lag]
-            .iter()
-            .zip(&w[lag..])
-            .map(|(a, b)| a * b)
-            .sum::<f32>()
-            / zero;
-        if corr > best_corr {
-            best_corr = corr;
-            best_lag = lag;
-        }
-    }
-
-    if best_corr < 0.25 || best_lag == 0 {
-        return None;
-    }
-
-    Some(sample_rate / best_lag as f32)
-}
-
-/// Resample `samples` to shift pitch by `semitones` using linear interpolation.
-pub(crate) fn resample_pitch_shift(samples: &[f32], semitones: f32) -> Vec<f32> {
-    let ratio = 2.0_f32.powf(semitones / 12.0);
-    let new_len = (samples.len() as f32 / ratio) as usize;
-    let mut out = Vec::with_capacity(new_len);
-    for i in 0..new_len {
-        let src = i as f32 * ratio;
-        let idx = src as usize;
-        let frac = src - idx as f32;
-        let a = samples.get(idx).copied().unwrap_or(0.0);
-        let b = samples.get(idx + 1).copied().unwrap_or(0.0);
-        out.push(a + (b - a) * frac);
-    }
-    out
 }

@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 mod scale_tests {
-    use crate::state::{Scale, note_in_scale, scale_degree, scale_notes, snap_to_scale};
+    use crate::music::{Scale, note_in_scale, scale_degree, scale_notes, snap_to_scale};
 
     #[test]
     fn note_in_c_minor() {

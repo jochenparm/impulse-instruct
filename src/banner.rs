@@ -24,8 +24,8 @@ pub fn print_banner() {
     if !terminal_is_utf8() {
         // ASCII-safe fallback for non-UTF-8 terminals
         println!();
-        println!("  IMPULSE INSTRUCT");
-        println!("  a synthesizer with LLM agents living inside of it | Rust | cloud models");
+        println!("  KAPELLMEISTER");
+        println!("  an AI-first MIDI sequencer and plugin host | Rust | cloud models");
         println!("  (set LANG=en_US.UTF-8 for the full graphical banner)");
         println!();
         return;
@@ -36,11 +36,9 @@ pub fn print_banner() {
     // within the 72-char keyboard width (2-space indent + 70 key cells).
     println!();
     println!(
-        "{SUBGRAY}  ▁▂▄▅▇██▇▅▄▂▁▁▂▄▅▇█{GRAY} I M P U L S E • I N S T R U C T {SUBGRAY}█▇▅▄▂▁▁▂▄▅▇██▇▅▄▂▁{RESET}"
+        "{SUBGRAY}  ▄▂▁▁▂▄▅▇██▇▅▄▂▁▁▂▄▅▇█{GRAY} K A P E L L M E I S T E R {SUBGRAY}█▇▅▄▂▁▁▂▄▅▇██▇▅▄▂▁▁▂▄{RESET}"
     );
-    println!(
-        "{SUBGRAY}   a synthesizer with LLM agents living inside of it · Rust · cloud models{RESET}"
-    );
+    println!("{SUBGRAY}   an AI-first MIDI sequencer and plugin host · Rust · cloud models{RESET}");
 
     // ── Huth-colored keyboard (2 octaves, 7 rows) ────────────────────────────
     //

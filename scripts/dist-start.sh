@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Impulse Instruct launcher
-# Place this next to impulse-instruct-linux-x86_64 and run it instead of the
+# Kapellmeister launcher
+# Place this next to the kapellmeister binary and run it instead of the
 # binary directly. It opens a terminal window so log output is visible, which
-# is especially useful for diagnosing startup errors (missing API key, no
-# audio device, etc.).
+# is especially useful for diagnosing startup errors.
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-# Run from the bundle dir so config.json, .env and session.json resolve next
-# to the binary (start.bat does `cd /d "%~dp0"`).
+# Run from the bundle dir so config.json and .env resolve next to the binary.
 cd "$DIR"
-BIN="$DIR/impulse-instruct-linux-x86_64"
+BIN="$DIR/kapellmeister"
 
 if [ ! -x "$BIN" ]; then
     echo "ERROR: Cannot find $BIN" >&2
-    echo "Place start.sh next to impulse-instruct-linux-x86_64 and try again." >&2
+    echo "Place start.sh next to kapellmeister and try again." >&2
     exit 1
 fi
 
@@ -37,7 +35,6 @@ elif command -v xterm &>/dev/null; then
 elif command -v x-terminal-emulator &>/dev/null; then
     exec x-terminal-emulator -e bash -c "$CMD"
 else
-    # No terminal found — run directly.
-    # Errors will be written to impulse-instruct-error.log next to the binary.
+    # No terminal found — run directly; startup errors show in a dialog.
     exec "$BIN" "$@"
 fi

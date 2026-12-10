@@ -46,10 +46,6 @@ pub struct ModelCfg {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
-    /// Prompts sent automatically on startup once the LLM is ready.
-    /// A random one is picked each launch.
-    #[serde(default)]
-    pub startup_prompts: Vec<String>,
     #[serde(default)]
     pub providers: Vec<ProviderCfg>,
     /// Offered models, in order of preference (first usable one is the default).
@@ -61,7 +57,7 @@ pub struct Config {
     /// Speech model, `<provider>:<model>` on a provider with a Realtime endpoint.
     #[serde(default)]
     pub tts_model: String,
-    /// Voices a TTS module may pick.  A module speaks only once it names one.
+    /// Voices speech may use.
     #[serde(default)]
     pub tts_voices: Vec<String>,
     /// Session instructions for the speech model (how to read a line).
@@ -86,11 +82,11 @@ pub fn parse_config(file_json: Option<&str>) -> Config {
                 merged[key] = value;
             }
         }
-        Some(_) => log::warn!("config.json is not a JSON object — using embedded defaults"),
+        Some(_) => log::warn!("config.json is not a JSON object - using embedded defaults"),
         None => {}
     }
     serde_json::from_value(merged).unwrap_or_else(|e| {
-        log::warn!("config.json parse error: {e} — using embedded defaults");
+        log::warn!("config.json parse error: {e} - using embedded defaults");
         serde_json::from_value(defaults).expect("embedded config.json is valid")
     })
 }
@@ -143,18 +139,4 @@ pub fn model_short(id: &str) -> &str {
 /// Usable model ids for the pickers and the API (reads env / `.env`).
 pub fn selectable_models() -> Vec<String> {
     usable_models(get(), |key| crate::secrets::get(key).is_some())
-}
-
-/// Pick a random startup prompt, or return `None` if the list is empty.
-pub fn random_startup_prompt() -> Option<&'static str> {
-    let prompts = &get().startup_prompts;
-    if prompts.is_empty() {
-        return None;
-    }
-    // Simple LCG seeded from current time — avoids pulling in `rand`.
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(0);
-    Some(prompts[seed % prompts.len()].as_str())
 }
