@@ -23,7 +23,7 @@ use crate::command::{Author, Session};
 use crate::conductor::{self, View};
 use crate::engine::supervisor::Seed;
 use crate::model::Project;
-use file::{Content, EXTENSION, decode, encode, kept, slots, valid_name};
+use file::{Content, EXTENSION, Of, decode, encode_of, kept, slots, valid_name};
 
 /// Where the named projects are, inside the data folder.
 const PROJECTS: &str = "projects";
@@ -35,6 +35,8 @@ const DISCARDED: &str = "discarded.kmproj";
 const UNREADABLE: &str = "autosave.unreadable.kmproj";
 /// Held by the one instance the autosave belongs to.
 const LOCK: &str = "autosave.lock";
+/// Held, in the projects folder, by whichever instance writes a project.
+const WRITERS: &str = ".writing.lock";
 /// How often the autosave is written while the project changes.
 const EVERY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(1);
@@ -91,14 +93,38 @@ struct Inner {
 #[derive(Default)]
 struct State {
     name: Option<String>,
-    /// What the project's own file holds; `None` without a file, or when
-    /// an autosave came back that held more than its file.
+    /// What the project is compared with for unsaved changes: its file's
+    /// project, or an empty one for a new project.  `None` when there is
+    /// nothing it was saved as (an import, or a recovered session whose
+    /// file is gone): then it counts as unsaved.
     saved: Option<Arc<Project>>,
+    /// A fingerprint of the named file's bytes as this instance last read
+    /// or wrote them, so that a save does not write over what another
+    /// instance saved there since.
+    file: Option<u64>,
     autosaved: Option<Autosaved>,
     /// Whether the project differs from `saved`, as judged at a revision.
     judged: Option<(u64, bool)>,
     /// Write the autosave at the next tick, whatever the clock says.
     due: bool,
+}
+
+impl State {
+    /// An empty project that was never saved: unchanged while it is empty.
+    fn new_project() -> State {
+        State {
+            saved: Some(Arc::default()),
+            ..State::default()
+        }
+    }
+}
+
+/// A fingerprint of a file's bytes.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
 }
 
 /// What the autosave holds, and the revision it was taken at.
@@ -141,7 +167,7 @@ impl Handle {
                 engine: OnceLock::new(),
                 op: Mutex::new(()),
                 busy: AtomicBool::new(false),
-                state: Mutex::new(State::default()),
+                state: Mutex::new(State::new_project()),
                 lock,
             }),
             None,
@@ -220,7 +246,7 @@ impl Handle {
         let _op = self.op()?;
         let name = self.state().name.clone();
         let name = name.ok_or("this project has no name yet: save it under one")?;
-        self.save_locked(&name, true)
+        self.save_locked(&name, false)
     }
 
     /// Save the project as `name` from now on.  Another project of that
@@ -232,9 +258,28 @@ impl Handle {
     }
 
     fn save_locked(&self, name: &str, replace: bool) -> Result<String, String> {
-        let own = self.state().name.as_deref() == Some(name);
+        let (own, file) = {
+            let state = self.state();
+            (state.name.as_deref() == Some(name), state.file)
+        };
+        let path = self.path(name);
         let (rev, content) = self.snapshot()?;
-        self.write(&self.path(name), &content, None, false, replace || own)
+        // Every instance writes the projects folder one save at a time, so
+        // that the check below and the write go together.
+        let _writers = self.writers()?;
+        // Another instance may have saved this project since it was read
+        // here: a save of its own name keeps that unless told to replace.
+        if own && !replace {
+            let now = std::fs::read(&path).ok().map(|bytes| fingerprint(&bytes));
+            if now.is_some() && now != file {
+                return Err(format!(
+                    "\"{name}\" was saved elsewhere since it was opened here: save it under \
+                     another name, or replace it"
+                ));
+            }
+        }
+        let written = self
+            .write(&path, &content, Of::default(), replace || own)
             .map_err(|e| match e.kind() {
                 ErrorKind::AlreadyExists => format!("there is a project named \"{name}\" already"),
                 _ => format!("\"{name}\" was not saved: {e}"),
@@ -243,6 +288,7 @@ impl Handle {
             let mut state = self.state();
             state.name = Some(name.into());
             state.saved = Some(Arc::new(content.project.clone()));
+            state.file = Some(fingerprint(&written));
             state.judged = None;
         }
         log::info!("projects: saved \"{name}\"");
@@ -268,19 +314,31 @@ impl Handle {
             .content;
         let saved = Some(Arc::new(content.project.clone()));
         let label = format!("Open \"{name}\"");
-        self.replace(content, Some(name.into()), saved, discard, author, &label)
+        let file = Some(fingerprint(&bytes));
+        self.replace(
+            content,
+            Some(name.into()),
+            saved,
+            file,
+            discard,
+            author,
+            &label,
+        )
     }
 
     /// Start an empty project in place of the session.
     pub fn new_project(&self, discard: bool, author: Author) -> Result<u64, String> {
         let _op = self.op()?;
+        let empty = Some(Arc::default());
+        let label = "New project";
         self.replace(
             Content::default(),
             None,
+            empty,
             None,
             discard,
             author,
-            "New project",
+            label,
         )
     }
 
@@ -289,7 +347,8 @@ impl Handle {
     pub fn export(&self, path: &Path, replace: bool) -> Result<(), String> {
         let _op = self.op()?;
         let (_, content) = self.snapshot()?;
-        self.write(path, &content, None, false, replace)
+        self.write(path, &content, Of::default(), replace)
+            .map(|_| ())
             .map_err(|e| format!("{} was not written: {e}", path.display()))
     }
 
@@ -304,7 +363,26 @@ impl Handle {
             .content;
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         let label = format!("Import {file}");
-        self.replace(content, None, None, discard, Author::User, &label)
+        // Saved nowhere yet: it counts as unsaved until it is.
+        self.replace(content, None, None, None, discard, Author::User, &label)
+    }
+
+    /// Write the autosave of `session` with plugin `states` the caller
+    /// already holds: the supervisor's, before it starts a plugin, so that
+    /// a plugin that brings the app down loses nothing.  Skipped while an
+    /// operation is under way: it may be waiting for the supervisor, and it
+    /// writes the autosave itself.
+    pub fn checkpoint(&self, session: &Session, states: Vec<Seed>) {
+        if self.0.lock.is_none() {
+            return;
+        }
+        let Ok(_one_at_a_time) = self.0.op.try_lock() else {
+            return;
+        };
+        let content = Content::of(&session.project, &session.perf, states);
+        if let Err(why) = self.write_autosave(session.project.rev, content) {
+            log::warn!("projects: no autosave before a plugin starts: {why}");
+        }
     }
 
     /// Write the autosave if it would differ from the last one.  `true`
@@ -336,6 +414,21 @@ impl Handle {
         })
     }
 
+    /// The projects folder's write lock, which every instance takes.
+    fn writers(&self) -> Result<std::fs::File, String> {
+        let dir = self.0.home.join(PROJECTS);
+        let failed = |e: std::io::Error| format!("{} cannot be locked: {e}", dir.display());
+        std::fs::create_dir_all(&dir).map_err(failed)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(WRITERS))
+            .map_err(failed)?;
+        file.lock().map_err(failed)?;
+        Ok(file)
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         let file = format!("{name}.{EXTENSION}");
         self.0.home.join(PROJECTS).join(file)
@@ -356,7 +449,7 @@ impl Handle {
         };
         let dirty = match &state.saved {
             Some(saved) => **saved != now,
-            None => now != Project::default(),
+            None => true,
         };
         state.judged = Some((project.rev, dirty));
         dirty
@@ -385,27 +478,30 @@ impl Handle {
         Err(format!("the plugins' states could not be read: {why}"))
     }
 
+    /// Write `content` to `path`; the bytes written.
     fn write(
         &self,
         path: &Path,
         content: &Content,
-        name: Option<&str>,
-        unsaved: bool,
+        of: Of<'_>,
         replace: bool,
-    ) -> std::io::Result<()> {
-        let bytes = encode(content, name, unsaved).map_err(std::io::Error::other)?;
+    ) -> std::io::Result<Vec<u8>> {
+        let bytes = encode_of(content, of).map_err(std::io::Error::other)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        crate::paths::write_file(path, &bytes, replace)
+        crate::paths::write_file(path, &bytes, replace)?;
+        Ok(bytes)
     }
 
     /// Make `content` the session.
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &self,
         content: Content,
         name: Option<String>,
         saved: Option<Arc<Project>>,
+        file: Option<u64>,
         discard: bool,
         author: Author,
         label: &str,
@@ -438,6 +534,7 @@ impl Handle {
         *self.state() = State {
             name,
             saved,
+            file,
             due: true,
             ..State::default()
         };
@@ -445,11 +542,11 @@ impl Handle {
         if let Some(snapshot) = discarded {
             let kept = self.0.home.join(DISCARDED);
             let written = snapshot.and_then(|(_, old)| {
-                self.write(&kept, &old, None, false, true)
+                self.write(&kept, &old, Of::default(), true)
                     .map_err(|e| e.to_string())
             });
             match written {
-                Ok(()) => log::info!("projects: the discarded project is {}", kept.display()),
+                Ok(_) => log::info!("projects: the discarded project is {}", kept.display()),
                 Err(why) => log::warn!("projects: the discarded project was not kept: {why}"),
             }
         }
@@ -462,20 +559,25 @@ impl Handle {
         if self.0.lock.is_none() {
             return Ok(false);
         }
-        let (name, unsaved) = {
+        let (name, unsaved, baseline) = {
             let state = self.state();
             let unsaved = match &state.saved {
                 Some(saved) => **saved != content.project,
-                None => content.project != Project::default(),
+                None => true,
             };
-            (state.name.clone(), unsaved)
+            (state.name.clone(), unsaved, state.file)
         };
         let same = self.state().autosaved.as_ref().is_some_and(|last| {
             last.name == name && last.unsaved == unsaved && last.content == content
         });
         if !same {
             let path = self.0.home.join(AUTOSAVE);
-            self.write(&path, &content, name.as_deref(), unsaved, true)
+            let of = Of {
+                name: name.as_deref(),
+                unsaved,
+                baseline,
+            };
+            self.write(&path, &content, of, true)
                 .map_err(|e| format!("{} was not written: {e}", path.display()))?;
         }
         let mut state = self.state();
@@ -511,10 +613,26 @@ impl Handle {
             }
         };
         let file::Read {
-            content,
+            mut content,
             name,
             unsaved,
+            baseline,
         } = read;
+        // The named file as it is now: another instance may have saved it
+        // since this session last did.
+        let on_disk = name
+            .as_deref()
+            .and_then(|name| std::fs::read(self.path(name)).ok());
+        let file_now = on_disk.as_deref().map(fingerprint);
+        let named = on_disk
+            .and_then(|bytes| decode(&bytes).ok())
+            .map(|r| r.content);
+        if let (false, Some(named)) = (unsaved, &named)
+            && named.project != content.project
+        {
+            // Nothing was unsaved: what the file holds now is the project.
+            content = named.clone();
+        }
         let label = match &name {
             Some(name) => format!("Reopen \"{name}\""),
             None => "Reopen the last session".into(),
@@ -531,8 +649,19 @@ impl Handle {
             return log::error!("projects: the conductor did not answer");
         };
         log::info!("projects: {label}");
+        // What the project is compared with: its file as it is now (an
+        // unsaved project's changes are against that), and nothing when it
+        // cannot be read.  Unsaved changes keep the file's fingerprint from
+        // before, so that a plain save does not write over another
+        // instance's since (an autosave without one counts as changed).
+        let (saved, file) = match (&name, unsaved) {
+            (_, false) => (Some(Arc::new(content.project.clone())), file_now),
+            (Some(_), true) => (named.map(|named| Arc::new(named.project)), baseline),
+            (None, true) => (None, None),
+        };
         *self.state() = State {
-            saved: (!unsaved).then(|| Arc::new(content.project.clone())),
+            saved,
+            file,
             autosaved: Some(Autosaved {
                 rev,
                 name: name.clone(),

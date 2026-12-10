@@ -15,8 +15,10 @@ pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send 
 
 /// What the engine answers about the instrument on a track.
 pub type Asks<T> = Arc<dyn Fn(TrackId, &str) -> Result<T, String> + Send + Sync>;
-/// What the engine is given for the instrument on a track.
-pub type PluginWrite<T> = Arc<dyn Fn(TrackId, &str, T) -> Result<(), String> + Send + Sync>;
+/// What the engine is given for the instrument on a track, for the project
+/// of an epoch if one is named.
+pub type PluginWrite<T> =
+    Arc<dyn Fn(TrackId, &str, T, Option<u64>) -> Result<(), String> + Send + Sync>;
 
 /// Send audio to a track's mixer input.
 pub type Gives<T> = Arc<dyn Fn(TrackId, T) -> Result<(), String> + Send + Sync>;
@@ -59,16 +61,16 @@ impl Outside {
                 Some(supervisor) => supervisor.state_for(track, plugin),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
-            set_state: Arc::new(move |track, plugin, state| match &writes {
-                Some(supervisor) => supervisor.set_state_for(track, plugin, state),
+            set_state: Arc::new(move |track, plugin, state, epoch| match &writes {
+                Some(supervisor) => supervisor.set_state_for(track, plugin, state, epoch),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
             presets: Arc::new(move |track, plugin| match &lists {
                 Some(supervisor) => supervisor.presets_for(track, plugin),
                 None => Ok(Vec::new()),
             }),
-            load_preset: Arc::new(move |track, plugin, id| match &loads {
-                Some(supervisor) => supervisor.load_preset_for(track, plugin, &id),
+            load_preset: Arc::new(move |track, plugin, id, epoch| match &loads {
+                Some(supervisor) => supervisor.load_preset_for(track, plugin, &id, epoch),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
             synth: Arc::new(voice::synthesize),

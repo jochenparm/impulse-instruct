@@ -178,6 +178,138 @@ fn a_project_is_saved_under_a_name_and_opened_again() {
     );
 }
 
+fn set_tempo(conductor: &Conductor, bpm: f64) {
+    let tx = crate::command::Transaction {
+        author: Author::User,
+        label: "tempo".into(),
+        at: crate::command::At::Now,
+        cmds: vec![Command::SetTempo { bpm }],
+    };
+    conductor.submit(tx).recv_timeout(WAIT).unwrap().unwrap();
+}
+
+#[test]
+fn an_import_counts_as_unsaved_and_a_new_project_does_not() {
+    let conductor = conductor();
+    let data = home("import");
+    let projects = Handle::start(conductor.clone(), data.clone());
+    assert!(!projects.status().dirty);
+    let empty = data.join("empty.kmproj");
+    projects.export(&empty, false).unwrap();
+    projects.import(&empty, false).unwrap();
+    assert!(projects.status().dirty, "an import is saved nowhere yet");
+    let refused = projects.new_project(false, Author::User).unwrap_err();
+    assert_eq!(refused, UNSAVED);
+    projects.new_project(true, Author::User).unwrap();
+    assert!(!projects.status().dirty);
+}
+
+#[test]
+fn a_save_does_not_write_over_what_another_instance_saved() {
+    let data = home("two-writers");
+    let (first, second) = (conductor(), conductor());
+    let a = Handle::start(first.clone(), data.clone());
+    let b = Handle::start(second.clone(), data.clone());
+    add_track(&first, "Bass");
+    a.save_as("Shared", false).unwrap();
+    b.open("Shared", false, Author::User).unwrap();
+    add_track(&second, "Drums");
+    b.save().unwrap();
+
+    set_tempo(&first, 135.0);
+    let refused = a.save().unwrap_err();
+    assert!(refused.contains("saved elsewhere"), "{refused}");
+    let bytes = std::fs::read(data.join("projects/Shared.kmproj")).unwrap();
+    let kept = crate::projects::file::decode(&bytes)
+        .unwrap()
+        .content
+        .project;
+    assert_eq!(kept.tracks.len(), 2, "the other instance's track stays");
+    a.save_as("Shared", true).unwrap();
+}
+
+/// Start an instance on `data` as after a restart: the autosave reopens.
+fn restart(data: &std::path::Path) -> (Conductor, Handle) {
+    let conductor = conductor();
+    let projects = Handle::start(conductor.clone(), data.to_path_buf());
+    (conductor, projects)
+}
+
+#[test]
+fn a_restart_keeps_unsaved_changes_unsaved() {
+    let data = home("restart-unsaved");
+    {
+        let (conductor, projects) = restart(&data);
+        add_track(&conductor, "Bass");
+        projects.save_as("Song", false).unwrap();
+        set_tempo(&conductor, 140.0);
+        projects.autosave().unwrap();
+    }
+    let (conductor, projects) = restart(&data);
+    assert_eq!(conductor.view().session.project.tempo.bpm, 140.0);
+    let status = projects.status();
+    assert_eq!((status.name.as_deref(), status.dirty), (Some("Song"), true));
+    let refused = projects.new_project(false, Author::User).unwrap_err();
+    assert_eq!(refused, UNSAVED);
+}
+
+/// While the instance on `data` runs, another one saves "Song" with a
+/// second track (it does not have the autosave, which the first holds).
+fn saved_elsewhere(data: &std::path::Path) {
+    let other = conductor();
+    let second = Handle::start(other.clone(), data.to_path_buf());
+    assert!(!second.autosaves());
+    second.open("Song", true, Author::User).unwrap();
+    add_track(&other, "Drums");
+    second.save().unwrap();
+}
+
+#[test]
+fn a_restart_takes_up_what_another_instance_saved_since() {
+    let data = home("restart-moved");
+    {
+        let (conductor, projects) = restart(&data);
+        add_track(&conductor, "Bass");
+        projects.save_as("Song", false).unwrap();
+        saved_elsewhere(&data);
+    }
+    let (conductor, projects) = restart(&data);
+    assert_eq!(conductor.view().session.project.tracks.len(), 2);
+    assert!(!projects.status().dirty);
+    projects.save().unwrap();
+}
+
+#[test]
+fn unsaved_changes_from_before_a_restart_do_not_write_over_a_newer_save() {
+    let data = home("restart-conflict");
+    {
+        let (conductor, projects) = restart(&data);
+        add_track(&conductor, "Bass");
+        projects.save_as("Song", false).unwrap();
+        set_tempo(&conductor, 140.0);
+        projects.autosave().unwrap();
+        saved_elsewhere(&data);
+    }
+    let (conductor, projects) = restart(&data);
+    assert_eq!(conductor.view().session.project.tempo.bpm, 140.0);
+    assert!(projects.status().dirty);
+    let refused = projects.save().unwrap_err();
+    assert!(refused.contains("saved elsewhere"), "{refused}");
+}
+
+#[test]
+fn a_checkpoint_keeps_the_session_for_the_next_start() {
+    let data = home("checkpoint");
+    {
+        let (conductor, projects) = restart(&data);
+        add_track(&conductor, "Bass");
+        let view = conductor.view();
+        projects.checkpoint(&view.session, Vec::new());
+    }
+    let (conductor, _) = restart(&data);
+    assert_eq!(conductor.view().session.project.tracks[0].name, "Bass");
+}
+
 // ─── the Producer's project tools ─────────────────────────────────────────────
 
 mod producer {
@@ -252,6 +384,20 @@ mod producer {
                 Effect::NewProject
             ]
         );
+        // A sound put in place after the turn could be missed by a save in it.
+        let mut loading = Stage::new(conductor.view().session.clone(), Author::User);
+        loading.effects.push(Effect::LoadSound {
+            track: crate::model::TrackId(0),
+            plugin: "clap:synth".into(),
+            id: "s1".into(),
+        });
+        let (ok, said) = tool(
+            &mut loading,
+            &projects,
+            "save_project",
+            json!({"name": null}),
+        );
+        assert!(!ok && said.contains("separate turns"), "{said}");
         let mut player = Stage::for_player(conductor.view().session.clone(), "Drummer");
         let (ok, _) = tool(
             &mut player,

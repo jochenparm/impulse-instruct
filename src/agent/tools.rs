@@ -229,6 +229,16 @@ fn project(
 ) -> Result<Value, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
     let effect = match name {
+        "save_project"
+            if stage
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::LoadSound { .. })) =>
+        {
+            // The sound is put in place after the turn, on its own: a save
+            // in the same turn could catch the patch before it.
+            return Err("load_sound and save_project need separate turns: save in the next".into());
+        }
         "save_project" => {
             let name = match args.get("name") {
                 None | Some(Value::Null) => None,

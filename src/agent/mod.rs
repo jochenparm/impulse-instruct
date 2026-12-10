@@ -264,6 +264,10 @@ pub struct Job<'a> {
     pub scene: Option<SceneId>,
     /// Whether the Producer may speak in this turn.
     pub say: bool,
+    /// The project it was asked for ([`conductor::View::epoch`]), when
+    /// that was decided before the turn began: if another one is open by
+    /// then, the turn does nothing.
+    pub epoch: Option<u64>,
 }
 
 /// What a turn came to.
@@ -294,6 +298,13 @@ pub fn take_turn(
     let view = conductor.view();
     let (epoch, base) = (view.epoch(), view.session.clone());
     drop(view);
+    if job.epoch.is_some_and(|asked| asked != epoch) {
+        return Outcome {
+            lines: vec![note(format!("Not done: {}.", conductor::REPLACED))],
+            epoch: job.epoch.unwrap_or(epoch),
+            ..Outcome::default()
+        };
+    }
     let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
     let insert_params = |insert| conductor.shared().insert_controls(insert);
@@ -529,6 +540,25 @@ pub fn prompt_turn(
     prompt: &str,
     cancel: &AtomicBool,
 ) -> Outcome {
+    let turn = (conductor, plugins, outside, memory, prompt, cancel);
+    prompt_turn_in(None, backend, turn)
+}
+
+/// [`prompt_turn`] for a prompt given while the project of `epoch` was
+/// open: once another one is, it does nothing.
+#[allow(clippy::type_complexity)]
+fn prompt_turn_in(
+    epoch: Option<u64>,
+    backend: &mut dyn ChatBackend,
+    (conductor, plugins, outside, memory, prompt, cancel): (
+        &conductor::Handle,
+        &[PluginInfo],
+        &Outside,
+        &mut Memory,
+        &str,
+        &AtomicBool,
+    ),
+) -> Outcome {
     let view = conductor.view();
     let recent: Vec<Exchange> = memory.recent.drain(..).collect();
     let opening = context::opening(
@@ -546,6 +576,7 @@ pub fn prompt_turn(
         label: label(prompt.strip_suffix(voice::SPOKEN).unwrap_or(prompt)),
         scene: None,
         say: memory.speaks,
+        epoch,
     };
     let outcome = take_turn(backend, conductor, plugins, outside, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
@@ -1039,17 +1070,17 @@ impl Leader {
             s.lines.extend(lines);
         });
         let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
-        let (plugins, outside) = (plugins(&self.registry), self.outside.clone());
+        let (plugins, outside, epoch) = (plugins(&self.registry), self.outside.clone(), self.epoch);
         self.start(move || {
-            let outcome = prompt_turn(
-                model.backend.as_mut(),
+            let turn = (
                 &conductor,
-                &plugins,
+                &plugins[..],
                 &outside,
                 &mut memory,
-                &prompt,
-                &cancel,
+                &prompt[..],
+                &*cancel,
             );
+            let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn);
             Finished::Prompt(outcome, memory)
         });
     }
@@ -1128,7 +1159,7 @@ impl Leader {
             state.in_flight.push((PRODUCER.into(), Work::Plan));
         }
         for directive in schedule(&clock, &state, self.heat, &players, &guards) {
-            self.carry_out(directive, &clock, &view.session);
+            self.carry_out(directive, &clock, &view);
         }
     }
 
@@ -1138,7 +1169,8 @@ impl Leader {
         }
     }
 
-    fn carry_out(&mut self, directive: Directive, clock: &JamClock, session: &Session) {
+    fn carry_out(&mut self, directive: Directive, clock: &JamClock, view: &conductor::View) {
+        let (session, epoch) = (&view.session, Some(view.epoch()));
         let is_turn = matches!(
             directive,
             Directive::Plan | Directive::Compose { .. } | Directive::Touch { .. }
@@ -1168,6 +1200,7 @@ impl Leader {
                         label: format!("{PRODUCER}: plan the next section"),
                         scene: None,
                         say: false,
+                        epoch,
                     };
                     let backend = model.backend.as_mut();
                     Finished::Plan(take_turn(
@@ -1202,6 +1235,7 @@ impl Leader {
                         label: format!("{player}: a part for the next section"),
                         scene: Some(scene),
                         say: false,
+                        epoch,
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
@@ -1232,6 +1266,7 @@ impl Leader {
                         label: format!("{player}: a touch"),
                         scene: None,
                         say: false,
+                        epoch,
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
@@ -1364,9 +1399,8 @@ impl Leader {
                     let (track, plugin, id) = (*track, plugin.clone(), id.clone());
                     self.sound_job(track, move || {
                         let loaded = wait_for_instrument(&conductor, track, &plugin, PLUGIN_START)
-                            .and_then(|()| match conductor.view().epoch() == epoch {
-                                true => sounds::put_for(&outside, track, &id, Some(&plugin)),
-                                false => Err(conductor::REPLACED.into()),
+                            .and_then(|()| {
+                                sounds::put_for(&outside, track, &id, Some(&plugin), Some(epoch))
                             });
                         note(match loaded {
                             Ok(()) => format!("Loaded the sound {id} on {track}."),
@@ -1414,6 +1448,12 @@ impl Leader {
                 });
                 self.band_changes(&outcome.effects, outcome.epoch);
                 self.update(|s| s.busy = false);
+                self.say(outcome.lines);
+            }
+            Finished::Plan(outcome) if outcome.epoch != self.epoch => self.say(outcome.lines),
+            Finished::Compose(_, outcome) | Finished::Touch(_, outcome)
+                if outcome.epoch != self.epoch =>
+            {
                 self.say(outcome.lines);
             }
             Finished::Plan(outcome) => {

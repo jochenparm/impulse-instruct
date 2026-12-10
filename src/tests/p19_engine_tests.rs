@@ -342,3 +342,115 @@ fn a_modulated_parameter_keeps_its_knob_in_the_project() {
         "a knob in the project stays"
     );
 }
+
+#[test]
+fn a_saved_project_keeps_the_state_of_an_insert_that_does_not_run() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let insert = rig.insert_delay(StripRef::Track { track: TRACK });
+    let slot = SlotKey::Insert { insert };
+    // The delay's state is its gain.
+    let quiet = 0.375f64.to_le_bytes().to_vec();
+    rig.supervisor.slot_set_state(slot, quiet.clone()).unwrap();
+    // Without an instrument the track's insert has nothing to process.
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: None,
+    }]);
+    rig.wait_for("the plugins to stop", |s| s.is_empty());
+    let states = rig.supervisor.project_states(rig.rev()).unwrap();
+    assert_eq!(states, [(slot, DELAY.to_string(), quiet)]);
+}
+
+#[test]
+fn a_saved_state_the_plugin_refuses_is_kept_and_the_plugin_does_not_run() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let instrument = SlotKey::Instrument { track: TRACK };
+    let session = rig.handle.view().session.clone();
+    let refused = vec![(instrument, SINE.to_string(), vec![9, 9, 9])];
+    let rev = rig.open(session, refused.clone());
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), refused);
+    let status = rig.supervisor.status();
+    assert_eq!(status[0].state, SlotState::Failed);
+    let why = status[0].message.as_deref().unwrap_or_default();
+    assert!(why.contains("did not take its saved state"), "{why}");
+}
+
+#[test]
+fn a_sound_for_a_project_that_went_does_not_reach_the_one_opened() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let quiet = sine_state(0.25, 0.0);
+    let before = rig.handle.view().epoch();
+    let session = rig.handle.view().session.clone();
+    let now = rig.open(session, Vec::new());
+    let stale = rig
+        .supervisor
+        .set_state_for(TRACK, SINE, quiet.clone(), Some(before));
+    assert_eq!(stale.unwrap_err(), crate::conductor::REPLACED);
+    let load = rig
+        .supervisor
+        .load_preset_for(TRACK, SINE, "x", Some(before));
+    assert_eq!(load.unwrap_err(), crate::conductor::REPLACED);
+    rig.supervisor
+        .set_state_for(TRACK, SINE, quiet, Some(now))
+        .unwrap();
+}
+
+#[test]
+fn the_session_is_kept_before_a_plugin_starts() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (record, status) = (seen.clone(), rig.supervisor.clone());
+    rig.supervisor.before_load(Arc::new(move |session, states| {
+        let running = status.status().len();
+        let tracks = session.project.tracks.len();
+        record.lock().unwrap().push((tracks, running, states));
+    }));
+    let done = rig.submit(vec![Command::AddTrack {
+        name: "Second".into(),
+        role: None,
+    }]);
+    let Some(Created::Track(second)) = done.created.first().copied() else {
+        panic!("no track: {:?}", done.created);
+    };
+    rig.submit(vec![Command::SetInstrument {
+        track: second,
+        plugin: Some(SINE.into()),
+    }]);
+    rig.wait_for("both sines to run", |s| {
+        s.iter().filter(|i| i.state == SlotState::Running).count() == 2
+    });
+    let seen = seen.lock().unwrap();
+    let (tracks, running, states) = seen.first().expect("a checkpoint");
+    assert_eq!(
+        (*tracks, *running),
+        (2, 1),
+        "taken before the second started"
+    );
+    let first = SlotKey::Instrument { track: TRACK };
+    assert!(
+        states
+            .iter()
+            .any(|(slot, plugin, _)| *slot == first && plugin == SINE)
+    );
+}
+
+#[test]
+fn sound_fed_to_a_track_stops_when_another_project_opens() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let input = rig.supervisor.pcm_input(TrackId(7)).unwrap();
+    assert!(!input.retired());
+    let session = rig.handle.view().session.clone();
+    let rev = rig.open(session, Vec::new());
+    rig.supervisor.project_states(rev).unwrap();
+    assert!(input.retired());
+}

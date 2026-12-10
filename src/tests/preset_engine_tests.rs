@@ -47,10 +47,10 @@ fn a_call_for_a_plugin_the_track_no_longer_plays_is_refused() {
         rig.supervisor.state_for(TRACK, DELAY).err(),
         rig.supervisor.presets_for(TRACK, DELAY).err(),
         rig.supervisor
-            .load_preset_for(TRACK, DELAY, &quiet.id)
+            .load_preset_for(TRACK, DELAY, &quiet.id, None)
             .err(),
         rig.supervisor
-            .set_state_for(TRACK, DELAY, before.clone())
+            .set_state_for(TRACK, DELAY, before.clone(), None)
             .err(),
     ] {
         let why = refused.expect("refused");
@@ -59,12 +59,12 @@ fn a_call_for_a_plugin_the_track_no_longer_plays_is_refused() {
     assert_eq!(rig.supervisor.state(TRACK).unwrap(), before);
 
     rig.supervisor
-        .load_preset_for(TRACK, SINE, &quiet.id)
+        .load_preset_for(TRACK, SINE, &quiet.id, None)
         .unwrap();
     let quiet_state = sine_state(0.25, 0.0);
     assert_eq!(rig.supervisor.state_for(TRACK, SINE).unwrap(), quiet_state);
     rig.supervisor
-        .set_state_for(TRACK, SINE, before.clone())
+        .set_state_for(TRACK, SINE, before.clone(), None)
         .unwrap();
     assert_eq!(rig.supervisor.state(TRACK).unwrap(), before);
 
@@ -80,7 +80,7 @@ fn a_call_for_a_plugin_the_track_no_longer_plays_is_refused() {
     assert!(rig.supervisor.state_for(TRACK, SINE).is_err());
     assert!(
         rig.supervisor
-            .load_preset_for(TRACK, SINE, &quiet.id)
+            .load_preset_for(TRACK, SINE, &quiet.id, None)
             .is_err()
     );
 }
