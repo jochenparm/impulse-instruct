@@ -32,13 +32,19 @@ Open **MIDI file** in the timeline to import or export a `.mid` file. Import add
 
 ## Working with the Producer
 
-Enter a musical request in the Producer panel, such as “keep the kick and give the bass a different rhythm.” The project brief holds decisions that apply across turns. Agents see your recent edits and can listen to the master, a track or a bus for levels, pitch, frequency balance and stereo width. Cloud requests include your prompt and project context. The panel shows the session's spend.
+Enter a musical request in the Producer panel, such as “keep the kick and give the bass a different rhythm.” Its changes land together on the next bar line as one undo step carrying its name. The field below the panel is the project brief: genre, references, what to do and what to avoid. Every agent reads it on every turn, and the Producer adds to it when you decide something lasting. Each turn also starts with what you changed since that agent's last one, so nobody puts back notes you just deleted.
 
-Ask the Producer to hire a player for a track or use a named style. Each style describes its tempo, key, track line-up and effects. Switch **JAM** on to have the band compose one section while the previous section plays. Completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
+Agents can listen to the master, a track or a bus and get numbers back: level, balance across four frequency bands, stereo width, the lowest pitch, the chord and how busy the rhythm is. They hear what is playing now, so the song has to be running, and what an agent changes in a turn is heard on its next one.
 
-Ask the Producer to keep an instrument sound under a name or find one by description. It renders a short phrase from the saved patch to tag the sound, even with playback stopped. The library stores patches in `~/.kapellmeister/sounds/` and indexes the factory or user presets each plugin exposes to the host. Keep a patch before replacing it if you want to recall its exact sound later.
+Ask the Producer to hire a player for a track or use a named style. From then on only that player writes its tracks' clips, notes and sound, while the Producer still plans, launches scenes and arranges. Each of the 29 styles describes its tempo, key, track line-up, effects and character. Switch **JAM** on to have the band compose one section while the previous section plays. The switch happens on a bar line, and completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
 
-When a plugin is first profiled, the configured model reads its parameters and groups them by musical purpose. Cloud profiling counts toward the session budget. The profiles are editable files in `~/.kapellmeister/profiles/`. Agents can also search the full parameter list.
+Ask the Producer to keep an instrument sound under a name or find one by description. It renders a short phrase from the saved patch to tag the sound (how low it sits, bright or dark, short or sustained, wide or mono), even with playback stopped. The library stores patches in `~/.kapellmeister/sounds/` and indexes the factory or user presets each plugin exposes to the host. Many synthesizers keep their presets to their own browser and expose few or none. Loading a sound replaces the instrument's current one, and undo brings back the instrument, not necessarily that sound: keep a patch before replacing it if you want to recall its exact sound later.
+
+The first time a plugin runs here, the Producer's model reads its whole parameter list once and writes a profile: the parameters worth reaching for, grouped by musical purpose, each with a sentence on what it does. That is billed once per plugin. The profiles are editable files in `~/.kapellmeister/profiles/`. A model never writes over one, and a parameter you move by hand that its profile does not mention is added to it. Agents can also search the full parameter list of an instrument or an insert.
+
+To hear the Producer, choose a voice in the list below the **JAM** row. It is off by default. The Producer then says a short line when it has something to tell you, on a track called **Voice** that it adds to the project. Speech passes through that track's inserts, fader and sends like any other sound. To talk to the Producer, hold **Hold to talk** or F9, say what you want and let go. The microphone is open only while you hold, for at most 60 seconds. The clip is transcribed and becomes your request, and with a voice chosen the Producer answers aloud as well.
+
+Cloud requests include your prompt and project context, and a spoken request includes the recording. The panel shows the session's spend. With the default models a Producer turn costs a few cents at most, a section of a jam with two players about two cents, the profile of a large synthesizer about three, a spoken sentence about a third of a cent and a transcribed minute about half a cent. A jam costs money for as long as it runs. Everything stops at the session's limit. With `--mock` nothing is sent to a provider: a keyword stand-in answers, and the jam, plugin profiles, speech and transcription are off.
 
 ## MIDI sync and hardware devices
 
@@ -79,7 +85,7 @@ OPENAI_API_KEY=sk-...        # agents on OpenAI models, and speech
 ANTHROPIC_API_KEY=sk-ant-... # agents on Claude models
 ```
 
-Choose the Producer and player models in the `roles` section of `config.json`. Each model has a provider, its price per million tokens and optional request fields in `extra`. Set `budget_usd` to cap session spending. Zero allows unlimited spending. The Producer panel displays the running total. Use `--mock` for local composition with the keyword-driven backend.
+Choose the Producer and player models in the `roles` section of `config.json`. Each model has a provider, its price per million tokens and optional request fields in `extra`. Speech has its own entries: `tts_model`, `tts_voices` and `tts_price` (dollars per million tokens of a spoken response), and `stt_model` with `stt_price_per_minute` for transcription. As configured, speech and transcription use the OpenAI key. Set `budget_usd` to cap session spending. Zero allows unlimited spending. The Producer panel displays the running total. Use `--mock` for local composition with the keyword-driven backend.
 
 ## HTTP API
 
