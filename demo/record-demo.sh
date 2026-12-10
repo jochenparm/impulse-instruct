@@ -26,7 +26,9 @@ OUTPUT_DIR="$DEMO_DIR/output"
 # ─── Parse flags ──────────────────────────────────────────────────────────────
 
 SKIP_BUILD=0
-NO_TTS=0
+# Narration is off: it was synthesised by the local Qwen3-TTS server, which
+# this cloud fork removed.
+NO_TTS=1
 NO_SUBTITLES=0
 APP_RUNNING=0
 DRY_RUN=0
@@ -235,8 +237,7 @@ cleanup() {
         wait "$PW_RECORD_PID" 2>/dev/null
     fi
     if [ -n "$APP_PID" ]; then
-        # SIGTERM first, give the app a moment to run Drop handlers
-        # (LlamaServerBackend's Drop SIGKILLs its child llama-server).
+        # SIGTERM first, give the app a moment to shut down cleanly.
         kill -TERM "$APP_PID" 2>/dev/null
         for _ in 1 2 3 4 5 6; do
             kill -0 "$APP_PID" 2>/dev/null || break
@@ -245,10 +246,6 @@ cleanup() {
         kill -KILL "$APP_PID" 2>/dev/null
         wait "$APP_PID" 2>/dev/null
     fi
-    # Drop doesn't run on SIGKILL, and even SIGTERM can race — sweep
-    # any orphaned llama-server spawned by our app. Match on --model so
-    # we don't touch unrelated llama-server instances the user may run.
-    pkill -KILL -f 'llama-server.* --model' 2>/dev/null
     stop_tts_server 2>/dev/null
     # Clean up virtual recording sink
     destroy_recording_sink 2>/dev/null
@@ -268,26 +265,16 @@ elif [ "$APP_RUNNING" -eq 0 ]; then
     cd "$PROJECT_DIR"
     # Remove stale session so the app starts with a clean rack
     rm -f session.json
-    # Real LLM mode — llama-server starts automatically for the configured model.
-    # Pass --model explicitly to ensure Gemma 4 is loaded (session.json may be stale).
-    # The API is on by default (port 8765).
-    MODEL_PATH="models/gemma-4-E4B-it-Q4_K_M.gguf"
-    if [ ! -f "$MODEL_PATH" ]; then
-        echo "  WARNING: $MODEL_PATH not found. Run ./scripts/download-models.sh first." >&2
-        echo "  Falling back to --mock mode." >&2
-        MODEL_PATH=""
-    fi
+    # The app uses the configured cloud model when an API key is present
+    # (environment or .env) and mock mode otherwise.  Each turn is billed.
+    # The API is on by default (127.0.0.1:8765).
     # Launch WITHOUT redirecting stdout/stderr. Redirecting can crash
     # eframe/egui when GPU drivers write to stderr expecting a terminal.
     # App log output will be visible in the terminal alongside demo progress.
     # --log trace: full diagnostics captured in the log file (JSON output, etc.)
-    if [ -n "$MODEL_PATH" ]; then
-        ./target/release/impulse-instruct --skip-wizard --fresh-session --model "$MODEL_PATH" --log trace &
-    else
-        ./target/release/impulse-instruct --skip-wizard --fresh-session --mock --log trace &
-    fi
+    ./target/release/impulse-instruct --skip-wizard --fresh-session --log trace &
     APP_PID=$!
-    echo "  App launched (pid=$APP_PID) — llama-server will warm up during TTS pre-gen."
+    echo "  App launched (pid=$APP_PID)."
 else
     echo "[2/6] Using already-running app."
 fi

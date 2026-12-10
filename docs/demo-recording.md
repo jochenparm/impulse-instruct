@@ -1,5 +1,12 @@
 # Demo Recording System
 
+> **Fork note.** The recorder was written for the original local-model build. In this
+> cloud fork the app is launched without `--model` (it uses the configured cloud
+> model, or `--mock`), nothing needs killing before a run, and spoken narration is
+> off: it depended on the local Qwen3-TTS server, which this fork removed. Sections
+> below that mention TTS narration, `scripts/tts-server.py` or `llama-server` describe
+> the original setup.
+
 Automated demo video recording for Impulse Instruct. Builds the app, launches it,
 drives it via the HTTP API, records screen + audio, adds TTS narration, and encodes
 the final video with NVENC.

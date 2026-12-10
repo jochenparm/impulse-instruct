@@ -8,7 +8,7 @@ API="http://127.0.0.1:8765"
 c() { echo "  → $1"; curl -sf -X POST "$API/$1" -H "Content-Type: application/json" -d "$2" 2>/dev/null; echo ""; }
 
 echo "=== API smoke test (no recording, no TTS) ==="
-echo "Make sure the app is running with: cargo run -- --skip-wizard --model models/gemma-4-E4B-it-Q4_K_M.gguf"
+echo "Make sure the app is running with: cargo run -- --skip-wizard   (add --mock to avoid billed calls)"
 echo ""
 
 echo "[1] rack reset"

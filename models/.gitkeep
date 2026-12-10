@@ -1,4 +1,0 @@
-# Place your GGUF model here.
-# Recommended: unsloth/gemma-4-E4B-it-GGUF (Q4_K_M, ~4.6 GB)
-# huggingface-cli download unsloth/gemma-4-E4B-it-GGUF --include "*Q4_K_M*" --local-dir models/
-# The app auto-detects models in this directory; pick one in the startup wizard.

@@ -27,22 +27,20 @@ the track with focused attention.
 ## Recommended Configurations
 
 The startup wizard offers presets, but you can build any combination.  Every
-preset uses **Gemma 4 E4B** for all agents.  Agents sharing the same model
-share a single llama-server process (ref-counted in `LlamaServerPool`), so a
-5-agent Crew costs the same ~6 GB as a single Solo agent.
+preset agent inherits the model selected in the console; give an agent its own
+model in its card when you want a mix (for example a cheap model for the
+drums and a stronger one for the conductor).
 
-| Setup | Models | VRAM | Best for |
-|-------|--------|------|----------|
-| **Solo** | 1x Gemma | ~6 GB | Quick sessions, full control from one agent |
-| **Duo** | 2x Gemma | ~6 GB | Bass + drums/FX split |
-| **Swarm** | 4x Gemma | ~6 GB | Lead producer + 3 specialists |
-| **Crew** | 5x Gemma | ~6 GB | Conductor + bass/drums/keys/FX |
-| **Voices** | 5x Gemma | ~6 GB | One agent per voice group |
+| Setup | Agents | Best for |
+|-------|--------|----------|
+| **Solo** | 1 | Quick sessions, full control from one agent |
+| **Duo** | 2 | Bass + drums/FX split |
+| **Swarm** | 4 | Lead producer + 3 specialists |
+| **Crew** | 5 | Conductor + bass/drums/keys/FX |
+| **Voices** | 5 | One agent per voice group |
 
-Gemma 4 E4B is the strongest model evaluated for musical understanding and
-JSON accuracy (passes all 39 integration tests).
-
----
+Agents take turns, one per jam cycle, so more agents do not multiply the call
+rate; a scoped agent's turn runs fewer lanes and therefore costs less.
 
 ## How It Works
 
@@ -52,9 +50,7 @@ Each agent appears as a compact card in the Global rack zone.  The card shows:
 
 - **Persona name** — editable, shown in the log when the agent responds
 - **Inference indicator** — pulsing dot while the agent is thinking, tok/s rate
-- **Model selector** — dropdown to pick a GGUF model (or inherit the default)
-- **VRAM estimate** — approximate GPU memory for the selected model
-- **Temperature** — per-agent sampling temperature
+- **Model selector** — dropdown to pick one of the configured cloud models (or inherit the default)
 - **Jam bars** — how many bars to wait between jam cycles (0 = continuous)
 - **Conversation mode** — Off / Producer / DJ / MC
 - **Style** — genre/style from the built-in catalog
@@ -103,8 +99,8 @@ team.
 
 ### First launch (startup wizard)
 
-On first launch, the startup wizard detects your GPU and available VRAM, then
-offers preset configurations.  If you have an existing session, "Resume last
+On first launch, the startup wizard shows the active model (or that no API key
+was found) and offers preset configurations.  If you have an existing session, "Resume last
 session" is the default.
 
 ### Manual setup
@@ -128,7 +124,7 @@ Agents can also spawn or dismiss themselves via JSON actions when
 `agent_autonomy` is enabled in settings:
 
 ```json
-{ "settings": { "spawn_agent": { "persona": "FX", "scope": ["fx"], "model": "gemma" } } }
+{ "settings": { "spawn_agent": { "persona": "FX", "scope": ["fx"] } } }
 { "settings": { "dismiss": true } }
 ```
 

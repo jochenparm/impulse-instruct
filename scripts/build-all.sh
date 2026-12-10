@@ -16,7 +16,7 @@ set -euo pipefail
 printf "\n  \033[38;2;110;110;110m▁▂▄▅▇██▇▅▄▂▁▁▂▄▅▇█\033[38;2;160;160;160m I M P U L S E • I N S T R U C T \033[38;2;110;110;110m█▇▅▄▂▁▁▂▄▅▇██▇▅▄▂▁\033[0m\n\n"
 cd "$(dirname "$0")/.."
 
-FEATURES="${FEATURES:-}"  # pass FEATURES=llm to include real LLM inference
+FEATURES="${FEATURES:-}"  # optional cargo features, e.g. FEATURES=link
 FEATURE_FLAGS=""
 [[ -n "$FEATURES" ]] && FEATURE_FLAGS="--features ${FEATURES}"
 
@@ -36,15 +36,10 @@ cp "$LINUX_BIN" "${DIST}/impulse-instruct-linux-x86_64"
 strip "${DIST}/impulse-instruct-linux-x86_64"
 cp scripts/dist-start.sh "${DIST}/start.sh"
 chmod +x "${DIST}/start.sh"
-# Ship download-models.sh at the root of the release, not under scripts/,
-# so end users see it next to the binary.
-cp scripts/download-models.sh "${DIST}/download-models.sh"
-chmod +x "${DIST}/download-models.sh"
 
-# Ship user-tunable JSON configs (styles, instructions, startup prompts)
-cp config.json instructions.json styles.json "${DIST}/"
-# Empty models/ dir so users know where to place their GGUF files
-mkdir -p "${DIST}/models"
+# Ship user-tunable JSON configs (providers and models, styles, instructions,
+# startup prompts) and the template for the API keys.
+cp config.json instructions.json styles.json .env.example "${DIST}/"
 echo "✓ Linux: ${DIST}/impulse-instruct-linux-x86_64 ($(du -sh "${DIST}/impulse-instruct-linux-x86_64" | cut -f1))"
 
 # ── Windows ───────────────────────────────────────────────────────────────────
@@ -105,9 +100,8 @@ else
   WIN_BIN="target/${WIN_TARGET}/release/impulse-instruct.exe"
   cp "$WIN_BIN" "${DIST}/impulse-instruct-windows-x86_64.exe"
   cp scripts/dist-start.bat "${DIST}/start.bat"
-  cp scripts/download-models.bat "${DIST}/download-models.bat"
   echo "✓ Windows: ${DIST}/impulse-instruct-windows-x86_64.exe ($(du -sh "${DIST}/impulse-instruct-windows-x86_64.exe" | cut -f1))"
-  # JSON configs and models/ dir already added by Linux step above
+  # JSON configs already added by Linux step above
 fi
 
 echo ""
