@@ -46,7 +46,7 @@ Linux only.
 | `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`); the helper binary (`$KM_HOST`, else beside the app). |
 | `src/midi/alsa_out.rs`, `src/midi/io.rs` | MIDI out per track: one ALSA sequencer client, queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
-| `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. Not mounted in the window yet. |
+| `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
