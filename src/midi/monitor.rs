@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::routing::{Kind, Match, Msg};
 
+/// The client number records carry for a track's instrument (the port is
+/// the track's id): what routes played there.
+pub const TRACK_CLIENT: i32 = -1;
+
 /// Records the log keeps; older ones make room.
 pub const LOG: usize = 20_000;
 

@@ -145,6 +145,24 @@ impl Events {
         }
     }
 
+    /// Add an event from elsewhere (a live note); [`sort`](Self::sort)
+    /// puts it in its place.
+    pub fn add(&mut self, event: OutEvent) {
+        self.push(event);
+    }
+
+    /// Order by frame; at one frame notes end first, then parameters
+    /// change, then notes start (with the new values).
+    pub fn sort(&mut self) {
+        let rank = |e: &OutEvent| match e.kind {
+            EventKind::NoteOff { .. } => 0,
+            EventKind::Param { .. } => 1,
+            EventKind::NoteOn { .. } => 2,
+        };
+        self.list
+            .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
+    }
+
     pub fn as_slice(&self) -> &[OutEvent] {
         &self.list
     }
@@ -621,15 +639,7 @@ pub fn render_block(
     if state.playing {
         state.sample = block_end;
     }
-    // At one frame notes end first, then parameters change, then notes
-    // start (with the new values).
-    let rank = |e: &OutEvent| match e.kind {
-        EventKind::NoteOff { .. } => 0,
-        EventKind::Param { .. } => 1,
-        EventKind::NoteOn { .. } => 2,
-    };
-    out.list
-        .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
+    out.sort();
     switched
 }
 

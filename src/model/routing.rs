@@ -370,6 +370,9 @@ pub enum Endpoint {
     Port { name: String },
     /// A port of Kapellmeister's own, which other programs connect to.
     Virtual { name: String },
+    /// A track's instrument, which plays what arrives (as a destination
+    /// only).
+    Track { track: crate::model::TrackId },
 }
 
 impl std::fmt::Display for Endpoint {
@@ -377,14 +380,17 @@ impl std::fmt::Display for Endpoint {
         match self {
             Endpoint::Port { name } => write!(f, "port \"{name}\""),
             Endpoint::Virtual { name } => write!(f, "virtual port \"{name}\""),
+            Endpoint::Track { track } => write!(f, "{track}"),
         }
     }
 }
 
 impl Endpoint {
-    pub fn name(&self) -> &str {
+    /// A short name to show: the port's, or "track N".
+    pub fn label(&self) -> String {
         match self {
-            Endpoint::Port { name } | Endpoint::Virtual { name } => name,
+            Endpoint::Port { name } | Endpoint::Virtual { name } => name.clone(),
+            Endpoint::Track { track } => format!("track {}", track.0),
         }
     }
 }
@@ -544,12 +550,19 @@ impl Route {
     /// whose numbers are in range.
     pub fn check(&self) -> Result<(), String> {
         for end in [&self.from, &self.to] {
-            let name = end.name();
+            let (Endpoint::Port { name } | Endpoint::Virtual { name }) = end else {
+                continue;
+            };
             if name.trim().is_empty() || name.len() > MAX_NAME {
                 return Err(format!(
                     "an endpoint needs a name of 1 to {MAX_NAME} bytes, not \"{name}\""
                 ));
             }
+        }
+        if let Endpoint::Track { track } = self.from {
+            return Err(format!(
+                "{track} cannot send MIDI into a route, only take it"
+            ));
         }
         if self.from == self.to {
             return Err(format!("{} cannot be routed to itself", self.from));
