@@ -15,6 +15,7 @@ mod conductor_tests;
 mod digest_tests;
 mod engine_tests;
 mod history_tests;
+mod jam_tests;
 mod limiter_tests;
 mod midi_export_tests;
 mod midi_import_tests;

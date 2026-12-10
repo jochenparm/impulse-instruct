@@ -52,8 +52,9 @@ Linux only.
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
-| `src/agent/mod.rs` | **The Producer**: its thread and `Handle`; `take_turn` runs one turn and sends what it staged to the conductor as one bar-line transaction (`submit_expecting`), labelled `Producer: <request>`. |
-| `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session; the tools (the command catalog minus lock/unlock, plus four read tools) and what the live conductor would refuse; the system prompt and a turn's opening message. |
+| `src/agent/mod.rs` | **The agents**: the band leader thread and `Handle` (prompt, cancel, jam, heat). `take_turn` runs one turn for the Producer or a player and lands what it staged as one transaction (`submit_expecting`, staged again on the current project if ids moved); `prompt_turn` is a Producer turn for the user. |
+| `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session. The Producer's tools: the command catalog minus lock/unlock, four read tools, and the band tools (`hire_player`, `dismiss_player`, `plan_section`). A player's tools: its own clips, notes and sound, and `write_part`; on its copy every other track belongs to someone else. `replay` rewrites a turn's ids for a newer project. The standing prompts. |
+| `src/agent/schedule.rs`, `src/agent/jam.rs` | **The jam**: `schedule` (pure) says who starts what on each bar, `after` what follows from an event: plan, compose, touch, launch, extend, back-off. `jam.rs`: the band (whoever owns tracks), what each kind of turn is told, the section switch. |
 | `src/llm/chat.rs` | The tool-calling conversation: `ChatBackend::round`, and the pure request bodies and reply parsing for both wire formats (OpenAI Responses, Anthropic Messages). |
 | `src/llm/backend.rs` | The HTTPS backend behind `ChatBackend`: one retry, error taxonomy, what a call cost and the session's spend. Everything but `post` is pure. |
 | `src/llm/mock.rs` | A stand-in model: scripted for tests, keyword-driven for `--mock` and for running without a key. |
@@ -98,6 +99,7 @@ significant code. Key rules:
 4. **API keys never enter shared or saved state.** Look them up through `secrets::get` at call time.
 5. **Every cloud call is billed.** Count what it cost (`backend::add_session_cost`) and check `backend::within_budget` before each request.
    **An agent changes the project only through its tools**, which stage commands for one transaction; it never writes the session or talks to the engine directly.
+   **A track's owner alone writes its content** (clips, notes, sound, its scene cell); an agent that owns no track (the Producer) may still launch scenes and arrange sections of players' tracks. Locks hold for every agent.
 6. **The HTTP API stays behind `api::guard`.** Don't add routes outside the guarded router, and don't open CORS.
 
 ## Crate versions (locked)
@@ -138,4 +140,4 @@ plugin key included).
 ## Not yet built
 
 - Plugin parameters set from the app, and plugin state in project files.
-- Editors (piano roll, step grid, scenes, timeline), the mixer, players and the jam, MCP.
+- Editors (piano roll, step grid, scenes, timeline), the mixer, MCP.
