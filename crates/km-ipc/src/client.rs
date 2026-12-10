@@ -6,6 +6,9 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, poll};
 
 use crate::shm::LAYOUT;
 use crate::wire::{Message, Notice, PROTOCOL, Reply, Request, read_frame, send_fd, write_frame};
@@ -46,6 +49,42 @@ impl HelperClient {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Limit how long a request waits for each read and write; `None`
+    /// waits forever.  A helper that hangs then fails the request instead
+    /// of the caller.  After a timeout the channel may hold half a frame:
+    /// treat the helper as lost.
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.socket.set_read_timeout(timeout)?;
+        self.socket.set_write_timeout(timeout)
+    }
+
+    /// Collect the notices the helper sent since the last request, without
+    /// waiting for more.
+    pub fn poll_notices(&mut self) -> io::Result<()> {
+        loop {
+            let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
+            if poll(&mut fds, Some(&rustix::event::Timespec::default()))? == 0 {
+                return Ok(());
+            }
+            if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+                && !fds[0].revents().contains(PollFlags::IN)
+            {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            // The helper writes whole frames, so a readable socket holds
+            // one.  Anything but a notice is a late reply: dropped.
+            if let (Message::Notice { body }, _) = read_frame(&mut self.socket)? {
+                self.notices.push_back(body);
+            }
+        }
+    }
+
+    /// Kill the helper now.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// Send a request and wait for its reply.  `Reply::Err` becomes an error.

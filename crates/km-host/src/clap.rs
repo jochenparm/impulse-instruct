@@ -307,6 +307,21 @@ struct ClapBackend {
     editor_open: bool,
 }
 
+/// The ids of every plugin in the CLAP file at `path`.
+pub fn ids(path: &Path) -> Result<Vec<String>, String> {
+    // SAFETY: as in `load`.
+    let entry =
+        unsafe { PluginEntry::load(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    let factory = entry
+        .get_plugin_factory()
+        .ok_or("the file has no CLAP plugin factory")?;
+    let ids = factory
+        .plugin_descriptors()
+        .filter_map(|d| d.id().map(|id| id.to_string_lossy().into_owned()))
+        .collect();
+    Ok(ids)
+}
+
 pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     // SAFETY: loading a plugin runs its code, which can do anything; keeping
     // that out of the app is what this helper process is for.
