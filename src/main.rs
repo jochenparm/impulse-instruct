@@ -38,6 +38,7 @@ const DEFAULT_OSC_PORT: u16 = 57120;
 struct Args {
     no_api: bool,
     port: u16,
+    api_host: Option<String>, // None = loopback; Some(addr) = bind address for API + OSC
     model: Option<String>,
     log_level: Option<String>, // None = use persisted setting; Some = CLI override
     mock: bool,
@@ -52,6 +53,7 @@ impl Args {
         let mut result = Self {
             no_api: false,
             port: DEFAULT_API_PORT,
+            api_host: None,
             model: None,
             log_level: None,
             mock: false,
@@ -71,6 +73,12 @@ impl Args {
                     i += 1;
                     if let Some(v) = args.get(i) {
                         result.port = v.parse().unwrap_or(DEFAULT_API_PORT);
+                    }
+                }
+                "--api-host" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        result.api_host = Some(v.clone());
                     }
                 }
                 "--model" => {
@@ -96,6 +104,12 @@ impl Args {
                         "  --no-api           Disable HTTP/MCP API (default: on, port {DEFAULT_API_PORT})"
                     );
                     println!("  --port <N>         HTTP port (default: {DEFAULT_API_PORT})");
+                    println!(
+                        "  --api-host <addr>  Bind address for the HTTP API and OSC (default: 127.0.0.1)."
+                    );
+                    println!(
+                        "                     A non-loopback address requires IMPULSE_API_TOKEN (env or .env)"
+                    );
                     println!("  --model <id>       Model id, <provider>:<model>");
                     println!("  --log <level>      Log level (default: info)");
                     println!("  --mock             Run without LLM (mock responses only)");
@@ -192,6 +206,20 @@ fn run() -> anyhow::Result<()> {
     }));
 
     let args = Args::parse();
+
+    // Network exposure is settled before any thread starts.  The HTTP API
+    // and OSC bind loopback unless --api-host says otherwise, and exposing
+    // the API beyond this machine requires a token.
+    let api_host = match args.api_host.as_deref() {
+        Some(host) => api::guard::parse_api_host(host).map_err(|e| anyhow::anyhow!(e))?,
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let api_guard = if args.no_api {
+        None
+    } else {
+        let token = impulse_instruct::secrets::get(api::guard::TOKEN_VAR);
+        Some(api::guard::Guard::for_host(api_host, token).map_err(|e| anyhow::anyhow!(e))?)
+    };
 
     // Resolve log level: CLI --log overrides persisted setting, which overrides "info"
     let persisted_level = impulse_instruct::state::load_session()
@@ -356,7 +384,7 @@ fn run() -> anyhow::Result<()> {
 
     // ── HTTP API thread (on by default; disabled by --no-api) ────────────────
     let api_port = if !args.no_api { Some(args.port) } else { None };
-    if let Some(port) = api_port {
+    if let (Some(port), Some(guard)) = (api_port, api_guard) {
         let state = Arc::clone(&app_state);
         let llm_tx_http = llm_tx.clone();
         let log_tx = api_log_tx.clone();
@@ -376,7 +404,7 @@ fn run() -> anyhow::Result<()> {
                         api_log_tx: log_tx,
                         params_dirty: dirty,
                     };
-                    if let Err(e) = api::run_server(api_state, port).await {
+                    if let Err(e) = api::run_server(api_state, api_host, port, guard).await {
                         log::error!("HTTP server error: {}", e);
                     }
                 });
@@ -415,7 +443,12 @@ fn run() -> anyhow::Result<()> {
 
     // ── OSC listener (optional, disabled by default) ─────────────────────────
     let _osc_listener = args.osc_port.map(|port| {
-        impulse_instruct::osc::OscListener::start(port, Arc::clone(&app_state), llm_tx.clone())
+        impulse_instruct::osc::OscListener::start(
+            api_host,
+            port,
+            Arc::clone(&app_state),
+            llm_tx.clone(),
+        )
     });
 
     // ── UI (blocks this thread) ───────────────────────────────────────────────
