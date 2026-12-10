@@ -51,7 +51,7 @@ Linux only.
 | `src/midi/rules.rs`, `src/midi/router.rs` | Pure: `process` runs a message through rules (`Held` keeps what each note-on became, so its note-off follows); `Table::compile` resolves routes against the ports there are, `deliver` and `retire` (ends the notes of a route that moved or stopped). |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
-| `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. Not mounted in the window yet. |
+| `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
