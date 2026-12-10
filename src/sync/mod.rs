@@ -1,7 +1,6 @@
-// ─── sync/mod.rs ─────────────────────────────────────────────────────────────
-// Network sync primitives.  Currently hosts the Ableton Link
-// integration (tempo + bar-phase sync over UDP multicast); future
-// MIDI clock master / OSC tempo sync would slot in here too.
+//! Ableton Link tempo and bar-phase synchronization.
 
 pub mod link;
+pub(crate) mod runtime;
 pub use link::{LINK_QUANTUM, LinkSync};
+pub use runtime::spawn;

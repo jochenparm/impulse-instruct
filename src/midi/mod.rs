@@ -1,9 +1,11 @@
 //! MIDI: output through the ALSA sequencer, Standard MIDI File helpers and
 //! MIDI clock arithmetic.
 
+pub mod clock_sync;
 pub mod device;
 pub mod file;
 pub mod io;
+pub mod modulation;
 pub mod monitor;
 pub mod record;
 pub mod router;

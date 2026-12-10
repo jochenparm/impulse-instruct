@@ -175,6 +175,9 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
     let snap = last_snapshot(&mut ports).unwrap();
     assert_eq!(snap.switch_at, Some(3840));
     assert_eq!(snap.tempo.bpm, 128.0);
+    let view = handle.view();
+    assert_eq!(view.project_at(3839.9).tempo.bpm, 120.0);
+    assert_eq!(view.project_at(3840.0).tempo.bpm, 128.0);
 }
 
 #[test]

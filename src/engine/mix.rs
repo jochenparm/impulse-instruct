@@ -233,6 +233,18 @@ impl ChainPlan {
                         value,
                         ..Event::default()
                     },
+                    EventKind::ModParam { insert, id, value } if insert == stage.insert => {
+                        let Some(value) = stage.parameters.modulated(id, value) else {
+                            continue;
+                        };
+                        Event {
+                            offset: e.frame,
+                            kind: EV_PARAM,
+                            id,
+                            value,
+                            ..Event::default()
+                        }
+                    }
                     _ => continue,
                 };
                 if scratch.len() < scratch.capacity() {

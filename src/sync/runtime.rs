@@ -1,0 +1,141 @@
+//! Follow the shared tempo and bar phase while peers are present. Project tempo
+//! edits travel the other way. Link work stays off the rendering threads.
+
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::conductor::{ClockSource, Handle};
+use crate::model::PPQ;
+
+use super::LinkSync;
+
+/// Signed distance to the closest occurrence of the network phase, in ticks.
+pub(crate) fn phase_error(tick: f64, phase: f64, quantum: f64) -> f64 {
+    let quarter = f64::from(PPQ);
+    let bar = quantum * quarter;
+    (phase * quarter - tick + bar / 2.0).rem_euclid(bar) - bar / 2.0
+}
+
+/// Correct the next block rather than replaying the elapsed part of this block.
+/// At song start the nearest earlier bar can lie before tick zero.
+pub(crate) fn seek_tick(next: f64, error: f64, quantum: f64) -> u64 {
+    let corrected = next + error;
+    if corrected >= 0.0 {
+        corrected.round() as u64
+    } else {
+        corrected.rem_euclid(quantum * f64::from(PPQ)).round() as u64
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Follower {
+    tempo: Option<f64>,
+    next_correction: Option<Instant>,
+}
+
+impl Follower {
+    /// Apply a timeline observation. When alone, the result tells Link the local beat.
+    pub(crate) fn update(
+        &mut self,
+        handle: &Handle,
+        view: &crate::conductor::View,
+        now: Instant,
+        peer_bpm: Option<f64>,
+        phase: f64,
+    ) -> Option<f64> {
+        let local = view.session.project.tempo;
+        let supported = peer_bpm.filter(|b| (20.0..=400.0).contains(b));
+        let changed = match (self.tempo, supported) {
+            (Some(old), Some(new)) => (old - new).abs() > 0.01,
+            (old, new) => old != new,
+        };
+        if changed {
+            handle.external_tempo(ClockSource::Link, supported);
+            self.tempo = supported;
+        }
+        let anchor = handle.shared().clock.anchor()?;
+        if !view.session.perf.playing
+            || anchor.rate <= 0.0
+            || self.next_correction.is_some_and(|t| now < t)
+        {
+            return None;
+        }
+        let audible = anchor.tick_at(now);
+        let quantum = f64::from(local.bar_ticks()) / f64::from(PPQ);
+        let error = phase_error(audible, phase, quantum);
+        // Ignore small scheduling jitter and give a seek time to reach the output.
+        if error.abs() < anchor.rate * 0.040 {
+            return None;
+        }
+        self.next_correction = Some(now + Duration::from_millis(500));
+        if peer_bpm.is_none() {
+            return Some(audible / f64::from(PPQ));
+        }
+        let (playing, next) = handle.clock();
+        if supported.is_some() && playing {
+            handle.external_play_from(ClockSource::Link, seek_tick(next, error, quantum));
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    local_bpm: Option<f64>,
+    link: Option<LinkSync>,
+    follower: Follower,
+    had_peers: bool,
+}
+
+impl Session {
+    pub(crate) fn update(&mut self, handle: &Handle) {
+        let view = handle.view();
+        let tempo = view.session.project.tempo;
+        if handle.shared().studio().clock.input.is_some() {
+            if self.link.take().is_some() {
+                handle.external_tempo(ClockSource::Link, None);
+                *self = Self::default();
+            }
+            return;
+        }
+
+        let link = self.link.get_or_insert_with(|| {
+            let mut link = LinkSync::new(tempo.bpm as f32);
+            link.enable(true);
+            link
+        });
+        let has_peers = link.num_peers() > 0;
+        if self
+            .local_bpm
+            .is_some_and(|b| (tempo.bpm - b).abs() > 0.0001)
+            || (self.had_peers && !has_peers)
+        {
+            link.push_tempo(tempo.bpm as f32);
+        }
+        self.local_bpm = Some(tempo.bpm);
+        self.had_peers = has_peers;
+        let quantum = f64::from(tempo.bar_ticks()) / f64::from(PPQ);
+        let (remote, phase) = link.timeline(quantum);
+        if let Some(beat) = self.follower.update(
+            handle,
+            &view,
+            Instant::now(),
+            has_peers.then_some(remote),
+            phase,
+        ) {
+            link.set_beat(beat, quantum);
+        }
+    }
+}
+
+pub fn spawn(handle: Handle) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("ableton-link".into())
+        .spawn(move || {
+            let mut session = Session::default();
+            loop {
+                session.update(&handle);
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+}

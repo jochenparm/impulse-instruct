@@ -20,7 +20,8 @@ fn record(at: u64, port: i32, msg: Msg) -> Record {
         dir: Dir::In,
         client: 20,
         port,
-        msg,
+        msg: crate::midi::monitor::Observed::Midi(msg),
+        parameter: None,
     }
 }
 
@@ -120,7 +121,7 @@ fn the_filter_uses_the_routes_match_a_way_and_a_port() {
     assert!(notes_in.keeps(&note));
     assert!(!notes_in.keeps(&Record {
         dir: Dir::Out,
-        ..note
+        ..note.clone()
     }));
     assert!(!notes_in.keeps(&Record { client: 21, ..note }));
     assert!(!notes_in.keeps(&record(0, 3, Msg::Clock)));
@@ -138,7 +139,8 @@ fn the_log_keeps_the_newest_numbers_them_and_captures_to_a_file() {
         dir: Dir::In,
         client: 20,
         port: 0,
-        msg: Msg::Clock,
+        msg: crate::midi::monitor::Observed::Midi(Msg::Clock),
+        parameter: None,
     };
     monitor.push((0..3).map(tap));
     monitor.capture(None).unwrap();

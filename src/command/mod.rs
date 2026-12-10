@@ -195,6 +195,13 @@ pub enum Command {
         target: ParamTarget,
         points: Vec<AutoPoint>,
     },
+    /// Set a transport-synced oscillator for one track's plug-in parameter
+    /// or MIDI controller. A null modulator removes it.
+    SetModulator {
+        track: TrackId,
+        target: crate::model::ModTarget,
+        modulator: Option<crate::model::Modulator>,
+    },
     /// Carry MIDI from one endpoint to another, through `rules` in order
     /// (none: every message as it comes).  A port is named "client:port",
     /// by its client alone, or by numbers like "20:0"; a virtual port is one
@@ -674,6 +681,7 @@ pub fn apply(
             let clips: Vec<ClipId> = t.clips.iter().map(|c| c.id).collect();
             remove_param_locks(&mut project, author, *track)?;
             project.tracks.retain(|t| t.id != *track);
+            project.modulators.retain(|m| m.track != *track);
             for scene in &mut project.scenes {
                 if scene.clips.contains_key(track) {
                     Arc::make_mut(scene).clips.remove(track);
@@ -718,6 +726,13 @@ pub fn apply(
                 .as_ref();
             if current.map(|i| &i.plugin) != plugin.as_ref() {
                 remove_param_locks(&mut project, author, *track)?;
+                project.modulators.retain(|m| {
+                    m.track != *track
+                        || !matches!(
+                            m.target,
+                            crate::model::ModTarget::Param { insert: None, .. }
+                        )
+                });
                 let instrument = plugin.as_ref().map(|plugin| Instrument {
                     plugin: plugin.clone(),
                     params: Default::default(),
@@ -1168,6 +1183,7 @@ pub fn apply(
         | Command::SetBusMix { .. }
         | Command::SetSend { .. }
         | Command::SetMasterGain { .. }
+        | Command::SetModulator { .. }
         | Command::SetAutomation { .. } => {
             (project, created) = mixer::apply(project, cmd, author)?;
         }
