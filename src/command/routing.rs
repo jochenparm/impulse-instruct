@@ -1,9 +1,10 @@
-//! The project's MIDI routes.  They are the studio's wiring, so only the
-//! user, the API and MCP change them, never an agent.
+//! The project's MIDI routes and controller bindings.  They are the
+//! studio's wiring, so only the user, the API and MCP change them, never an
+//! agent.
 
 use super::{Author, Command, Created, Refusal};
 use crate::model::Project;
-use crate::model::routing::{Route, RouteId};
+use crate::model::routing::{Binding, BindingId, Route, RouteId};
 
 fn invalid<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal::Invalid(why.into()))
@@ -62,6 +63,38 @@ pub(super) fn apply(
                 r.enabled = *enabled;
             }
             r.check().map_err(Refusal::Invalid)?;
+        }
+        Command::Bind {
+            from,
+            when,
+            track,
+            target,
+        } => {
+            let t = project.track(*track).ok_or(Refusal::NoTrack(*track))?;
+            if let Some(insert) = target.insert
+                && !t.inserts.iter().any(|i| i.id == insert)
+            {
+                return invalid(format!("{insert} is not on {track}"));
+            }
+            let id = BindingId(project.next_id);
+            let binding = Binding {
+                id,
+                from: from.clone(),
+                when: when.clone(),
+                track: *track,
+                target: *target,
+            };
+            binding.check().map_err(Refusal::Invalid)?;
+            project.next_id += 1;
+            project.bindings.push(binding);
+            created = Some(Created::Binding(id));
+        }
+        Command::Unbind { binding } => {
+            let before = project.bindings.len();
+            project.bindings.retain(|b| b.id != *binding);
+            if project.bindings.len() == before {
+                return invalid(format!("there is no {binding}"));
+            }
         }
         _ => unreachable!("not one of the routes' commands: {cmd:?}"),
     }

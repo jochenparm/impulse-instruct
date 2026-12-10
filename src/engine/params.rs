@@ -142,6 +142,20 @@ impl Parameters {
         true
     }
 
+    /// Set parameter `id` from a controller's 0..=127 `amount`: spread over
+    /// its range, on a step for a stepped one.
+    pub fn ride(&self, id: u32, amount: u8) -> bool {
+        let Some(p) = self.get(id) else {
+            return false;
+        };
+        let mut at = f64::from(amount.min(127)) / 127.0;
+        if p.steps > 0 {
+            let steps = f64::from(p.steps);
+            at = (at * steps).round() / steps;
+        }
+        self.preview(id, (p.min + at * (p.max - p.min)).clamp(p.min, p.max))
+    }
+
     pub(crate) fn drain(&self, events: &mut Vec<Event>) {
         if events.len() == events.capacity() || !self.dirty.load(Ordering::Acquire) {
             return;
