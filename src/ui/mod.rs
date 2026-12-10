@@ -10,6 +10,7 @@ mod mixer;
 pub mod mixer_routing;
 pub(crate) mod piano_roll;
 pub mod producer;
+pub mod routing;
 mod scenes;
 pub(crate) mod step_grid;
 pub mod theme;

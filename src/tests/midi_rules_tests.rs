@@ -365,3 +365,19 @@ fn routes_are_checked_switched_and_kept_from_agents() {
         "there is no route 9"
     );
 }
+
+#[test]
+fn rules_shown_for_editing_leave_out_what_they_do_not_test_and_read_back() {
+    let rules = vec![rule(
+        Match {
+            channels: Some(vec![0, 9]),
+            keys: Some(Range { lo: 36, hi: 51 }),
+            ..Match::default()
+        },
+        vec![Action::MapNote { from: 36, to: 35 }, Action::Drop],
+    )];
+    let text = crate::ui::routing::rules_text(&rules);
+    assert!(!text.contains("null"), "{text}");
+    let back: Vec<Rule> = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, rules);
+}
