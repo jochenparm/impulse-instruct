@@ -1932,6 +1932,8 @@ version = "0.1.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
+ "lv2-sys",
+ "vst3",
 ]
 
 [[package]]
