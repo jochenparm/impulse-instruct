@@ -33,6 +33,8 @@ Select a track to choose its instrument, open its native editor or search its pa
 
 Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
 
+In **Automation**, choose an instrument or insert parameter for the selected clip. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
+
 Open **Mixer routing** to edit the selected track's inserts and sends, add buses or adjust the master chain. Select another track in the track list to route it through the same buses.
 
 Open **MIDI routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them, then use the route list below the matrix to edit the rules.
