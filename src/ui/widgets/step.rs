@@ -5,6 +5,12 @@ use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2};
 
 use crate::ui::theme;
 
+const PAINT_DIRECTION: &str = "step_paint_dir";
+
+pub(crate) fn cancel_paint(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<bool>(egui::Id::unique(PAINT_DIRECTION)));
+}
+
 // ─── Step Button ─────────────────────────────────────────────────────────────
 
 /// A sequencer step button with neumorphic raised/pressed chrome style.
@@ -49,7 +55,7 @@ pub fn step_button(
     // this frame.  The key is a single global `Id` because only one
     // pointer can be mid-drag at a time — two grids can coexist because
     // the pointer can only be hovering over one cell per frame.
-    let paint_key = egui::Id::unique("step_paint_dir");
+    let paint_key = egui::Id::unique(PAINT_DIRECTION);
     let mut action: Option<bool> = None;
 
     // Plain click (including touch-tap) → toggle.
@@ -61,7 +67,10 @@ pub fn step_button(
         let dir = !active;
         ui.ctx().data_mut(|d| d.insert_temp(paint_key, dir));
         action = Some(dir);
-    } else if response.contains_pointer() && ui.input(|i| i.pointer.primary_down()) {
+    } else if ui.is_enabled()
+        && response.contains_pointer()
+        && ui.input(|i| i.pointer.primary_down())
+    {
         // Pointer is down and has entered this cell — honour the paint
         // direction set at drag start.  `active != d` check keeps the
         // gesture idempotent: hovering over a cell that already matches
@@ -78,7 +87,7 @@ pub fn step_button(
     // doing it here instead of a central loop keeps step_button self-
     // contained.
     if !ui.input(|i| i.pointer.primary_down()) {
-        ui.ctx().data_mut(|d| d.remove::<bool>(paint_key));
+        cancel_paint(ui.ctx());
     }
 
     if ui.is_rect_visible(rect) {
