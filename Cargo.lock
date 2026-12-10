@@ -1893,6 +1893,7 @@ dependencies = [
  "lv2-sys",
  "rtrb",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "vst3",
  "x11rb",

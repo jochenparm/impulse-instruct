@@ -24,6 +24,8 @@ use clack_extensions::params::{
     ParamInfoFlags, ParamRescanFlags, PluginParams,
 };
 use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl, PluginPosixFd};
+use clack_extensions::preset_discovery::HostPresetLoadImpl;
+use clack_extensions::preset_discovery::prelude::{HostPresetLoad, Location, PluginPresetLoad};
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::tail::PluginTail;
 use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
@@ -41,9 +43,10 @@ use km_ipc::handover::Block;
 use km_ipc::shm::{
     EV_CC, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND, MAX_EVENTS, TRANSPORT_PLAYING,
 };
-use km_ipc::wire::{self, Edit, Notice, PluginDesc};
+use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 
 use crate::backend::{Activated, Backend, Host, Processor, TimerRequest};
+use crate::clap_presets::{self, Found};
 
 /// The only kind of editor the helper's window can hold.
 const EMBEDDED_X11: GuiConfiguration<'static> = GuiConfiguration {
@@ -140,6 +143,8 @@ struct MainThread {
     timers: RefCell<Vec<u32>>,
     fds: RefCell<Vec<RawFd>>,
     latency_changed: Cell<bool>,
+    /// Why the last preset did not load, if the plugin said.
+    preset_error: RefCell<Option<String>>,
 }
 
 impl MainThreadHandler<'_> for MainThread {}
@@ -244,6 +249,24 @@ impl HostLatencyImpl for MainThread {
     }
 }
 
+impl HostPresetLoadImpl for MainThread {
+    fn on_error(
+        &self,
+        _location: Location,
+        _load_key: Option<&CStr>,
+        os_error: i32,
+        message: Option<&CStr>,
+    ) {
+        let why = message.map_or_else(
+            || format!("error {os_error}"),
+            |m| m.to_string_lossy().into_owned(),
+        );
+        *self.preset_error.borrow_mut() = Some(why);
+    }
+
+    fn loaded(&self, _location: Location, _load_key: Option<&CStr>) {}
+}
+
 struct KmHost;
 
 impl HostHandlers for KmHost {
@@ -260,6 +283,7 @@ impl HostHandlers for KmHost {
             .register::<HostState>()
             .register::<HostLatency>()
             .register::<HostLog>()
+            .register::<HostPresetLoad>()
             .register::<HostThreadCheck>();
     }
 }
@@ -291,7 +315,12 @@ impl<F: FnMut(u32, Edit)> OutputEventBuffer for Edits<F> {
 
 struct ClapBackend {
     instance: PluginInstance<KmHost>,
+    /// The plugin's file, for its preset providers.
+    entry: PluginEntry,
     desc: PluginDesc,
+    preset_load: Option<PluginPresetLoad>,
+    /// Its presets, once listed.
+    presets: Option<Vec<(Preset, Found)>>,
     audio_ports: Option<PluginAudioPorts>,
     params: Option<PluginParams>,
     state: Option<PluginState>,
@@ -322,6 +351,16 @@ pub fn ids(path: &Path) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+fn host_info() -> Result<HostInfo, String> {
+    HostInfo::new(
+        "Kapellmeister",
+        "Kapellmeister",
+        "",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     // SAFETY: loading a plugin runs its code, which can do anything; keeping
     // that out of the app is what this helper process is for.
@@ -336,13 +375,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         .find(|d| plugin_id.is_empty() || has_id(d.id()))
         .ok_or_else(|| format!("no plugin `{plugin_id}` in {}", path.display()))?;
     let id = descriptor.id().ok_or("the plugin has no id")?;
-    let info = HostInfo::new(
-        "Kapellmeister",
-        "Kapellmeister",
-        "",
-        env!("CARGO_PKG_VERSION"),
-    )
-    .map_err(|e| e.to_string())?;
+    let info = host_info()?;
     let main_thread = thread_token();
     let mut instance = PluginInstance::<KmHost>::new(
         move |_| Shared {
@@ -377,6 +410,9 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         has_editor: gui.is_some(),
     };
     Ok(Box::new(ClapBackend {
+        entry: entry.clone(),
+        preset_load: plugin.get_extension(),
+        presets: None,
         desc,
         audio_ports,
         params: plugin.get_extension(),
@@ -519,6 +555,36 @@ impl Backend for ClapBackend {
         let ext = self.state.ok_or("the plugin has no state")?;
         ext.load(&self.instance.plugin_handle(), &mut state)
             .map_err(|e| e.to_string())
+    }
+
+    fn presets(&mut self) -> Result<Vec<Preset>, String> {
+        if self.presets.is_none() {
+            let info = host_info()?;
+            let found = clap_presets::discover(&self.entry, &self.desc.id, &info);
+            self.presets = Some(found);
+        }
+        let listed = self.presets.as_deref().unwrap_or_default();
+        Ok(listed.iter().map(|(preset, _)| preset.clone()).collect())
+    }
+
+    fn load_preset(&mut self, id: &str) -> Result<(), String> {
+        let ext = self.preset_load.ok_or("the plugin cannot load presets")?;
+        let at = Found::from_id(id)?;
+        let (path, key) = at.raw()?;
+        let location = match &path {
+            None => Location::Plugin,
+            Some(path) => Location::File { path },
+        };
+        self.instance
+            .access_handler(|h| h.preset_error.borrow_mut().take());
+        let loaded =
+            ext.load_from_location(&self.instance.plugin_handle(), location, key.as_deref());
+        loaded.map_err(|_| {
+            let why = self
+                .instance
+                .access_handler(|h| h.preset_error.borrow_mut().take());
+            why.unwrap_or_else(|| format!("the plugin did not load preset {id}"))
+        })
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {

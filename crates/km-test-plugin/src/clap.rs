@@ -12,8 +12,13 @@ use clack_extensions::note_ports::{
     PluginNotePortsImpl,
 };
 use clack_extensions::params::{
-    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
-    PluginMainThreadParams, PluginParams,
+    HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
+    PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
+};
+use clack_extensions::preset_discovery::prelude::{
+    Flags, IndexerInfo, Location, LocationInfo, MetadataReceiver, PluginPresetLoad,
+    PluginPresetLoadImpl, PresetDiscoveryFactoryImpl, PresetDiscoveryFactoryWrapper,
+    ProviderDescriptor, ProviderImpl, ProviderInstance, UniversalPluginId,
 };
 use clack_extensions::state::{PluginState, PluginStateImpl};
 use clack_plugin::events::spaces::CoreEventSpace;
@@ -25,7 +30,10 @@ use clack_plugin::utils::Cookie;
 use clack_plugin::entry::prelude::*;
 
 use crate::delay::Delay;
-use crate::synth::{PARAMS, Params, Synth};
+use crate::synth::{GAIN, OCTAVE, PARAMS, Params, Synth};
+
+/// The one preset: "Quiet", gain 0.25 at the written octave.
+const QUIET: &std::ffi::CStr = c"quiet";
 
 /// The parameter values, shared by the audio and the main thread.
 pub struct Shared {
@@ -60,6 +68,7 @@ impl Plugin for Sine {
             .register::<PluginAudioPorts>()
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
+            .register::<PluginPresetLoad>()
             .register::<PluginState>();
     }
 }
@@ -79,15 +88,34 @@ impl DefaultPluginFactory for Sine {
     }
 
     fn new_main_thread<'a>(
-        _host: HostMainThreadHandle<'a>,
+        host: HostMainThreadHandle<'a>,
         shared: &'a Shared,
     ) -> Result<MainThread<'a>, PluginError> {
-        Ok(MainThread { shared })
+        Ok(MainThread { shared, host })
     }
 }
 
 pub struct MainThread<'a> {
     shared: &'a Shared,
+    host: HostMainThreadHandle<'a>,
+}
+
+impl PluginPresetLoadImpl for MainThread<'_> {
+    fn load_from_location(
+        &self,
+        location: Location,
+        load_key: Option<&std::ffi::CStr>,
+    ) -> Result<(), PluginError> {
+        if location != Location::Plugin || load_key != Some(QUIET) {
+            return Err(PluginError::Message("no such preset"));
+        }
+        self.shared.params.set(GAIN, 0.25);
+        self.shared.params.set(OCTAVE, 0.0);
+        if let Some(params) = self.host.get_extension::<HostParams>() {
+            params.rescan(&self.host, ParamRescanFlags::VALUES);
+        }
+        Ok(())
+    }
 }
 
 impl<'a> PluginMainThread<'a, Shared> for MainThread<'a> {}
@@ -282,9 +310,64 @@ impl PluginAudioProcessorParams for Processor<'_> {
     }
 }
 
+/// The instrument's presets: one, inside the plugin.
+struct Presets {
+    provider: ProviderDescriptor,
+}
+
+impl PresetDiscoveryFactoryImpl for Presets {
+    fn provider_count(&self) -> u32 {
+        1
+    }
+
+    fn provider_descriptor(&self, index: u32) -> Option<&ProviderDescriptor> {
+        (index == 0).then_some(&self.provider)
+    }
+
+    fn create_provider<'a>(
+        &'a self,
+        indexer: IndexerInfo<'a>,
+        provider_id: &std::ffi::CStr,
+    ) -> Option<ProviderInstance<'a>> {
+        (Some(provider_id) == self.provider.id()).then(|| {
+            ProviderInstance::new(indexer, &self.provider, |mut indexer| {
+                let inside = LocationInfo {
+                    name: c"KM Test",
+                    flags: Flags::IS_FACTORY_CONTENT,
+                    location: Location::Plugin,
+                };
+                indexer
+                    .declare_location(inside)
+                    .map_err(|_| PluginError::Message("the host took no location"))?;
+                Ok(Provider)
+            })
+        })
+    }
+}
+
+struct Provider;
+
+impl ProviderImpl<'_> for Provider {
+    fn get_metadata(
+        &mut self,
+        location: Location,
+        receiver: &mut MetadataReceiver,
+    ) -> Result<(), PluginError> {
+        if location == Location::Plugin {
+            receiver
+                .begin_preset(Some(c"Quiet"), Some(QUIET))
+                .map_err(|_| PluginError::Message("the host took no preset"))?
+                .add_plugin_id(UniversalPluginId::clap(c"kapellmeister.test.sine"))
+                .add_feature(c"lead");
+        }
+        Ok(())
+    }
+}
+
 /// The library's CLAP plugins: the instrument and the delay effect.
 pub struct TestPlugins {
     factory: PluginFactoryWrapper<Factory>,
+    presets: PresetDiscoveryFactoryWrapper<Presets>,
 }
 
 struct Factory {
@@ -299,11 +382,16 @@ impl Entry for TestPlugins {
                 sine: Sine::get_descriptor(),
                 delay: Delay::descriptor(),
             }),
+            presets: PresetDiscoveryFactoryWrapper::new(Presets {
+                provider: ProviderDescriptor::new("kapellmeister.test.presets", "KM Test")
+                    .with_vendor("Kapellmeister"),
+            }),
         })
     }
 
     fn declare_factories<'a>(&'a self, builder: &mut EntryFactories<'a>) {
         builder.register_factory(&self.factory);
+        builder.register_factory(&self.presets);
     }
 }
 
