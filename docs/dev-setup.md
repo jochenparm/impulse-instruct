@@ -9,6 +9,8 @@
 | **System packages** | `sudo apt install build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
 | **Ableton Link** (default `link` feature) | `cmake` and a C++ compiler |
 
+For the X11 performance recorder, install `ffmpeg` and `x11-utils`. Application audio capture also uses `pactl` and `parec` from `pulseaudio-utils` with PulseAudio or PipeWire-Pulse.
+
 ## Quick start
 
 ```bash
@@ -25,6 +27,7 @@ cp .env.example .env    # optional: API keys for the agents
 | `./scripts/run-tests.sh` | Unit tests, coverage (`--coverage`), watch mode (`--watch`) or the local plugin suites (`--plugins`) |
 | `./scripts/build-all.sh` | Release binaries of the app and the helper into `dist/` |
 | `./scripts/bump-version.sh <version>` | Set the version, commit, and tag a release |
+| `demo/record-demo.sh [OUTPUT.mp4] --seconds N` | Record the running window and its playback stream. Use `--no-audio` for video alone. |
 
 ## Real-time priority for plugin helpers
 
@@ -64,9 +67,9 @@ The repository is a Cargo workspace.
 | `src/engine/device.rs` | The output device, its settings (`~/.kapellmeister/settings.json`) and the audio thread's core |
 | `src/clock.rs` | Renders blocks ahead of real time for the MIDI output when no audio device plays |
 | `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`) and where the helper binary is |
-| `src/ui/` | The window (`mod.rs`), grayscale theme, widgets, window icon, the mixer's routing panel (`mixer_routing.rs`) |
-| `src/api/` | HTTP API (axum): commands (`cmd.rs`), the plugin engine (`engine.rs`); `guard.rs` decides who may call it |
-| `src/llm/` | Cloud model backend and accounting, reply repair, strict tool schemas, style briefs, speech |
+| `src/ui/` | The window, clip and timeline editors, instrument and mixer panels, MIDI routing, monitor and Devices |
+| `src/api/` | HTTP command and project routes, the MCP server, plugin engine and MIDI. `guard.rs` controls access |
+| `src/llm/` | Model backends, tool schemas, spending, style briefs and speech |
 | `src/config.rs`, `src/secrets.rs` | `config.json` (providers, models, speech); API keys from the environment or `.env` |
 | `src/console.rs` | Logging to stderr and to the console pane |
 | `src/history.rs` | Labelled undo and redo over snapshots |
