@@ -41,7 +41,7 @@ The agents run on cloud models (OpenAI and Anthropic), called directly over HTTP
 
 ---
 
-## v0.7.9 — Pre-release
+## v0.8.0 — Pre-release
 
 **This is pre-release software.** It works and makes sound, but expect rough edges. The UI is functional but visually unpolished in places.
 
