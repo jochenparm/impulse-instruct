@@ -343,3 +343,30 @@ fn undoing_an_insert_parameter_restores_what_the_plugin_played() {
     handle.undo().recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(gain_of(&handle, typed), Some(1.0));
 }
+
+#[test]
+fn moving_onto_another_point_keeps_one_value_per_tick() {
+    use crate::ui::automation::edit_points;
+
+    let a = AutoPoint {
+        tick: 0,
+        value: -12.0,
+    };
+    let b = AutoPoint {
+        tick: 60,
+        value: 3.0,
+    };
+    let c = AutoPoint {
+        tick: 120,
+        value: -6.0,
+    };
+    let moved = AutoPoint {
+        tick: c.tick,
+        value: 2.5,
+    };
+    assert_eq!(
+        edit_points(&[a, b, c], Some(b.tick), Some(moved)),
+        [a, moved]
+    );
+    assert_eq!(edit_points(&[a], Some(a.tick), None), []);
+}
