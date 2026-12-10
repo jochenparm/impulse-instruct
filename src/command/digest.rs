@@ -62,6 +62,28 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
             None => format!("removed the instrument of {}", track_name(*track)),
         },
+        Command::SetMix {
+            track,
+            gain,
+            pan,
+            mute,
+            solo,
+        } => {
+            let mut line = format!("mixed {}", track_name(*track));
+            if let Some(v) = gain {
+                line += &format!(", gain {v:.2}");
+            }
+            if let Some(v) = pan {
+                line += &format!(", pan {v:.2}");
+            }
+            if let Some(v) = mute {
+                line += if *v { ", muted" } else { ", unmuted" };
+            }
+            if let Some(v) = solo {
+                line += if *v { ", solo on" } else { ", solo off" };
+            }
+            line
+        }
         Command::SetMidiOut { track, port, .. } => match port {
             Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),
             None => format!("stopped the MIDI output of {}", track_name(*track)),
@@ -199,6 +221,15 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
                 .map(|m| format!(", MIDI to {} channel {}", m.port, m.channel))
                 .unwrap_or_default(),
         );
+        if focus == Some(track.id) || track.mix != Default::default() {
+            out += &format!(
+                "  gain {:.2}, pan {:.2}{}{}\n",
+                track.mix.gain,
+                track.mix.pan,
+                if track.mix.mute { ", muted" } else { "" },
+                if track.mix.solo { ", solo" } else { "" }
+            );
+        }
         let active = perf.active.get(&track.id).map(|a| a.clip);
         for clip in &track.clips {
             out += &format!(
