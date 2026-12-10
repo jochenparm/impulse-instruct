@@ -24,7 +24,7 @@ pub mod voice;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick, unbounded};
@@ -34,6 +34,7 @@ use crate::command::digest::{digest_since, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor;
 use crate::config;
+use crate::engine::params::Parameters;
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{ListenPoint, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
@@ -583,6 +584,8 @@ enum Finished {
     Plan(Outcome),
     Compose(String, Outcome),
     Touch(String, Outcome),
+    /// This instance returned no presets or failed. Other instances may still have a catalog.
+    PresetsUnavailable(String, Option<Line>),
     /// Work beside the turns that only has something to say.
     Note(Vec<Line>),
     /// What the user said, in words.
@@ -632,6 +635,7 @@ pub fn spawn_with(
         seen: BTreeMap::new(),
         asked: BTreeSet::new(),
         indexed: BTreeSet::new(),
+        tried_banks: BTreeMap::new(),
         moved_rev: 0,
         scanned: Instant::now(),
         status: handle.status.clone(),
@@ -663,8 +667,10 @@ struct Leader {
     seen: BTreeMap<String, u64>,
     /// Plugins a profile was asked for in this session, written or not.
     asked: BTreeSet<String>,
-    /// Plugins whose presets were asked for in this session.
+    /// Plugins with a stored catalog or a discovery request in flight.
     indexed: BTreeSet<String>,
+    /// The last instance tried on each track, including runs that returned no presets.
+    tried_banks: BTreeMap<TrackId, Weak<Parameters>>,
     /// The revision up to which the user's parameter moves were noted.
     moved_rev: u64,
     scanned: Instant,
@@ -827,21 +833,32 @@ impl Leader {
     fn index_presets(&mut self, project: &crate::model::Project) {
         let library = sounds::Sounds::at(&self.outside.home);
         let shared = self.conductor.shared();
+        self.tried_banks
+            .retain(|track, bank| bank.strong_count() > 0 && project.track(*track).is_some());
         let unlisted = project.tracks.iter().find_map(|track| {
             let plugin = &track.instrument.as_ref()?.plugin;
-            if self.indexed.contains(plugin) || shared.controls(track.id, plugin).is_none() {
+            if self.indexed.contains(plugin) {
+                return None;
+            }
+            let bank = Arc::downgrade(&shared.controls(track.id, plugin)?);
+            if self
+                .tried_banks
+                .get(&track.id)
+                .is_some_and(|tried| tried.ptr_eq(&bank))
+            {
                 return None;
             }
             if library.indexed(plugin) {
                 self.indexed.insert(plugin.clone());
                 return None;
             }
-            Some((track.id, plugin.clone()))
+            Some((track.id, plugin.clone(), bank))
         });
-        let Some((track, plugin)) = unlisted.filter(|_| self.turns < MAX_TURNS) else {
+        let Some((track, plugin, bank)) = unlisted.filter(|_| self.turns < MAX_TURNS) else {
             return;
         };
         self.indexed.insert(plugin.clone());
+        self.tried_banks.insert(track, bank);
         let name = self
             .registry
             .get(&plugin)
@@ -850,15 +867,19 @@ impl Leader {
         self.start(move || {
             let listed = presets(track, &plugin)
                 .and_then(|presets| Ok((library.index(&plugin, &presets)?, presets.len())));
-            Finished::Note(match listed {
-                Ok((true, count)) => vec![note(format!(
+            match listed {
+                Ok((true, count)) => Finished::Note(vec![note(format!(
                     "Found {count} presets of {name}: find_sounds lists them."
-                ))],
-                Ok((false, _)) => Vec::new(),
-                Err(why) => vec![note(format!(
-                    "Could not list the presets of {name}: {why}."
-                ))],
-            })
+                ))]),
+                Ok((false, 0)) => Finished::PresetsUnavailable(plugin, None),
+                Ok((false, _)) => Finished::Note(Vec::new()),
+                Err(why) => Finished::PresetsUnavailable(
+                    plugin,
+                    Some(note(format!(
+                        "Could not list the presets of {name}: {why}."
+                    ))),
+                ),
+            }
         });
     }
 
@@ -1296,6 +1317,12 @@ impl Leader {
                 self.band_changes(&outcome.effects);
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
+            }
+            Finished::PresetsUnavailable(plugin, reason) => {
+                self.indexed.remove(&plugin);
+                if let Some(line) = reason {
+                    self.say(vec![line]);
+                }
             }
             Finished::Note(lines) => self.say(lines),
             Finished::Heard(words) => {
