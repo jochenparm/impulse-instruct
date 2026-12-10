@@ -83,6 +83,8 @@ Generate a hardware profile from a text MIDI implementation chart with `kapellme
 
 Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Choose **Monitor port** and **Monitor profile** to see names and values in **MIDI monitor**. In the example, controller 74 reads as Cutoff and program change 7 reads as Warm Pad. Program numbers in profiles are zero-based. The studio remembers port assignments across songs.
 
+API clients can assign the example profile with `PUT /api/midi/studio` and `{"profiles":{"Synth:Input":"synth"}}` when the file is named `synth.json`. Use the exact port name from `GET /api/midi/routes`. Supplying `profiles` replaces the assignment map. A decoded monitor row keeps its raw `msg` and includes `"decoded":{"parameter":"Cutoff","value":96}` or `"decoded":{"program":"Warm Pad","value":7}` when the profile matches.
+
 The Producer and players can look up hardware controls by name with `list_device_parameters`. Their `device_param_set` tool uses the output and channel configured on a writable track and sends the named value when the turn takes effect.
 
 To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/network-midi.md).

@@ -202,3 +202,49 @@ fn dense_step_events_leave_space_for_later_note_offs_and_plugin_restores() {
         );
     }
 }
+
+#[test]
+fn the_placement_gates_the_envelope_at_each_loop_and_its_trim_releases_it() {
+    use crate::command::{Author, Session, apply};
+    use crate::sequencer::render::compile_playback;
+    use serde_json::json;
+    let mut session = Session::default();
+    for cmd in [
+        json!({"cmd":"add_track","name":"Placed"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"notes":[{"start":0,"len":100,"pitch":42}]}),
+        json!({"cmd":"place_clip","clip":1,"start":10,"len":20}),
+        json!({"cmd":"set_loop_region","region":{"start":10,"end":50}}),
+        json!({"cmd":"play"}),
+    ] {
+        session = apply(
+            session,
+            &serde_json::from_value(cmd).unwrap(),
+            &Author::User,
+            0,
+        )
+        .unwrap()
+        .0;
+    }
+    let mut s = compile_playback(&session.project, &session.perf, None);
+    for shape in [Shape::Random, Shape::Step] {
+        lanes(&mut s, shape);
+        for block in [7, 53, 128] {
+            let heard = controls(&s, block, 100, 0.);
+            assert_eq!(heard[10..50], heard[50..90]);
+        }
+        s.modulators.clear();
+    }
+    lanes(&mut s, Shape::Envelope);
+    let first = controls(&s, 1, 100, 0.);
+    for block in [7, 53, 128] {
+        assert_eq!(controls(&s, block, 100, 0.), first);
+    }
+    for tick in [10, 50, 90] {
+        assert_eq!(first[tick].1, 0);
+        assert_eq!(first[tick + 4].1, 100);
+    }
+    for tick in [30, 70] {
+        assert_eq!(first[tick].1, 60);
+        assert_eq!(first[tick + 8].1, 0);
+    }
+}

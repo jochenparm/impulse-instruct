@@ -39,6 +39,35 @@ pub fn due(origin: Instant, sample: u64, sample_rate: f64) -> Instant {
     origin + Duration::from_secs_f64(sample as f64 / sample_rate)
 }
 
+/// Feed the same timestamped MIDI stream from the software clock and audio engine.
+/// Keep headroom for notes and releases when a dense control lane floods the ring.
+pub(crate) fn send_midi(
+    ring: &mut Producer<Timed>,
+    events: &Events,
+    heard: Instant,
+    rate: f64,
+    epoch: u64,
+    change: Option<(u32, u64)>,
+) {
+    let reserve = (ring.buffer().capacity() / 4).min(crate::sequencer::render::MAX_SOUNDING);
+    for e in events.as_slice() {
+        match e.kind {
+            EventKind::Param { .. } | EventKind::ModParam { .. } => continue,
+            EventKind::ModCc { value: Some(_), .. } if ring.slots() <= reserve => continue,
+            _ => {}
+        }
+        let epoch = change
+            .filter(|(frame, _)| e.frame >= *frame)
+            .map_or(epoch, |(_, new)| new);
+        let _ = ring.push(Timed {
+            epoch,
+            due: due(heard, u64::from(e.frame), rate),
+            track: e.track,
+            kind: e.kind,
+        });
+    }
+}
+
 /// Run the clock on its own thread.  Events go to `events`; when that ring
 /// is full they are dropped.
 pub fn spawn(ports: ClockPorts, shared: Arc<Shared>, events: Producer<Timed>) -> JoinHandle<()> {
@@ -120,25 +149,10 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         let heard = if was_playing {
             due(origin, start, SAMPLE_RATE)
         } else {
-            Instant::now()
+            began
         };
-        for e in out.as_slice() {
-            if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. }) {
-                continue;
-            }
-            let epoch = next
-                .as_deref()
-                .filter(|_| switched.is_some_and(|f| e.frame >= f))
-                .unwrap_or(snap)
-                .epoch;
-            let timed = Timed {
-                epoch,
-                due: due(heard, u64::from(e.frame), SAMPLE_RATE),
-                track: e.track,
-                kind: e.kind,
-            };
-            let _ = events.push(timed);
-        }
+        let change = switched.zip(next.as_deref().map(|n| n.epoch));
+        send_midi(&mut events, &out, heard, SAMPLE_RATE, snap.epoch, change);
         if switched.is_some()
             && let Some(new) = next.take()
             && let Some(old) = cur.replace(new)

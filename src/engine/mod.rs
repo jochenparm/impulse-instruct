@@ -35,9 +35,7 @@ use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
 use crate::model::{PPQ, bar_ticks};
-use crate::sequencer::render::{
-    EventKind, Events, PlaybackSnapshot, RenderState, render_with_live,
-};
+use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, render_with_live};
 
 /// Share of a block's period the engine waits for the chains.
 pub const DEADLINE: f64 = 0.85;
@@ -304,23 +302,8 @@ impl Engine {
             tick: start_tick,
             rate,
         });
-        for e in self.events.as_slice() {
-            if matches!(
-                e.kind,
-                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::ModCc { .. }
-            ) {
-                let epoch = next
-                    .filter(|_| switched.is_some_and(|f| e.frame >= f))
-                    .unwrap_or(cur)
-                    .epoch;
-                let _ = self.midi.push(Timed {
-                    epoch,
-                    due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
-                    track: e.track,
-                    kind: e.kind,
-                });
-            }
-        }
+        let change = switched.zip(next.map(|n| n.epoch));
+        crate::clock::send_midi(&mut self.midi, &self.events, heard, sr, cur.epoch, change);
 
         let bar = f64::from(bar_ticks(tempo.num, tempo.den));
         let bar_index = (start_tick / bar).floor();

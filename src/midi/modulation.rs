@@ -86,3 +86,33 @@ impl Pending {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clock::Timed, sequencer::render::EventKind};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn old_or_discontinued_lookahead_cannot_reach_the_port() {
+        let start = Instant::now();
+        let event = |epoch, ms, value| Timed {
+            epoch,
+            due: start + Duration::from_millis(ms),
+            track: TrackId(0),
+            kind: EventKind::ModCc {
+                controller: 74,
+                value,
+            },
+        };
+        let mut pending = Pending::default();
+        pending.push(event(2, 5, Some(12)));
+        pending.due(start, 2, |_| panic!("ahead of its timestamp"));
+        pending.push(event(3, 10, Some(50)));
+        pending.push(event(3, 15, Some(70)));
+        pending.push(event(3, 12, None));
+        let mut sent = vec![];
+        pending.due(start + Duration::from_millis(16), 3, |ev| sent.push(ev));
+        assert_eq!(sent, [event(3, 10, Some(50)), event(3, 12, None)]);
+    }
+}

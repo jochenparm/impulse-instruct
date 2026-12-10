@@ -87,22 +87,7 @@ impl Gates {
             let m = &lane.modulator;
             if m.shape != Shape::Envelope {
                 if playing {
-                    emit(lane, Some(m.value_at(span.from)), span.frame, out);
-                    if matches!(m.shape, Shape::Step | Shape::Random) {
-                        let period = f64::from(m.period_ticks);
-                        let mut boundary = ((span.from / period).floor() + 1.0) * period;
-                        while boundary < span.to && out.controls.len() < out.controls.capacity() {
-                            let frame = span.control_frame(boundary);
-                            if frame < span.end {
-                                emit(lane, Some(m.value_at(boundary)), frame, out);
-                            }
-                            let next = boundary + period;
-                            if next <= boundary {
-                                break;
-                            }
-                            boundary = next;
-                        }
-                    }
+                    periodic(lane, snap, span, out);
                 }
                 continue;
             }
@@ -153,6 +138,37 @@ impl Gates {
             })
         });
         *first = out.list.len();
+    }
+}
+
+/// The original LFO phase runs continuously. Held sequences address song
+/// positions, so revisiting a position in an arrangement recalls its level.
+fn periodic(lane: &Modulation, snap: &PlaybackSnapshot, span: &Span, out: &mut Events) {
+    let m = &lane.modulator;
+    if !matches!(m.shape, Shape::Step | Shape::Random) {
+        emit(lane, Some(m.value_at(span.from)), span.frame, out);
+        return;
+    }
+    let whole = span.from.floor();
+    let local = snap
+        .song
+        .as_ref()
+        .and_then(|s| s.position(whole as u64))
+        .map_or(span.from, |t| t as f64 + (span.from - whole));
+    let offset = span.from - local;
+    emit(lane, Some(m.value_at(local)), span.frame, out);
+    let period = f64::from(m.period_ticks);
+    let mut boundary = ((local / period).floor() + 1.) * period;
+    while boundary < span.to - offset && out.controls.len() < out.controls.capacity() {
+        let frame = span.control_frame(boundary + offset);
+        if frame < span.end {
+            emit(lane, Some(m.value_at(boundary)), frame, out);
+        }
+        let next = boundary + period;
+        if next <= boundary {
+            break;
+        }
+        boundary = next;
     }
 }
 
