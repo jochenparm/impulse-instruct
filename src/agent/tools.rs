@@ -17,7 +17,7 @@ use crate::command::{Author, Command, Created, Refusal, Session, apply};
 use crate::engine::params::Parameters;
 use crate::engine::supervisor::{ListenPoint, Listened};
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
-use crate::model::{BusId, SceneId, Track, TrackId};
+use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
 
 /// Commands an agent is never offered: only the user may lock and unlock.
 const USER_ONLY: [&str; 2] = ["lock", "unlock"];
@@ -40,6 +40,33 @@ const PLAYER_COMMANDS: [&str; 12] = [
 /// The tools only the Producer has, which change who plays rather than the
 /// project.
 const BAND_TOOLS: [&str; 3] = ["hire_player", "dismiss_player", "plan_section"];
+/// The parameters `list_params` is asked for: an insert's, or those of a
+/// track's instrument.
+fn bank_of(
+    project: &crate::model::Project,
+    world: &World<'_>,
+    args: &Map<String, Value>,
+) -> Result<Arc<Parameters>, String> {
+    const LATER: &str =
+        "is not running yet: its parameters are known once this turn has been applied";
+    if let Some(id) = args.get("insert").and_then(Value::as_u64) {
+        let id = InsertId(id as u32);
+        let (_, _, insert) = project
+            .insert(id)
+            .ok_or_else(|| format!("there is no {id}"))?;
+        return (world.insert_params)(id).ok_or_else(|| format!("{} {LATER}", insert.plugin));
+    }
+    let id = track_arg(args)?;
+    let track = project
+        .track(id)
+        .ok_or_else(|| format!("there is no {id}"))?;
+    let plugin = track
+        .instrument
+        .as_ref()
+        .ok_or_else(|| format!("{id} has no instrument"))?;
+    (world.params)(id, &plugin.plugin).ok_or_else(|| format!("{} on {id} {LATER}", plugin.plugin))
+}
+
 /// The listen tool: which point is meant, then what was heard there.
 fn listen(stage: &Stage, world: &World<'_>, args: &Map<String, Value>) -> Result<String, String> {
     let project = &stage.session.project;
@@ -90,6 +117,8 @@ pub struct World<'a> {
     pub players: &'a [String],
     /// The last seconds that sounded at a point of the mix.
     pub listen: &'a dyn Fn(ListenPoint, f32) -> Result<Listened, String>,
+    /// The parameters of an insert, if its plugin runs.
+    pub insert_params: &'a dyn Fn(InsertId) -> Option<Arc<Parameters>>,
 }
 
 /// Whose turn a stage belongs to: it decides which tools exist and which
@@ -228,10 +257,15 @@ fn read_tools() -> Vec<ToolDef> {
         ),
         read_tool(
             "list_params",
-            "Parameters of the instrument running on a track: id, name, range, steps and \
-             current value, in the plugin's own units. set_param takes the id.",
-            json!({ "track": track, "query": query }),
-            &["track", "query"],
+            "Parameters of the instrument running on a track, or of an insert: id, name, range, \
+             steps and current value, in the plugin's own units. set_param (for an instrument) \
+             and set_insert_param take the id. Give a track or an insert.",
+            json!({
+                "track": { "type": ["integer", "null"], "minimum": 0, "description": "Track id." },
+                "insert": { "type": ["integer", "null"], "minimum": 0, "description": "Insert id." },
+                "query": query,
+            }),
+            &["track", "insert", "query"],
         ),
     ]
 }
@@ -372,30 +406,35 @@ fn read(
                 .collect(),
             "plugins",
         )),
-        "list_params" => track_arg(args).and_then(|id| {
-            let track = project.track(id).ok_or_else(|| format!("there is no {id}"))?;
-            let plugin = track
-                .instrument
-                .as_ref()
-                .ok_or_else(|| format!("{id} has no instrument"))?;
-            let bank = (world.params)(id, &plugin.plugin).ok_or_else(|| {
-                format!("{} is not running on {id} yet: its parameters are known once this turn has been applied", plugin.plugin)
-            })?;
+        "list_params" => bank_of(project, world, args).map(|bank| {
             let rows = bank
                 .info
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let steps = if p.steps > 0 { format!(", {} steps", p.steps) } else { String::new() };
-                    let group = if p.group.is_empty() { String::new() } else { format!(" [{}]", p.group) };
+                    let steps = if p.steps > 0 {
+                        format!(", {} steps", p.steps)
+                    } else {
+                        String::new()
+                    };
+                    let group = if p.group.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", p.group)
+                    };
                     format!(
                         "{}  {}{group}: {}..{}{steps}, now {} {}",
-                        p.id, p.name, p.min, p.max, bank.value(i), p.unit
+                        p.id,
+                        p.name,
+                        p.min,
+                        p.max,
+                        bank.value(i),
+                        p.unit
                     )
                 })
                 .filter(|row| matches(row, query))
                 .collect();
-            Ok(listing(rows, "parameters"))
+            listing(rows, "parameters")
         }),
         _ => return None,
     })

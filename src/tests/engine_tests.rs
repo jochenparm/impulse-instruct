@@ -703,6 +703,22 @@ fn a_device_is_named_by_its_id_with_or_without_the_host_or_by_its_name() {
     }
 }
 
+/// The key and parameters of this machine's Surge XT (CLAP), as a helper
+/// reports them: what an agent has to make sense of.
+pub(super) fn surge_xt_parameters() -> (String, Vec<km_ipc::wire::ParamInfo>) {
+    let (helper, _) = fixtures().expect("the helper is built");
+    let data = std::env::temp_dir().join(format!("km-surge-params-{}", std::process::id()));
+    let entries = registry::refresh(&helper, &data).expect("the helper lists its formats");
+    let _ = std::fs::remove_dir_all(&data);
+    let surge = entries
+        .into_iter()
+        .find(|e| e.desc.name == "Surge XT" && e.format == Format::Clap)
+        .expect("Surge XT CLAP is installed");
+    let key = surge.key.clone();
+    let rig = Rig::with(helper, vec![surge], 128, 50.0, a4_all_bar());
+    (key, rig.supervisor.params(TRACK).expect("parameters"))
+}
+
 #[test]
 #[ignore = "needs Surge XT in ~/.clap, ~/.vst3 or ~/.lv2"]
 fn surge_xt_plays_a4_through_the_engine() {

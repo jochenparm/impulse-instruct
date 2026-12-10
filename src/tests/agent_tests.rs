@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::agent::{Line, Memory, Who, ears, label, prompt_turn};
+use crate::agent::{Line, Memory, Outside, Who, label, prompt_turn};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor::{Handle, spawn};
 use crate::llm::backend::BackendError;
@@ -31,7 +31,7 @@ fn ask(
         backend,
         handle,
         &[],
-        &ears(None),
+        &Outside::new(None, "/nonexistent".into()),
         memory,
         prompt,
         &AtomicBool::new(false),
