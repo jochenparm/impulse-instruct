@@ -150,3 +150,107 @@ fn midi_thru_runs_routes_with_the_song_stopped_and_follows_new_ports() {
         s.routes.iter().all(|r| !r.live)
     });
 }
+
+/// Every note and controller message arriving at the test client within
+/// `wait`: (channel, key or controller, velocity or value), velocity 0 for
+/// a note-off.
+fn arrivals(seq: &Seq, wait: Duration) -> Vec<(u8, u8, u8)> {
+    use alsa::seq::EvCtrl;
+    let until = Instant::now() + wait;
+    let mut input = seq.input();
+    let mut got = Vec::new();
+    while Instant::now() < until {
+        if input.event_input_pending(true).unwrap_or(0) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let ev = input.event_input().unwrap();
+        match ev.get_type() {
+            EventType::Noteon | EventType::Noteoff => {
+                let n = ev.get_data::<EvNote>().unwrap();
+                let velocity = if ev.get_type() == EventType::Noteon {
+                    n.velocity
+                } else {
+                    0
+                };
+                got.push((n.channel, n.note, velocity));
+            }
+            EventType::Controller => {
+                let c = ev.get_data::<EvCtrl>().unwrap();
+                got.push((c.channel, c.param as u8, c.value as u8));
+            }
+            _ => {}
+        }
+    }
+    got
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_thru_injects_into_routes_and_panic_ends_what_they_hold() {
+    use crate::midi::io::MidiRequest;
+    use crate::model::routing::Msg;
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared().clone();
+    let seq = Seq::open(None, None, false).expect("ALSA sequencer");
+    seq.set_client_name(c"km inject test").unwrap();
+    let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
+    seq.create_simple_port(c"sink", PortCap::WRITE | PortCap::SUBS_WRITE, kind)
+        .unwrap();
+    let keys = Endpoint::Virtual {
+        name: "km inject keys".into(),
+    };
+    let sink = Endpoint::Port {
+        name: "km inject test:sink".into(),
+    };
+    let up_one = Route {
+        id: RouteId(0),
+        from: keys.clone(),
+        to: sink.clone(),
+        rules: rule(Action::Transpose { semitones: 1 }),
+        enabled: true,
+    };
+    studio::update(&shared, vec![up_one]).unwrap();
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(&shared, "live route", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+
+    let note = |key| Msg::NoteOn {
+        channel: 2,
+        key,
+        velocity: 99,
+    };
+    let arrive = MidiRequest::Arrive {
+        from: keys,
+        msgs: vec![note(60)],
+    };
+    shared.midi(arrive).unwrap();
+    assert_eq!(next_note(&seq), (2, 61, 99));
+    shared
+        .midi(MidiRequest::Send {
+            to: sink,
+            msgs: vec![note(70)],
+        })
+        .unwrap();
+    assert_eq!(next_note(&seq), (2, 70, 99));
+
+    shared.midi(MidiRequest::Panic).unwrap();
+    let got = arrivals(&seq, Duration::from_millis(300));
+    assert_eq!(got.first(), Some(&(2, 61, 0)), "the held note ends first");
+    for channel in 0..16 {
+        for controller in [120, 123, 64] {
+            assert!(
+                got.contains(&(channel, controller, 0)),
+                "{channel}/{controller}: {got:?}"
+            );
+        }
+    }
+    let records = shared.monitor.since(0, &Default::default(), 100);
+    let ins = records
+        .iter()
+        .filter(|r| r.dir == crate::midi::monitor::Dir::In)
+        .count();
+    assert_eq!(ins, 1, "the injected note, as it arrived");
+}

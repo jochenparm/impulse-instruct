@@ -11,9 +11,10 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::conductor::Handle;
+use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Filter;
 use crate::midi::studio;
-use crate::model::routing::Route;
+use crate::model::routing::{Endpoint, Msg, Route};
 
 fn refused(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
@@ -109,6 +110,56 @@ async fn post_capture(State(handle): State<Handle>, Json(body): Json<CaptureBody
     }
 }
 
+/// Messages one injection carries at most.
+const MAX_INJECT: usize = 1024;
+
+#[derive(Deserialize)]
+struct InjectBody {
+    /// Send there.
+    to: Option<Endpoint>,
+    /// Or take as if arrived from there, through its routes.
+    from: Option<Endpoint>,
+    messages: Vec<Msg>,
+}
+
+/// Send messages to an endpoint now, or feed them to a source's routes.
+async fn post_inject(State(handle): State<Handle>, Json(body): Json<InjectBody>) -> Response {
+    if body.messages.len() > MAX_INJECT {
+        let why = format!("at most {MAX_INJECT} messages at once");
+        return refused(StatusCode::BAD_REQUEST, why);
+    }
+    if let Some(why) = body.messages.iter().find_map(|m| m.check().err()) {
+        return refused(StatusCode::BAD_REQUEST, why);
+    }
+    let count = body.messages.len();
+    let request = match (body.to, body.from) {
+        (Some(to), None) => MidiRequest::Send {
+            to,
+            msgs: body.messages,
+        },
+        (None, Some(from)) => MidiRequest::Arrive {
+            from,
+            msgs: body.messages,
+        },
+        _ => {
+            let why = "name either \"to\" (send there) or \"from\" (as if it arrived from there)";
+            return refused(StatusCode::BAD_REQUEST, why);
+        }
+    };
+    match handle.shared().midi(request) {
+        Ok(()) => Json(json!({ "messages": count })).into_response(),
+        Err(why) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
+    }
+}
+
+/// End every note and silence every port in use.
+async fn post_panic(State(handle): State<Handle>) -> Response {
+    match handle.shared().midi(MidiRequest::Panic) {
+        Ok(()) => Json(json!({ "panic": true })).into_response(),
+        Err(why) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
+    }
+}
+
 /// The MIDI routes, for the guarded router.
 pub fn routes() -> Router<Handle> {
     Router::new()
@@ -117,4 +168,6 @@ pub fn routes() -> Router<Handle> {
         .route("/api/midi/monitor", get(get_monitor).post(post_monitor))
         .route("/api/midi/stats", get(get_stats))
         .route("/api/midi/capture", axum::routing::post(post_capture))
+        .route("/api/midi/inject", axum::routing::post(post_inject))
+        .route("/api/midi/panic", axum::routing::post(post_panic))
 }

@@ -181,6 +181,11 @@ impl Table {
         table
     }
 
+    /// Where the running routes send.
+    pub fn targets(&self) -> BTreeSet<End> {
+        self.live.values().map(|l| l.to.clone()).collect()
+    }
+
     /// The ports whose MIDI the running routes take.
     pub fn sources(&self) -> BTreeSet<Addr> {
         let ports = self.live.values().filter_map(|l| match l.from {

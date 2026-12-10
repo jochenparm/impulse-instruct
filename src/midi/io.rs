@@ -19,7 +19,7 @@ use super::studio::Studio;
 use crate::clock::Timed;
 use crate::conductor::{Handle, Shared};
 use crate::model::TrackId;
-use crate::model::routing::{Msg, Route};
+use crate::model::routing::{Endpoint, Msg, Route};
 use crate::sequencer::render::EventKind;
 
 /// How often an unknown port name may trigger a new scan of the ports.
@@ -140,8 +140,11 @@ struct Output {
     origin: (Instant, Duration),
     ports: Vec<Port>,
     scanned: Option<Instant>,
-    sounding: HashMap<(TrackId, u8), (Addr, u8)>,
+    sounding: Sounding,
 }
+
+/// Track notes sounding on ports: where each went, and on which channel.
+type Sounding = HashMap<(TrackId, u8), (Addr, u8)>;
 
 impl Output {
     fn resolve(&mut self, name: &str) -> Option<Addr> {
@@ -162,6 +165,19 @@ impl Output {
         }
         found
     }
+}
+
+/// What others ask of the MIDI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MidiRequest {
+    /// Send these to `to` now.
+    Send { to: Endpoint, msgs: Vec<Msg> },
+    /// Take these as if they had just arrived from `from`: through its
+    /// routes.
+    Arrive { from: Endpoint, msgs: Vec<Msg> },
+    /// Silence: end every note routes and tracks hold, then all sound off,
+    /// all notes off and sustain off on every channel of every port in use.
+    Panic,
 }
 
 /// Taps the MIDI thread can hand the monitor before it drains them.
@@ -297,8 +313,92 @@ impl Routing {
                 None => return,
             }
         };
+        self.route(client, &origin, msg);
+    }
+
+    /// Where `endpoint` is now, as a source or a destination.
+    fn resolve(&self, endpoint: &Endpoint, sending: bool) -> Option<End> {
+        match endpoint {
+            Endpoint::Virtual { name } => Some(End::Virtual(name.clone())),
+            Endpoint::Port { name } => {
+                let usable = self.ports.iter().filter(|p| match sending {
+                    true => p.input,
+                    false => p.output,
+                });
+                super::router::find(usable, name).map(End::Port)
+            }
+        }
+    }
+
+    /// The address the monitor shows for `end`.
+    fn shown(&self, client: &Client, end: &End) -> Option<Addr> {
+        match end {
+            End::Port(addr) => Some(*addr),
+            End::Virtual(name) => self.virtuals.get(name).map(|&port| Addr {
+                client: client.client(),
+                port,
+            }),
+        }
+    }
+
+    /// Carry out a request; why it could not be, if it could not.
+    fn request(&mut self, client: &Client, request: MidiRequest, sounding: &mut Sounding) {
+        match request {
+            MidiRequest::Send { to, msgs } => match self.resolve(&to, false) {
+                Some(end) => msgs.into_iter().for_each(|m| self.send(client, &end, m)),
+                None => log::warn!("MIDI: nothing to send to: no {to}"),
+            },
+            MidiRequest::Arrive { from, msgs } => match self.resolve(&from, true) {
+                Some(origin) => {
+                    let shown = self.shown(client, &origin).unwrap_or(client.addr());
+                    for msg in msgs {
+                        self.tap(Instant::now(), Dir::In, shown, msg);
+                        self.route(client, &origin, msg);
+                    }
+                }
+                None => log::warn!("MIDI: nothing arrives from: no {from}"),
+            },
+            MidiRequest::Panic => self.panic(client, sounding),
+        }
+    }
+
+    fn panic(&mut self, client: &Client, sounding: &mut Sounding) {
+        let mut ends = Vec::new();
+        self.table
+            .retire(&Table::default(), &mut self.held, &mut ends);
+        for (to, msg) in ends {
+            self.send(client, &to, msg);
+        }
+        let mut quiet: BTreeSet<End> = self.table.targets();
+        quiet.extend(self.virtuals.keys().map(|name| End::Virtual(name.clone())));
+        for ((_, pitch), (addr, channel)) in sounding.drain() {
+            let off = Msg::NoteOff {
+                channel,
+                key: pitch,
+                velocity: 0,
+            };
+            self.send(client, &End::Port(addr), off);
+            quiet.insert(End::Port(addr));
+        }
+        for end in quiet {
+            for channel in 0..16 {
+                for controller in [120, 123, 64] {
+                    let msg = Msg::Control {
+                        channel,
+                        controller,
+                        value: 0,
+                    };
+                    self.send(client, &end, msg);
+                }
+            }
+        }
+        log::info!("MIDI: panic");
+    }
+
+    /// Send `msg`, arrived from `origin`, through its routes.
+    fn route(&mut self, client: &Client, origin: &End, msg: Msg) {
         let mut out = Vec::new();
-        self.table.deliver(&mut self.held, &origin, msg, &mut out);
+        self.table.deliver(&mut self.held, origin, msg, &mut out);
         for (to, msg) in out {
             self.send(client, &to, msg);
         }
@@ -385,6 +485,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 out.addr().port,
                 out.input_port()
             );
+            let inbox = shared.take_midi_inbox();
             let (taps, drained) = rtrb::RingBuffer::new(TAPS);
             spawn_monitor(drained, shared.clone());
             let mut routing = Routing::new(taps);
@@ -412,6 +513,9 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 }
                 let view = handle.view();
                 routing.update(&output.out, &shared, &view.session.project.routes);
+                while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
+                    routing.request(&output.out, request, &mut output.sounding);
+                }
                 let mut sent = false;
                 while let Ok(ev) = events.pop() {
                     let dest = view
