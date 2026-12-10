@@ -31,6 +31,30 @@ pub struct EngineApi {
     pub bouncer: Bouncer,
 }
 
+impl EngineApi {
+    pub(crate) fn bounce_rate(&self) -> u32 {
+        self.audio
+            .as_ref()
+            .map(|a| a.sample_rate)
+            .filter(|rate| bounce::RATES.contains(rate))
+            .unwrap_or(48_000)
+    }
+
+    pub(crate) fn start_bounce(
+        &self,
+        session: crate::command::Session,
+        order: Order,
+    ) -> Result<PathBuf, String> {
+        let studio = Studio {
+            helper: self.helper.clone(),
+            registry: self.registry.clone(),
+            exports: self.data_dir.join("exports"),
+            live: self.supervisor.clone(),
+        };
+        self.bouncer.start(session, order, studio)
+    }
+}
+
 fn refused(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
@@ -232,20 +256,11 @@ async fn post_bounce(
         from: body.from,
         to: body.to,
         tail: body.tail.unwrap_or(bounce::TAIL),
-        sample_rate: body
-            .sample_rate
-            .or(engine.audio.as_ref().map(|a| a.sample_rate))
-            .unwrap_or(48_000),
+        sample_rate: body.sample_rate.unwrap_or_else(|| engine.bounce_rate()),
         stems,
     };
-    let studio = Studio {
-        helper: engine.helper.clone(),
-        registry: engine.registry.clone(),
-        exports: engine.data_dir.join("exports"),
-        live: engine.supervisor.clone(),
-    };
     let session = handle.view().session.clone();
-    match engine.bouncer.start(session, order, studio) {
+    match engine.start_bounce(session, order) {
         Ok(folder) => {
             let started = json!({ "state": "running", "folder": folder, "progress": 0.0 });
             (StatusCode::ACCEPTED, Json(started)).into_response()
