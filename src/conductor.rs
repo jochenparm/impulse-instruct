@@ -8,7 +8,7 @@
 //! undo step and one log entry.  Readers get a [`View`], replaced whole on
 //! every change.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -19,8 +19,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
+use crate::engine::params::Parameters;
 use crate::history::History;
-use crate::model::{PPQ, Project};
+use crate::model::{LockTarget, PPQ, Project, TrackId};
 use crate::sequencer::render::{PlaybackSnapshot, compile_playback};
 
 const UNDO_DEPTH: usize = 200;
@@ -49,7 +50,7 @@ pub type Reply = Sender<Result<Done, Refusal>>;
 pub type Known = Box<dyn Fn(&str) -> bool + Send>;
 
 pub enum Request {
-    Tx(Transaction, Option<Reply>),
+    Tx(Transaction, Option<Reply>, Option<f64>),
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>),
     Redo(Option<Sender<Option<String>>>),
@@ -95,6 +96,22 @@ impl ClockStatus {
 pub struct Shared {
     view: RwLock<Arc<View>>,
     pub clock: ClockStatus,
+    controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
+}
+
+impl Shared {
+    pub fn controls(&self, track: TrackId, plugin: &str) -> Option<Arc<Parameters>> {
+        self.controls
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&track)
+            .filter(|bank| bank.plugin == plugin)
+            .cloned()
+    }
+
+    pub(crate) fn publish_controls(&self, banks: impl Iterator<Item = (TrackId, Arc<Parameters>)>) {
+        *self.controls.write().unwrap_or_else(|e| e.into_inner()) = banks.collect();
+    }
 }
 
 /// The clock's ends of the rings.
@@ -132,23 +149,29 @@ impl Handle {
     /// (for a bar-line transaction, on the bar line).
     pub fn submit(&self, tx: Transaction) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::Tx(tx, Some(reply)));
+        let _ = self.requests.send(Request::Tx(tx, Some(reply), None));
         outcome
     }
 
     /// Send a transaction without waiting for its outcome.
     pub fn send(&self, tx: Transaction) {
-        let _ = self.requests.send(Request::Tx(tx, None));
+        let _ = self.requests.send(Request::Tx(tx, None, None));
     }
 
     /// A one-command transaction by the user, applied now.
     pub fn user(&self, label: &str, cmd: Command) {
-        self.send(Transaction {
+        self.user_edit(label, cmd, None);
+    }
+
+    /// A native or generic knob may already have changed the live sound.
+    pub(crate) fn user_edit(&self, label: &str, cmd: Command, gesture_start: Option<f64>) {
+        let tx = Transaction {
             author: Author::User,
             label: label.into(),
             at: At::Now,
             cmds: vec![cmd],
-        });
+        };
+        let _ = self.requests.send(Request::Tx(tx, None, gesture_start));
     }
 
     pub fn undo(&self) -> Receiver<Option<String>> {
@@ -188,6 +211,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     let shared = Arc::new(Shared {
         view: RwLock::new(Arc::new(View::default())),
         clock: ClockStatus::default(),
+        controls: RwLock::default(),
     });
     let handle = Handle {
         requests: requests_tx,
@@ -246,12 +270,12 @@ impl Conductor {
 
     fn serve(&mut self, request: Request) {
         match request {
-            Request::Tx(tx, reply) => {
+            Request::Tx(tx, reply, gesture_start) => {
                 let (playing, _) = self.shared.clock.get();
                 if tx.at == At::NextBar && playing {
                     self.pending.push((tx, reply));
                 } else {
-                    self.commit(tx, reply, None);
+                    self.commit(tx, reply, None, gesture_start);
                 }
             }
             Request::Undo(reply) => {
@@ -286,7 +310,7 @@ impl Conductor {
         let pending = std::mem::take(&mut self.pending);
         if !playing {
             for (tx, reply) in pending {
-                self.commit(tx, reply, None);
+                self.commit(tx, reply, None, None);
             }
             return;
         }
@@ -298,31 +322,104 @@ impl Conductor {
             return;
         }
         for (tx, reply) in pending {
-            self.commit(tx, reply, Some(bar));
+            self.commit(tx, reply, Some(bar), None);
         }
+    }
+
+    /// Validate live plugin IDs and ranges. On a first edit, remember what
+    /// the instrument actually played so undo also restores a loaded preset.
+    fn check_plugins(
+        &self,
+        tx: &Transaction,
+        before: &mut Project,
+        gesture_start: Option<f64>,
+    ) -> Result<(), Refusal> {
+        for cmd in &tx.cmds {
+            match cmd {
+                Command::SetInstrument {
+                    plugin: Some(plugin),
+                    ..
+                } if !(self.known)(plugin) => {
+                    return Err(Refusal::Invalid(format!(
+                        "no plugin {plugin}; GET /api/plugins lists the keys"
+                    )));
+                }
+                Command::SetParam {
+                    track,
+                    plugin,
+                    id,
+                    value,
+                } => {
+                    let bank = self.shared.controls(*track, plugin).ok_or_else(|| {
+                        Refusal::Invalid(format!("{plugin} is not running on track {}", track.0))
+                    })?;
+                    let p = bank.get(*id).ok_or_else(|| {
+                        Refusal::Invalid(format!("{plugin} has no parameter {id}"))
+                    })?;
+                    if !(p.min..=p.max).contains(value) {
+                        return Err(Refusal::Invalid(format!(
+                            "{} must be in {}..={}",
+                            p.name, p.min, p.max
+                        )));
+                    }
+                    let step = (value - p.min) / (p.max - p.min) * f64::from(p.steps);
+                    if (step.round() - step).abs() > 1e-6 {
+                        return Err(Refusal::Invalid(format!(
+                            "{} needs a value on one of its {} steps",
+                            p.name, p.steps
+                        )));
+                    }
+                    if let Some(t) = before.tracks.iter_mut().find(|t| t.id == *track)
+                        && let Some(slot) = Arc::make_mut(t)
+                            .instrument
+                            .as_mut()
+                            .filter(|i| &i.plugin == plugin)
+                    {
+                        if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
+                            slot.params.insert(*id, from);
+                        } else {
+                            slot.params.entry(*id).or_insert(p.value);
+                        }
+                    }
+                }
+                Command::Lock {
+                    target: LockTarget::Param { track, id },
+                } => {
+                    let t = before.track(*track).ok_or(Refusal::NoTrack(*track))?;
+                    if !t
+                        .instrument
+                        .as_ref()
+                        .and_then(|i| self.shared.controls(*track, &i.plugin))
+                        .is_some_and(|bank| bank.get(*id).is_some())
+                    {
+                        return Err(Refusal::Invalid(format!(
+                            "{track} has no running parameter {id}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
     /// or `None` for now.
-    fn commit(&mut self, tx: Transaction, reply: Option<Reply>, bar: Option<u64>) {
+    fn commit(
+        &mut self,
+        tx: Transaction,
+        reply: Option<Reply>,
+        bar: Option<u64>,
+        gesture_start: Option<f64>,
+    ) {
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
-        let before = self.session.clone();
+        let mut before = self.session.clone();
         let mut session = before.clone();
         session.project.rev = self.last_rev;
-        let unknown = tx.cmds.iter().find_map(|cmd| match cmd {
-            Command::SetInstrument {
-                plugin: Some(plugin),
-                ..
-            } if !(self.known)(plugin) => Some(plugin),
-            _ => None,
-        });
-        let outcome = match unknown {
-            Some(plugin) => Err(Refusal::Invalid(format!(
-                "no plugin {plugin}; GET /api/plugins lists the keys"
-            ))),
-            None => apply_tx(session, &tx, at_tick),
-        };
+        let outcome = self
+            .check_plugins(&tx, &mut before.project, gesture_start)
+            .and_then(|()| apply_tx(session, &tx, at_tick));
         let outcome = outcome.map(|applied| {
             let mut session = applied.session;
             if applied.edited {

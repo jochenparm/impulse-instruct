@@ -10,6 +10,7 @@
 //! supervisor kills a helper that stays late.
 
 pub mod device;
+pub mod params;
 pub mod registry;
 pub mod supervisor;
 
@@ -62,6 +63,7 @@ pub struct Strip {
     pub stages: usize,
     /// Left and right linear gains into the master.
     pub gains: [f32; 2],
+    pub parameters: Arc<params::Parameters>,
     pub status: Arc<StripStatus>,
 }
 
@@ -309,6 +311,7 @@ impl Engine {
                     });
                 }
             }
+            strip.parameters.drain(&mut self.scratch);
             // SAFETY: the chain is idle (checked above), so the app owns its
             // transport and event buffers.
             unsafe {

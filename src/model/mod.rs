@@ -120,9 +120,12 @@ pub struct MidiOut {
 
 /// The plugin a track's notes play: a key from the plugin registry,
 /// `<format>:<id>`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Instrument {
     pub plugin: String,
+    /// Explicit values in plugin units, keyed by the plugin's parameter ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<u32, f64>,
 }
 
 /// Post-instrument stereo balance and fader. Gain is linear; one is unity.
@@ -218,6 +221,7 @@ pub fn bar_ticks(num: u8, den: u8) -> u32 {
 pub enum LockTarget {
     Track(TrackId),
     Clip(ClipId),
+    Param { track: TrackId, id: u32 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
