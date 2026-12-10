@@ -7,6 +7,7 @@
 //! and not undone.
 
 pub mod mixer;
+pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
 
@@ -310,7 +311,11 @@ pub struct Project {
     /// Every agent reads it at the start of a turn.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief: String,
-    /// The id the next track, clip, scene, insert or bus gets.
+    /// MIDI routes of this project; the studio's own routes are not part
+    /// of a project.
+    #[serde(default)]
+    pub routes: Vec<routing::Route>,
+    /// The id the next track, clip, scene, insert, bus or route gets.
     pub next_id: u32,
     /// Bumped once by every change.
     pub rev: u64,
