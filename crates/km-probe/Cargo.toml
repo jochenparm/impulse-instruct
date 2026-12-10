@@ -1,0 +1,13 @@
+[package]
+name = "km-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Kapellmeister: measurements of the plugin engine on a given machine (hand-over cost, real-time grants, fault detection, plugin and editor checks)"
+publish = false
+
+[dependencies]
+km-ipc = { path = "../km-ipc" }
+audio_thread_priority = "0.38"
+rustix = { version = "1", features = ["thread", "process"] }
+x11rb = { version = "0.13", features = ["xtest"] }
