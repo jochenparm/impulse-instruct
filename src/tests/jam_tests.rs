@@ -68,6 +68,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &players,
+        listen: &|_, _| Err("no engine".into()),
     };
     let call = ToolCall {
         id: "c".into(),
@@ -200,6 +201,7 @@ fn a_turn_prepared_beside_another_is_replayed_with_its_ids_moved() {
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &[],
+        listen: &|_, _| Err("no engine".into()),
     };
     let fresh = Stage::for_player(after_drums.clone(), "Bassist");
     let (replayed, ids) = replay(fresh, &world, &bass.cmds, &bass.created).unwrap();
@@ -595,7 +597,12 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
     let conductor = conductor_with_band();
     // The tests play the clock: bar 0 of a section, at 120 BPM in 4/4.
     conductor.shared().clock.set(true, 10.0);
-    let agents = agent::spawn_with(conductor.clone(), Registry::default(), scripted());
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        scripted(),
+        agent::ears(None),
+    );
     agents.set_heat(1.0);
     agents.jam(true);
 
@@ -664,7 +671,12 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
 #[test]
 fn the_jam_does_not_start_on_the_mock() {
     let conductor = conductor_with_band();
-    let agents = agent::spawn_with(conductor, Registry::default(), agent::models(true));
+    let agents = agent::spawn_with(
+        conductor,
+        Registry::default(),
+        agent::models(true),
+        agent::ears(None),
+    );
     agents.jam(true);
     until("the refusal", || {
         agents.status(|s| s.lines.iter().any(|l| l.text.contains("real model")))
@@ -700,7 +712,12 @@ fn hiring_through_a_prompt_puts_the_player_in_the_band() {
         note: None,
         mock: false,
     });
-    let agents = agent::spawn_with(conductor.clone(), Registry::default(), models);
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        models,
+        agent::ears(None),
+    );
     agents.prompt("get me a pianist for the keys");
     until("the pianist", || {
         agents.status(|s| s.players == ["Pianist"])
@@ -737,7 +754,12 @@ fn live_jam_plays_two_sections_planned_and_written_by_the_band() {
         }
     });
     let before = session_spent_usd();
-    let agents = agent::spawn_with(conductor.clone(), Registry::default(), agent::models(false));
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        agent::models(false),
+        agent::ears(None),
+    );
     agents.set_heat(0.7);
     agents.jam(true);
     let in_song = || {

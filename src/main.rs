@@ -289,7 +289,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         std::net::SocketAddr::new(api_host, port).to_string()
     });
 
-    let agent = agent::spawn(handle.clone(), registry.clone(), args.mock);
+    let agent = agent::spawn(
+        handle.clone(),
+        registry.clone(),
+        engine_api.supervisor.clone(),
+        args.mock,
+    );
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

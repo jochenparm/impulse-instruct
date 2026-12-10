@@ -56,6 +56,7 @@ fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: boo
         plugins: &plugins,
         params: &|_, _| None,
         players: &[],
+        listen: &|_, _| Err("no engine".into()),
     };
     run_turn(
         backend,
@@ -232,6 +233,7 @@ fn run(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         plugins: &plugins,
         params: &|_, _| None,
         players: &["Drummer".to_string()],
+        listen: &|_, _| Err("no engine".into()),
     };
     let result = run_tool(stage, &world, &call(name, args));
     (result.ok, result.content)
