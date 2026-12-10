@@ -245,6 +245,7 @@ fn run(args: Args) -> anyhow::Result<()> {
 
     let (handle, clock_ports, _conductor) = conductor::spawn(Session::default(), known);
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
+    midi::studio::open(handle.shared(), midi::studio::path());
     midi::io::spawn(from_clock, handle.clone());
     let mut engine_api = api::EngineApi {
         registry: registry.clone(),

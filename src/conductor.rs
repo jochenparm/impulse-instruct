@@ -9,6 +9,7 @@
 //! every change.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -21,6 +22,8 @@ use crate::command::digest::{LogEntry, log_entry};
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
 use crate::engine::params::Parameters;
 use crate::history::History;
+use crate::midi::router::RouterStatus;
+use crate::midi::studio::Studio;
 use crate::model::{InsertId, LockTarget, PPQ, Project, TrackId};
 use crate::sequencer::render::{PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
@@ -143,9 +146,50 @@ pub struct Shared {
     pub clock: ClockStatus,
     controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
     insert_controls: RwLock<BTreeMap<InsertId, Arc<Parameters>>>,
+    studio: RwLock<Arc<Studio>>,
+    /// Where the studio is saved; `None` keeps it in memory.
+    studio_file: RwLock<Option<PathBuf>>,
+    routing: RwLock<Arc<RouterStatus>>,
 }
 
 impl Shared {
+    /// The studio's MIDI routes.
+    pub fn studio(&self) -> Arc<Studio> {
+        self.studio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Put `studio` in force (see [`crate::midi::studio::update`]).
+    pub(crate) fn set_studio(&self, studio: Studio) {
+        *self.studio.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(studio);
+    }
+
+    pub fn studio_file(&self) -> Option<PathBuf> {
+        self.studio_file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Keep the studio in `file` from now on.
+    pub fn set_studio_file(&self, file: Option<PathBuf>) {
+        *self.studio_file.write().unwrap_or_else(|e| e.into_inner()) = file;
+    }
+
+    /// The MIDI routes as the MIDI thread last found them.
+    pub fn routing(&self) -> Arc<RouterStatus> {
+        self.routing
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn publish_routing(&self, status: RouterStatus) {
+        *self.routing.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(status);
+    }
+
     pub fn controls(&self, track: TrackId, plugin: &str) -> Option<Arc<Parameters>> {
         self.controls
             .read()
@@ -322,6 +366,9 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         clock: ClockStatus::default(),
         controls: RwLock::default(),
         insert_controls: RwLock::default(),
+        studio: RwLock::default(),
+        studio_file: RwLock::default(),
+        routing: RwLock::default(),
     });
     let handle = Handle {
         requests: requests_tx,

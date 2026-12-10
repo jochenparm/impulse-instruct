@@ -1,12 +1,14 @@
 //! MIDI: output through the ALSA sequencer, Standard MIDI File helpers and
 //! MIDI clock arithmetic.
 
-pub mod alsa_out;
 pub mod device;
 pub mod file;
 pub mod io;
+pub mod router;
 pub mod rules;
+pub mod seq;
 pub mod smf;
+pub mod studio;
 
 /// MIDI timing-clock resolution: 24 pulses per quarter note, as specified by
 /// the MIDI 1.0 standard.  Used to compute the clock-out tick interval from

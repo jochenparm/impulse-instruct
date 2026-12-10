@@ -1,0 +1,152 @@
+// ─── tests/midi_thru_tests.rs ────────────────────────────────────────────────
+// Routes end to end through the ALSA sequencer with the song stopped: a
+// studio route whose ports appear only after it was made, and a project
+// route from one of Kapellmeister's virtual ports.  Needs the sequencer:
+//   cargo test midi_thru -- --ignored
+
+use std::time::{Duration, Instant};
+
+use alsa::seq::{Addr, EvNote, Event, EventType, PortCap, PortIter, PortType, Seq};
+
+use crate::command::{At, Author, Command, Session, Transaction};
+use crate::conductor::Shared;
+use crate::midi::studio;
+use crate::model::routing::{Action, Endpoint, Match, Route, RouteId, Rule};
+
+fn rule(action: Action) -> Vec<Rule> {
+    vec![Rule {
+        when: Match::default(),
+        then: vec![action],
+    }]
+}
+
+fn wait_for(shared: &Shared, what: &str, ok: impl Fn(&crate::midi::router::RouterStatus) -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !ok(&shared.routing()) {
+        assert!(Instant::now() < until, "no {what}: {:?}", shared.routing());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The next note-on or note-off arriving at the test client: (channel,
+/// key, velocity), velocity 0 for a note-off.
+fn next_note(seq: &Seq) -> (u8, u8, u8) {
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut input = seq.input();
+    loop {
+        assert!(Instant::now() < until, "no note arrived");
+        if input.event_input_pending(true).unwrap_or(0) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let ev = input.event_input().unwrap();
+        let Some(note) = ev.get_data::<EvNote>() else {
+            continue;
+        };
+        match ev.get_type() {
+            EventType::Noteon => return (note.channel, note.note, note.velocity),
+            EventType::Noteoff => return (note.channel, note.note, 0),
+            _ => {}
+        }
+    }
+}
+
+fn send_note(seq: &Seq, from: i32, to: Option<Addr>, key: u8, velocity: u8) {
+    let kind = match velocity {
+        0 => EventType::Noteoff,
+        _ => EventType::Noteon,
+    };
+    let note = EvNote {
+        channel: 0,
+        note: key,
+        velocity,
+        off_velocity: 0,
+        duration: 0,
+    };
+    let mut ev = Event::new(kind, &note);
+    ev.set_source(from);
+    match to {
+        Some(addr) => ev.set_dest(addr),
+        None => ev.set_subs(),
+    }
+    ev.set_direct();
+    seq.event_output_direct(&mut ev).unwrap();
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_thru_runs_routes_with_the_song_stopped_and_follows_new_ports() {
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared().clone();
+    let port = |name: &str| Endpoint::Port { name: name.into() };
+    let octave_up = Route {
+        id: RouteId(0),
+        from: port("km thru test:source"),
+        to: port("km thru test:sink"),
+        rules: rule(Action::Transpose { semitones: 12 }),
+        enabled: true,
+    };
+    studio::update(&shared, vec![octave_up]).unwrap();
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(&shared, "waiting studio route", |s| {
+        s.client.is_some() && s.routes.first().is_some_and(|r| r.missing.len() == 2)
+    });
+
+    // The ports appear after the route was made.
+    let seq = Seq::open(None, None, false).expect("ALSA sequencer");
+    seq.set_client_name(c"km thru test").unwrap();
+    let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
+    let source = seq
+        .create_simple_port(c"source", PortCap::READ | PortCap::SUBS_READ, kind)
+        .unwrap();
+    let sink = seq
+        .create_simple_port(c"sink", PortCap::WRITE | PortCap::SUBS_WRITE, kind)
+        .unwrap();
+    wait_for(&shared, "live studio route", |s| s.routes[0].live);
+    assert!(!handle.view().session.perf.playing, "the song is stopped");
+
+    send_note(&seq, source, None, 60, 100);
+    assert_eq!(next_note(&seq), (0, 72, 100));
+    send_note(&seq, source, None, 60, 0);
+    assert_eq!(next_note(&seq), (0, 72, 0));
+
+    let add = Command::AddRoute {
+        from: Endpoint::Virtual {
+            name: "km thru in".into(),
+        },
+        to: port("km thru test:sink"),
+        rules: Some(rule(Action::Channel { channel: 3 })),
+    };
+    let tx = Transaction {
+        author: Author::User,
+        label: "route".into(),
+        at: At::Now,
+        cmds: vec![add],
+    };
+    handle
+        .submit(tx)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    wait_for(&shared, "live project route", |s| {
+        s.routes.iter().any(|r| !r.studio && r.live)
+    });
+    let ours = shared.routing().client.unwrap();
+    let virtual_port = PortIter::new(&seq, ours)
+        .find(|p| p.get_name().is_ok_and(|n| n == "km thru in"))
+        .expect("the virtual port");
+    let to_virtual = Addr {
+        client: ours,
+        port: virtual_port.get_port(),
+    };
+    send_note(&seq, source, Some(to_virtual), 64, 90);
+    assert_eq!(next_note(&seq), (3, 64, 90));
+
+    // The ports go: the routes wait for them again.
+    seq.delete_port(source).unwrap();
+    seq.delete_port(sink).unwrap();
+    wait_for(&shared, "waiting routes", |s| {
+        s.routes.iter().all(|r| !r.live)
+    });
+}
