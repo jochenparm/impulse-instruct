@@ -5,17 +5,17 @@ use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::{Handle, View};
 use crate::model::{ClipId, LoopRegion, Placement, TrackId};
 
-struct TimeAxis {
-    first: u64,
-    span: u64,
+pub(super) struct TimeAxis {
+    pub(super) first: u64,
+    pub(super) span: u64,
 }
 
 impl TimeAxis {
-    fn x(&self, rect: Rect, tick: u64) -> f32 {
+    pub(super) fn x(&self, rect: Rect, tick: u64) -> f32 {
         rect.left() + ((tick as f64 - self.first as f64) / self.span as f64) as f32 * rect.width()
     }
 
-    fn tick(&self, rect: Rect, x: f32) -> u32 {
+    pub(super) fn tick(&self, rect: Rect, x: f32) -> u32 {
         let fraction = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
         let offset = ((f64::from(fraction) * self.span as f64) as u64).min(self.span - 1);
         (self.first + offset).min(u64::from(u32::MAX)) as u32

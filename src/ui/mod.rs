@@ -3,6 +3,7 @@
 //! the agents and the console.  Changes go to the conductor as the user's
 //! transactions; what is shown comes from its published view.
 
+mod automation;
 pub mod devices;
 pub mod icon;
 pub(crate) mod instrument;
@@ -38,6 +39,7 @@ const PLAYING_FRAME: Duration = Duration::from_millis(33);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Editor {
     Piano,
+    Automation,
     Steps,
     Scenes,
     Timeline,
@@ -63,6 +65,7 @@ pub struct Shell {
     midi_routing: routing::Routing,
     devices: devices::Devices,
     roll: piano_roll::PianoRoll,
+    automation: automation::Lane,
     producer: producer::ProducerPanel,
     editor: Editor,
     scenes: scenes::Scenes,
@@ -93,6 +96,7 @@ impl Shell {
             midi_routing: Default::default(),
             devices: Default::default(),
             roll: Default::default(),
+            automation: Default::default(),
             producer: producer::ProducerPanel::new(agent),
             editor: Editor::Piano,
             scenes: Default::default(),
@@ -285,6 +289,7 @@ impl eframe::App for Shell {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
                     ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
+                    ui.selectable_value(&mut self.editor, Editor::Automation, "Automation");
                     ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
                     ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
                     ui.selectable_value(&mut self.editor, Editor::Monitor, "MIDI monitor");
@@ -348,6 +353,9 @@ impl eframe::App for Shell {
                         .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32);
                     if self.editor == Editor::Steps {
                         self.steps.show(ui, clip, playhead, &self.handle);
+                    } else if self.editor == Editor::Automation {
+                        self.automation
+                            .show(ui, track, clip, playhead, &self.handle);
                     } else if let Some(cmd) =
                         self.roll.show(ui, clip, session.project.tempo, playhead)
                     {
