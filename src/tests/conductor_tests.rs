@@ -660,6 +660,36 @@ fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
 }
 
 #[test]
+fn edits_and_undo_from_an_old_window_frame_leave_the_new_song_alone() {
+    let (handle, _ports) = started();
+    let old = handle.in_epoch(handle.view().epoch());
+    handle
+        .open(Session::default(), Vec::new(), Author::User, "New")
+        .recv_timeout(WAIT)
+        .unwrap();
+    let tempo = |bpm| tx(Author::User, At::Now, vec![Command::SetTempo { bpm }]);
+    let current = handle.in_epoch(handle.view().epoch());
+    current
+        .submit(tempo(90.0))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    old.user("Old tempo drag", Command::SetTempo { bpm: 200.0 });
+    old.send(tempo(180.0));
+    assert!(
+        old.submit(tempo(160.0))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .is_err()
+    );
+    assert!(old.undo().recv_timeout(WAIT).unwrap().is_none());
+    assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
+    assert!(current.undo().recv_timeout(WAIT).unwrap().is_some());
+    assert!(old.redo().recv_timeout(WAIT).unwrap().is_none());
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+}
+
+#[test]
 fn what_was_prepared_for_a_project_that_went_is_refused() {
     let (handle, _ports) = started();
     let tempo = |bpm| {
