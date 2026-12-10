@@ -48,6 +48,27 @@ pub enum Message {
     NoteOff { channel: u8, pitch: u8 },
 }
 
+impl From<Message> for Msg {
+    fn from(message: Message) -> Msg {
+        match message {
+            Message::NoteOn {
+                channel,
+                pitch,
+                vel,
+            } => Msg::NoteOn {
+                channel,
+                key: pitch,
+                velocity: vel,
+            },
+            Message::NoteOff { channel, pitch } => Msg::NoteOff {
+                channel,
+                key: pitch,
+                velocity: 0,
+            },
+        }
+    }
+}
+
 fn check(what: &str, result: c_int) -> Result<c_int, String> {
     if result < 0 {
         Err(format!("ALSA sequencer, {what}: error {result}"))
