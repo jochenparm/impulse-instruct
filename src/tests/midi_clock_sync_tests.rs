@@ -69,6 +69,82 @@ fn song_position_continue_stop_start_and_timeout() {
 }
 
 #[test]
+fn opening_a_project_keeps_clock_measurements_but_needs_fresh_transport() {
+    let origin = Instant::now();
+    let at = |pulse: u64| origin + Duration::from_millis(pulse * 25);
+    let mut f = Follower::default();
+    f.receive(at(0), Msg::Start, None);
+    for pulse in 0..6 {
+        f.receive(at(pulse), Msg::Clock, None);
+    }
+    // A locate issued while the old project is playing arms its next pulse.
+    f.receive(at(5), Msg::SongPosition { sixteenths: 8 }, None);
+    f.project_opened();
+    let first = f.receive(at(6), Msg::Clock, None);
+    assert_eq!(first.tempo, Some(100.0));
+    assert_eq!(first.transport, None);
+    f.receive(at(6), Msg::Continue, None);
+    assert_eq!(
+        f.receive(at(7), Msg::Clock, None).transport,
+        Some(Motion::Play(0))
+    );
+
+    f.project_opened();
+    f.receive(at(8), Msg::SongPosition { sixteenths: 23 }, None);
+    assert_eq!(f.receive(at(8), Msg::Clock, None).transport, None);
+    f.receive(at(8), Msg::Continue, None);
+    assert_eq!(
+        f.receive(at(9), Msg::Clock, None).transport,
+        Some(Motion::Play(5520))
+    );
+    f.receive(at(9), Msg::Start, None);
+    assert_eq!(
+        f.receive(at(10), Msg::Clock, None).transport,
+        Some(Motion::Play(0))
+    );
+}
+
+#[test]
+fn transport_prepared_before_open_cannot_start_stop_or_locate_the_new_project() {
+    let (h, mut ports, _) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let clock = ClockPortsConfig {
+        input: Some("source".into()),
+        output: None,
+    };
+    studio::update_settings(h.shared(), None, Some(clock)).unwrap();
+    let old = h.view().epoch();
+    h.open(
+        Default::default(),
+        vec![],
+        crate::command::Author::Api,
+        "Open B",
+    )
+    .recv_timeout(Duration::from_secs(2))
+    .unwrap();
+
+    let barrier = || assert_eq!(h.redo().recv_timeout(Duration::from_secs(2)).unwrap(), None);
+    h.external_transport_in(old, ClockSource::Midi, Some(960));
+    barrier();
+    assert!(!h.view().session.perf.playing);
+    h.external_play_from(ClockSource::Midi, 240);
+    h.external_transport_in(old, ClockSource::Midi, None);
+    barrier();
+    assert!(h.view().session.perf.playing);
+
+    studio::update_settings(h.shared(), None, Some(ClockPortsConfig::default())).unwrap();
+    h.external_transport_in(old, ClockSource::Link, Some(1920));
+    h.external_play_from(ClockSource::Link, 480);
+    barrier();
+    let starts: Vec<_> = std::iter::from_fn(|| ports.from_conductor.pop().ok())
+        .filter_map(|msg| match msg {
+            ClockMsg::Play { from_tick } => Some(from_tick),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [240.0, 480.0]);
+}
+
+#[test]
 fn output_locates_and_stops_once_at_a_loop_or_transport_boundary() {
     let t = Instant::now();
     let mut clock = Sender::default();
@@ -177,13 +253,14 @@ fn midi_clock_alsa_loop_carries_spp_continue_pulses_and_stop() {
     ] {
         peer.send_now(peer.addr().port, None, msg).unwrap();
     }
-    let from_tick = loop {
+    let mut next_play = || loop {
         if let Ok(ClockMsg::Play { from_tick }) = ports.from_conductor.pop() {
             break from_tick;
         }
         assert!(Instant::now() < deadline, "external clock did not start");
         std::thread::sleep(Duration::from_millis(1));
     };
+    let from_tick = next_play();
     assert_eq!(from_tick, 2880.0);
     let at = Instant::now() + Duration::from_millis(15);
     h.shared().clock.set_anchor(Anchor {
@@ -225,4 +302,25 @@ fn midi_clock_alsa_loop_carries_spp_continue_pulses_and_stop() {
         peer.wait(Duration::from_millis(1));
         assert!(Instant::now() < deadline, "missing output stop");
     }
+
+    // The source is still clocking. In the new project an SPP alone must not
+    // cause a Play; the first Play is the later location followed by Continue.
+    h.open(
+        Default::default(),
+        vec![],
+        crate::command::Author::Api,
+        "Open on the clock",
+    )
+    .recv_timeout(Duration::from_secs(2))
+    .unwrap();
+    for msg in [
+        Msg::SongPosition { sixteenths: 8 },
+        Msg::Clock,
+        Msg::SongPosition { sixteenths: 23 },
+        Msg::Continue,
+        Msg::Clock,
+    ] {
+        peer.send_now(peer.addr().port, None, msg).unwrap();
+    }
+    assert_eq!(next_play(), 5520.0);
 }

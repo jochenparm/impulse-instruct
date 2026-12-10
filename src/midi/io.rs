@@ -323,6 +323,7 @@ impl Routing {
         let project_changed = self.epoch != view.epoch();
         if project_changed {
             self.epoch = view.epoch();
+            self.follower.project_opened();
             self.take = None;
             self.takes = 0;
             self.take_end = 0.0;
@@ -494,8 +495,10 @@ impl Routing {
             handle.external_tempo(ClockSource::Midi, Some(bpm));
         }
         match change.transport {
-            Some(Motion::Play(tick)) => handle.external_play_from(ClockSource::Midi, tick),
-            Some(Motion::Stop) => handle.external_stop(ClockSource::Midi),
+            Some(Motion::Play(tick)) => {
+                handle.external_transport_in(self.epoch, ClockSource::Midi, Some(tick))
+            }
+            Some(Motion::Stop) => handle.external_transport_in(self.epoch, ClockSource::Midi, None),
             None => {}
         }
     }
