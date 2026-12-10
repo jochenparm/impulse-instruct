@@ -37,6 +37,7 @@ enum Editor {
     Steps,
     Scenes,
     Timeline,
+    MixerRouting,
 }
 
 pub struct Shell {
@@ -50,6 +51,7 @@ pub struct Shell {
     tempo_drag: Option<f64>,
     tracks: tracks::Tracks,
     mixer: mixer::Mixer,
+    mixer_routing: mixer_routing::MixerRouting,
     roll: piano_roll::PianoRoll,
     producer: producer::ProducerPanel,
     editor: Editor,
@@ -76,6 +78,7 @@ impl Shell {
             tempo_drag: None,
             tracks: Default::default(),
             mixer: Default::default(),
+            mixer_routing: Default::default(),
             roll: Default::default(),
             producer: producer::ProducerPanel::new(agent),
             editor: Editor::Piano,
@@ -257,12 +260,27 @@ impl eframe::App for Shell {
         CentralPanel::default()
             .frame(Frame::NONE.fill(theme::VOID).inner_margin(Margin::same(6)))
             .show(root, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
                     ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
                     ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
                     ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
+                    ui.selectable_value(&mut self.editor, Editor::MixerRouting, "Mixer routing");
                 });
+                if self.editor == Editor::MixerRouting {
+                    ScrollArea::vertical()
+                        .id_salt("mixer_routing")
+                        .show(ui, |ui| {
+                            self.mixer_routing.show(
+                                ui,
+                                &session.project,
+                                self.tracks.track,
+                                &self.engine,
+                                &self.handle,
+                            );
+                        });
+                    return;
+                }
                 if self.editor == Editor::Timeline {
                     self.timeline
                         .show(ui, &view, self.tracks.clip, &self.handle);
