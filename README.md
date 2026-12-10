@@ -24,6 +24,8 @@ Select a track to choose its instrument, open its native editor or search its pa
 
 Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
 
+Open **Mixer routing** to edit the selected track's inserts and sends, add buses or adjust the master chain. Select another track in the track list to route it through the same buses.
+
 In **Timeline**, select a clip, set its start and length in ticks, and choose **Place selected clip**. A placement trims or repeats its clip. Click a placement to move, resize or remove it. **Append section** adds a scene on the first free bar. Set a loop with its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 
 Open **MIDI file** in the timeline to import or export a `.mid` file. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
