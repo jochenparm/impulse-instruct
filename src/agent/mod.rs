@@ -13,11 +13,13 @@ pub mod context;
 pub mod device_profile;
 pub mod jam;
 pub mod listen;
+pub mod outside;
+pub mod profile;
 pub mod schedule;
 pub mod tools;
 pub mod turn;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,14 +31,17 @@ use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor;
 use crate::config;
 use crate::engine::registry::Registry;
-use crate::engine::supervisor::{ListenPoint, Listened, Supervisor};
+use crate::engine::supervisor::{ListenPoint, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
 use crate::llm::chat::ChatBackend;
 use crate::llm::mock::MockBackend;
 use crate::model::SceneId;
+use crate::paths;
 
 use context::Exchange;
 use jam::Jam;
+pub use outside::{Ears, Outside, ears};
+use profile::Profiles;
 use schedule::{Directive, Event, Guards, JamClock, JamState, Next, Work, schedule, section_bars};
 use tools::{Effect, PluginInfo, Scope, Stage, World, player_tools, producer_tools};
 use turn::{Limits, TurnEnd, run_turn};
@@ -53,6 +58,8 @@ const REMEMBERED: usize = 4;
 const TICK: Duration = Duration::from_millis(40);
 /// Turns that may run at the same time.
 const MAX_TURNS: usize = 6;
+/// How often the band leader looks for plugins it does not know.
+const SCAN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -239,35 +246,12 @@ pub struct Outcome {
     pub applied: bool,
 }
 
-/// How agents hear the mix: the last `seconds` that sounded at a point.
-pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send + Sync>;
-
-/// Ears on the engine, or none when the app runs without an audio device.
-pub fn ears(supervisor: Option<Supervisor>) -> Ears {
-    let Some(supervisor) = supervisor else {
-        return Arc::new(|_, _| {
-            Err("the app runs without an audio device, so nothing can be heard".into())
-        });
-    };
-    Arc::new(move |at, seconds| {
-        let heard = supervisor.listen(at, seconds)?;
-        let wanted = (seconds * heard.sample_rate as f32) as usize;
-        if heard.frames.len() >= wanted {
-            return Ok(heard);
-        }
-        // A track or bus is kept from its first listen: wait for the rest.
-        let missing = (wanted - heard.frames.len()) as f32 / heard.sample_rate as f32;
-        std::thread::sleep(Duration::from_secs_f32(missing));
-        supervisor.listen(at, seconds)
-    })
-}
-
 /// Run one turn and send what it staged to the conductor.
 pub fn take_turn(
     backend: &mut dyn ChatBackend,
     conductor: &conductor::Handle,
     plugins: &[PluginInfo],
-    ears: &Ears,
+    outside: &Outside,
     job: &Job<'_>,
     opening: String,
     cancel: &AtomicBool,
@@ -276,6 +260,14 @@ pub fn take_turn(
     let base = conductor.view().session.clone();
     let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
+    let insert_params = |insert| conductor.shared().insert_controls(insert);
+    // What is known about the plugins this agent can shape goes with it.
+    let mine = match job.scope {
+        Scope::Producer => None,
+        Scope::Player => Some(job.agent),
+    };
+    let reach = jam::plugins_of(&base.project, mine, conductor.shared());
+    let opening = opening + &profile::notes(&reach, &Profiles::at(&outside.home));
     // An agent hears the live project, which is not the copy it writes on.
     let listen = |at: ListenPoint, seconds: f32| {
         let live = conductor.view();
@@ -295,7 +287,7 @@ pub fn take_turn(
                 "that was made in this turn and does not sound yet; listen on your next turn"
                     .into(),
             ),
-            (true, true) => ears(at, seconds),
+            (true, true) => (outside.ears)(at, seconds),
         }
     };
     let world = World {
@@ -303,6 +295,7 @@ pub fn take_turn(
         params: &params,
         players: &players,
         listen: &listen,
+        insert_params: &insert_params,
     };
     let stage_on = |session: Session| match job.scope {
         Scope::Producer => Stage::new(session, author.clone()),
@@ -423,7 +416,7 @@ pub fn prompt_turn(
     backend: &mut dyn ChatBackend,
     conductor: &conductor::Handle,
     plugins: &[PluginInfo],
-    ears: &Ears,
+    outside: &Outside,
     memory: &mut Memory,
     prompt: &str,
     cancel: &AtomicBool,
@@ -445,7 +438,7 @@ pub fn prompt_turn(
         label: label(prompt),
         scene: None,
     };
-    let outcome = take_turn(backend, conductor, plugins, ears, &job, opening, cancel);
+    let outcome = take_turn(backend, conductor, plugins, outside, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
     memory.recent.push_back(Exchange {
         user: prompt.to_string(),
@@ -468,6 +461,8 @@ enum Finished {
     Plan(Outcome),
     Compose(String, Outcome),
     Touch(String, Outcome),
+    /// Work beside the turns that only has something to say.
+    Note(Vec<Line>),
 }
 
 /// Start the agents.  With `mock` they never call a provider; without a
@@ -478,16 +473,17 @@ pub fn spawn(
     supervisor: Option<Supervisor>,
     mock: bool,
 ) -> Handle {
-    spawn_with(conductor, registry, models(mock), ears(supervisor))
+    let outside = Outside::new(supervisor, paths::data_dir());
+    spawn_with(conductor, registry, models(mock), outside)
 }
 
-/// Start the agents on models and ears of the caller's choosing (tests
-/// script them).
+/// Start the agents on models and surroundings of the caller's choosing
+/// (tests script them).
 pub fn spawn_with(
     conductor: conductor::Handle,
     registry: Registry,
     models: Models,
-    ears: Ears,
+    outside: Outside,
 ) -> Handle {
     let (inputs, inbox) = unbounded();
     let handle = Handle {
@@ -503,8 +499,11 @@ pub fn spawn_with(
         conductor,
         registry,
         models,
-        ears,
+        outside,
         seen: BTreeMap::new(),
+        asked: BTreeSet::new(),
+        moved_rev: 0,
+        scanned: Instant::now(),
         status: handle.status.clone(),
         cancel: handle.cancel.clone(),
         done,
@@ -527,9 +526,14 @@ struct Leader {
     conductor: conductor::Handle,
     registry: Registry,
     models: Models,
-    ears: Ears,
+    outside: Outside,
     /// The project revision each agent saw when its last jam turn began.
     seen: BTreeMap<String, u64>,
+    /// Plugins a profile was asked for in this session, written or not.
+    asked: BTreeSet<String>,
+    /// The revision up to which the user's parameter moves were noted.
+    moved_rev: u64,
+    scanned: Instant,
     status: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
     done: Sender<Finished>,
@@ -564,6 +568,7 @@ impl Leader {
             }
             self.next_prompt();
             self.play();
+            self.learn();
             self.publish();
         }
     }
@@ -618,6 +623,63 @@ impl Leader {
             .expect("failed to spawn an agent turn");
     }
 
+    /// Once a second: note the parameters the user moved by hand, and have
+    /// a profile written for one plugin that runs here without one.
+    fn learn(&mut self) {
+        if self.scanned.elapsed() < SCAN {
+            return;
+        }
+        self.scanned = Instant::now();
+        let view = self.conductor.view();
+        let profiles = Profiles::at(&self.outside.home);
+        let moves = view
+            .log
+            .iter()
+            .filter(|e| e.rev > self.moved_rev && e.author == Author::User);
+        for entry in moves {
+            let name = entry.label.strip_prefix("Set ").unwrap_or_default();
+            for (plugin, id) in entry.lines.iter().filter_map(|l| profile::moved(l)) {
+                profiles.touch(plugin, id, name);
+            }
+        }
+        self.moved_rev = view.session.project.rev;
+
+        let running = jam::plugins_of(&view.session.project, None, self.conductor.shared());
+        let unknown = running.into_iter().find_map(|(plugin, bank)| {
+            let new = !self.asked.contains(&plugin) && !profiles.has(&plugin);
+            bank.filter(|_| new).map(|bank| (plugin, bank))
+        });
+        let Some((plugin, bank)) = unknown.filter(|_| self.turns < MAX_TURNS) else {
+            return;
+        };
+        // Asked once a session, whatever comes of it: it is a billed call.
+        self.asked.insert(plugin.clone());
+        let mut model = (self.models)(Role::Producer, PRODUCER);
+        if model.mock || !within_budget(config::get().budget_usd, session_spent_usd()) {
+            return;
+        }
+        let name = self
+            .registry
+            .get(&plugin)
+            .map_or_else(|| plugin.clone(), |entry| entry.desc.name.clone());
+        self.say(vec![note(format!(
+            "Reading the parameters of {name} to learn it ..."
+        ))]);
+        self.start(move || {
+            let written =
+                profile::write_profile(model.backend.as_mut(), &plugin, &name, &bank.info)
+                    .and_then(|profile| profiles.save_new(&profile).map(|path| (profile, path)));
+            Finished::Note(vec![note(match written {
+                Ok((profile, path)) => format!(
+                    "Learned {name}: {} parameters, kept in {}.",
+                    profile.groups.iter().map(|g| g.params.len()).sum::<usize>(),
+                    path.display()
+                ),
+                Err(why) => format!("Could not learn {name}: {why}."),
+            })])
+        });
+    }
+
     /// What the user changed since `agent` began its last jam turn, for the
     /// end of its next opening.
     fn edits(&mut self, agent: &str) -> String {
@@ -658,13 +720,13 @@ impl Leader {
             s.lines.extend(lines);
         });
         let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
-        let (plugins, ears) = (plugins(&self.registry), self.ears.clone());
+        let (plugins, outside) = (plugins(&self.registry), self.outside.clone());
         self.start(move || {
             let outcome = prompt_turn(
                 model.backend.as_mut(),
                 &conductor,
                 &plugins,
-                &ears,
+                &outside,
                 &mut memory,
                 &prompt,
                 &cancel,
@@ -767,7 +829,7 @@ impl Leader {
         }
         let conductor = self.conductor.clone();
         let cancel = AtomicBool::new(false);
-        let (plugins, ears) = (plugins(&self.registry), self.ears.clone());
+        let (plugins, outside) = (plugins(&self.registry), self.outside.clone());
         let session = session.clone();
         match directive {
             Directive::Plan => {
@@ -789,7 +851,7 @@ impl Leader {
                     };
                     let backend = model.backend.as_mut();
                     Finished::Plan(take_turn(
-                        backend, &conductor, &plugins, &ears, &job, opening, &cancel,
+                        backend, &conductor, &plugins, &outside, &job, opening, &cancel,
                     ))
                 });
             }
@@ -816,8 +878,9 @@ impl Leader {
                         scene: Some(scene),
                     };
                     let backend = model.backend.as_mut();
-                    let outcome =
-                        take_turn(backend, &conductor, &plugins, &ears, &job, opening, &cancel);
+                    let outcome = take_turn(
+                        backend, &conductor, &plugins, &outside, &job, opening, &cancel,
+                    );
                     Finished::Compose(player, outcome)
                 });
             }
@@ -839,8 +902,9 @@ impl Leader {
                         scene: None,
                     };
                     let backend = model.backend.as_mut();
-                    let outcome =
-                        take_turn(backend, &conductor, &plugins, &ears, &job, opening, &cancel);
+                    let outcome = take_turn(
+                        backend, &conductor, &plugins, &outside, &job, opening, &cancel,
+                    );
                     Finished::Touch(player, outcome)
                 });
             }
@@ -965,6 +1029,7 @@ impl Leader {
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
             }
+            Finished::Note(lines) => self.say(lines),
         }
     }
 }

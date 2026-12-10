@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::agent::listen::report;
 use crate::agent::tools::{PluginInfo, Stage, World, player_tools, producer_tools, run_tool};
-use crate::agent::{Ears, Memory, PRODUCER, jam, prompt_turn};
+use crate::agent::{Ears, Memory, Outside, PRODUCER, jam, prompt_turn};
 use crate::command::digest::{LogEntry, describe, summarize};
 use crate::command::{
     Applied, At, Author, BRIEF_MAX, Command, Refusal, Session, Transaction, apply_tx,
@@ -280,6 +280,7 @@ fn listen(
         params: &|_, _| None,
         players: &[],
         listen: &ears,
+        insert_params: &|_| None,
     };
     let call = ToolCall {
         id: "c".into(),
@@ -368,6 +369,14 @@ fn a_player_listens_too_but_only_the_producer_writes_the_brief() {
     assert!(ok && drums.starts_with("track 0 \"Drums\""), "{drums}");
 }
 
+/// No engine but these ears, and a home that does not exist.
+fn outside(ears: Ears) -> Outside {
+    Outside {
+        ears,
+        ..Outside::new(None, "/nonexistent".into())
+    }
+}
+
 /// One Producer turn that only listens to `args`; returns what it was told.
 fn told(session: Session, ears: Ears, args: Value) -> String {
     let conductor = spawn(session, Box::new(|_| true)).0;
@@ -376,7 +385,7 @@ fn told(session: Session, ears: Ears, args: Value) -> String {
         &mut backend,
         &conductor,
         &[],
-        &ears,
+        &outside(ears),
         &mut Memory::default(),
         "how does it sound?",
         &AtomicBool::new(false),
@@ -425,7 +434,7 @@ fn a_track_made_in_this_turn_does_not_sound_yet() {
         &mut backend,
         &conductor,
         &[],
-        &never,
+        &outside(never),
         &mut Memory::default(),
         "add a pad",
         &AtomicBool::new(false),
@@ -607,7 +616,7 @@ fn live_producer_listens_and_uncovers_a_masked_kick() {
         &mut backend,
         &conductor,
         &[],
-        &ears,
+        &outside(ears),
         &mut Memory::default(),
         "I can hardly hear the kick drum any more. Find out why and fix it.",
         &AtomicBool::new(false),
