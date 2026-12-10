@@ -7,6 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -132,6 +133,26 @@ async fn get_midi_ports() -> Response {
     }
 }
 
+async fn import_midi(state: State<Handle>, bytes: axum::body::Bytes) -> Response {
+    let command = Command::ImportMidi {
+        data: STANDARD.encode(bytes),
+    };
+    post_cmd(state, Json(CmdBody::One(command))).await
+}
+
+async fn export_midi(State(handle): State<Handle>) -> Response {
+    let view = handle.view();
+    match tokio::task::spawn_blocking(move || crate::midi::file::export(&view.session.project))
+        .await
+    {
+        Ok(Ok(bytes)) => {
+            ([(axum::http::header::CONTENT_TYPE, "audio/midi")], bytes).into_response()
+        }
+        Ok(Err(reason)) => refused(StatusCode::UNPROCESSABLE_ENTITY, reason),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 /// The command routes, for the guarded router.
 pub fn routes() -> Router<Handle> {
     Router::new()
@@ -141,4 +162,6 @@ pub fn routes() -> Router<Handle> {
         .route("/api/undo", post(post_undo))
         .route("/api/redo", post(post_redo))
         .route("/api/midi/ports", get(get_midi_ports))
+        .route("/api/midi/import", post(import_midi))
+        .route("/api/midi/export", get(export_midi))
 }
