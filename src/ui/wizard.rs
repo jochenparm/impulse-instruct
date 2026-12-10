@@ -374,7 +374,7 @@ impl ImpulseApp {
         //     explicitly.  None of the curated presets do this today,
         //     but the affordance is preserved for future per-agent
         //     model assignments.
-        let global_model_lower = self.state.read().llm.model_path.to_ascii_lowercase();
+        let global_model_lower = self.state.read().llm.model.to_ascii_lowercase();
         for pa in agent_preset.agents {
             let model_path = if global_model_lower.contains(pa.model_pattern) {
                 None

@@ -149,7 +149,7 @@ pub fn estimate_total_vram(
 ) -> u64 {
     let mut unique = std::collections::HashSet::new();
     for a in agents {
-        let model = a.model_path.as_deref().unwrap_or(global_model);
+        let model = a.model.as_deref().unwrap_or(global_model);
         if !model.is_empty() {
             unique.insert(model.to_string());
         }

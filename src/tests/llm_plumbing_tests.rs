@@ -415,21 +415,17 @@ mod agent_model_tests {
     fn agent_model_none_falls_back_to_global() {
         let state = AppState::default();
         let agent = LlmAgentState::new_default(1);
-        assert!(agent.model_path.is_none());
-        let resolved = agent
-            .model_path
-            .unwrap_or_else(|| state.llm.model_path.clone());
-        assert_eq!(resolved, state.llm.model_path);
+        assert!(agent.model.is_none());
+        let resolved = agent.model.unwrap_or_else(|| state.llm.model.clone());
+        assert_eq!(resolved, state.llm.model);
     }
 
     #[test]
     fn agent_model_some_overrides_global() {
         let state = AppState::default();
         let mut agent = LlmAgentState::new_default(1);
-        agent.model_path = Some("models/qwen3-8b.gguf".to_string());
-        let resolved = agent
-            .model_path
-            .unwrap_or_else(|| state.llm.model_path.clone());
+        agent.model = Some("models/qwen3-8b.gguf".to_string());
+        let resolved = agent.model.unwrap_or_else(|| state.llm.model.clone());
         assert_eq!(resolved, "models/qwen3-8b.gguf");
     }
 
@@ -437,7 +433,7 @@ mod agent_model_tests {
     fn from_singleton_sets_model_none() {
         let state = AppState::default();
         let agent = LlmAgentState::from_singleton(42, &state.llm);
-        assert!(agent.model_path.is_none());
+        assert!(agent.model.is_none());
         assert_eq!(agent.id, 42);
     }
 }

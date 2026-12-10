@@ -31,7 +31,7 @@ pub enum LlmInput {
     /// `old_path` is the agent's previous override snapshotted by the UI at
     /// the moment of the click — included in the message because the UI
     /// optimistically writes the new value to state before the LLM thread
-    /// receives this, so reading `state.llm_agents[…].model_path` here
+    /// receives this, so reading `state.llm_agents[…].model` here
     /// would always see the new value.
     SwitchAgentModel {
         agent_id: u32,

@@ -240,18 +240,17 @@ impl ImpulseApp {
                         let mut vram_ok = !ok
                             || !crate::llm::vram::would_exceed_vram(
                                 &s.llm_agents,
-                                &s.llm.model_path,
+                                &s.llm.model,
                                 chosen_model.as_deref(),
                                 vram_total,
                             );
                         if ok && !vram_ok {
                             // Try to downgrade before giving up.
-                            let candidate_path = chosen_model
-                                .clone()
-                                .unwrap_or_else(|| s.llm.model_path.clone());
+                            let candidate_path =
+                                chosen_model.clone().unwrap_or_else(|| s.llm.model.clone());
                             let fallback = crate::llm::vram::pick_fallback_model(
                                 &s.llm_agents,
-                                &s.llm.model_path,
+                                &s.llm.model,
                                 &candidate_path,
                                 &self.available_models,
                                 vram_total,

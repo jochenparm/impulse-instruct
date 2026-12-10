@@ -19,13 +19,13 @@ pub async fn post_state_reset(AxumState(api): AxumState<ApiState>) -> Json<OkRes
     // Clobbering them to AppState::default() would flip llm_initializing
     // back to true while the server is actually already live, making
     // wait_for_llm poll forever.
-    let model_path = s.llm.model_path.clone();
+    let model_path = s.llm.model.clone();
     let is_mock = s.llm.is_mock;
     let model_missing = s.llm.model_missing;
     let llm_initializing = s.llm.llm_initializing;
     let ui_scale = s.ui_prefs.ui_scale;
     *s = AppState::default();
-    s.llm.model_path = model_path;
+    s.llm.model = model_path;
     s.llm.is_mock = is_mock;
     s.llm.model_missing = model_missing;
     s.llm.llm_initializing = llm_initializing;

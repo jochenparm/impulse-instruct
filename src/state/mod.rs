@@ -587,7 +587,8 @@ pub struct ParamRamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LlmState {
-    pub model_path: String,
+    #[serde(alias = "model_path")]
+    pub model: String,
     pub last_prompt: String,
     pub last_response: String,
     pub is_inferring: bool,
@@ -685,6 +686,15 @@ pub struct LlmState {
     /// entries (FIFO).  Transient — not serialised.
     #[serde(skip)]
     pub recent_feedback: VecDeque<String>,
+    /// Tokens billed by cloud calls this session.  Display mirror only: the
+    /// LLM thread owns the authoritative counter (state is rolled back by
+    /// undo / reset / project load).  Transient — not serialised.
+    #[serde(skip)]
+    pub tokens_used: u64,
+    /// Consecutive failed cloud turns; drives the jam back-off.  0 after a
+    /// successful turn.  Transient — not serialised.
+    #[serde(skip)]
+    pub call_failures: u32,
 }
 
 /// Cap on `LlmState.recent_feedback` — small enough that the next
@@ -818,7 +828,7 @@ impl LlmState {
 impl Default for LlmState {
     fn default() -> Self {
         Self {
-            model_path: String::from("models/gemma-4-E4B-it-Q4_K_M.gguf"),
+            model: String::from("models/gemma-4-E4B-it-Q4_K_M.gguf"),
             last_prompt: String::new(),
             last_response: String::new(),
             is_inferring: false,
@@ -865,6 +875,8 @@ impl Default for LlmState {
             recent_lane_applies: VecDeque::new(),
             lane_avg_per_style: HashMap::new(),
             recent_feedback: VecDeque::new(),
+            tokens_used: 0,
+            call_failures: 0,
         }
     }
 }

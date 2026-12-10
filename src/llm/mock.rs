@@ -282,7 +282,7 @@ pub fn run_mock_loop(
         {
             let mut s = state.write();
             if let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == *agent_id) {
-                a.model_path = new_path.clone();
+                a.model = new_path.clone();
             }
             continue;
         }

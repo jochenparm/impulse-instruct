@@ -14,7 +14,7 @@ mod session_data_tests {
             custom_style_text: Some("custom text".to_string()),
             user_instructions: Some("be loud".to_string()),
             persona_name: Some("DJ Bot".to_string()),
-            model_path: Some("models/test.gguf".to_string()),
+            model: Some("models/test.gguf".to_string()),
             show_cables: Some(true),
             rack_flipped: Some(false),
             ui_scale: Some(1.5),
@@ -34,7 +34,7 @@ mod session_data_tests {
         assert_eq!(loaded.custom_style_text, data.custom_style_text);
         assert_eq!(loaded.user_instructions, data.user_instructions);
         assert_eq!(loaded.persona_name, data.persona_name);
-        assert_eq!(loaded.model_path, data.model_path);
+        assert_eq!(loaded.model, data.model);
         assert_eq!(loaded.show_cables, Some(true));
         assert_eq!(loaded.rack_flipped, Some(false));
         assert_eq!(loaded.ui_scale, Some(1.5));
@@ -54,7 +54,7 @@ mod session_data_tests {
         let loaded: SessionData = serde_json::from_str(&json).expect("deserialize");
         assert!(loaded.active_style.is_none());
         assert!(loaded.rack.is_none());
-        assert!(loaded.model_path.is_none());
+        assert!(loaded.model.is_none());
         assert!(loaded.wizard_done.is_none());
     }
 
@@ -96,12 +96,12 @@ mod apply_session_tests {
         let mut state = AppState::default();
         let data = SessionData {
             persona_name: Some("Acid Bot".to_string()),
-            model_path: Some("models/test.gguf".to_string()),
+            model: Some("models/test.gguf".to_string()),
             ..Default::default()
         };
         apply_session(&mut state, data);
         assert_eq!(state.llm.persona_name, "Acid Bot");
-        assert_eq!(state.llm.model_path, "models/test.gguf");
+        assert_eq!(state.llm.model, "models/test.gguf");
     }
 
     #[test]
@@ -165,14 +165,14 @@ mod apply_session_tests {
     #[test]
     fn apply_session_empty_model_path_not_applied() {
         let mut state = AppState::default();
-        let orig_path = state.llm.model_path.clone();
+        let orig_path = state.llm.model.clone();
         let data = SessionData {
-            model_path: Some(String::new()),
+            model: Some(String::new()),
             ..Default::default()
         };
         apply_session(&mut state, data);
         assert_eq!(
-            state.llm.model_path, orig_path,
+            state.llm.model, orig_path,
             "empty model path should be skipped"
         );
     }

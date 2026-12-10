@@ -77,7 +77,7 @@ pub fn run_llm_loop(
         return;
     }
 
-    let model_path = state.read().llm.model_path.clone();
+    let model_path = state.read().llm.model.clone();
     let ctx_size = state.read().llm.context_max;
     let mut pool = LlamaServerPool::new(LLAMA_BASE_PORT, ctx_size);
     let _ = pool.acquire(&model_path);
@@ -143,7 +143,7 @@ pub fn run_llm_loop(
         match &input {
             LlmInput::SwitchModel(new_path) => {
                 let new_path = new_path.clone();
-                let old_path = state.read().llm.model_path.clone();
+                let old_path = state.read().llm.model.clone();
                 log::info!("LLM: switching global model {} -> {}", old_path, new_path);
 
                 // Console acts as master switch: reset every agent override
@@ -152,16 +152,16 @@ pub fn run_llm_loop(
                 // isn't the new global.  Using shutdown_all_except (instead
                 // of per-agent release) makes this robust against the UI's
                 // optimistic agent reset — the pool ends up in a clean
-                // state regardless of when agent.model_path flipped to None.
+                // state regardless of when agent.model flipped to None.
                 {
                     let mut s = state.write();
                     for a in s.llm_agents.iter_mut() {
-                        a.model_path = None;
+                        a.model = None;
                     }
                 }
                 pool.shutdown_all_except(&new_path);
 
-                state.write().llm.model_path = new_path.clone();
+                state.write().llm.model = new_path.clone();
                 state.write().llm.context_used = 0;
                 let live = pool.acquire(&new_path).is_ok() && pool.is_any_live();
                 {
@@ -210,7 +210,7 @@ pub fn run_llm_loop(
                 {
                     let mut s = state.write();
                     if let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == agent_id) {
-                        a.model_path = new_path.clone();
+                        a.model = new_path.clone();
                     } else {
                         log::warn!("LLM: SwitchAgentModel for unknown agent_id={}", agent_id);
                         continue;
@@ -236,7 +236,7 @@ pub fn run_llm_loop(
                 continue;
             }
             LlmInput::ResetContext => {
-                let model_path = state.read().llm.model_path.clone();
+                let model_path = state.read().llm.model.clone();
                 log::info!("LLM: resetting context (restart with same model)");
                 pool.shutdown_model(&model_path);
                 state.write().llm.context_used = 0;
@@ -299,10 +299,7 @@ pub fn run_llm_loop(
             let s = state.read();
             if let Some(aid) = agent_id {
                 if let Some(a) = s.llm_agents.iter().find(|a| a.id == aid) {
-                    let model = a
-                        .model_path
-                        .clone()
-                        .unwrap_or_else(|| s.llm.model_path.clone());
+                    let model = a.model.clone().unwrap_or_else(|| s.llm.model.clone());
                     (
                         a.heat,
                         a.temperature,
@@ -322,7 +319,7 @@ pub fn run_llm_loop(
                         s.llm.temperature,
                         vec![],
                         s.llm.enable_thinking,
-                        s.llm.model_path.clone(),
+                        s.llm.model.clone(),
                         None,
                         None,
                         None,
@@ -337,7 +334,7 @@ pub fn run_llm_loop(
                     s.llm.temperature,
                     vec![],
                     s.llm.enable_thinking,
-                    s.llm.model_path.clone(),
+                    s.llm.model.clone(),
                     None,
                     None,
                     None,

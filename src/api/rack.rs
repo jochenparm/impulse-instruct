@@ -166,7 +166,7 @@ pub async fn post_rack_agent(
         None => None,
         Some(pat) => {
             let pat_lower = pat.to_ascii_lowercase();
-            let global_lower = api.app_state.read().llm.model_path.to_ascii_lowercase();
+            let global_lower = api.app_state.read().llm.model.to_ascii_lowercase();
             if global_lower.contains(&pat_lower) {
                 None
             } else {
@@ -185,7 +185,7 @@ pub async fn post_rack_agent(
         agent.persona_name = req.persona.clone();
         agent.scope = req.scope.clone();
         agent.role = crate::state::AgentRole::Specialist;
-        agent.model_path = model_path;
+        agent.model = model_path;
         if let Some(ref mode_str) = req.mode {
             agent.conversation_mode = match mode_str.to_ascii_lowercase().as_str() {
                 "off" => crate::state::ConversationMode::Off,
