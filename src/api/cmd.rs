@@ -109,6 +109,7 @@ pub(super) async fn dispatch(
 
 #[derive(Serialize)]
 struct ProjectBody<'a> {
+    epoch: u64,
     project: &'a crate::model::Project,
     performance: &'a crate::model::Performance,
     undo: Option<&'a str>,
@@ -118,6 +119,7 @@ struct ProjectBody<'a> {
 async fn get_project(State(handle): State<Handle>) -> Response {
     let view = handle.view();
     Json(ProjectBody {
+        epoch: view.epoch(),
         project: &view.session.project,
         performance: &view.session.perf,
         undo: view.undo.as_deref(),
