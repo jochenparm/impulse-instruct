@@ -14,10 +14,7 @@ No tints. No accent hues. No blue-grey "cool" backgrounds or warm amber hover st
 All panel backgrounds, borders, widget fills, text, shadows, and interactive states
 are drawn from the grayscale palette in `src/ui/theme.rs`.
 
-This is intentional and non-negotiable. The synth is dark studio gear - the palette
-mirrors hardware (matte black panels, brushed aluminium knobs, white silk-screened
-labels). Color in the UI would compete visually with the note colors, which carry
-harmonic meaning. When note colors appear they must be the *only* color on screen.
+Dark panels, brushed-metal knobs and pale labels leave the note colours easy to recognise in a dense piano roll.
 
 ---
 
@@ -132,6 +129,8 @@ Text colors:
 
 ## Layout Principles
 
+The transport runs across the top. Tracks sit to the left of the editor, the mixer sits below, and the agents and console share the right panel. The selected clip supplies the piano roll, step grid and automation lane.
+
 - **No rounded corners on panels** - flat-edged sections feel like rack hardware.
 - **Widgets use `Rounding::same(3.0)` or `Rounding::same(2.0)`** - subtle, not pill-shaped.
 - `item_spacing`: `(4, 4)` - dense, information-rich layout.
@@ -151,10 +150,7 @@ Knobs and sliders reflect their lock mode visually, entirely in grayscale:
 | **User-owned (U)** | Darker (body -12) | `IRON` dim | Dimmed (60) | None - feels "locked down" |
 | **Agent focus (F)** | Brighter (body +15) | `CHALK` bright | Shimmering (120-200, 1 Hz) | Slow pulse - "hot" |
 
-The visual contrast tells users at a glance which knobs the agents may touch
-(Free), which are protected (U), and which they are asked to work on (F).
-
-**Interaction:** Ctrl+click a knob to cycle through Free / U / F.
+In the instrument panel, Ctrl+click a parameter knob to toggle between Free and User-owned. A user-owned knob remains editable by hand. Its project lock protects it from agent edits.
 
 ---
 
