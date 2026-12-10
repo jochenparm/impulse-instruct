@@ -94,10 +94,10 @@ fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
 
 /// A conductor, a supervisor and an engine, with the test plugin on
 /// track 0 playing `notes` in a one-bar loop.
-struct Rig {
+pub(super) struct Rig {
     handle: Handle,
     engine: Engine,
-    supervisor: Supervisor,
+    pub(super) supervisor: Supervisor,
     frames: usize,
     /// Frames since the song started.
     song: usize,
@@ -705,11 +705,17 @@ fn a_device_is_named_by_its_id_with_or_without_the_host_or_by_its_name() {
     }
 }
 
-/// The key and parameters of this machine's Surge XT (CLAP), as a helper
-/// reports them: what an agent has to make sense of.
-pub(super) fn surge_xt_parameters() -> (String, Vec<km_ipc::wire::ParamInfo>) {
+/// The test plugin on track 0 of a rig, or `None` when the helper is
+/// missing: a real plugin for tests of what agents do with one.
+pub(super) fn sine_rig() -> Option<Rig> {
+    Rig::start(128, 50.0, a4_all_bar())
+}
+
+/// This machine's Surge XT (CLAP) on track 0 of a rig, and its key: what
+/// an agent has to make sense of.
+pub(super) fn surge_xt_rig() -> (String, Rig) {
     let (helper, _) = fixtures().expect("the helper is built");
-    let data = std::env::temp_dir().join(format!("km-surge-params-{}", std::process::id()));
+    let data = std::env::temp_dir().join(format!("km-surge-rig-{}", std::process::id()));
     let entries = registry::refresh(&helper, &data).expect("the helper lists its formats");
     let _ = std::fs::remove_dir_all(&data);
     let surge = entries
@@ -717,7 +723,12 @@ pub(super) fn surge_xt_parameters() -> (String, Vec<km_ipc::wire::ParamInfo>) {
         .find(|e| e.desc.name == "Surge XT" && e.format == Format::Clap)
         .expect("Surge XT CLAP is installed");
     let key = surge.key.clone();
-    let rig = Rig::with(helper, vec![surge], 128, 50.0, a4_all_bar());
+    (key, Rig::with(helper, vec![surge], 128, 50.0, a4_all_bar()))
+}
+
+/// Its parameters, as the helper reports them.
+pub(super) fn surge_xt_parameters() -> (String, Vec<km_ipc::wire::ParamInfo>) {
+    let (key, rig) = surge_xt_rig();
     (key, rig.supervisor.params(TRACK).expect("parameters"))
 }
 
