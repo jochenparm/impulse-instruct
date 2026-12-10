@@ -1,11 +1,10 @@
 // ─── llm/styles.rs ────────────────────────────────────────────────────────────
-// Style catalog for genre-aware prompting.
-// Loaded once from `styles.json` at the project root (with embedded fallback).
-// Each entry provides a descriptive creative brief that is injected into the
-// system prompt when a style is active — the LLM reads it and decides what to do.
+// The style catalogue: what a genre asks for (tempo, key, line-up,
+// character, a bar to start from).  Loaded once from `styles.json` in the
+// working directory, else from the copy built into the app.  Agents read it
+// through the `find_styles` tool.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 static STYLE_CATALOG: OnceLock<StyleCatalog> = OnceLock::new();
@@ -101,64 +100,55 @@ impl SeedPatterns {
 pub struct Style {
     pub id: String,
     pub name: String,
-    /// Words/phrases that trigger this style when typed in a prompt.
+    /// Words a request for this style may use.
     pub keywords: Vec<String>,
-    /// Informational BPM range shown in the UI.
     pub bpm_range: String,
-    /// Short creative brief (~50 tokens). Used with smaller/faster models or
-    /// tight context windows. Falls back to `description` if empty.
-    #[serde(default)]
-    pub brief: String,
-    /// Full creative brief (~150 tokens) — the original prose description.
-    /// Used with larger models that benefit from richer context.
-    pub description: String,
-    /// Canonical 16-step starter patterns for this genre (optional).
-    /// Injected into the style section so the model has a concrete reference.
-    #[serde(default)]
-    pub seed_patterns: SeedPatterns,
-    /// Suggested tonic for this genre (MIDI 0–11, e.g. 0=C, 9=A). None = no suggestion.
+    /// The tonic that suits the genre (0 = C ... 11 = B).
     #[serde(default)]
     pub suggested_root: Option<u8>,
-    /// Suggested scale name for this genre (e.g. "minor", "dorian", "chromatic").
     #[serde(default)]
     pub suggested_scale: Option<String>,
-    /// Immediate parameter reset applied when style is selected (before LLM fires).
-    /// Same format as LLM JSON output — applied via `apply_llm_update`.
-    /// Establishes a style baseline so the LLM doesn't inherit a previous style's settings.
+    /// The line-up: what each track of a typical piece in this style is for.
     #[serde(default)]
-    pub baseline_params: Option<serde_json::Value>,
-    /// Example MC/DJ lines for this style. Fed to MC-mode agents as examples
-    /// of what to say. Not spoken directly — the model uses them as reference.
+    pub tracks: Vec<String>,
+    /// The effects the style leans on.
     #[serde(default)]
-    pub mc_lines: Vec<String>,
-    /// Topic words/themes for singer/rapper agents. Gives creative direction
-    /// about what to sing or rap about in this style.
+    pub effects: Vec<String>,
+    /// What makes the style: sound, rhythm and how its parts are written.
     #[serde(default)]
-    pub themes: Vec<String>,
-    /// Suggested rack module set for this style.  Names match
-    /// `state::rack_scope::parse_module_kind` (e.g. "bass", "808", "909",
-    /// "amen", "reverb", "delay", "drive").  When the user picks this
-    /// style and the rack doesn't already contain a module of each listed
-    /// kind, the missing ones are added (auto-wired to master via
-    /// `wire_default_cables` afterwards).  Existing modules are kept so
-    /// switching styles isn't destructive.
+    pub brief: String,
+    /// One bar to start from (optional).
     #[serde(default)]
-    pub rack_modules: Vec<String>,
-    /// Optional per-lane dynamism overrides for the Phase 2 jam scheduler
-    /// (`lane_scheduler::effective_dynamism`).  Keys match either the exact
-    /// lane label (`"bass1"`, `"kit_a"`, `"fx"`) or a group label (`"bass"`
-    /// covers every bass voice).  Values are `0.0..=1.0` — higher → picked
-    /// more often during jam cycles.  Absent entries fall back to the
-    /// baked-in defaults in `lane_scheduler::baseline_dynamism`.
-    #[serde(default)]
-    pub lane_dynamism: HashMap<String, f32>,
-    /// Optional genre-flavoured jam prompt.  When set, overrides the
-    /// generic `"continue jamming, evolve the pattern"` message fired
-    /// every jam cycle so the agent gets style-specific direction (e.g.
-    /// "wobble the reese", "push the hats into 16ths", "let the
-    /// reverb tail breathe").  `None` = use the generic prompt.
-    #[serde(default)]
-    pub jam_prompt_template: Option<String>,
+    pub seed_patterns: SeedPatterns,
+}
+
+impl Style {
+    /// The style as an agent reads it: tempo, key, line-up, character, and
+    /// a bar to start from.
+    pub fn sheet(&self) -> String {
+        let key = match (self.suggested_root, &self.suggested_scale) {
+            (Some(root), Some(scale)) => format!(", {} {scale}", NOTE_NAMES[root as usize % 12]),
+            _ => String::new(),
+        };
+        let mut out = format!(
+            "{} ({}): {} BPM{key}.\n",
+            self.name, self.id, self.bpm_range
+        );
+        if !self.tracks.is_empty() {
+            out += &format!("Tracks: {}.\n", self.tracks.join(", "));
+        }
+        if !self.effects.is_empty() {
+            out += &format!("Effects: {}.\n", self.effects.join(", "));
+        }
+        out += &format!("{}\n", self.brief.trim());
+        if !self.seed_patterns.is_empty() {
+            out += &format!(
+                "A bar of sixteenths to start from (1 = a hit):\n{}\n",
+                self.seed_patterns.to_prompt_lines()
+            );
+        }
+        out
+    }
 }
 
 pub struct StyleCatalog(Vec<Style>);
@@ -179,6 +169,33 @@ impl StyleCatalog {
 
     pub fn styles(&self) -> &[Style] {
         &self.0
+    }
+
+    /// What an agent asking for styles is told: the sheet of each style
+    /// every word fits (up to three), otherwise one row per style.  No
+    /// words fit every style.
+    pub fn find(&self, query: Option<&str>) -> String {
+        let words: Vec<String> = query
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let fits = |style: &&Style| {
+            let text = format!("{} {} {}", style.id, style.name, style.keywords.join(" "));
+            let text = text.to_lowercase().replace('_', " ");
+            words.iter().all(|word| text.contains(word))
+        };
+        let found: Vec<&Style> = self.0.iter().filter(fits).collect();
+        let row =
+            |style: &&Style| format!("{}  {} ({} BPM)", style.id, style.name, style.bpm_range);
+        match found.len() {
+            0 => "No style fits these words; null lists them all.".into(),
+            1..=3 if !words.is_empty() => {
+                let sheets: Vec<String> = found.iter().map(|style| style.sheet()).collect();
+                sheets.join("\n")
+            }
+            _ => found.iter().map(row).collect::<Vec<_>>().join("\n"),
+        }
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<&Style> {
