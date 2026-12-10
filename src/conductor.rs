@@ -67,6 +67,9 @@ pub type Reply = Sender<Result<Done, Refusal>>;
 /// project it was meant for is replaced.
 pub const REPLACED: &str = "another project was opened, so nothing was applied";
 
+/// Why an interactive project replacement must wait for the take to end.
+pub const RECORDING: &str = "a take is being recorded: stop the song first";
+
 /// The last time the whole project was replaced: the revision it got, and
 /// every plugin's state that came with it.  The engine gives each plugin
 /// its state when it sees a new one.
@@ -123,6 +126,15 @@ pub enum Request {
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
     Open(Box<Session>, Vec<Seed>, Author, String, Sender<u64>),
+    /// The caller checked for unsaved work at this revision before preparing the replacement.
+    OpenAtRevision {
+        rev: u64,
+        session: Box<Session>,
+        states: Vec<Seed>,
+        author: Author,
+        label: String,
+        reply: Sender<Result<u64, &'static str>>,
+    },
 }
 
 /// What the clock is told.
@@ -661,6 +673,26 @@ impl Handle {
         let _ = self.requests.send(open);
         outcome
     }
+
+    pub(crate) fn open_at_revision(
+        &self,
+        rev: u64,
+        session: Session,
+        states: Vec<Seed>,
+        author: Author,
+        label: &str,
+    ) -> Receiver<Result<u64, &'static str>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::OpenAtRevision {
+            rev,
+            session: Box::new(session),
+            states,
+            author,
+            label: label.into(),
+            reply,
+        });
+        outcome
+    }
 }
 
 struct Conductor {
@@ -842,6 +874,23 @@ impl Conductor {
             }
             Request::Open(session, states, author, label, reply) => {
                 let _ = reply.send(self.open(*session, states, author, label));
+            }
+            Request::OpenAtRevision {
+                rev,
+                session,
+                states,
+                author,
+                label,
+                reply,
+            } => {
+                let result = if self.session.perf.playing && self.session.perf.record.is_some() {
+                    Err(RECORDING)
+                } else if self.session.project.rev != rev {
+                    Err("the project changed while opening: try again")
+                } else {
+                    Ok(self.open(*session, states, author, label))
+                };
+                let _ = reply.send(result);
             }
         }
     }
