@@ -51,6 +51,9 @@ pub type Known = Box<dyn Fn(&str) -> bool + Send>;
 
 pub enum Request {
     Tx(Transaction, Option<Reply>, Option<f64>),
+    /// A transaction prepared on a copy of the project, with what it created
+    /// there.  It is refused whole if it would create anything else here.
+    TxExpecting(Transaction, Reply, Vec<Created>),
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>),
     Redo(Option<Sender<Option<String>>>),
@@ -153,6 +156,25 @@ impl Handle {
         outcome
     }
 
+    /// Send a transaction that was prepared on a copy of the project, with
+    /// what it created there (`expect`, in order).
+    ///
+    /// Ids are handed out by a counter, and a bar-line transaction lands up
+    /// to a bar after it was prepared.  If anything else created a track or
+    /// a clip in between, this transaction's own ids have moved and its
+    /// later commands would name the wrong things.  The conductor therefore
+    /// compares what it creates on the live project with `expect` and, if
+    /// they differ, refuses all of it and changes nothing.
+    pub fn submit_expecting(
+        &self,
+        tx: Transaction,
+        expect: Vec<Created>,
+    ) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::TxExpecting(tx, reply, expect));
+        outcome
+    }
+
     /// Send a transaction without waiting for its outcome.
     pub fn send(&self, tx: Transaction) {
         let _ = self.requests.send(Request::Tx(tx, None, None));
@@ -195,7 +217,9 @@ struct Conductor {
     log: Vec<LogEntry>,
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
-    pending: Vec<(Transaction, Option<Reply>)>,
+    /// Bar-line transactions waiting for their bar, each with what it is
+    /// expected to create, if it said so.
+    pending: Vec<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
     to_clock: Producer<ClockMsg>,
     /// Messages the full ring did not take yet, oldest first.
     unsent: VecDeque<ClockMsg>,
@@ -273,9 +297,17 @@ impl Conductor {
             Request::Tx(tx, reply, gesture_start) => {
                 let (playing, _) = self.shared.clock.get();
                 if tx.at == At::NextBar && playing {
-                    self.pending.push((tx, reply));
+                    self.pending.push((tx, reply, None));
                 } else {
-                    self.commit(tx, reply, None, gesture_start);
+                    self.commit(tx, reply, None, gesture_start, None);
+                }
+            }
+            Request::TxExpecting(tx, reply, expect) => {
+                let (playing, _) = self.shared.clock.get();
+                if tx.at == At::NextBar && playing {
+                    self.pending.push((tx, Some(reply), Some(expect)));
+                } else {
+                    self.commit(tx, Some(reply), None, None, Some(expect));
                 }
             }
             Request::Undo(reply) => {
@@ -309,8 +341,8 @@ impl Conductor {
         let (playing, tick) = self.shared.clock.get();
         let pending = std::mem::take(&mut self.pending);
         if !playing {
-            for (tx, reply) in pending {
-                self.commit(tx, reply, None, None);
+            for (tx, reply, expect) in pending {
+                self.commit(tx, reply, None, None, expect);
             }
             return;
         }
@@ -321,8 +353,8 @@ impl Conductor {
             self.pending = pending;
             return;
         }
-        for (tx, reply) in pending {
-            self.commit(tx, reply, Some(bar), None);
+        for (tx, reply, expect) in pending {
+            self.commit(tx, reply, Some(bar), None, expect);
         }
     }
 
@@ -404,13 +436,15 @@ impl Conductor {
     }
 
     /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
-    /// or `None` for now.
+    /// or `None` for now.  With `expect`, the transaction must create
+    /// exactly that, or nothing of it is applied.
     fn commit(
         &mut self,
         tx: Transaction,
         reply: Option<Reply>,
         bar: Option<u64>,
         gesture_start: Option<f64>,
+        expect: Option<Vec<Created>>,
     ) {
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
@@ -419,7 +453,13 @@ impl Conductor {
         session.project.rev = self.last_rev;
         let outcome = self
             .check_plugins(&tx, &mut before.project, gesture_start)
-            .and_then(|()| apply_tx(session, &tx, at_tick));
+            .and_then(|()| apply_tx(session, &tx, at_tick))
+            .and_then(|applied| match &expect {
+                Some(expect) if *expect != applied.created => Err(Refusal::Invalid(
+                    "the project changed while this was prepared, so nothing was applied".into(),
+                )),
+                _ => Ok(applied),
+            });
         let outcome = outcome.map(|applied| {
             let mut session = applied.session;
             if applied.edited {
