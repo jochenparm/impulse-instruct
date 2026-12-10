@@ -1,9 +1,16 @@
 // Project files, the engine's side: every plugin state of a project out of
 // the supervisor for saving, and into it when a project is opened.
 
+use std::sync::Arc;
+
+use km_ipc::wire::ParamInfo;
+
 use super::*;
-use crate::command::Created;
+use crate::command::{Created, Refusal};
+use crate::engine::params::Parameters;
 use crate::engine::supervisor::SlotKey;
+use crate::model::modulation::Shape;
+use crate::model::{ModTarget, Modulator};
 
 impl Rig {
     /// Add the test delay to `strip` and wait until it runs.
@@ -116,5 +123,121 @@ fn an_opened_project_sounds_from_its_saved_states_and_nothing_before() {
     assert_eq!(
         reopened,
         [(instrument, SINE.to_string(), sine_state(0.5, 0.0))]
+    );
+}
+
+/// A conductor with a synth and an effect on track 0, whose
+/// banks are published as the supervisor would.
+fn conducted() -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
+    let (handle, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let tx = Transaction {
+        author: Author::User,
+        label: "setup".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TRACK,
+                plugin: Some("clap:synth".into()),
+            },
+            Command::AddInsert {
+                strip: StripRef::Track { track: TRACK },
+                plugin: "clap:fx".into(),
+                at: None,
+            },
+        ],
+    };
+    let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
+    let done = done.expect("the conductor answers").expect("it applies");
+    let Some(Created::Insert(insert)) = done.created.last().copied() else {
+        panic!("no insert: {:?}", done.created);
+    };
+    let param = |id, value| ParamInfo {
+        id,
+        min: 0.0,
+        max: 100.0,
+        value,
+        automatable: true,
+        ..ParamInfo::default()
+    };
+    let synth = Arc::new(Parameters::new("clap:synth".into(), vec![param(9, 25.0)]));
+    let fx = Arc::new(Parameters::new("clap:fx".into(), vec![param(1, 50.0)]));
+    let shared = handle.shared();
+    shared.publish_controls(std::iter::once((TRACK, synth.clone())));
+    shared.publish_insert_controls(std::iter::once((insert, fx.clone())));
+    (handle, insert, synth, fx)
+}
+
+fn send(handle: &Handle, cmds: Vec<Command>) -> Result<conductor::Done, Refusal> {
+    let tx = Transaction {
+        author: Author::User,
+        label: "test".into(),
+        at: At::Now,
+        cmds,
+    };
+    let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
+    done.expect("the conductor answers")
+}
+
+#[test]
+fn a_modulated_parameter_keeps_its_knob_in_the_project() {
+    let (handle, insert, synth, _) = conducted();
+    // Turned by hand to 30 and not saved as an edit yet; 40 on the effect.
+    assert!(synth.preview(9, 30.0));
+    send(
+        &handle,
+        vec![Command::SetInsertParam {
+            insert,
+            id: 1,
+            value: 40.0,
+        }],
+    )
+    .unwrap();
+    let lfo = Modulator {
+        shape: Shape::Triangle,
+        period_ticks: 960,
+        min: 0.0,
+        max: 100.0,
+    };
+    let modulate = |insert, id| Command::SetModulator {
+        track: TRACK,
+        target: ModTarget::Param { insert, id },
+        modulator: Some(lfo),
+    };
+    send(&handle, vec![modulate(None, 9), modulate(Some(insert), 1)]).unwrap();
+
+    let view = handle.view();
+    let project = &view.session.project;
+    let synth_params = &project
+        .track(TRACK)
+        .unwrap()
+        .instrument
+        .as_ref()
+        .unwrap()
+        .params;
+    assert_eq!(synth_params.get(&9), Some(&30.0));
+    let (_, _, fx) = project.insert(insert).unwrap();
+    let undone = handle.undo().recv_timeout(Duration::from_secs(5));
+    assert!(undone.unwrap().is_some());
+    let view = handle.view();
+    let instrument = view
+        .session
+        .project
+        .track(TRACK)
+        .unwrap()
+        .instrument
+        .clone();
+    assert_eq!(
+        instrument.unwrap().params.get(&9),
+        Some(&30.0),
+        "undone, the knob stays where it is"
+    );
+    assert_eq!(
+        fx.params.get(&1),
+        Some(&40.0),
+        "a knob in the project stays"
     );
 }
