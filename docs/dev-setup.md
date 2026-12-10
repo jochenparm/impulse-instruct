@@ -9,6 +9,8 @@
 | **System packages** | `sudo apt install build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
 | **Ableton Link** (default `link` feature) | `cmake` and a C++ compiler |
 
+For the X11 performance recorder, install `ffmpeg` and `x11-utils`. Application audio capture also uses `pactl` and `parec` from `pulseaudio-utils` with PulseAudio or PipeWire-Pulse.
+
 ## Quick start
 
 ```bash
@@ -25,6 +27,7 @@ cp .env.example .env    # optional: API keys for the agents
 | `./scripts/run-tests.sh` | Unit tests, coverage (`--coverage`), watch mode (`--watch`) or the local plugin suites (`--plugins`) |
 | `./scripts/build-all.sh` | Release binaries of the app and the helper into `dist/` |
 | `./scripts/bump-version.sh <version>` | Set the version, commit, and tag a release |
+| `demo/record-demo.sh [OUTPUT.mp4] --seconds N` | Record the running window and its playback stream. Use `--no-audio` for video alone. |
 
 ## Real-time priority for plugin helpers
 
