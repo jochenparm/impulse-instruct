@@ -178,6 +178,62 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
 }
 
 #[test]
+fn a_scene_launch_from_the_window_or_api_uses_the_next_bar() {
+    use crate::model::SceneId;
+    let (handle, mut ports) = started();
+    let scene = SceneId(2);
+    handle
+        .submit(tx(
+            Author::User,
+            At::Now,
+            vec![
+                Command::AddScene {
+                    name: "Chorus".into(),
+                },
+                Command::Play,
+                Command::SetSceneClip {
+                    scene,
+                    track: TrackId(0),
+                    clip: Some(ClipId(1)),
+                },
+            ],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    handle.shared().clock.set(true, 1000.0);
+    let launch = handle.submit(tx(
+        Author::User,
+        At::Now,
+        vec![Command::LaunchScene { scene }],
+    ));
+    assert!(launch.recv_timeout(Duration::from_millis(40)).is_err());
+    last_snapshot(&mut ports);
+    handle.shared().clock.set(true, 3840.0 - 192.0);
+    launch.recv_timeout(WAIT).unwrap().unwrap();
+    let snap = last_snapshot(&mut ports).unwrap();
+    assert_eq!(snap.switch_at, Some(3840));
+    assert_eq!(snap.tracks[0].launch, 3840);
+    // A mix or note edit in the look-ahead window must not silence the
+    // current clip or play the new scene early.
+    handle
+        .submit(tx(
+            Author::User,
+            At::Now,
+            vec![Command::SetSwing { swing: 0.25 }],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let Ok(ClockMsg::BeforeBar { now, on_bar }) = ports.from_conductor.pop() else {
+        panic!("both sides of the launch must be updated")
+    };
+    assert_eq!((now.tracks[0].launch, on_bar.tracks[0].launch), (0, 3840));
+    assert_eq!((now.tempo.swing, on_bar.tempo.swing), (0.25, 0.25));
+    assert_eq!(on_bar.switch_at, Some(3840));
+}
+
+#[test]
 fn locks_are_checked_when_a_bar_line_transaction_lands() {
     let (handle, _ports) = started();
     handle.shared().clock.set(true, 1000.0);
@@ -220,7 +276,7 @@ fn play_and_stop_reach_the_clock() {
         match ports.from_conductor.pop() {
             Ok(ClockMsg::Play { from_tick }) => seen.push(format!("play {from_tick}")),
             Ok(ClockMsg::Stop) => seen.push("stop".to_string()),
-            Ok(ClockMsg::Snapshot(_)) => {}
+            Ok(ClockMsg::Snapshot(_) | ClockMsg::BeforeBar { .. }) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }

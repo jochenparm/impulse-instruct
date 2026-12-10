@@ -2,6 +2,7 @@
 //! Euclidean patterns and swing.  Pure functions only.
 
 pub mod render;
+pub mod song;
 
 /// Conditional-trigger gate — Monome-style "fire only every Nth voice
 /// cycle".  `cond` is the 2-bit value stored on the step (0 = always,

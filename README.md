@@ -21,6 +21,8 @@ The built-in synthesizer, its effects and the old agent pipeline are gone. What 
 
 Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
+Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
+
 ## Build and run
 
 Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain.toml`) and the system packages in [docs/dev-setup.md](docs/dev-setup.md), then:
