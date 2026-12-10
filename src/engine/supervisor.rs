@@ -26,6 +26,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use km_ipc::client::HelperClient;
 use km_ipc::handover::now_ns;
 use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
+pub use km_ipc::wire::Preset;
 use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
 use serde::Serialize;
 
@@ -266,6 +267,8 @@ enum Ask {
     Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
     State(SlotKey, Sender<Result<Vec<u8>, String>>),
     SetState(SlotKey, Vec<u8>, Sender<Result<(), String>>),
+    Presets(SlotKey, Sender<Result<Vec<Preset>, String>>),
+    LoadPreset(SlotKey, String, Sender<Result<(), String>>),
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -329,6 +332,21 @@ impl Supervisor {
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
     pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
         self.ask(|reply| Ask::SetState(slot, state, reply))
+    }
+
+    /// The sounds a plugin ships (its factory presets or programs), with
+    /// ids that stay the same from run to run.  Empty when it has none.
+    pub fn slot_presets(&self, slot: SlotKey) -> Result<Vec<Preset>, String> {
+        self.ask(|reply| Ask::Presets(slot, reply))
+    }
+
+    /// Load a preset from [`slot_presets`](Self::slot_presets): the plugin
+    /// sounds like it, and [`slot_state`](Self::slot_state) is its state.
+    /// Its values stand over the project's explicit parameter values until
+    /// those change again.
+    pub fn slot_load_preset(&self, slot: SlotKey, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        self.ask(|reply| Ask::LoadPreset(slot, id, reply))
     }
 
     /// Open or close the instrument's own window.
@@ -1071,6 +1089,27 @@ impl State {
                         slot.dirty_since = None;
                         slot.refresh_parameters();
                     }),
+                };
+                Box::new(move || drop(reply.send(result)))
+            }
+            Ask::Presets(key, reply) => {
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
+                    Some(slot) => match slot.request(Request::Presets, &[]) {
+                        Ok((Reply::Presets { presets }, _)) => Ok(presets),
+                        Ok((other, _)) => Err(format!("unexpected reply: {other:?}")),
+                        Err(e) => Err(e),
+                    },
+                };
+                Box::new(move || drop(reply.send(result)))
+            }
+            Ask::LoadPreset(key, id, reply) => {
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
+                    Some(slot) => slot
+                        .request(Request::LoadPreset { id }, &[])
+                        .and_then(|_| slot.capture())
+                        .map(|_| slot.refresh_parameters()),
                 };
                 Box::new(move || drop(reply.send(result)))
             }

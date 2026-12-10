@@ -322,6 +322,14 @@ impl Helper {
                 self.close_editor();
                 plain(Reply::Ok)
             }
+            Request::Presets => {
+                let presets = self.loaded()?.presets()?;
+                plain(Reply::Presets { presets })
+            }
+            Request::LoadPreset { id } => {
+                self.loaded()?.load_preset(&id)?;
+                plain(Reply::Ok)
+            }
             Request::Ping => plain(Reply::Pong),
             Request::Quit => plain(Reply::Ok),
         }
