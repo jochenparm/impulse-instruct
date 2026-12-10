@@ -249,6 +249,7 @@ pub struct Audio {
     pub instance: livi::Instance,
     pub seq_in: Vec<LV2AtomSequence>,
     pub seq_out: Vec<LV2AtomSequence>,
+    pub sample_rate: f64,
     /// Every audio output of the plugin, `max_frames` each.
     pub outs: Vec<f32>,
     pub quiet: Vec<f32>,
@@ -263,6 +264,14 @@ pub struct Audio {
     pub scratch: Vec<u8>,
 }
 
+/// Pieces one block runs in at most (see [`Audio::run`]).
+const MAX_PIECES: usize = 32;
+
+/// An event's frame, inside a block of `frames`.
+fn at_frame(offset: u32, frames: usize) -> usize {
+    (offset as usize).min(frames.saturating_sub(1))
+}
+
 fn push(seq: &mut LV2AtomSequence, frame: i64, kind: u32, body: &[u8]) -> bool {
     LV2AtomEventBuilder::<OBJECT_BYTES>::new(frame, kind, body)
         .is_ok_and(|event| seq.push_event(&event).is_ok())
@@ -270,78 +279,13 @@ fn push(seq: &mut LV2AtomSequence, frame: i64, kind: u32, body: &[u8]) -> bool {
 
 impl Audio {
     /// One cycle: events and transport in, audio and the plugin's reports
-    /// out.  Allocates nothing and waits for nothing.
+    /// out.  A control port holds one value per `run()`, so the block runs
+    /// in pieces, split where a parameter on a control port changes.
+    /// Allocates nothing and waits for nothing.
     pub fn run(&mut self, s: &Shared, block: &mut Block<'_>) {
         let frames = block.output[0].len();
-        let (u, t) = (&s.urid, block.transport);
-        for seq in &mut self.seq_in {
-            seq.clear();
-        }
-
-        // A JUCE plugin forgets the transport after every block, so send it
-        // with every block (if the app gave one).
-        if let Some(seq) = s.time
-            && t.tempo > 0.0
-            && t.sig_num > 0
-            && t.sig_den > 0
-        {
-            // LV2 counts beats of the signature's unit, the app quarter notes.
-            let per_quarter = f64::from(t.sig_den) / 4.0;
-            let speed = f32::from(u8::from(t.flags & TRANSPORT_PLAYING != 0));
-            let mut position = Object::new(u.time_position);
-            position.prop(u.time_frame, u.long, &t.sample_pos.to_ne_bytes());
-            position.prop(u.time_speed, u.float, &speed.to_ne_bytes());
-            position.prop(u.time_bar, u.long, &i64::from(t.bar).to_ne_bytes());
-            let bar_beat = ((t.beat - t.bar_beat) * per_quarter) as f32;
-            position.prop(u.time_bar_beat, u.float, &bar_beat.to_ne_bytes());
-            position.prop(u.time_beat, u.double, &(t.beat * per_quarter).to_ne_bytes());
-            position.prop(u.time_beat_unit, u.int, &i32::from(t.sig_den).to_ne_bytes());
-            let beats_per_bar = f32::from(t.sig_num);
-            position.prop(u.time_beats_per_bar, u.float, &beats_per_bar.to_ne_bytes());
-            position.prop(u.time_bpm, u.float, &(t.tempo as f32).to_ne_bytes());
-            push(&mut self.seq_in[seq], 0, u.object, position.body());
-        }
-
-        // What the editor wrote since the last cycle.
-        while let Some((port, data)) = recv(&mut self.from_ui, &mut self.scratch) {
-            if let Some(seq) = s.atom_in.iter().position(|&p| p == port) {
-                if let (Some(kind), Some(body)) = (word(data, 4), data.get(8..))
-                    && let Ok(event) = LV2AtomEventBuilder::<UI_ATOM_BYTES>::new(0, kind, body)
-                {
-                    let _ = self.seq_in[seq].push_event(&event);
-                }
-            } else if let Ok(value) = data.try_into().map(f32::from_ne_bytes) {
-                self.instance
-                    .set_control_input(PortIndex(port as usize), value);
-            }
-        }
-
-        for e in block.events {
-            let frame = i64::from(e.offset).min(frames as i64 - 1).max(0);
-            let seven = |v: f64| (v.clamp(0.0, 1.0) * 127.0).round() as u8;
-            let midi = match e.kind {
-                // Velocity 0 would read as a note-off.
-                EV_NOTE_ON => [0x90, e.key, seven(e.value).max(1)],
-                EV_NOTE_OFF => [0x80, e.key, seven(e.value)],
-                EV_CC => [0xB0, e.key, seven(e.value)],
-                EV_PITCH_BEND => {
-                    let bend = ((e.value.clamp(-1.0, 1.0) * 8192.0) as i32 + 8192).min(16383);
-                    [0xE0, bend as u8, (bend >> 7) as u8]
-                }
-                EV_PARAM => {
-                    self.set_param(s, e.id, e.value, frame);
-                    continue;
-                }
-                _ => continue,
-            };
-            if let Some(seq) = s.midi {
-                let bytes = [midi[0] | (e.chan & 0x0F), midi[1] & 0x7F, midi[2] & 0x7F];
-                let _ = self.seq_in[seq].push_midi_event::<3>(frame, u.midi, &bytes);
-            }
-        }
-
-        let [left, right] = &mut block.output;
         if frames > self.max_frames {
+            let [left, right] = &mut block.output;
             left.fill(0.0);
             right.fill(0.0);
             return;
@@ -352,34 +296,40 @@ impl Audio {
                 *mono = 0.5 * (l + r);
             }
         }
-        let (input, mono, quiet) = (block.input, &self.mono[..frames], &self.quiet[..frames]);
-        let ports = PortConnections {
-            audio_inputs: (0..s.audio_in).map(|i| match (i < s.main_in, s.main_in) {
-                (true, 1) => mono,
-                (true, _) => input[i],
-                (false, _) => quiet,
-            }),
-            audio_outputs: self
-                .outs
-                .chunks_exact_mut(self.max_frames)
-                .map(|out| &mut out[..frames]),
-            atom_sequence_inputs: self.seq_in.iter(),
-            atom_sequence_outputs: self.seq_out.iter_mut(),
-            cv_inputs: std::iter::empty(),
-            cv_outputs: std::iter::empty(),
-        };
-        // SAFETY: each iterator yields exactly one buffer per port of its
-        // kind, in port order (the counts were taken from this plugin's
-        // ports, and plugins with CV ports are refused at load); every
-        // buffer holds `frames` samples and outlives the call; the atom
-        // buffers were made with the instance's own URID table.  Nothing
-        // else runs the instance: `self` is only reachable through
-        // `Shared::audio`'s lock.
-        if unsafe { self.instance.run(frames, ports) }.is_err() {
-            left.fill(0.0);
-            right.fill(0.0);
-            return;
+
+        // Where each piece starts; changes past the last split apply at
+        // the start of the piece they fall in.
+        let mut starts = [0; MAX_PIECES];
+        let mut pieces = 1;
+        for e in block.events {
+            let frame = at_frame(e.offset, frames);
+            let on_port = matches!(s.targets.get(e.id as usize), Some(Target::Port(_)));
+            if e.kind == EV_PARAM
+                && on_port
+                && frame > 0
+                && pieces < MAX_PIECES
+                && !starts[..pieces].contains(&frame)
+            {
+                starts[pieces] = frame;
+                pieces += 1;
+            }
         }
+        starts[..pieces].sort_unstable();
+        for piece in 0..pieces {
+            let to = if piece + 1 < pieces {
+                starts[piece + 1]
+            } else {
+                frames
+            };
+            if !self.run_piece(s, block, starts[piece], to) {
+                let [left, right] = &mut block.output;
+                left.fill(0.0);
+                right.fill(0.0);
+                return;
+            }
+        }
+
+        let [left, right] = &mut block.output;
         match self.outs.len() / self.max_frames {
             0 => {
                 left.fill(0.0);
@@ -395,9 +345,8 @@ impl Audio {
             }
         }
 
-        // Report to the main thread: control outputs that moved, and every
-        // event the plugin sent.  A full ring drops the report; a control
-        // value is then offered again next cycle.
+        // Report control outputs that moved to the main thread.  A full
+        // ring drops the report; the value is then offered again next cycle.
         let outputs = self.instance.iter_control_outputs();
         for (seen, port) in self.seen.iter_mut().zip(outputs) {
             if seen.to_bits() != port.value.to_bits()
@@ -410,6 +359,92 @@ impl Audio {
                 *seen = port.value;
             }
         }
+    }
+
+    /// Run frames `from..to` of the block; `false` if the plugin failed.
+    fn run_piece(&mut self, s: &Shared, block: &Block<'_>, from: usize, to: usize) -> bool {
+        let frames = block.output[0].len();
+        let u = &s.urid;
+        for seq in &mut self.seq_in {
+            seq.clear();
+        }
+        // A JUCE plugin forgets the transport after every run, so send it
+        // with every piece (if the app gave one).
+        self.push_transport(s, block.transport, from);
+
+        if from == 0 {
+            // What the editor wrote since the last cycle.
+            while let Some((port, data)) = recv(&mut self.from_ui, &mut self.scratch) {
+                if let Some(seq) = s.atom_in.iter().position(|&p| p == port) {
+                    if let (Some(kind), Some(body)) = (word(data, 4), data.get(8..))
+                        && let Ok(event) = LV2AtomEventBuilder::<UI_ATOM_BYTES>::new(0, kind, body)
+                    {
+                        let _ = self.seq_in[seq].push_event(&event);
+                    }
+                } else if let Ok(value) = data.try_into().map(f32::from_ne_bytes) {
+                    self.instance
+                        .set_control_input(PortIndex(port as usize), value);
+                }
+            }
+        }
+
+        for e in block.events {
+            let frame = at_frame(e.offset, frames);
+            if frame < from || frame >= to {
+                continue;
+            }
+            let at = (frame - from) as i64;
+            let seven = |v: f64| (v.clamp(0.0, 1.0) * 127.0).round() as u8;
+            let midi = match e.kind {
+                // Velocity 0 would read as a note-off.
+                EV_NOTE_ON => [0x90, e.key, seven(e.value).max(1)],
+                EV_NOTE_OFF => [0x80, e.key, seven(e.value)],
+                EV_CC => [0xB0, e.key, seven(e.value)],
+                EV_PITCH_BEND => {
+                    let bend = ((e.value.clamp(-1.0, 1.0) * 8192.0) as i32 + 8192).min(16383);
+                    [0xE0, bend as u8, (bend >> 7) as u8]
+                }
+                EV_PARAM => {
+                    self.set_param(s, e.id, e.value, at);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(seq) = s.midi {
+                let bytes = [midi[0] | (e.chan & 0x0F), midi[1] & 0x7F, midi[2] & 0x7F];
+                let _ = self.seq_in[seq].push_midi_event::<3>(at, u.midi, &bytes);
+            }
+        }
+
+        let input = block.input;
+        let (mono, quiet) = (&self.mono[from..to], &self.quiet[..to - from]);
+        let ports = PortConnections {
+            audio_inputs: (0..s.audio_in).map(|i| match (i < s.main_in, s.main_in) {
+                (true, 1) => mono,
+                (true, _) => &input[i][from..to],
+                (false, _) => quiet,
+            }),
+            audio_outputs: self
+                .outs
+                .chunks_exact_mut(self.max_frames)
+                .map(|out| &mut out[from..to]),
+            atom_sequence_inputs: self.seq_in.iter(),
+            atom_sequence_outputs: self.seq_out.iter_mut(),
+            cv_inputs: std::iter::empty(),
+            cv_outputs: std::iter::empty(),
+        };
+        // SAFETY: each iterator yields exactly one buffer per port of its
+        // kind, in port order (the counts were taken from this plugin's
+        // ports, and plugins with CV ports are refused at load); every
+        // buffer holds `to - from` samples and outlives the call; the atom
+        // buffers were made with the instance's own URID table.  Nothing
+        // else runs the instance: `self` is only reachable through
+        // `Shared::audio`'s lock.
+        if unsafe { self.instance.run(to - from, ports) }.is_err() {
+            return false;
+        }
+
+        // Every event the plugin sent; each run refills the buffers.
         for (seq, &port) in self.seq_out.iter().zip(&s.atom_out) {
             for e in seq.iter() {
                 let atom = e.event.body;
@@ -417,6 +452,44 @@ impl Audio {
                 send(&mut self.to_main, port, &[&head[0], &head[1], e.data]);
             }
         }
+        true
+    }
+
+    /// The transport as `time:Position`, `from` frames into the block.
+    fn push_transport(&mut self, s: &Shared, t: &Transport, from: usize) {
+        let Some(seq) = s.time else {
+            return;
+        };
+        if t.tempo <= 0.0 || t.sig_num == 0 || t.sig_den == 0 {
+            return;
+        }
+        let u = &s.urid;
+        let playing = t.flags & TRANSPORT_PLAYING != 0;
+        // Quarter notes per bar; `from` advances the position only while
+        // playing, as the app's own numbers do.
+        let per_bar = 4.0 * f64::from(t.sig_num) / f64::from(t.sig_den);
+        let (frame, beat, bar, bar_start) = if from == 0 || !playing {
+            (t.sample_pos, t.beat, i64::from(t.bar), t.bar_beat)
+        } else {
+            let beat = t.beat + from as f64 * t.tempo / 60.0 / self.sample_rate;
+            let bar = (beat / per_bar).floor();
+            (t.sample_pos + from as i64, beat, bar as i64, bar * per_bar)
+        };
+        // LV2 counts beats of the signature's unit, the app quarter notes.
+        let per_quarter = f64::from(t.sig_den) / 4.0;
+        let speed = f32::from(u8::from(playing));
+        let mut position = Object::new(u.time_position);
+        position.prop(u.time_frame, u.long, &frame.to_ne_bytes());
+        position.prop(u.time_speed, u.float, &speed.to_ne_bytes());
+        position.prop(u.time_bar, u.long, &bar.to_ne_bytes());
+        let bar_beat = ((beat - bar_start) * per_quarter) as f32;
+        position.prop(u.time_bar_beat, u.float, &bar_beat.to_ne_bytes());
+        position.prop(u.time_beat, u.double, &(beat * per_quarter).to_ne_bytes());
+        position.prop(u.time_beat_unit, u.int, &i32::from(t.sig_den).to_ne_bytes());
+        let beats_per_bar = f32::from(t.sig_num);
+        position.prop(u.time_beats_per_bar, u.float, &beats_per_bar.to_ne_bytes());
+        position.prop(u.time_bpm, u.float, &(t.tempo as f32).to_ne_bytes());
+        push(&mut self.seq_in[seq], 0, u.object, position.body());
     }
 
     /// Run one silent block on the calling thread, the main thread, while
@@ -440,9 +513,7 @@ impl Audio {
     fn set_param(&mut self, s: &Shared, id: u32, value: f64, frame: i64) {
         match s.targets.get(id as usize) {
             Some(&Target::Port(port)) => {
-                // shortcut: a control port has one value per block, so the
-                // last change in a block wins; split the block at parameter
-                // events if sample-accurate control ports are ever needed.
+                // `run` starts a piece at this frame, so it holds from here.
                 let set = self
                     .instance
                     .set_control_input(PortIndex(port), value as f32);
