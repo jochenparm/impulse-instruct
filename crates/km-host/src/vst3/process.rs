@@ -352,6 +352,8 @@ pub struct Setup {
     pub from_main: Consumer<Change>,
     /// Automation and the processor's own reports, for the controller.
     pub to_main: Producer<Change>,
+    /// Whether the controller is an object of its own, to be told of them.
+    pub mirror: bool,
 }
 
 pub struct Vst3Processor {
@@ -363,6 +365,7 @@ pub struct Vst3Processor {
     out_changes: ComWrapper<ParamChanges>,
     from_main: Consumer<Change>,
     to_main: Producer<Change>,
+    mirror: bool,
     plain: Vec<PlainRange>,
     midi: Option<Box<MidiMap>>,
     context: ProcessContext,
@@ -427,6 +430,7 @@ impl Vst3Processor {
             out_changes: ParamChanges::new(),
             from_main: setup.from_main,
             to_main: setup.to_main,
+            mirror: setup.mirror,
             plain: setup.plain,
             midi: setup.midi,
             context,
@@ -501,9 +505,6 @@ impl Vst3Processor {
                 EV_PARAM => {
                     let value = self.normalized(event.id, event.value);
                     self.changes.add(event.id, offset, value);
-                    // The controller (so the editor, and `GetParams`) hears
-                    // of automation through the main thread.
-                    let _ = self.to_main.push((event.id, value));
                 }
                 EV_CC => self.controller(event.chan, usize::from(event.key), offset, event.value),
                 EV_PITCH_BEND => {
@@ -614,10 +615,21 @@ impl Vst3Processor {
             let [left, right] = &mut block.output;
             right.copy_from_slice(left);
         }
-        let to_main = &mut self.to_main;
-        self.out_changes.each_last(|id, value| {
-            let _ = to_main.push((id, value));
-        });
+        // A controller of its own (so the editor, and `GetParams`) hears of
+        // automation and the processor's reports through the main thread,
+        // once the block is done: a plugin whose controller shares the
+        // processor's values would otherwise take a value from the main
+        // thread before its frame.  The same object knows them already.
+        if self.mirror {
+            for event in block.events.iter().filter(|e| e.kind == EV_PARAM) {
+                let value = self.normalized(event.id, event.value);
+                let _ = self.to_main.push((event.id, value));
+            }
+            let to_main = &mut self.to_main;
+            self.out_changes.each_last(|id, value| {
+                let _ = to_main.push((id, value));
+            });
+        }
         ok
     }
 }

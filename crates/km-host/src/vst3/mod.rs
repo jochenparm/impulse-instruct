@@ -299,6 +299,7 @@ impl Backend for Vst3Backend {
             midi: process::midi_map(&self.controller),
             from_main,
             to_main,
+            mirror: !self.single,
         });
         processor.prime();
         Ok((Box::new(processor), activated))
