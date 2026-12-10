@@ -48,7 +48,8 @@ km-ipc = { path = "crates/km-ipc" }
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# float_roundtrip: a saved project reads back bit for bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 schemars = "1"
 
 # Utilities

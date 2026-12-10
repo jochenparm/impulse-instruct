@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{BRIEF_MAX, MAX_CLIP_TICKS, STYLE_MAX};
+use super::{BRIEF_MAX, STYLE_MAX};
 use crate::model::{Clip, Insert, MAX_INSERTS, Note, Project, StripMix, Tempo, Track};
 
 /// Whether `project` keeps the rules; if not, the first one it breaks.
@@ -182,11 +182,10 @@ fn track(project: &Project, track: &Track) -> Result<(), String> {
 }
 
 fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
-    if clip.len == 0 || clip.len > MAX_CLIP_TICKS {
-        return Err(format!(
-            "its length {} is outside 1..={MAX_CLIP_TICKS}",
-            clip.len
-        ));
+    // An imported MIDI file's clip is as long as the file, so only a
+    // length of nothing is refused: playback divides by it.
+    if clip.len == 0 {
+        return Err("it has no length".into());
     }
     let mut ids = BTreeSet::new();
     for note in clip.notes.iter() {
@@ -211,10 +210,8 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
             .points
             .windows(2)
             .all(|pair| pair[0].tick < pair[1].tick);
-        if !rising || lane.points.last().is_some_and(|p| p.tick >= MAX_CLIP_TICKS) {
-            return Err(format!(
-                "its automation ticks must rise and be below {MAX_CLIP_TICKS}"
-            ));
+        if !rising {
+            return Err("its automation points must rise in time".into());
         }
     }
     Ok(())
