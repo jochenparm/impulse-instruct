@@ -66,7 +66,7 @@ fn link_observations_drive_the_conductor_without_changing_the_project_or_undo() 
 #[test]
 #[cfg(feature = "link")]
 #[ignore = "requires a private network namespace with only loopback up"]
-fn live_link_exchanges_tempo_with_a_second_peer() {
+fn link_peers_exchange_tempo() {
     use crate::{
         command::{Command, Session},
         conductor,
