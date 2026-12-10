@@ -12,6 +12,7 @@ use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, MAX_FRAMES, T
 use super::StripStatus;
 use super::listen::ListenRing;
 use super::params::Parameters;
+use super::pcm::PcmRing;
 use crate::model::{BusId, InsertId, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
 
@@ -81,7 +82,9 @@ impl Delay {
 /// A track: its instrument and inserts, its fader, its sends.
 pub struct Strip {
     pub track: TrackId,
-    pub chain: ChainPlan,
+    /// Its instrument and inserts; `None` for sound from outside the
+    /// plugins with no insert running.
+    pub chain: Option<ChainPlan>,
     /// Left and right linear gains after the chain (fader and pan).
     pub gains: [f32; 2],
     /// Post-fader sends: a bus's place in [`MixPlan::buses`], and the
@@ -91,6 +94,8 @@ pub struct Strip {
     pub delay: Delay,
     /// Where to keep what it sounds like after its fader.
     pub listen: Option<Arc<ListenRing>>,
+    /// Sound from outside the plugins, into its first insert or fader.
+    pub pcm: Option<Arc<PcmRing>>,
 }
 
 /// A bus: what tracks send it, through its inserts and fader.

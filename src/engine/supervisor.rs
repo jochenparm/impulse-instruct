@@ -31,6 +31,7 @@ use serde::Serialize;
 
 use super::listen::ListenRing;
 use super::params::{Gestures, Parameters};
+use super::pcm::{self, PcmInput, PcmRing};
 use super::registry::{Entry, Registry};
 use super::{
     BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
@@ -116,6 +117,9 @@ pub struct Listened {
 /// The points being kept, and their rings.
 pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
 
+/// Tracks fed sound from outside the plugins, and their rings.
+pub type Feeds = BTreeMap<TrackId, Arc<PcmRing>>;
+
 /// A running plugin of a chain, for [`mix_plan`].
 pub struct RunningStage {
     /// `None` for the instrument.
@@ -174,21 +178,32 @@ fn chain_plan(
 /// What the engine mixes: every track whose instrument runs, in the
 /// project's order, through its running inserts and fader into its sends
 /// and the master; every bus through its running inserts and fader; the
-/// master's running inserts and gain.  Delay lines hold each track back to
-/// the latest track and each bus to the latest bus, and the tracks' path
-/// to the master by the buses' latency as well, so every path arrives at
-/// once.  `listening` names the strips whose sound to keep.
-pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -> MixPlan {
+/// master's running inserts and gain.  A track without an instrument that
+/// `fed` names plays its ring the same way.  Delay lines hold each track
+/// back to the latest track and each bus to the latest bus, and the
+/// tracks' path to the master by the buses' latency as well, so every path
+/// arrives at once.  `listening` names the strips whose sound to keep.
+pub fn mix_plan(
+    project: &Project,
+    running: &[Running],
+    listening: &Listening,
+    fed: &Feeds,
+) -> MixPlan {
     let ring = |point| listening.get(&point).cloned();
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let tracks: Vec<_> = project
         .tracks
         .iter()
-        .filter(|t| t.instrument.is_some())
         .filter_map(|t| {
             let strip = StripRef::Track { track: t.id };
-            let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
-            Some((t, chain, latency))
+            if t.instrument.is_some() {
+                let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
+                return Some((t, Some(chain), latency, None));
+            }
+            let pcm = fed.get(&t.id)?.clone();
+            let chain = chain_plan(running, strip, false, &t.inserts);
+            let latency = chain.as_ref().map_or(0, |c| c.1);
+            Some((t, chain.map(|c| c.0), latency, Some(pcm)))
         })
         .collect();
     let buses: Vec<_> = project
@@ -206,7 +221,7 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
     let latency = track_latency + bus_latency + master.as_ref().map_or(0, |m| m.1);
     let strips = tracks
         .into_iter()
-        .map(|(t, chain, own)| {
+        .map(|(t, chain, own, pcm)| {
             let sends = t
                 .sends
                 .iter()
@@ -223,6 +238,7 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
                 sends,
                 delay: Delay::new(near, near + bus_latency),
                 listen: ring(ListenPoint::Track(t.id)),
+                pcm,
             }
         })
         .collect();
@@ -275,10 +291,25 @@ pub struct Supervisor {
     asks: Sender<Ask>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
+    fed: Arc<Mutex<Feeds>>,
     sample_rate: u32,
 }
 
 impl Supervisor {
+    /// Feed `track` sound from outside the plugins (speech, say): what the
+    /// input pushes plays through the track's inserts, fader, pan and
+    /// sends, as long as the track has no instrument.  One input a track;
+    /// dropping it lets what is queued play out.
+    pub fn pcm_input(&self, track: TrackId) -> Result<PcmInput, String> {
+        let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
+        if fed.get(&track).is_some_and(|ring| ring.is_open()) {
+            return Err(format!("track {} has a sound input already", track.0));
+        }
+        let (input, ring) = pcm::channel(self.sample_rate);
+        fed.insert(track, ring);
+        Ok(input)
+    }
+
     /// Every plugin: instruments and inserts, by strip.
     pub fn status(&self) -> Arc<Vec<StripInfo>> {
         self.status
@@ -379,6 +410,7 @@ pub fn spawn(
     let sample_rate = config.sample_rate;
     let master = Arc::new(ListenRing::new(sample_rate));
     let listening = Arc::new(Mutex::new(Listening::from([(ListenPoint::Master, master)])));
+    let fed = Arc::new(Mutex::new(Feeds::new()));
     let state = State {
         config,
         conductor,
@@ -391,6 +423,7 @@ pub fn spawn(
         sent: None,
         status: status.clone(),
         listening: listening.clone(),
+        fed: fed.clone(),
     };
     let thread = std::thread::Builder::new()
         .name("supervisor".into())
@@ -400,6 +433,7 @@ pub fn spawn(
         asks,
         status,
         listening,
+        fed,
         sample_rate,
     };
     (supervisor, thread)
@@ -535,8 +569,8 @@ impl Slot {
 
 /// Every plugin the project names: by slot, its strip and plugin key.
 /// Inserts on a track without an instrument have nothing to process and do
-/// not run.
-fn wanted(project: &Project) -> BTreeMap<SlotKey, (StripRef, &str)> {
+/// not run, unless `fed` feeds the track.
+fn wanted<'p>(project: &'p Project, fed: &Feeds) -> BTreeMap<SlotKey, (StripRef, &'p str)> {
     fn inserts<'p>(
         wanted: &mut BTreeMap<SlotKey, (StripRef, &'p str)>,
         strip: StripRef,
@@ -553,6 +587,8 @@ fn wanted(project: &Project) -> BTreeMap<SlotKey, (StripRef, &str)> {
             let plugin = instrument.plugin.as_str();
             wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin));
             inserts(&mut wanted, strip, &t.inserts);
+        } else if fed.contains_key(&t.id) {
+            inserts(&mut wanted, StripRef::Track { track: t.id }, &t.inserts);
         }
     }
     for b in &project.buses {
@@ -577,6 +613,7 @@ struct State {
     sent: Option<u64>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
+    fed: Arc<Mutex<Feeds>>,
 }
 
 impl State {
@@ -589,9 +626,10 @@ impl State {
             }
             let view = self.conductor.view();
             let project = &view.session.project;
-            self.reconcile(project);
+            let fed = self.feeds();
+            self.reconcile(project, &fed);
             self.watch();
-            self.send_plan(project);
+            self.send_plan(project, &fed);
             self.publish();
             while self.plans.retired.pop().is_ok() {}
             self.leaving.retain(|(since, _)| since.elapsed() < GRACE);
@@ -599,8 +637,16 @@ impl State {
     }
 
     /// Start and stop helpers until the project's plugins run.
-    fn reconcile(&mut self, project: &Project) {
-        let wanted = wanted(project);
+    /// The tracks fed sound now: an input that is gone leaves once what it
+    /// queued has played.
+    fn feeds(&self) -> Feeds {
+        let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
+        fed.retain(|_, ring| ring.is_open() || ring.queued() > 0);
+        fed.clone()
+    }
+
+    fn reconcile(&mut self, project: &Project, fed: &Feeds) {
+        let wanted = wanted(project, fed);
         let gone: Vec<SlotKey> = self
             .slots
             .iter()
@@ -912,7 +958,7 @@ impl State {
     }
 
     /// Send the engine what it mixes, if that changed.
-    fn send_plan(&mut self, project: &Project) {
+    fn send_plan(&mut self, project: &Project, fed: &Feeds) {
         for t in &project.tracks {
             if let Some(instrument) = &t.instrument
                 && let Some(slot) = self.slots.get_mut(&SlotKey::Instrument { track: t.id })
@@ -946,7 +992,7 @@ impl State {
             });
             listening.clone()
         };
-        let made_of = plan_inputs(project, &running, &listening);
+        let made_of = plan_inputs(project, &running, &listening, fed);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
             return;
@@ -969,7 +1015,7 @@ impl State {
         if self
             .plans
             .plans
-            .push(Box::new(mix_plan(project, &running, &listening)))
+            .push(Box::new(mix_plan(project, &running, &listening, fed)))
             .is_ok()
         {
             self.sent = Some(made_of);
@@ -1078,7 +1124,8 @@ impl State {
         // The engine's plan and the status show what the answer did before
         // the asker hears it.
         let view = self.conductor.view();
-        self.send_plan(&view.session.project);
+        let fed = self.feeds();
+        self.send_plan(&view.session.project, &fed);
         self.publish();
         send();
     }
@@ -1103,10 +1150,13 @@ impl State {
 
 /// A fingerprint of everything [`mix_plan`] reads, so a plan is only built
 /// and sent when something in it would change.
-fn plan_inputs(project: &Project, running: &[Running], listening: &Listening) -> u64 {
+fn plan_inputs(project: &Project, running: &[Running], listening: &Listening, fed: &Feeds) -> u64 {
     let mut h = DefaultHasher::new();
     for (point, ring) in listening {
         (point, Arc::as_ptr(ring) as usize).hash(&mut h);
+    }
+    for (track, ring) in fed {
+        (track, Arc::as_ptr(ring) as usize).hash(&mut h);
     }
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);

@@ -33,6 +33,8 @@ const TRACK: TrackId = TrackId(0);
 
 #[path = "p14_engine_tests.rs"]
 mod p14;
+#[path = "p17_engine_tests.rs"]
+mod p17;
 #[path = "p4_engine_tests.rs"]
 mod p4;
 #[path = "p9_engine_tests.rs"]
@@ -477,19 +479,19 @@ fn the_mix_plan_follows_the_project_track_order() {
         running(on_track(7), &instrument),
         running(on_track(2), &instrument),
     ];
-    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default(), &Default::default());
     let order: Vec<TrackId> = plan.strips.iter().map(|s| s.track).collect();
     assert_eq!(order, [TrackId(2), TrackId(0)]);
     assert!(
         plan.strips
             .iter()
-            .all(|s| s.gains == [1.0; 2] && s.chain.stages.len() == 1)
+            .all(|s| s.gains == [1.0; 2] && s.chain.as_ref().unwrap().stages.len() == 1)
     );
     let bass = &mut std::sync::Arc::make_mut(&mut project.tracks[0]).mix;
     bass.solo = true;
     bass.gain = 0.5;
     bass.pan = 1.0;
-    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default(), &Default::default());
     assert_eq!(plan.strips[0].gains, [0.0, 0.5]);
     assert_eq!(plan.strips[1].gains, [0.0; 2]);
 }
@@ -536,7 +538,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
         ),
         running(StripRef::Master, &[(Some(InsertId(30)), 7)]),
     ];
-    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default(), &Default::default());
     let delays: Vec<(usize, usize)> = plan
         .strips
         .iter()
@@ -545,7 +547,8 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     // Tracks wait for the latest track (110) to the sends, and for the bus
     // (50) as well to the master.
     assert_eq!(delays, [(110, 160), (0, 50)]);
-    assert_eq!(plan.strips[1].chain.stages.len(), 2, "bypassed: left out");
+    let stages = &plan.strips[1].chain.as_ref().unwrap().stages;
+    assert_eq!(stages.len(), 2, "bypassed: left out");
     assert_eq!(plan.strips[1].sends, [(0, 0.5)]);
     assert_eq!((plan.buses[0].delay.near, plan.buses[0].delay.far), (0, 0));
     assert!(plan.master.chain.is_some());
