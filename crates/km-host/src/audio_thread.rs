@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use km_ipc::handover::{block, stage_done, wait_go};
 use km_ipc::shm::Chain;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use crate::backend::Processor;
@@ -36,6 +37,11 @@ impl AudioThread {
         let quit = Arc::new(AtomicBool::new(false));
         let stop = quit.clone();
         let (promoted_tx, promoted_rx) = mpsc::channel();
+        // Taken here, before the app hears that activation succeeded: any
+        // cycle it starts afterwards differs from this value.  (Read on the
+        // audio thread instead, the first cycle could be mistaken for an
+        // old one and lost.)
+        let mut last = chain.stages[stage].go.load(Ordering::Acquire);
         let handle = std::thread::Builder::new()
             .name("km-audio".into())
             .spawn(move || {
@@ -46,15 +52,32 @@ impl AudioThread {
                     let _ = sched_setaffinity(None, &set);
                 }
                 // Real-time priority: directly if the limits allow it, else
-                // through RTKit.  Kept until the thread ends.
-                let priority = audio_thread_priority::promote_current_thread_to_real_time(
-                    max_frames,
-                    sample_rate,
-                );
-                let _ = promoted_tx.send(priority.is_ok());
-                // Start from whatever cycle is current, so a helper joining a
-                // running chain does not replay an old one.
-                let mut last = chain.stages[stage].go.load(Ordering::Acquire);
+                // through RTKit.  Kept until the thread ends.  `KM_HOST_NO_RT`
+                // exists so a measurement can show what a refusal costs.
+                let priority = std::env::var_os("KM_HOST_NO_RT").is_none().then(|| {
+                    audio_thread_priority::promote_current_thread_to_real_time(
+                        max_frames,
+                        sample_rate,
+                    )
+                });
+                // The priority crate limits real-time CPU time without a
+                // blocking call to one buffer period (soft limit), and going
+                // over it raises SIGXCPU, which kills the process: one slow
+                // block (a synth building its tables) would take the helper
+                // down.  Raise the soft limit to the hard one RTKit insists
+                // on (200 ms by default), which stays as the guard against a
+                // plugin that spins forever.
+                let limit = getrlimit(Resource::Rttime);
+                if limit.current != limit.maximum {
+                    let _ = setrlimit(
+                        Resource::Rttime,
+                        Rlimit {
+                            current: limit.maximum,
+                            maximum: limit.maximum,
+                        },
+                    );
+                }
+                let _ = promoted_tx.send(matches!(priority, Some(Ok(_))));
                 while !stop.load(Ordering::Relaxed) {
                     let deadline = Instant::now() + QUIT_POLL;
                     let Some(cycle) = wait_go(&chain, stage, last, Duration::ZERO, Some(deadline))
@@ -68,6 +91,7 @@ impl AudioThread {
                     stage_done(&chain, stage, cycle);
                     last = cycle;
                 }
+                processor.stop();
                 processor
             })?;
         let realtime = promoted_rx.recv().unwrap_or(false);

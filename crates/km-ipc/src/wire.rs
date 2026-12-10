@@ -104,6 +104,9 @@ pub enum Notice {
         id: u32,
         edit: Edit,
     },
+    /// The plugin's parameter list or their values changed wholesale (a
+    /// preset was loaded in its window): read them again.
+    ParamsChanged,
     LatencyChanged {
         samples: u32,
     },
@@ -144,7 +147,8 @@ pub struct ParamInfo {
     pub default: f64,
     pub value: f64,
     pub unit: String,
-    /// 0 = continuous, otherwise the number of discrete steps.
+    /// 0 = continuous, otherwise the number of steps between `min` and
+    /// `max` (so `steps + 1` distinct values).
     pub steps: u32,
     pub automatable: bool,
 }

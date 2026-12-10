@@ -146,6 +146,9 @@ impl Helper {
                 height: h,
             });
         }
+        if host.close_editor {
+            self.window = None;
+        }
         for notice in host.notices {
             self.notify(notice);
         }
@@ -211,6 +214,9 @@ impl Helper {
         self.close_editor();
         self.deactivate();
         self.backend = None;
+        // Registrations die with the plugin that made them.
+        self.timers.clear();
+        self.fds.clear();
     }
 
     /// Read one request and answer it.  `false` means quit.
@@ -279,8 +285,9 @@ impl Helper {
                 let (processor, activated) = self
                     .loaded()?
                     .activate(f64::from(sample_rate), max_frames)?;
-                let audio = AudioThread::spawn(chain, stage, processor, sample_rate, max_frames, cpu)
-                    .map_err(|e| e.to_string())?;
+                let audio =
+                    AudioThread::spawn(chain, stage, processor, sample_rate, max_frames, cpu)
+                        .map_err(|e| e.to_string())?;
                 let realtime = audio.realtime;
                 self.audio = Some(audio);
                 plain(Reply::Activated {

@@ -37,6 +37,8 @@ pub struct Host {
     pub remove_fds: Vec<RawFd>,
     /// The plugin wants its editor window to have this size.
     pub resize: Option<(u32, u32)>,
+    /// The plugin closed its editor itself: drop the window.
+    pub close_editor: bool,
 }
 
 /// The main-thread half of a hosted plugin.
@@ -77,6 +79,10 @@ pub trait Processor: Send {
     /// Render one block: read `block.input` and `block.events`, write
     /// `block.output`.  Must not block or allocate.
     fn process(&mut self, block: &mut Block<'_>);
+
+    /// Called once on the audio thread when it stops serving, for formats
+    /// whose "stop processing" call belongs to that thread.
+    fn stop(&mut self) {}
 }
 
 /// Load one plugin from `path`.  `plugin_id` picks one of several plugins in
