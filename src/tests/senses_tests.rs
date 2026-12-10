@@ -281,6 +281,7 @@ fn listen(
         players: &[],
         listen: &ears,
         insert_params: &|_| None,
+        sounds: &[],
     };
     let call = ToolCall {
         id: "c".into(),
