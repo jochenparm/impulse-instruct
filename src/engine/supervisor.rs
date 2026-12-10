@@ -81,18 +81,21 @@ pub struct Running {
 }
 
 /// The strips the engine mixes: each running chain whose track is still in
-/// `project`, in the project's track order, at unity gain.
+/// `project`, in track order with the current stereo mix.
 pub fn mix_plan(project: &Project, running: &[Running]) -> Vec<Strip> {
+    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     project
         .tracks
         .iter()
-        .filter_map(|track| running.iter().find(|r| r.track == track.id))
-        .map(|r| Strip {
-            track: r.track,
-            chain: r.chain.clone(),
-            stages: r.stages,
-            gain: 1.0,
-            status: r.status.clone(),
+        .filter_map(|track| {
+            let r = running.iter().find(|r| r.track == track.id)?;
+            Some(Strip {
+                track: r.track,
+                chain: r.chain.clone(),
+                stages: r.stages,
+                gains: track.mix.channel_gains(any_solo),
+                status: r.status.clone(),
+            })
         })
         .collect()
 }
@@ -279,7 +282,7 @@ struct State {
     /// States of removed instruments, oldest first.
     shelf: VecDeque<(TrackId, String, Vec<u8>)>,
     /// The chains of the last plan the engine was sent.
-    sent: Vec<(TrackId, usize)>,
+    sent: Vec<(TrackId, usize, [f32; 2])>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
 }
 
@@ -459,9 +462,9 @@ impl State {
             })
             .collect();
         let strips = mix_plan(project, &running);
-        let sent: Vec<(TrackId, usize)> = strips
+        let sent: Vec<_> = strips
             .iter()
-            .map(|s| (s.track, Arc::as_ptr(&s.chain) as usize))
+            .map(|s| (s.track, Arc::as_ptr(&s.chain) as usize, s.gains))
             .collect();
         // A full ring: the engine is not running; try again next time.
         if sent != self.sent && self.plans.plans.push(Box::new(MixPlan { strips })).is_ok() {

@@ -60,8 +60,8 @@ pub struct Strip {
     pub chain: Arc<Chain>,
     /// Plugins in the chain; its output is stereo buffer `stages % 2`.
     pub stages: usize,
-    /// Linear gain into the master.
-    pub gain: f32,
+    /// Left and right linear gains into the master.
+    pub gains: [f32; 2],
     pub status: Arc<StripStatus>,
 }
 
@@ -326,10 +326,10 @@ impl Engine {
             // owns its buffers.
             let output = unsafe { &*strip.chain.buffer_ptr(strip.stages % 2) };
             for (mix, out) in left[..frames].iter_mut().zip(&output[0][..frames]) {
-                *mix += out * strip.gain;
+                *mix += out * strip.gains[0];
             }
             for (mix, out) in right[..frames].iter_mut().zip(&output[1][..frames]) {
-                *mix += out * strip.gain;
+                *mix += out * strip.gains[1];
             }
         }
 

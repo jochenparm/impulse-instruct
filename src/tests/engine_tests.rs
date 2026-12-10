@@ -409,7 +409,14 @@ fn the_mix_plan_follows_the_project_track_order() {
     let plan = supervisor::mix_plan(&project, &[running(0), running(7), running(2)]);
     let order: Vec<TrackId> = plan.iter().map(|s| s.track).collect();
     assert_eq!(order, [TrackId(2), TrackId(0)]);
-    assert!(plan.iter().all(|s| s.gain == 1.0 && s.stages == 1));
+    assert!(plan.iter().all(|s| s.gains == [1.0; 2] && s.stages == 1));
+    let bass = &mut std::sync::Arc::make_mut(&mut project.tracks[0]).mix;
+    bass.solo = true;
+    bass.gain = 0.5;
+    bass.pan = 1.0;
+    let plan = supervisor::mix_plan(&project, &[running(0), running(2)]);
+    assert_eq!(plan[0].gains, [0.0, 0.5]);
+    assert_eq!(plan[1].gains, [0.0; 2]);
 }
 
 fn found(path: &str, mtime: u64) -> Found {
