@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer};
 
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
-use super::router::{End, Key, PortInfo, RouterStatus, Table};
+use super::router::{End, Key, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
@@ -360,7 +360,14 @@ impl Routing {
         shared.publish_routing(RouterStatus {
             client: Some(client.client()),
             ports: self.ports.clone(),
-            virtual_ports: self.virtuals.keys().cloned().collect(),
+            virtual_ports: self
+                .virtuals
+                .iter()
+                .map(|(name, &port)| VirtualPort {
+                    name: name.clone(),
+                    port,
+                })
+                .collect(),
             routes: self.table.routes.clone(),
         });
     }
