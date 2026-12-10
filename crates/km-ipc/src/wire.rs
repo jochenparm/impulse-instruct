@@ -20,7 +20,7 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// A helper is foreign code's host: cap what it can make the app allocate.
 const MAX_JSON: usize = 16 << 20;
@@ -67,6 +67,12 @@ pub enum Request {
         title: String,
     },
     CloseEditor,
+    /// The presets the plugin exposes.
+    Presets,
+    /// Load one of them by its id.
+    LoadPreset {
+        id: String,
+    },
     Ping,
     Quit,
 }
@@ -88,6 +94,9 @@ pub enum Reply {
     EditorOpened {
         width: u32,
         height: u32,
+    },
+    Presets {
+        presets: Vec<Preset>,
     },
     Pong,
     Err {
@@ -124,6 +133,15 @@ pub enum Edit {
     Begin,
     Value(f64),
     End,
+}
+
+/// A sound the plugin ships: one of its factory presets or programs.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Preset {
+    /// Stable across runs: what loads it again.
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
