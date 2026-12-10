@@ -1,0 +1,245 @@
+//! What a project must satisfy to become the session without having come
+//! through the commands: a file read from disk.
+//!
+//! The commands keep these rules one edit at a time.  [`check`] holds a
+//! whole project to those of them that the rest of the app relies on:
+//! lookups take the first match of an id, edits expect what they just
+//! found, and playback divides by lengths and indexes fixed tables.  What
+//! is merely untidy (a lock on something that is gone) is not refused.
+
+use std::collections::BTreeSet;
+
+use super::{BRIEF_MAX, MAX_CLIP_TICKS, STYLE_MAX};
+use crate::model::{Clip, Insert, MAX_INSERTS, Note, Project, StripMix, Tempo, Track};
+
+/// Whether `project` keeps the rules; if not, the first one it breaks.
+pub fn check(project: &Project) -> Result<(), String> {
+    ids(project)?;
+    tempo(&project.tempo)?;
+    for track in &project.tracks {
+        self::track(project, track).map_err(|why| format!("{}: {why}", track.id))?;
+    }
+    for bus in &project.buses {
+        strip(&bus.mix, &bus.inserts).map_err(|why| format!("{}: {why}", bus.id))?;
+    }
+    gain(project.master.gain).map_err(|why| format!("the master: {why}"))?;
+    chain(&project.master.inserts).map_err(|why| format!("the master: {why}"))?;
+    for scene in &project.scenes {
+        for (track, clip) in &scene.clips {
+            let on_track = project
+                .track(*track)
+                .is_some_and(|t| t.clips.iter().any(|c| c.id == *clip));
+            if !on_track {
+                return Err(format!("scene {}: {clip} is not on {track}", scene.id.0));
+            }
+        }
+    }
+    for slot in &project.song.slots {
+        if slot.bars == 0 || project.scene(slot.scene).is_none() {
+            let scene = slot.scene.0;
+            return Err(format!(
+                "the song needs a scene that exists and a bar, not scene {scene}"
+            ));
+        }
+    }
+    if project.loop_region.is_some_and(|l| l.end <= l.start) {
+        return Err("the loop end must follow the start".into());
+    }
+    for m in &project.modulators {
+        m.modulator.check(m.target)?;
+    }
+    for route in &project.routes {
+        route
+            .check()
+            .map_err(|why| format!("{}: {why}", route.id))?;
+    }
+    for binding in &project.bindings {
+        binding
+            .check()
+            .map_err(|why| format!("{}: {why}", binding.id))?;
+    }
+    if project.brief.chars().count() > BRIEF_MAX {
+        return Err(format!("the brief is limited to {BRIEF_MAX} characters"));
+    }
+    if let Some((player, _)) = project
+        .styles
+        .iter()
+        .find(|(player, style)| player.is_empty() || style.chars().count() > STYLE_MAX)
+    {
+        return Err(format!(
+            "the style of \"{player}\" needs a name and at most {STYLE_MAX} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Every id is handed out once by the one counter, so each is unique and
+/// below `next_id`: otherwise the next thing made would share an id.
+fn ids(project: &Project) -> Result<(), String> {
+    let inserts = |list: &[Insert]| list.iter().map(|i| (i.id.0, i.id.to_string())).collect();
+    let mut all: Vec<(u32, String)> = inserts(&project.master.inserts);
+    for track in &project.tracks {
+        all.push((track.id.0, track.id.to_string()));
+        all.extend(track.clips.iter().map(|c| (c.id.0, c.id.to_string())));
+        all.append(&mut inserts(&track.inserts));
+    }
+    for bus in &project.buses {
+        all.push((bus.id.0, bus.id.to_string()));
+        all.append(&mut inserts(&bus.inserts));
+    }
+    all.extend(
+        project
+            .scenes
+            .iter()
+            .map(|s| (s.id.0, format!("scene {}", s.id.0))),
+    );
+    all.extend(project.routes.iter().map(|r| (r.id.0, r.id.to_string())));
+    all.extend(project.bindings.iter().map(|b| (b.id.0, b.id.to_string())));
+    let mut seen = BTreeSet::new();
+    for (id, what) in all {
+        if id >= project.next_id {
+            return Err(format!(
+                "{what} is not below the next id, {}",
+                project.next_id
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(format!("the id of {what} is used twice"));
+        }
+    }
+    Ok(())
+}
+
+fn tempo(tempo: &Tempo) -> Result<(), String> {
+    let Tempo {
+        bpm,
+        num,
+        den,
+        swing,
+    } = *tempo;
+    if !(20.0..=400.0).contains(&bpm) {
+        return Err(format!("tempo {bpm} is outside 20..=400 BPM"));
+    }
+    if !(1..=32).contains(&num) || ![1, 2, 4, 8, 16].contains(&den) {
+        return Err(format!("{num}/{den} is not a time signature"));
+    }
+    if !(0.0..=1.0).contains(&swing) {
+        return Err(format!("swing {swing} is outside 0..=1"));
+    }
+    Ok(())
+}
+
+fn gain(gain: f32) -> Result<(), String> {
+    if (0.0..=2.0).contains(&gain) {
+        Ok(())
+    } else {
+        Err(format!("a gain must be in 0..=2, not {gain}"))
+    }
+}
+
+fn chain(inserts: &[Insert]) -> Result<(), String> {
+    if inserts.len() > MAX_INSERTS {
+        return Err(format!("a chain holds at most {MAX_INSERTS} inserts"));
+    }
+    Ok(())
+}
+
+fn strip(mix: &StripMix, inserts: &[Insert]) -> Result<(), String> {
+    gain(mix.gain)?;
+    if !(-1.0..=1.0).contains(&mix.pan) {
+        return Err(format!("pan {} is outside -1..=1", mix.pan));
+    }
+    chain(inserts)
+}
+
+fn track(project: &Project, track: &Track) -> Result<(), String> {
+    strip(&track.mix, &track.inserts)?;
+    if let Some(out) = track.midi_out.as_ref().filter(|out| out.channel > 15) {
+        return Err(format!("MIDI channel {} is outside 0..=15", out.channel));
+    }
+    for send in &track.sends {
+        gain(send.level)?;
+        if project.bus(send.bus).is_none() {
+            return Err(format!("it sends to {}, which is not there", send.bus));
+        }
+    }
+    for clip in &track.clips {
+        self::clip(track, clip).map_err(|why| format!("{}: {why}", clip.id))?;
+    }
+    // Placements are looked up by position: in order, apart, of this track.
+    let mut end = 0;
+    for p in &track.timeline {
+        let fits = p.len > 0 && p.start >= end && p.start.checked_add(p.len).is_some();
+        if !fits || !track.clips.iter().any(|c| c.id == p.clip) {
+            return Err(format!(
+                "the placement of {} at tick {} does not fit",
+                p.clip, p.start
+            ));
+        }
+        end = p.end();
+    }
+    Ok(())
+}
+
+fn clip(track: &Track, clip: &Clip) -> Result<(), String> {
+    if clip.len == 0 || clip.len > MAX_CLIP_TICKS {
+        return Err(format!(
+            "its length {} is outside 1..={MAX_CLIP_TICKS}",
+            clip.len
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for note in clip.notes.iter() {
+        self::note(note, clip.len)?;
+        if note.id >= clip.next_note || !ids.insert(note.id) {
+            return Err(format!(
+                "note id {} is used twice or not below the next one",
+                note.id
+            ));
+        }
+    }
+    for lane in &clip.automation {
+        if let Some(insert) = lane.target.insert
+            && !track.inserts.iter().any(|i| i.id == insert)
+        {
+            return Err(format!("it automates {insert}, which is not on its track"));
+        }
+        // A point is found by bisection: ticks rise, inside the clip.
+        let rising = lane
+            .points
+            .windows(2)
+            .all(|pair| pair[0].tick < pair[1].tick);
+        if !rising || lane.points.last().is_some_and(|p| p.tick >= clip.len) {
+            return Err("its automation points must rise in time inside the clip".into());
+        }
+    }
+    Ok(())
+}
+
+/// The same limits as a note written through a command.
+fn note(note: &Note, clip_len: u32) -> Result<(), String> {
+    let Note {
+        pitch,
+        vel,
+        prob,
+        ratchet,
+        cond,
+        ..
+    } = *note;
+    let ok = pitch <= 127
+        && (1..=127).contains(&vel)
+        && (0.0..=1.0).contains(&prob)
+        && (1..=8).contains(&ratchet)
+        && (1..=16).contains(&cond.b)
+        && (1..=cond.b).contains(&cond.a)
+        && note.len > 0
+        && note.start < clip_len;
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "note {} is outside what a note may be: {note:?}",
+            note.id
+        ))
+    }
+}

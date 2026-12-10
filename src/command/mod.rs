@@ -4,6 +4,7 @@
 //! session or a [`Refusal`] out.
 
 pub mod catalog;
+pub mod check;
 pub mod digest;
 mod mixer;
 mod routing;
@@ -1246,6 +1247,11 @@ pub fn apply_tx(session: Session, tx: &Transaction, at_tick: u64) -> Result<Appl
     }
     if edited {
         session.project.rev = rev + 1;
+    }
+    // Whatever the commands can make must be a project a file may hold.
+    #[cfg(test)]
+    if let Err(why) = check::check(&session.project) {
+        panic!("{} left a project that check refuses: {why}", tx.label);
     }
     Ok(Applied {
         session,
