@@ -3,9 +3,12 @@
 //!
 //! A bounce runs its own conductor, supervisor and engine with fresh
 //! helpers, so live playback goes on meanwhile.  Each plugin starts with
-//! the state it has live.  A block waits for its plugins rather than keep
-//! a period; a plugin that hangs or crashes fails the bounce.  No block
-//! runs before the song starts, so two bounces of one song are identical.
+//! the state it has live and hears half a second of silence before the
+//! song, as live it would have, so smoothed parameters have settled.  A
+//! block waits for its plugins rather than keep a period; a plugin that
+//! hangs or crashes fails the bounce.  The same blocks run every time, so
+//! two bounces of one song are identical, unless a plugin plays something
+//! random (Surge XT drifts its oscillators, for one).
 //!
 //! The song plays from its start as Play would, its loop left out, and
 //! ends on `to`: nothing starts from there on and every note stops there.
@@ -42,6 +45,9 @@ const BLOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest the conductor may take to start the song.
 const PLAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Silent blocks the plugins hear before the song, as live they would
+/// have: smoothed parameters and filters settle (half a second at 48 kHz).
+const PREROLL: usize = 47;
 /// Seconds of ring-out after the end, unless asked otherwise.
 pub const TAIL: f32 = 2.0;
 /// The longest ring-out, in seconds.
@@ -182,8 +188,22 @@ impl Bounce<'_> {
         Ok(())
     }
 
+    /// A block of silence before the song, not kept: the same number every
+    /// time.
+    fn idle(&mut self) -> Result<(), String> {
+        let missed = self.engine.missed;
+        self.engine.process(&mut self.out, 2, Duration::ZERO);
+        match broken(self.supervisor) {
+            Some(why) => Err(why),
+            None if self.engine.missed != missed => {
+                Err("a plugin took too long for a block".into())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Start every plugin and take the plan they make, without running a
-    /// block: plugins hear nothing before the song.
+    /// block.
     fn start(&mut self, wanted: usize) -> Result<(), String> {
         let until = Instant::now() + START_TIMEOUT;
         loop {
@@ -276,6 +296,9 @@ fn play(
         master: Vec::new(),
     };
     bounce.start(wanted)?;
+    for _ in 0..PREROLL {
+        bounce.idle()?;
+    }
     bounce.engine.state.end_at(Some(job.to as f64));
     let start_song = Transaction {
         author: Author::User,
