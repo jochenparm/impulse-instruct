@@ -520,6 +520,8 @@ impl Handle {
             None
         };
         drop(view);
+        // Keep the accepted file's plugin states until recovery can point at it.
+        let recovery = self.autosaves().then(|| content.clone());
         let session = Session {
             project: content.project,
             perf: content.perf,
@@ -551,6 +553,11 @@ impl Handle {
             }
         }
         log::info!("projects: {label}");
+        if let Some(content) = recovery {
+            self.write_autosave(rev, content).map_err(|why| {
+                format!("{label} took effect, but the recovery file was not saved: {why}")
+            })?;
+        }
         Ok(rev)
     }
 
