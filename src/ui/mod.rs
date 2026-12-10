@@ -5,12 +5,14 @@
 
 pub mod icon;
 pub(crate) mod instrument;
+mod midi_file;
 mod mixer;
 pub(crate) mod piano_roll;
 pub mod producer;
 mod scenes;
 pub(crate) mod step_grid;
 pub mod theme;
+mod timeline;
 mod tracks;
 pub mod widgets;
 
@@ -33,6 +35,7 @@ enum Editor {
     Piano,
     Steps,
     Scenes,
+    Timeline,
 }
 
 pub struct Shell {
@@ -50,6 +53,7 @@ pub struct Shell {
     producer: producer::ProducerPanel,
     editor: Editor,
     scenes: scenes::Scenes,
+    timeline: timeline::Timeline,
     steps: step_grid::Steps,
 }
 
@@ -75,6 +79,7 @@ impl Shell {
             producer: producer::ProducerPanel::new(agent),
             editor: Editor::Piano,
             scenes: Default::default(),
+            timeline: Default::default(),
             steps: Default::default(),
         }
     }
@@ -255,7 +260,13 @@ impl eframe::App for Shell {
                     ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
                     ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
                     ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
+                    ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
                 });
+                if self.editor == Editor::Timeline {
+                    self.timeline
+                        .show(ui, &view, self.tracks.clip, &self.handle);
+                    return;
+                }
                 if self.editor == Editor::Scenes {
                     self.scenes
                         .show(ui, &session.project, &session.perf, &self.handle);

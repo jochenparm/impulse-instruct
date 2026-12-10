@@ -62,6 +62,9 @@ impl Song {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SongTransport {
     pub start: u64,
+    /// Read the linear placements instead of the scene chain.
+    #[serde(default)]
+    pub timeline: bool,
     /// A live clip or scene takes over only its assigned tracks.
     pub overrides: BTreeSet<TrackId>,
 }

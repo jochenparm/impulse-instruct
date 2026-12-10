@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod digest;
+mod timeline;
 
 use std::sync::Arc;
 
@@ -12,8 +13,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Active, Clip, ClipId, Cond, Instrument, LockTarget, MidiOut, Note, Performance, Project, Role,
-    Scene, SceneId, Song, SongSlot, SongTransport, Tempo, Track, TrackId,
+    Active, Clip, ClipId, Cond, Instrument, LockTarget, LoopRegion, MidiOut, Note, Performance,
+    Placement, Project, Role, Scene, SceneId, Song, SongSlot, SongTransport, Tempo, Track, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -214,6 +215,30 @@ pub enum Command {
     },
     /// Start the song chain from its first scene on the next bar.
     PlaySong,
+    PlaceClip {
+        clip: ClipId,
+        start: u32,
+        len: u32,
+    },
+    RemovePlacement {
+        track: TrackId,
+        start: u32,
+    },
+    SetLoopRegion {
+        region: Option<LoopRegion>,
+    },
+    AppendSection {
+        scene: SceneId,
+        bars: u16,
+    },
+    PlayTimeline,
+    /// Append the channels of a base64-encoded Standard MIDI File to the project.
+    ImportMidi {
+        data: String,
+    },
+    BackToTimeline {
+        track: TrackId,
+    },
     Play,
     Stop,
 }
@@ -228,6 +253,8 @@ impl Command {
                 | Command::StopClip { .. }
                 | Command::LaunchScene { .. }
                 | Command::PlaySong
+                | Command::PlayTimeline
+                | Command::BackToTimeline { .. }
                 | Command::Play
                 | Command::Stop
         )
@@ -472,16 +499,11 @@ pub fn apply(
         Command::AddTrack { name, role } => {
             let id = TrackId(project.next_id);
             project.next_id += 1;
-            project.tracks.push(Arc::new(Track {
+            project.tracks.push(Arc::new(Track::new(
                 id,
-                name: name.clone(),
-                role: role.unwrap_or_default(),
-                owner: None,
-                instrument: None,
-                midi_out: None,
-                mix: Default::default(),
-                clips: Vec::new(),
-            }));
+                name.clone(),
+                role.unwrap_or_default(),
+            )));
             created = Some(Created::Track(id));
         }
         Command::RemoveTrack { track } => {
@@ -621,6 +643,7 @@ pub fn apply(
                 Ok(t)
             })?;
             if launch.unwrap_or(false) {
+                timeline::use_if_arranged(&project, &mut perf);
                 perf.take_over(*track);
                 perf.active.insert(
                     *track,
@@ -638,6 +661,7 @@ pub fn apply(
             let track = track.id;
             project = edit_track(project, track, |mut t| {
                 t.clips.retain(|c| c.id != *clip);
+                t.timeline.retain(|p| p.clip != *clip);
                 Ok(t)
             })?;
             project.locks.remove(&LockTarget::Clip(*clip));
@@ -797,7 +821,7 @@ pub fn apply(
                     .slots
                     .retain(|s| s.scene != *scene);
             }
-            if project.song.slots.is_empty() && perf.song.take().is_some() {
+            if project.song.slots.is_empty() && perf.song.take_if(|s| !s.timeline).is_some() {
                 perf.playing = false;
             }
         }
@@ -841,12 +865,13 @@ pub fn apply(
                 slots: slots.clone(),
                 looped: *looped,
             });
-            if slots.is_empty() && perf.song.take().is_some() {
+            if slots.is_empty() && perf.song.take_if(|s| !s.timeline).is_some() {
                 perf.playing = false;
             }
         }
         Command::LaunchScene { scene } => {
             let row = project.scene(*scene).ok_or(Refusal::NoScene(*scene))?;
+            timeline::use_if_arranged(&project, &mut perf);
             for (&id, &clip) in &row.clips {
                 let t = project.track(id).ok_or(Refusal::NoTrack(id))?;
                 writable(&project, author, t, Some(clip))?;
@@ -867,13 +892,68 @@ pub fn apply(
             }
             perf.song = Some(SongTransport {
                 start: at_tick,
+                timeline: false,
                 overrides: Default::default(),
             });
             perf.playing = true;
         }
+        Command::PlaceClip { clip, start, len } => {
+            timeline::place(
+                &mut project,
+                author,
+                Placement {
+                    clip: *clip,
+                    start: *start,
+                    len: *len,
+                },
+            )?;
+        }
+        Command::RemovePlacement { track, start } => {
+            let t = writable_track(&project, author, *track)?;
+            let p = t
+                .timeline
+                .iter()
+                .find(|p| p.start == *start)
+                .ok_or_else(|| Refusal::Invalid("no placement at that tick".into()))?;
+            writable(&project, author, t, Some(p.clip))?;
+            project = edit_track(project, *track, |mut t| {
+                t.timeline.retain(|p| p.start != *start);
+                Ok(t)
+            })?;
+        }
+        Command::SetLoopRegion { region } => {
+            if region.is_some_and(|r| r.start >= r.end) {
+                return invalid("the loop end must follow the start");
+            }
+            project.loop_region = *region;
+        }
+        Command::AppendSection { scene, bars } => {
+            timeline::append(&mut project, author, *scene, *bars)?;
+        }
+        Command::PlayTimeline => {
+            perf.song = Some(SongTransport {
+                timeline: true,
+                start: at_tick,
+                ..Default::default()
+            });
+            perf.active.clear();
+            perf.playing = true;
+        }
+        Command::ImportMidi { data } => {
+            crate::midi::file::import(&mut project, data).map_err(Refusal::Invalid)?;
+        }
+        Command::BackToTimeline { track } => {
+            writable_track(&project, author, *track)?;
+            let Some(song) = perf.song.as_mut().filter(|s| s.timeline) else {
+                return invalid("the timeline is not selected");
+            };
+            song.overrides.remove(track);
+            perf.active.remove(track);
+        }
         Command::LaunchClip { clip } => {
             let (track, _) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
             writable(&project, author, track, None)?;
+            timeline::use_if_arranged(&project, &mut perf);
             perf.take_over(track.id);
             perf.active.insert(
                 track.id,
@@ -885,10 +965,14 @@ pub fn apply(
         }
         Command::StopClip { track } => {
             writable_track(&project, author, *track)?;
+            timeline::use_if_arranged(&project, &mut perf);
             perf.take_over(*track);
             perf.active.remove(track);
         }
-        Command::Play => perf.playing = true,
+        Command::Play => {
+            timeline::use_if_arranged(&project, &mut perf);
+            perf.playing = true;
+        }
         Command::Stop => perf.playing = false,
     }
     Ok((Session { project, perf }, created))

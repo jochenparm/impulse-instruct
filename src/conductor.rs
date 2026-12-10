@@ -94,7 +94,22 @@ impl View {
                 clip: p.clip,
                 launch,
             })
-            .or_else(|| self.session.perf.active.get(&track).copied())
+            .or_else(|| {
+                let perf = &self.session.perf;
+                if perf
+                    .song
+                    .as_ref()
+                    .is_some_and(|s| s.timeline && !s.overrides.contains(&track))
+                {
+                    None
+                } else {
+                    perf.active.get(&track).copied()
+                }
+            })
+    }
+
+    pub fn timeline_position(&self, tick: u64) -> Option<u64> {
+        self.song.as_ref().filter(|s| s.timeline)?.position(tick)
     }
 }
 
@@ -371,10 +386,15 @@ impl Conductor {
     ) {
         let (playing, _) = self.shared.clock.get();
         let on_bar = tx.at == At::NextBar
-            || tx
-                .cmds
-                .iter()
-                .any(|cmd| matches!(cmd, Command::LaunchScene { .. } | Command::PlaySong));
+            || tx.cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    Command::LaunchScene { .. }
+                        | Command::PlaySong
+                        | Command::PlayTimeline
+                        | Command::BackToTimeline { .. }
+                )
+            });
         if playing && on_bar {
             self.pending.push((tx, reply, expect));
         } else {
@@ -590,7 +610,7 @@ impl Conductor {
         });
         if let Some(song) = &mut perf.song {
             song.overrides.retain(|t| project.track(*t).is_some());
-            if project.song.slots.is_empty() {
+            if !song.timeline && project.song.slots.is_empty() {
                 perf.song = None;
                 perf.playing = false;
                 self.unsent.push_back(ClockMsg::Stop);
