@@ -226,3 +226,148 @@ fn play_and_stop_reach_the_clock() {
     }
     assert_eq!(seen, ["play 0", "stop"]);
 }
+
+// ─── transactions prepared on a copy ──────────────────────────────────────────
+
+/// An agent's turn as it leaves staging: it adds a clip to track 0 and then
+/// writes into the clip id its private copy handed out (2).
+fn staged_turn() -> (Transaction, Vec<Created>) {
+    let note = crate::command::NoteSpec {
+        start: 0,
+        len: 240,
+        pitch: 36,
+        vel: None,
+        prob: None,
+        ratchet: None,
+        cond: None,
+    };
+    let turn = tx(
+        Author::Agent("Producer".into()),
+        At::NextBar,
+        vec![
+            Command::AddClip {
+                track: TrackId(0),
+                name: Some("Agent".into()),
+                bars: None,
+                notes: None,
+                launch: None,
+            },
+            Command::WriteNotes {
+                clip: ClipId(2),
+                notes: vec![note],
+            },
+        ],
+    );
+    (turn, vec![Created::Clip(ClipId(2))])
+}
+
+fn user_adds_a_clip(handle: &Handle) -> ClipId {
+    let add = Command::AddClip {
+        track: TrackId(0),
+        name: Some("Mine".into()),
+        bars: None,
+        notes: None,
+        launch: None,
+    };
+    let done = handle
+        .submit(tx(Author::User, At::Now, vec![add]))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    match done.created[..] {
+        [Created::Clip(id)] => id,
+        _ => panic!("expected one clip, got {:?}", done.created),
+    }
+}
+
+fn notes_in(handle: &Handle, clip: ClipId) -> Option<usize> {
+    let view = handle.view();
+    view.session.project.clip(clip).map(|(_, c)| c.notes.len())
+}
+
+#[test]
+fn a_prepared_turn_is_refused_whole_when_its_ids_moved_and_the_users_edit_stays() {
+    let (handle, _ports) = started();
+    handle.shared().clock.set(true, 1000.0);
+    let (turn, expect) = staged_turn();
+    let agent = handle.submit_expecting(turn, expect);
+    // While the turn waits for its bar, the user adds a clip: it takes id 2,
+    // the id the turn's second command writes into.
+    assert_eq!(user_adds_a_clip(&handle), ClipId(2));
+    let rev = handle.view().session.project.rev;
+    handle.shared().clock.set(true, 3840.0 - 192.0);
+    let refusal = agent.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert!(
+        matches!(&refusal, Refusal::Invalid(why) if why.contains("changed while")),
+        "{refusal}"
+    );
+    assert_eq!(
+        notes_in(&handle, ClipId(2)),
+        Some(0),
+        "the user's clip is untouched"
+    );
+    assert_eq!(
+        notes_in(&handle, ClipId(3)),
+        None,
+        "none of the turn was applied"
+    );
+    assert_eq!(handle.view().session.project.rev, rev);
+}
+
+#[test]
+fn a_prepared_turn_lands_when_what_happened_meanwhile_created_nothing() {
+    let (handle, _ports) = started();
+    handle.shared().clock.set(true, 1000.0);
+    let (turn, expect) = staged_turn();
+    let agent = handle.submit_expecting(turn, expect.clone());
+    handle
+        .submit(tx(
+            Author::User,
+            At::Now,
+            vec![Command::SetTempo { bpm: 100.0 }],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    // At 100 BPM a tick is 1/1600 s: 160 ticks are 100 ms before the bar.
+    handle.shared().clock.set(true, 3840.0 - 160.0);
+    let done = agent.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(done.created, expect);
+    assert_eq!(notes_in(&handle, ClipId(2)), Some(1));
+}
+
+#[test]
+fn stopping_the_transport_lands_a_waiting_turn_with_its_guard_intact() {
+    let (handle, _ports) = started();
+    handle.shared().clock.set(true, 1000.0);
+    let (turn, expect) = staged_turn();
+    let agent = handle.submit_expecting(turn, expect);
+    user_adds_a_clip(&handle);
+    // The clock stops before the bar line arrives: waiting work is applied
+    // at once, and still must not write into the user's clip.
+    handle.shared().clock.set(false, 1000.0);
+    assert!(agent.recv_timeout(WAIT).unwrap().is_err());
+    assert_eq!(notes_in(&handle, ClipId(2)), Some(0));
+}
+
+#[test]
+fn a_prepared_turn_applies_at_once_while_stopped_if_it_creates_what_it_expected() {
+    let (handle, _ports) = started();
+    let (turn, expect) = staged_turn();
+    let wrong = vec![Created::Clip(ClipId(9))];
+    assert!(
+        handle
+            .submit_expecting(turn.clone(), wrong)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(notes_in(&handle, ClipId(2)), None);
+    let done = handle
+        .submit_expecting(turn, expect)
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.created, [Created::Clip(ClipId(2))]);
+    assert_eq!(notes_in(&handle, ClipId(2)), Some(1));
+}
