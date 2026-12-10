@@ -64,6 +64,7 @@ Linux only.
 | `src/ui/automation.rs` | Edits instrument and insert envelopes in plugin units through `SetAutomation`. It shares the timeline's tick geometry. |
 | `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. The window shows it as the **MIDI monitor** tab. |
 | `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
+| `src/ui/mixer.rs`, `src/ui/meters.rs` | Track and bus stereo meters with a fixed master meter and engine status line. The mixer reads the same supervisor levels and engine stats as `GET /api/meters`. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
@@ -181,7 +182,7 @@ plugin key included).
 
 ## Not yet built
 
-- Parallel plugin chains (all chains run on the callback's core); level meters and an engine status line in the window (the engine and `GET /api/meters` have them).
+- Parallel plugin chains (all chains run on the callback's core).
 - Piano roll: velocity, length edits, other grids, per-note probability, ratchet and condition. Clip and track locks, swing and meter controls, hiring and dismissing players in the window.
 - Modulators beyond the LFO shapes; device profiles in the monitor and program names; a tested `rtpmidid` session.
 - A drum map per track, tempo changes inside a song, a turn deadline before the bar line.

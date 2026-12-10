@@ -8,6 +8,7 @@ mod bounce;
 pub mod devices;
 pub mod icon;
 pub(crate) mod instrument;
+mod meters;
 mod midi_file;
 mod mixer;
 pub mod mixer_routing;
@@ -317,13 +318,16 @@ impl eframe::App for Shell {
             .frame(pane)
             .resizable(true)
             .min_size(150.0)
-            .default_size(180.0)
+            .default_size(200.0)
             .show(root, |ui| {
                 ui.push_id(epoch, |ui| {
-                    if let Some(id) =
-                        self.mixer
-                            .show(ui, &session.project, self.tracks.track, &self.handle)
-                    {
+                    if let Some(id) = self.mixer.show(
+                        ui,
+                        &session.project,
+                        self.tracks.track,
+                        &self.handle,
+                        &self.engine,
+                    ) {
                         self.tracks.track = Some(id);
                         self.tracks.reconcile(session);
                     }

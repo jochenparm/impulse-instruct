@@ -28,6 +28,8 @@ In **Automation**, choose an instrument or insert parameter for the selected cli
 
 Open **Mixer routing** to add up to seven inserts to a track, bus or the master. Track sends feed buses after the fader. The mixer compensates for plugin latency across each path. Use the plugin panel to reload a crashed instrument with its last sound.
 
+The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. **Reset peaks** clears the held marks on every strip. Beside the master, the engine line shows audio load, late blocks and limiter gain. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
+
 Open **MIDI routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them, then use the route list below the matrix to edit the rules.
 
 Open **MIDI monitor** to filter or capture messages, inspect clock jitter and hanging notes, or send a panic. Route a MIDI input to a track to play its instrument live. Arm it to record a new clip on each pass. Use controller learn to bind the next knob you turn to a plugin parameter.
@@ -79,7 +81,6 @@ Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 - Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
 - In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
 - Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
-- Level meters, and the engine's state in the window: load, late blocks, helpers without real-time priority. The API already reports them (`GET /api/meters`).
 - Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
 - A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
 

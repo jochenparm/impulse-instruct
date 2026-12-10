@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+
 use egui::{RichText, ScrollArea, Slider, Ui};
 
+use crate::api::EngineApi;
 use crate::command::Command;
 use crate::conductor::Handle;
+use crate::engine::supervisor::ListenPoint;
 use crate::model::{Project, StripMix, TrackId};
-use crate::ui::{theme, widgets};
+use crate::ui::{meters, theme, widgets};
 
 #[derive(Clone, Copy)]
 enum Fader {
@@ -40,15 +44,43 @@ impl Mixer {
         project: &Project,
         selected: Option<TrackId>,
         handle: &Handle,
+        engine: &EngineApi,
     ) -> Option<TrackId> {
+        ui.set_min_height(ui.available_height());
         widgets::section_header(ui, "MIXER");
-        if project.tracks.is_empty() {
+        let levels: HashMap<_, _> = engine
+            .supervisor
+            .iter()
+            .flat_map(|supervisor| supervisor.levels())
+            .map(|level| (level.point, level))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.strong("Master");
+            meters::stereo(ui, "Master", levels.get(&ListenPoint::Master));
+            if let Some(supervisor) = &engine.supervisor {
+                if ui
+                    .small_button("Reset peaks")
+                    .on_hover_text("Clear held peaks on every strip")
+                    .clicked()
+                {
+                    supervisor.reset_levels();
+                }
+                if let Some(stats) = &engine.stats {
+                    ui.separator();
+                    meters::engine_line(ui, stats.line(), &supervisor.status());
+                }
+            }
+        });
+        if project.tracks.is_empty() && project.buses.is_empty() {
             ui.label(RichText::new("No tracks.").color(theme::SMOKE));
             return None;
         }
         let mut select = None;
-        ScrollArea::horizontal()
+        ScrollArea::both()
             .id_salt("mixer_strips")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for track in &project.tracks {
@@ -61,6 +93,11 @@ impl Mixer {
                                 {
                                     select = Some(track.id);
                                 }
+                                meters::stereo(
+                                    ui,
+                                    &track.name,
+                                    levels.get(&ListenPoint::Track(track.id)),
+                                );
                                 let StripMix {
                                     mut gain,
                                     mut pan,
@@ -116,6 +153,18 @@ impl Mixer {
                                     }
                                 });
                             })
+                        });
+                        ui.separator();
+                    }
+                    for bus in &project.buses {
+                        ui.vertical(|ui| {
+                            ui.set_width(120.0);
+                            let label = egui::Label::new(format!("Bus · {}", bus.name))
+                                .truncate()
+                                .halign(egui::Align::Min);
+                            ui.add_sized([120.0, ui.spacing().interact_size.y], label)
+                                .on_hover_text(&bus.name);
+                            meters::stereo(ui, &bus.name, levels.get(&ListenPoint::Bus(bus.id)));
                         });
                         ui.separator();
                     }
