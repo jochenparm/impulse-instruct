@@ -64,7 +64,7 @@ Linux only.
 | `src/audio/` | Audio analysis (`analysis`, `spectrum`, `onset`) and the master's safety `limiter`. |
 | `crates/km-ipc` | Helper control protocol and shared-memory hand-over; the only engine crate the app links. |
 | `crates/km-host` | The plugin helper process: one CLAP, VST3 or LV2 (`lv2` feature) plugin, its audio thread and its X11 editor window. The only crate that links plugin-hosting libraries. |
-| `crates/km-test-plugin` | Tiny CLAP plugins for tests. |
+| `crates/km-test-plugin` | The test instrument (a cosine per note, `gain` and `octave`) as CLAP, VST3 and LV2 from one library; LV2 Turtle in `lv2/`. `crates/km-host/tests/formats.rs` holds every backend to the same tests with it. |
 | `crates/km-probe`, `crates/km-probe-io` | Measurement programs; results in `docs/p0-probe-results.md`. |
 | `src/tests/` | App unit tests, one file per area (each under 1000 lines). |
 
