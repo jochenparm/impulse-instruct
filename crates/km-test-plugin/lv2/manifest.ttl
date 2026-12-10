@@ -10,3 +10,9 @@
     a <http://lv2plug.in/ns/ext/presets#Preset> ;
     lv2:appliesTo <urn:kapellmeister:test-sine> ;
     rdfs:seeAlso <km-test-sine.ttl> .
+
+<urn:kapellmeister:test-sine:plain>
+    a <http://lv2plug.in/ns/ext/presets#Preset> ;
+    lv2:appliesTo <urn:kapellmeister:test-sine> ;
+    rdfs:label "" ;
+    rdfs:seeAlso <km-test-sine.ttl> .

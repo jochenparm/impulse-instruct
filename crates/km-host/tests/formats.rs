@@ -116,12 +116,16 @@ impl Plugin {
     }
 
     fn load(self) -> (HelperClient, PluginDesc) {
+        self.load_id("")
+    }
+
+    fn load_id(self, id: &str) -> (HelperClient, PluginDesc) {
         let mut helper =
             HelperClient::spawn(Path::new(env!("CARGO_BIN_EXE_km-host"))).expect("helper starts");
         let request = Request::Load {
             format: self.format(),
             path: self.path(),
-            plugin_id: String::new(),
+            plugin_id: id.into(),
         };
         match helper.request(request, &[]) {
             Ok((Reply::Loaded(desc), _)) => (helper, desc),
@@ -160,7 +164,11 @@ struct Session {
 
 impl Session {
     fn start(plugin: Plugin, frames: usize) -> Session {
-        let (mut helper, _) = plugin.load();
+        let (helper, _) = plugin.load();
+        Self::activate(plugin, helper, frames)
+    }
+
+    fn activate(plugin: Plugin, mut helper: HelperClient, frames: usize) -> Session {
         let (chain, chain_fd) = Chain::create().unwrap();
         let reply = helper.activate(RATE, frames as u32, 0, None, chain_fd.as_fd());
         assert!(
@@ -326,6 +334,15 @@ fn presets(helper: &mut HelperClient) -> Vec<Preset> {
 }
 
 #[test]
+fn clap_preset_discovery_distinguishes_foreign_targets_from_untagged_presets() {
+    let (mut helper, _) = Plugin::Clap.load();
+    let names: Vec<_> = presets(&mut helper).into_iter().map(|p| p.name).collect();
+    assert!(names.iter().any(|name| name == "Quiet"));
+    assert!(names.iter().any(|name| name == "Untagged"));
+    assert!(names.iter().all(|name| name != "VST3 Only"), "{names:?}");
+}
+
+#[test]
 fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
     for &plugin in ALL {
         let (mut helper, _) = plugin.load();
@@ -346,6 +363,105 @@ fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
         };
         assert!(s.helper.request(unknown, &[]).is_err(), "{plugin:?}");
     }
+}
+
+// The split fixture's controller and processor have independent copies of the sound.
+fn split_helper() -> HelperClient {
+    const ID: &str = "4B4D544553542053494E452053504C54";
+    let (helper, desc) = Plugin::Vst3.load_id(ID);
+    assert_eq!(desc.id, ID);
+    helper
+}
+
+fn split_sine() -> Session {
+    Session::activate(Plugin::Vst3, split_helper(), 128)
+}
+
+fn quiet_program(helper: &mut HelperClient) -> Request {
+    let quiet = presets(helper)
+        .into_iter()
+        .find(|p| p.name == "Quiet")
+        .unwrap();
+    Request::LoadPreset { id: quiet.id }
+}
+
+fn assert_quiet_after_restore(state: &[u8]) {
+    let mut restored = split_sine();
+    restored.helper.request(Request::SetState, state).unwrap();
+    let [left, _] = restored.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
+    assert_eq!(left[0], 0.25, "restored processor gain");
+}
+
+#[test]
+fn a_split_vst3_preset_is_saved_immediately_after_a_successful_load() {
+    let mut source = split_sine();
+    let quiet = quiet_program(&mut source.helper);
+    let helper = &mut source.helper;
+    let chain = &source.chain;
+    let cycle = &mut source.cycle;
+    let snapshot = std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            helper.request(quiet, &[]).unwrap();
+            helper.request(Request::GetState, &[]).unwrap().1
+        });
+        // Drive the processor while the control thread loads and saves. No second
+        // request or audio cycle is inserted between LoadPreset and GetState.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: the chain is idle until the first cycle starts below.
+        unsafe {
+            write_transport(
+                chain,
+                Transport {
+                    frames: source.frames as u32,
+                    ..Transport::default()
+                },
+            );
+        }
+        while !capture.is_finished() {
+            *cycle += 1;
+            start_cycle(chain, *cycle, 0);
+            assert!(finish_cycle(chain, *cycle, Duration::ZERO, Some(deadline)));
+            assert!(Instant::now() < deadline, "preset load or capture stalled");
+        }
+        capture.join().unwrap()
+    });
+    let [left, _] = source.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
+    assert_eq!(left[0], 0.25, "source processor gain");
+    assert_quiet_after_restore(&snapshot);
+}
+
+#[test]
+fn a_split_vst3_preset_cannot_report_success_with_stale_state_when_audio_stalls() {
+    let mut source = split_sine();
+    let quiet = quiet_program(&mut source.helper);
+    assert_eq!(source.run(&[event(0, EV_NOTE_ON, 69, 1.0)])[0][0], 0.5);
+    let before = source.helper.request(Request::GetState, &[]).unwrap().1;
+    // Withhold the next cycle until the load returns. Both halves must
+    // retain Default, including after the queued changes reach the processor.
+    let load = source.helper.request(quiet, &[]);
+    let snapshot = source.helper.request(Request::GetState, &[]).unwrap().1;
+    source.run(&[event(0, EV_NOTE_OFF, 69, 0.0)]);
+    let gain = source.run(&[event(0, EV_NOTE_ON, 69, 1.0)])[0][0];
+    if load.is_ok() {
+        assert_eq!(gain, 0.25, "acknowledged preset was never applied");
+        assert_quiet_after_restore(&snapshot);
+    }
+    assert!(load.is_err(), "stalled processor accepted a program change");
+    assert_eq!(snapshot, before, "a refused program changed saved state");
+    assert_eq!(gain, 0.5, "a refused program reached the processor");
+    assert_eq!(params(&mut source.helper)[0].value, 0.5);
+}
+
+#[test]
+fn an_inactive_split_vst3_refuses_a_program_without_changing_either_half() {
+    let mut helper = split_helper();
+    let before = helper.request(Request::GetState, &[]).unwrap().1;
+    let quiet = quiet_program(&mut helper);
+    assert!(helper.request(quiet, &[]).is_err());
+    assert_eq!(helper.request(Request::GetState, &[]).unwrap().1, before);
+    assert_eq!(params(&mut helper)[0].value, 0.5);
+    let mut source = Session::activate(Plugin::Vst3, helper, 128);
+    assert_eq!(source.run(&[event(0, EV_NOTE_ON, 69, 1.0)])[0][0], 0.5);
 }
 
 #[test]

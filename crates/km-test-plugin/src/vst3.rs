@@ -1,5 +1,4 @@
-//! The VST3 face of the test instrument: one object that is component,
-//! processor and controller (a "single component" plugin), and its factory.
+//! The VST3 test instrument in single-component and split-controller forms.
 //! A bundle is a folder `KM Test Sine.vst3/Contents/x86_64-linux/` holding
 //! this library as `KM Test Sine.so`.
 
@@ -28,6 +27,13 @@ const OUTPUT: BusDirections = kOutput;
 const NOTE_ON: EventTypes = kNoteOnEvent;
 const NOTE_OFF: EventTypes = kNoteOffEvent;
 const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
+const SPLIT_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x53504C54);
+const CONTROLLER_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x4354524C);
+
+const COMBINED: u8 = 0;
+const COMPONENT: u8 = 1;
+const CONTROLLER: u8 = 2;
+
 /// Notes and parameter points one block can carry; more are dropped.
 const MAX_CHANGES: usize = 256;
 /// The program-change parameter, after the sound's parameters.
@@ -107,7 +113,7 @@ impl Change {
     }
 }
 
-struct Sine {
+struct Sine<const ROLE: u8> {
     params: Params,
     /// The program-change parameter's normalized value, as `f64` bits.
     program: AtomicU64,
@@ -117,12 +123,20 @@ struct Sine {
     synth: Mutex<Synth>,
 }
 
-impl Class for Sine {
+impl Class for Sine<COMBINED> {
     type Interfaces = (IComponent, IAudioProcessor, IEditController, IUnitInfo);
 }
 
-impl Sine {
-    fn new() -> Sine {
+impl Class for Sine<COMPONENT> {
+    type Interfaces = (IComponent, IAudioProcessor);
+}
+
+impl Class for Sine<CONTROLLER> {
+    type Interfaces = (IEditController, IUnitInfo);
+}
+
+impl<const ROLE: u8> Sine<ROLE> {
+    fn new() -> Self {
         Sine {
             params: Params::default(),
             program: AtomicU64::new(0),
@@ -196,7 +210,7 @@ impl Sine {
     }
 }
 
-impl IPluginBaseTrait for Sine {
+impl<const ROLE: u8> IPluginBaseTrait for Sine<ROLE> {
     unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
         kResultOk
     }
@@ -206,10 +220,14 @@ impl IPluginBaseTrait for Sine {
     }
 }
 
-impl IComponentTrait for Sine {
-    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
-        // The component is its own controller.
-        kNotImplemented
+impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
+    unsafe fn getControllerClassId(&self, class_id: *mut TUID) -> tresult {
+        if ROLE != COMPONENT {
+            return kNotImplemented;
+        }
+        // SAFETY: the host supplies room for one class id.
+        unsafe { *class_id = CONTROLLER_CID };
+        kResultOk
     }
 
     unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
@@ -328,7 +346,7 @@ unsafe fn write_all(stream: *mut IBStream, bytes: &[u8]) -> bool {
     true
 }
 
-impl IAudioProcessorTrait for Sine {
+impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
     unsafe fn setBusArrangements(
         &self,
         _inputs: *mut SpeakerArrangement,
@@ -445,10 +463,15 @@ impl IAudioProcessorTrait for Sine {
     }
 }
 
-impl IEditControllerTrait for Sine {
-    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
-        // Component and controller share their parameters.
-        kResultOk
+impl<const ROLE: u8> IEditControllerTrait for Sine<ROLE> {
+    unsafe fn setComponentState(&self, state: *mut IBStream) -> tresult {
+        if ROLE == CONTROLLER {
+            // The split controller mirrors the component on a state restore.
+            // SAFETY: the host passes a live state stream for the call.
+            unsafe { IComponentTrait::setState(self, state) }
+        } else {
+            kResultOk
+        }
     }
 
     unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
@@ -576,7 +599,7 @@ impl IEditControllerTrait for Sine {
     }
 }
 
-impl IUnitInfoTrait for Sine {
+impl<const ROLE: u8> IUnitInfoTrait for Sine<ROLE> {
     unsafe fn getUnitCount(&self) -> int32 {
         1
     }
@@ -698,19 +721,26 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> int32 {
-        1
+        3
     }
 
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
-        if index != 0 {
-            return kInvalidArgument;
-        }
+        let (cid, category, name) = match index {
+            0 => (CID, "Audio Module Class", NAME),
+            1 => (SPLIT_CID, "Audio Module Class", "KM Test Split Sine"),
+            2 => (
+                CONTROLLER_CID,
+                "Component Controller Class",
+                "KM Test Split Controller",
+            ),
+            _ => return kInvalidArgument,
+        };
         // SAFETY: the host passes a valid out-pointer.
         let info = unsafe { &mut *info };
-        info.cid = CID;
+        info.cid = cid;
         info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
-        copy_cstring("Audio Module Class", &mut info.category);
-        copy_cstring(NAME, &mut info.name);
+        copy_cstring(category, &mut info.category);
+        copy_cstring(name, &mut info.name);
         kResultOk
     }
 
@@ -723,13 +753,18 @@ impl IPluginFactoryTrait for Factory {
         // SAFETY: the host passes a class id and an interface id of 16
         // bytes each, and a valid out-pointer.
         unsafe {
-            if *(cid as *const TUID) != CID {
-                *obj = ptr::null_mut();
-                return kInvalidArgument;
+            let instance = match *(cid as *const TUID) {
+                CID => ComWrapper::new(Sine::<COMBINED>::new()).to_com_ptr::<FUnknown>(),
+                SPLIT_CID => ComWrapper::new(Sine::<COMPONENT>::new()).to_com_ptr::<FUnknown>(),
+                CONTROLLER_CID => {
+                    ComWrapper::new(Sine::<CONTROLLER>::new()).to_com_ptr::<FUnknown>()
+                }
+                _ => {
+                    *obj = ptr::null_mut();
+                    return kInvalidArgument;
+                }
             }
-            let instance = ComWrapper::new(Sine::new())
-                .to_com_ptr::<FUnknown>()
-                .expect("every class is an FUnknown");
+            .expect("every class is an FUnknown");
             let ptr = instance.as_ptr();
             ((*(*ptr).vtbl).queryInterface)(ptr, iid as *const TUID, obj)
         }
