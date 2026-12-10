@@ -78,7 +78,6 @@ The Producer and players can look up hardware controls by name with `list_device
 
 Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 
-- Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
 - In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
 - Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
 - Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
@@ -95,6 +94,14 @@ cargo build -p kapellmeister -p km-host && cargo run -- --help
 ```
 
 The app runs plugins in its helper `km-host`, which it expects beside its own binary (`start.sh` builds both, with LV2 when liblilv is installed). The first start scans `~/.clap`, `~/.vst3`, `~/.lv2`, `/usr/lib` and `/usr/local/lib` (and `CLAP_PATH`, `VST3_PATH`, `LV2_PATH`); later starts scan only what changed. Sound goes to the system's default output at 128 frames per callback. `--audio-device`, `--frames` and `--no-audio` change that, as do `audio_device`, `frames` and `audio_cpu` in `~/.kapellmeister/settings.json`.
+
+Every plugin chain runs on the audio core, one after another, so a project is limited to what one core computes per block. With `--parallel-chains` (or `"parallel_chains": true` in the settings) each track's and each bus's chain runs on a core of its own, side by side. That only pays while the cores are kept out of deep sleep, which the app does as long as it runs, at the cost of more power. Where `/dev/cpu_dma_latency` belongs to root alone, the app says so and stays on one core; one root command lets it:
+
+```sh
+echo 'KERNEL=="cpu_dma_latency", MODE="0666"' | sudo tee /etc/udev/rules.d/70-kapellmeister.rules >/dev/null && sudo udevadm control --reload && sudo udevadm trigger --name-match=cpu_dma_latency
+```
+
+It lets every local user keep the cores awake. `GET /api/engine` shows which cores the chains run on.
 
 ## API keys
 

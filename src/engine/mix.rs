@@ -222,16 +222,32 @@ impl ChainPlan {
         cycle: &Cycle<'_>,
         scratch: &mut Vec<Event>,
     ) -> Option<usize> {
+        self.start(track, input, cycle, scratch);
+        self.finish(cycle)
+    }
+
+    /// The first half of [`run`](Self::run): hand the chain its block and
+    /// return at once, so that chains on other cores run side by side.
+    /// Whether it started.
+    pub(super) fn start(
+        &self,
+        track: Option<TrackId>,
+        input: Option<[&[f32]; 2]>,
+        cycle: &Cycle<'_>,
+        scratch: &mut Vec<Event>,
+    ) -> bool {
         let last = self.status.started.load(Ordering::Relaxed);
         if !chain_idle(&self.chain, last) {
             // Still busy with an earlier block: it stays silent.
             self.status.late();
-            return None;
+            return false;
         }
-        let first = self.stages.first()?;
+        let Some(first) = self.stages.first() else {
+            return false;
+        };
         if Instant::now() >= cycle.deadline {
             // Out of time because of other chains: skipped, not late.
-            return None;
+            return false;
         }
         for (k, stage) in self.stages.iter().enumerate() {
             let words = &self.chain.stages[stage.slot];
@@ -295,6 +311,15 @@ impl ChainPlan {
         unsafe { write_transport(&self.chain, cycle.transport) };
         self.status.started.store(cycle.number, Ordering::Relaxed);
         start_cycle(&self.chain, cycle.number, first.slot);
+        true
+    }
+
+    /// The second half of [`run`](Self::run): wait for the block
+    /// [`start`](Self::start) handed the chain, until the cycle's deadline.
+    pub(super) fn finish(&self, cycle: &Cycle<'_>) -> Option<usize> {
+        if self.status.started.load(Ordering::Relaxed) != cycle.number {
+            return None;
+        }
         if !finish_cycle(
             &self.chain,
             cycle.number,

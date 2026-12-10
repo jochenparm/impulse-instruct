@@ -4,8 +4,11 @@
 //! The engine runs at the device's own sample rate.  Its callback thread is
 //! pinned to one core, which the helpers' audio threads share (see
 //! docs/p0-probe-results.md), and asks for real-time priority on its first
-//! call.
+//! call.  With parallel chains (opt-in) each strip's helpers run on a core
+//! of their own, which only pays while cores are kept out of deep sleep.
 
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -36,6 +39,9 @@ pub struct AudioSettings {
     pub frames: u32,
     /// The core for the engine and its helpers; `None` = chosen at start.
     pub audio_cpu: Option<u16>,
+    /// Run the strips' plugin chains side by side on several cores, kept
+    /// awake while the app runs.
+    pub parallel_chains: bool,
 }
 
 impl Default for AudioSettings {
@@ -44,8 +50,113 @@ impl Default for AudioSettings {
             audio_device: None,
             frames: DEFAULT_FRAMES,
             audio_cpu: None,
+            parallel_chains: false,
         }
     }
+}
+
+/// The root command that lets the app keep cores awake, for a machine
+/// where `/dev/cpu_dma_latency` is root's alone.
+pub const KEEP_AWAKE_RULE: &str = "echo 'KERNEL==\"cpu_dma_latency\", MODE=\"0666\"' \
+| sudo tee /etc/udev/rules.d/70-kapellmeister.rules >/dev/null \
+&& sudo udevadm control --reload && sudo udevadm trigger --name-match=cpu_dma_latency";
+
+/// Keep every core out of deep sleep while the returned file is open, so
+/// a helper on another core wakes in microseconds instead of up to a
+/// millisecond.
+pub fn keep_cores_awake() -> Result<File, String> {
+    const PATH: &str = "/dev/cpu_dma_latency";
+    let refused = |e: std::io::Error| {
+        format!(
+            "cannot keep cores awake ({PATH}: {e}); one root command allows it: {KEEP_AWAKE_RULE}"
+        )
+    };
+    let mut file = File::options().write(true).open(PATH).map_err(refused)?;
+    file.write_all(&0i32.to_ne_bytes()).map_err(refused)?;
+    Ok(file)
+}
+
+/// The cores for parallel chains: the fast ones of `allowed` (the
+/// `performance` cores, if any of them are allowed), without cores 0 and 1
+/// when there are others (the system's housekeeping), the engine's own
+/// (`audio`) first.
+pub fn pick_chain_cores(
+    allowed: &[usize],
+    performance: Option<&[usize]>,
+    audio: Option<u16>,
+) -> Vec<u16> {
+    let fast: Vec<usize> = match performance {
+        Some(p) if allowed.iter().any(|c| p.contains(c)) => {
+            allowed.iter().copied().filter(|c| p.contains(c)).collect()
+        }
+        _ => allowed.to_vec(),
+    };
+    let quiet: Vec<usize> = fast.iter().copied().filter(|&c| c >= 2).collect();
+    let pool = if quiet.is_empty() { fast } else { quiet };
+    let mut cores: Vec<u16> = pool
+        .into_iter()
+        .filter_map(|c| u16::try_from(c).ok())
+        .collect();
+    if let Some(audio) = audio
+        && let Some(at) = cores.iter().position(|&c| c == audio)
+    {
+        cores.remove(at);
+        cores.insert(0, audio);
+    }
+    cores
+}
+
+/// [`pick_chain_cores`] for this machine.
+pub fn chain_cores(audio: Option<u16>) -> Vec<u16> {
+    let Ok(set) = sched_getaffinity(None) else {
+        return Vec::new();
+    };
+    let allowed: Vec<usize> = (0..CpuSet::MAX_CPU).filter(|&c| set.is_set(c)).collect();
+    let performance = std::fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .ok()
+        .map(|list| parse_cpu_list(&list));
+    pick_chain_cores(&allowed, performance.as_deref(), audio)
+}
+
+/// Where the chains run when parallel chains are `wanted`, and the file
+/// that keeps the cores awake meanwhile: on one core (the engine's), with
+/// why, when the cores cannot be kept awake or there is only one.
+pub fn parallel_chains(wanted: bool, audio: Option<u16>) -> (Chains, Option<File>) {
+    if !wanted {
+        return (Chains::default(), None);
+    }
+    let refused = |why: String| {
+        log::warn!("audio: parallel chains are off: {why}");
+        let chains = Chains {
+            cores: Vec::new(),
+            refused: Some(why),
+        };
+        (chains, None)
+    };
+    let awake = match keep_cores_awake() {
+        Ok(awake) => awake,
+        Err(why) => return refused(why),
+    };
+    let cores = chain_cores(audio);
+    if cores.len() < 2 {
+        return refused("this machine offers one core for them".into());
+    }
+    log::info!("audio: plugin chains run on cores {cores:?}, kept awake");
+    let chains = Chains {
+        cores,
+        refused: None,
+    };
+    (chains, Some(awake))
+}
+
+/// Where the plugin chains run, for the API and the window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Chains {
+    /// The cores the strips' chains spread over; empty: one after another
+    /// on the engine's core.
+    pub cores: Vec<u16>,
+    /// Why parallel chains were asked for and are off.
+    pub refused: Option<String>,
 }
 
 /// The settings in `data_dir`; defaults when the file is missing.
@@ -171,12 +282,15 @@ pub struct AudioInfo {
     pub frames: Option<u32>,
     pub channels: u16,
     pub cpu: Option<u16>,
+    pub chains: Chains,
 }
 
 /// An open output stream; dropping it stops the sound.
 pub struct Output {
     _stream: cpal::Stream,
     pub info: AudioInfo,
+    /// Keeps the cores awake for parallel chains while it is open.
+    pub awake: Option<File>,
 }
 
 /// Find the output device (`wanted`, or the default) and settle its
@@ -305,6 +419,7 @@ pub fn start(
         frames,
         channels: channels as u16,
         cpu,
+        chains: Chains::default(),
     };
     log::info!(
         "audio: {} ({}) at {} Hz, {} frames per callback{}",
@@ -317,6 +432,7 @@ pub fn start(
     Ok(Output {
         _stream: stream,
         info,
+        awake: None,
     })
 }
 

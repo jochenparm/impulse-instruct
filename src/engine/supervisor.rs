@@ -312,6 +312,26 @@ pub struct Config {
     pub sample_rate: u32,
     /// The core the helpers' audio threads share with the engine.
     pub cpu: Option<u16>,
+    /// With parallel chains, the cores the strips' chains spread over
+    /// (each strip's helpers on one); empty: every chain on `cpu`.
+    pub cores: Vec<u16>,
+}
+
+/// The core for a new strip's chain: of `cores`, the one fewest of the
+/// strips' chains in `used` run on (the first of those); `None` without
+/// cores.
+pub fn least_used_core(cores: &[u16], used: impl Iterator<Item = u16>) -> Option<u16> {
+    let mut counts: Vec<(u16, usize)> = cores.iter().map(|&c| (c, 0)).collect();
+    for core in used {
+        if let Some((_, n)) = counts.iter_mut().find(|(c, _)| *c == core) {
+            *n += 1;
+        }
+    }
+    let fewest = counts.iter().map(|&(_, n)| n).min()?;
+    counts
+        .into_iter()
+        .find(|&(_, n)| n == fewest)
+        .map(|(c, _)| c)
 }
 
 enum Ask {
@@ -668,15 +688,18 @@ struct StripChain {
     chain: Arc<Chain>,
     fd: OwnedFd,
     status: Arc<StripStatus>,
+    /// The core its helpers run on.
+    core: Option<u16>,
 }
 
 impl StripChain {
-    fn create() -> Result<StripChain, String> {
+    fn create(core: Option<u16>) -> Result<StripChain, String> {
         let (chain, fd) = Chain::create().map_err(|e| format!("cannot create a chain: {e}"))?;
         Ok(StripChain {
             chain: Arc::new(chain),
             fd,
             status: Arc::default(),
+            core,
         })
     }
 }
@@ -1180,8 +1203,17 @@ impl State {
         let Some(strip) = self.slots.get(&key).map(|s| s.strip) else {
             return;
         };
+        // With parallel chains, a new strip's helpers go to the core fewest
+        // strips use; otherwise they share the engine's.
+        let core = match self.config.cores.is_empty() {
+            true => self.config.cpu,
+            false => {
+                let used = self.chains.values().filter_map(|c| c.core);
+                least_used_core(&self.config.cores, used)
+            }
+        };
         if let std::collections::btree_map::Entry::Vacant(vacant) = self.chains.entry(strip) {
-            match StripChain::create() {
+            match StripChain::create(core) {
                 Ok(chain) => {
                     vacant.insert(chain);
                 }
@@ -1198,9 +1230,11 @@ impl State {
             slot.down(SlotState::Failed, "its chain has no room");
             return;
         };
-        let fd = self.chains[&strip].fd.as_fd();
+        let (fd, core) = (self.chains[&strip].fd.as_fd(), self.chains[&strip].core);
         let result = match self.registry.get(&slot.plugin) {
-            Some(entry) => start_helper(&self.config, &entry, slot.saved.as_deref(), stage, fd),
+            Some(entry) => {
+                start_helper(&self.config, &entry, slot.saved.as_deref(), stage, fd, core)
+            }
             None => {
                 slot.unknown = true;
                 Err(format!("no plugin {} on this machine", slot.plugin))
@@ -1234,14 +1268,15 @@ impl State {
     /// Give `strip` a fresh chain and move its running plugins onto it:
     /// one that crashed in the middle of a block leaves the old one stuck.
     fn rebuild(&mut self, strip: StripRef) {
-        let chain = match StripChain::create() {
+        let core = self.chains.get(&strip).map_or(self.config.cpu, |c| c.core);
+        let chain = match StripChain::create(core) {
             Ok(chain) => chain,
             Err(why) => {
                 log::error!("engine: {why}");
                 return;
             }
         };
-        let (rate, cpu) = (self.config.sample_rate, self.config.cpu);
+        let (rate, cpu) = (self.config.sample_rate, core);
         for slot in self.slots.values_mut().filter(|s| s.strip == strip) {
             let (Some(stage), Some(helper)) = (slot.stage, slot.helper.as_mut()) else {
                 continue;
@@ -1804,6 +1839,7 @@ fn start_helper(
     state: Option<&[u8]>,
     stage: usize,
     fd: BorrowedFd<'_>,
+    cpu: Option<u16>,
 ) -> Result<(HelperClient, bool, u32), String> {
     let name = &entry.desc.name;
     let mut helper = HelperClient::spawn(&config.helper)
@@ -1831,7 +1867,7 @@ fn start_helper(
              again, or remove it to start it afresh"
         ));
     }
-    let (rate, cpu) = (config.sample_rate, config.cpu);
+    let rate = config.sample_rate;
     match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
         Ok(Reply::Activated {
             realtime, latency, ..

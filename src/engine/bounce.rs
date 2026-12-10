@@ -253,6 +253,7 @@ pub fn render(
         helper: helper.to_path_buf(),
         sample_rate: job.sample_rate,
         cpu: None,
+        cores: Vec::new(),
     };
     let seeds = job.seeds.clone();
     let (supervisor, thread) =

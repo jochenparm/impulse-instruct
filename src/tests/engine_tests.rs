@@ -41,6 +41,8 @@ mod p18;
 mod p19;
 #[path = "p20_engine_tests.rs"]
 mod p20;
+#[path = "p21_engine_tests.rs"]
+mod p21;
 #[path = "p4_engine_tests.rs"]
 mod p4;
 #[path = "p9_engine_tests.rs"]
@@ -136,6 +138,19 @@ impl Rig {
         deadline: f64,
         notes: Vec<NoteSpec>,
     ) -> Rig {
+        Rig::make(helper, entries, frames, deadline, notes, false)
+    }
+
+    /// [`Rig::with`], the engine starting every chain of a kind before it
+    /// waits for any (`parallel`).
+    pub(super) fn make(
+        helper: PathBuf,
+        entries: Vec<Entry>,
+        frames: usize,
+        deadline: f64,
+        notes: Vec<NoteSpec>,
+        parallel: bool,
+    ) -> Rig {
         let key = entries[0].key.clone();
         let registry = Registry::with(entries);
         let known: conductor::Known = {
@@ -152,11 +167,13 @@ impl Rig {
             plan_ports,
             midi,
         )
-        .with_deadline(deadline);
+        .with_deadline(deadline)
+        .with_parallel_chains(parallel);
         let config = Config {
             helper,
             sample_rate: RATE,
             cpu: None,
+            cores: Vec::new(),
         };
         let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
         let mut rig = Rig {

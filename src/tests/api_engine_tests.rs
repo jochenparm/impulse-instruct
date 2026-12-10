@@ -88,6 +88,7 @@ async fn a_running_instrument_reports_its_state_and_parameters() {
         helper,
         sample_rate: 48_000,
         cpu: None,
+        cores: Vec::new(),
     };
     let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
     let tx = Transaction {
@@ -186,6 +187,7 @@ async fn a_bounce_writes_the_master_and_stems_with_the_live_sound() {
         helper: helper.clone(),
         sample_rate: 48_000,
         cpu: None,
+        cores: Vec::new(),
     };
     let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
     let a4 = crate::command::NoteSpec {
@@ -334,6 +336,7 @@ async fn the_meters_show_every_strip_and_the_engine_line() {
         helper,
         sample_rate: 48_000,
         cpu: None,
+        cores: Vec::new(),
     };
     let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
     let tx = Transaction {
