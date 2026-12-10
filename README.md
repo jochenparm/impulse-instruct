@@ -16,6 +16,7 @@ The built-in synthesizer, its effects and the old agent pipeline are gone. What 
 - **The clock and MIDI out**: clips loop sample-accurately and each track can send its notes to any ALSA MIDI port, scheduled on the kernel's high-resolution queue.
 - **The window** lets you add tracks and clips, draw or move notes on a sixteenth-note grid, and launch a clip from the track list. The mixer has gain, pan, mute and solo for each track.
 - **Plugins that play**: each track can have an instrument, a CLAP, VST3 or LV2 plugin running in a helper process of its own. The sound card's callback hands it the track's notes through shared memory, to the sample, and mixes the tracks through a safety limiter. A plugin that crashes or hangs goes silent instead of taking the program down, and a reload brings it back with its last sound. Plugin windows open from the API. [docs/p0-probe-results.md](docs/p0-probe-results.md) has what the hand-over costs.
+- **The mixer**: up to seven effects as inserts on each track, each bus and the master, sends after the fader from tracks to buses, and the master's gain. Delay compensation holds every path back to the latest, so tracks, buses and their effects stay in time to the sample. Clips can automate parameters of their track's instrument and inserts, each change on its frame. An insert that crashes drops out of its chain while the rest plays on, and undo brings a removed insert back with its sound.
 - **The HTTP API** behind its access guard: commands, plugins, the engine and audio devices.
 - **The Producer**, an agent you talk to in the side panel. It looks at the project, then changes it with the same commands you use: tracks, instruments, clips, notes, parameters, the mix. Everything one request changes lands together on the next bar line and is one undo step, labelled with what you asked. It cannot touch what you locked, and it can only load plugins that are installed. What you type, and the project's contents, go to the model's provider; each request costs money.
 
@@ -65,10 +66,11 @@ POST /api/midi/import       append a Standard MIDI File from the binary request 
 GET  /api/midi/export       download the timeline as audio/midi
 GET  /api/plugins           the plugins on this machine, by key
 POST /api/plugins/rescan    look for new or changed plugins
-GET  /api/engine            the audio device and each track's instrument
+GET  /api/engine            the audio device and every plugin: instruments and inserts
 POST /api/engine/editor     {"track": 0, "open": true} opens the plugin's window
 POST /api/engine/reload     {"track": 0} restarts a crashed instrument
 GET  /api/engine/params?track=0   the instrument's parameters
+                            (each of these takes {"insert": 5} for an insert)
 GET  /api/audio/devices     output devices, for --audio-device
 ```
 
