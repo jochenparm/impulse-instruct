@@ -12,6 +12,7 @@
 //! deadline plays silence and is not restarted until it is idle again; the
 //! supervisor kills a helper that stays late.
 
+pub mod bounce;
 pub mod device;
 pub mod listen;
 pub mod mix;
@@ -109,6 +110,10 @@ pub struct Engine {
     limiter: StereoLimiter,
     /// Share of a block's period the chains get.
     deadline: f64,
+    /// Time each block gets whatever its length, when rendering offline.
+    timeout: Option<Duration>,
+    /// Chains that gave nothing for a block (busy, late or out of time).
+    missed: u64,
     cycle: u32,
     midi: Producer<Timed>,
 }
@@ -140,6 +145,8 @@ impl Engine {
             heard: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             limiter: StereoLimiter::new(SAFETY, sample_rate as f32),
             deadline: DEADLINE,
+            timeout: None,
+            missed: 0,
             cycle: 0,
             midi,
         }
@@ -150,10 +157,24 @@ impl Engine {
         (self.clock, self.midi)
     }
 
+    /// How many frames late the output is (the master as heard) and what
+    /// the stems hold: a note at a block's first frame sounds that late.
+    pub fn delays(&self) -> (usize, usize) {
+        let stems = self.plan.latency - self.plan.master_latency;
+        (self.plan.latency + self.limiter.delay(), stems)
+    }
+
     /// Give the chains `share` of each period instead of [`DEADLINE`]
     /// (tests without real-time priority use more than one period).
     pub fn with_deadline(mut self, share: f64) -> Engine {
         self.deadline = share;
+        self
+    }
+
+    /// Give every block `timeout`, whatever its length: offline, a block
+    /// waits for its plugins rather than keep a period.
+    pub fn with_timeout(mut self, timeout: Duration) -> Engine {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -322,7 +343,10 @@ impl Engine {
         let cycle = mix::Cycle {
             number: self.cycle,
             transport,
-            deadline: block_start + Duration::from_secs_f64(frames as f64 / sr * self.deadline),
+            deadline: block_start
+                + self
+                    .timeout
+                    .unwrap_or_else(|| Duration::from_secs_f64(frames as f64 / sr * self.deadline)),
             frames,
             events: self.events.as_slice(),
         };
@@ -351,6 +375,11 @@ impl Engine {
                 let track = Some(strip.track);
                 (chain, chain.run(track, input, &cycle, &mut self.scratch))
             });
+            if let Some((chain, None)) = ran
+                && !chain.stages.is_empty()
+            {
+                self.missed += 1;
+            }
             for c in 0..2 {
                 let source: &[f32] = match ran {
                     // SAFETY: the chain just finished and is idle.
@@ -373,6 +402,9 @@ impl Engine {
                 [&mut near_l[..frames], &mut near_r[..frames]],
                 [&mut far_l[..frames], &mut far_r[..frames]],
             );
+            if let Some(ring) = &strip.stem {
+                ring.write(&far[0][..frames], &far[1][..frames]);
+            }
             for &(at, level) in &strip.sends {
                 if let Some(bus) = buses.get_mut(at) {
                     for (input, near) in bus.input.iter_mut().zip(near.iter()) {
@@ -401,7 +433,12 @@ impl Engine {
                 let source: &[f32] = match ran {
                     // SAFETY: the chain just finished and is idle.
                     Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
-                    Some((_, None)) => &[],
+                    Some((chain, None)) => {
+                        if c == 0 && !chain.stages.is_empty() {
+                            self.missed += 1;
+                        }
+                        &[]
+                    }
                     None => input[c],
                 };
                 post[c][..frames].fill(0.0);
@@ -419,6 +456,9 @@ impl Engine {
                 [&mut near_l[..frames], &mut near_r[..frames]],
                 [&mut far_l[..frames], &mut far_r[..frames]],
             );
+            if let Some(ring) = &bus.stem {
+                ring.write(&near[0][..frames], &near[1][..frames]);
+            }
             for (m, n) in left[..frames].iter_mut().zip(&near[0][..frames]) {
                 *m += n;
             }
@@ -436,6 +476,7 @@ impl Engine {
                     right[..frames].copy_from_slice(&output[1][..frames]);
                 }
                 None => {
+                    self.missed += u64::from(!chain.stages.is_empty());
                     left[..frames].fill(0.0);
                     right[..frames].fill(0.0);
                 }

@@ -1,0 +1,244 @@
+// Bouncing against real helpers: the test plugin's instrument, whose note
+// is a cosine from phase 0, and its 100-frame delay as an insert.
+
+use std::cell::Cell;
+
+use super::p9::{assert_cosine, first_sound};
+use super::*;
+use crate::command::apply_tx;
+use crate::engine::bounce::{Job, Rendered, file_name, render, render_phrase, stamp, write_wav};
+use crate::engine::supervisor::{ListenPoint, SlotKey};
+
+/// `tracks` tracks of the test instrument, each playing `notes` from a
+/// launched clip, with the test delay on track `delayed`.
+fn song(tracks: u32, notes: Vec<NoteSpec>, delayed: Option<u32>) -> Session {
+    let mut cmds: Vec<Command> = (0..tracks)
+        .map(|t| Command::AddTrack {
+            name: format!("Lead {t}"),
+            role: None,
+        })
+        .collect();
+    for t in 0..tracks {
+        let track = TrackId(t);
+        cmds.push(Command::SetInstrument {
+            track,
+            plugin: Some(SINE.into()),
+        });
+        cmds.push(Command::AddClip {
+            track,
+            name: None,
+            bars: Some(4),
+            notes: Some(notes.clone()),
+            launch: Some(true),
+        });
+    }
+    if let Some(t) = delayed {
+        cmds.push(Command::AddInsert {
+            strip: StripRef::Track { track: TrackId(t) },
+            plugin: DELAY.into(),
+            at: None,
+        });
+    }
+    let tx = Transaction {
+        author: Author::User,
+        label: "test".into(),
+        at: At::Now,
+        cmds,
+    };
+    apply_tx(Session::default(), &tx, 0).unwrap().session
+}
+
+fn job(session: Session, from: u64, to: u64, tail: f32) -> Job {
+    Job {
+        session,
+        from,
+        to,
+        tail,
+        sample_rate: RATE,
+        stems: Vec::new(),
+        seeds: Vec::new(),
+    }
+}
+
+/// `job` rendered, or `None` when the helper is missing.
+fn bounce(job: &Job) -> Option<Rendered> {
+    let (helper, plugin) = fixtures()?;
+    let registry = Registry::with(vec![sine_entry(plugin.clone()), delay_entry(plugin)]);
+    Some(render(job, &helper, &registry, &|_| {}).expect("the bounce renders"))
+}
+
+fn left(frames: &[[f32; 2]]) -> Vec<f32> {
+    frames.iter().map(|[l, _]| *l).collect()
+}
+
+fn note(start: u32, len: u32, pitch: u8) -> NoteSpec {
+    NoteSpec {
+        start,
+        len,
+        pitch,
+        vel: Some(127),
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }
+}
+
+#[test]
+fn a_bounce_starts_on_its_first_tick_and_comes_out_the_same_twice() {
+    let job = job(song(1, a4_on_the_second_sixteenth(), None), 0, 1_920, 0.25);
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let done = Cell::new(0.0);
+    let first = render(&job, &helper, &registry, &|p| done.set(p)).unwrap();
+    assert_eq!(done.get(), 1.0);
+    assert_eq!(first.master.len(), 1_920 * SAMPLES_PER_TICK + 12_000);
+    let sound = left(&first.master);
+    assert_eq!(first_sound(&sound), Some(240 * SAMPLES_PER_TICK));
+    assert_cosine(&sound, 240 * SAMPLES_PER_TICK, 0.5);
+    assert_eq!(first_sound(&sound[1_200 * SAMPLES_PER_TICK..]), None);
+
+    let second = render(&job, &helper, &registry, &|_| {}).unwrap();
+    assert!(first == second, "two bounces of one song differ");
+}
+
+#[test]
+fn a_bounce_from_a_later_tick_starts_there() {
+    let job = job(song(1, a4_on_the_second_sixteenth(), None), 240, 1_920, 0.0);
+    let Some(rendered) = bounce(&job) else {
+        return;
+    };
+    let sound = left(&rendered.master);
+    assert_eq!(sound.len(), (1_920 - 240) * SAMPLES_PER_TICK);
+    assert_eq!(first_sound(&sound), Some(0));
+    assert_cosine(&sound, 0, 0.5);
+}
+
+#[test]
+fn stems_line_up_with_the_master_whatever_their_plugins_delay() {
+    let mut job = job(
+        song(2, a4_on_the_second_sixteenth(), Some(1)),
+        0,
+        1_920,
+        0.0,
+    );
+    job.stems = vec![
+        ListenPoint::Track(TrackId(0)),
+        ListenPoint::Track(TrackId(1)),
+    ];
+    // Both instruments start at a quarter of full scale.
+    job.seeds = (0..2)
+        .map(|t| {
+            let slot = SlotKey::Instrument { track: TrackId(t) };
+            (slot, SINE.to_string(), sine_state(0.25, 0.0))
+        })
+        .collect();
+    let Some(rendered) = bounce(&job) else {
+        return;
+    };
+    let at = 240 * SAMPLES_PER_TICK;
+    assert_eq!(rendered.stems.len(), 2);
+    for (point, stem) in &rendered.stems {
+        assert_eq!(stem.len(), rendered.master.len(), "{point:?}");
+        assert_eq!(first_sound(&left(stem)), Some(at), "{point:?}");
+        assert_cosine(&left(stem), at, 0.25);
+    }
+    assert_cosine(&left(&rendered.master), at, 0.5);
+    for (n, frame) in rendered.master.iter().enumerate() {
+        let sum: f32 = rendered.stems.iter().map(|(_, s)| s[n][0]).sum();
+        assert!(
+            (frame[0] - sum).abs() < 1e-6,
+            "frame {n}: {frame:?} against {sum}"
+        );
+    }
+}
+
+#[test]
+fn the_tail_rings_out_what_sounds_and_starts_nothing() {
+    let end = 960 * SAMPLES_PER_TICK;
+    // A note held over the end stops on it; one on the end never starts.
+    let notes = vec![note(0, 3_840, 69), note(960, 480, 81)];
+    let Some(rendered) = bounce(&job(song(1, notes, None), 0, 960, 0.5)) else {
+        return;
+    };
+    let sound = left(&rendered.master);
+    assert_eq!(sound.len(), end + 24_000);
+    assert_cosine(&sound, 0, 0.5);
+    assert_eq!(first_sound(&sound[end..]), None, "the tail starts nothing");
+
+    let late = job(song(1, vec![note(960, 480, 69)], None), 0, 960, 0.5);
+    let silent = bounce(&late).unwrap();
+    assert_eq!(first_sound(&left(&silent.master)), None);
+}
+
+#[test]
+fn a_bounce_without_a_plugin_or_a_range_is_refused() {
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let quiet = job(Session::default(), 0, 960, 0.0);
+    let refused = render(&quiet, &helper, &registry, &|_| {});
+    assert_eq!(
+        refused,
+        Err("nothing to bounce: no track plays a plugin".into())
+    );
+    let backwards = job(song(1, Vec::new(), None), 960, 960, 0.0);
+    let refused = render(&backwards, &helper, &registry, &|_| {});
+    assert_eq!(
+        refused,
+        Err("a bounce from tick 960 cannot end on tick 960".into())
+    );
+}
+
+#[test]
+fn a_phrase_renders_through_one_plugin_from_its_state() {
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let state = sine_state(0.25, 0.0);
+    let notes = vec![note(0, 480, 69)];
+    let phrase = render_phrase(SINE, Some(&state), notes, 0.5, RATE, &helper, &registry);
+    let sound = left(&phrase.unwrap());
+    assert_eq!(sound.len(), 24_000);
+    assert_cosine(&sound, 0, 0.25);
+    assert_eq!(first_sound(&sound[480 * SAMPLES_PER_TICK..]), None);
+}
+
+#[test]
+fn a_wav_file_holds_32_bit_float_stereo() {
+    let path = std::env::temp_dir().join(format!("km-bounce-{}.wav", std::process::id()));
+    write_wav(&path, 44_100, &[[0.5, -0.25], [1.0, 0.0]]).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    assert_eq!(bytes.len(), 44 + 16);
+    assert_eq!((&bytes[0..4], u32_at(4)), (&b"RIFF"[..], 36 + 16));
+    assert_eq!((&bytes[8..16], u32_at(16)), (&b"WAVEfmt "[..], 16));
+    // IEEE float, two channels.
+    assert_eq!((u16_at(20), u16_at(22)), (3, 2));
+    assert_eq!((u32_at(24), u32_at(28)), (44_100, 44_100 * 8));
+    assert_eq!((u16_at(32), u16_at(34)), (8, 32));
+    assert_eq!((&bytes[36..40], u32_at(40)), (&b"data"[..], 16));
+    let samples: Vec<f32> = bytes[44..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(samples, [0.5, -0.25, 1.0, 0.0]);
+}
+
+#[test]
+fn export_names_are_safe_and_stamped_in_utc() {
+    assert_eq!(file_name("Song: take 2/3"), "Song_ take 2_3");
+    assert_eq!(file_name("../.."), "_..");
+    assert_eq!(file_name(" ... "), "bounce");
+    assert_eq!(file_name(&"x".repeat(60)).len(), 48);
+    assert_eq!(stamp(0), "19700101-000000");
+    assert_eq!(stamp(951_782_400), "20000229-000000");
+    assert_eq!(stamp(1_765_396_512), "20251210-195512");
+}

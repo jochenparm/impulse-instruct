@@ -49,14 +49,35 @@ impl ListenRing {
         self.written.store(w + n, Ordering::Release);
     }
 
+    /// Frames written since the ring was made.
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
+
     /// The newest `frames` frames (fewer if the ring has not heard that
     /// many yet), the oldest first.
     pub fn read(&self, frames: usize) -> Vec<[f32; 2]> {
         let len = self.left.len() as u64;
         let most = len - 2 * MAX_FRAMES as u64;
-        let w1 = self.written.load(Ordering::Acquire);
+        let w1 = self.written();
         let from = w1.saturating_sub((frames as u64).min(most));
-        let copy: Vec<[f32; 2]> = (from..w1)
+        let (copy, keep) = self.copy(from, w1);
+        copy[(keep.start - from) as usize..].to_vec()
+    }
+
+    /// Every frame written from frame `from` on, or `None` when some of
+    /// them are overwritten already.
+    pub fn read_since(&self, from: u64) -> Option<Vec<[f32; 2]>> {
+        let w1 = self.written();
+        let from = from.min(w1);
+        let (copy, keep) = self.copy(from, w1);
+        (keep.start == from).then_some(copy)
+    }
+
+    /// Frames `from..w1`, and which of them are intact.
+    fn copy(&self, from: u64, w1: u64) -> (Vec<[f32; 2]>, std::ops::Range<u64>) {
+        let len = self.left.len() as u64;
+        let copy = (from..w1)
             .map(|i| {
                 let at = (i % len) as usize;
                 let (l, r) = (&self.left[at], &self.right[at]);
@@ -64,8 +85,6 @@ impl ListenRing {
                 [sample(l), sample(r)]
             })
             .collect();
-        let w2 = self.written.load(Ordering::Acquire);
-        let keep = intact(from, w1, w2, len);
-        copy[(keep.start - from) as usize..].to_vec()
+        (copy, intact(from, w1, self.written(), len))
     }
 }
