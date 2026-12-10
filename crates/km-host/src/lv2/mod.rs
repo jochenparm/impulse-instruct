@@ -14,6 +14,7 @@
 //! instance and carries its state over.
 
 mod audio;
+mod presets;
 mod ui;
 
 use std::collections::HashMap;
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use km_ipc::shm::{MAX_EVENTS, MAX_FRAMES};
-use km_ipc::wire::{Edit, Notice, ParamInfo, PluginDesc};
+use km_ipc::wire::{Edit, Notice, ParamInfo, PluginDesc, Preset};
 use livi::event::LV2AtomSequence;
 use livi::lilv::{self, node::Node};
 use livi::{FeaturesBuilder, PortType};
@@ -287,6 +288,7 @@ pub struct Lv2Backend {
     ui: Result<ui::Source, String>,
     plugin: livi::Plugin,
     world: livi::World,
+    preset_world: Option<livi::World>,
 }
 
 fn text(node: Option<Node>) -> String {
@@ -540,6 +542,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         ui,
         plugin,
         world,
+        preset_world: None,
     }))
 }
 
@@ -571,6 +574,41 @@ unsafe extern "C" fn saved_port_value(
 }
 
 impl Lv2Backend {
+    fn restore(&self, state: &livi::state::State, text: &str) -> Result<(), String> {
+        let live = self
+            .live
+            .as_ref()
+            .expect("state belongs to the live instance");
+        // LV2 forbids restoring while `run()` is under way; holding the
+        // lock makes the audio thread sit these blocks out.
+        let mut audio = lock(&live.shared.audio);
+        audio
+            .instance
+            .restore_state(state)
+            .map_err(|e| e.to_string())?;
+        audio.settle(&live.shared);
+        let mut main = lock(&self.main);
+        for port in audio.instance.iter_control_inputs() {
+            main.port(port.port_index.0 as u32, port.value, false);
+        }
+        // The property values saved next to the state (see `state`); the
+        // rest are back at their defaults as far as anyone can tell.
+        let known: HashMap<&str, f64> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(VALUE_LINE)?.split_once(' '))
+            .filter_map(|(uri, value)| Some((uri, value.parse().ok()?)))
+            .collect();
+        for (param, value) in self.params.iter().zip(main.values.iter_mut()) {
+            if let Target::Property(uri, _) = &param.target {
+                let saved = uri.to_str().ok().and_then(|uri| known.get(uri));
+                *value = saved.copied().unwrap_or(param.info.default);
+            }
+        }
+        drop((main, audio));
+        self.show_ports();
+        Ok(())
+    }
+
     /// Make an instance and everything that hangs off it, in place of the
     /// current one.
     fn instantiate(&mut self, rate: f64, max_frames: u32) -> Result<(), String> {
@@ -894,40 +932,20 @@ impl Backend for Lv2Backend {
 
     fn set_state(&mut self, state: &[u8]) -> Result<(), String> {
         let text = std::str::from_utf8(state).map_err(|_| "not an LV2 state")?;
-        self.live()?;
-        let live = self.live.as_ref().expect("made above");
+        let features = self.live()?.shared.features.clone();
         let state = self
             .world
-            .state_from_string(&live.shared.features, text)
+            .state_from_string(&features, text)
             .map_err(|e| e.to_string())?;
-        // LV2 forbids restoring while `run()` is under way; holding the
-        // lock makes the audio thread sit these blocks out.
-        let mut audio = lock(&live.shared.audio);
-        audio
-            .instance
-            .restore_state(&state)
-            .map_err(|e| e.to_string())?;
-        audio.settle(&live.shared);
-        let mut main = lock(&self.main);
-        for port in audio.instance.iter_control_inputs() {
-            main.port(port.port_index.0 as u32, port.value, false);
-        }
-        // The property values saved next to the state (see `state`); the
-        // rest are back at their defaults as far as anyone can tell.
-        let known: HashMap<&str, f64> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix(VALUE_LINE)?.split_once(' '))
-            .filter_map(|(uri, value)| Some((uri, value.parse().ok()?)))
-            .collect();
-        for (param, value) in self.params.iter().zip(main.values.iter_mut()) {
-            if let Target::Property(uri, _) = &param.target {
-                let saved = uri.to_str().ok().and_then(|uri| known.get(uri));
-                *value = saved.copied().unwrap_or(param.info.default);
-            }
-        }
-        drop((main, audio));
-        self.show_ports();
-        Ok(())
+        self.restore(&state, text)
+    }
+
+    fn presets(&mut self) -> Result<Vec<Preset>, String> {
+        Ok(self.list_presets())
+    }
+
+    fn load_preset(&mut self, id: &str) -> Result<(), String> {
+        self.apply_preset(id)
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {
