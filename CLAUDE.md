@@ -54,7 +54,7 @@ Linux only.
 | `src/midi/record.rs` | `Take`: notes routed to the armed track, at `Anchor::tick_at` of their kernel timestamp; `finish` makes the clip (from the bar of the first note). The MIDI thread adds it as "Take N" when the song stops. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
-| `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. Not mounted in the window yet. |
+| `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. The window shows it as the **MIDI monitor** tab. |
 | `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
