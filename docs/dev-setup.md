@@ -144,3 +144,17 @@ controller, and panic.  They take turns, as learning listens to every port.
 ```bash
 cargo test midi_thru -- --ignored
 ```
+
+### MIDI sync, device profiles and Link
+
+These MIDI checks create ALSA software ports. The Link check starts two peers in a private loopback network. Run it after building the default features so Cargo has the dependencies locally.
+
+```bash
+cargo test -p kapellmeister --lib midi_clock_alsa_loop -- --ignored
+cargo test -p kapellmeister --lib midi_device_reaches -- --ignored
+unshare --user --map-root-user --net sh -ec '
+  ip link set lo up
+  ip route add 224.0.0.0/4 dev lo
+  cargo test --offline -p kapellmeister --lib link_peers_exchange_tempo -- --ignored
+'
+```
