@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use rtrb::Producer;
 use vst3::Steinberg::IBStream_::IStreamSeekMode_::{kIBSeekCur, kIBSeekEnd, kIBSeekSet};
@@ -113,6 +114,25 @@ impl Handler {
     pub fn to_audio(&self, id: u32, value: f64) {
         if let Some(to_audio) = lock(&self.pending).to_audio.as_mut() {
             let _ = to_audio.push((id, value));
+        }
+    }
+
+    /// Wait until the audio thread has taken every value passed to it, at
+    /// most `timeout`; whether it did.
+    pub fn wait_taken(&self, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        loop {
+            let taken = lock(&self.pending)
+                .to_audio
+                .as_ref()
+                .is_none_or(|ring| ring.slots() == ring.buffer().capacity());
+            if taken {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -317,6 +337,15 @@ mod tests {
         );
         assert_eq!(rx.pop(), Ok((7, 0.25)));
         assert!(rx.pop().is_err());
+        assert!(handler.wait_taken(Duration::ZERO));
+        handler.to_audio(9, 1.0);
+        assert!(!handler.wait_taken(Duration::from_millis(5)));
+        let taker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            rx.pop()
+        });
+        assert!(handler.wait_taken(Duration::from_secs(5)));
+        assert_eq!(taker.join().unwrap(), Ok((9, 1.0)));
         handler.forget_restart(1);
         assert_eq!(handler.take_restart(), 8);
         assert_eq!(handler.take_restart(), 0);

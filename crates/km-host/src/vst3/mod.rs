@@ -116,6 +116,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             ..PluginDesc::default()
         },
         active: false,
+        block: std::time::Duration::ZERO,
         view: None,
         from_audio: None,
         connection: None,
@@ -174,6 +175,9 @@ fn separate_controller(
 
 type Connection = (ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>);
 
+/// Longest a preset load waits for the processor to take it.
+const PRESET_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The main-thread half of a VST3 plugin.
 ///
 /// Field order is drop order: first every object of the plugin, then its
@@ -184,6 +188,8 @@ struct Vst3Backend {
     desc: PluginDesc,
     /// Between `setActive(true)` and `setActive(false)`.
     active: bool,
+    /// How long the longest block lasts while active.
+    block: std::time::Duration,
     view: Option<ComPtr<IPlugView>>,
     /// Parameter values the audio thread wants the controller to show.
     from_audio: Option<Consumer<Change>>,
@@ -278,6 +284,7 @@ impl Backend for Vst3Backend {
             )?;
             check(self.component.setActive(1), "IComponent::setActive")?;
             self.active = true;
+            self.block = std::time::Duration::from_secs_f64(f64::from(max_frames) / sample_rate);
             // Plugins without use for it answer "not implemented".
             self.processor.setProcessing(1);
             Activated {
@@ -325,6 +332,11 @@ impl Backend for Vst3Backend {
         }
         // The processor switches with its next block.
         self.handler.to_audio(param, value);
+        // A processor of its own holds its own state: wait for the block
+        // that switches it, so a state read next is the preset's.
+        if self.active && !self.single && self.handler.wait_taken(PRESET_WAIT) {
+            std::thread::sleep(self.block);
+        }
         Ok(())
     }
 
