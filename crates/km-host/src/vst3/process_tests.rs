@@ -2,6 +2,7 @@
 //! as a plugin reads them, and whole blocks against a stand-in processor.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use vst3::ComRef;
 use vst3::Steinberg::Vst::ProcessSetup;
@@ -101,6 +102,10 @@ struct Probe {
     changes: RefCell<Vec<(ParamID, i32, f64)>>,
     /// State flags, tempo, position in samples.
     context: Cell<(u32, f64, i64)>,
+    /// What the controller is shown, and how much of it had arrived while
+    /// the last block was processed.
+    mirrored: RefCell<Option<Rc<RefCell<Consumer<Change>>>>>,
+    mirrored_in_process: Cell<Option<usize>>,
 }
 
 impl Class for Probe {
@@ -174,6 +179,10 @@ impl IAudioProcessorTrait for Probe {
             let context = &*data.processContext;
             self.context
                 .set((context.state, context.tempo, context.projectTimeSamples));
+            if let Some(ring) = self.mirrored.borrow().as_ref() {
+                let arrived = ring.borrow().slots();
+                self.mirrored_in_process.set(Some(arrived));
+            }
 
             let frames = data.numSamples as usize;
             let channel = |bus: &AudioBusBuffers, index: usize| {
@@ -203,15 +212,22 @@ struct Bench {
     /// What the plugin's window would send.
     edits: Producer<Change>,
     /// What the controller would be shown.
-    mirrored: Consumer<Change>,
+    mirrored: Rc<RefCell<Consumer<Change>>>,
 }
 
 /// A processor activated for blocks of up to 64 frames, with main buses of
 /// the given widths and an unused second output bus.
 fn bench(in_channels: usize, out_channels: usize) -> Bench {
+    bench_with(in_channels, out_channels, true)
+}
+
+/// As [`bench`]; `mirror` when the controller is an object of its own.
+fn bench_with(in_channels: usize, out_channels: usize, mirror: bool) -> Bench {
     let probe = ComWrapper::new(Probe::default());
     let (edits, from_main) = rtrb::RingBuffer::new(8);
     let (to_main, mirrored) = rtrb::RingBuffer::new(8);
+    let mirrored = Rc::new(RefCell::new(mirrored));
+    probe.mirrored.replace(Some(mirrored.clone()));
     let mut midi: Box<MidiMap> = Box::new([[kNoParamId; CONTROLLERS]; 16]);
     midi[1][7] = 700;
     midi[1][kPitchBend as usize] = 800;
@@ -235,6 +251,7 @@ fn bench(in_channels: usize, out_channels: usize) -> Bench {
         midi: Some(midi),
         from_main,
         to_main,
+        mirror,
     });
     Bench {
         probe,
@@ -325,14 +342,26 @@ fn a_block_reaches_the_plugin_as_notes_changes_context_and_audio() {
     assert_eq!(b.probe.context.get(), (all, 120.0, 4800));
     assert!(left.iter().all(|&s| s == 1.5) && right.iter().all(|&s| s == 2.25));
     // The controller is shown automation and the processor's report, not
-    // its own edit again.
-    let mirrored: Vec<Change> = std::iter::from_fn(|| b.mirrored.pop().ok()).collect();
+    // its own edit again, and only once the block is done.
+    assert_eq!(b.probe.mirrored_in_process.get(), Some(0));
+    let mut ring = b.mirrored.borrow_mut();
+    let mirrored: Vec<Change> = std::iter::from_fn(|| ring.pop().ok()).collect();
+    drop(ring);
     assert_eq!(mirrored, [(42, 0.75), (43, 0.3), (99, 0.5)]);
 
     // Stopped, without tempo and signature: only what is known is valid.
     run(&mut b.processor, &[], frames(64), [0.0, 0.0]);
     let known = kProjectTimeMusicValid | kBarPositionValid;
     assert_eq!(b.probe.context.get().0, known);
+}
+
+#[test]
+fn a_controller_that_is_the_processor_is_not_told_what_it_did() {
+    let mut b = bench_with(0, 2, false);
+    let events = [event(EV_PARAM, 10, 0, 0, 43, 0.3)];
+    run(&mut b.processor, &events, frames(64), [0.0, 0.0]);
+    assert_eq!(*b.probe.changes.borrow(), [(43, 10, 0.3)]);
+    assert!(b.mirrored.borrow_mut().pop().is_err());
 }
 
 #[test]
