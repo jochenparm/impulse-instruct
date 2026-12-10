@@ -170,7 +170,7 @@ fn sound_tools() -> [ToolDef; 2] {
             "save_sound",
             "Keep the sound of a track's instrument in the library, to be found and loaded again \
              in any project. It is saved once this turn is over, with this turn's changes; \
-             what the track sounds like is added to the tags while the song plays.",
+             a short phrase is rendered from the saved patch to tag its sound.",
             json!({
                 "track": track,
                 "name": text("A short name, e.g. Rubber bass."),

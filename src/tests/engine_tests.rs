@@ -94,7 +94,7 @@ pub(super) fn delay_entry(path: PathBuf) -> Entry {
 }
 
 /// The test plugin's state: gain, then octave, as little-endian `f64`s.
-fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
+pub(super) fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
     [gain.to_le_bytes(), octave.to_le_bytes()].concat()
 }
 

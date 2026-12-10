@@ -1,7 +1,7 @@
 // ─── tests/sounds_tests.rs ────────────────────────────────────────────────────
 // The sound library: what a sound is tagged with from listening, how sounds
 // are kept and found, and the tools that save one and put one on a track.
-// No network, no engine.
+// The audition uses the in-repository test instrument through a real helper.
 
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -252,6 +252,81 @@ fn the_presets_a_plugin_ships_with_are_sounds_too() {
     );
 }
 
+#[test]
+fn sound_integrity_plugin_and_patch_names_cannot_shadow_presets() {
+    let dir = home("preset-names");
+    let library = Sounds::at(&dir);
+    let first = "clap:org.example-synth";
+    let second = "clap:org.example.synth";
+    assert_eq!(library.index(first, &shipped()), Ok(true));
+    assert_eq!(library.index(second, &shipped()), Ok(true));
+    let first_id = library
+        .list()
+        .into_iter()
+        .find(|(_, sound)| sound.plugin == first)
+        .unwrap()
+        .0;
+    let original = library.source(&first_id).unwrap();
+    let saved = library
+        .save(&sound(&first_id, "bass", &[]), b"user patch")
+        .unwrap();
+    assert_eq!(library.source(&first_id), Ok(original));
+    let listed = library.list();
+    let ids: std::collections::BTreeSet<_> = listed.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), listed.len());
+    assert_eq!(
+        library.source(&saved),
+        Ok(Source::State(b"user patch".to_vec()))
+    );
+    for (id, patch) in listed {
+        if patch.plugin == first || patch.plugin == second {
+            assert!(matches!(library.source(&id), Ok(Source::Preset(_))));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_preexisting_saved_sound_and_a_new_long_plugin_keep_their_ids() {
+    let dir = home("legacy-collision");
+    let library = Sounds::at(&dir);
+    let legacy = "clap-test-synth-preset-0";
+    // A user patch written before factory IDs were reserved.
+    let sounds = dir.join("sounds");
+    std::fs::create_dir_all(&sounds).unwrap();
+    std::fs::write(
+        sounds.join(format!("{legacy}.json")),
+        serde_json::to_vec(&sound(legacy, "bass", &[])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(sounds.join(format!("{legacy}.state")), b"old state").unwrap();
+    library.index(SYNTH, &shipped()).unwrap();
+    let explicit = format!("preset:{legacy}");
+    assert!(
+        library
+            .list()
+            .iter()
+            .any(|(id, s)| id == &explicit && s.name == "Sub One")
+    );
+    assert_eq!(
+        library.source(legacy),
+        Ok(Source::State(b"old state".to_vec()))
+    );
+    assert_eq!(
+        library.source(&explicit),
+        Ok(Source::Preset(shipped()[0].id.clone()))
+    );
+
+    let prefix = "lv2:x".repeat(90);
+    for suffix in ["first", "second"] {
+        let plugin = format!("{prefix}{suffix}");
+        assert_eq!(library.index(&plugin, &shipped()), Ok(true));
+        assert!(library.indexed(&plugin));
+        assert_eq!(library.index(&plugin, &shipped()), Ok(false));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ─── keeping and loading through the engine ───────────────────────────────────
 
 /// Two presets the test synth ships with.
@@ -302,13 +377,50 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
 }
 
 #[test]
+fn saving_a_stopped_instrument_tags_its_saved_patch() {
+    use super::engine_tests::{SINE, fixtures, sine_entry, sine_state};
+
+    let Some((_, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let dir = home("offline-tags");
+    let mut outside = engine(dir.clone(), Arc::new(Mutex::new(Vec::new())));
+    outside.state = Arc::new(|_| Ok(sine_state(0.25, 0.0)));
+    outside.ears = Arc::new(|_, _| panic!("the stopped track cannot supply the audition"));
+    let patch = Sound {
+        plugin: SINE.into(),
+        ..sound("Tone", "lead", &["personal", "Mono"])
+    };
+    let id = keep(&outside, &registry, false, TrackId(0), patch).unwrap();
+    let library = Sounds::at(&dir);
+    assert_eq!(
+        library.source(&id),
+        Ok(Source::State(sine_state(0.25, 0.0)))
+    );
+    let tags = &library.list()[0].1.tags;
+    assert!(tags.iter().any(|t| t == "personal"));
+    assert!(tags.iter().any(|t| t == "sustained"), "{tags:?}");
+    assert!(tags.iter().any(|t| t == "dark"), "{tags:?}");
+    assert_eq!(
+        tags.iter()
+            .filter(|t| t.eq_ignore_ascii_case("mono"))
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_kept_sound_holds_the_plugin_state_and_what_was_heard() {
     let dir = home("engine");
     let loaded = Arc::new(Mutex::new(Vec::new()));
     let outside = engine(dir.clone(), loaded.clone());
-    // While the song plays, the tags from listening join the given ones.
+    let registry = Registry::default();
+    // Without an offline instrument, a playing track supplies the tags.
     let id = keep(
         &outside,
+        &registry,
         true,
         TrackId(0),
         sound("Rubber", "bass", &["round", "Dark"]),
@@ -323,6 +435,7 @@ fn a_kept_sound_holds_the_plugin_state_and_what_was_heard() {
     // Stopped: nothing is heard, so only the given tags.
     let quiet = keep(
         &outside,
+        &registry,
         false,
         TrackId(0),
         sound("Quiet", "bass", &["round"]),
@@ -334,7 +447,14 @@ fn a_kept_sound_holds_the_plugin_state_and_what_was_heard() {
         ["round"]
     );
     // No plugin, no sound.
-    let why = keep(&outside, true, TrackId(7), sound("None", "bass", &[])).unwrap_err();
+    let why = keep(
+        &outside,
+        &registry,
+        true,
+        TrackId(7),
+        sound("None", "bass", &[]),
+    )
+    .unwrap_err();
     assert_eq!(why, "track 7 runs no plugin");
     assert_eq!(sounds.list().len(), 2);
 
@@ -677,4 +797,21 @@ fn a_real_plugins_preset_joins_the_library_and_loads() {
     )
     .unwrap();
     assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
+}
+
+#[test]
+fn sound_integrity_incomplete_writes_stay_out_of_the_library() {
+    let dir = home("partial-write");
+    let store = dir.join("sounds");
+    std::fs::create_dir_all(store.join("tone.state")).unwrap();
+    let library = Sounds::at(&dir);
+    let result = library.save(&sound("Tone", "lead", &[]), b"patch");
+    let listed = library.list();
+    assert!(
+        listed.iter().all(|(id, _)| library.source(id).is_ok()),
+        "save returned {result:?} but listed {listed:?}"
+    );
+    std::fs::write(store.join("orphan.state"), b"no description").unwrap();
+    assert!(library.source("orphan").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -782,9 +782,14 @@ impl Leader {
         let shared = self.conductor.shared();
         let unlisted = project.tracks.iter().find_map(|track| {
             let plugin = &track.instrument.as_ref()?.plugin;
-            let new = !self.indexed.contains(plugin) && !library.indexed(plugin);
-            let runs = new && shared.controls(track.id, plugin).is_some();
-            runs.then(|| (track.id, plugin.clone()))
+            if self.indexed.contains(plugin) || shared.controls(track.id, plugin).is_none() {
+                return None;
+            }
+            if library.indexed(plugin) {
+                self.indexed.insert(plugin.clone());
+                return None;
+            }
+            Some((track.id, plugin.clone()))
         });
         let Some((track, plugin)) = unlisted.filter(|_| self.turns < MAX_TURNS) else {
             return;
@@ -1114,12 +1119,14 @@ impl Leader {
                 Effect::Plan { .. } => {}
                 Effect::SaveSound { track, sound } => {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
+                    let registry = self.registry.clone();
                     let (track, sound) = (*track, sound.clone());
                     self.start(move || {
                         // What the turn changed reaches the plugin a moment after it lands.
                         std::thread::sleep(SETTLE);
                         let name = sound.name.clone();
-                        let kept = sounds::keep(&outside, conductor.clock().0, track, sound);
+                        let kept =
+                            sounds::keep(&outside, &registry, conductor.clock().0, track, sound);
                         Finished::Note(vec![note(match kept {
                             Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),
                             Err(why) => format!("Could not keep the sound of {track}: {why}."),
