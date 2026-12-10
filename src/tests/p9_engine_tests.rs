@@ -302,3 +302,59 @@ fn a_stuck_insert_is_the_plugin_stopped() {
     // The instrument plays on, through a new chain.
     assert!(peak(&rig.run(BAR / 128)) > 0.4);
 }
+
+#[test]
+fn a_listen_ring_keeps_the_newest_frames_and_leaves_out_what_was_overwritten() {
+    use crate::engine::listen::{ListenRing, intact};
+    use km_ipc::shm::MAX_FRAMES;
+    let ring = ListenRing::new(100);
+    assert!(ring.read(10).is_empty());
+    let block: Vec<f32> = (0..300).map(|i| i as f32).collect();
+    ring.write(&block, &block);
+    let newest = ring.read(4);
+    assert_eq!(newest, [[296.0; 2], [297.0; 2], [298.0; 2], [299.0; 2]]);
+    assert_eq!(ring.read(1_000).len(), 300, "only what it heard");
+    // Round and round: 10 s at 100 Hz plus two blocks of room.
+    for _ in 0..20 {
+        ring.write(&block, &block);
+    }
+    let last = ring.read(1_000);
+    assert_eq!(last.len(), 1_000);
+    assert_eq!(last.last(), Some(&[299.0; 2]));
+    assert_eq!(last[999 - 300], [299.0; 2], "one block back");
+    // Copying frames 50..1050 while the writer went on to 4000: up to a
+    // block past 4000, it may have overwritten the oldest of them.
+    let len = 1_000 + 2 * MAX_FRAMES as u64;
+    let safe = 4_000 + MAX_FRAMES as u64 - len;
+    assert!((50..1_050).contains(&safe));
+    assert_eq!(intact(50, 1_050, 4_000, len), safe..1_050);
+    assert_eq!(intact(50, 1_050, 1_050, len), 50..1_050);
+    assert!(intact(50, 1_050, 9_000, len).is_empty(), "all overwritten");
+}
+
+#[test]
+fn listening_keeps_the_master_as_heard_and_a_track_from_its_first_listen() {
+    use crate::engine::supervisor::ListenPoint;
+    let Some(mut rig) = Rig::start(128, 50.0, a4_on_the_second_sixteenth()) else {
+        return;
+    };
+    let half = rig.play(HALF);
+    let master = rig.supervisor.listen(ListenPoint::Master, 1.0).unwrap();
+    assert_eq!(master.sample_rate, RATE);
+    let heard: Vec<f32> = master.frames.iter().map(|[l, _]| *l).collect();
+    assert_eq!(heard, half, "the last second is the song so far");
+
+    let track = ListenPoint::Track(TRACK);
+    assert!(rig.supervisor.listen(track, 1.0).unwrap().frames.is_empty());
+    rig.sync();
+    let bar = rig.bar(1);
+    let kept = rig.supervisor.listen(track, 2.0).unwrap();
+    let left: Vec<f32> = kept.frames.iter().map(|[l, _]| *l).collect();
+    // The track before the limiter: its note a sixteenth into the bar,
+    // without the limiter's delay.
+    let note = left.len() - BAR + 240 * SAMPLES_PER_TICK;
+    assert_eq!(first_sound(&left), Some(note));
+    assert_cosine(&left, note, 0.5);
+    assert_eq!(first_sound(&bar), Some(NOTE), "the master as before");
+    assert!(rig.supervisor.listen(track, f32::NAN).is_err());
+}

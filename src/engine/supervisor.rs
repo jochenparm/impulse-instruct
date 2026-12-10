@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
 use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
 use serde::Serialize;
 
+use super::listen::ListenRing;
 use super::params::{Gestures, Parameters};
 use super::registry::{Entry, Registry};
 use super::{
@@ -36,7 +37,7 @@ use super::{
 };
 use crate::command::Command;
 use crate::conductor::Handle;
-use crate::model::{Insert, InsertId, Project, StripRef, TrackId};
+use crate::model::{BusId, Insert, InsertId, Project, StripRef, TrackId};
 
 /// A chain late for this long has its helper killed.
 pub const STUCK: Duration = Duration::from_millis(500);
@@ -92,6 +93,28 @@ pub struct StripInfo {
     /// Frames the plugin delays its sound by.
     pub latency: u32,
 }
+
+/// A point of the mix to listen to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ListenPoint {
+    /// A track after its fader and pan.
+    Track(TrackId),
+    /// A bus after its fader and pan.
+    Bus(BusId),
+    /// The master as heard: after its gain and the safety limiter.
+    Master,
+}
+
+/// What a point of the mix sounded like lately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listened {
+    pub sample_rate: u32,
+    /// Stereo, the oldest first.
+    pub frames: Vec<[f32; 2]>,
+}
+
+/// The points being kept, and their rings.
+pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
 
 /// A running plugin of a chain, for [`mix_plan`].
 pub struct RunningStage {
@@ -154,8 +177,9 @@ fn chain_plan(
 /// master's running inserts and gain.  Delay lines hold each track back to
 /// the latest track and each bus to the latest bus, and the tracks' path
 /// to the master by the buses' latency as well, so every path arrives at
-/// once.
-pub fn mix_plan(project: &Project, running: &[Running]) -> MixPlan {
+/// once.  `listening` names the strips whose sound to keep.
+pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -> MixPlan {
+    let ring = |point| listening.get(&point).cloned();
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let tracks: Vec<_> = project
         .tracks
@@ -198,6 +222,7 @@ pub fn mix_plan(project: &Project, running: &[Running]) -> MixPlan {
                 gains: t.mix.channel_gains(any_solo),
                 sends,
                 delay: Delay::new(near, near + bus_latency),
+                listen: ring(ListenPoint::Track(t.id)),
             }
         })
         .collect();
@@ -205,12 +230,14 @@ pub fn mix_plan(project: &Project, running: &[Running]) -> MixPlan {
         .into_iter()
         .map(|(b, chain, own)| {
             let late = bus_latency - own;
-            BusStrip::new(
+            let mut strip = BusStrip::new(
                 b.id,
                 chain,
                 b.mix.channel_gains(false),
                 Delay::new(late, late),
-            )
+            );
+            strip.listen = ring(ListenPoint::Bus(b.id));
+            strip
         })
         .collect();
     MixPlan {
@@ -219,6 +246,7 @@ pub fn mix_plan(project: &Project, running: &[Running]) -> MixPlan {
         master: MasterStrip {
             chain: master.map(|m| m.0),
             gain: project.master.gain,
+            listen: ring(ListenPoint::Master),
         },
         latency,
     }
@@ -246,6 +274,8 @@ enum Ask {
 pub struct Supervisor {
     asks: Sender<Ask>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
+    listening: Arc<Mutex<Listening>>,
+    sample_rate: u32,
 }
 
 impl Supervisor {
@@ -255,6 +285,25 @@ impl Supervisor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The last `seconds` of a point of the mix, off the audio thread.
+    /// The master keeps its last 10 s all the time; a track or bus from the
+    /// first time it is listened to, so that answer may be shorter.
+    pub fn listen(&self, at: ListenPoint, seconds: f32) -> Result<Listened, String> {
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return Err(format!("cannot listen for {seconds} seconds"));
+        }
+        let ring = {
+            let mut listening = self.listening.lock().unwrap_or_else(|e| e.into_inner());
+            let new = || Arc::new(ListenRing::new(self.sample_rate));
+            listening.entry(at).or_insert_with(new).clone()
+        };
+        let frames = (f64::from(seconds) * f64::from(self.sample_rate)) as usize;
+        Ok(Listened {
+            sample_rate: self.sample_rate,
+            frames: ring.read(frames),
+        })
     }
 
     /// Open or close a plugin's own window.
@@ -327,6 +376,9 @@ pub fn spawn(
 ) -> (Supervisor, JoinHandle<()>) {
     let (asks, inbox) = unbounded();
     let status = Arc::new(RwLock::new(Arc::new(Vec::new())));
+    let sample_rate = config.sample_rate;
+    let master = Arc::new(ListenRing::new(sample_rate));
+    let listening = Arc::new(Mutex::new(Listening::from([(ListenPoint::Master, master)])));
     let state = State {
         config,
         conductor,
@@ -338,12 +390,19 @@ pub fn spawn(
         shelf: VecDeque::new(),
         sent: None,
         status: status.clone(),
+        listening: listening.clone(),
     };
     let thread = std::thread::Builder::new()
         .name("supervisor".into())
         .spawn(move || state.run(inbox))
         .expect("failed to spawn the supervisor thread");
-    (Supervisor { asks, status }, thread)
+    let supervisor = Supervisor {
+        asks,
+        status,
+        listening,
+        sample_rate,
+    };
+    (supervisor, thread)
 }
 
 /// A strip's block of shared memory, which every plugin on it maps.
@@ -517,6 +576,7 @@ struct State {
     /// What the last plan the engine took was made of.
     sent: Option<u64>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
+    listening: Arc<Mutex<Listening>>,
 }
 
 impl State {
@@ -876,7 +936,17 @@ impl State {
             }
         }
         let running = self.running();
-        let made_of = plan_inputs(project, &running);
+        let listening = {
+            let mut listening = self.listening.lock().unwrap_or_else(|e| e.into_inner());
+            // Strips that are gone keep nothing.
+            listening.retain(|point, _| match *point {
+                ListenPoint::Track(track) => project.track(track).is_some(),
+                ListenPoint::Bus(bus) => project.bus(bus).is_some(),
+                ListenPoint::Master => true,
+            });
+            listening.clone()
+        };
+        let made_of = plan_inputs(project, &running, &listening);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
             return;
@@ -899,7 +969,7 @@ impl State {
         if self
             .plans
             .plans
-            .push(Box::new(mix_plan(project, &running)))
+            .push(Box::new(mix_plan(project, &running, &listening)))
             .is_ok()
         {
             self.sent = Some(made_of);
@@ -1033,8 +1103,11 @@ impl State {
 
 /// A fingerprint of everything [`mix_plan`] reads, so a plan is only built
 /// and sent when something in it would change.
-fn plan_inputs(project: &Project, running: &[Running]) -> u64 {
+fn plan_inputs(project: &Project, running: &[Running], listening: &Listening) -> u64 {
     let mut h = DefaultHasher::new();
+    for (point, ring) in listening {
+        (point, Arc::as_ptr(ring) as usize).hash(&mut h);
+    }
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
     let inserts = |list: &[Insert]| -> Vec<(InsertId, bool)> {
