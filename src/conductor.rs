@@ -503,6 +503,13 @@ impl Conductor {
                         Refusal::Invalid(format!("{insert} has no parameter {id}"))
                     })?;
                     check_value(p, *value)?;
+                    if let Some(i) = before.insert_mut(*insert) {
+                        if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
+                            i.params.insert(*id, from);
+                        } else {
+                            i.params.entry(*id).or_insert(p.value);
+                        }
+                    }
                 }
                 Command::SetParam {
                     track,
