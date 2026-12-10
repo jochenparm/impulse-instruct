@@ -20,7 +20,8 @@ use super::studio::Studio;
 use crate::clock::Timed;
 use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::{Handle, Shared};
-use crate::model::routing::{Endpoint, Msg, Route};
+use crate::model::ParamTarget;
+use crate::model::routing::{Binding, Endpoint, Kind, Match, Msg, Range, Route};
 use crate::model::{Project, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
 
@@ -195,6 +196,19 @@ pub enum MidiRequest {
     /// Silence: end every note routes and tracks hold, then all sound off,
     /// all notes off and sustain off on every channel of every port in use.
     Panic,
+    /// Bind the next controller (or pressure, or bend) to arrive to this
+    /// parameter of the track's instrument or insert; `None` stops waiting.
+    Learn(Option<(TrackId, ParamTarget)>),
+}
+
+/// A binding as the MIDI thread rides it.
+struct Riding {
+    from: End,
+    when: Match,
+    track: TrackId,
+    target: ParamTarget,
+    /// The instrument's plugin, whose parameter bank it rides.
+    plugin: Option<String>,
 }
 
 /// Taps the MIDI thread can hand the monitor before it drains them.
@@ -207,6 +221,11 @@ struct Routing {
     /// Notes for tracks' instruments, to the engine.
     live: Option<Producer<OutEvent>>,
     shared: Arc<Shared>,
+    handle: Handle,
+    /// The project's bindings, resolved, and the parameter waiting for one.
+    riding: Vec<Riding>,
+    bindings: Vec<Binding>,
+    learning: Option<(TrackId, ParamTarget)>,
     /// What is being recorded, and where the song was last heard.
     take: Option<Take>,
     take_end: f64,
@@ -229,11 +248,16 @@ struct Routing {
 }
 
 impl Routing {
-    fn new(taps: Producer<Tap>, shared: Arc<Shared>) -> Routing {
+    fn new(taps: Producer<Tap>, handle: Handle) -> Routing {
+        let shared = handle.shared().clone();
         Routing {
             taps,
             live: shared.take_live_in(),
             shared,
+            handle,
+            riding: Vec::new(),
+            bindings: Vec::new(),
+            learning: None,
             take: None,
             take_end: 0.0,
             takes: 0,
@@ -265,6 +289,7 @@ impl Routing {
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
     fn update(&mut self, client: &Client, shared: &Shared, project: &Project) {
+        let whole = project;
         let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
         let (project, tracks) = (&project.routes[..], tracks);
         let studio = shared.studio();
@@ -272,7 +297,13 @@ impl Routing {
             .studio
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &studio));
-        if !self.rescan && same_studio && self.project == project && self.tracks == tracks {
+        let rebind = self.bindings != whole.bindings;
+        if !self.rescan
+            && !rebind
+            && same_studio
+            && self.project == project
+            && self.tracks == tracks
+        {
             return;
         }
         if std::mem::take(&mut self.rescan) {
@@ -304,7 +335,47 @@ impl Routing {
             }
             keep
         });
-        let wanted = next.sources();
+        self.riding = whole
+            .bindings
+            .iter()
+            .filter_map(|b| {
+                Some(Riding {
+                    from: self.resolve(&b.from, true)?,
+                    when: b.when.clone(),
+                    track: b.track,
+                    target: b.target,
+                    plugin: whole
+                        .track(b.track)
+                        .and_then(|t| t.instrument.as_ref())
+                        .map(|i| i.plugin.clone()),
+                })
+            })
+            .collect();
+        self.bindings = whole.bindings.clone();
+        self.table = next;
+        self.subscribe(client);
+        self.studio = Some(studio);
+        self.project = project.to_vec();
+        self.tracks = tracks;
+        shared.publish_routing(RouterStatus {
+            client: Some(client.client()),
+            ports: self.ports.clone(),
+            virtual_ports: self.virtuals.keys().cloned().collect(),
+            routes: self.table.routes.clone(),
+        });
+    }
+
+    /// Take MIDI from the ports routes and bindings start at, and while
+    /// learning from every port that sends any.
+    fn subscribe(&mut self, client: &Client) {
+        let mut wanted = self.table.sources();
+        wanted.extend(self.riding.iter().filter_map(|r| match r.from {
+            End::Port(addr) => Some(addr),
+            End::Virtual(_) | End::Track(_) => None,
+        }));
+        if self.learning.is_some() {
+            wanted.extend(self.ports.iter().filter(|p| p.input).map(PortInfo::addr));
+        }
         for &source in self.subscribed.difference(&wanted) {
             // The port may be gone already, and its subscription with it.
             let _ = client.disconnect_from(source);
@@ -325,16 +396,6 @@ impl Routing {
                 ),
             }
         }
-        self.table = next;
-        self.studio = Some(studio);
-        self.project = project.to_vec();
-        self.tracks = tracks;
-        shared.publish_routing(RouterStatus {
-            client: Some(client.client()),
-            ports: self.ports.clone(),
-            virtual_ports: self.virtuals.keys().cloned().collect(),
-            routes: self.table.routes.clone(),
-        });
     }
 
     /// Send what arrived at our port `at` from `from` through the routes.
@@ -348,6 +409,7 @@ impl Routing {
                 None => return,
             }
         };
+        self.ride(&origin, msg);
         self.route(client, &origin, msg, when);
     }
 
@@ -397,12 +459,17 @@ impl Routing {
                     let when = at.unwrap_or_else(Instant::now);
                     for msg in msgs {
                         self.tap(when, Dir::In, shown, msg);
+                        self.ride(&origin, msg);
                         self.route(client, &origin, msg, when);
                     }
                 }
                 None => log::warn!("MIDI: nothing arrives from: no {from}"),
             },
             MidiRequest::Panic => self.panic(client, sounding),
+            MidiRequest::Learn(target) => {
+                self.learning = target;
+                self.subscribe(client);
+            }
         }
     }
 
@@ -437,6 +504,66 @@ impl Routing {
             }
         }
         log::info!("MIDI: panic");
+    }
+
+    /// What arrived rides the parameters bound to it; while learning, the
+    /// first controller binds.
+    fn ride(&mut self, origin: &End, msg: Msg) {
+        if let Some((track, target)) = self.learning
+            && let Some(when) = learned(&msg)
+            && let Some(from) = self.endpoint(origin)
+        {
+            self.learning = None;
+            // The next update subscribes to what the binding needs only.
+            self.rescan = true;
+            let bind = Command::Bind {
+                from,
+                when,
+                track,
+                target,
+            };
+            let tx = Transaction {
+                author: Author::User,
+                label: "Learn".into(),
+                at: At::Now,
+                cmds: vec![bind],
+            };
+            drop(self.handle.submit(tx));
+            return;
+        }
+        let Some(amount) = msg.amount() else {
+            return;
+        };
+        for r in self
+            .riding
+            .iter()
+            .filter(|r| r.from == *origin && r.when.matches(&msg))
+        {
+            let bank = match r.target.insert {
+                Some(insert) => self.shared.insert_controls(insert),
+                None => r
+                    .plugin
+                    .as_deref()
+                    .and_then(|plugin| self.shared.controls(r.track, plugin)),
+            };
+            if let Some(bank) = bank {
+                bank.ride(r.target.id, amount);
+            }
+        }
+    }
+
+    /// How a route or binding names `end`.
+    fn endpoint(&self, end: &End) -> Option<Endpoint> {
+        match end {
+            End::Port(addr) => {
+                let port = self.ports.iter().find(|p| p.addr() == *addr)?;
+                Some(Endpoint::Port {
+                    name: port.name.clone(),
+                })
+            }
+            End::Virtual(name) => Some(Endpoint::Virtual { name: name.clone() }),
+            End::Track(_) => None,
+        }
     }
 
     /// Send `msg`, arrived from `origin` at `when`, through its routes;
@@ -544,6 +671,30 @@ impl Routing {
     }
 }
 
+/// The binding a controller, pressure or bend makes while learning: its
+/// channel, its kind and (for a controller) its number.
+fn learned(msg: &Msg) -> Option<Match> {
+    let channel = msg.channel()?;
+    let (kind, controllers) = match *msg {
+        Msg::Control { controller, .. } => (
+            Kind::Control,
+            Some(Range {
+                lo: controller,
+                hi: controller,
+            }),
+        ),
+        Msg::ChannelPressure { .. } => (Kind::ChannelPressure, None),
+        Msg::PitchBend { .. } => (Kind::PitchBend, None),
+        _ => return None,
+    };
+    Some(Match {
+        channels: Some(vec![channel]),
+        kinds: Some(vec![kind]),
+        controllers,
+        ..Match::default()
+    })
+}
+
 /// Drain the MIDI thread's taps into the monitor until the thread ends.
 fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
     let drain = move || {
@@ -604,7 +755,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let inbox = shared.take_midi_inbox();
             let (taps, drained) = rtrb::RingBuffer::new(TAPS);
             spawn_monitor(drained, shared.clone());
-            let mut routing = Routing::new(taps, shared.clone());
+            let mut routing = Routing::new(taps, handle.clone());
             let mut output = Output {
                 out,
                 origin,

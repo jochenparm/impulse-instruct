@@ -161,6 +161,29 @@ async fn post_panic(State(handle): State<Handle>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct LearnBody {
+    track: Option<crate::model::TrackId>,
+    target: Option<crate::model::ParamTarget>,
+}
+
+/// Bind the next controller to arrive to a parameter (`{"track", "target":
+/// {"insert", "id"}}`), or stop waiting for one (`{}`).
+async fn post_learn(State(handle): State<Handle>, Json(body): Json<LearnBody>) -> Response {
+    let target = match (body.track, body.target) {
+        (Some(track), Some(target)) => Some((track, target)),
+        (None, None) => None,
+        _ => {
+            let why = "name both a track and a target, or neither to stop learning";
+            return refused(StatusCode::BAD_REQUEST, why);
+        }
+    };
+    match handle.shared().midi(MidiRequest::Learn(target)) {
+        Ok(()) => Json(json!({ "learning": target.is_some() })).into_response(),
+        Err(why) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
+    }
+}
+
 /// The MIDI routes, for the guarded router.
 pub fn routes() -> Router<Handle> {
     Router::new()
@@ -171,4 +194,5 @@ pub fn routes() -> Router<Handle> {
         .route("/api/midi/capture", axum::routing::post(post_capture))
         .route("/api/midi/inject", axum::routing::post(post_inject))
         .route("/api/midi/panic", axum::routing::post(post_panic))
+        .route("/api/midi/learn", axum::routing::post(post_learn))
 }
