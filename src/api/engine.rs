@@ -1,10 +1,10 @@
 //! The plugin engine over HTTP: the plugins this machine has, the state of
 //! each plugin the project runs (a track's instrument or an insert), its
-//! window and its parameters, and the audio devices.
+//! window and its parameters, the audio devices, and bouncing.
 
 use std::path::PathBuf;
 
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router, routing::get, routing::post};
@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::conductor::Handle;
+use crate::engine::bounce::{self, Bouncer, Order, Studio};
 use crate::engine::device::{self, AudioInfo};
 use crate::engine::registry::{self, Registry};
-use crate::engine::supervisor::{SlotKey, StripInfo, Supervisor};
-use crate::model::{InsertId, TrackId};
+use crate::engine::supervisor::{ListenPoint, SlotKey, StripInfo, Supervisor};
+use crate::model::{BusId, InsertId, TrackId};
 
 /// What the engine routes reach.  The default has no plugins and no sound.
 #[derive(Clone, Default)]
@@ -27,6 +28,7 @@ pub struct EngineApi {
     /// For rescans.
     pub helper: PathBuf,
     pub data_dir: PathBuf,
+    pub bouncer: Bouncer,
 }
 
 fn refused(status: StatusCode, message: impl Into<String>) -> Response {
@@ -186,6 +188,76 @@ async fn get_devices() -> Response {
     }
 }
 
+/// A stem: a track or a bus.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StemBody {
+    track: Option<TrackId>,
+    bus: Option<BusId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BounceBody {
+    name: Option<String>,
+    #[serde(default)]
+    from: u64,
+    to: Option<u64>,
+    tail: Option<f32>,
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    stems: Vec<StemBody>,
+}
+
+/// Start bouncing the project as it is now into a new folder in the
+/// exports; `GET` follows it.
+async fn post_bounce(
+    State(handle): State<Handle>,
+    Extension(engine): Extension<EngineApi>,
+    Json(body): Json<BounceBody>,
+) -> Response {
+    let mut stems = Vec::new();
+    for stem in &body.stems {
+        stems.push(match (stem.track, stem.bus) {
+            (Some(track), None) => ListenPoint::Track(track),
+            (None, Some(bus)) => ListenPoint::Bus(bus),
+            _ => return refused(StatusCode::BAD_REQUEST, "a stem is a track or a bus"),
+        });
+    }
+    if matches!(engine.bouncer.status(), bounce::Status::Running { .. }) {
+        return refused(StatusCode::CONFLICT, "a bounce is running");
+    }
+    let order = Order {
+        name: body.name.unwrap_or_else(|| "bounce".into()),
+        from: body.from,
+        to: body.to,
+        tail: body.tail.unwrap_or(bounce::TAIL),
+        sample_rate: body
+            .sample_rate
+            .or(engine.audio.as_ref().map(|a| a.sample_rate))
+            .unwrap_or(48_000),
+        stems,
+    };
+    let studio = Studio {
+        helper: engine.helper.clone(),
+        registry: engine.registry.clone(),
+        exports: engine.data_dir.join("exports"),
+        live: engine.supervisor.clone(),
+    };
+    let session = handle.view().session.clone();
+    match engine.bouncer.start(session, order, studio) {
+        Ok(folder) => {
+            let started = json!({ "state": "running", "folder": folder, "progress": 0.0 });
+            (StatusCode::ACCEPTED, Json(started)).into_response()
+        }
+        Err(e) => refused(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_bounce(Extension(engine): Extension<EngineApi>) -> Response {
+    Json(engine.bouncer.status()).into_response()
+}
+
 /// The engine routes, for the guarded router.
 pub fn routes(engine: EngineApi) -> Router<Handle> {
     Router::new()
@@ -196,5 +268,6 @@ pub fn routes(engine: EngineApi) -> Router<Handle> {
         .route("/api/engine/reload", post(post_reload))
         .route("/api/engine/params", get(get_params))
         .route("/api/audio/devices", get(get_devices))
+        .route("/api/bounce", get(get_bounce).post(post_bounce))
         .layer(Extension(engine))
 }
