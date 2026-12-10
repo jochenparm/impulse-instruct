@@ -475,7 +475,7 @@ fn the_mix_plan_follows_the_project_track_order() {
         running(on_track(7), &instrument),
         running(on_track(2), &instrument),
     ];
-    let plan = supervisor::mix_plan(&project, &chains);
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
     let order: Vec<TrackId> = plan.strips.iter().map(|s| s.track).collect();
     assert_eq!(order, [TrackId(2), TrackId(0)]);
     assert!(
@@ -487,7 +487,7 @@ fn the_mix_plan_follows_the_project_track_order() {
     bass.solo = true;
     bass.gain = 0.5;
     bass.pan = 1.0;
-    let plan = supervisor::mix_plan(&project, &chains);
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
     assert_eq!(plan.strips[0].gains, [0.0, 0.5]);
     assert_eq!(plan.strips[1].gains, [0.0; 2]);
 }
@@ -534,7 +534,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
         ),
         running(StripRef::Master, &[(Some(InsertId(30)), 7)]),
     ];
-    let plan = supervisor::mix_plan(&project, &chains);
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default());
     let delays: Vec<(usize, usize)> = plan
         .strips
         .iter()

@@ -13,6 +13,7 @@
 //! supervisor kills a helper that stays late.
 
 pub mod device;
+pub mod listen;
 pub mod mix;
 pub mod params;
 pub mod registry;
@@ -100,6 +101,8 @@ pub struct Engine {
     near: [Vec<f32>; 2],
     far: [Vec<f32>; 2],
     master: [Vec<f32>; 2],
+    /// The master after the limiter, for listening.
+    heard: [Vec<f32>; 2],
     limiter: StereoLimiter,
     /// Share of a block's period the chains get.
     deadline: f64,
@@ -130,6 +133,7 @@ impl Engine {
             near: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             far: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             master: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+            heard: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             limiter: StereoLimiter::new(SAFETY, sample_rate as f32),
             deadline: DEADLINE,
             cycle: 0,
@@ -207,16 +211,21 @@ impl Engine {
             let at = heard + Duration::from_secs_f64(done as f64 / self.sample_rate);
             self.run_block(frames, at);
             let [left, right] = &self.master;
+            let [heard_l, heard_r] = &mut self.heard;
             for (i, frame) in out[done * channels..(done + frames) * channels]
                 .chunks_exact_mut(channels)
                 .enumerate()
             {
                 let (l, r) = self.limiter.process((left[i], right[i]));
+                (heard_l[i], heard_r[i]) = (l, r);
                 frame[0] = l;
                 if channels > 1 {
                     frame[1] = r;
                     frame[2..].fill(0.0);
                 }
+            }
+            if let Some(ring) = &self.plan.master.listen {
+                ring.write(&heard_l[..frames], &heard_r[..frames]);
             }
             done += frames;
         }
@@ -324,6 +333,9 @@ impl Engine {
                     None => post[c][..frames].fill(0.0),
                 }
             }
+            if let Some(ring) = &strip.listen {
+                ring.write(&post[0][..frames], &post[1][..frames]);
+            }
             let [near_l, near_r] = near;
             let [far_l, far_r] = far;
             strip.delay.run(
@@ -366,6 +378,9 @@ impl Engine {
                 for (p, s) in post[c][..frames].iter_mut().zip(source) {
                     *p = s * bus.gains[c];
                 }
+            }
+            if let Some(ring) = &bus.listen {
+                ring.write(&post[0][..frames], &post[1][..frames]);
             }
             let [near_l, near_r] = near;
             let [far_l, far_r] = far;
