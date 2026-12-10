@@ -381,3 +381,86 @@ fn rules_shown_for_editing_leave_out_what_they_do_not_test_and_read_back() {
     let back: Vec<Rule> = serde_json::from_str(&text).unwrap();
     assert_eq!(back, rules);
 }
+
+#[test]
+fn bindings_are_checked_and_kept_from_agents() {
+    use crate::command::{At, Author, Command, Created, Session, Transaction, apply_tx};
+    use crate::model::routing::{BindingId, Endpoint};
+    use crate::model::{InsertId, ParamTarget, TrackId};
+    let run = |session: Session, author: Author, cmd: Command| {
+        let tx = Transaction {
+            author,
+            label: "test".into(),
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        apply_tx(session, &tx, 0)
+    };
+    let add = Command::AddTrack {
+        name: "Lead".into(),
+        role: None,
+    };
+    let session = run(Session::default(), Author::User, add).unwrap().session;
+    let knob = Match {
+        channels: Some(vec![1]),
+        kinds: Some(vec![Kind::Control]),
+        controllers: Some(Range { lo: 74, hi: 74 }),
+        ..Match::default()
+    };
+    let bind = |target| Command::Bind {
+        from: port("Knobs"),
+        when: knob.clone(),
+        track: TrackId(0),
+        target,
+    };
+    let cutoff = ParamTarget {
+        insert: None,
+        id: 7,
+    };
+    let done = run(session.clone(), Author::Api, bind(cutoff)).unwrap();
+    assert_eq!(done.created, [Created::Binding(BindingId(1))]);
+    let refused = |author, cmd| run(session.clone(), author, cmd).unwrap_err().to_string();
+    let why = refused(Author::Agent("Bass".into()), bind(cutoff));
+    assert!(why.contains("may not change MIDI routes"), "{why}");
+    let elsewhere = ParamTarget {
+        insert: Some(InsertId(9)),
+        id: 1,
+    };
+    assert!(refused(Author::User, bind(elsewhere)).contains("insert 9 is not on track 0"));
+    let from_track = Command::Bind {
+        from: Endpoint::Track { track: TrackId(0) },
+        when: knob.clone(),
+        track: TrackId(0),
+        target: cutoff,
+    };
+    assert!(refused(Author::User, from_track).contains("from a port"));
+    let gone = Command::Unbind {
+        binding: BindingId(1),
+    };
+    let session = run(done.session, Author::User, gone).unwrap().session;
+    assert!(session.project.bindings.is_empty());
+}
+
+#[test]
+fn a_controller_rides_its_parameter_over_its_range_and_on_its_steps() {
+    use crate::engine::params::Parameters;
+    use km_ipc::wire::ParamInfo;
+    let param = |id, steps| ParamInfo {
+        id,
+        min: -2.0,
+        max: 2.0,
+        steps,
+        ..ParamInfo::default()
+    };
+    let bank = Parameters::new("clap:test".into(), vec![param(1, 0), param(2, 4)]);
+    let rode = |id, amount| {
+        assert!(bank.ride(id, amount));
+        bank.current(id).unwrap()
+    };
+    assert_eq!(rode(1, 0), -2.0);
+    assert_eq!(rode(1, 127), 2.0);
+    assert!((rode(1, 64) - 2.0 / 127.0).abs() < 1e-9);
+    assert_eq!(rode(2, 64), 0.0, "the middle step");
+    assert_eq!(rode(2, 100), 1.0);
+    assert!(!bank.ride(3, 64), "no such parameter");
+}

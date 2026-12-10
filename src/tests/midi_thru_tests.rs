@@ -13,6 +13,14 @@ use crate::conductor::Shared;
 use crate::midi::studio;
 use crate::model::routing::{Action, Endpoint, Match, Route, RouteId, Rule};
 
+/// These tests run one at a time: learning listens to every port, so
+/// another test's MIDI would reach it.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rule(action: Action) -> Vec<Rule> {
     vec![Rule {
         when: Match::default(),
@@ -76,6 +84,7 @@ fn send_note(seq: &Seq, from: i32, to: Option<Addr>, key: u8, velocity: u8) {
 #[test]
 #[ignore = "needs the ALSA sequencer"]
 fn midi_thru_runs_routes_with_the_song_stopped_and_follows_new_ports() {
+    let _alone = alone();
     let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let shared = handle.shared().clone();
     let port = |name: &str| Endpoint::Port { name: name.into() };
@@ -188,6 +197,7 @@ fn arrivals(seq: &Seq, wait: Duration) -> Vec<(u8, u8, u8)> {
 #[test]
 #[ignore = "needs the ALSA sequencer"]
 fn midi_thru_injects_into_routes_and_panic_ends_what_they_hold() {
+    let _alone = alone();
     use crate::midi::io::MidiRequest;
     use crate::model::routing::Msg;
     let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
@@ -259,6 +269,7 @@ fn midi_thru_injects_into_routes_and_panic_ends_what_they_hold() {
 #[test]
 #[ignore = "needs the ALSA sequencer"]
 fn midi_thru_plays_a_port_into_a_track() {
+    let _alone = alone();
     use crate::midi::monitor::{Dir, TRACK_CLIENT};
     use crate::model::TrackId;
     use crate::sequencer::render::EventKind;
@@ -326,6 +337,7 @@ fn midi_thru_plays_a_port_into_a_track() {
 #[test]
 #[ignore = "needs the ALSA sequencer"]
 fn midi_thru_records_notes_on_the_ticks_they_were_played() {
+    let _alone = alone();
     use crate::conductor::Anchor;
     use crate::midi::io::MidiRequest;
     use crate::model::TrackId;
@@ -419,4 +431,105 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         .collect();
     assert_eq!(notes, [(960, 480, 60, 100), (1_920, 240, 64, 100)]);
     assert_eq!(clip.len, 3_840, "one bar");
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_thru_learns_a_controller_and_rides_its_parameter() {
+    let _alone = alone();
+    use std::sync::Arc;
+
+    use alsa::seq::EvCtrl;
+    use km_ipc::wire::ParamInfo;
+
+    use crate::engine::params::Parameters;
+    use crate::midi::io::MidiRequest;
+    use crate::model::{ParamTarget, TrackId};
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let shared = handle.shared().clone();
+    let setup = Transaction {
+        author: Author::User,
+        label: "learn".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:test".into()),
+            },
+        ],
+    };
+    handle
+        .submit(setup)
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let cutoff = ParamInfo {
+        id: 7,
+        min: 0.0,
+        max: 10.0,
+        ..ParamInfo::default()
+    };
+    let bank = Arc::new(Parameters::new("clap:test".into(), vec![cutoff]));
+    shared.publish_controls([(TrackId(0), bank.clone())].into_iter());
+    let seq = Seq::open(None, None, false).expect("ALSA sequencer");
+    seq.set_client_name(c"km learn test").unwrap();
+    let kind = PortType::MIDI_GENERIC | PortType::APPLICATION;
+    let knobs = seq
+        .create_simple_port(c"knobs", PortCap::READ | PortCap::SUBS_READ, kind)
+        .unwrap();
+    let (_events, from_clock) = rtrb::RingBuffer::new(16);
+    crate::midi::io::spawn(from_clock, handle.clone());
+    wait_for(&shared, "the MIDI thread", |s| {
+        s.client.is_some() && s.ports.iter().any(|p| p.name == "km learn test:knobs")
+    });
+    let turn = |value: i32| {
+        let ctrl = EvCtrl {
+            channel: 1,
+            param: 74,
+            value,
+        };
+        let mut ev = Event::new(EventType::Controller, &ctrl);
+        ev.set_source(knobs);
+        ev.set_subs();
+        ev.set_direct();
+        seq.event_output_direct(&mut ev).unwrap();
+    };
+
+    let target = ParamTarget {
+        insert: None,
+        id: 7,
+    };
+    shared
+        .midi(MidiRequest::Learn(Some((TrackId(0), target))))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    turn(64);
+    let until = Instant::now() + Duration::from_secs(2);
+    while handle.view().session.project.bindings.is_empty() {
+        assert!(Instant::now() < until, "nothing learned");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let binding = handle.view().session.project.bindings[0].clone();
+    assert_eq!(
+        binding.from,
+        Endpoint::Port {
+            name: "km learn test:knobs".into()
+        }
+    );
+    assert_eq!(binding.when.channels, Some(vec![1]));
+    assert_eq!(binding.target, target);
+
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        turn(127);
+        if bank.current(7) == Some(10.0) {
+            break;
+        }
+        assert!(Instant::now() < until, "the knob rides nothing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -576,3 +576,56 @@ impl Route {
         Ok(())
     }
 }
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(transparent)]
+pub struct BindingId(pub u32);
+
+impl std::fmt::Display for BindingId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "binding {}", self.0)
+    }
+}
+
+/// A controller that rides a plugin parameter: what `when` matches from
+/// `from` sets parameter `target` of `track`'s instrument or insert, its
+/// 0..=127 amount spread over the parameter's range.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Binding {
+    pub id: BindingId,
+    pub from: Endpoint,
+    pub when: Match,
+    pub track: crate::model::TrackId,
+    pub target: crate::model::ParamTarget,
+}
+
+impl Binding {
+    pub fn check(&self) -> Result<(), String> {
+        match &self.from {
+            Endpoint::Track { .. } => {
+                return Err("a binding takes its controller from a port".into());
+            }
+            Endpoint::Port { name } | Endpoint::Virtual { name } => {
+                if name.trim().is_empty() || name.len() > MAX_NAME {
+                    return Err(format!(
+                        "an endpoint needs a name of 1 to {MAX_NAME} bytes, not \"{name}\""
+                    ));
+                }
+            }
+        }
+        self.when.check()
+    }
+}

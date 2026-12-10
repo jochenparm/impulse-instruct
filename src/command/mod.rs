@@ -14,7 +14,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::model::routing::{Endpoint, RouteId, Rule};
+use crate::model::routing::{BindingId, Endpoint, Match, RouteId, Rule};
 use crate::model::{
     Active, AutoPoint, BusId, Clip, ClipId, Cond, InsertId, Instrument, LockTarget, LoopRegion,
     MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId, Song,
@@ -205,6 +205,19 @@ pub enum Command {
         rules: Option<Vec<Rule>>,
         enabled: Option<bool>,
     },
+    /// Let what `when` matches from `from` (a controller, say) ride a
+    /// parameter of the track's instrument (`target.insert` none) or of
+    /// one of its inserts, its amount 0..=127 spread over the parameter's
+    /// range.  Riding does not change the project.
+    Bind {
+        from: Endpoint,
+        when: Match,
+        track: TrackId,
+        target: ParamTarget,
+    },
+    Unbind {
+        binding: BindingId,
+    },
     /// Send the track's notes to an ALSA sequencer port ("client:port") as
     /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
     SetMidiOut {
@@ -376,6 +389,7 @@ pub enum Created {
     Insert(InsertId),
     Bus(BusId),
     Route(RouteId),
+    Binding(BindingId),
 }
 
 /// Why a command was not applied.  Readable: agents get it back as text.
@@ -1093,7 +1107,11 @@ pub fn apply(
         | Command::SetAutomation { .. } => {
             (project, created) = mixer::apply(project, cmd, author)?;
         }
-        Command::AddRoute { .. } | Command::RemoveRoute { .. } | Command::SetRoute { .. } => {
+        Command::AddRoute { .. }
+        | Command::RemoveRoute { .. }
+        | Command::SetRoute { .. }
+        | Command::Bind { .. }
+        | Command::Unbind { .. } => {
             (project, created) = routing::apply(project, cmd, author)?;
         }
     }

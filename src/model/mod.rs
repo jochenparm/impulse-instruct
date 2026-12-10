@@ -311,6 +311,9 @@ pub struct Project {
     /// of a project.
     #[serde(default)]
     pub routes: Vec<routing::Route>,
+    /// Controllers bound to plugin parameters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<routing::Binding>,
     /// The id the next track, clip, scene, insert, bus or route gets.
     pub next_id: u32,
     /// Bumped once by every change.

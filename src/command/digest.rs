@@ -210,6 +210,19 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 (None, None) => format!("left {which} as it was"),
             }
         }
+        Command::Bind {
+            from,
+            track,
+            target,
+            ..
+        } => {
+            let of = match target.insert {
+                Some(insert) => insert_name(insert),
+                None => format!("the instrument of {}", track_name(*track)),
+            };
+            format!("bound {from} to parameter {} of {of}", target.id)
+        }
+        Command::Unbind { binding } => format!("removed {binding}"),
         Command::SetMidiOut { track, port, .. } => match port {
             Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),
             None => format!("stopped the MIDI output of {}", track_name(*track)),
