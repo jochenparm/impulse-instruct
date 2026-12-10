@@ -11,6 +11,7 @@ use tower::ServiceExt;
 use super::projects_tests::{add_track, conductor, home};
 use crate::api::guard::Guard;
 use crate::api::{EngineApi, build_router};
+use crate::command::Author;
 use crate::conductor::Handle;
 use crate::projects::{Handle as Projects, UNSAVED};
 
@@ -134,4 +135,55 @@ async fn without_a_projects_folder_the_routes_say_so() {
     let (status, body) = send(&app, "GET", "/api/projects", None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body["error"].as_str().unwrap().contains("not available"));
+}
+
+#[test]
+fn a_save_asked_for_one_project_does_not_save_another_opened_meanwhile() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    // One blocking thread, held, so the save waits until B is open.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let conductor = conductor();
+        let data = home("save-scope");
+        let projects = Projects::start(conductor.clone(), data.clone());
+        add_track(&conductor, "B track");
+        projects.save_as("B", false).unwrap();
+        projects.new_project(false, Author::User).unwrap();
+        add_track(&conductor, "A track");
+        projects.save_as("A", false).unwrap();
+        let engine = EngineApi {
+            projects: Some(projects.clone()),
+            ..Default::default()
+        };
+        let guard = Guard::for_host("127.0.0.1".parse().unwrap(), None).unwrap();
+        let app = build_router(guard, conductor.clone(), engine);
+        let (ready, entered) = std::sync::mpsc::channel();
+        let (release, held_until) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || {
+            ready.send(()).unwrap();
+            held_until.recv().unwrap();
+        });
+        entered.recv().unwrap();
+        let copy = Some(json!({ "name": "A copy" }));
+        let mut save = Box::pin(send(&app, "POST", "/api/projects/save", copy));
+        poll_fn(|cx| {
+            assert!(save.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        projects.open("B", false, Author::User).unwrap();
+        release.send(()).unwrap();
+        held.await.unwrap();
+        let (status, refused) = save.await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"], crate::conductor::REPLACED);
+        assert!(!data.join("projects/A copy.kmproj").exists());
+        assert_eq!(projects.status().name.as_deref(), Some("B"));
+    });
 }
