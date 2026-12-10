@@ -3,14 +3,17 @@
 //! [`compile_playback`] turns the project and what is playing into a
 //! [`PlaybackSnapshot`] off the audio thread.  [`render_block`] runs on it:
 //! for one block of audio it emits the note events of every playing track
-//! with their sample offsets.  It is allocation-free and depends only on its
+//! with their sample offsets, and the values of the parameters its clip
+//! automates.  It is allocation-free and depends only on its
 //! arguments: probability, ratchet and condition are worked out per note
 //! from the pass it is on, and note-offs come from a table of sounding notes,
 //! so no edit can leave a note hanging.
 
 use std::sync::Arc;
 
-use crate::model::{ClipId, Note, PPQ, Performance, Project, SIXTEENTH, Tempo, TrackId};
+use crate::model::{
+    Automation, ClipId, InsertId, Note, PPQ, Performance, Project, SIXTEENTH, Tempo, TrackId,
+};
 use crate::sequencer::prob_hit;
 
 /// Notes that can sound at once across all tracks; more are not started.
@@ -28,6 +31,7 @@ pub struct TrackPlay {
     /// Length of a linear placement. A live or scene clip keeps playing until replaced.
     pub duration: Option<u32>,
     pub notes: Arc<Vec<Note>>,
+    pub automation: Arc<Vec<Automation>>,
 }
 
 /// Everything the renderer reads; replaced whole, never edited in place.
@@ -74,6 +78,7 @@ pub fn compile_playback(
                 launch: active.launch,
                 duration: None,
                 notes: clip.notes.clone(),
+                automation: Arc::new(clip.automation.clone()),
             })
         })
         .collect();
@@ -91,14 +96,26 @@ pub fn compile_playback(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EventKind {
-    NoteOn { pitch: u8, vel: u8 },
-    NoteOff { pitch: u8 },
+    NoteOn {
+        pitch: u8,
+        vel: u8,
+    },
+    NoteOff {
+        pitch: u8,
+    },
+    /// An automated parameter of the track's instrument (`insert` none) or
+    /// of one of its inserts, in plugin units.
+    Param {
+        insert: Option<InsertId>,
+        id: u32,
+        value: f64,
+    },
 }
 
-/// A note event at a sample offset within the block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A note or parameter event at a sample offset within the block.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutEvent {
     pub frame: u32,
     pub track: TrackId,
@@ -406,6 +423,56 @@ fn end_notes(span: &Span, state: &mut RenderState, out: &mut Events) {
     }
 }
 
+/// Emit the automation of `track`, launched at `launch`, in the span: each
+/// parameter's value where the span starts and at each of its points inside
+/// the span, one value per frame (the latest), as the sort that follows
+/// does not keep their order.
+fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
+    let (len, launch) = (f64::from(track.len), launch as f64);
+    let from = span.from.max(launch);
+    if track.automation.is_empty() || from >= span.to {
+        return;
+    }
+    let first = ((from - launch) / len).floor() as u64;
+    let last = ((span.to - launch) / len).ceil() as u64;
+    for lane in track.automation.iter() {
+        let at = |(frame, value)| OutEvent {
+            frame,
+            track: track.track,
+            kind: EventKind::Param {
+                insert: lane.target.insert,
+                id: lane.target.id,
+                value,
+            },
+        };
+        let local = (from - launch).rem_euclid(len);
+        let start = lane.value_at(local).map(|v| (span.frame_of(from), v));
+        let points = (first..last).flat_map(|pass| {
+            let pass_start = launch + pass as f64 * len;
+            lane.points
+                .iter()
+                .map(move |p| (pass_start + f64::from(p.tick), p.value))
+        });
+        let inside = points
+            .filter(|&(tick, _)| tick > from && tick < span.to)
+            .map(|(tick, value)| (span.frame_of(tick), value));
+        let mut pending: Option<(u32, f64)> = None;
+        for (frame, value) in start.into_iter().chain(inside) {
+            match &mut pending {
+                Some((f, v)) if *f == frame => *v = value,
+                _ => {
+                    if let Some(done) = pending.replace((frame, value)) {
+                        out.push(at(done));
+                    }
+                }
+            }
+        }
+        if let Some(done) = pending {
+            out.push(at(done));
+        }
+    }
+}
+
 fn render_span(
     snap: &PlaybackSnapshot,
     span: &Span,
@@ -415,6 +482,7 @@ fn render_span(
     let swing = snap.tempo.swing;
     let Some(song) = &snap.song else {
         for track in &snap.tracks {
+            automate(track, track.launch, span, out);
             start_notes(track, track.launch, swing, span, state, out);
         }
         end_notes(span, state, out);
@@ -460,11 +528,13 @@ fn render_span(
                 .and_then(|lane| song.active(lane, tick))
                 .is_none()
             {
+                automate(t, t.launch, &piece, out);
                 start_notes(t, t.launch, swing, &piece, state, out);
             }
         }
         for lane in song.lanes.values() {
             if let Some((t, launch)) = song.active(lane, tick) {
+                automate(t, launch, &piece, out);
                 start_notes(t, launch, swing, &piece, state, out);
             }
         }
@@ -551,9 +621,12 @@ pub fn render_block(
     if state.playing {
         state.sample = block_end;
     }
+    // At one frame notes end first, then parameters change, then notes
+    // start (with the new values).
     let rank = |e: &OutEvent| match e.kind {
         EventKind::NoteOff { .. } => 0,
-        EventKind::NoteOn { .. } => 1,
+        EventKind::Param { .. } => 1,
+        EventKind::NoteOn { .. } => 2,
     };
     out.list
         .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
@@ -563,5 +636,6 @@ pub fn render_block(
 fn pitch_of(e: &OutEvent) -> u8 {
     match e.kind {
         EventKind::NoteOn { pitch, .. } | EventKind::NoteOff { pitch } => pitch,
+        EventKind::Param { .. } => 0,
     }
 }
