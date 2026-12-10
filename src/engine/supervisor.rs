@@ -586,6 +586,7 @@ pub fn spawn_seeded(
     let before_load = Arc::new(Mutex::new(None));
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let state = State {
+        catalog: registry.list(),
         epoch: epoch.clone(),
         before_load: before_load.clone(),
         config,
@@ -657,6 +658,8 @@ struct Slot {
     parameters: Arc<Parameters>,
     applied: BTreeMap<u32, f64>,
     gestures: Gestures,
+    /// It failed because the plugin scan does not know its plugin (yet).
+    unknown: bool,
 }
 
 impl Slot {
@@ -677,6 +680,7 @@ impl Slot {
             parameters: Arc::default(),
             applied: BTreeMap::new(),
             gestures: Gestures::default(),
+            unknown: false,
         }
     }
 
@@ -815,6 +819,8 @@ pub(super) fn wanted<'p>(
 }
 
 struct State {
+    /// The plugin catalog as the supervisor last looked at it.
+    catalog: Arc<Vec<Entry>>,
     /// The epoch of the project opened last, for the handles.
     epoch: Arc<std::sync::atomic::AtomicU64>,
     /// What to call before a plugin starts.
@@ -850,12 +856,37 @@ impl State {
             let view = self.conductor.view();
             let project = &view.session.project;
             self.sync(&view, &self.feeds());
+            self.discovered(&view);
             self.watch();
             // Read again: an opening retires the feeds.
             self.send_plan(project, &self.feeds());
             self.publish();
             while self.plans.retired.pop().is_ok() {}
             self.leaving.retain(|(since, _)| since.elapsed() < GRACE);
+        }
+    }
+
+    /// Start the plugins that failed because this machine did not know
+    /// them, once the plugin scan has found them (a project opened at start
+    /// names plugins before the first scan is done).
+    fn discovered(&mut self, view: &View) {
+        let catalog = self.registry.list();
+        if Arc::ptr_eq(&catalog, &self.catalog) {
+            return;
+        }
+        self.catalog = catalog;
+        let found: Vec<SlotKey> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.unknown && self.registry.get(&slot.plugin).is_some())
+            .map(|(key, _)| *key)
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        self.checkpoint(&view.session);
+        for key in found {
+            self.launch(key);
         }
     }
 
@@ -1123,7 +1154,10 @@ impl State {
         let fd = self.chains[&strip].fd.as_fd();
         let result = match self.registry.get(&slot.plugin) {
             Some(entry) => start_helper(&self.config, &entry, slot.saved.as_deref(), stage, fd),
-            None => Err(format!("no plugin {} on this machine", slot.plugin)),
+            None => {
+                slot.unknown = true;
+                Err(format!("no plugin {} on this machine", slot.plugin))
+            }
         };
         match result {
             Ok((helper, realtime, latency)) => {
@@ -1138,6 +1172,7 @@ impl State {
                 );
                 slot.state = SlotState::Running;
                 slot.message = None;
+                slot.unknown = false;
                 slot.helper = Some(helper);
                 slot.stage = Some(stage);
                 slot.latency = latency;

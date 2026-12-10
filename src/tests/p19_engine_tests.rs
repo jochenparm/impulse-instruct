@@ -462,3 +462,32 @@ fn sound_fed_to_a_track_stops_when_another_project_opens() {
     assert_eq!(late.err().as_deref(), Some(crate::conductor::REPLACED));
     assert!(rig.supervisor.pcm_input_in(Some(rev), TrackId(7)).is_ok());
 }
+
+#[test]
+fn a_plugin_the_scan_finds_later_starts_with_its_saved_state() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let instrument = SlotKey::Instrument { track: TRACK };
+    let session = rig.handle.view().session.clone();
+    let known = rig.registry.list();
+    // A project opened before the scan has found its instrument.
+    let without: Vec<_> = known.iter().filter(|e| e.key != SINE).cloned().collect();
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: None,
+    }]);
+    rig.wait_for("the sine to go", |s| s.is_empty());
+    rig.registry.set(without);
+    let saved = vec![(instrument, SINE.to_string(), sine_state(0.25, 0.0))];
+    let rev = rig.open(session, saved.clone());
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
+    assert_eq!(rig.supervisor.status()[0].state, SlotState::Failed);
+
+    rig.registry.set(known.to_vec());
+    rig.wait_for("the sine to start", |s| {
+        s.iter()
+            .any(|i| i.slot == instrument && i.state == SlotState::Running)
+    });
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
+}
