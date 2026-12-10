@@ -280,6 +280,22 @@ fn run() -> anyhow::Result<()> {
         app_state.write().llm.model = saved.clone();
         log::info!("Model (settings): {}", saved);
     }
+    // Model ids are `<provider>:<model>`; anything else (a GGUF path from an
+    // older session) is replaced by the first usable configured model.
+    {
+        let before = app_state.read().clone();
+        let stored = before.llm.model.clone();
+        let usable = impulse_instruct::config::selectable_models();
+        let after = state::normalize_models(before, impulse_instruct::config::get(), &usable);
+        if after.llm.model != stored {
+            log::warn!(
+                "Model '{}' is not a <provider>:<model> id — using '{}'",
+                stored,
+                after.llm.model
+            );
+        }
+        *app_state.write() = after;
+    }
     {
         let s = app_state.read();
         log::info!(

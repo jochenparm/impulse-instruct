@@ -550,3 +550,30 @@ mod format_display_tests {
         assert_eq!(display, "updated ");
     }
 }
+
+// ─── legacy model ids ─────────────────────────────────────────────────────────
+
+#[test]
+fn normalize_models_replaces_gguf_paths_and_clears_unknown_agent_overrides() {
+    use crate::state::{AgentRole, AppState, spawn_agent};
+    let cfg = crate::config::parse_config(None);
+    let usable = vec!["openai:gpt-x".to_string()];
+    let mut state = AppState::default();
+    state.llm.model = "models/gemma-4-E4B-it-Q4_K_M.gguf".to_string();
+    let role = AgentRole::default();
+    let (state, keep) = spawn_agent(state, "A", &[], role, Some("anthropic:custom".into()));
+    let (state, drop) = spawn_agent(state, "B", &[], role, Some("models/qwen.gguf".into()));
+    let state = crate::state::normalize_models(state, &cfg, &usable);
+    assert_eq!(state.llm.model, "openai:gpt-x");
+    let model_of = |id: u32| {
+        state
+            .llm_agents
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .model
+            .clone()
+    };
+    assert_eq!(model_of(keep).as_deref(), Some("anthropic:custom"));
+    assert_eq!(model_of(drop), None);
+}

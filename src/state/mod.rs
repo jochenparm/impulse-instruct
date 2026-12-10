@@ -927,5 +927,5 @@ pub use transport::preserve_sequencer_transport;
 pub mod persistence;
 pub use persistence::{
     SESSION_PATH, SETTINGS_PATH, apply_session, load_model_setting, load_project, load_session,
-    save_model_setting, save_project, save_session, save_session_ext,
+    normalize_models, save_model_setting, save_project, save_session, save_session_ext,
 };

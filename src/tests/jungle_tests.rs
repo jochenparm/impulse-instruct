@@ -125,11 +125,12 @@ fn sampler_baseline_is_applied_without_unsupported_ramps() {
 }
 
 #[test]
-#[ignore = "requires a live llama-server at LLAMA_SERVER_URL; no mock fallback"]
+#[ignore = "bills a few real calls to the model in IMPULSE_LIVE_MODEL (key from env or .env)"]
 fn jungle_live_lane_smoke() {
-    let url = std::env::var("LLAMA_SERVER_URL").expect("set LLAMA_SERVER_URL");
-    let mut backend = crate::llm::LlamaServerBackend::connect(&url);
-    assert!(backend.is_live(), "live server required");
+    let model = std::env::var("IMPULSE_LIVE_MODEL").expect("set IMPULSE_LIVE_MODEL");
+    let mut backend =
+        crate::llm::backend::HttpBackend::for_model(&model, crate::config::get(), None)
+            .expect("usable <provider>:<model> id");
     let mut s = jungle_state();
     if let Ok(path) = std::env::var("JUNGLE_TEST_SAMPLE") {
         s.amen.meta = Some(crate::audio::read_wav_meta(&path).expect("read test break"));
@@ -146,7 +147,7 @@ fn jungle_live_lane_smoke() {
         let result = crate::llm::pipeline::infer_lane_with_retry(
             &mut backend,
             &build_lane_prompt(&s, lane),
-            "Create an authentic Jungle groove in the current key. /no_think",
+            "Create an authentic Jungle groove in the current key.",
             &composition_schema(&s, lane),
             &sampling,
             lane,
@@ -181,6 +182,7 @@ fn jungle_live_lane_smoke() {
             &crate::llm::pipeline::lane_apply_scope(lane),
         );
     }
+    println!("billed: {:?}", backend.usage);
 }
 
 #[test]

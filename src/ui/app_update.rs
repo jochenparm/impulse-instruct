@@ -110,7 +110,8 @@ impl eframe::App for ImpulseApp {
         {
             if std::time::Instant::now() >= fire_at {
                 self.jam_next_fire = None;
-                if self.state.read().llm.heat > 0.0 {
+                let exhausted = super::jam_guard(&self.state.read(), pending_agent).2;
+                if self.state.read().llm.heat > 0.0 && !exhausted {
                     self.send_llm_infer(self.jam_prompt_for_active_style(), false, pending_agent);
                 }
             } else {
@@ -135,7 +136,13 @@ impl eframe::App for ImpulseApp {
                 )
             };
             let dormant = !any_inferring && self.jam_next_fire.is_none();
-            let cooldown = std::time::Duration::from_millis(500);
+            // The kick-off cooldown doubles as the back-off after failed
+            // cloud turns, and an exhausted token budget stops the jam.
+            let (_, failures, exhausted) = super::jam_guard(&self.state.read(), None);
+            let heat = if exhausted { 0.0 } else { heat };
+            let cooldown = std::time::Duration::from_millis(
+                crate::state::jam_tools::jam_refire_delay_ms(0.0, 120.0, false, failures).max(500),
+            );
             let cooldown_left = cooldown.saturating_sub(self.last_jam_kickoff.elapsed());
             if self.background_inference_ready() && heat > 0.0 && dormant && !initializing {
                 if cooldown_left.is_zero() {

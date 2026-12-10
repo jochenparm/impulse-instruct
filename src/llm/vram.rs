@@ -109,6 +109,9 @@ pub const MODEL_PROFILES: &[ModelProfile] = &[
 /// Matches against `MODEL_PROFILES`; falls back to a file-size heuristic
 /// (VRAM ≈ 1.3 × GGUF file size).
 pub fn estimate_vram(model_path: &str) -> u64 {
+    if crate::config::provider_for(crate::config::get(), model_path).is_some() {
+        return 0;
+    }
     let lower = model_path.to_ascii_lowercase();
     for p in MODEL_PROFILES {
         if lower.contains(p.pattern) {

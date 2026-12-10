@@ -2,7 +2,8 @@
 // Unit tests for src/state/jam_tools.rs — ramp scheduling, behaviour templates.
 
 use crate::state::jam_tools::{
-    advance_ramps, apply_behaviour, parse_and_schedule_ramp, schedule_ramp,
+    advance_ramps, apply_behaviour, budget_exhausted, jam_refire_delay_ms, parse_and_schedule_ramp,
+    schedule_ramp,
 };
 use crate::state::{AppState, ParamRamp};
 
@@ -640,4 +641,38 @@ fn lane_fade_in_nested_path_reaches_apply_layer() {
         floor,
         v
     );
+}
+
+// ─── jam pacing for billed models ─────────────────────────────────────────────
+
+#[test]
+fn local_jam_with_zero_bars_refires_immediately() {
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, false, 0), 0);
+}
+
+#[test]
+fn cloud_jam_never_refires_back_to_back() {
+    // 0 bars means 4 bars for a billed model: 4 * 240000 / 120 = 8 s.
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, true, 0), 8000);
+    // An explicit bar count is respected.
+    assert_eq!(jam_refire_delay_ms(2.0, 120.0, true, 0), 4000);
+    // A missing tempo falls back to 120 BPM instead of dividing by zero.
+    assert_eq!(jam_refire_delay_ms(0.0, 0.0, true, 0), 8000);
+}
+
+#[test]
+fn failed_turns_back_off_exponentially_up_to_five_minutes() {
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, false, 1), 5_000);
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, false, 3), 20_000);
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, false, 20), 300_000);
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, false, u32::MAX), 300_000);
+    // Pacing still wins while the back-off is shorter.
+    assert_eq!(jam_refire_delay_ms(0.0, 120.0, true, 1), 8000);
+}
+
+#[test]
+fn budget_is_exhausted_only_for_a_non_zero_budget() {
+    assert!(!budget_exhausted(u64::MAX, 0));
+    assert!(!budget_exhausted(999, 1000));
+    assert!(budget_exhausted(1000, 1000));
 }
