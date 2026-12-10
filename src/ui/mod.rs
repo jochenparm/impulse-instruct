@@ -3,7 +3,7 @@
 //! the agents and the console.  Changes go to the conductor as the user's
 //! transactions; what is shown comes from its published view.
 
-mod automation;
+pub(crate) mod automation;
 pub mod devices;
 pub mod icon;
 pub(crate) mod instrument;
