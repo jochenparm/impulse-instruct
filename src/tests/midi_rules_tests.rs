@@ -1,5 +1,5 @@
 // ─── tests/midi_rules_tests.rs ───────────────────────────────────────────────
-// Route rules and the MIDI byte codec.
+// Route rules, the MIDI byte codec and the route commands.
 
 use crate::midi::rules::{Held, apply, process};
 use crate::model::routing::{Action, Kind, Match, Msg, Range, Rule};
@@ -271,4 +271,97 @@ fn releasing_a_route_ends_every_note_it_holds() {
     held.release_all(&mut out);
     assert_eq!(out, [off(0, 64), off(1, 60)]);
     assert!(held.is_empty());
+}
+
+fn port(name: &str) -> crate::model::routing::Endpoint {
+    crate::model::routing::Endpoint::Port { name: name.into() }
+}
+
+#[test]
+fn routes_are_checked_switched_and_kept_from_agents() {
+    use crate::command::{Applied, At, Author, Command, Created, Refusal, Session, Transaction};
+    use crate::model::routing::{Endpoint, RouteId};
+
+    let run = |session: Session, author: Author, cmd: Command| -> Result<Applied, Refusal> {
+        let tx = Transaction {
+            author,
+            label: "test".into(),
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        crate::command::apply_tx(session, &tx, 0)
+    };
+    let split = rule(
+        Match {
+            keys: Some(Range { lo: 0, hi: 59 }),
+            ..Match::default()
+        },
+        vec![Action::Channel { channel: 1 }],
+    );
+    let add = |rules| Command::AddRoute {
+        from: port("Keystation"),
+        to: Endpoint::Virtual {
+            name: "Lower".into(),
+        },
+        rules,
+    };
+    let done = run(Session::default(), Author::User, add(Some(vec![split]))).unwrap();
+    assert_eq!(done.created, [Created::Route(RouteId(0))]);
+    let session = done.session;
+    let route = &session.project.routes[0];
+    assert!(route.enabled);
+    assert_eq!(route.rules.len(), 1);
+
+    let off = Command::SetRoute {
+        route: RouteId(0),
+        rules: None,
+        enabled: Some(false),
+    };
+    let session = run(session, Author::Api, off).unwrap().session;
+    assert!(!session.project.routes[0].enabled);
+    assert_eq!(session.project.routes[0].rules.len(), 1, "rules stay");
+
+    let refused = |session: &Session, author: Author, cmd: Command| {
+        run(session.clone(), author, cmd).unwrap_err().to_string()
+    };
+    let agent = Author::Agent("Bass".into());
+    let why = refused(&session, agent, add(None));
+    assert!(why.contains("may not change MIDI routes"), "{why}");
+    let loopback = Command::AddRoute {
+        from: port("Keystation"),
+        to: port("Keystation"),
+        rules: None,
+    };
+    let why = refused(&session, Author::User, loopback);
+    assert!(why.contains("to itself"), "{why}");
+    let bad_channel = rule(Match::default(), vec![Action::Channel { channel: 16 }]);
+    let why = refused(&session, Author::User, add(Some(vec![bad_channel])));
+    assert!(why.contains("channel 16"), "{why}");
+    let empty_range = rule(
+        Match {
+            velocities: Some(Range { lo: 90, hi: 10 }),
+            ..Match::default()
+        },
+        vec![],
+    );
+    let why = refused(&session, Author::User, add(Some(vec![empty_range])));
+    assert!(why.contains("is empty"), "{why}");
+    let nameless = Command::AddRoute {
+        from: port(" "),
+        to: port("Synth"),
+        rules: None,
+    };
+    assert!(refused(&session, Author::User, nameless).contains("needs a name"));
+
+    let gone = run(
+        session.clone(),
+        Author::User,
+        Command::RemoveRoute { route: RouteId(0) },
+    );
+    assert!(gone.unwrap().session.project.routes.is_empty());
+    let missing = Command::RemoveRoute { route: RouteId(9) };
+    assert_eq!(
+        refused(&session, Author::User, missing),
+        "there is no route 9"
+    );
 }
