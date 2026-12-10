@@ -34,6 +34,8 @@ pub struct PlaybackSnapshot {
     pub rev: u64,
     pub tempo: Tempo,
     pub tracks: Vec<TrackPlay>,
+    /// Suppress new MIDI notes and release held notes at the mix change.
+    pub muted: std::collections::BTreeSet<TrackId>,
     /// When the renderer switches to this snapshot: at once (`None`), or
     /// when the song position reaches this tick (a bar line).
     pub switch_at: Option<u64>,
@@ -45,12 +47,19 @@ pub fn compile_playback(
     perf: &Performance,
     switch_at: Option<u64>,
 ) -> PlaybackSnapshot {
+    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
+    let muted = project
+        .tracks
+        .iter()
+        .filter(|t| !t.mix.audible(any_solo))
+        .map(|t| t.id)
+        .collect();
     let tracks = perf
         .active
         .iter()
         .filter_map(|(track, active)| {
             let (owner, clip) = project.clip(active.clip)?;
-            (owner.id == *track).then(|| TrackPlay {
+            (owner.id == *track && owner.mix.audible(any_solo)).then(|| TrackPlay {
                 track: *track,
                 clip: clip.id,
                 len: clip.len.max(1),
@@ -63,6 +72,7 @@ pub fn compile_playback(
         rev: project.rev,
         tempo: project.tempo,
         tracks,
+        muted,
         switch_at,
     }
 }
@@ -398,6 +408,13 @@ pub fn render_block(
         frame = to_frame;
         if let Some((n, at)) = switch {
             snap = n;
+            if !n.muted.is_empty() {
+                for i in (0..state.sounding.len()).rev() {
+                    if n.muted.contains(&state.sounding[i].track) {
+                        note_off(state, i, frame.min(frames - 1), out);
+                    }
+                }
+            }
             switched = Some(frame.min(frames - 1));
             let tps = ticks_per_sample(n.tempo.bpm, sample_rate);
             state.anchor(block_start + u64::from(frame), at, tps);

@@ -382,3 +382,65 @@ fn commands_read_from_json_with_optional_fields_left_out() {
         }
     );
 }
+
+#[test]
+fn strip_changes_keep_other_controls_and_validate_permission_and_ranges() {
+    use crate::model::StripMix;
+    let track = TrackId(0);
+    let gain = Command::SetMix {
+        track,
+        gain: Some(1.5),
+        pan: None,
+        mute: None,
+        solo: None,
+    };
+    let pan = Command::SetMix {
+        track,
+        gain: None,
+        pan: Some(-0.5),
+        mute: None,
+        solo: Some(true),
+    };
+    let session = run(bass(), Author::Api, vec![gain.clone(), pan])
+        .unwrap()
+        .session;
+    let mix = session.project.track(track).unwrap().mix;
+    assert_eq!(mix.channel_gains(true), [1.5, 0.75]);
+    assert!(mix.solo);
+    assert_eq!(StripMix::default().channel_gains(false), [1.0, 1.0]);
+    assert_eq!(StripMix::default().channel_gains(true), [0.0; 2]);
+    assert_eq!(
+        StripMix { mute: true, ..mix }.channel_gains(false),
+        [0.0; 2]
+    );
+    for (gain, pan) in [(2.1, 0.0), (1.0, 1.1), (f32::NAN, 0.0)] {
+        let cmd = Command::SetMix {
+            track,
+            gain: Some(gain),
+            pan: Some(pan),
+            mute: None,
+            solo: None,
+        };
+        assert!(run(session.clone(), Author::Api, vec![cmd]).is_err());
+    }
+    let session = run(
+        session,
+        Author::User,
+        vec![Command::Lock {
+            target: LockTarget::Track(track),
+        }],
+    )
+    .unwrap()
+    .session;
+    assert_eq!(
+        run(session, Author::Api, vec![gain]).unwrap_err(),
+        Refusal::Locked(LockTarget::Track(track))
+    );
+    let old_track = serde_json::json!({"id":1,"name":"Old track","role":"bass","owner":null,"midi_out":null,"clips":[]});
+    assert_eq!(
+        serde_json::from_value::<crate::model::Track>(old_track)
+            .unwrap()
+            .mix,
+        StripMix::default()
+    );
+}
