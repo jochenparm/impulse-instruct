@@ -147,6 +147,24 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
         Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),
         Command::StopClip { track } => format!("stopped {}", track_name(*track)),
+        Command::AddScene { name } => format!("added scene \"{name}\""),
+        Command::RenameScene { scene, name } => format!("renamed scene {} to \"{name}\"", scene.0),
+        Command::RemoveScene { scene } => format!("removed scene {}", scene.0),
+        Command::SetSceneClip { scene, track, clip } => match clip {
+            Some(id) => format!(
+                "assigned {id} to {} in scene {}",
+                track_name(*track),
+                scene.0
+            ),
+            None => format!("cleared {} in scene {}", track_name(*track), scene.0),
+        },
+        Command::SetSong { slots, looped } => format!(
+            "set the {}-slot song, loop {}",
+            slots.len(),
+            if *looped { "on" } else { "off" }
+        ),
+        Command::LaunchScene { scene } => format!("launched scene {}", scene.0),
+        Command::PlaySong => "played the song chain".into(),
         Command::Play => "started playback".into(),
         Command::Stop => "stopped playback".into(),
     }

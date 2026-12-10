@@ -56,6 +56,11 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
     loop {
         while let Ok(msg) = ports.from_conductor.pop() {
             match msg {
+                ClockMsg::BeforeBar { now, on_bar } => {
+                    parked.extend(cur.replace(now));
+                    parked.extend(next.replace(on_bar));
+                    state.recheck_mutes = true;
+                }
                 ClockMsg::Snapshot(snap) => {
                     if cur.is_none() {
                         cur = Some(snap);
@@ -90,6 +95,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             }
         }
         let start = state.sample();
+        let was_playing = state.playing;
         let switched = render_block(
             snap,
             next.as_deref(),
@@ -98,6 +104,12 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             SAMPLE_RATE,
             &mut out,
         );
+        if was_playing && !state.playing {
+            shared
+                .clock
+                .song_finished
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         for e in out.as_slice() {
             let timed = Timed {
                 due: due(origin, start + u64::from(e.frame), SAMPLE_RATE),

@@ -23,6 +23,7 @@ impl Tracks {
                 for id in done.created {
                     match id {
                         Created::Track(track) => self.track = Some(track),
+                        Created::Scene(_) => {}
                         Created::Clip(clip) => {
                             if let Some((track, _)) = handle.view().session.project.clip(clip) {
                                 self.track = Some(track.id);
@@ -60,7 +61,9 @@ impl Tracks {
         }));
     }
 
-    pub fn show(&mut self, ui: &mut Ui, session: &Session, handle: &Handle) {
+    pub fn show(&mut self, ui: &mut Ui, view: &crate::conductor::View, handle: &Handle) {
+        let session = &view.session;
+        let tick = handle.clock().1.max(0.0) as u64;
         widgets::section_header(ui, "TRACKS");
         if ui.button("+ Track").clicked() {
             self.create(
@@ -92,10 +95,8 @@ impl Tracks {
                     }
                     ui.indent("clips", |ui| {
                         for clip in &track.clips {
-                            let active = session
-                                .perf
-                                .active
-                                .get(&track.id)
+                            let active = view
+                                .active_at(track.id, tick)
                                 .is_some_and(|a| a.clip == clip.id);
                             ui.horizontal(|ui| {
                                 let action = if active { "Stop" } else { "Launch" };
