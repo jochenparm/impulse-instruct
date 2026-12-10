@@ -65,6 +65,7 @@ fn band_session() -> Session {
 fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
     let players = jam::band(&stage.session.project);
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &players,
@@ -200,6 +201,7 @@ fn a_turn_prepared_beside_another_is_replayed_with_its_ids_moved() {
     };
     let after_drums = land(base.clone(), &drums);
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &[],

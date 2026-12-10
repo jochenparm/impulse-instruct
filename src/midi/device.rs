@@ -261,7 +261,19 @@ pub fn send(
     channel: u8,
     value: u16,
 ) -> Result<(), String> {
-    let profile = load_profile(&profile_dir(), id)?;
+    send_in(shared, &profile_dir(), id, port, name, channel, value)
+}
+
+pub(crate) fn send_in(
+    shared: &crate::conductor::Shared,
+    dir: &Path,
+    id: &str,
+    port: &str,
+    name: &str,
+    channel: u8,
+    value: u16,
+) -> Result<(), String> {
+    let profile = load_profile(dir, id)?;
     let param = ParameterSend::prepare(&profile, name, channel, value)?;
     let status = shared.routing();
     if super::router::find(status.ports.iter().filter(|p| p.output), port).is_none() {

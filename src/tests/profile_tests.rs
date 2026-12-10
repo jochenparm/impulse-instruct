@@ -420,6 +420,7 @@ fn list_params_reads_an_insert_as_well() {
     ));
     let insert_params = |id| (id == InsertId(1)).then(|| drive.clone());
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &[],

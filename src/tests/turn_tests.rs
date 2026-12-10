@@ -53,6 +53,7 @@ fn one_track() -> Session {
 fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: bool) -> Turn {
     let plugins = plugins();
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &plugins,
         params: &|_, _| None,
         players: &[],
@@ -232,6 +233,7 @@ fn call(name: &str, args: Value) -> ToolCall {
 fn run(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
     let plugins = plugins();
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &plugins,
         params: &|_, _| None,
         players: &["Drummer".to_string()],

@@ -276,6 +276,7 @@ fn listen(
         Ok(heard(seconds, |t| both(sine(110.0, 0.25, t))))
     };
     let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
         plugins: &[] as &[PluginInfo],
         params: &|_, _| None,
         players: &[],
