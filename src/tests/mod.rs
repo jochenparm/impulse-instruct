@@ -38,6 +38,7 @@ mod seq_aux_tests;
 mod sounds_tests;
 mod spectrum_onset_tests;
 mod style_resolve_tests;
+mod style_sheet_tests;
 mod theme_color_tests;
 mod timeline_tests;
 mod tool_schema_tests;
