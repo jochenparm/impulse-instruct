@@ -60,3 +60,6 @@
              [ lv2:symbol "octave" ; pset:value 0.0 ] .
 
 <urn:kapellmeister:test-sine:factory> a pset:Bank ; rdfs:label "Factory" .
+
+<urn:kapellmeister:test-sine:plain>
+    lv2:port [ lv2:symbol "gain" ; pset:value 0.5 ] .

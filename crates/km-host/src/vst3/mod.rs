@@ -116,6 +116,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             ..PluginDesc::default()
         },
         active: false,
+        block: std::time::Duration::ZERO,
         view: None,
         from_audio: None,
         connection: None,
@@ -174,6 +175,9 @@ fn separate_controller(
 
 type Connection = (ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>);
 
+/// Longest a preset load waits for the processor to take it.
+const PRESET_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The main-thread half of a VST3 plugin.
 ///
 /// Field order is drop order: first every object of the plugin, then its
@@ -184,6 +188,8 @@ struct Vst3Backend {
     desc: PluginDesc,
     /// Between `setActive(true)` and `setActive(false)`.
     active: bool,
+    /// How long the longest block lasts while active.
+    block: std::time::Duration,
     view: Option<ComPtr<IPlugView>>,
     /// Parameter values the audio thread wants the controller to show.
     from_audio: Option<Consumer<Change>>,
@@ -278,6 +284,7 @@ impl Backend for Vst3Backend {
             )?;
             check(self.component.setActive(1), "IComponent::setActive")?;
             self.active = true;
+            self.block = std::time::Duration::from_secs_f64(f64::from(max_frames) / sample_rate);
             // Plugins without use for it answer "not implemented".
             self.processor.setProcessing(1);
             Activated {
@@ -318,13 +325,41 @@ impl Backend for Vst3Backend {
 
     fn load_preset(&mut self, id: &str) -> Result<(), String> {
         let (param, value) = presets::switch(&self.controller, id)?;
+        // A processor of its own holds its own state and switches with a
+        // block: only while blocks run.
+        let split = !self.single;
+        if split && !self.active {
+            return Err("the plugin is not running, so it cannot switch presets".into());
+        }
         // SAFETY: the controller is live and used on the main thread.
+        let before = unsafe { self.controller.getParamNormalized(param) };
         let set = unsafe { self.controller.setParamNormalized(param, value) };
         if set != kResultOk {
             return Err(format!("the plugin did not switch to preset {id}"));
         }
-        // The processor switches with its next block.
-        self.handler.to_audio(param, value);
+        let queued = self.handler.to_audio(param, value);
+        if split && !queued {
+            // Edits from the plugin's window fill the way to the processor.
+            // SAFETY: as above.
+            unsafe { self.controller.setParamNormalized(param, before) };
+            return Err("the plugin is busy with edits, so it cannot switch presets now".into());
+        }
+        if split {
+            if !self.handler.wait_taken(PRESET_WAIT) {
+                // No block came: switch both halves back, so they agree; if
+                // the old value cannot follow, both switch once blocks run.
+                if self.handler.to_audio(param, before) {
+                    // SAFETY: as above.
+                    unsafe { self.controller.setParamNormalized(param, before) };
+                }
+                return Err(
+                    "the plugin's audio is not running, so it cannot switch presets".into(),
+                );
+            }
+            // The block that took it has switched the processor when the
+            // next one starts: a state read then is the preset's.
+            std::thread::sleep(self.block);
+        }
         Ok(())
     }
 

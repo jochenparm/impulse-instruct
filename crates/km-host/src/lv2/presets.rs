@@ -33,6 +33,7 @@ impl Lv2Backend {
         let name = |node: &Node| {
             rdf.get(Some(node), Some(&label), None)
                 .and_then(|n| n.as_str().map(str::to_owned))
+                .filter(|text| !text.trim().is_empty())
         };
         let mut presets: Vec<_> = related(world, &plugin)
             .into_iter()
@@ -84,9 +85,10 @@ mod tests {
     fn lists_the_factory_bank_and_refuses_a_foreign_uri_before_loading_audio() {
         let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../km-test-plugin/lv2");
         let mut plugin = super::super::load(&bundle, "urn:kapellmeister:test-sine").unwrap();
-        let quiet = plugin
-            .presets()
-            .unwrap()
+        let presets = plugin.presets().unwrap();
+        let plain = presets.iter().find(|p| p.id.ends_with(":plain")).unwrap();
+        assert_eq!(plain.name, plain.id);
+        let quiet = presets
             .into_iter()
             .find(|p| p.id == "urn:kapellmeister:test-sine:quiet")
             .unwrap();
