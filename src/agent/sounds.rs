@@ -7,6 +7,7 @@
 //! saved).  The presets a plugin ships with are in the library too: one
 //! list per plugin in `sounds/presets/`, written the first time the plugin
 //! runs here.  Nothing of this is part of a project.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,12 @@ struct Shipped {
     presets: Vec<Preset>,
 }
 
+impl Shipped {
+    fn read(path: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+}
+
 /// What a sound of the library is loaded from.
 #[derive(Debug, PartialEq)]
 pub enum Source {
@@ -58,6 +65,13 @@ pub enum Source {
 
 /// What ends the id of a preset: its place in its plugin's list follows.
 const PRESET: &str = "-preset-";
+// Space for a collision suffix and extension within a 255-byte file name.
+const CATALOG_STEM: usize = 220;
+
+fn preset_slot(id: &str) -> Option<(&str, usize)> {
+    let (catalog, number) = id.rsplit_once(PRESET)?;
+    Some((catalog, number.parse().ok()?))
+}
 
 /// A file name for `name`: lower-case letters, digits and dashes.
 pub(crate) fn slug(name: &str) -> String {
@@ -92,10 +106,14 @@ impl Sounds {
         let about = serde_json::to_vec_pretty(sound).map_err(|e| e.to_string())?;
         let base = slug(&sound.name);
         for n in 1..1000 {
-            let id = match n {
+            let mut id = match n {
                 1 => base.clone(),
                 n => format!("{base}-{n}"),
             };
+            // Reserve factory IDs even before the corresponding plugin is installed.
+            if preset_slot(&id).is_some() {
+                id.push_str("-saved");
+            }
             let description = self.dir.join(format!("{id}.json"));
             if description.try_exists().map_err(within)? {
                 continue;
@@ -142,7 +160,8 @@ impl Sounds {
             })
             .collect();
         sounds.sort_by(|a, b| a.0.cmp(&b.0));
-        for (file, shipped) in self.shipped() {
+        let saved: BTreeSet<_> = sounds.iter().map(|(id, _)| id.clone()).collect();
+        for (file, shipped) in self.shipped(|_| true) {
             sounds.extend(shipped.presets.iter().enumerate().map(|(n, preset)| {
                 let sound = Sound {
                     name: preset.name.clone(),
@@ -150,14 +169,19 @@ impl Sounds {
                     role: preset.category.clone().unwrap_or_default(),
                     tags: vec!["preset".into()],
                 };
-                (format!("{file}{PRESET}{n}"), sound)
+                let mut id = format!("{file}{PRESET}{n}");
+                // Older studios may already have a saved sound with this exact ID.
+                if saved.contains(&id) {
+                    id.insert_str(0, "preset:");
+                }
+                (id, sound)
             }));
         }
         sounds
     }
 
     /// Every plugin's list of presets, by its file's name.
-    fn shipped(&self) -> Vec<(String, Shipped)> {
+    fn shipped(&self, include: impl Fn(&str) -> bool) -> Vec<(String, Shipped)> {
         let Ok(files) = std::fs::read_dir(self.dir.join("presets")) else {
             return Vec::new();
         };
@@ -169,7 +193,10 @@ impl Sounds {
                     .to_str()?
                     .strip_suffix(".json")?
                     .to_string();
-                let shipped = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                if !include(&name) {
+                    return None;
+                }
+                let shipped = Shipped::read(&path)?;
                 Some((name, shipped))
             })
             .collect();
@@ -177,57 +204,68 @@ impl Sounds {
         lists
     }
 
-    fn shipped_file(&self, plugin: &str) -> PathBuf {
-        self.dir
-            .join("presets")
-            .join(format!("{}.json", slug(plugin)))
-    }
-
-    /// Whether the presets of `plugin` were listed before.
+    /// Whether this exact plugin has a catalog, including the original unshortened filenames.
     pub fn indexed(&self, plugin: &str) -> bool {
-        self.shipped_file(plugin).exists()
+        let slug = slug(plugin);
+        let stem = &slug[..slug.len().min(CATALOG_STEM)];
+        let numbered = format!("{stem}--");
+        self.shipped(|name| name == slug || name == stem || name.starts_with(&numbered))
+            .iter()
+            .any(|(_, shipped)| shipped.plugin == plugin)
     }
 
     /// Keep the list of presets `plugin` ships with.  Says whether it did:
     /// an empty list is not kept, and a list that is there stays, so that a
     /// preset's id keeps meaning the same sound.
     pub fn index(&self, plugin: &str, presets: &[Preset]) -> Result<bool, String> {
-        if presets.is_empty() {
+        if presets.is_empty() || self.indexed(plugin) {
             return Ok(false);
         }
-        let path = self.shipped_file(plugin);
-        let within = |e: std::io::Error| format!("{}: {e}", path.display());
-        std::fs::create_dir_all(self.dir.join("presets")).map_err(within)?;
+        let dir = self.dir.join("presets");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let shipped = Shipped {
             plugin: plugin.into(),
             presets: presets.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&shipped).map_err(|e| e.to_string())?;
-        match crate::paths::write_file(&path, &bytes, false) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(within(e)),
+        let mut stem = slug(plugin);
+        stem.truncate(CATALOG_STEM);
+        for n in 1..=u32::MAX {
+            // A slug contains no double dash, so suffixes cannot take another plugin's base name.
+            let name = if n == 1 {
+                stem.clone()
+            } else {
+                format!("{stem}--{n}")
+            };
+            let path = dir.join(format!("{name}.json"));
+            match crate::paths::write_file(&path, &bytes, false) {
+                Ok(()) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Another process may have indexed the same plugin since the check above.
+                    if Shipped::read(&path).is_some_and(|existing| existing.plugin == plugin) {
+                        return Ok(false);
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
         }
+        Err(format!("too many preset catalogs named {stem}"))
     }
 
     /// What the sound `id` is loaded from.
     pub fn source(&self, id: &str) -> Result<Source, String> {
         let unknown = || format!("there is no sound {id}");
-        // An id is a file name of ours, never a path.
-        if id.is_empty() || id != slug(id) {
-            return Err(unknown());
-        }
-        if self.dir.join(format!("{id}.json")).is_file() {
+        // A saved patch needs both the published description and its state.
+        if !id.is_empty() && id == slug(id) && self.dir.join(format!("{id}.json")).is_file() {
             return std::fs::read(self.dir.join(format!("{id}.state")))
                 .map(Source::State)
                 .map_err(|e| format!("cannot read saved sound {id}: {e}"));
         }
-        let (file, n) = id.rsplit_once(PRESET).ok_or_else(unknown)?;
-        let n: usize = n.parse().map_err(|_| unknown())?;
-        let lists = self.shipped();
-        let (_, shipped) = lists
-            .iter()
-            .find(|(name, _)| name == file)
+        let (file, n) =
+            preset_slot(id.strip_prefix("preset:").unwrap_or(id)).ok_or_else(unknown)?;
+        let (_, shipped) = self
+            .shipped(|name| name == file)
+            .pop()
             .ok_or_else(unknown)?;
         let preset = shipped.presets.get(n).ok_or_else(unknown)?;
         Ok(Source::Preset(preset.id.clone()))
