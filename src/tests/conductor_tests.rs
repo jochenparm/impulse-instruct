@@ -516,3 +516,143 @@ fn hardware_wait_requires_a_heard_block_even_if_render_ahead_crossed_the_bar() {
     });
     assert!(h.wait_for_audible_bar(3840, Duration::ZERO).is_ok());
 }
+
+// ─── opening another project ──────────────────────────────────────────────────
+
+/// Another project: track 0 "Lead" with clip 1 launched.  Its performance
+/// also claims to be playing and to have clip 1 launched on a track that
+/// does not exist, as a file from elsewhere might.
+fn another_session() -> Session {
+    use crate::command::apply_tx;
+    let setup = tx(
+        Author::User,
+        At::Now,
+        vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: None,
+                bars: None,
+                notes: None,
+                launch: Some(true),
+            },
+        ],
+    );
+    let mut session = apply_tx(Session::default(), &setup, 0).unwrap().session;
+    session.perf.playing = true;
+    let stray = crate::model::Active {
+        clip: ClipId(1),
+        launch: 99,
+    };
+    session.perf.active.insert(TrackId(7), stray);
+    session
+}
+
+fn saved_state() -> crate::engine::supervisor::Seed {
+    let slot = crate::engine::supervisor::SlotKey::Instrument { track: TrackId(0) };
+    (slot, "clap:test.synth".into(), vec![1, 2, 3])
+}
+
+#[test]
+fn opening_a_project_replaces_the_session_and_goes_on_counting() {
+    let (handle, mut ports) = started();
+    assert_eq!(handle.view().epoch(), 0);
+    last_snapshot(&mut ports);
+    let rev = handle
+        .open(
+            another_session(),
+            vec![saved_state()],
+            Author::User,
+            "Open \"Other\"",
+        )
+        .recv_timeout(WAIT)
+        .unwrap();
+    // The file's own revision does not matter: the count goes on.
+    assert_eq!(rev, 2);
+    let view = handle.view();
+    let project = &view.session.project;
+    assert_eq!((project.rev, project.tracks[0].name.as_str()), (2, "Lead"));
+    // Of what played only the launched clips that exist come along.
+    let perf = &view.session.perf;
+    assert!(!perf.playing && perf.song.is_none() && perf.record.is_none());
+    let launched: Vec<_> = perf.active.iter().collect();
+    let first = crate::model::Active {
+        clip: ClipId(1),
+        launch: 0,
+    };
+    assert_eq!(launched, [(&TrackId(0), &first)]);
+    // Undo starts afresh, the log says what happened, and the plugins'
+    // states travel with the view.
+    assert_eq!((view.undo.as_deref(), view.redo.as_deref()), (None, None));
+    assert_eq!(handle.undo().recv_timeout(WAIT).unwrap(), None);
+    let last = view.log.last().unwrap();
+    assert_eq!((last.rev, last.label.as_str()), (2, "Open \"Other\""));
+    let opened = view.opened.as_ref().unwrap();
+    assert_eq!(
+        (opened.rev, opened.states.as_slice()),
+        (2, &[saved_state()][..])
+    );
+    assert_eq!(view.epoch(), 2);
+    assert_eq!(format!("{opened:?}"), "Opened { rev: 2, states: 1 }");
+    let snap = last_snapshot(&mut ports).unwrap();
+    assert_eq!((snap.tracks.len(), snap.switch_at), (1, None));
+
+    // The next change is revision 3 and one undo step.
+    let change = tx(Author::User, At::Now, vec![Command::SetTempo { bpm: 90.0 }]);
+    let done = handle.submit(change).recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(done.rev, 3);
+    assert_eq!(handle.view().epoch(), 2, "an edit is not another project");
+
+    // A new project is the same request without states.
+    let rev = handle
+        .open(Session::default(), Vec::new(), Author::User, "New project")
+        .recv_timeout(WAIT)
+        .unwrap();
+    let view = handle.view();
+    assert_eq!((rev, view.epoch()), (4, 4));
+    assert!(view.session.project.tracks.is_empty());
+    assert!(view.opened.as_ref().unwrap().states.is_empty());
+    assert_eq!(view.undo, None);
+}
+
+#[test]
+fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
+    let (handle, mut ports) = started();
+    handle.user("Play", Command::Play);
+    handle.shared().clock.set(true, 1000.0);
+    let waiting = handle.submit(tx(
+        Author::Agent("Producer".into()),
+        At::NextBar,
+        vec![Command::SetTempo { bpm: 128.0 }],
+    ));
+    assert!(waiting.recv_timeout(Duration::from_millis(100)).is_err());
+    handle
+        .open(another_session(), Vec::new(), Author::Api, "Open \"Other\"")
+        .recv_timeout(WAIT)
+        .unwrap();
+    // The turn was prepared for the project that went.
+    let refused = waiting.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(refused, Refusal::Invalid(crate::conductor::REPLACED.into()));
+    let view = handle.view();
+    assert_eq!(view.session.project.tempo.bpm, 120.0);
+    assert!(!view.session.perf.playing);
+    assert_eq!(view.log.last().unwrap().author, Author::Api);
+    // The clock is told to stop after it got the new project.
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut stopped = false;
+    while !stopped && std::time::Instant::now() < deadline {
+        match ports.from_conductor.pop() {
+            Ok(ClockMsg::Stop) => stopped = true,
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(stopped, "the clock was not told to stop");
+    // Reaching the bar line later lands nothing of the old project.
+    handle.shared().clock.set(false, 0.0);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+}
