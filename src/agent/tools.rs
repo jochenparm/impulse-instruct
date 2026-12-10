@@ -348,6 +348,14 @@ fn read_tools() -> Vec<ToolDef> {
             &["track", "bus", "seconds"],
         ),
         read_tool(
+            "find_styles",
+            "What a genre asks for: tempo, key, the tracks and effects of a typical line-up, \
+             its character and a bar to start from. Words pick styles (e.g. dub techno); null \
+             lists the styles there are.",
+            json!({ "query": query }),
+            &["query"],
+        ),
+        read_tool(
             "find_sounds",
             "Sounds kept in the library on this machine: id, name, plugin, role and tags. \
              load_sound takes the id.",
@@ -501,6 +509,7 @@ fn read(
             None => Err(format!("there is no {id}")),
         }),
         "listen" => listen(stage, world, args),
+        "find_styles" => Ok(crate::llm::styles::StyleCatalog::get().find(query)),
         "find_sounds" => Ok(listing(
             sounds::rows(world.sounds, world.plugins, query),
             "sounds",
