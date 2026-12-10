@@ -8,6 +8,8 @@ use std::time::Duration;
 use crate::engine::supervisor::{ListenPoint, Listened, Preset, SlotKey, Supervisor};
 use crate::model::TrackId;
 
+use super::voice::{self, Hears, Speech, Synth};
+
 /// How agents hear the mix: the last `seconds` that sounded at a point.
 pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send + Sync>;
 
@@ -29,6 +31,12 @@ pub struct Outside {
     pub presets: Asks<Vec<Preset>>,
     /// Load one of them, by its id.
     pub load_preset: Gives<String>,
+    /// The speech model: a line of text in a voice becomes sound.
+    pub synth: Synth,
+    /// Play sound on a track that has no instrument.
+    pub speak: Gives<Speech>,
+    /// The transcription model: a recorded clip becomes words.
+    pub hear: Hears,
     /// `~/.kapellmeister`: plugin profiles and the sound library are in it.
     pub home: PathBuf,
 }
@@ -39,6 +47,7 @@ impl Outside {
     pub fn new(supervisor: Option<Supervisor>, home: PathBuf) -> Outside {
         let (reads, writes) = (supervisor.clone(), supervisor.clone());
         let (lists, loads) = (supervisor.clone(), supervisor.clone());
+        let speaks = supervisor.clone();
         let slot = |track| SlotKey::Instrument { track };
         Outside {
             ears: ears(supervisor),
@@ -58,8 +67,18 @@ impl Outside {
                 Some(supervisor) => supervisor.slot_load_preset(slot(track), &id),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
+            synth: Arc::new(voice::synthesize),
+            speak: voice::player(speaks),
+            hear: Arc::new(voice::transcribe),
             home,
         }
+    }
+
+    /// The same, for a session that may not call a model provider:
+    /// nothing is said and nothing is transcribed.
+    pub fn without_provider(mut self) -> Outside {
+        (self.synth, self.hear) = voice::no_provider();
+        self
     }
 }
 

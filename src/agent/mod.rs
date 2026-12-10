@@ -20,6 +20,7 @@ pub mod schedule;
 pub mod sounds;
 pub mod tools;
 pub mod turn;
+pub mod voice;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick, unbounded};
 
+use crate::audio::capture::Recording;
 use crate::command::digest::{digest_since, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor;
@@ -104,12 +106,18 @@ pub struct Status {
     pub players: Vec<String>,
     /// Where the jam is, in a few words.
     pub section: String,
+    /// The voice the Producer speaks in; `None` = it does not speak.
+    pub voice: Option<String>,
+    /// What the user said is being made into words.
+    pub hearing: bool,
 }
 
 enum Input {
     Prompt(String),
     Jam(bool),
     Heat(f32),
+    Voice(Option<String>),
+    Heard(Recording),
 }
 
 /// How everyone else reaches the agents.
@@ -143,6 +151,17 @@ impl Handle {
         let _ = self.inputs.send(Input::Heat(heat.clamp(0.0, 1.0)));
     }
 
+    /// Choose the voice the Producer speaks in; `None` switches speech off.
+    pub fn set_voice(&self, voice: Option<&str>) {
+        let _ = self.inputs.send(Input::Voice(voice.map(str::to_string)));
+    }
+
+    /// What the user said while holding the talk key: it is transcribed and
+    /// becomes a prompt.
+    pub fn hear(&self, clip: Recording) {
+        let _ = self.inputs.send(Input::Heard(clip));
+    }
+
     pub fn status<R>(&self, read: impl FnOnce(&Status) -> R) -> R {
         read(&self.status.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -154,6 +173,8 @@ pub struct Memory {
     /// The project revision the Producer last saw.
     pub seen_rev: u64,
     pub recent: VecDeque<Exchange>,
+    /// Whether the user has chosen a voice, so that the Producer may speak.
+    pub speaks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +261,8 @@ pub struct Job<'a> {
     pub label: String,
     /// The scene a player writes its part for, in a compose turn.
     pub scene: Option<SceneId>,
+    /// Whether the Producer may speak in this turn.
+    pub say: bool,
 }
 
 /// What a turn came to.
@@ -314,10 +337,13 @@ pub fn take_turn(
             ..Stage::for_player(session, job.agent)
         },
     };
-    let (system, tools) = match job.scope {
+    let (system, mut tools) = match job.scope {
         Scope::Producer => (context::PRODUCER, producer_tools()),
         Scope::Player => (context::PLAYER, player_tools()),
     };
+    if job.say && job.scope == Scope::Producer {
+        tools.push(tools::say_tool());
+    }
     let stage = stage_on(base);
     let mut opening = opening;
     if stage.session.project.tracks.iter().any(|t| {
@@ -395,7 +421,9 @@ pub fn take_turn(
             // An effect may name something this turn made: its id moved too.
             let id = match effect {
                 Effect::Plan { scene, .. } => &mut scene.0,
-                Effect::SaveSound { track, .. } | Effect::LoadSound { track, .. } => &mut track.0,
+                Effect::SaveSound { track, .. }
+                | Effect::LoadSound { track, .. }
+                | Effect::Say { track, .. } => &mut track.0,
                 Effect::Device(control) => &mut control.change.track.0,
                 Effect::Hire { .. } | Effect::Dismiss { .. } => continue,
             };
@@ -485,8 +513,9 @@ pub fn prompt_turn(
         scope: Scope::Producer,
         limits: Limits::PRODUCER,
         at: At::NextBar,
-        label: label(prompt),
+        label: label(prompt.strip_suffix(voice::SPOKEN).unwrap_or(prompt)),
         scene: None,
+        say: memory.speaks,
     };
     let outcome = take_turn(backend, conductor, plugins, outside, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
@@ -513,6 +542,8 @@ enum Finished {
     Touch(String, Outcome),
     /// Work beside the turns that only has something to say.
     Note(Vec<Line>),
+    /// What the user said, in words.
+    Heard(Result<String, String>),
 }
 
 /// Start the agents.  With `mock` they never call a provider; without a
@@ -524,6 +555,10 @@ pub fn spawn(
     mock: bool,
 ) -> Handle {
     let outside = Outside::new(supervisor, paths::data_dir());
+    let outside = match mock {
+        true => outside.without_provider(),
+        false => outside,
+    };
     spawn_with(conductor, registry, models(mock), outside)
 }
 
@@ -565,6 +600,7 @@ pub fn spawn_with(
         jam: None,
         last_failure: None,
         turns: 0,
+        voice: None,
     };
     std::thread::Builder::new()
         .name("band-leader".into())
@@ -600,6 +636,8 @@ struct Leader {
     last_failure: Option<Instant>,
     /// Turns running right now.
     turns: usize,
+    /// The voice the user chose for the Producer, if any.
+    voice: Option<String>,
 }
 
 impl Leader {
@@ -611,6 +649,8 @@ impl Leader {
                     Ok(Input::Prompt(prompt)) => self.prompts.push_back(prompt),
                     Ok(Input::Jam(on)) => self.set_jam(on),
                     Ok(Input::Heat(heat)) => self.heat = heat,
+                    Ok(Input::Voice(voice)) => self.voice = voice,
+                    Ok(Input::Heard(clip)) => self.heard(clip),
                     Err(_) => return,
                 },
                 recv(finished) -> turn => if let Ok(turn) = turn {
@@ -658,6 +698,7 @@ impl Leader {
         });
         self.update(|s| {
             s.jam = self.jam.is_some();
+            s.voice = self.voice.clone();
             s.heat = self.heat;
             s.players = players;
             s.section = section;
@@ -769,6 +810,18 @@ impl Leader {
         });
     }
 
+    /// What the user said while holding the talk key is made into words on
+    /// a thread of its own.
+    fn heard(&mut self, clip: Recording) {
+        let seconds = clip.samples.len() as f32 / clip.sample_rate.max(1) as f32;
+        if seconds < voice::SHORTEST_CLIP {
+            return;
+        }
+        let hear = self.outside.hear.clone();
+        self.update(|s| s.hearing = true);
+        self.start(move || Finished::Heard(hear(&clip)));
+    }
+
     /// What the user changed since `agent` began its last jam turn, for the
     /// end of its next opening.
     fn edits(&mut self, agent: &str) -> String {
@@ -798,10 +851,12 @@ impl Leader {
         let mut model = (self.models)(Role::Producer, PRODUCER);
         self.cancel.store(false, Ordering::Relaxed);
         let name = model.name.clone();
+        let asked = prompt.strip_suffix(voice::SPOKEN).unwrap_or(&prompt);
         let mut lines = vec![Line {
             who: Who::You,
-            text: prompt.clone(),
+            text: asked.to_string(),
         }];
+        memory.speaks = self.voice.is_some();
         lines.extend(model.note.take());
         self.update(|s| {
             s.busy = true;
@@ -937,6 +992,7 @@ impl Leader {
                         at: At::Now,
                         label: format!("{PRODUCER}: plan the next section"),
                         scene: None,
+                        say: false,
                     };
                     let backend = model.backend.as_mut();
                     Finished::Plan(take_turn(
@@ -965,6 +1021,7 @@ impl Leader {
                         at: At::Now,
                         label: format!("{player}: a part for the next section"),
                         scene: Some(scene),
+                        say: false,
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
@@ -989,6 +1046,7 @@ impl Leader {
                         at: At::NextBar,
                         label: format!("{player}: a touch"),
                         scene: None,
+                        say: false,
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
@@ -1066,6 +1124,26 @@ impl Leader {
                             Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),
                             Err(why) => format!("Could not keep the sound of {track}: {why}."),
                         })])
+                    });
+                }
+                Effect::Say { track, text } => {
+                    // Without a chosen voice the Producer does not speak.
+                    let Some(voice) = self.voice.clone() else {
+                        continue;
+                    };
+                    let outside = self.outside.clone();
+                    let (track, text) = (*track, text.clone());
+                    self.say(vec![Line {
+                        who: Who::Producer,
+                        text: format!("(aloud) {text}"),
+                    }]);
+                    self.start(move || {
+                        let said = (outside.synth)(&text, &voice)
+                            .and_then(|speech| (outside.speak)(track, speech));
+                        Finished::Note(match said {
+                            Ok(()) => Vec::new(),
+                            Err(why) => vec![note(format!("Could not say it: {why}."))],
+                        })
                     });
                 }
                 Effect::LoadSound { track, plugin, id } => {
@@ -1159,6 +1237,14 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Note(lines) => self.say(lines),
+            Finished::Heard(words) => {
+                self.update(|s| s.hearing = false);
+                match words {
+                    Ok(words) if words.is_empty() => self.say(vec![note("Heard no words.")]),
+                    Ok(words) => self.prompts.push_back(words + voice::SPOKEN),
+                    Err(why) => self.say(vec![note(format!("Could not hear you: {why}."))]),
+                }
+            }
         }
     }
 }
