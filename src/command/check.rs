@@ -164,7 +164,7 @@ fn track(project: &Project, track: &Track) -> Result<(), String> {
         }
     }
     for clip in &track.clips {
-        self::clip(track, clip).map_err(|why| format!("{}: {why}", clip.id))?;
+        self::clip(project, track, clip).map_err(|why| format!("{}: {why}", clip.id))?;
     }
     // Placements are looked up by position: in order, apart, of this track.
     let mut end = 0;
@@ -181,7 +181,7 @@ fn track(project: &Project, track: &Track) -> Result<(), String> {
     Ok(())
 }
 
-fn clip(track: &Track, clip: &Clip) -> Result<(), String> {
+fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
     if clip.len == 0 || clip.len > MAX_CLIP_TICKS {
         return Err(format!(
             "its length {} is outside 1..={MAX_CLIP_TICKS}",
@@ -199,18 +199,22 @@ fn clip(track: &Track, clip: &Clip) -> Result<(), String> {
         }
     }
     for lane in &clip.automation {
+        // Removing an insert leaves its lane dormant. Its ID is never reused.
         if let Some(insert) = lane.target.insert
             && !track.inserts.iter().any(|i| i.id == insert)
+            && (insert.0 >= project.next_id || project.insert(insert).is_some())
         {
             return Err(format!("it automates {insert}, which is not on its track"));
         }
-        // A point is found by bisection: ticks rise, inside the clip.
+        // Shortening a clip keeps later points: they still shape the ramp inside the loop.
         let rising = lane
             .points
             .windows(2)
             .all(|pair| pair[0].tick < pair[1].tick);
-        if !rising || lane.points.last().is_some_and(|p| p.tick >= clip.len) {
-            return Err("its automation points must rise in time inside the clip".into());
+        if !rising || lane.points.last().is_some_and(|p| p.tick >= MAX_CLIP_TICKS) {
+            return Err(format!(
+                "its automation ticks must rise and be below {MAX_CLIP_TICKS}"
+            ));
         }
     }
     Ok(())
