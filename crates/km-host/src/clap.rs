@@ -1,10 +1,806 @@
-//! CLAP hosting.  Not built yet.
+//! CLAP hosting, on top of `clack-host`.
+//!
+//! [`ClapBackend`] owns the plugin instance on the main thread and
+//! [`ClapProcessor`] runs it on the audio thread.  What the plugin asks of
+//! its host arrives in callbacks: those any thread may make set atomic flags
+//! in [`Shared`], those of the main thread queue up in [`MainThread`], and
+//! [`Backend::idle`] acts on both.
 
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, c_ulong};
+use std::os::fd::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 
-use crate::backend::Backend;
+use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::gui::{
+    GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window,
+};
+use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
+use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::params::{
+    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamInfoBuffer,
+    ParamInfoFlags, ParamRescanFlags, PluginParams,
+};
+use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl, PluginPosixFd};
+use clack_extensions::state::{HostState, HostStateImpl, PluginState};
+use clack_extensions::tail::PluginTail;
+use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
+use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
+use clack_host::events::Match;
+use clack_host::events::event_types::{
+    MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+};
+use clack_host::events::io::{OutputEventBuffer, TryPushError};
+use clack_host::events::spaces::CoreEventSpace;
+use clack_host::plugin::features::INSTRUMENT;
+use clack_host::prelude::*;
+use clack_host::utils::BeatTime;
+use km_ipc::handover::Block;
+use km_ipc::shm::{
+    EV_CC, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND, MAX_EVENTS, TRANSPORT_PLAYING,
+};
+use km_ipc::wire::{self, Edit, Notice, PluginDesc};
+
+use crate::backend::{Activated, Backend, Host, Processor, TimerRequest};
+
+/// The only kind of editor the helper's window can hold.
+const EMBEDDED_X11: GuiConfiguration<'static> = GuiConfiguration {
+    api_type: GuiApiType::X11,
+    is_floating: false,
+};
+
+/// Parameter edits the audio thread can hold until the main loop's next turn.
+const EDIT_RING: usize = 1024;
+
+/// A value unique to the calling thread for as long as it lives.
+fn thread_token() -> usize {
+    thread_local!(static MARK: u8 = const { 0 });
+    MARK.with(|mark| std::ptr::from_ref(mark) as usize)
+}
+
+// ── host side: what the plugin may call ─────────────────────────────────────
+
+/// Requests the plugin may make from any thread.
+struct Shared {
+    main_thread: usize,
+    /// Token of the thread that has the audio thread's role; 0 = none.
+    audio_thread: AtomicUsize,
+    callback: AtomicBool,
+    restart: AtomicBool,
+    flush: AtomicBool,
+    /// A `GuiSize::pack_to_u64` the plugin wants its editor to get; 0 = none.
+    resize: AtomicU64,
+    editor_closed: AtomicBool,
+}
+
+impl SharedHandler<'_> for Shared {
+    fn request_restart(&self) {
+        self.restart.store(true, Relaxed);
+    }
+
+    // The app runs every cycle anyway.
+    fn request_process(&self) {}
+
+    fn request_callback(&self) {
+        self.callback.store(true, Relaxed);
+    }
+}
+
+impl HostParamsImplShared for Shared {
+    fn request_flush(&self) {
+        self.flush.store(true, Relaxed);
+    }
+}
+
+impl HostGuiImpl for Shared {
+    fn resize_hints_changed(&self) {}
+
+    fn request_resize(&self, new_size: GuiSize) -> Result<(), HostError> {
+        self.resize.store(new_size.pack_to_u64(), Relaxed);
+        Ok(())
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        Err(HostError::Message("only the app shows the editor"))
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        Err(HostError::Message("only the app hides the editor"))
+    }
+
+    fn closed(&self, _was_destroyed: bool) {
+        self.editor_closed.store(true, Relaxed);
+    }
+}
+
+impl HostLogImpl for Shared {
+    fn log(&self, severity: LogSeverity, message: &str) {
+        eprintln!("km-host: plugin [{severity}] {message}");
+    }
+}
+
+impl HostThreadCheckImpl for Shared {
+    fn is_main_thread(&self) -> bool {
+        thread_token() == self.main_thread
+    }
+
+    fn is_audio_thread(&self) -> bool {
+        thread_token() == self.audio_thread.load(Relaxed)
+    }
+}
+
+/// Requests the plugin makes on the main thread.
+#[derive(Default)]
+struct MainThread {
+    /// What the main loop has not been told yet.
+    pending: RefCell<Host>,
+    /// The timers and descriptors the plugin has registered right now.
+    timers: RefCell<Vec<u32>>,
+    fds: RefCell<Vec<RawFd>>,
+    latency_changed: Cell<bool>,
+}
+
+impl MainThreadHandler<'_> for MainThread {}
+
+impl MainThread {
+    /// Whether the plugin has timer `id`.  If not, the main loop still runs
+    /// it (it was unregistered a moment ago, or belongs to a plugin this
+    /// process hosted before) and is told to stop.
+    fn has_timer(&self, id: u32) -> bool {
+        let known = self.timers.borrow().contains(&id);
+        if !known {
+            self.pending.borrow_mut().remove_timers.push(id);
+        }
+        known
+    }
+
+    /// Like [`Self::has_timer`], for a watched descriptor.
+    fn has_fd(&self, fd: RawFd) -> bool {
+        let known = self.fds.borrow().contains(&fd);
+        if !known {
+            self.pending.borrow_mut().remove_fds.push(fd);
+        }
+        known
+    }
+}
+
+impl HostTimerImpl for MainThread {
+    fn register_timer(&self, period_ms: u32) -> Result<TimerId, HostError> {
+        // One counter for the process: an id never names two timers, even
+        // after another plugin is loaded into this helper.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        self.timers.borrow_mut().push(id);
+        self.pending.borrow_mut().add_timers.push(TimerRequest {
+            id,
+            // A period of zero would spin the main loop.
+            period: Duration::from_millis(period_ms.max(1).into()),
+        });
+        Ok(TimerId(id))
+    }
+
+    fn unregister_timer(&self, TimerId(id): TimerId) -> Result<(), HostError> {
+        self.timers.borrow_mut().retain(|&t| t != id);
+        let mut pending = self.pending.borrow_mut();
+        pending.add_timers.retain(|t| t.id != id);
+        pending.remove_timers.push(id);
+        Ok(())
+    }
+}
+
+impl HostPosixFdImpl for MainThread {
+    /// Also replaces an earlier registration of `fd`.
+    fn register_fd(&self, fd: RawFd, flags: FdFlags) -> Result<(), HostError> {
+        self.unregister_fd(fd)?;
+        if !flags.contains(FdFlags::READ) {
+            return Err(HostError::Message(
+                "descriptors are only watched for reading",
+            ));
+        }
+        self.fds.borrow_mut().push(fd);
+        self.pending.borrow_mut().add_fds.push(fd);
+        Ok(())
+    }
+
+    fn modify_fd(&self, fd: RawFd, flags: FdFlags) -> Result<(), HostError> {
+        self.register_fd(fd, flags)
+    }
+
+    fn unregister_fd(&self, fd: RawFd) -> Result<(), HostError> {
+        self.fds.borrow_mut().retain(|&f| f != fd);
+        let mut pending = self.pending.borrow_mut();
+        pending.add_fds.retain(|&f| f != fd);
+        pending.remove_fds.push(fd);
+        Ok(())
+    }
+}
+
+impl HostParamsImplMainThread for MainThread {
+    fn rescan(&self, _flags: ParamRescanFlags) {
+        let notices = &mut self.pending.borrow_mut().notices;
+        if !notices.contains(&Notice::ParamsChanged) {
+            notices.push(Notice::ParamsChanged);
+        }
+    }
+
+    // The helper keeps no automation or modulation that could be cleared.
+    fn clear(&self, _param_id: ClapId, _flags: ParamClearFlags) {}
+}
+
+impl HostStateImpl for MainThread {
+    fn mark_dirty(&self) {
+        let notices = &mut self.pending.borrow_mut().notices;
+        if !notices.contains(&Notice::StateDirty) {
+            notices.push(Notice::StateDirty);
+        }
+    }
+}
+
+impl HostLatencyImpl for MainThread {
+    fn changed(&self) {
+        self.latency_changed.set(true);
+    }
+}
+
+struct KmHost;
+
+impl HostHandlers for KmHost {
+    type Shared<'a> = Shared;
+    type MainThread<'a> = MainThread;
+    type AudioProcessor<'a> = ();
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Shared) {
+        builder
+            .register::<HostGui>()
+            .register::<HostTimer>()
+            .register::<HostPosixFd>()
+            .register::<HostParams>()
+            .register::<HostState>()
+            .register::<HostLatency>()
+            .register::<HostLog>()
+            .register::<HostThreadCheck>();
+    }
+}
+
+/// The parameter edit in an event a plugin sent out, if it is one.
+fn edit_of(event: &UnknownEvent) -> Option<(u32, Edit)> {
+    let (id, edit) = match event.as_core_event()? {
+        CoreEventSpace::ParamValue(e) => (e.param_id(), Edit::Value(e.value())),
+        CoreEventSpace::ParamGestureBegin(e) => (e.param_id(), Edit::Begin),
+        CoreEventSpace::ParamGestureEnd(e) => (e.param_id(), Edit::End),
+        _ => return None,
+    };
+    Some((id?.get(), edit))
+}
+
+/// A plugin's output event list that keeps only parameter edits.
+struct Edits<F>(F);
+
+impl<F: FnMut(u32, Edit)> OutputEventBuffer for Edits<F> {
+    fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
+        if let Some((id, edit)) = edit_of(event) {
+            (self.0)(id, edit);
+        }
+        Ok(())
+    }
+}
+
+// ── main-thread half ────────────────────────────────────────────────────────
+
+struct ClapBackend {
+    instance: PluginInstance<KmHost>,
+    desc: PluginDesc,
+    audio_ports: Option<PluginAudioPorts>,
+    params: Option<PluginParams>,
+    state: Option<PluginState>,
+    /// `None` also if the plugin has an editor of a kind we cannot embed.
+    gui: Option<PluginGui>,
+    timer: Option<PluginTimer>,
+    posix_fd: Option<PluginPosixFd>,
+    latency: Option<PluginLatency>,
+    /// Edits seen by the processor of the last activation.
+    edits: Option<rtrb::Consumer<(u32, Edit)>>,
+    /// The latency the app knows of.
+    reported_latency: u32,
+    editor_open: bool,
+}
 
 pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
-    let _ = (path, plugin_id);
-    Err("CLAP hosting is not built yet".into())
+    // SAFETY: loading a plugin runs its code, which can do anything; keeping
+    // that out of the app is what this helper process is for.
+    let entry =
+        unsafe { PluginEntry::load(path) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    let factory = entry
+        .get_plugin_factory()
+        .ok_or("the file has no CLAP plugin factory")?;
+    let has_id = |id: Option<&CStr>| id.is_some_and(|id| id.to_bytes() == plugin_id.as_bytes());
+    let descriptor = factory
+        .plugin_descriptors()
+        .find(|d| plugin_id.is_empty() || has_id(d.id()))
+        .ok_or_else(|| format!("no plugin `{plugin_id}` in {}", path.display()))?;
+    let id = descriptor.id().ok_or("the plugin has no id")?;
+    let info = HostInfo::new(
+        "Kapellmeister",
+        "Kapellmeister",
+        "",
+        env!("CARGO_PKG_VERSION"),
+    )
+    .map_err(|e| e.to_string())?;
+    let main_thread = thread_token();
+    let mut instance = PluginInstance::<KmHost>::new(
+        move |_| Shared {
+            main_thread,
+            audio_thread: AtomicUsize::new(0),
+            callback: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
+            flush: AtomicBool::new(false),
+            resize: AtomicU64::new(0),
+            editor_closed: AtomicBool::new(false),
+        },
+        |_| MainThread::default(),
+        &entry,
+        id,
+        &info,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let plugin = instance.plugin_handle();
+    let audio_ports: Option<PluginAudioPorts> = plugin.get_extension();
+    let gui = plugin
+        .get_extension()
+        .filter(|gui: &PluginGui| gui.is_api_supported(&plugin, EMBEDDED_X11));
+    let text = |s: Option<&CStr>| s.map(|s| s.to_string_lossy().into_owned());
+    let desc = PluginDesc {
+        id: text(Some(id)).unwrap_or_default(),
+        name: text(descriptor.name()).unwrap_or_default(),
+        vendor: text(descriptor.vendor()).unwrap_or_default(),
+        version: text(descriptor.version()).unwrap_or_default(),
+        is_instrument: descriptor.features().any(|f| f == INSTRUMENT)
+            || audio_ports.is_none_or(|ports| ports.count(&plugin, true) == 0),
+        has_editor: gui.is_some(),
+    };
+    Ok(Box::new(ClapBackend {
+        desc,
+        audio_ports,
+        params: plugin.get_extension(),
+        state: plugin.get_extension(),
+        gui,
+        timer: plugin.get_extension(),
+        posix_fd: plugin.get_extension(),
+        latency: plugin.get_extension(),
+        edits: None,
+        reported_latency: 0,
+        editor_open: false,
+        instance,
+    }))
+}
+
+impl ClapBackend {
+    /// Silent buffers for every channel of every audio port on one side:
+    /// a plugin is free to touch all the ports it declares.
+    fn port_buffers(&mut self, is_input: bool, frames: usize) -> Vec<Vec<Vec<f32>>> {
+        let plugin = self.instance.plugin_handle();
+        let channels: Vec<u32> = match self.audio_ports {
+            Some(ports) => (0..ports.count(&plugin, is_input))
+                .map(|index| {
+                    ports
+                        .get(&plugin, index, is_input, &mut AudioPortInfoBuffer::new())
+                        .map_or(0, |info| info.channel_count)
+                })
+                .collect(),
+            // No ports declared: the chain's stereo output is all there is.
+            None if is_input => Vec::new(),
+            None => vec![2],
+        };
+        channels
+            .into_iter()
+            .map(|count| vec![vec![0.0; frames]; count as usize])
+            .collect()
+    }
+}
+
+impl Backend for ClapBackend {
+    fn desc(&self) -> PluginDesc {
+        self.desc.clone()
+    }
+
+    fn activate(
+        &mut self,
+        sample_rate: f64,
+        max_frames: u32,
+    ) -> Result<(Box<dyn Processor>, Activated), String> {
+        if max_frames == 0 || sample_rate <= 0.0 {
+            return Err("cannot activate without a sample rate and a block size".into());
+        }
+        // A processor that died with a panicking audio thread never came
+        // back through `deactivate`.
+        let _ = self.instance.try_deactivate();
+        let frames = max_frames as usize;
+        let inputs = self.port_buffers(true, frames);
+        let outputs = self.port_buffers(false, frames);
+        let config = PluginAudioConfiguration {
+            sample_rate,
+            min_frames_count: 1,
+            max_frames_count: max_frames,
+        };
+        let mut plugin = self
+            .instance
+            .activate(|_, _| (), config)
+            .map_err(|e| e.to_string())?;
+        let audio = plugin.plugin_handle();
+        let tail = audio
+            .get_extension::<PluginTail>()
+            .map_or(0, |ext| ext.get(&audio).to_raw());
+        let main = self.instance.plugin_handle();
+        self.reported_latency = self.latency.map_or(0, |ext| ext.get(&main));
+        let (edits, consumer) = rtrb::RingBuffer::new(EDIT_RING);
+        self.edits = Some(consumer);
+        let channels = |ports: &[Vec<Vec<f32>>]| ports.iter().map(Vec::len).sum();
+        let processor = ClapProcessor {
+            plugin: plugin.into(),
+            is_instrument: self.desc.is_instrument,
+            max_frames: frames,
+            input_ports: AudioPorts::with_capacity(channels(&inputs), inputs.len()),
+            output_ports: AudioPorts::with_capacity(channels(&outputs), outputs.len()),
+            inputs,
+            outputs,
+            events: EventBuffer::with_capacity(MAX_EVENTS),
+            edits,
+        };
+        let activated = Activated {
+            latency: self.reported_latency,
+            tail,
+        };
+        Ok((Box::new(processor), activated))
+    }
+
+    fn deactivate(&mut self, processor: Box<dyn Processor>) {
+        // Dropping it stops processing and lets go of the instance.
+        drop(processor);
+        let _ = self.instance.try_deactivate();
+    }
+
+    fn params(&mut self) -> Vec<wire::ParamInfo> {
+        let Some(params) = self.params else {
+            return Vec::new();
+        };
+        let plugin = self.instance.plugin_handle();
+        let mut buffer = ParamInfoBuffer::new();
+        (0..params.count(&plugin))
+            .filter_map(|index| {
+                let info = params.get_info(&plugin, index, &mut buffer)?;
+                let stepped = info.flags.contains(ParamInfoFlags::IS_STEPPED);
+                let range = info.max_value - info.min_value;
+                Some(wire::ParamInfo {
+                    id: info.id.get(),
+                    name: String::from_utf8_lossy(info.name).into_owned(),
+                    group: String::from_utf8_lossy(info.module).into_owned(),
+                    min: info.min_value,
+                    max: info.max_value,
+                    default: info.default_value,
+                    value: params
+                        .get_value(&plugin, info.id)
+                        .unwrap_or(info.default_value),
+                    unit: String::new(),
+                    steps: if stepped { (range as u32).max(1) } else { 0 },
+                    automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
+                })
+            })
+            .collect()
+    }
+
+    fn state(&mut self) -> Result<Vec<u8>, String> {
+        let state = self.state.ok_or("the plugin has no state")?;
+        let mut bytes = Vec::new();
+        state
+            .save(&self.instance.plugin_handle(), &mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    fn set_state(&mut self, mut state: &[u8]) -> Result<(), String> {
+        let ext = self.state.ok_or("the plugin has no state")?;
+        ext.load(&self.instance.plugin_handle(), &mut state)
+            .map_err(|e| e.to_string())
+    }
+
+    fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {
+        let gui = self.gui.ok_or("the plugin has no X11 editor")?;
+        self.close_editor();
+        let plugin = self.instance.plugin_handle();
+        gui.create(&plugin, EMBEDDED_X11)
+            .map_err(|e| e.to_string())?;
+        // A plugin that does not scale its editor refuses; that is fine.
+        let _ = gui.set_scale(&plugin, 1.0);
+        let opened = (|| {
+            let size = gui.get_size(&plugin).ok_or("the editor has no size")?;
+            let parent = Window::from_x11_handle(c_ulong::from(parent));
+            // SAFETY: `parent` is the helper's editor window, which lives
+            // until the main loop has closed this editor again.
+            unsafe { gui.set_parent(&plugin, parent) }.map_err(|e| e.to_string())?;
+            gui.show(&plugin).map_err(|e| e.to_string())?;
+            Ok((size.width, size.height))
+        })();
+        match opened {
+            Ok(_) => self.editor_open = true,
+            Err(_) => gui.destroy(&plugin),
+        }
+        opened
+    }
+
+    fn close_editor(&mut self) {
+        if let (true, Some(gui)) = (std::mem::take(&mut self.editor_open), self.gui) {
+            let plugin = self.instance.plugin_handle();
+            let _ = gui.hide(&plugin);
+            gui.destroy(&plugin);
+        }
+    }
+
+    fn editor_resized(&mut self, width: u32, height: u32) {
+        let (true, Some(gui)) = (self.editor_open, self.gui) else {
+            return;
+        };
+        let plugin = self.instance.plugin_handle();
+        if gui.can_resize(&plugin) {
+            let size = GuiSize { width, height };
+            let size = gui.adjust_size(&plugin, size).unwrap_or(size);
+            let _ = gui.set_size(&plugin, size);
+        }
+    }
+
+    fn idle(&mut self, host: &mut Host) {
+        let callback = |shared: &Shared| shared.callback.swap(false, Relaxed);
+        if self.instance.access_shared_handler(callback) {
+            self.instance.call_on_main_thread_callback();
+        }
+        let (flush, restart, closed, resize) = self.instance.access_shared_handler(|shared| {
+            (
+                shared.flush.swap(false, Relaxed),
+                shared.restart.swap(false, Relaxed),
+                shared.editor_closed.swap(false, Relaxed),
+                shared.resize.swap(0, Relaxed),
+            )
+        });
+        // An active plugin flushes on the audio thread, with its next block.
+        if flush
+            && let (Some(params), Some(mut plugin)) =
+                (self.params, self.instance.inactive_plugin_handle())
+        {
+            let mut edits = Edits(|id, edit| host.notices.push(Notice::ParamEdit { id, edit }));
+            let mut edits = OutputEvents::from_buffer(&mut edits);
+            params.flush(&mut plugin, &InputEvents::empty(), &mut edits);
+        }
+        if let Some(edits) = &mut self.edits {
+            while let Ok((id, edit)) = edits.pop() {
+                host.notices.push(Notice::ParamEdit { id, edit });
+            }
+        }
+        // Restarting is the app's business; what can be told from here is a
+        // latency the plugin already reports differently.
+        let latency_changed = self.instance.access_handler(|h| h.latency_changed.take());
+        if (restart || latency_changed)
+            && let Some(latency) = self.latency
+        {
+            let samples = latency.get(&self.instance.plugin_handle());
+            if samples != self.reported_latency {
+                self.reported_latency = samples;
+                host.notices.push(Notice::LatencyChanged { samples });
+            }
+        }
+        if resize != 0 {
+            let size = GuiSize::unpack_from_u64(resize);
+            host.resize = Some((size.width, size.height));
+        }
+        if closed && self.editor_open {
+            self.close_editor();
+            host.close_editor = true;
+            host.notices.push(Notice::EditorClosed);
+        }
+
+        let pending = self.instance.access_handler(|h| h.pending.take());
+        host.notices.extend(pending.notices);
+        host.add_timers.extend(pending.add_timers);
+        host.remove_timers.extend(pending.remove_timers);
+        host.add_fds.extend(pending.add_fds);
+        host.remove_fds.extend(pending.remove_fds);
+    }
+
+    fn timer(&mut self, id: u32) {
+        if let Some(timer) = self.timer
+            && self.instance.access_handler(|h| h.has_timer(id))
+        {
+            timer.on_timer(&self.instance.plugin_handle(), TimerId(id));
+        }
+    }
+
+    fn fd_ready(&mut self, fd: RawFd) {
+        if let Some(posix_fd) = self.posix_fd
+            && self.instance.access_handler(|h| h.has_fd(fd))
+        {
+            posix_fd.on_fd(&self.instance.plugin_handle(), fd, FdFlags::READ);
+        }
+    }
+}
+
+impl Drop for ClapBackend {
+    fn drop(&mut self) {
+        self.close_editor();
+        // `instance` goes next: it deactivates the plugin if it still is
+        // active and destroys it, here on the main thread.
+    }
+}
+
+// ── audio-thread half ───────────────────────────────────────────────────────
+
+struct ClapProcessor {
+    plugin: PluginAudioProcessor<KmHost>,
+    is_instrument: bool,
+    /// The block size the plugin was activated with.
+    max_frames: usize,
+    /// One buffer per channel of every audio port the plugin declares.
+    inputs: Vec<Vec<Vec<f32>>>,
+    outputs: Vec<Vec<Vec<f32>>>,
+    input_ports: AudioPorts,
+    output_ports: AudioPorts,
+    events: EventBuffer,
+    edits: rtrb::Producer<(u32, Edit)>,
+}
+
+impl ClapProcessor {
+    fn set_audio_thread(&self, token: usize) {
+        self.plugin
+            .access_shared_handler(|shared| shared.audio_thread.store(token, Relaxed));
+    }
+
+    /// Run the plugin for one block.  `None`: it failed, nothing was written.
+    fn render(&mut self, block: &mut Block<'_>) -> Option<()> {
+        let frames = block.output[0].len().min(self.max_frames);
+        if frames == 0 {
+            return Some(());
+        }
+        self.set_audio_thread(thread_token());
+        let plugin = self.plugin.ensure_processing_started().ok()?;
+
+        self.events.clear();
+        let last = frames as u32 - 1;
+        for e in block.events {
+            let time = e.offset.min(last);
+            let (chan, key) = (e.chan & 0x0F, e.key & 0x7F);
+            let pckn = Pckn::new(0u8, chan, key, Match::All);
+            match e.kind {
+                EV_NOTE_ON => self.events.push(&NoteOnEvent::new(time, pckn, e.value)),
+                EV_NOTE_OFF => self.events.push(&NoteOffEvent::new(time, pckn, e.value)),
+                EV_PARAM => {
+                    if let Some(id) = ClapId::from_raw(e.id) {
+                        let all = Pckn::match_all();
+                        self.events
+                            .push(&ParamValueEvent::new(time, id, all, e.value));
+                    }
+                }
+                EV_CC => {
+                    let value = (e.value.clamp(0.0, 1.0) * 127.0).round() as u8;
+                    let data = [0xB0 | chan, key, value];
+                    self.events.push(&MidiEvent::new(time, 0, data));
+                }
+                EV_PITCH_BEND => {
+                    // 14 bits, centre 8192.
+                    let bend = ((e.value.clamp(-1.0, 1.0) + 1.0) * 8192.0).min(16383.0) as u16;
+                    let data = [0xE0 | chan, (bend & 0x7F) as u8, (bend >> 7) as u8];
+                    self.events.push(&MidiEvent::new(time, 0, data));
+                }
+                _ => {}
+            }
+        }
+
+        let t = block.transport;
+        let mut flags = TransportFlags::empty();
+        flags.set(
+            TransportFlags::HAS_TEMPO | TransportFlags::HAS_BEATS_TIMELINE,
+            t.tempo > 0.0,
+        );
+        flags.set(
+            TransportFlags::HAS_TIME_SIGNATURE,
+            t.sig_num > 0 && t.sig_den > 0,
+        );
+        flags.set(TransportFlags::IS_PLAYING, t.flags & TRANSPORT_PLAYING != 0);
+        let transport = TransportEvent {
+            header: EventHeader::default(),
+            flags,
+            song_pos_beats: BeatTime::from_float(t.beat),
+            song_pos_seconds: Default::default(),
+            tempo: t.tempo,
+            tempo_inc: 0.0,
+            loop_start_beats: Default::default(),
+            loop_end_beats: Default::default(),
+            loop_start_seconds: Default::default(),
+            loop_end_seconds: Default::default(),
+            bar_start: BeatTime::from_float(t.bar_beat),
+            bar_number: t.bar,
+            time_signature_numerator: t.sig_num,
+            time_signature_denominator: t.sig_den,
+        };
+
+        // An instrument's inputs (if it has any) stay silent.
+        // shortcut: a mono main input gets the left channel only; mix down
+        // here once a mono effect matters.
+        if !self.is_instrument
+            && let Some(main) = self.inputs.first_mut()
+        {
+            for (channel, input) in main.iter_mut().zip(block.input) {
+                channel[..frames].copy_from_slice(&input[..frames]);
+            }
+        }
+        let inputs = self
+            .input_ports
+            .with_input_buffers(self.inputs.iter_mut().map(|port| {
+                AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        port.iter_mut()
+                            .map(|channel| InputChannel::variable(&mut channel[..frames])),
+                    ),
+                }
+            }));
+        let mut outputs = self
+            .output_ports
+            .with_output_buffers(self.outputs.iter_mut().map(|port| AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_output_only(
+                    port.iter_mut().map(|channel| &mut channel[..frames]),
+                ),
+            }));
+        let edits = &mut self.edits;
+        // A full ring drops the edit: the audio thread cannot wait.
+        let mut edits = Edits(|id, edit| {
+            let _ = edits.push((id, edit));
+        });
+        plugin
+            .process(
+                &inputs,
+                &mut outputs,
+                &self.events.as_input(),
+                &mut OutputEvents::from_buffer(&mut edits),
+                None,
+                Some(&transport),
+            )
+            .ok()?;
+
+        // The chain is stereo: a mono main output goes to both sides.
+        let main = self.outputs.first().filter(|port| !port.is_empty())?;
+        for (side, out) in block.output.iter_mut().enumerate() {
+            let channel = &main[side.min(main.len() - 1)];
+            out[..frames].copy_from_slice(&channel[..frames]);
+            out[frames..].fill(0.0);
+        }
+        Some(())
+    }
+}
+
+impl Processor for ClapProcessor {
+    fn process(&mut self, block: &mut Block<'_>) {
+        if self.render(block).is_none() {
+            for out in &mut block.output {
+                out.fill(0.0);
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.set_audio_thread(thread_token());
+        self.plugin.ensure_processing_stopped();
+        self.set_audio_thread(0);
+    }
+}
+
+impl Drop for ClapProcessor {
+    /// Normally `stop` has already run on the audio thread and this does
+    /// nothing.  If that thread died instead, whoever drops the processor
+    /// has its role for the moment.
+    fn drop(&mut self) {
+        self.set_audio_thread(thread_token());
+        self.plugin.ensure_processing_stopped();
+        self.set_audio_thread(0);
+    }
 }
