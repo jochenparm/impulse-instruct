@@ -229,10 +229,22 @@ fn a_save_does_not_write_over_what_another_instance_saved() {
 }
 
 /// Start an instance on `data` as after a restart: the autosave reopens.
+/// The instance before lets go of the autosave once its autosave thread
+/// next looks, so this waits for that.
 fn restart(data: &std::path::Path) -> (Conductor, Handle) {
-    let conductor = conductor();
-    let projects = Handle::start(conductor.clone(), data.to_path_buf());
-    (conductor, projects)
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let conductor = conductor();
+        let projects = Handle::start(conductor.clone(), data.to_path_buf());
+        if projects.autosaves() {
+            return (conductor, projects);
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the autosave stayed taken"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

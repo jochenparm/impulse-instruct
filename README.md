@@ -10,6 +10,14 @@ The Producer and its players can compose alongside you. Give the Producer a musi
 
 Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The original built-in synthesizer is available at [v0.8.0](https://github.com/jochenparm/impulse-instruct/tree/v0.8.0).
 
+## Projects
+
+The **Project** menu starts, opens and saves projects (Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S; use the menu while a text field has the focus). A project lives under its name in `~/.kapellmeister/projects/`, with every plugin's sound inside. Replacing a project that has unsaved changes asks first; what you throw away is kept as `~/.kapellmeister/discarded.kmproj` until the next time. **Export** writes a copy anywhere and **Import** opens one from anywhere as a project without a name, through the desktop's file chooser (on Linux the desktop portal, or Zenity without one).
+
+The session is autosaved every minute while it changes, before a plugin starts, after every save and when the window closes, and reopened at the next start, also after a crash. A second Kapellmeister on the same data folder neither reopens nor autosaves it. A plain save does not write over a project another instance saved since; save it under another name, or replace it on purpose. Which clips are launched is saved with the project, but launching one is not an unsaved change: it is playing, like pressing play.
+
+The Producer can list, save, open and start projects by name too, once its turn is over and never over unsaved work. Agents, the HTTP API and MCP name projects; only the window takes a path.
+
 ## Editing and playback
 
 Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
@@ -68,7 +76,6 @@ The Producer and players can look up hardware controls by name with `list_device
 
 Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 
-- Saving and reopening a project. The app starts empty. What survives a session is exported audio and MIDI, the sound library, plugin profiles and the studio's MIDI routes.
 - Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
 - In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
 - Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
@@ -103,11 +110,15 @@ Choose the Producer and player models in the `roles` section of `config.json`. E
 
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
-Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
+Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `save_project`, `open_project` and `new_project` work by name and never replace or discard anything. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
 ```
 GET  /api/status            name and version
-GET  /api/project           the project and what is playing
+GET  /api/project           the project and what is playing, and its epoch (which opened project it is)
+GET  /api/projects          the saved projects, and which one is open and whether it has unsaved changes
+POST /api/projects/save     {} saves under the project's name, {"name": "Song"} under a new one ("replace": true writes over another)
+POST /api/projects/open     {"name": "Song"}; refused with unsaved changes unless "discard": true
+POST /api/projects/new      {}; the same
 POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
 POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision

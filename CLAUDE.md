@@ -36,7 +36,7 @@ Linux only.
 | `src/model/mod.rs` | The project: tracks, clips, notes (960 ticks per quarter; probability, ratchet, A:B condition), tempo, locks, the brief (what was decided; every agent reads it); `Performance` = what plays (not saved, not undone). Shared pointers inside, so snapshots are cheap. |
 | `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
 | `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
-| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. `ClockStatus::anchor()`: where the song is in time, published every block by the clock that runs (`Anchor::tick_at`). |
+| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. `ClockStatus::anchor()`: where the song is in time, published every block by the clock that runs (`Anchor::tick_at`). `Handle::open` puts another project in place of the session (`View::opened`, `View::epoch`); `submit_in`, `submit_expecting` and `user_edit_in` refuse with `REPLACED` what was prepared for a project that is no longer open, and the agents, the window and the API carry the epoch they began in. |
 | `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table; clip automation as `Param` events, one per parameter and frame. `RenderState::end_at(tick)` ends the song there (a bounce's end). |
 | `src/model/mixer.rs`, `src/command/mixer.rs` | Inserts (at most 7 per strip), buses, post-fader sends, the master, clip automation (straight lines between points), and their commands. |
 | `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then every chain in its helpers through shared memory, one after another on the callback's core against one deadline: each track (instrument, inserts, fader, sends), each bus, the master's inserts and gain, then the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
@@ -59,6 +59,7 @@ Linux only.
 | `src/midi/device.rs`, `src/ui/devices.rs` | Named hardware profiles, reviewed SysEx and the Devices panel. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, clip automation, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/projects.rs` | The Project menu (Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S): named projects, confirmations before replacing or discarding, export and import through the desktop's file chooser (rfd); every operation, edit and queued shortcut bound to the project the window showed. |
 | `src/ui/automation.rs` | Edits instrument and insert envelopes in plugin units through `SetAutomation`. It shares the timeline's tick geometry. |
 | `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. The window shows it as the **MIDI monitor** tab. |
 | `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
@@ -66,6 +67,7 @@ Linux only.
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
+| `src/projects/mod.rs`, `src/projects/file.rs`, `src/api/projects.rs` | **Project files**: `projects::Handle` saves, opens, starts, exports and imports one operation at a time, keeps the autosave (every minute, before a plugin starts through the supervisor's `before_load` hook, after a save, at exit; reopened at start) and the unsaved-changes baseline; `in_epoch(epoch)` binds a delayed operation to the project it was asked for. A save takes every named slot's state from the engine (`Supervisor::project_states`) and, under the projects folder's write lock, refuses to write over another instance's save. `file.rs` (pure): format 1, read back before written. HTTP and MCP by name only. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
 | `src/command/catalog.rs`, `src/api/mcp.rs`, `src/osc.rs` | Named command schemas come from `Command`. Streamable HTTP MCP at `/mcp`, named REST routes and OSC submit edits through the conductor. |
 | `src/agent/mod.rs` | **The agents**: the band leader thread and `Handle` (prompt, cancel, jam, heat, the Producer's voice, what the user said). `take_turn` runs one turn for the Producer or a player and lands what it staged as one transaction (`submit_expecting`, staged again on the current project if ids moved); `prompt_turn` is a Producer turn for the user. |
@@ -146,6 +148,8 @@ GET  /api/project                project, performance, undo/redo labels
 POST /api/cmd                    {"cmd": "add_track", "name": "Bass", "role": "bass"}
 POST /api/cmd                    {"label": "...", "at": "next_bar", "cmds": [ ... ]}   one transaction
 GET  /api/log?since=<rev>        log entries after a revision
+GET  /api/projects               {"current": {"name", "dirty", "busy"}, "projects": [{"name", "modified"}]}
+POST /api/projects/save          {"name"?, "replace"?}; /open {"name", "discard"?}; /new {"discard"?}: 409 with the reason
 POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
@@ -173,7 +177,6 @@ plugin key included).
 
 ## Not yet built
 
-- Project files: save, open, autosave, plugin state on disk. The app starts with `Session::default()`.
 - Parallel plugin chains (all chains run on the callback's core), level meters, an engine status line in the window.
 - Piano roll: velocity, length edits, other grids, per-note probability, ratchet and condition. Clip and track locks, swing and meter controls, hiring and dismissing players in the window.
 - Modulators beyond the LFO shapes; device profiles in the monitor and program names; a tested `rtpmidid` session.
