@@ -1,0 +1,265 @@
+// ─── tests/agent_tests.rs ─────────────────────────────────────────────────────
+// A whole Producer turn (src/agent/mod.rs) against a real conductor, with a
+// scripted or keyword-driven stand-in for the model.  No network.
+
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::agent::{Line, Memory, Who, label, take_turn};
+use crate::command::{At, Author, Command, Session, Transaction};
+use crate::conductor::{Handle, spawn};
+use crate::llm::backend::BackendError;
+use crate::llm::chat::{ChatBackend, Item, Reply, Request};
+use crate::llm::mock::{MockBackend, calls, says};
+use crate::model::{ClipId, LockTarget};
+
+const WAIT: Duration = Duration::from_secs(2);
+
+fn conductor() -> Handle {
+    spawn(Session::default(), Box::new(|_| true)).0
+}
+
+fn ask(
+    backend: &mut dyn ChatBackend,
+    handle: &Handle,
+    memory: &mut Memory,
+    prompt: &str,
+) -> Vec<Line> {
+    take_turn(
+        backend,
+        handle,
+        &[],
+        memory,
+        prompt,
+        &AtomicBool::new(false),
+    )
+}
+
+fn user(handle: &Handle, label: &str, cmd: Command) {
+    let tx = Transaction {
+        author: Author::User,
+        label: label.into(),
+        at: At::Now,
+        cmds: vec![cmd],
+    };
+    handle.submit(tx).recv_timeout(WAIT).unwrap().unwrap();
+}
+
+fn notes(text: &[Line]) -> Vec<&str> {
+    text.iter()
+        .filter(|l| l.who == Who::Note)
+        .map(|l| l.text.as_str())
+        .collect()
+}
+
+fn beat() -> [Result<Reply, BackendError>; 3] {
+    let kick = json!({ "start": 0, "len": 240, "pitch": 36 });
+    [
+        Ok(calls(&[(
+            "add_track",
+            json!({ "name": "Drums", "role": "drums" }),
+        )])),
+        Ok(calls(&[(
+            "add_clip",
+            json!({ "track": 0, "bars": 1, "notes": [kick], "launch": true }),
+        )])),
+        Ok(says("A kick on the one, playing.")),
+    ]
+}
+
+#[test]
+fn a_turn_lands_as_one_undo_step_labelled_with_the_producer_and_the_request() {
+    let handle = conductor();
+    let mut backend = MockBackend::scripted(beat());
+    let lines = ask(
+        &mut backend,
+        &handle,
+        &mut Memory::default(),
+        "make  a\nbeat",
+    );
+    assert_eq!(
+        lines[0],
+        Line {
+            who: Who::Producer,
+            text: "A kick on the one, playing.".into()
+        }
+    );
+    assert_eq!(notes(&lines), ["Applied as one step (2 changes)."]);
+
+    let view = handle.view();
+    assert_eq!(view.session.project.tracks.len(), 1);
+    assert_eq!(view.session.project.rev, 1, "two commands, one revision");
+    let entry = view.log.last().unwrap();
+    assert_eq!(entry.author, Author::Agent("Producer".into()));
+    assert_eq!(entry.label, "Producer: make a beat");
+    assert_eq!(view.undo.as_deref(), Some("Producer: make a beat"));
+
+    // One undo takes the whole turn back.
+    assert_eq!(
+        handle.undo().recv_timeout(WAIT).unwrap().as_deref(),
+        Some("Producer: make a beat")
+    );
+    assert!(handle.view().session.project.tracks.is_empty());
+}
+
+#[test]
+fn the_label_is_one_short_line() {
+    assert_eq!(label("slower"), "Producer: slower");
+    let long = label(&"very ".repeat(40));
+    assert!(
+        long.ends_with("...") && long.chars().count() <= "Producer: ".len() + 63,
+        "{long}"
+    );
+}
+
+/// A model whose last answer arrives only after the user has locked the clip
+/// the turn wrote into.
+struct LockedMeanwhile<'a> {
+    inner: MockBackend,
+    handle: &'a Handle,
+}
+
+impl ChatBackend for LockedMeanwhile<'_> {
+    fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
+        if self.inner.script.len() == 1 {
+            user(
+                self.handle,
+                "lock",
+                Command::Lock {
+                    target: LockTarget::Clip(ClipId(1)),
+                },
+            );
+        }
+        self.inner.round(request)
+    }
+}
+
+#[test]
+fn a_turn_the_conductor_refuses_is_reported_and_changes_nothing() {
+    let handle = conductor();
+    ask(
+        &mut MockBackend::scripted(beat()),
+        &handle,
+        &mut Memory::default(),
+        "make a beat",
+    );
+    let rev = handle.view().session.project.rev;
+    let script = [
+        Ok(calls(&[
+            ("set_tempo", json!({ "bpm": 90 })),
+            ("write_notes", json!({ "clip": 1, "notes": [] })),
+        ])),
+        Ok(says("Slower, and the clip is empty now.")),
+    ];
+    let mut backend = LockedMeanwhile {
+        inner: MockBackend::scripted(script),
+        handle: &handle,
+    };
+    let lines = ask(
+        &mut backend,
+        &handle,
+        &mut Memory::default(),
+        "slower and clear the clip",
+    );
+    let note = notes(&lines).join(" ");
+    assert!(
+        note.starts_with("Not applied:") && note.contains("locked"),
+        "{note}"
+    );
+    let view = handle.view();
+    assert_eq!(
+        view.session.project.tempo.bpm, 120.0,
+        "the tempo change went with the rest"
+    );
+    assert_eq!(
+        view.session.project.rev,
+        rev + 1,
+        "only the user's lock happened"
+    );
+}
+
+#[test]
+fn a_failed_turn_says_why_and_applies_nothing() {
+    let handle = conductor();
+    let mut backend = MockBackend::scripted([
+        Ok(calls(&[("set_tempo", json!({ "bpm": 90 }))])),
+        Err(BackendError::BudgetExhausted),
+    ]);
+    let lines = ask(&mut backend, &handle, &mut Memory::default(), "slower");
+    let note = notes(&lines).join(" ");
+    assert!(
+        note.contains("spending limit") && note.contains("Nothing was changed"),
+        "{note}"
+    );
+    assert_eq!(handle.view().session.project.rev, 0);
+}
+
+#[test]
+fn the_next_turn_is_told_what_the_user_changed_and_what_was_said() {
+    let handle = conductor();
+    let mut memory = Memory::default();
+    ask(
+        &mut MockBackend::scripted(beat()),
+        &handle,
+        &mut memory,
+        "make a beat",
+    );
+    user(&handle, "tempo by hand", Command::SetTempo { bpm: 140.0 });
+
+    let mut backend = MockBackend::scripted([Ok(says("Nothing to add."))]);
+    ask(&mut backend, &handle, &mut memory, "anything else?");
+    let Some(Item::User(opening)) = backend.seen[0].first() else {
+        panic!("no opening")
+    };
+    assert!(
+        opening.contains("140 BPM"),
+        "the project as it is now:\n{opening}"
+    );
+    assert!(
+        opening.contains("Changed by others") && opening.contains("tempo by hand"),
+        "{opening}"
+    );
+    assert!(
+        !opening.contains("rev 1 by"),
+        "its own turn is not news to it:\n{opening}"
+    );
+    assert!(
+        opening.contains("User: make a beat") && opening.contains("A kick on the one"),
+        "{opening}"
+    );
+    assert!(
+        opening.ends_with("The user asks:\nanything else?"),
+        "{opening}"
+    );
+}
+
+#[test]
+fn without_a_model_the_mock_understands_tempo_play_and_stop() {
+    let handle = conductor();
+    let mut memory = Memory::default();
+    let lines = ask(
+        &mut MockBackend::default(),
+        &handle,
+        &mut memory,
+        "Tempo 96 and play",
+    );
+    assert_eq!(notes(&lines), ["Applied as one step (2 changes)."]);
+    let view = handle.view();
+    assert_eq!(view.session.project.tempo.bpm, 96.0);
+    assert!(view.session.perf.playing);
+
+    let lines = ask(
+        &mut MockBackend::default(),
+        &handle,
+        &mut memory,
+        "write me a symphony",
+    );
+    assert!(
+        lines[0].text.contains("No model is in use"),
+        "{:?}",
+        lines[0]
+    );
+    assert!(notes(&lines).is_empty(), "nothing to apply");
+}

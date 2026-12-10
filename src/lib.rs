@@ -1,5 +1,6 @@
 //! Kapellmeister: an AI-first MIDI sequencer and plugin host.
 
+pub mod agent;
 pub mod api;
 pub mod audio;
 pub mod banner;

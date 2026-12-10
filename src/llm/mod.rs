@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod chat;
+pub mod mock;
 pub mod styles;
 pub mod tool_schema;
 pub mod tts;
