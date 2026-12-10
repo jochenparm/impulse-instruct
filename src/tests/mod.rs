@@ -8,6 +8,7 @@ mod api_engine_tests;
 mod api_guard_tests;
 mod audio_analysis_tests;
 mod backend_tests;
+mod capture_tests;
 mod chat_wire_tests;
 mod command_tests;
 mod conditional_trigger_tests;
