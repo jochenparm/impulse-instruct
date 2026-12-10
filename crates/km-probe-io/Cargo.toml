@@ -1,0 +1,11 @@
+[package]
+name = "km-probe-io"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Kapellmeister: measurements of ALSA sequencer MIDI timing and cpal output buffering on a Linux machine"
+publish = false
+
+[dependencies]
+alsa = "0.11"
+cpal = "0.18"
