@@ -21,8 +21,9 @@ use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
 
 use super::sounds::{self, Sound};
 
-/// Commands an agent is never offered: only the user may lock and unlock.
-const USER_ONLY: [&str; 2] = ["lock", "unlock"];
+/// Commands an agent is never offered: only the user may lock and unlock,
+/// and route MIDI.
+const USER_ONLY: [&str; 5] = ["lock", "unlock", "add_route", "set_route", "remove_route"];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
 const PLAYER_COMMANDS: [&str; 12] = [
@@ -626,9 +627,10 @@ fn stage_all(
     Ok(created)
 }
 
-/// Fields of a command that hold the id of a track, clip, scene, insert or
-/// bus.  All of them come from one counter, so an id names one thing only.
-const ID_FIELDS: [&str; 5] = ["bus", "clip", "insert", "scene", "track"];
+/// Fields of a command that hold the id of a track, clip, scene, insert,
+/// bus or route.  All of them come from one counter, so an id names one
+/// thing only.
+const ID_FIELDS: [&str; 6] = ["bus", "clip", "insert", "route", "scene", "track"];
 
 fn id_of(created: &Created) -> Option<u64> {
     let value = serde_json::to_value(created).ok()?;
@@ -813,7 +815,7 @@ fn write(
     args: Map<String, Value>,
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
-        return Err("only the user may lock and unlock".into());
+        return Err("only the user may lock, unlock and route MIDI".into());
     }
     match stage.scope {
         Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),
