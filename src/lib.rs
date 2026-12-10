@@ -16,6 +16,7 @@ pub mod log_fmt;
 pub mod midi;
 pub mod model;
 pub mod music;
+pub mod osc;
 pub mod paths;
 pub mod secrets;
 pub mod sequencer;

@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::command::digest::describe;
 use crate::command::{At, Author, Command, Transaction};
@@ -40,8 +40,44 @@ async fn post_cmd(State(handle): State<Handle>, Json(body): Json<CmdBody>) -> Re
         CmdBody::Tx { cmds, label, at } => (cmds, label, at.unwrap_or_default()),
         CmdBody::One(cmd) => (vec![cmd], None, At::Now),
     };
+    reply(dispatch(&handle, Author::Api, cmds, label, at).await)
+}
+
+#[derive(Deserialize)]
+struct ApplyOptions {
+    label: Option<String>,
+    #[serde(default)]
+    at: At,
+}
+
+async fn post_named(
+    State(handle): State<Handle>,
+    Path(name): Path<String>,
+    Query(opts): Query<ApplyOptions>,
+    body: Option<Json<Map<String, Value>>>,
+) -> Response {
+    match crate::command::catalog::from_named(&name, body.map(|b| b.0).unwrap_or_default()) {
+        Ok(cmd) => reply(dispatch(&handle, Author::Api, vec![cmd], opts.label, opts.at).await),
+        Err(e) => refused(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+fn reply(result: Result<Value, (StatusCode, String)>) -> Response {
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err((code, message)) => refused(code, message),
+    }
+}
+
+pub(super) async fn dispatch(
+    handle: &Handle,
+    author: Author,
+    cmds: Vec<Command>,
+    label: Option<String>,
+    at: At,
+) -> Result<Value, (StatusCode, String)> {
     let Some(first) = cmds.first() else {
-        return refused(StatusCode::BAD_REQUEST, "no commands");
+        return Err((StatusCode::BAD_REQUEST, "no commands".into()));
     };
     let label = label.unwrap_or_else(|| {
         let what = describe(first, &handle.view().session.project);
@@ -51,7 +87,7 @@ async fn post_cmd(State(handle): State<Handle>, Json(body): Json<CmdBody>) -> Re
         }
     });
     let tx = Transaction {
-        author: Author::Api,
+        author,
         label,
         at,
         cmds,
@@ -59,11 +95,15 @@ async fn post_cmd(State(handle): State<Handle>, Json(body): Json<CmdBody>) -> Re
     let outcome = handle.submit(tx);
     let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
     match waited {
-        Ok(Ok(Ok(done))) => {
-            Json(json!({ "rev": done.rev, "created": done.created })).into_response()
+        Ok(Ok(Ok(done))) => Ok(json!({ "rev": done.rev, "created": done.created })),
+        Ok(Ok(Err(refusal))) => Err((StatusCode::CONFLICT, refusal.to_string())),
+        Ok(Err(crossbeam_channel::RecvTimeoutError::Timeout)) => {
+            Err((StatusCode::ACCEPTED, "pending: not applied yet".into()))
         }
-        Ok(Ok(Err(refusal))) => refused(StatusCode::CONFLICT, refusal.to_string()),
-        _ => refused(StatusCode::ACCEPTED, "pending: not applied yet"),
+        _ => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "conductor unavailable".into(),
+        )),
     }
 }
 
@@ -157,6 +197,7 @@ async fn export_midi(State(handle): State<Handle>) -> Response {
 pub fn routes() -> Router<Handle> {
     Router::new()
         .route("/api/cmd", post(post_cmd))
+        .route("/api/cmd/{name}", post(post_named))
         .route("/api/project", get(get_project))
         .route("/api/log", get(get_log))
         .route("/api/undo", post(post_undo))
