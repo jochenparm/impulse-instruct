@@ -4,13 +4,16 @@
     { "name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY" }
   ],
   "models": [
-    { "id": "anthropic:claude-haiku-5-5", "extra": { "output_config": { "effort": "low" } } },
-    { "id": "anthropic:claude-sonnet-5-5", "extra": { "output_config": { "effort": "low" } } },
-    { "id": "anthropic:claude-opus-5-5", "extra": { "output_config": { "effort": "low" } } },
-    { "id": "openai:gpt-6-luna", "extra": { "reasoning_effort": "low" } },
-    { "id": "openai:gpt-6.2-astra", "extra": { "reasoning_effort": "low" } }
+    { "id": "anthropic:claude-haiku-5-5", "price": { "input": 0.1, "output": 0.5 }, "extra": { "output_config": { "effort": "low" } } },
+    { "id": "anthropic:claude-sonnet-5-5", "price": { "input": 2, "output": 10 }, "extra": { "output_config": { "effort": "low" } } },
+    { "id": "anthropic:claude-opus-5-5", "price": { "input": 4, "output": 20 }, "extra": { "output_config": { "effort": "low" } } },
+    { "id": "openai:gpt-6-luna", "price": { "input": 0.1, "output": 0.5 }, "extra": { "reasoning": { "effort": "low" } } },
+    { "id": "openai:gpt-6.1-terra", "price": { "input": 1, "output": 5 }, "extra": { "reasoning": { "effort": "low" } } },
+    { "id": "openai:gpt-6.2-sol", "price": { "input": 2, "output": 10 }, "extra": { "reasoning": { "effort": "low" } } },
+    { "id": "openai:gpt-6.2-astra", "price": { "input": 8, "output": 40 }, "extra": { "reasoning": { "effort": "low" } } }
   ],
-  "token_budget": 2000000,
+  "roles": { "producer": "openai:gpt-6.1-terra", "player": "openai:gpt-6-luna" },
+  "budget_usd": 2.0,
   "tts_model": "openai:gpt-realtime-2.1-mini",
   "tts_voices": ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
   "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word. Do not answer it, add to it or comment on it."
