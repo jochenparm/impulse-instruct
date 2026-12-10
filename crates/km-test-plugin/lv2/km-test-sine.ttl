@@ -1,0 +1,49 @@
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix midi: <http://lv2plug.in/ns/ext/midi#> .
+@prefix urid: <http://lv2plug.in/ns/ext/urid#> .
+
+# The ports' order and indices are those in src/lv2.rs.
+<urn:kapellmeister:test-sine>
+    a lv2:Plugin , lv2:InstrumentPlugin ;
+    doap:name "KM Test Sine" ;
+    doap:license <https://opensource.org/licenses/MIT> ;
+    lv2:requiredFeature urid:map ;
+    lv2:optionalFeature lv2:hardRTCapable ;
+    lv2:port [
+        a lv2:InputPort , atom:AtomPort ;
+        atom:bufferType atom:Sequence ;
+        atom:supports midi:MidiEvent ;
+        lv2:designation lv2:control ;
+        lv2:index 0 ;
+        lv2:symbol "notes" ;
+        lv2:name "notes"
+    ] , [
+        a lv2:OutputPort , lv2:AudioPort ;
+        lv2:index 1 ;
+        lv2:symbol "left" ;
+        lv2:name "left"
+    ] , [
+        a lv2:OutputPort , lv2:AudioPort ;
+        lv2:index 2 ;
+        lv2:symbol "right" ;
+        lv2:name "right"
+    ] , [
+        a lv2:InputPort , lv2:ControlPort ;
+        lv2:index 3 ;
+        lv2:symbol "gain" ;
+        lv2:name "gain" ;
+        lv2:default 0.5 ;
+        lv2:minimum 0.0 ;
+        lv2:maximum 1.0
+    ] , [
+        a lv2:InputPort , lv2:ControlPort ;
+        lv2:index 4 ;
+        lv2:symbol "octave" ;
+        lv2:name "octave" ;
+        lv2:default 0 ;
+        lv2:minimum -2 ;
+        lv2:maximum 2 ;
+        lv2:portProperty lv2:integer
+    ] .

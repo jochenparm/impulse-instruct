@@ -1,0 +1,604 @@
+//! The VST3 face of the test instrument: one object that is component,
+//! processor and controller (a "single component" plugin), and its factory.
+//! A bundle is a folder `KM Test Sine.vst3/Contents/x86_64-linux/` holding
+//! this library as `KM Test Sine.so`.
+
+use std::ffi::{CString, c_char, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{ptr, slice};
+
+use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
+use vst3::Steinberg::Vst::Event_::EventTypes;
+use vst3::Steinberg::Vst::Event_::EventTypes_::{kNoteOffEvent, kNoteOnEvent};
+use vst3::Steinberg::Vst::MediaTypes_::{kAudio, kEvent};
+use vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32;
+use vst3::Steinberg::Vst::*;
+use vst3::Steinberg::*;
+use vst3::{Class, ComRef, ComWrapper, uid};
+
+use crate::synth::{PARAMS, Params, STATE_BYTES, Synth};
+
+const NAME: &str = "KM Test Sine";
+// The SDK's constants, under names a pattern can use.
+const AUDIO: MediaTypes = kAudio;
+const EVENT: MediaTypes = kEvent;
+const INPUT: BusDirections = kInput;
+const OUTPUT: BusDirections = kOutput;
+const NOTE_ON: EventTypes = kNoteOnEvent;
+const NOTE_OFF: EventTypes = kNoteOffEvent;
+const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
+/// Notes and parameter points one block can carry; more are dropped.
+const MAX_CHANGES: usize = 256;
+
+fn copy_cstring(src: &str, dst: &mut [c_char]) {
+    let src = CString::new(src).unwrap_or_default();
+    let bytes = src.as_bytes_with_nul();
+    let n = bytes.len().min(dst.len());
+    for (d, s) in dst[..n].iter_mut().zip(bytes) {
+        *d = *s as c_char;
+    }
+    if let Some(last) = dst.last_mut() {
+        *last = 0;
+    }
+}
+
+fn copy_wstring(src: &str, dst: &mut [TChar]) {
+    let mut n = 0;
+    for (d, s) in dst.iter_mut().zip(src.encode_utf16()) {
+        *d = s as TChar;
+        n += 1;
+    }
+    if let Some(end) = dst.get_mut(n.min(dst.len().saturating_sub(1))) {
+        *end = 0;
+    }
+}
+
+/// Parameter `id` (the index + 1).
+fn param(id: ParamID) -> Option<usize> {
+    let index = id.wrapping_sub(1) as usize;
+    (index < PARAMS.len()).then_some(index)
+}
+
+fn to_plain(index: usize, normalized: f64) -> f64 {
+    let p = &PARAMS[index];
+    let plain = p.min + normalized.clamp(0.0, 1.0) * (p.max - p.min);
+    if p.stepped { plain.round() } else { plain }
+}
+
+fn to_normalized(index: usize, plain: f64) -> f64 {
+    let p = &PARAMS[index];
+    ((plain - p.min) / (p.max - p.min)).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy, Default)]
+enum What {
+    #[default]
+    Nothing,
+    /// A parameter index and its plain value.
+    Param(usize, f64),
+    Off(u8),
+    On(u8, f64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Change {
+    offset: i32,
+    what: What,
+}
+
+impl Change {
+    /// Within one frame: parameters first, then note-offs, then note-ons.
+    fn order(&self) -> (i32, u8) {
+        let rank = match self.what {
+            What::Nothing | What::Param(..) => 0,
+            What::Off(_) => 1,
+            What::On(..) => 2,
+        };
+        (self.offset, rank)
+    }
+}
+
+struct Sine {
+    params: Params,
+    sample_rate: AtomicU64,
+    /// The audio thread's; the main thread replaces it only while the
+    /// plugin is inactive.
+    synth: Mutex<Synth>,
+}
+
+impl Class for Sine {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+}
+
+impl Sine {
+    fn new() -> Sine {
+        Sine {
+            params: Params::default(),
+            sample_rate: AtomicU64::new(48_000f64.to_bits()),
+            synth: Mutex::new(Synth::new(48_000.0)),
+        }
+    }
+
+    /// Notes and parameter points of the block, in the order they apply.
+    unsafe fn changes(&self, data: &ProcessData, out: &mut [Change; MAX_CHANGES]) -> usize {
+        let mut n = 0;
+        // SAFETY (whole function): the host passes live event and change
+        // lists for the length of `process`.
+        if let Some(list) = unsafe { ComRef::from_raw(data.inputEvents) } {
+            for index in 0..unsafe { list.getEventCount() } {
+                let mut e: Event = unsafe { std::mem::zeroed() };
+                if n == MAX_CHANGES || unsafe { list.getEvent(index, &mut e) } != kResultOk {
+                    continue;
+                }
+                let what = match EventTypes::from(e.r#type) {
+                    NOTE_ON => {
+                        let on = unsafe { e.__field0.noteOn };
+                        What::On(on.pitch as u8, f64::from(on.velocity))
+                    }
+                    NOTE_OFF => What::Off(unsafe { e.__field0.noteOff }.pitch as u8),
+                    _ => continue,
+                };
+                out[n] = Change {
+                    offset: e.sampleOffset,
+                    what,
+                };
+                n += 1;
+            }
+        }
+        if let Some(changes) = unsafe { ComRef::from_raw(data.inputParameterChanges) } {
+            for index in 0..unsafe { changes.getParameterCount() } {
+                let Some(queue) = (unsafe { ComRef::from_raw(changes.getParameterData(index)) })
+                else {
+                    continue;
+                };
+                let Some(param) = param(unsafe { queue.getParameterId() }) else {
+                    continue;
+                };
+                for point in 0..unsafe { queue.getPointCount() } {
+                    let (mut offset, mut value) = (0, 0.0);
+                    if n < MAX_CHANGES
+                        && unsafe { queue.getPoint(point, &mut offset, &mut value) } == kResultOk
+                    {
+                        out[n] = Change {
+                            offset,
+                            what: What::Param(param, to_plain(param, value)),
+                        };
+                        n += 1;
+                    }
+                }
+            }
+        }
+        out[..n].sort_unstable_by_key(Change::order);
+        n
+    }
+}
+
+impl IPluginBaseTrait for Sine {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Sine {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        // The component is its own controller.
+        kNotImplemented
+    }
+
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> int32 {
+        match (media as MediaTypes, dir as BusDirections) {
+            (AUDIO, OUTPUT) | (EVENT, INPUT) => 1,
+            _ => 0,
+        }
+    }
+
+    unsafe fn getBusInfo(
+        &self,
+        media: MediaType,
+        dir: BusDirection,
+        index: int32,
+        bus: *mut BusInfo,
+    ) -> tresult {
+        let (name, channels) = match (media as MediaTypes, dir as BusDirections, index) {
+            (AUDIO, OUTPUT, 0) => ("Output", 2),
+            (EVENT, INPUT, 0) => ("Notes", 1),
+            _ => return kInvalidArgument,
+        };
+        // SAFETY: the host passes a valid out-pointer.
+        let bus = unsafe { &mut *bus };
+        bus.mediaType = media;
+        bus.direction = dir;
+        bus.channelCount = channels;
+        copy_wstring(name, &mut bus.name);
+        bus.busType = BusTypes_::kMain as BusType;
+        bus.flags = BusInfo_::BusFlags_::kDefaultActive as uint32;
+        kResultOk
+    }
+
+    unsafe fn getRoutingInfo(&self, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+
+    unsafe fn activateBus(
+        &self,
+        _media: MediaType,
+        _dir: BusDirection,
+        _index: int32,
+        _state: TBool,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        if state != 0
+            && let Ok(mut synth) = self.synth.lock()
+        {
+            *synth = Synth::new(f64::from_bits(self.sample_rate.load(Relaxed)));
+        }
+        kResultOk
+    }
+
+    unsafe fn setState(&self, state: *mut IBStream) -> tresult {
+        let mut bytes = [0; STATE_BYTES];
+        // SAFETY: the host passes a live stream for the length of the call.
+        if unsafe { read_all(state, &mut bytes) } && self.params.load(&bytes) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        // SAFETY: as in `setState`.
+        match unsafe { write_all(state, &self.params.save()) } {
+            true => kResultOk,
+            false => kResultFalse,
+        }
+    }
+}
+
+/// Read exactly `bytes.len()` bytes from `stream`.
+unsafe fn read_all(stream: *mut IBStream, bytes: &mut [u8]) -> bool {
+    // SAFETY: the caller passes a live stream or null.
+    let Some(stream) = (unsafe { ComRef::from_raw(stream) }) else {
+        return false;
+    };
+    let mut done = 0;
+    while done < bytes.len() {
+        let mut read = 0;
+        let left = (bytes.len() - done) as int32;
+        let buffer = bytes[done..].as_mut_ptr().cast();
+        // SAFETY: `buffer` holds `left` writable bytes.
+        if unsafe { stream.read(buffer, left, &mut read) } != kResultOk || read <= 0 {
+            return false;
+        }
+        done += read as usize;
+    }
+    true
+}
+
+/// Write all of `bytes` to `stream`.
+unsafe fn write_all(stream: *mut IBStream, bytes: &[u8]) -> bool {
+    // SAFETY: the caller passes a live stream or null.
+    let Some(stream) = (unsafe { ComRef::from_raw(stream) }) else {
+        return false;
+    };
+    let mut done = 0;
+    while done < bytes.len() {
+        let mut written = 0;
+        let left = (bytes.len() - done) as int32;
+        let buffer = bytes[done..].as_ptr().cast_mut().cast();
+        // SAFETY: `buffer` holds `left` readable bytes; streams only read it.
+        if unsafe { stream.write(buffer, left, &mut written) } != kResultOk || written <= 0 {
+            return false;
+        }
+        done += written as usize;
+    }
+    true
+}
+
+impl IAudioProcessorTrait for Sine {
+    unsafe fn setBusArrangements(
+        &self,
+        _inputs: *mut SpeakerArrangement,
+        num_ins: int32,
+        outputs: *mut SpeakerArrangement,
+        num_outs: int32,
+    ) -> tresult {
+        // SAFETY: the host passes `num_outs` arrangements.
+        let stereo = num_outs == 1 && unsafe { *outputs } == SpeakerArr::kStereo;
+        if num_ins == 0 && stereo {
+            kResultTrue
+        } else {
+            kResultFalse
+        }
+    }
+
+    unsafe fn getBusArrangement(
+        &self,
+        dir: BusDirection,
+        index: int32,
+        arrangement: *mut SpeakerArrangement,
+    ) -> tresult {
+        if dir as BusDirections != OUTPUT || index != 0 {
+            return kInvalidArgument;
+        }
+        // SAFETY: the host passes a valid out-pointer.
+        unsafe { *arrangement = SpeakerArr::kStereo };
+        kResultOk
+    }
+
+    unsafe fn canProcessSampleSize(&self, size: int32) -> tresult {
+        if size as SymbolicSampleSizes == kSample32 {
+            kResultOk
+        } else {
+            kNotImplemented
+        }
+    }
+
+    unsafe fn getLatencySamples(&self) -> uint32 {
+        0
+    }
+
+    unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
+        // SAFETY: the host passes a valid setup.
+        let rate = unsafe { (*setup).sampleRate };
+        self.sample_rate.store(rate.to_bits(), Relaxed);
+        kResultOk
+    }
+
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        // SAFETY: the host passes valid process data for the call.
+        let data = unsafe { &*data };
+        let mut changes = [Change::default(); MAX_CHANGES];
+        let n = unsafe { self.changes(data, &mut changes) };
+        let frames = data.numSamples.max(0) as usize;
+        let outputs = data.numOutputs > 0 && !data.outputs.is_null();
+        // SAFETY: the host passes `numOutputs` buses, each with
+        // `numChannels` buffers of `numSamples` samples.
+        let channels: &[*mut Sample32] = if outputs && unsafe { (*data.outputs).numChannels } > 0 {
+            let bus = unsafe { &*data.outputs };
+            unsafe {
+                slice::from_raw_parts(bus.__field0.channelBuffers32, bus.numChannels as usize)
+            }
+        } else {
+            &[]
+        };
+        let Ok(mut synth) = self.synth.try_lock() else {
+            return kResultOk;
+        };
+        let Some((&left, rest)) = channels.split_first() else {
+            // No audio: parameters only (a flush).
+            for change in &changes[..n] {
+                if let What::Param(index, value) = change.what {
+                    self.params.set(index, value);
+                }
+            }
+            return kResultOk;
+        };
+        // SAFETY: see above; the output buffers do not overlap the events.
+        let left = unsafe { slice::from_raw_parts_mut(left, frames) };
+        let mut at = 0;
+        for change in &changes[..n] {
+            let offset = (change.offset.max(0) as usize).min(frames);
+            if offset > at {
+                synth.render(&self.params, &mut left[at..offset]);
+                at = offset;
+            }
+            match change.what {
+                What::Nothing => {}
+                What::Param(index, value) => self.params.set(index, value),
+                What::Off(key) => synth.note_off(key),
+                What::On(key, velocity) => synth.note_on(key, velocity),
+            }
+        }
+        synth.render(&self.params, &mut left[at..]);
+        for &channel in rest {
+            if channel != left.as_mut_ptr() {
+                // SAFETY: a distinct buffer of `frames` samples.
+                unsafe { slice::from_raw_parts_mut(channel, frames) }.copy_from_slice(left);
+            }
+        }
+        kResultOk
+    }
+
+    unsafe fn getTailSamples(&self) -> uint32 {
+        0
+    }
+}
+
+impl IEditControllerTrait for Sine {
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        // Component and controller share their parameters.
+        kResultOk
+    }
+
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        // No state of the controller's own.
+        kNotImplemented
+    }
+
+    unsafe fn getParameterCount(&self) -> int32 {
+        PARAMS.len() as int32
+    }
+
+    unsafe fn getParameterInfo(&self, index: int32, info: *mut ParameterInfo) -> tresult {
+        let Some(p) = usize::try_from(index).ok().and_then(|i| PARAMS.get(i)) else {
+            return kInvalidArgument;
+        };
+        // SAFETY: the host passes a valid out-pointer.
+        let info = unsafe { &mut *info };
+        info.id = index as ParamID + 1;
+        copy_wstring(p.name, &mut info.title);
+        copy_wstring(p.name, &mut info.shortTitle);
+        copy_wstring("", &mut info.units);
+        info.stepCount = if p.stepped {
+            (p.max - p.min) as int32
+        } else {
+            0
+        };
+        info.defaultNormalizedValue = to_normalized(index as usize, p.default);
+        info.unitId = kRootUnitId;
+        info.flags = ParameterInfo_::ParameterFlags_::kCanAutomate as int32;
+        kResultOk
+    }
+
+    unsafe fn getParamStringByValue(
+        &self,
+        id: ParamID,
+        normalized: ParamValue,
+        string: *mut String128,
+    ) -> tresult {
+        let Some(index) = param(id) else {
+            return kInvalidArgument;
+        };
+        let text = format!("{:.2}", to_plain(index, normalized));
+        // SAFETY: the host passes a valid out-pointer.
+        copy_wstring(&text, unsafe { &mut *string });
+        kResultOk
+    }
+
+    unsafe fn getParamValueByString(
+        &self,
+        id: ParamID,
+        string: *mut TChar,
+        normalized: *mut ParamValue,
+    ) -> tresult {
+        let Some(index) = param(id) else {
+            return kInvalidArgument;
+        };
+        // SAFETY: the host passes a NUL-terminated string.
+        let len = (0..)
+            .take_while(|&i| unsafe { *string.add(i) } != 0)
+            .count();
+        let text = String::from_utf16_lossy(unsafe { slice::from_raw_parts(string.cast(), len) });
+        match text.trim().parse::<f64>() {
+            Ok(plain) => {
+                // SAFETY: the host passes a valid out-pointer.
+                unsafe { *normalized = to_normalized(index, plain) };
+                kResultOk
+            }
+            Err(_) => kResultFalse,
+        }
+    }
+
+    unsafe fn normalizedParamToPlain(&self, id: ParamID, normalized: ParamValue) -> ParamValue {
+        param(id).map_or(0.0, |index| to_plain(index, normalized))
+    }
+
+    unsafe fn plainParamToNormalized(&self, id: ParamID, plain: ParamValue) -> ParamValue {
+        param(id).map_or(0.0, |index| to_normalized(index, plain))
+    }
+
+    unsafe fn getParamNormalized(&self, id: ParamID) -> ParamValue {
+        param(id).map_or(0.0, |index| to_normalized(index, self.params.get(index)))
+    }
+
+    unsafe fn setParamNormalized(&self, id: ParamID, value: ParamValue) -> tresult {
+        match param(id) {
+            Some(index) => {
+                self.params.set(index, to_plain(index, value));
+                kResultOk
+            }
+            None => kInvalidArgument,
+        }
+    }
+
+    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        ptr::null_mut()
+    }
+}
+
+struct Factory;
+
+impl Class for Factory {
+    type Interfaces = (IPluginFactory,);
+}
+
+impl IPluginFactoryTrait for Factory {
+    unsafe fn getFactoryInfo(&self, info: *mut PFactoryInfo) -> tresult {
+        // SAFETY: the host passes a valid out-pointer.
+        let info = unsafe { &mut *info };
+        copy_cstring("Kapellmeister", &mut info.vendor);
+        copy_cstring("", &mut info.url);
+        copy_cstring("", &mut info.email);
+        info.flags = PFactoryInfo_::FactoryFlags_::kUnicode as int32;
+        kResultOk
+    }
+
+    unsafe fn countClasses(&self) -> int32 {
+        1
+    }
+
+    unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        // SAFETY: the host passes a valid out-pointer.
+        let info = unsafe { &mut *info };
+        info.cid = CID;
+        info.cardinality = PClassInfo_::ClassCardinality_::kManyInstances as int32;
+        copy_cstring("Audio Module Class", &mut info.category);
+        copy_cstring(NAME, &mut info.name);
+        kResultOk
+    }
+
+    unsafe fn createInstance(
+        &self,
+        cid: FIDString,
+        iid: FIDString,
+        obj: *mut *mut c_void,
+    ) -> tresult {
+        // SAFETY: the host passes a class id and an interface id of 16
+        // bytes each, and a valid out-pointer.
+        unsafe {
+            if *(cid as *const TUID) != CID {
+                *obj = ptr::null_mut();
+                return kInvalidArgument;
+            }
+            let instance = ComWrapper::new(Sine::new())
+                .to_com_ptr::<FUnknown>()
+                .expect("every class is an FUnknown");
+            let ptr = instance.as_ptr();
+            ((*(*ptr).vtbl).queryInterface)(ptr, iid as *const TUID, obj)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn ModuleEntry(_library: *mut c_void) -> bool {
+    true
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn ModuleExit() -> bool {
+    true
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
+    ComWrapper::new(Factory)
+        .to_com_ptr::<IPluginFactory>()
+        .map_or(ptr::null_mut(), |factory| factory.into_raw())
+}

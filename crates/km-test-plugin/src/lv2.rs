@@ -1,0 +1,179 @@
+//! The LV2 face of the test instrument.  Its bundle's Turtle files are in
+//! `lv2/` beside this crate; a bundle is a folder holding them and this
+//! library.  It has no state extension: its state is its control ports.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::{ptr, slice};
+
+use lv2_sys::{
+    LV2_Atom, LV2_Atom_Event, LV2_Atom_Sequence, LV2_Atom_Sequence_Body, LV2_Descriptor,
+    LV2_Feature, LV2_Handle, LV2_URID_Map,
+};
+
+use crate::synth::{GAIN, OCTAVE, Params, Synth};
+
+const URI: &CStr = c"urn:kapellmeister:test-sine";
+const URID_MAP: &CStr = c"http://lv2plug.in/ns/ext/urid#map";
+const MIDI_EVENT: &CStr = c"http://lv2plug.in/ns/ext/midi#MidiEvent";
+
+// Port indices, as in `lv2/km-test-sine.ttl`.
+const NOTES: u32 = 0;
+const LEFT: u32 = 1;
+const RIGHT: u32 = 2;
+const PORT_GAIN: u32 = 3;
+const PORT_OCTAVE: u32 = 4;
+
+struct Instance {
+    params: Params,
+    synth: Synth,
+    midi_event: u32,
+    notes: *const LV2_Atom_Sequence,
+    out: [*mut f32; 2],
+    /// Gain and octave.
+    controls: [*const f32; 2],
+}
+
+/// The host's `urid:map`, from the feature list.
+unsafe fn urid_map(mut features: *const *const LV2_Feature) -> Option<&'static LV2_URID_Map> {
+    // SAFETY: the host passes a NULL-terminated array of live features.
+    unsafe {
+        while !features.is_null() && !(*features).is_null() {
+            let feature = &**features;
+            if !feature.URI.is_null() && CStr::from_ptr(feature.URI) == URID_MAP {
+                return feature.data.cast::<LV2_URID_Map>().as_ref();
+            }
+            features = features.add(1);
+        }
+    }
+    None
+}
+
+unsafe extern "C" fn instantiate(
+    _descriptor: *const LV2_Descriptor,
+    sample_rate: f64,
+    _bundle: *const c_char,
+    features: *const *const LV2_Feature,
+) -> LV2_Handle {
+    // SAFETY: as in `urid_map`; `map` is the host's live function.
+    let Some(map) = (unsafe { urid_map(features) }) else {
+        return ptr::null_mut();
+    };
+    let Some(map_uri) = map.map else {
+        return ptr::null_mut();
+    };
+    let midi_event = unsafe { map_uri(map.handle, MIDI_EVENT.as_ptr()) };
+    let instance = Instance {
+        params: Params::default(),
+        synth: Synth::new(sample_rate),
+        midi_event,
+        notes: ptr::null(),
+        out: [ptr::null_mut(); 2],
+        controls: [ptr::null(); 2],
+    };
+    Box::into_raw(Box::new(instance)).cast()
+}
+
+unsafe extern "C" fn connect_port(handle: LV2_Handle, port: u32, data: *mut c_void) {
+    // SAFETY: `handle` is an instance from `instantiate`.
+    let instance = unsafe { &mut *handle.cast::<Instance>() };
+    match port {
+        NOTES => instance.notes = data.cast(),
+        LEFT => instance.out[0] = data.cast(),
+        RIGHT => instance.out[1] = data.cast(),
+        PORT_GAIN => instance.controls[0] = data.cast(),
+        PORT_OCTAVE => instance.controls[1] = data.cast(),
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn activate(handle: LV2_Handle) {
+    // SAFETY: as in `connect_port`.
+    unsafe { &mut *handle.cast::<Instance>() }.synth.all_off();
+}
+
+unsafe extern "C" fn run(handle: LV2_Handle, frames: u32) {
+    // SAFETY: as in `connect_port`; the host connected every port to a
+    // live buffer of `frames` samples (or a valid sequence) for this call.
+    let instance = unsafe { &mut *handle.cast::<Instance>() };
+    let frames = frames as usize;
+    let [left, right] = instance.out;
+    if left.is_null() || right.is_null() {
+        return;
+    }
+    for (index, port) in [GAIN, OCTAVE].into_iter().zip(instance.controls) {
+        if !port.is_null() {
+            instance.params.set(index, f64::from(unsafe { *port }));
+        }
+    }
+    let out = unsafe { slice::from_raw_parts_mut(left, frames) };
+    let mut at = 0;
+    if !instance.notes.is_null() {
+        // The events follow the sequence's header, each padded to 8 bytes.
+        let body = unsafe { instance.notes.cast::<u8>().add(size_of::<LV2_Atom>()) };
+        let end = unsafe { body.add((*instance.notes).atom.size as usize) };
+        let mut event = unsafe { body.add(size_of::<LV2_Atom_Sequence_Body>()) };
+        while event < end {
+            let e = unsafe { &*event.cast::<LV2_Atom_Event>() };
+            let frame = (unsafe { e.time.frames }.max(0) as usize).min(frames);
+            if frame > at {
+                instance.synth.render(&instance.params, &mut out[at..frame]);
+                at = frame;
+            }
+            if e.body.type_ == instance.midi_event && e.body.size >= 3 {
+                let midi =
+                    unsafe { slice::from_raw_parts(event.add(size_of::<LV2_Atom_Event>()), 3) };
+                match (midi[0] & 0xF0, midi[2]) {
+                    (0x90, velocity) if velocity > 0 => {
+                        instance.synth.note_on(midi[1], f64::from(velocity) / 127.0);
+                    }
+                    (0x80 | 0x90, _) => instance.synth.note_off(midi[1]),
+                    _ => {}
+                }
+            }
+            let size = size_of::<LV2_Atom_Event>() + e.body.size as usize;
+            event = unsafe { event.add(size.next_multiple_of(8)) };
+        }
+    }
+    instance.synth.render(&instance.params, &mut out[at..]);
+    if right != left {
+        // SAFETY: a distinct buffer of `frames` samples.
+        unsafe { slice::from_raw_parts_mut(right, frames) }.copy_from_slice(out);
+    }
+}
+
+unsafe extern "C" fn deactivate(_handle: LV2_Handle) {}
+
+unsafe extern "C" fn cleanup(handle: LV2_Handle) {
+    // SAFETY: `handle` came from `Box::into_raw` in `instantiate` and is
+    // not used again.
+    drop(unsafe { Box::from_raw(handle.cast::<Instance>()) });
+}
+
+unsafe extern "C" fn extension_data(_uri: *const c_char) -> *const c_void {
+    ptr::null()
+}
+
+struct Descriptor(LV2_Descriptor);
+
+// SAFETY: the descriptor is immutable and its pointers are to static data
+// and functions.
+unsafe impl Sync for Descriptor {}
+
+static DESCRIPTOR: Descriptor = Descriptor(LV2_Descriptor {
+    URI: URI.as_ptr(),
+    instantiate: Some(instantiate),
+    connect_port: Some(connect_port),
+    activate: Some(activate),
+    run: Some(run),
+    deactivate: Some(deactivate),
+    cleanup: Some(cleanup),
+    extension_data: Some(extension_data),
+});
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lv2_descriptor(index: u32) -> *const LV2_Descriptor {
+    match index {
+        0 => &DESCRIPTOR.0,
+        _ => ptr::null(),
+    }
+}
