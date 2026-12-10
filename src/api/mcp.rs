@@ -1,0 +1,184 @@
+//! Streamable HTTP MCP. Each mutation enters the same conductor as the UI.
+use std::sync::LazyLock;
+
+use axum::Router;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use rmcp::{ErrorData, RoleServer, ServerHandler, service::RequestContext};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::command::{
+    At, Author, Command,
+    catalog::{COMMAND_TOOLS, from_named},
+};
+use crate::conductor::Handle;
+
+struct Server(Handle);
+
+static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    let mut tools: Vec<_> = COMMAND_TOOLS
+        .iter()
+        .map(|(name, cmd)| {
+            Tool::new(
+                name.clone(),
+                cmd.description.clone(),
+                cmd.parameters.clone(),
+            )
+        })
+        .collect();
+    let extra = [
+        (
+            "get_project",
+            "Read the project, performance, and available undo and redo.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "get_log",
+            "Read edits after a revision.",
+            json!({"type":"object","properties":{"since":{"type":"integer","minimum":0}},"additionalProperties":false}),
+        ),
+        (
+            "apply_transaction",
+            "Apply several named commands as one undo step. Each item takes its named tool's arguments and a cmd field. While playing the default is the next bar.",
+            json!({"type":"object","properties":{"label":{"type":"string"},"at":{"enum":["now","next_bar"]},"cmds":{"type":"array","minItems":1,
+                "items":{"type":"object","properties":{"cmd":{"enum":COMMAND_TOOLS.keys().collect::<Vec<_>>()}},"required":["cmd"]}}},
+                "required":["label","cmds"],"additionalProperties":false}),
+        ),
+    ];
+    for (name, description, schema) in extra {
+        tools.push(Tool::new(
+            name,
+            description,
+            schema.as_object().unwrap().clone(),
+        ));
+    }
+    tools
+});
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    label: String,
+    at: Option<At>,
+    cmds: Vec<Map<String, Value>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Since {
+    #[serde(default)]
+    since: u64,
+}
+
+impl Server {
+    async fn execute(&self, name: &str, args: Map<String, Value>) -> Result<Value, String> {
+        let (cmds, label, at) = match name {
+            "get_project" => {
+                if !args.is_empty() {
+                    return Err("get_project takes no arguments".into());
+                }
+                let view = self.0.view();
+                let mut p = view.session.project.clone();
+                p.midi_files.clear();
+                return Ok(
+                    json!({"project":p,"performance":view.session.perf,"undo":view.undo,"redo":view.redo}),
+                );
+            }
+            "get_log" => {
+                let since: Since =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                let view = self.0.view();
+                return Ok(
+                    json!({"entries":view.log.iter().filter(|e|e.rev>since.since).collect::<Vec<_>>()}),
+                );
+            }
+            "apply_transaction" => {
+                let batch: Batch =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                let commands: Result<Vec<Command>, String> = batch
+                    .cmds
+                    .into_iter()
+                    .map(|mut fields| {
+                        let name = fields
+                            .remove("cmd")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .ok_or("command name missing")?;
+                        from_named(&name, fields)
+                    })
+                    .collect();
+                (
+                    commands?,
+                    Some(batch.label),
+                    batch.at.unwrap_or(At::NextBar),
+                )
+            }
+            _ => (vec![from_named(name, args)?], None, At::Now),
+        };
+        match super::cmd::dispatch(&self.0, Author::Mcp, cmds, label, at).await {
+            Ok(done) => Ok(done),
+            Err((axum::http::StatusCode::ACCEPTED, status)) => {
+                Ok(json!({"status":"pending","message":status}))
+            }
+            Err((_, message)) => Err(message),
+        }
+    }
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("Kapellmeister", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        if request.is_some_and(|p| p.cursor.is_some()) {
+            return Err(ErrorData::invalid_params("unknown cursor", None));
+        }
+        Ok(ListToolsResult::with_all_items(TOOLS.clone()))
+    }
+
+    async fn call_tool(
+        &self,
+        req: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if !TOOLS.iter().any(|t| t.name == req.name) {
+            return Err(ErrorData::invalid_params(
+                format!("unknown tool {}", req.name),
+                None,
+            ));
+        }
+        let result = match self
+            .execute(&req.name, req.arguments.unwrap_or_default())
+            .await
+        {
+            Ok(v) => CallToolResult::structured(v),
+            Err(reason) => CallToolResult::structured_error(json!({"error":reason})),
+        };
+        Ok(result.into())
+    }
+}
+
+pub(super) fn routes(handle: Handle) -> Router<Handle> {
+    // The outer HTTP guard checks the actual bind address, Host, Origin and token for every method.
+    let config = StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        .with_json_response(true);
+    let svc = StreamableHttpService::new(
+        move || Ok(Server(handle.clone())),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    Router::new().route_service("/mcp", svc)
+}
