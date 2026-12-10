@@ -716,23 +716,46 @@ fn hiring_through_a_prompt_puts_the_player_in_the_band() {
     );
 }
 
-/// One real section: the Producer plans it and two players write their
-/// parts at the same time.  Billed: a few cents (held under 10).  Needs
-/// OPENAI_API_KEY.
+/// Two real sections in a row, with the clock running in real time.  For
+/// each, the Producer plans it and two players write their parts at the
+/// same time; the switch lands on the bar line and the section goes into the
+/// song.  Billed: a few cents (held under 10).  Needs OPENAI_API_KEY.
 #[test]
-#[ignore = "bills one real jam section (OPENAI_API_KEY from env or .env)"]
-fn live_jam_section_is_planned_and_written_by_the_band() {
+#[ignore = "bills two real jam sections (OPENAI_API_KEY from env or .env)"]
+fn live_jam_plays_two_sections_planned_and_written_by_the_band() {
     use crate::llm::backend::session_spent_usd;
     let conductor = conductor_with_band();
-    conductor.shared().clock.set(true, 10.0);
+    let started = Instant::now();
+    // No engine runs here, so the test is the clock: 120 BPM, 1920 ticks a second.
+    let clock = conductor.shared().clone();
+    std::thread::spawn(move || {
+        loop {
+            clock
+                .clock
+                .set(true, started.elapsed().as_secs_f64() * 1920.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
     let before = session_spent_usd();
     let agents = agent::spawn_with(conductor.clone(), Registry::default(), agent::models(false));
     agents.set_heat(0.7);
     agents.jam(true);
-    let started = Instant::now();
-    let ready = || agents.status(|s| s.section.contains("ready"));
-    while !ready() && started.elapsed() < Duration::from_secs(180) {
-        std::thread::sleep(Duration::from_millis(200));
+    let in_song = || {
+        let view = conductor.view();
+        let tracks = &view.session.project.tracks;
+        tracks.iter().map(|t| t.timeline.len()).max().unwrap_or(0)
+    };
+    for section in 1..=2 {
+        while in_song() < section {
+            assert!(
+                started.elapsed() < Duration::from_secs(300),
+                "section {section} did not start: {:#?}",
+                agents.status(|s| (s.section.clone(), s.lines.clone()))
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let bar = conductor.clock().1 / 3840.0;
+        println!("section {section} began on bar {bar:.2}");
     }
     agents.jam(false);
     for line in agents.status(|s| s.lines.clone()) {
@@ -740,23 +763,29 @@ fn live_jam_section_is_planned_and_written_by_the_band() {
     }
     let spent = session_spent_usd() - before;
     println!(
-        "one section took {:.0} s and ${spent:.4}",
+        "two sections took {:.0} s and ${spent:.4}",
         started.elapsed().as_secs_f64()
     );
     let view = conductor.view();
     let project = &view.session.project;
-    let next = project.scenes.last().unwrap();
     println!("{}", jam::scenes(project));
-    assert!(project.scenes.len() >= 2, "no new scene was planned");
     assert!(
-        !next.clips.is_empty(),
-        "nobody wrote a part for the new scene"
+        project.scenes.len() >= 3,
+        "the opening scene and two new ones"
     );
-    for clip in next.clips.values() {
-        assert!(
-            !project.clip(*clip).unwrap().1.notes.is_empty(),
-            "an empty part"
+    for scene in &project.scenes[1..3] {
+        assert!(!scene.clips.is_empty(), "nobody wrote for {}", scene.name);
+        for clip in scene.clips.values() {
+            let notes = &project.clip(*clip).unwrap().1.notes;
+            assert!(!notes.is_empty(), "an empty part in {}", scene.name);
+        }
+    }
+    // What plays is the second new section's scene.
+    for (track, clip) in &project.scenes[2].clips {
+        assert_eq!(
+            view.session.perf.active.get(track).map(|a| a.clip),
+            Some(*clip)
         );
     }
-    assert!(spent < 0.10, "one section cost ${spent:.4}");
+    assert!(spent < 0.10, "two sections cost ${spent:.4}");
 }
