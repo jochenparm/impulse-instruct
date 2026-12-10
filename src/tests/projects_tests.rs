@@ -282,6 +282,64 @@ fn replacing_a_project_checkpoints_the_selected_content_before_returning() {
 }
 
 #[test]
+fn a_delayed_preload_checkpoint_cannot_replace_the_opened_song() {
+    let data = home("retired-checkpoint");
+    let (conductor, projects) = restart(&data);
+    add_track(&conductor, "Old keys");
+    projects.save_as("First", false).unwrap();
+    let previous = conductor.view();
+    projects.new_project(false, Author::User).unwrap();
+    let path = data.join("autosave.kmproj");
+    let selected = std::fs::read(&path).unwrap();
+
+    projects.checkpoint(&previous.session, Vec::new());
+    assert_eq!(std::fs::read(path).unwrap(), selected);
+}
+
+#[test]
+fn a_preload_checkpoint_keeps_an_edit_made_during_save_as() {
+    let data = home("save-preload");
+    let (conductor, projects) = restart(&data);
+    projects.save_as("First", false).unwrap();
+    let (capture, captured) = crossbeam_channel::bounded(1);
+    let (resume, resumed) = crossbeam_channel::bounded(1);
+    projects.engine(std::sync::Arc::new(move |_| {
+        capture.send(()).unwrap();
+        resumed.recv_timeout(WAIT).unwrap();
+        Ok(Vec::new())
+    }));
+
+    let recovery = || {
+        crate::projects::file::decode(&std::fs::read(data.join("autosave.kmproj")).unwrap())
+            .unwrap()
+    };
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| projects.save_as("Second", false));
+        captured.recv_timeout(WAIT).unwrap();
+        add_track(&conductor, "Incoming keys");
+        projects.checkpoint(&conductor.view().session, Vec::new());
+        let during = recovery();
+        resume.send(()).unwrap();
+        save.join().unwrap().unwrap();
+        assert_eq!(during.name.as_deref(), Some("First"));
+        assert_eq!(during.content.project.tracks[0].name, "Incoming keys");
+    });
+    let after = recovery();
+    assert_eq!(after.name.as_deref(), Some("Second"));
+    assert!(after.unsaved);
+    assert_eq!(after.content.project.tracks[0].name, "Incoming keys");
+    let named = std::fs::read(data.join("projects/Second.kmproj")).unwrap();
+    assert!(
+        crate::projects::file::decode(&named)
+            .unwrap()
+            .content
+            .project
+            .tracks
+            .is_empty()
+    );
+}
+
+#[test]
 fn an_open_reports_when_only_the_recovery_write_failed() {
     let data = home("open-recovery-error");
     let (conductor, projects) = restart(&data);

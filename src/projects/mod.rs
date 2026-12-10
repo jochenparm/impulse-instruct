@@ -40,8 +40,6 @@ const WRITERS: &str = ".writing.lock";
 /// How often the autosave is written while the project changes.
 const EVERY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(1);
-/// How long the conductor may take to open a project.
-const WAIT: Duration = Duration::from_secs(10);
 /// How often a save asks the plugins again when the project moved on.
 const ATTEMPTS: usize = 3;
 
@@ -84,6 +82,9 @@ struct Inner {
     /// One operation at a time: held across files, the plugins and the
     /// conductor on purpose.  None of them calls back into here.
     op: Mutex<()>,
+    /// Serializes recovery writes and selection of the project they belong to.
+    /// Never held while asking the engine for plugin states.
+    recovery: Mutex<()>,
     busy: AtomicBool,
     state: Mutex<State>,
     /// The autosave is this instance's while it holds the lock file.
@@ -132,6 +133,7 @@ struct Autosaved {
     rev: u64,
     name: Option<String>,
     unsaved: bool,
+    baseline: Option<u64>,
     content: Content,
 }
 
@@ -166,6 +168,7 @@ impl Handle {
                 home,
                 engine: OnceLock::new(),
                 op: Mutex::new(()),
+                recovery: Mutex::new(()),
                 busy: AtomicBool::new(false),
                 state: Mutex::new(State::new_project()),
                 lock,
@@ -284,6 +287,7 @@ impl Handle {
                 ErrorKind::AlreadyExists => format!("there is a project named \"{name}\" already"),
                 _ => format!("\"{name}\" was not saved: {e}"),
             })?;
+        let _recovery = self.recovery();
         {
             let mut state = self.state();
             state.name = Some(name.into());
@@ -367,18 +371,16 @@ impl Handle {
         self.replace(content, None, None, None, discard, Author::User, &label)
     }
 
-    /// Write the autosave of `session` with plugin `states` the caller
-    /// already holds: the supervisor's, before it starts a plugin, so that
-    /// a plugin that brings the app down loses nothing.  Skipped while an
-    /// operation is under way: it may be waiting for the supervisor, and it
-    /// writes the autosave itself.
+    /// Before loading a plugin, checkpoint the session with the states the supervisor holds.
+    /// It may run while a file operation is waiting for the supervisor.
     pub fn checkpoint(&self, session: &Session, states: Vec<Seed>) {
         if self.0.lock.is_none() {
             return;
         }
-        let Ok(_one_at_a_time) = self.0.op.try_lock() else {
+        let _recovery = self.recovery();
+        if session.project.rev < self.0.conductor.view().epoch() {
             return;
-        };
+        }
         let content = Content::of(&session.project, &session.perf, states);
         if let Err(why) = self.write_autosave(session.project.rev, content) {
             log::warn!("projects: no autosave before a plugin starts: {why}");
@@ -393,7 +395,12 @@ impl Handle {
         }
         let _op = self.op()?;
         let (rev, content) = self.snapshot()?;
+        let _recovery = self.recovery();
         self.write_autosave(rev, content)
+    }
+
+    fn recovery(&self) -> MutexGuard<'_, ()> {
+        self.0.recovery.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -526,12 +533,14 @@ impl Handle {
             project: content.project,
             perf: content.perf,
         };
+        let _recovery = self.recovery();
         let opened =
             self.0
                 .conductor
                 .open_at_revision(checked_rev, session, content.states, author, label);
+        // An enqueued Open can still take effect until the conductor answers.
         let rev = opened
-            .recv_timeout(WAIT)
+            .recv()
             .map_err(|_| "the conductor did not answer".to_string())??;
         *self.state() = State {
             name,
@@ -566,6 +575,11 @@ impl Handle {
         if self.0.lock.is_none() {
             return Ok(false);
         }
+        // A pre-load checkpoint can capture an edit while a named save is in progress.
+        let (rev, content) = match &self.state().autosaved {
+            Some(last) if last.rev > rev => (last.rev, last.content.clone()),
+            _ => (rev, content),
+        };
         let (name, unsaved, baseline) = {
             let state = self.state();
             let unsaved = match &state.saved {
@@ -575,7 +589,10 @@ impl Handle {
             (state.name.clone(), unsaved, state.file)
         };
         let same = self.state().autosaved.as_ref().is_some_and(|last| {
-            last.name == name && last.unsaved == unsaved && last.content == content
+            last.name == name
+                && last.unsaved == unsaved
+                && last.baseline == baseline
+                && last.content == content
         });
         if !same {
             let path = self.0.home.join(AUTOSAVE);
@@ -592,6 +609,7 @@ impl Handle {
             rev,
             name,
             unsaved,
+            baseline,
             content,
         });
         state.due = false;
@@ -655,7 +673,7 @@ impl Handle {
             .0
             .conductor
             .open(session, content.states.clone(), Author::User, &label);
-        let Ok(rev) = opened.recv_timeout(WAIT) else {
+        let Ok(rev) = opened.recv() else {
             return log::error!("projects: the conductor did not answer");
         };
         log::info!("projects: {label}");
@@ -676,6 +694,7 @@ impl Handle {
                 rev,
                 name: name.clone(),
                 unsaved,
+                baseline,
                 content,
             }),
             name,
