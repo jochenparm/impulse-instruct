@@ -99,11 +99,8 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
     let (status, headers, hello) = post(&app, "/mcp", init(), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hello["result"]["serverInfo"]["name"], "Kapellmeister");
-    let session = headers["mcp-session-id"].to_str().unwrap();
-    let h = [
-        ("mcp-session-id", session),
-        ("mcp-protocol-version", "2025-11-25"),
-    ];
+    assert!(!headers.contains_key("mcp-session-id"));
+    let h = [("mcp-protocol-version", "2025-11-25")];
     let notify = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
     assert_eq!(post(&app, "/mcp", notify, &h).await.0, StatusCode::ACCEPTED);
     let list = post(
