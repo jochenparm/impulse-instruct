@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 clack-plugin = "0.2"
-clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "latency", "note-ports", "params", "state"] }
+clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "latency", "note-ports", "params", "preset-discovery", "state"] }
 # The VST3 interfaces (implemented here, as a plugin) and the LV2 C structs.
 vst3 = "0.3"
 lv2-sys = "2"
