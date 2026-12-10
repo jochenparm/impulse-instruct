@@ -52,14 +52,19 @@ The repository is a Cargo workspace.
 
 | Path | What lives there |
 |---|---|
-| `src/main.rs` | Command line, logging; starts the conductor, clock, MIDI output, HTTP API and window |
+| `src/main.rs` | Command line, logging; starts the conductor, the audio engine (or the clock without a device), the plugin supervisor, MIDI output, HTTP API and window |
 | `src/model/` | The project: tracks, clips, notes, tempo, locks; what plays |
 | `src/command/` | The command set, transactions and their pure `apply`; text for agents (`digest.rs`) |
 | `src/conductor.rs` | The thread that owns the session: transactions, bar-line landing, undo, log |
 | `src/sequencer/render.rs` | Playback snapshots and the sample-accurate, allocation-free block renderer |
-| `src/clock.rs` | Renders blocks ahead of real time for the MIDI output |
+| `src/engine/mod.rs` | The audio engine: the sound card's callback renders note events, runs each track's plugin chain through shared memory and mixes them through the safety limiter |
+| `src/engine/supervisor.rs` | One helper process per track instrument: starts, watches, stops and reloads them; plugin windows, parameters and states |
+| `src/engine/registry.rs` | The plugins on this machine: found, scanned by `km-host scan`, cached in `~/.kapellmeister/plugins.json` |
+| `src/engine/device.rs` | The output device, its settings (`~/.kapellmeister/settings.json`) and the audio thread's core |
+| `src/clock.rs` | Renders blocks ahead of real time for the MIDI output when no audio device plays |
+| `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`) and where the helper binary is |
 | `src/ui/` | The window (`mod.rs`), grayscale theme, widgets, window icon |
-| `src/api/` | HTTP API (axum); `guard.rs` decides who may call it |
+| `src/api/` | HTTP API (axum): commands (`cmd.rs`), the plugin engine (`engine.rs`); `guard.rs` decides who may call it |
 | `src/llm/` | Cloud model backend and accounting, reply repair, strict tool schemas, style briefs, speech |
 | `src/config.rs`, `src/secrets.rs` | `config.json` (providers, models, speech); API keys from the environment or `.env` |
 | `src/console.rs` | Logging to stderr and to the console pane |
@@ -80,6 +85,17 @@ tree: plugins run only in helper processes.
 ```bash
 cargo test --workspace                 # no network, no audio device, no display
 cargo test -p km-host --features lv2   # the LV2 backend's unit tests
+```
+
+The engine tests run the in-repository test plugin in real helper processes.
+`cargo test --workspace` builds the helper first; a plain `cargo test` needs
+`cargo build -p km-host` once (outside CI the tests are skipped with a note
+without it). With Surge XT installed, one test plays A4 through the engine in
+each format the helper was built with and checks pitch and level:
+
+```bash
+cargo build -p km-host --features lv2
+cargo test surge_xt -- --ignored --nocapture
 ```
 
 For the local plugin suites, install Surge XT and Surge XT Effects in

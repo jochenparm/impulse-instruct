@@ -4,12 +4,13 @@
 
 ```bash
 cargo check                          # fast type-check, no binary
-cargo build                          # debug build of the app
-cargo run -- --help                  # options: --no-api, --port, --api-host, --log
+cargo build -p kapellmeister -p km-host   # debug build of the app and its plugin helper
+cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio
 ./start.sh                           # release build of app + plugin helper, then launch
 ./start.sh --dev                     # debug build + verbose log
-cargo test --workspace               # unit tests, no network/audio/display
+cargo test --workspace               # unit tests, no network/audio/display (builds km-host first)
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
+cargo test --workspace surge_xt -- --ignored   # Surge XT plays A4 through the engine
 ./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
 cargo test live_ -- --ignored        # billed live checks, need a key
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
@@ -28,18 +29,23 @@ Linux only.
 
 | Path | Purpose |
 |------|---------|
-| `src/main.rs` | Command line, logging; starts the conductor, clock, MIDI output, HTTP API and window. |
+| `src/main.rs` | Command line, logging; starts the conductor, the audio engine (or the clock without a device), the plugin supervisor and scan, MIDI output, HTTP API and window. |
 | `src/model/mod.rs` | The project: tracks, clips, notes (960 ticks per quarter; probability, ratchet, A:B condition), tempo, locks; `Performance` = what plays (not saved, not undone). Shared pointers inside, so snapshots are cheap. |
 | `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
 | `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
 | `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. |
 | `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table. |
-| `src/clock.rs` | Renders blocks 20 ms ahead of real time and stamps note events with when they should sound (until the sound card drives `render_block`). |
+| `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then each track's plugin chain in its helper through shared memory, one chain after another on the callback's core against one deadline, summed into the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
+| `src/engine/supervisor.rs` | One `km-host` per track instrument: starts them, sends the engine a new `MixPlan` (`mix_plan` is pure), stops a helper that dies or stays late 500 ms, captures plugin states (kept per track and plugin, so reload and undo keep the sound); editors, parameters, states. |
+| `src/engine/registry.rs` | Plugins on this machine, keyed `<format>:<id>`: found in the usual folders, described by `km-host scan`, cached in `~/.kapellmeister/plugins.json`, blocked when a scan fails until the file changes. |
+| `src/engine/device.rs` | cpal output at the device's rate; `--audio-device`/`--frames`/`--no-audio` and `settings.json`; the core the callback and helpers share. |
+| `src/clock.rs` | Without an audio device: renders blocks 20 ms ahead of real time for the MIDI output. |
+| `src/paths.rs` | `~/.kapellmeister/` (or `$KAPELLMEISTER_HOME`); the helper binary (`$KM_HOST`, else beside the app). |
 | `src/midi/alsa_out.rs`, `src/midi/io.rs` | MIDI out per track: one ALSA sequencer client, queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. |
 | `src/ui/mod.rs` | The window (`Shell`): transport bar (play/stop, tempo, position), track list, arrangement, mixer, agents and console panes. Ctrl+Z / Ctrl+Shift+Z undo and redo. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
-| `src/api/mod.rs`, `src/api/cmd.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions. |
+| `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
 | `src/llm/backend.rs` | Cloud backend: OpenAI chat-completions and Anthropic messages wire formats, error taxonomy, session token counter. Everything but `post` is pure. |
 | `src/llm/tool_schema.rs` | Strict tool schemas derived from Rust types (schemars) for the Responses API. |
@@ -74,7 +80,7 @@ significant code. Key rules:
 
 ## Key invariants - do not break these
 
-1. **Audio threads never allocate, lock or wait.**
+1. **Audio threads never allocate, lock or wait.** The engine's callback waits only for its plugin chains, up to the block's deadline.
 2. **The app never loads plugin code.** Plugins run in `km-host` processes; CI fails if a hosting crate enters the app's dependency tree.
 3. **Core logic is pure.** Side effects stay at the edges (UI, API, network, threads).
    **Every change to the project is a `Command` in a `Transaction` sent to the conductor**;
@@ -92,6 +98,7 @@ significant code. Key rules:
 - tungstenite 0.29 - blocking WebSocket client for Realtime speech
 - clack-host / clack-extensions 0.2 (CLAP), vst3 0.3 (VST3), livi 0.9 (LV2), x11rb 0.13 - in `km-host` only
 - rustix 1, rtrb 0.4 - shared memory, futexes, lock-free rings
+- cpal 0.18 - audio output (ALSA); audio_thread_priority 0.38 - real-time priority through RTKit
 
 ## HTTP API (port 8765, loopback only by default)
 
@@ -106,11 +113,20 @@ POST /api/cmd                    {"label": "...", "at": "next_bar", "cmds": [ ..
 GET  /api/log?since=<rev>        log entries after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
+GET  /api/plugins                plugins on this machine: key, name, format, instrument
+POST /api/plugins/rescan
+GET  /api/engine                 audio device; each track's instrument (state, late, editor)
+POST /api/engine/editor          {"track": 0, "open": true}
+POST /api/engine/reload          {"track": 0}   restart a crashed instrument with its last state
+GET  /api/engine/params?track=0  the instrument's parameters
+GET  /api/audio/devices          output devices: id, name
 ```
 
-`POST /api/cmd` answers `{"rev", "created"}`, or 409 with the refusal.
+`POST /api/cmd` answers `{"rev", "created"}`, or 409 with the refusal (an unknown
+plugin key included).
 
 ## Not yet built
 
-- Plugins playing inside the app (the helper and its backends exist); audio output.
+- Effects, buses, sends and mixer controls: one instrument per track, at unity gain.
+- Plugin parameters set from the app, and plugin state in project files.
 - Editors (piano roll, step grid, scenes, timeline), the mixer, the agents, MCP.

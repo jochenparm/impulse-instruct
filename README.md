@@ -15,10 +15,10 @@ The built-in synthesizer, its effects and the old agent pipeline are gone. What 
 - **The project and its command set**: tracks, clips and notes (with probability, ratchets and A:B conditions), tempo, swing and locks. Every change, whoever makes it, is a command in a transaction: applied now or on the next bar line, one undo step each, logged with its author.
 - **The clock and MIDI out**: clips loop sample-accurately and each track can send its notes to any ALSA MIDI port, scheduled on the kernel's high-resolution queue.
 - **The window**: transport bar (play, stop, tempo, position), track list, arrangement, mixer and console panes. The editors are still to come.
-- **The plugin engine**, as separate crates: the helper process with CLAP, VST3 and LV2 backends (`crates/km-host`), the shared-memory hand-over between app and helpers (`crates/km-ipc`), a test plugin for CI, and measurement programs. See [docs/p0-probe-results.md](docs/p0-probe-results.md) for what they measured.
-- **The HTTP API** skeleton behind its access guard.
+- **Plugins that play**: each track can have an instrument, a CLAP, VST3 or LV2 plugin running in a helper process of its own. The sound card's callback hands it the track's notes through shared memory, to the sample, and mixes the tracks through a safety limiter. A plugin that crashes or hangs goes silent instead of taking the program down, and a reload brings it back with its last sound. Plugin windows open from the API. [docs/p0-probe-results.md](docs/p0-probe-results.md) has what the hand-over costs.
+- **The HTTP API** behind its access guard: commands, plugins, the engine and audio devices.
 
-Next come the project model and the clock, a playing plugin per track, the editors, and then the agents.
+Next come the editors (piano roll, mixer, a panel for any plugin's parameters) and then the agents.
 
 ## Build and run
 
@@ -27,8 +27,10 @@ Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain
 ```bash
 ./start.sh          # release build of the app and its plugin helper, then launch
 ./start.sh --dev    # debug build, verbose log
-cargo run -- --help
+cargo build -p kapellmeister -p km-host && cargo run -- --help
 ```
+
+The app runs plugins in its helper `km-host`, which it expects beside its own binary (`start.sh` builds both, with LV2 when liblilv is installed). The first start scans `~/.clap`, `~/.vst3`, `~/.lv2`, `/usr/lib` and `/usr/local/lib` (and `CLAP_PATH`, `VST3_PATH`, `LV2_PATH`); later starts scan only what changed. Sound goes to the system's default output at 128 frames per callback. `--audio-device`, `--frames` and `--no-audio` change that, as do `audio_device`, `frames` and `audio_cpu` in `~/.kapellmeister/settings.json`.
 
 ## API keys
 
@@ -52,6 +54,13 @@ POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
 GET  /api/log?since=<rev>   what changed after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports        MIDI ports a track can send to
+GET  /api/plugins           the plugins on this machine, by key
+POST /api/plugins/rescan    look for new or changed plugins
+GET  /api/engine            the audio device and each track's instrument
+POST /api/engine/editor     {"track": 0, "open": true} opens the plugin's window
+POST /api/engine/reload     {"track": 0} restarts a crashed instrument
+GET  /api/engine/params?track=0   the instrument's parameters
+GET  /api/audio/devices     output devices, for --audio-device
 ```
 
 For example, a bass line on a hardware synth:
@@ -65,6 +74,18 @@ curl -s localhost:8765/api/cmd -H 'Content-Type: application/json' -d '{"cmds": 
   {"cmd": "play"}]}'
 ```
 
+Or the same with a plugin, then its window:
+
+```bash
+curl -s localhost:8765/api/cmd -H 'Content-Type: application/json' -d '{"cmds": [
+  {"cmd": "add_track", "name": "Lead"},
+  {"cmd": "set_instrument", "track": 0, "plugin": "clap:org.surge-synth-team.surge-xt"},
+  {"cmd": "add_clip", "track": 0, "bars": 1, "launch": true,
+   "notes": [{"start": 0, "len": 960, "pitch": 69}, {"start": 1920, "len": 960, "pitch": 72}]},
+  {"cmd": "play"}]}'
+curl -s localhost:8765/api/engine/editor -H 'Content-Type: application/json' -d '{"track": 0, "open": true}'
+```
+
 Positions are ticks, 960 to a quarter note.
 
 ## Tests
@@ -73,6 +94,7 @@ Positions are ticks, 960 to a quarter note.
 cargo test --workspace                       # no network, no audio device, no display
 cargo test -p km-host --features lv2         # the LV2 backend too (needs liblilv-dev)
 ./scripts/run-tests.sh --plugins             # local Surge XT suites, including the editors
+cargo test --workspace surge_xt -- --ignored # Surge XT plays A4 through the engine
 ```
 
 The plugin suites start their own virtual display. Live model tests require an API key and are billed. [Test setup and focused runs](docs/dev-setup.md#tests)
