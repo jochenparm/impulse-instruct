@@ -29,8 +29,8 @@ const SETTINGS_FILE: &str = "settings.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
-    /// Output device name (see `GET /api/audio/devices`); `None` = the
-    /// system's default.
+    /// Output device id or name (see `GET /api/audio/devices`); `None` =
+    /// the system's default.
     pub audio_device: Option<String>,
     /// Frames per callback: 64, 128 or 256 are sensible.
     pub frames: u32,
@@ -103,10 +103,34 @@ pub fn default_cpu() -> Option<u16> {
     pick_cpu(&allowed, performance.as_deref())
 }
 
-/// The names of the output devices.
-pub fn devices() -> Vec<String> {
+/// An output device: `id` is stable and unique (for ALSA the PCM name,
+/// e.g. `alsa:hw:CARD=PCH,DEV=0`); `name` is for people.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+fn device_info(device: &cpal::Device) -> DeviceInfo {
+    let name = device.to_string();
+    let id = device
+        .id()
+        .map_or_else(|_| name.clone(), |id| id.to_string());
+    DeviceInfo { id, name }
+}
+
+/// Whether `wanted` names this device: its id, its id without the host
+/// (`hw:CARD=PCH,DEV=0`), or its name.
+pub fn names_device(info: &DeviceInfo, wanted: &str) -> bool {
+    info.id == wanted
+        || info.id.split_once(':').is_some_and(|(_, id)| id == wanted)
+        || info.name == wanted
+}
+
+/// The output devices.
+pub fn devices() -> Vec<DeviceInfo> {
     match cpal::default_host().output_devices() {
-        Ok(devices) => devices.map(|d| d.to_string()).collect(),
+        Ok(devices) => devices.map(|d| device_info(&d)).collect(),
         Err(e) => {
             log::warn!("audio: cannot list devices: {e}");
             Vec::new()
@@ -118,7 +142,7 @@ pub fn devices() -> Vec<String> {
 pub struct Prepared {
     device: cpal::Device,
     config: StreamConfig,
-    pub name: String,
+    pub info: DeviceInfo,
 }
 
 impl Prepared {
@@ -130,7 +154,7 @@ impl Prepared {
 /// What is playing.
 #[derive(Clone, Debug, Serialize)]
 pub struct AudioInfo {
-    pub device: String,
+    pub device: DeviceInfo,
     pub sample_rate: u32,
     /// Frames per callback, when the device took the size asked for.
     pub frames: Option<u32>,
@@ -144,22 +168,23 @@ pub struct Output {
     pub info: AudioInfo,
 }
 
-/// Find the output device (`name`, or the default) and settle its format:
-/// 32-bit float at the device's own rate, `frames` per callback if the
-/// device allows it.
-pub fn prepare(name: Option<&str>, frames: u32) -> Result<Prepared, String> {
+/// Find the output device (`wanted`, or the default) and settle its
+/// format: 32-bit float at the device's own rate, `frames` per callback if
+/// the device allows it.
+pub fn prepare(wanted: Option<&str>, frames: u32) -> Result<Prepared, String> {
     let host = cpal::default_host();
-    let device = match name {
+    let device = match wanted {
         None => host
             .default_output_device()
             .ok_or("no audio output device")?,
-        Some(name) => host
+        Some(wanted) => host
             .output_devices()
             .map_err(|e| format!("cannot list audio devices: {e}"))?
-            .find(|d| d.to_string() == name)
-            .ok_or_else(|| format!("no audio output device named {name}"))?,
+            .find(|d| names_device(&device_info(d), wanted))
+            .ok_or_else(|| format!("no audio output device {wanted}"))?,
     };
-    let device_name = device.to_string();
+    let info = device_info(&device);
+    let device_name = info.name.clone();
     let (tx, rx) = mpsc::channel();
     let probe = device.clone();
     std::thread::spawn(move || {
@@ -195,7 +220,7 @@ pub fn prepare(name: Option<&str>, frames: u32) -> Result<Prepared, String> {
             sample_rate: supported.sample_rate(),
             buffer_size,
         },
-        name: device_name,
+        info,
     })
 }
 
@@ -210,8 +235,9 @@ pub fn start(
     let Prepared {
         device,
         config,
-        name,
+        info: device_info,
     } = prepared;
+    let name = device_info.name.clone();
     // The callback takes the engine on its first call (the only lock it
     // ever takes); until then it stays here to be taken back.
     let handoff = Arc::new(Mutex::new(Some(engine)));
@@ -251,15 +277,16 @@ pub fn start(
         return Err((format!("cannot start {name}: {e}"), take_back()));
     }
     let info = AudioInfo {
-        device: name,
+        device: device_info,
         sample_rate,
         frames,
         channels: channels as u16,
         cpu,
     };
     log::info!(
-        "audio: {} at {} Hz, {} frames per callback{}",
-        info.device,
+        "audio: {} ({}) at {} Hz, {} frames per callback{}",
+        info.device.name,
+        info.device.id,
         info.sample_rate,
         frames.map_or_else(|| "default".into(), |f| f.to_string()),
         cpu.map_or_else(String::new, |c| format!(", core {c}"))

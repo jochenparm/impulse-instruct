@@ -281,7 +281,13 @@ pub fn refresh(helper: &Path, data_dir: &Path) -> Result<Vec<Entry>, String> {
     for file in to_scan {
         match scan_file(helper, &file, SCAN_TIMEOUT) {
             Ok(plugins) => {
-                log::info!(
+                // LV2 folders hold specification bundles without plugins.
+                let level = match plugins.len() {
+                    0 => log::Level::Debug,
+                    _ => log::Level::Info,
+                };
+                log::log!(
+                    level,
                     "plugins: {} has {} plugin(s)",
                     file.path.display(),
                     plugins.len()

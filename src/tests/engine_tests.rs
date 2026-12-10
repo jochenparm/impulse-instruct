@@ -13,13 +13,13 @@ use km_ipc::wire::{Format, PluginDesc};
 
 use crate::command::{At, Author, Command, NoteSpec, Session, Transaction};
 use crate::conductor::{self, Handle};
-use crate::engine::device::{parse_cpu_list, pick_cpu};
+use crate::engine::device::{DeviceInfo, names_device, parse_cpu_list, pick_cpu};
 use crate::engine::registry::{self, Blocked, Cache, Entry, Found, Registry, Scanned};
 use crate::engine::supervisor::{self, Config, Running, SlotState, StripInfo, Supervisor};
 use crate::engine::{Engine, StripStatus, plan_rings};
 use crate::model::TrackId;
 
-const SINE: &str = "clap:kapellmeister.test.sine";
+pub(super) const SINE: &str = "clap:kapellmeister.test.sine";
 const RATE: u32 = 48_000;
 /// The safety limiter's delay at 48 kHz (0.5 ms).
 const LIMITER_DELAY: usize = 24;
@@ -29,7 +29,7 @@ const TRACK: TrackId = TrackId(0);
 
 /// The helper and the test plugin as cargo built them, or `None` when the
 /// helper is missing.
-fn fixtures() -> Option<(PathBuf, PathBuf)> {
+pub(super) fn fixtures() -> Option<(PathBuf, PathBuf)> {
     let helper = crate::paths::km_host();
     if !helper.exists() {
         assert!(
@@ -49,7 +49,7 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
     Some((helper, plugin))
 }
 
-fn sine_entry(path: PathBuf) -> Entry {
+pub(super) fn sine_entry(path: PathBuf) -> Entry {
     Entry {
         key: SINE.into(),
         format: Format::Clap,
@@ -79,9 +79,27 @@ struct Rig {
 }
 
 impl Rig {
+    /// The test plugin, or `None` when the helper is missing.
     fn start(frames: usize, deadline: f64, notes: Vec<NoteSpec>) -> Option<Rig> {
         let (helper, plugin) = fixtures()?;
-        let registry = Registry::with(vec![sine_entry(plugin)]);
+        Some(Rig::with(
+            helper,
+            sine_entry(plugin),
+            frames,
+            deadline,
+            notes,
+        ))
+    }
+
+    fn with(
+        helper: PathBuf,
+        entry: Entry,
+        frames: usize,
+        deadline: f64,
+        notes: Vec<NoteSpec>,
+    ) -> Rig {
+        let key = entry.key.clone();
+        let registry = Registry::with(vec![entry]);
         let known: conductor::Known = {
             let registry = registry.clone();
             Box::new(move |key: &str| registry.get(key).is_some())
@@ -117,7 +135,7 @@ impl Rig {
             },
             Command::SetInstrument {
                 track: TRACK,
-                plugin: Some(SINE.into()),
+                plugin: Some(key),
             },
             Command::AddClip {
                 track: TRACK,
@@ -132,7 +150,7 @@ impl Rig {
         });
         // One block more, so the engine holds the plan with the chain.
         rig.run(1);
-        Some(rig)
+        rig
     }
 
     fn submit(&self, cmds: Vec<Command>) {
@@ -526,4 +544,59 @@ fn the_audio_core_is_a_performance_core_past_the_first_two() {
     assert_eq!(pick_cpu(&[20, 21], Some(&performance)), Some(20));
     assert_eq!(pick_cpu(&[0, 1], None), Some(0));
     assert_eq!(pick_cpu(&[], None), None);
+}
+
+#[test]
+fn a_device_is_named_by_its_id_with_or_without_the_host_or_by_its_name() {
+    let card = DeviceInfo {
+        id: "alsa:hw:CARD=PCH,DEV=0".into(),
+        name: "HDA Intel PCH".into(),
+    };
+    for wanted in [
+        "alsa:hw:CARD=PCH,DEV=0",
+        "hw:CARD=PCH,DEV=0",
+        "HDA Intel PCH",
+    ] {
+        assert!(names_device(&card, wanted), "{wanted}");
+    }
+    for wanted in ["hw:CARD=PCH", "alsa", "default"] {
+        assert!(!names_device(&card, wanted), "{wanted}");
+    }
+}
+
+#[test]
+#[ignore = "needs Surge XT in ~/.clap, ~/.vst3 or ~/.lv2"]
+fn surge_xt_plays_a4_through_the_engine() {
+    let (helper, _) = fixtures().expect("the helper is built");
+    // A scan of this machine's plugins, cached in a folder of its own.
+    let data = std::env::temp_dir().join(format!("km-engine-test-{}", std::process::id()));
+    let entries = registry::refresh(&helper, &data).expect("the helper lists its formats");
+    let _ = std::fs::remove_dir_all(&data);
+    let surge: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| e.desc.name == "Surge XT")
+        .collect();
+    assert!(
+        surge.iter().any(|e| e.format == Format::Clap),
+        "Surge XT CLAP is scanned: {surge:?}"
+    );
+    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    for entry in surge {
+        let key = entry.key.clone();
+        let mut rig = Rig::with(helper.clone(), entry, 128, 50.0, a4_all_bar());
+        let params = rig.supervisor.params(TRACK).expect("parameters");
+        let left = rig.play(bar / 128);
+        // Past the attack, before the note ends.
+        let tone = &left[bar / 2..bar / 2 + 8_192];
+        let level = peak(tone);
+        let (hz, _) = crate::audio::analysis::detect_pitch_hz(tone, RATE as f32)
+            .unwrap_or_else(|| panic!("{key}: no pitch"));
+        eprintln!(
+            "{key}: {} parameters, peak {level:.3}, {hz:.1} Hz",
+            params.len()
+        );
+        assert!(params.len() > 100, "{key}: {} parameters", params.len());
+        assert!((0.05..0.9).contains(&level), "{key}: peak {level}");
+        assert!((436.0..444.0).contains(&hz), "{key}: {hz} Hz");
+    }
 }
