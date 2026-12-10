@@ -96,16 +96,25 @@ impl Sounds {
                 1 => base.clone(),
                 n => format!("{base}-{n}"),
             };
-            // The description claims the id; the state follows.
-            match crate::paths::write_file(&self.dir.join(format!("{id}.json")), &about, false) {
-                Ok(()) => {
-                    let state_file = self.dir.join(format!("{id}.state"));
-                    crate::paths::write_file(&state_file, state, true).map_err(within)?;
-                    return Ok(id);
-                }
+            let description = self.dir.join(format!("{id}.json"));
+            if description.try_exists().map_err(within)? {
+                continue;
+            }
+            // Reserve the state first. Publishing the description makes the pair visible.
+            let state_file = self.dir.join(format!("{id}.state"));
+            match crate::paths::write_file(&state_file, state, false) {
+                Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(within(e)),
             }
+            if let Err(e) = crate::paths::write_file(&description, &about, false) {
+                std::fs::remove_file(&state_file).map_err(within)?;
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(within(e));
+            }
+            return Ok(id);
         }
         Err(format!("too many sounds are called {base}"))
     }
@@ -123,6 +132,9 @@ impl Sounds {
                     .to_str()?
                     .strip_suffix(".json")?
                     .to_string();
+                if !path.with_extension("state").is_file() {
+                    return None;
+                }
                 let sound = serde_json::from_slice(&std::fs::read(&path).ok()?)
                     .map_err(|e| log::warn!("sound {id}: {e}"))
                     .ok()?;
@@ -205,8 +217,10 @@ impl Sounds {
         if id.is_empty() || id != slug(id) {
             return Err(unknown());
         }
-        if let Ok(state) = std::fs::read(self.dir.join(format!("{id}.state"))) {
-            return Ok(Source::State(state));
+        if self.dir.join(format!("{id}.json")).is_file() {
+            return std::fs::read(self.dir.join(format!("{id}.state")))
+                .map(Source::State)
+                .map_err(|e| format!("cannot read saved sound {id}: {e}"));
         }
         let (file, n) = id.rsplit_once(PRESET).ok_or_else(unknown)?;
         let n: usize = n.parse().map_err(|_| unknown())?;
