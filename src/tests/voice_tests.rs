@@ -247,7 +247,7 @@ fn outside(heard: Arc<Heard>, words: Result<&'static str, &'static str>) -> Outs
                 rate: 24_000,
             })
         }),
-        speak: Arc::new(move |track, speech| {
+        speak: Arc::new(move |track, speech, _| {
             player.played.lock().unwrap().push((track, speech));
             Ok(())
         }),
@@ -434,7 +434,7 @@ fn a_clip_that_cannot_be_heard_says_why() {
         samples: vec![0.0; 8],
         rate: 24_000,
     };
-    assert!((offline.speak)(TrackId(0), silence).is_err());
+    assert!((offline.speak)(TrackId(0), silence, None).is_err());
 }
 
 // ─── against the real services ────────────────────────────────────────────────
