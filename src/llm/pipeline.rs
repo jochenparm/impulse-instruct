@@ -303,6 +303,12 @@ pub(crate) fn infer_lane_with_retry<B: PipelineBackend>(
     match infer(user, sampling) {
         Ok(v) => Ok(v),
         Err(first_err) => {
+            if first_err
+                .downcast_ref::<crate::llm::backend::BackendError>()
+                .is_some_and(|e| !e.worth_retry())
+            {
+                return Err(first_err);
+            }
             let bumped = SamplingParams {
                 temperature: (sampling.temperature + LANE_RETRY_TEMP_BUMP).min(2.0),
                 ..sampling.clone()

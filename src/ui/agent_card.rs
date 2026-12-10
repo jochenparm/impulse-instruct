@@ -135,11 +135,7 @@ fn draw_llm_agent_inner(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32)
                         app.available_models = super::scan_models();
                     }
                     let display_name = match &agent_model {
-                        Some(p) => std::path::Path::new(p)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(p)
-                            .to_string(),
+                        Some(p) => super::model_label(p),
                         None => "(Def)".to_string(),
                     };
                     let combo_id = ui.scope_id().with("agent_model").with(module_id);
@@ -182,11 +178,7 @@ fn draw_llm_agent_inner(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32)
                                     });
                             }
                             for path in &app.available_models.clone() {
-                                let short = std::path::Path::new(path)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(path)
-                                    .to_string();
+                                let short = super::model_label(path);
                                 let selected = agent_model.as_deref() == Some(path.as_str());
                                 if ui
                                     .selectable_label(

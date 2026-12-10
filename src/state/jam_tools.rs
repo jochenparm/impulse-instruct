@@ -11,6 +11,31 @@
 
 use super::{AppState, ParamRamp};
 
+// ─── Jam pacing for billed models ────────────────────────────────────────────
+
+/// Delay before the next jam turn.  A cloud model never re-fires back-to-back
+/// (`jam_bars == 0` means 4 bars there), and consecutive failed turns back
+/// off: 5 s doubling per failure, capped at 5 minutes.  Pure.
+pub fn jam_refire_delay_ms(jam_bars: f32, bpm: f32, cloud: bool, failures: u32) -> u64 {
+    let bars = if cloud && jam_bars <= 0.0 {
+        4.0
+    } else {
+        jam_bars.max(0.0)
+    };
+    let bpm = if bpm > 0.0 { bpm } else { 120.0 };
+    let pacing = (bars * 240_000.0 / bpm) as u64;
+    let backoff = match failures {
+        0 => 0,
+        n => (5_000u64 << (n - 1).min(6)).min(300_000),
+    };
+    pacing.max(backoff)
+}
+
+/// True once a non-zero session token budget is used up.  Pure.
+pub fn budget_exhausted(used: u64, budget: u64) -> bool {
+    budget > 0 && used >= budget
+}
+
 // ─── Ramp scheduling ─────────────────────────────────────────────────────────
 
 /// Advance all active **cycle-based** ramps by one jam cycle.

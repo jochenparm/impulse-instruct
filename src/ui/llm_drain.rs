@@ -168,8 +168,12 @@ impl ImpulseApp {
                         (Some(agent.id), agent.jam_bars, s.sequencer.bpm)
                     }
                 };
-                if jam_bars > 0.0 && bpm > 0.0 {
-                    let delay_ms = (jam_bars * 240_000.0 / bpm) as u64;
+                let (cloud, failures, exhausted) = super::jam_guard(&self.state.read(), next_id);
+                let delay_ms =
+                    crate::state::jam_tools::jam_refire_delay_ms(jam_bars, bpm, cloud, failures);
+                if exhausted {
+                    // Session token budget used up: the jam stops until restart.
+                } else if delay_ms > 0 {
                     self.jam_next_fire = Some((
                         std::time::Instant::now() + std::time::Duration::from_millis(delay_ms),
                         next_id,
@@ -236,7 +240,10 @@ impl ImpulseApp {
                             .ok()
                             .map(|si| si.vram_total_mb)
                             .unwrap_or(0);
-                        let mut chosen_model = model.clone();
+                        // Trust boundary: an LLM-chosen model must be one of
+                        // the offered ids, otherwise the agent inherits.
+                        let mut chosen_model =
+                            crate::config::allowed_model(&self.available_models, model.as_deref());
                         let mut vram_ok = !ok
                             || !crate::llm::vram::would_exceed_vram(
                                 &s.llm_agents,

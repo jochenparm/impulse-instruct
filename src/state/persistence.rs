@@ -8,6 +8,26 @@ pub const SETTINGS_PATH: &str = "settings.json";
 pub const SESSION_PATH: &str = "session.json";
 
 /// Write the model path to `settings.json` so it persists across restarts.
+/// Replace model ids this fork cannot run.  A global id without a configured
+/// `<provider>:` prefix (legacy GGUF path, empty) becomes the first usable
+/// model; an agent override that is not a configured provider id falls back
+/// to inheriting.  Pure.
+pub fn normalize_models(
+    mut state: super::AppState,
+    cfg: &crate::config::Config,
+    usable: &[String],
+) -> super::AppState {
+    state.llm.model = crate::config::resolve_model(cfg, &state.llm.model, usable);
+    for agent in state.llm_agents.iter_mut() {
+        if let Some(id) = &agent.model
+            && crate::config::provider_for(cfg, id).is_none()
+        {
+            agent.model = None;
+        }
+    }
+    state
+}
+
 pub fn save_model_setting(model_path: &str) {
     let json = format!(
         "{{\"model_path\":{}}}\n",

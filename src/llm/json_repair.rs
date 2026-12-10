@@ -17,6 +17,16 @@ pub fn repair_json(s: &str) -> Option<serde_json::Value> {
         return Some(sanitize_json_structure(v));
     }
 
+    // Cloud models may wrap the object in a code fence or prose: take the
+    // first complete JSON value that starts at the first `{`.
+    if let Some(start) = s.find('{')
+        && let Some(Ok(v)) = serde_json::Deserializer::from_str(&s[start..])
+            .into_iter::<serde_json::Value>()
+            .next()
+    {
+        return Some(sanitize_json_structure(v));
+    }
+
     log::warn!("JSON parse failed — attempting repair (truncated/malformed output)");
 
     // Build a repaired candidate by closing unclosed brackets.

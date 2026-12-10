@@ -30,7 +30,36 @@ pub(crate) fn scan_models() -> Vec<String> {
         .collect();
     found.sort();
     found.dedup();
+    found.extend(crate::config::selectable_models());
     found
+}
+
+/// Picker label for a model: the provider's model name for a cloud id, the
+/// file stem for a local path.
+pub(crate) fn model_label(id: &str) -> String {
+    if crate::config::provider_for(crate::config::get(), id).is_some() {
+        return crate::config::model_short(id).to_string();
+    }
+    std::path::Path::new(id)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(id)
+        .to_string()
+}
+
+/// Spend-guard inputs for the jam loop: (model is billed, consecutive failed
+/// turns, session token budget used up).
+pub(crate) fn jam_guard(s: &crate::state::AppState, agent_id: Option<u32>) -> (bool, u32, bool) {
+    let cfg = crate::config::get();
+    let model = agent_id
+        .and_then(|id| s.llm_agents.iter().find(|a| a.id == id))
+        .and_then(|a| a.model.as_deref())
+        .unwrap_or(&s.llm.model);
+    (
+        crate::config::provider_for(cfg, model).is_some(),
+        s.llm.call_failures,
+        crate::state::jam_tools::budget_exhausted(s.llm.tokens_used, cfg.token_budget),
+    )
 }
 
 use crate::state::ModuleKind;

@@ -268,11 +268,7 @@ impl ImpulseApp {
                     s.llm.llm_initializing,
                 )
             };
-            let cur_short = std::path::Path::new(&cur_model)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+            let cur_short = super::model_label(&cur_model);
             ui.label(
                 egui::RichText::new("MODEL")
                     .monospace()
@@ -289,11 +285,7 @@ impl ImpulseApp {
                 .width(180.0)
                 .show_ui(ui, |ui| {
                     for path in &self.available_models.clone() {
-                        let short = std::path::Path::new(path)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(path)
-                            .to_string();
+                        let short = super::model_label(path);
                         let selected = *path == cur_model;
                         if ui
                             .selectable_label(

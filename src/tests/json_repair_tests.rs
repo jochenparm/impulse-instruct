@@ -223,3 +223,25 @@ fn extract_llm_actions_dismiss_false_emits_nothing() {
         "dismiss=false must NOT emit DismissAgent",
     );
 }
+
+// ─── cloud replies: fences and prose around the object ───────────────────────
+
+#[test]
+fn repair_json_strips_code_fence() {
+    let v = repair_json("```json\n{\"bpm\": 140}\n```").unwrap();
+    assert_eq!(v["bpm"], 140);
+}
+
+#[test]
+fn repair_json_skips_leading_and_trailing_prose() {
+    let v =
+        repair_json("Here you go:\n{\"bpm\": 140, \"s\": \"a } b\"}\nHope that helps!").unwrap();
+    assert_eq!(v["bpm"], 140);
+    assert_eq!(v["s"], "a } b");
+}
+
+#[test]
+fn repair_json_still_closes_a_truncated_object() {
+    let v = repair_json("{\"bpm\": 140, \"seq\": [1, 2").unwrap();
+    assert_eq!(v["bpm"], 140);
+}

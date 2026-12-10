@@ -43,7 +43,7 @@ mod ui_helpers;
 pub(crate) mod util;
 pub mod widgets;
 pub(crate) use note::{ansi_colorize_notes, note_freq_label, note_name};
-pub(crate) use util::{scan_models, webbrowser_open};
+pub(crate) use util::{jam_guard, model_label, scan_models, webbrowser_open};
 mod prefs_controls;
 mod windows;
 mod windows_about;

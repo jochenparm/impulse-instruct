@@ -1,6 +1,11 @@
 // ─── config.rs ────────────────────────────────────────────────────────────────
 // User-editable config loaded from `config.json` at the project root.
 // Embedded defaults compile in so the binary works without the file.
+//
+// Besides startup prompts this holds the cloud LLM setup: which providers
+// exist (name, wire format, base URL, name of the key variable) and which
+// models are offered.  A model id is `<provider>:<model>`.  API keys are NOT
+// here — see `secrets.rs`.
 
 use serde::Deserialize;
 use std::sync::OnceLock;
@@ -9,26 +14,126 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 
 const DEFAULT_JSON: &str = include_str!("../config.json");
 
+/// Wire format a provider speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// `POST {base_url}/chat/completions`, `Authorization: Bearer`.
+    Openai,
+    /// `POST {base_url}/messages`, `x-api-key`.
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderCfg {
+    pub name: String,
+    pub kind: ProviderKind,
+    /// Includes the version prefix, no trailing slash (`https://api.openai.com/v1`).
+    pub base_url: String,
+    /// Name of the environment / `.env` variable holding the API key.
+    pub key_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelCfg {
+    /// `<provider>:<model>`.
+    pub id: String,
+    /// Model-specific request fields, deep-merged into the request body
+    /// (a `null` value deletes a key).  Keeps per-model knowledge out of code.
+    #[serde(default)]
+    pub extra: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     /// Prompts sent automatically on startup once the LLM is ready.
     /// A random one is picked each launch.
     #[serde(default)]
     pub startup_prompts: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<ProviderCfg>,
+    /// Offered models, in order of preference (first usable one is the default).
+    #[serde(default)]
+    pub models: Vec<ModelCfg>,
+    /// Session token budget for cloud calls; 0 = unlimited.
+    #[serde(default)]
+    pub token_budget: u64,
 }
 
 pub fn get() -> &'static Config {
-    CONFIG.get_or_init(|| {
-        let json =
-            std::fs::read_to_string("config.json").unwrap_or_else(|_| DEFAULT_JSON.to_string());
-        match serde_json::from_str::<Config>(&json) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("config.json parse error: {e} — using embedded defaults");
-                serde_json::from_str(DEFAULT_JSON).expect("embedded config.json is valid")
+    CONFIG.get_or_init(|| parse_config(std::fs::read_to_string("config.json").ok().as_deref()))
+}
+
+/// Build the config from an optional user file.  The file's top-level keys
+/// are overlaid on the embedded defaults, so a `config.json` written before
+/// providers existed still gets the default providers and models.  Pure.
+pub fn parse_config(file_json: Option<&str>) -> Config {
+    let defaults: serde_json::Value =
+        serde_json::from_str(DEFAULT_JSON).expect("embedded config.json is valid");
+    let mut merged = defaults.clone();
+    match file_json.map(serde_json::from_str::<serde_json::Value>) {
+        Some(Ok(serde_json::Value::Object(file))) => {
+            for (key, value) in file {
+                merged[key] = value;
             }
         }
+        Some(_) => log::warn!("config.json is not a JSON object — using embedded defaults"),
+        None => {}
+    }
+    serde_json::from_value(merged).unwrap_or_else(|e| {
+        log::warn!("config.json parse error: {e} — using embedded defaults");
+        serde_json::from_value(defaults).expect("embedded config.json is valid")
     })
+}
+
+/// Split a model id into its configured provider and the provider's model
+/// name.  `None` for an unknown provider, a missing `:` or an empty model
+/// (so legacy GGUF paths never resolve).  Pure.
+pub fn provider_for<'c, 'i>(cfg: &'c Config, id: &'i str) -> Option<(&'c ProviderCfg, &'i str)> {
+    let (provider, model) = id.split_once(':')?;
+    let provider = cfg.providers.iter().find(|p| p.name == provider)?;
+    (!model.is_empty()).then_some((provider, model))
+}
+
+/// Configured model ids whose provider key is available, in config order.  Pure.
+pub fn usable_models(cfg: &Config, has_key: impl Fn(&str) -> bool) -> Vec<String> {
+    cfg.models
+        .iter()
+        .filter(|m| provider_for(cfg, &m.id).is_some_and(|(p, _)| has_key(&p.key_env)))
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+/// Model to use for a stored id: the id itself when it names a configured
+/// provider, otherwise (legacy GGUF path, empty) the first usable model, or
+/// the first configured one when no key is present.  Pure.
+pub fn resolve_model(cfg: &Config, stored: &str, usable: &[String]) -> String {
+    if provider_for(cfg, stored).is_some() {
+        return stored.to_string();
+    }
+    usable
+        .first()
+        .cloned()
+        .or_else(|| cfg.models.first().map(|m| m.id.clone()))
+        .unwrap_or_default()
+}
+
+/// Trust boundary for model ids chosen by an LLM or an API caller: only an
+/// exact usable id passes, anything else means "inherit the global model".  Pure.
+pub fn allowed_model(usable: &[String], requested: Option<&str>) -> Option<String> {
+    requested
+        .filter(|r| usable.iter().any(|u| u == r))
+        .map(str::to_string)
+}
+
+/// Display name of a model id: the part after the provider prefix.  Pure.
+pub fn model_short(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(_, model)| model)
+}
+
+/// Usable model ids for the pickers and the API (reads env / `.env`).
+pub fn selectable_models() -> Vec<String> {
+    usable_models(get(), |key| crate::secrets::get(key).is_some())
 }
 
 /// Pick a random startup prompt, or return `None` if the list is empty.

@@ -25,6 +25,9 @@ impl ImpulseApp {
             .unwrap_or_default();
 
         let statuses = crate::llm::vram::check_presets(si.vram_total_mb, &self.available_models);
+        // A cloud global model needs neither a GGUF file nor VRAM.
+        let cloud = crate::config::provider_for(crate::config::get(), &self.state.read().llm.model)
+            .is_some();
         let active_style = self.state.read().llm.active_style.clone();
 
         // Keyboard: Enter submits, Up/Down or W/S navigate presets
@@ -144,7 +147,7 @@ impl ImpulseApp {
                         right.separator();
                     }
                     for (i, status) in statuses.iter().enumerate() {
-                        let available = status.fits_vram && status.models_available;
+                        let available = cloud || (status.fits_vram && status.models_available);
                         let style = self.wizard_style_id.as_deref().or(active_style.as_deref());
                         let name = crate::llm::vram::styled_preset_name(status.preset.name, style);
                         let label = format!(
@@ -213,9 +216,9 @@ impl ImpulseApp {
                 ui.separator();
                 let resume = self.wizard_selected == Self::WIZARD_RESUME;
                 let can_apply = (resume && has_prior_agents)
-                    || statuses
-                        .get(self.wizard_selected)
-                        .is_some_and(|status| status.fits_vram && status.models_available);
+                    || statuses.get(self.wizard_selected).is_some_and(|status| {
+                        cloud || (status.fits_vram && status.models_available)
+                    });
                 let selection = if resume {
                     "Last session".to_string()
                 } else if let Some(id) = &self.wizard_style_id {

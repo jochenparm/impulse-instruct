@@ -1,7 +1,6 @@
 // ─── llm/mod.rs ──────────────────────────────────────────────────────────────
-// LLM inference thread.
-// Loads a GGUF model and runs continuous inference to control synth params.
-// Communicates with UI via crossbeam channels.
+// LLM inference thread: runs the lane pipeline against a cloud model (or a
+// local llama-server) and talks to the UI via crossbeam channels.
 
 pub mod few_shot;
 pub mod instructions;
@@ -37,7 +36,41 @@ use std::time::Instant;
 
 use crate::state::{AppState, ConversationMode, apply_llm_update};
 
+pub mod backend;
 pub mod types;
+
+/// A cloud turn that could not start: count it for the jam back-off, tell
+/// the user, and keep the jam loop's hand-off alive so the UI schedules the
+/// next attempt (with back-off) instead of the 500 ms heartbeat.
+fn fail_cloud_turn(
+    state: &Arc<RwLock<AppState>>,
+    tx: &Sender<LlmOutput>,
+    agent_id: Option<u32>,
+    one_shot: bool,
+    err: &backend::BackendError,
+) {
+    log::error!("LLM: {err}");
+    {
+        let mut s = state.write();
+        s.llm.call_failures = s.llm.call_failures.saturating_add(1);
+        s.llm.is_inferring = false;
+        if let Some(a) = agent_id.and_then(|id| s.llm_agents.iter_mut().find(|a| a.id == id)) {
+            a.is_inferring = false;
+        }
+    }
+    let _ = tx.try_send(LlmOutput {
+        text: format!("LLM error: {err}"),
+        agent_id,
+        ..LlmOutput::default()
+    });
+    if !one_shot {
+        let _ = tx.try_send(LlmOutput {
+            text: "[jam_cycle_done]".to_string(),
+            is_jam: true,
+            ..LlmOutput::default()
+        });
+    }
+}
 pub use types::{LlmAction, LlmBackend, LlmInput, LlmOutput, SamplingParams};
 
 pub use json_repair::extract_llm_actions;
@@ -61,56 +94,40 @@ pub fn run_llm_loop(
         log::warn!("Mock mode enabled via --mock flag. No real inference.");
         let _ = output_tx.try_send(LlmOutput {
             text: "[ Mock mode — pass --mock to confirm, or add model + server ]".to_string(),
-            param_update: None,
-            tokens_per_sec: 0.0,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            context_used: 0,
-            is_jam: false,
-            thinking: None,
-            mc_line: None,
-            before_state: None,
-            actions: vec![],
-            agent_id: None,
+            ..LlmOutput::default()
         });
         run_mock_loop(state, input_rx, output_tx);
         return;
     }
 
+    let cfg = crate::config::get();
+    // Session token spend.  Owned by this thread because AppState is rolled
+    // back by undo / reset / project load; `llm.tokens_used` only mirrors it.
+    let mut spent: u64 = 0;
     let model_path = state.read().llm.model.clone();
     let ctx_size = state.read().llm.context_max;
     let mut pool = LlamaServerPool::new(LLAMA_BASE_PORT, ctx_size);
-    let _ = pool.acquire(&model_path);
+    // A cloud model needs no local server; anything else goes through the pool.
+    let cloud_start = backend::HttpBackend::for_model(&model_path, cfg, None).map(|_| ());
+    if cloud_start.is_err() {
+        let _ = pool.acquire(&model_path);
+    }
 
-    if !pool.is_any_live() {
+    if cloud_start.is_err() && !pool.is_any_live() {
         {
             let mut s = state.write();
             s.llm.is_mock = true;
             s.llm.model_missing = true;
             s.llm.llm_initializing = false;
         }
-        log::error!(
-            "No model found at '{}'. \
-             Download one with: ./scripts/download-models.sh \
-             Then select it in Prefs and press Restart.",
-            model_path
-        );
+        let reason = match cloud_start {
+            Err(e @ backend::BackendError::MissingKey(_)) => e.to_string(),
+            _ => format!("no model available for '{model_path}'"),
+        };
+        log::error!("{reason} — running in mock mode");
         let _ = output_tx.try_send(LlmOutput {
-            text: "[ No model found — download one with ./scripts/download-models.sh \
-                 then select it in Prefs → Model and press Restart.\n\
-                 Running without LLM — synth works, prompts ignored. ]"
-                .to_string(),
-            param_update: None,
-            tokens_per_sec: 0.0,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            context_used: 0,
-            is_jam: false,
-            thinking: None,
-            mc_line: None,
-            before_state: None,
-            actions: vec![],
-            agent_id: None,
+            text: format!("[ {reason} — mock mode: synth works, prompts get canned responses ]"),
+            ..LlmOutput::default()
         });
         run_mock_loop(state, input_rx, output_tx);
         return;
@@ -124,17 +141,7 @@ pub fn run_llm_loop(
     log::info!("LLM thread started — server live: {}", model_path);
     let _ = output_tx.try_send(LlmOutput {
         text: format!("[ Model loaded: {} ]", model_path),
-        param_update: None,
-        tokens_per_sec: 0.0,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        context_used: 0,
-        is_jam: false,
-        thinking: None,
-        mc_line: None,
-        before_state: None,
-        actions: vec![],
-        agent_id: None,
+        ..LlmOutput::default()
     });
 
     let mut last_mc_call: Option<Instant> = None;
@@ -143,6 +150,29 @@ pub fn run_llm_loop(
         match &input {
             LlmInput::SwitchModel(new_path) => {
                 let new_path = new_path.clone();
+                if crate::config::provider_for(cfg, &new_path).is_some() {
+                    let ready = backend::HttpBackend::for_model(&new_path, cfg, None).map(|_| ());
+                    let status = match &ready {
+                        Ok(()) => format!("[ Model: {new_path} ]"),
+                        Err(e) => format!("[ {e} ]"),
+                    };
+                    pool.shutdown_all_except(&new_path);
+                    {
+                        let mut s = state.write();
+                        for a in s.llm_agents.iter_mut() {
+                            a.model = None;
+                        }
+                        s.llm.model = new_path;
+                        s.llm.is_mock = ready.is_err();
+                        s.llm.llm_initializing = false;
+                        s.llm.last_response = status.clone();
+                    }
+                    let _ = output_tx.try_send(LlmOutput {
+                        text: status,
+                        ..LlmOutput::default()
+                    });
+                    continue;
+                }
                 let old_path = state.read().llm.model.clone();
                 log::info!("LLM: switching global model {} -> {}", old_path, new_path);
 
@@ -180,17 +210,7 @@ pub fn run_llm_loop(
                 state.write().llm.last_response = status.clone();
                 let _ = output_tx.try_send(LlmOutput {
                     text: status,
-                    param_update: None,
-                    tokens_per_sec: 0.0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    context_used: 0,
-                    is_jam: false,
-                    thinking: None,
-                    mc_line: None,
-                    before_state: None,
-                    actions: vec![],
-                    agent_id: None,
+                    ..LlmOutput::default()
                 });
                 continue;
             }
@@ -229,6 +249,7 @@ pub fn run_llm_loop(
                     pool.release(&old);
                 }
                 if let Some(new) = new_path
+                    && crate::config::provider_for(cfg, &new).is_none()
                     && let Err(e) = pool.acquire(&new)
                 {
                     log::error!("LLM: agent {} acquire({}) failed: {}", agent_id, new, e);
@@ -248,17 +269,7 @@ pub fn run_llm_loop(
                 }
                 let _ = output_tx.try_send(LlmOutput {
                     text: "[ Context reset ]".to_string(),
-                    param_update: None,
-                    tokens_per_sec: 0.0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    context_used: 0,
-                    is_jam: false,
-                    thinking: None,
-                    mc_line: None,
-                    before_state: None,
-                    actions: vec![],
-                    agent_id: None,
+                    ..LlmOutput::default()
                 });
                 continue;
             }
@@ -345,25 +356,46 @@ pub fn run_llm_loop(
             }
         };
 
-        // Ensure the agent's model has a server in the pool.
-        let infer_port = match pool.acquire(&agent_model) {
-            Ok(port) => port,
-            Err(e) => {
-                log::error!("Pool: cannot acquire server for {}: {}", agent_model, e);
-                // Clear inferring state and send error to UI so the user sees feedback.
-                let mut s = state.write();
-                s.llm.is_inferring = false;
-                if let Some(aid) = agent_id
-                    && let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == aid)
-                {
-                    a.is_inferring = false;
+        // Cloud model: one HTTPS backend for this turn, no local server.
+        let mut cloud = None;
+        if crate::config::provider_for(cfg, &agent_model).is_some() {
+            let left = backend::budget_left(cfg.token_budget, spent);
+            let ready = if left == Some(0) {
+                Err(backend::BackendError::BudgetExhausted)
+            } else {
+                backend::HttpBackend::for_model(&agent_model, cfg, left)
+            };
+            match ready {
+                Ok(b) => cloud = Some(b),
+                Err(e) => {
+                    fail_cloud_turn(&state, &output_tx, agent_id, one_shot, &e);
+                    continue;
                 }
-                let _ = output_tx.try_send(LlmOutput {
-                    text: format!("[server error: {}]", e),
-                    agent_id,
-                    ..LlmOutput::default()
-                });
-                continue;
+            }
+        }
+
+        // Ensure a local model has a server in the pool (cloud turns need none).
+        let infer_port = if cloud.is_some() {
+            0
+        } else {
+            match pool.acquire(&agent_model) {
+                Ok(port) => port,
+                Err(e) => {
+                    log::error!("Pool: cannot acquire server for {}: {}", agent_model, e);
+                    let mut s = state.write();
+                    s.llm.is_inferring = false;
+                    if let Some(aid) = agent_id
+                        && let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == aid)
+                    {
+                        a.is_inferring = false;
+                    }
+                    let _ = output_tx.try_send(LlmOutput {
+                        text: format!("[server error: {}]", e),
+                        agent_id,
+                        ..LlmOutput::default()
+                    });
+                    continue;
+                }
             }
         };
 
@@ -425,7 +457,7 @@ pub fn run_llm_loop(
         };
         let think_prompt = format!("{} {}", prompt, think_tag);
 
-        let use_pipeline_this_turn = state.read().llm.use_pipeline;
+        let use_pipeline_this_turn = state.read().llm.use_pipeline || cloud.is_some();
         if use_pipeline_this_turn {
             log::info!(
                 "LLM: starting lane pipeline on port {} (prompt {} chars, {})",
@@ -462,16 +494,10 @@ pub fn run_llm_loop(
             // whole turn's worth of patterns switches on simultaneously
             // at the end, which feels blocky.
             let state_for_writeback = state.clone();
-            // Apply ONLY the lane's emitted JSON to live state (not the
-            // whole pipeline snapshot).  The old implementation copied
-            // full sub-structs (`bass_voices`, `kit_a`, `kit_b`, `lfo`,
-            // …) from a snapshot frozen at pipeline start, which meant
-            // any `api_params` change the user (or the scenario) made
-            // while the pipeline was in flight got silently clobbered
-            // — voice-2 `enabled`, kit volumes, and LFO targets were
-            // all reverting.  `apply_llm_update` already knows how to
-            // merge a lane's JSON into an AppState while honouring the
-            // apply scope, so we just re-run it against live state.
+            // Apply ONLY the lane's emitted JSON to live state, not the
+            // pipeline snapshot: copying whole sub-structs from a snapshot
+            // frozen at pipeline start clobbered changes the user made
+            // while the pipeline was in flight.
             let write_lane_back = move |update: &serde_json::Value, scope: &[String]| {
                 let mut s = state_for_writeback.write();
                 let cur = s.clone();
@@ -480,27 +506,43 @@ pub fn run_llm_loop(
             let state_for_progress = state.clone();
             let tx_for_cb = output_tx.clone();
             let label_for_cb = agent_label.clone();
-            let new_state = pipeline::run_pipeline_via_pool(
-                snap,
-                &think_prompt,
-                &mut pool,
-                infer_port,
-                &sampling,
-                !one_shot,    // is_jam — jam cycles use Phase 2 single-lane picker
-                Some(&state), // mid-pipeline live-state re-check — skips lanes whose module was removed
-                |event| {
-                    pipeline_events::handle_pipeline_event(
-                        event,
-                        &state_for_progress,
-                        &tx_for_cb,
-                        agent_id,
-                        &label_for_cb,
-                        &mut lanes_ran,
-                    )
-                },
-                write_lane_back,
-            );
-            let _ = new_state; // per-lane write-back already committed everything
+            let progress = |event| {
+                pipeline_events::handle_pipeline_event(
+                    event,
+                    &state_for_progress,
+                    &tx_for_cb,
+                    agent_id,
+                    &label_for_cb,
+                    &mut lanes_ran,
+                )
+            };
+            // is_jam = !one_shot; Some(&state) = live re-check that skips lanes
+            // whose module was removed.  Per-lane write-back already commits
+            // everything, so the returned state is dropped.
+            let _ = match cloud.as_mut() {
+                // Cloud models take the bare prompt: /think is a llama chat-template directive.
+                Some(b) => pipeline::run_pipeline(
+                    snap,
+                    prompt,
+                    b,
+                    &sampling,
+                    !one_shot,
+                    Some(&state),
+                    progress,
+                    write_lane_back,
+                ),
+                None => pipeline::run_pipeline_via_pool(
+                    snap,
+                    &think_prompt,
+                    &mut pool,
+                    infer_port,
+                    &sampling,
+                    !one_shot,
+                    Some(&state),
+                    progress,
+                    write_lane_back,
+                ),
+            };
             if lanes_ran > 0 {
                 let call = jungle_mc::next_call(
                     &state.read(),
@@ -534,6 +576,29 @@ pub fn run_llm_loop(
                     a.pipeline_progress = None;
                 }
             }
+            if let Some(b) = &cloud {
+                spent += b.usage.total();
+                {
+                    let mut s = state.write();
+                    s.llm.tokens_used = spent;
+                    s.llm.prompt_tokens = b.usage.input as usize;
+                    s.llm.completion_tokens = b.usage.output as usize;
+                    // A turn that applied nothing because the provider failed
+                    // feeds the jam back-off; any applied lane resets it.
+                    s.llm.call_failures = match (&b.fatal, lanes_ran) {
+                        (Some(_), 0) => s.llm.call_failures.saturating_add(1),
+                        _ => 0,
+                    };
+                }
+                if let Some(e) = &b.fatal {
+                    log::error!("LLM: {e}");
+                    let _ = output_tx.try_send(LlmOutput {
+                        text: format!("LLM error: {e}"),
+                        agent_id,
+                        ..LlmOutput::default()
+                    });
+                }
+            }
             let elapsed = t0.elapsed().as_secs_f32();
             let _ = output_tx.try_send(LlmOutput {
                 text: format!("[pipeline: {} lanes applied in {:.1}s]", lanes_ran, elapsed),
@@ -558,7 +623,9 @@ pub fn run_llm_loop(
             // `pool.acquire(&agent_model)` above).  Without this, the pool's
             // ref_count grows on every inference and servers never unload —
             // so model switches never reclaim VRAM.
-            pool.release(&agent_model);
+            if cloud.is_none() {
+                pool.release(&agent_model);
+            }
             continue;
         }
 
@@ -746,17 +813,7 @@ pub fn run_llm_loop(
                         state.write().llm.is_mock = !live;
                         let _ = output_tx.try_send(LlmOutput {
                             text: "[ Context auto-compacted ]".to_string(),
-                            param_update: None,
-                            tokens_per_sec: 0.0,
-                            prompt_tokens: 0,
-                            completion_tokens: 0,
-                            context_used: 0,
-                            is_jam: false,
-                            thinking: None,
-                            mc_line: None,
-                            before_state: None,
-                            actions: vec![],
-                            agent_id: None,
+                            ..LlmOutput::default()
                         });
                     }
                 }

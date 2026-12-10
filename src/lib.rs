@@ -21,6 +21,7 @@ pub mod log_fmt;
 pub mod midi;
 pub mod music_api;
 pub mod osc;
+pub mod secrets;
 pub mod sequencer;
 pub mod state;
 pub mod sync;
