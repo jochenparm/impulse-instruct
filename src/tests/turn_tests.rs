@@ -258,7 +258,16 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
     ] {
         assert!(names.contains(&expected), "{expected} missing");
     }
-    for user_only in ["lock", "unlock", "add_route", "set_route", "remove_route"] {
+    let user_only = [
+        "lock",
+        "unlock",
+        "add_route",
+        "set_route",
+        "remove_route",
+        "bind",
+        "unbind",
+    ];
+    for user_only in user_only {
         assert!(!names.contains(&user_only), "{user_only} offered");
     }
     let mut unique = names.clone();
@@ -291,7 +300,7 @@ fn an_agent_cannot_lock_even_by_naming_the_command() {
 }
 
 #[test]
-fn an_agent_cannot_route_midi_even_by_naming_the_command() {
+fn an_agent_cannot_route_midi_or_bind_controllers_by_naming_the_commands() {
     let mut stage = Stage::new(one_track(), producer());
     let from = json!({ "kind": "port", "port": "MY SYNTH" });
     let to = json!({ "kind": "track", "track": 0 });
@@ -303,6 +312,8 @@ fn an_agent_cannot_route_midi_even_by_naming_the_command() {
         json!({ "route": 1, "enabled": false }),
     );
     assert!(!ok && stage.cmds.is_empty());
+    let (ok, content) = run(&mut stage, "unbind", json!({ "binding": 1 }));
+    assert!(!ok && content.contains("bind controllers"), "{content}");
 }
 
 #[test]
