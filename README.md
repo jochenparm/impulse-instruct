@@ -43,6 +43,8 @@ Open **MIDI monitor** to filter incoming and outgoing messages, learn a controll
 
 In **Timeline**, select a clip, set its start and length in ticks, and choose **Place selected clip**. A placement trims or repeats its clip. Click a placement to move, resize or remove it. **Append section** adds a scene on the first free bar. Set a loop with its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 
+In **Timeline**, open **Export audio** to write a stereo master WAV. Choose a tick range or the end of the arrangement, set the sample rate and tail, and select any track or bus stems. **Export WAV** runs in the background and shows the destination when it finishes. Each export gets its own folder under `~/.kapellmeister/exports/`.
+
 Open **MIDI file** in the timeline to import or export a `.mid` file. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
 
 ## MIDI sync and hardware devices
@@ -119,7 +121,11 @@ POST /api/engine/reload     {"track": 0} restarts a crashed instrument
 GET  /api/engine/params?track=0   the instrument's parameters
                             (each of these takes {"insert": 5} for an insert)
 GET  /api/audio/devices     output devices, for --audio-device
+POST /api/bounce            {"to": 15360, "stems": [{"track": 0}, {"bus": 1}]}: bounce in the background
+GET  /api/bounce            how far the bounce is; when done, its files
 ```
+
+A bounce renders the song faster than real time into 32-bit float WAV files in `~/.kapellmeister/exports/<name>-<time>/`: `master.wav` as you hear it, and a stem for each track or bus you name. A stem is what that track or bus adds to the master, before the master's own effects; a track's sends are in the buses' stems. The song plays from its start, without its loop, and ends on `to` (in ticks; the end of the timeline if you leave it out). Nothing starts on or after `to`; the `tail` (2 seconds unless you say otherwise) lets what sounds ring out. `from` starts the files later. Each plugin starts with the sound it has live, and MIDI to hardware synths is not in a bounce.
 
 For example, a bass line on a hardware synth:
 

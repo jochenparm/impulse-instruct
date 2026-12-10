@@ -173,3 +173,144 @@ async fn a_running_instrument_reports_its_state_and_parameters() {
         assert_eq!(status, 400, "{path}: {body}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounce_writes_the_master_and_stems_with_the_live_sound() {
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let (plans, _plan_ports) = crate::engine::plan_rings();
+    let config = Config {
+        helper: helper.clone(),
+        sample_rate: 48_000,
+        cpu: None,
+    };
+    let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
+    let a4 = crate::command::NoteSpec {
+        start: 0,
+        len: 480,
+        pitch: 69,
+        vel: Some(127),
+        prob: None,
+        ratchet: None,
+        cond: None,
+    };
+    let tx = Transaction {
+        author: Author::User,
+        label: "test".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Lead/1".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some(SINE.into()),
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: None,
+                bars: Some(1),
+                notes: Some(vec![a4]),
+                launch: Some(true),
+            },
+        ],
+    };
+    handle
+        .submit(tx)
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while supervisor.status().first().map(|s| s.state) != Some(SlotState::Running) {
+        assert!(Instant::now() < until, "{:?}", supervisor.status());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Live, the instrument plays at a quarter of full scale.
+    let quarter = [0.25f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+    supervisor.set_state(TrackId(0), quarter).unwrap();
+    let data_dir = std::env::temp_dir().join(format!("km-bounce-api-{}", std::process::id()));
+    let engine = EngineApi {
+        registry,
+        supervisor: Some(supervisor),
+        helper,
+        data_dir: data_dir.clone(),
+        ..EngineApi::default()
+    };
+    let addr = serve(handle, engine).await;
+
+    for (body, why) in [
+        (
+            r#"{}"#,
+            "nothing is arranged on the timeline: say where the bounce ends",
+        ),
+        (
+            r#"{"to": 960, "stems": [{"track": 9}]}"#,
+            "there is no track 9",
+        ),
+        (
+            r#"{"to": 960, "stems": [{"track": 0, "bus": 1}]}"#,
+            "a stem is a track or a bus",
+        ),
+    ] {
+        let (status, answer) = call(addr, "POST", "/api/bounce", body).await;
+        assert_eq!((status, &answer["error"]), (400, &Value::from(why)));
+    }
+    let (status, answer) = call(addr, "GET", "/api/bounce", "").await;
+    assert_eq!((status, answer), (200, json!({ "state": "idle" })));
+
+    let order = r#"{"name": "My song", "to": 960, "tail": 0, "stems": [{"track": 0}]}"#;
+    let (status, answer) = call(addr, "POST", "/api/bounce", order).await;
+    assert_eq!((status, &answer["state"]), (202, &Value::from("running")));
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let (_, answer) = call(addr, "GET", "/api/bounce", "").await;
+        if answer["state"] != "running" {
+            break answer;
+        }
+        assert!(Instant::now() < until, "{answer}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(
+        (done["seconds"].as_f64(), done["peak"].as_f64()),
+        (Some(0.5), Some(0.25))
+    );
+    let folder = std::path::PathBuf::from(done["folder"].as_str().unwrap());
+    assert!(folder.starts_with(data_dir.join("exports")), "{folder:?}");
+    assert!(
+        folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("My song-"),
+        "{folder:?}"
+    );
+    let files: Vec<&str> = done["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            std::path::Path::new(f)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, ["master.wav", "track 0 Lead_1.wav"]);
+    for file in &files {
+        // A 44-byte header and half a second of stereo floats.
+        let size = std::fs::metadata(file).unwrap().len();
+        assert_eq!(size, 44 + 24_000 * 8, "{file}");
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
