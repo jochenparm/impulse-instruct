@@ -74,7 +74,7 @@ The repository is a Cargo workspace.
 | `src/sync/link.rs` | Ableton Link (optional `link` feature) |
 | `crates/km-ipc` | Control socket protocol and the shared-memory hand-over between app and helper; the only engine crate the app links |
 | `crates/km-host` | The helper process: hosts one CLAP, VST3 or LV2 plugin (`lv2` feature), its audio thread and its editor window |
-| `crates/km-test-plugin` | Tiny CLAP plugins for tests (no real plugin can be installed in CI) |
+| `crates/km-test-plugin` | The test instrument as CLAP, VST3 and LV2 from one library (no real plugin can be installed in CI); the tests build the VST3 and LV2 bundles around it |
 | `crates/km-probe`, `crates/km-probe-io` | Measurement programs: hand-over cost, real-time grants, faults, editors; MIDI output timing, audio output latency |
 
 CI fails if a plugin-hosting library ever appears in the app's own dependency
@@ -84,8 +84,13 @@ tree: plugins run only in helper processes.
 
 ```bash
 cargo test --workspace                 # no network, no audio device, no display
-cargo test -p km-host --features lv2   # the LV2 backend's unit tests
+cargo test -p km-host --features lv2   # the LV2 backend too
 ```
+
+`crates/km-host/tests/formats.rs` runs the same tests against the test
+instrument in every format the build hosts: descriptor, parameters, a note
+on its exact frame, a parameter change at its exact frame, state into a
+second helper, and an editor it does not have.
 
 The engine tests run the in-repository test plugin in real helper processes.
 `cargo test --workspace` builds the helper first; a plain `cargo test` needs

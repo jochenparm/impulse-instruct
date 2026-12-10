@@ -1,7 +1,7 @@
-//! The VST3 backend against real plugins in real helper processes.
-//!
-//! The repository has no VST3 test plugin, so these need Surge XT in
-//! `~/.vst3` (and, for the editor, an X display) and are ignored by default:
+//! The VST3 backend against Surge XT in real helper processes.  The tests
+//! every format shares, on the in-repository test plugin, are in
+//! `formats.rs`.  These need Surge XT in `~/.vst3` (and, for the editor, an
+//! X display) and are ignored by default:
 //!
 //! ```text
 //! cargo test -p km-host --test vst3 -- --ignored --test-threads=1
