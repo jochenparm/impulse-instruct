@@ -1,6 +1,7 @@
 // ─── tests/mod.rs ────────────────────────────────────────────────────────────
 // Unit tests, one file per area; no network, no audio device, no display.
 
+mod agent_tests;
 mod analysis_tests;
 mod api_cmd_tests;
 mod api_engine_tests;
@@ -33,3 +34,4 @@ mod theme_color_tests;
 mod tool_schema_tests;
 mod transport_helpers_tests;
 mod tts_tests;
+mod turn_tests;
