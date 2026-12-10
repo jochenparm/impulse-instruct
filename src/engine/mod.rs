@@ -31,7 +31,7 @@ use rtrb::{Consumer, Producer};
 
 use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
-use crate::conductor::{ClockMsg, ClockPorts, Shared};
+use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
 use crate::model::{PPQ, bar_ticks};
 use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
 
@@ -267,6 +267,15 @@ impl Engine {
         }
         // MIDI leaves as late as the plugins' sound does.
         let heard = heard + Duration::from_secs_f64(self.plan.latency as f64 / sr);
+        let rate = match was_playing {
+            true => tempo.bpm * f64::from(PPQ) / 60.0,
+            false => 0.0,
+        };
+        self.shared.clock.set_anchor(Anchor {
+            at: heard,
+            tick: start_tick,
+            rate,
+        });
         for e in self.events.as_slice() {
             if !matches!(e.kind, EventKind::Param { .. }) {
                 let _ = self.midi.push(Timed {

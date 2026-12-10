@@ -31,6 +31,8 @@ const LIMITER_DELAY: usize = 24;
 const SAMPLES_PER_TICK: usize = 25;
 const TRACK: TrackId = TrackId(0);
 
+#[path = "p14_engine_tests.rs"]
+mod p14;
 #[path = "p4_engine_tests.rs"]
 mod p4;
 #[path = "p9_engine_tests.rs"]

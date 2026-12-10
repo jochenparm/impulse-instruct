@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -118,15 +118,96 @@ impl View {
     }
 }
 
+/// Where the song is in time: the tick heard at an instant, and how fast
+/// ticks pass then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    /// When a block's first frame is heard (the plugins' sound included).
+    pub at: Instant,
+    /// The song position then, in ticks.
+    pub tick: f64,
+    /// Ticks per second; 0 while stopped.
+    pub rate: f64,
+}
+
+impl Anchor {
+    /// The song tick heard at `t`.
+    pub fn tick_at(&self, t: Instant) -> f64 {
+        let secs = match t.checked_duration_since(self.at) {
+            Some(later) => later.as_secs_f64(),
+            None => -(self.at - t).as_secs_f64(),
+        };
+        self.tick + secs * self.rate
+    }
+}
+
 /// Where the clock is; written by the clock after every block.
-#[derive(Default)]
 pub struct ClockStatus {
     playing: AtomicBool,
     tick: AtomicU64,
     pub(crate) song_finished: AtomicBool,
+    /// The anchor, as a sequence lock: odd while it is being written, 0
+    /// before the first block.
+    anchor_seq: AtomicU64,
+    epoch: Instant,
+    anchor_at: AtomicU64,
+    anchor_tick: AtomicU64,
+    anchor_rate: AtomicU64,
+}
+
+impl Default for ClockStatus {
+    fn default() -> Self {
+        ClockStatus {
+            playing: AtomicBool::new(false),
+            tick: AtomicU64::new(0),
+            song_finished: AtomicBool::new(false),
+            anchor_seq: AtomicU64::new(0),
+            epoch: Instant::now(),
+            anchor_at: AtomicU64::new(0),
+            anchor_tick: AtomicU64::new(0),
+            anchor_rate: AtomicU64::new(0),
+        }
+    }
 }
 
 impl ClockStatus {
+    /// Publish where the song is (by the one clock that runs: the audio
+    /// callback or the clock thread; lock-free).
+    pub fn set_anchor(&self, anchor: Anchor) {
+        let seq = self.anchor_seq.load(Ordering::Relaxed);
+        self.anchor_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        let at = anchor.at.saturating_duration_since(self.epoch).as_nanos() as u64;
+        self.anchor_at.store(at, Ordering::Relaxed);
+        self.anchor_tick
+            .store(anchor.tick.to_bits(), Ordering::Relaxed);
+        self.anchor_rate
+            .store(anchor.rate.to_bits(), Ordering::Relaxed);
+        self.anchor_seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// Where the song was at the last block; `None` before the first.
+    pub fn anchor(&self) -> Option<Anchor> {
+        loop {
+            let before = self.anchor_seq.load(Ordering::Acquire);
+            if before == 0 {
+                return None;
+            }
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let at = self.anchor_at.load(Ordering::Relaxed);
+            let tick = f64::from_bits(self.anchor_tick.load(Ordering::Relaxed));
+            let rate = f64::from_bits(self.anchor_rate.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.anchor_seq.load(Ordering::Relaxed) == before {
+                let at = self.epoch + Duration::from_nanos(at);
+                return Some(Anchor { at, tick, rate });
+            }
+        }
+    }
+
     pub fn set(&self, playing: bool, tick: f64) {
         self.tick.store(tick.to_bits(), Ordering::Relaxed);
         self.playing.store(playing, Ordering::Release);

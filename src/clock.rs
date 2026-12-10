@@ -95,6 +95,8 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             }
         }
         let start = state.sample();
+        let start_tick = state.tick();
+        let bpm = snap.tempo.bpm;
         let was_playing = state.playing;
         let switched = render_block(
             snap,
@@ -125,6 +127,15 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             parked.push(old);
         }
         shared.clock.set(state.playing, state.tick());
+        let rate = match was_playing {
+            true => bpm * f64::from(crate::model::PPQ) / 60.0,
+            false => 0.0,
+        };
+        shared.clock.set_anchor(crate::conductor::Anchor {
+            at: due(origin, start, SAMPLE_RATE),
+            tick: start_tick,
+            rate,
+        });
         if !state.playing {
             std::thread::sleep(Duration::from_millis(2));
         }
