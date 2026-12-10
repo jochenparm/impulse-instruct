@@ -38,7 +38,7 @@ use super::{
     BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
 };
 use crate::command::Command;
-use crate::conductor::Handle;
+use crate::conductor::{Handle, View};
 use crate::model::{BusId, Insert, InsertId, Project, StripRef, TrackId};
 
 /// A chain late for this long has its helper killed.
@@ -293,6 +293,7 @@ enum Ask {
     SetState(SlotKey, Option<String>, Vec<u8>, Sender<Result<(), String>>),
     Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
     LoadPreset(SlotKey, Option<String>, String, Sender<Result<(), String>>),
+    ProjectStates(u64, Sender<Result<Vec<Seed>, String>>),
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -433,6 +434,15 @@ impl Supervisor {
         self.ask(|reply| Ask::LoadPreset(slot, expected, id, reply))
     }
 
+    /// The plugin states of the project at revision `rev`, for saving it:
+    /// every slot it names (instruments and inserts on tracks, buses and
+    /// the master), a running plugin's state captured now, another's last
+    /// one.  A plugin with no state yet is left out: it opens with its
+    /// defaults.  Refused when the project has moved on from `rev`.
+    pub fn project_states(&self, rev: u64) -> Result<Vec<Seed>, String> {
+        self.ask(|reply| Ask::ProjectStates(rev, reply))
+    }
+
     /// Open or close the instrument's own window.
     pub fn editor(&self, track: TrackId, open: bool) -> Result<(), String> {
         self.slot_editor(SlotKey::Instrument { track }, open)
@@ -513,6 +523,7 @@ pub fn spawn_seeded(
         listening: listening.clone(),
         fed: fed.clone(),
         stems: stems.clone(),
+        opened: None,
     };
     let thread = std::thread::Builder::new()
         .name("supervisor".into())
@@ -720,6 +731,8 @@ struct State {
     listening: Arc<Mutex<Listening>>,
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
+    /// The revision of the last project opened whose states are applied.
+    opened: Option<u64>,
 }
 
 impl State {
@@ -733,7 +746,7 @@ impl State {
             let view = self.conductor.view();
             let project = &view.session.project;
             let fed = self.feeds();
-            self.reconcile(project, &fed);
+            self.sync(&view, &fed);
             self.watch();
             self.send_plan(project, &fed);
             self.publish();
@@ -742,7 +755,6 @@ impl State {
         }
     }
 
-    /// Start and stop helpers until the project's plugins run.
     /// The tracks fed sound now: an input that is gone leaves once what it
     /// queued has played.
     fn feeds(&self) -> Feeds {
@@ -751,6 +763,69 @@ impl State {
         fed.clone()
     }
 
+    /// Bring the plugins up to the conductor's project: first the states of
+    /// a project it opened (once), then start and stop helpers.
+    fn sync(&mut self, view: &View, fed: &Feeds) {
+        let project = &view.session.project;
+        if let Some(opened) = view.opened.as_ref().filter(|o| Some(o.rev) != self.opened) {
+            self.opened = Some(opened.rev);
+            self.open(project, fed, &opened.states);
+        }
+        self.reconcile(project, fed);
+    }
+
+    /// Make the plugins sound like a project that was just opened: none
+    /// keeps a sound of the project before.  A plugin that runs in a slot
+    /// of the same key, strip and plugin takes its saved state at once;
+    /// every other one stops, and starts again (from its saved state, or
+    /// its defaults) when the project is reconciled.
+    fn open(&mut self, project: &Project, fed: &Feeds, states: &[Seed]) {
+        let wanted = wanted(project, fed);
+        let saved: BTreeMap<SlotKey, (&str, &[u8])> = states
+            .iter()
+            .map(|(key, plugin, state)| (*key, (plugin.as_str(), state.as_slice())))
+            .collect();
+        let running: Vec<SlotKey> = self.slots.keys().copied().collect();
+        for key in running {
+            let slot = &self.slots[&key];
+            let same = wanted.get(&key) == Some(&(slot.strip, slot.plugin.as_str()));
+            let state = saved
+                .get(&key)
+                .filter(|(plugin, _)| same && *plugin == slot.plugin)
+                .map(|(_, state)| *state);
+            let kept = match state {
+                Some(state) if slot.state == SlotState::Running => {
+                    let slot = self.slots.get_mut(&key).expect("listed above");
+                    match slot.request(Request::SetState, state) {
+                        Ok(_) => {
+                            slot.saved = Some(state.to_vec());
+                            slot.dirty_since = None;
+                            slot.applied.clear();
+                            slot.refresh_parameters();
+                            true
+                        }
+                        Err(why) => {
+                            log::warn!("engine: {} did not take its saved state: {why}", slot.name);
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !kept {
+                self.remove(key);
+            }
+        }
+        // States of the previous project's removed plugins go with it.
+        self.shelf.clear();
+        for (key, plugin, state) in states {
+            if !self.slots.contains_key(key) {
+                self.shelf.push_back((*key, plugin.clone(), state.clone()));
+            }
+        }
+    }
+
+    /// Start and stop helpers until the project's plugins run.
     fn reconcile(&mut self, project: &Project, fed: &Feeds) {
         let wanted = wanted(project, fed);
         let gone: Vec<SlotKey> = self
@@ -1254,6 +1329,10 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
+            Ask::ProjectStates(rev, reply) => {
+                let result = self.project_states(rev);
+                Box::new(move || drop(reply.send(result)))
+            }
         };
         // The engine's plan and the status show what the answer did before
         // the asker hears it.
@@ -1262,6 +1341,36 @@ impl State {
         self.send_plan(&view.session.project, &fed);
         self.publish();
         send();
+    }
+
+    /// Every plugin state of the project at revision `rev`: see
+    /// [`Supervisor::project_states`].
+    fn project_states(&mut self, rev: u64) -> Result<Vec<Seed>, String> {
+        let view = self.conductor.view();
+        let project = &view.session.project;
+        if project.rev != rev {
+            return Err(format!(
+                "the project is at revision {} now, not {rev}: save it again",
+                project.rev
+            ));
+        }
+        let fed = self.feeds();
+        self.sync(&view, &fed);
+        let keys: Vec<SlotKey> = wanted(project, &fed).into_keys().collect();
+        let mut states = Vec::new();
+        for key in keys {
+            let Some(slot) = self.slots.get_mut(&key) else {
+                continue;
+            };
+            let state = match slot.state {
+                SlotState::Running => slot.capture().ok().or_else(|| slot.saved.clone()),
+                _ => slot.saved.clone(),
+            };
+            if let Some(state) = state {
+                states.push((key, slot.plugin.clone(), state));
+            }
+        }
+        Ok(states)
     }
 
     /// A plugin window's title: its strip and the plugin.

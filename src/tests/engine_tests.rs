@@ -37,6 +37,8 @@ mod p14;
 mod p17;
 #[path = "p18_engine_tests.rs"]
 mod p18;
+#[path = "p19_engine_tests.rs"]
+mod p19;
 #[path = "p4_engine_tests.rs"]
 mod p4;
 #[path = "p9_engine_tests.rs"]
