@@ -45,9 +45,7 @@ const ATTEMPTS: usize = 3;
 
 /// Why a project with unsaved changes is not replaced.
 pub const UNSAVED: &str = "the project has unsaved changes: save it first";
-/// Why a project is not replaced while a take is recorded: an unfinished
-/// take is in no project yet, so it would be lost.
-pub const RECORDING: &str = "a take is being recorded: stop the song first";
+pub use crate::conductor::RECORDING;
 
 /// Every plugin's state of the project at a revision: the engine's
 /// [`Supervisor::project_states`](crate::engine::supervisor::Supervisor::project_states).
@@ -403,13 +401,37 @@ impl Handle {
         if view.session.perf.playing && view.session.perf.record.is_some() {
             return Err(RECORDING.into());
         }
-        if self.dirty(&view) {
+        let checked_rev = view.session.project.rev;
+        let discarded = if self.dirty(&view) {
             if !discard {
                 return Err(UNSAVED.into());
             }
-            // What is thrown away can be had back by importing this file.
+            Some(self.snapshot())
+        } else {
+            None
+        };
+        drop(view);
+        let session = Session {
+            project: content.project,
+            perf: content.perf,
+        };
+        let opened =
+            self.0
+                .conductor
+                .open_at_revision(checked_rev, session, content.states, author, label);
+        let rev = opened
+            .recv_timeout(WAIT)
+            .map_err(|_| "the conductor did not answer".to_string())??;
+        *self.state() = State {
+            name,
+            saved,
+            due: true,
+            ..State::default()
+        };
+        // A refused open must also keep the previous discarded project.
+        if let Some(snapshot) = discarded {
             let kept = self.0.home.join(DISCARDED);
-            let written = self.snapshot().and_then(|(_, old)| {
+            let written = snapshot.and_then(|(_, old)| {
                 self.write(&kept, &old, None, false, true)
                     .map_err(|e| e.to_string())
             });
@@ -418,27 +440,6 @@ impl Handle {
                 Err(why) => log::warn!("projects: the discarded project was not kept: {why}"),
             }
         }
-        drop(view);
-        let session = Session {
-            project: content.project,
-            perf: content.perf,
-        };
-        // shortcut: an edit that lands between the check above and this
-        // open goes with the old project, make the conductor compare the
-        // revision if that ever loses more than a moment of an agent's work.
-        let opened = self
-            .0
-            .conductor
-            .open(session, content.states, author, label);
-        let rev = opened
-            .recv_timeout(WAIT)
-            .map_err(|_| "the conductor did not answer".to_string())?;
-        *self.state() = State {
-            name,
-            saved,
-            due: true,
-            ..State::default()
-        };
         log::info!("projects: {label}");
         Ok(rev)
     }

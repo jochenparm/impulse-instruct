@@ -43,6 +43,72 @@ pub(super) fn add_track(conductor: &Conductor, name: &str) {
     conductor.submit(tx).recv_timeout(WAIT).unwrap().unwrap();
 }
 
+/// A is dirty. Change it in the engine's capture callback, after the file
+/// service has checked permission to replace A but before it asks the conductor.
+fn refused_during_capture(
+    cmds: Vec<Command>,
+    replace: impl FnOnce(&Handle) -> Result<u64, String>,
+) -> String {
+    use std::sync::{Arc, OnceLock};
+
+    let conductor = conductor();
+    let dir = home("replace-during-capture");
+    let discarded = dir.join("discarded.kmproj");
+    let projects = Handle::start(conductor.clone(), dir);
+    projects.save_as("B", false).unwrap();
+    projects.save_as("A", false).unwrap();
+    add_track(&conductor, "Keep this track");
+    std::fs::write(&discarded, b"previous discard").unwrap();
+
+    let epoch = conductor.view().epoch();
+    let changed = Arc::new(OnceLock::new());
+    let saved = changed.clone();
+    let editing = conductor.clone();
+    let caller = std::thread::current().id();
+    projects.engine(Arc::new(move |_| {
+        if std::thread::current().id() == caller {
+            saved.get_or_init(|| {
+                let edit = crate::command::Transaction {
+                    author: Author::User,
+                    label: "edit during capture".into(),
+                    at: crate::command::At::Now,
+                    cmds: cmds.clone(),
+                };
+                editing.submit(edit).recv_timeout(WAIT).unwrap().unwrap();
+                editing.view().session.clone()
+            });
+        }
+        Ok(Vec::new())
+    }));
+
+    let error = replace(&projects).expect_err("the project changed during capture");
+    let view = conductor.view();
+    assert_eq!(view.epoch(), epoch);
+    assert_eq!(&view.session, changed.get().expect("capture ran"));
+    assert_eq!(projects.status().name.as_deref(), Some("A"));
+    assert_eq!(std::fs::read(discarded).unwrap(), b"previous discard");
+    error
+}
+
+#[test]
+fn open_preserves_a_recording_started_during_discard_capture() {
+    let cmds = vec![
+        Command::Record {
+            track: Some(crate::model::TrackId(0)),
+        },
+        Command::Play,
+    ];
+    let error = refused_during_capture(cmds, |p| p.open("B", true, Author::User));
+    assert_eq!(error, crate::projects::RECORDING);
+}
+
+#[test]
+fn new_preserves_an_edit_made_during_discard_capture() {
+    refused_during_capture(vec![Command::SetTempo { bpm: 187.0 }], |p| {
+        p.new_project(true, Author::User)
+    });
+}
+
 #[test]
 fn a_project_is_saved_under_a_name_and_opened_again() {
     let conductor = conductor();
