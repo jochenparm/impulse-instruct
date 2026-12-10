@@ -88,7 +88,11 @@ POST /api/engine/reload     {"track": 0} restarts a crashed instrument
 GET  /api/engine/params?track=0   the instrument's parameters
                             (each of these takes {"insert": 5} for an insert)
 GET  /api/audio/devices     output devices, for --audio-device
+POST /api/bounce            {"to": 15360, "stems": [{"track": 0}, {"bus": 1}]}: bounce in the background
+GET  /api/bounce            how far the bounce is; when done, its files
 ```
+
+A bounce renders the song faster than real time into 32-bit float WAV files in `~/.kapellmeister/exports/<name>-<time>/`: `master.wav` as you hear it, and a stem for each track or bus you name. A stem is what that track or bus adds to the master, before the master's own effects; a track's sends are in the buses' stems. The song plays from its start, without its loop, and ends on `to` (in ticks; the end of the timeline if you leave it out). Nothing starts on or after `to`; the `tail` (2 seconds unless you say otherwise) lets what sounds ring out. `from` starts the files later. Each plugin starts with the sound it has live, and MIDI to hardware synths is not in a bounce.
 
 For example, a bass line on a hardware synth:
 
