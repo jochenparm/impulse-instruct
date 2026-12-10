@@ -91,6 +91,8 @@ pub struct Strip {
     pub delay: Delay,
     /// Where to keep what it sounds like after its fader.
     pub listen: Option<Arc<ListenRing>>,
+    /// Where to keep what it adds to the master (delay-compensated).
+    pub stem: Option<Arc<ListenRing>>,
 }
 
 /// A bus: what tracks send it, through its inserts and fader.
@@ -103,6 +105,8 @@ pub struct BusStrip {
     pub delay: Delay,
     /// Where to keep what it sounds like after its fader.
     pub listen: Option<Arc<ListenRing>>,
+    /// Where to keep what it adds to the master (delay-compensated).
+    pub stem: Option<Arc<ListenRing>>,
     /// What the tracks send it this block.
     pub(super) input: [Vec<f32>; 2],
 }
@@ -115,6 +119,7 @@ impl BusStrip {
             gains,
             delay,
             listen: None,
+            stem: None,
             input: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
         }
     }
@@ -135,6 +140,8 @@ pub struct MixPlan {
     pub master: MasterStrip,
     /// Frames between a note going in and its sound leaving the mix.
     pub latency: usize,
+    /// Of those, the master's own inserts'.
+    pub master_latency: usize,
 }
 
 impl Default for MixPlan {
@@ -148,6 +155,7 @@ impl Default for MixPlan {
                 listen: None,
             },
             latency: 0,
+            master_latency: 0,
         }
     }
 }

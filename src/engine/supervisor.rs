@@ -177,9 +177,16 @@ fn chain_plan(
 /// master's running inserts and gain.  Delay lines hold each track back to
 /// the latest track and each bus to the latest bus, and the tracks' path
 /// to the master by the buses' latency as well, so every path arrives at
-/// once.  `listening` names the strips whose sound to keep.
-pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -> MixPlan {
+/// once.  `listening` names the strips whose sound to keep, `stems` those
+/// whose part of the master to keep.
+pub fn mix_plan(
+    project: &Project,
+    running: &[Running],
+    listening: &Listening,
+    stems: &Listening,
+) -> MixPlan {
     let ring = |point| listening.get(&point).cloned();
+    let stem = |point| stems.get(&point).cloned();
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let tracks: Vec<_> = project
         .tracks
@@ -203,7 +210,8 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
     let track_latency = tracks.iter().map(|t| t.2).max().unwrap_or(0);
     let bus_latency = buses.iter().map(|b| b.2).max().unwrap_or(0);
     let master = chain_plan(running, StripRef::Master, false, &project.master.inserts);
-    let latency = track_latency + bus_latency + master.as_ref().map_or(0, |m| m.1);
+    let master_latency = master.as_ref().map_or(0, |m| m.1);
+    let latency = track_latency + bus_latency + master_latency;
     let strips = tracks
         .into_iter()
         .map(|(t, chain, own)| {
@@ -223,6 +231,7 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
                 sends,
                 delay: Delay::new(near, near + bus_latency),
                 listen: ring(ListenPoint::Track(t.id)),
+                stem: stem(ListenPoint::Track(t.id)),
             }
         })
         .collect();
@@ -237,6 +246,7 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
                 Delay::new(late, late),
             );
             strip.listen = ring(ListenPoint::Bus(b.id));
+            strip.stem = stem(ListenPoint::Bus(b.id));
             strip
         })
         .collect();
@@ -249,6 +259,7 @@ pub fn mix_plan(project: &Project, running: &[Running], listening: &Listening) -
             listen: ring(ListenPoint::Master),
         },
         latency,
+        master_latency,
     }
 }
 
@@ -275,6 +286,7 @@ pub struct Supervisor {
     asks: Sender<Ask>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
+    stems: Arc<Mutex<Listening>>,
     sample_rate: u32,
 }
 
@@ -285,6 +297,17 @@ impl Supervisor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The ring keeping what a track or bus adds to the master, delay
+    /// compensated, from now on (for bouncing stems).
+    pub fn stem(&self, at: ListenPoint) -> Result<Arc<ListenRing>, String> {
+        if at == ListenPoint::Master {
+            return Err("the master is the mix itself, not a stem of it".into());
+        }
+        let mut stems = self.stems.lock().unwrap_or_else(|e| e.into_inner());
+        let new = || Arc::new(ListenRing::new(self.sample_rate));
+        Ok(stems.entry(at).or_insert_with(new).clone())
     }
 
     /// The last `seconds` of a point of the mix, off the audio thread.
@@ -367,6 +390,10 @@ impl Supervisor {
     }
 }
 
+/// A plugin's state to start a slot with: the slot, its plugin's key and
+/// the state as the plugin saved it.
+pub type Seed = (SlotKey, String, Vec<u8>);
+
 /// Start the supervisor.
 pub fn spawn(
     config: Config,
@@ -374,11 +401,24 @@ pub fn spawn(
     registry: Registry,
     plans: PlanSender,
 ) -> (Supervisor, JoinHandle<()>) {
+    spawn_seeded(config, conductor, registry, plans, Vec::new())
+}
+
+/// Start the supervisor, each plugin of `seeds` with its state (when the
+/// slot runs that plugin).
+pub fn spawn_seeded(
+    config: Config,
+    conductor: Handle,
+    registry: Registry,
+    plans: PlanSender,
+    seeds: Vec<Seed>,
+) -> (Supervisor, JoinHandle<()>) {
     let (asks, inbox) = unbounded();
     let status = Arc::new(RwLock::new(Arc::new(Vec::new())));
     let sample_rate = config.sample_rate;
     let master = Arc::new(ListenRing::new(sample_rate));
     let listening = Arc::new(Mutex::new(Listening::from([(ListenPoint::Master, master)])));
+    let stems = Arc::new(Mutex::new(Listening::new()));
     let state = State {
         config,
         conductor,
@@ -387,10 +427,11 @@ pub fn spawn(
         slots: BTreeMap::new(),
         chains: BTreeMap::new(),
         leaving: Vec::new(),
-        shelf: VecDeque::new(),
+        shelf: seeds.into(),
         sent: None,
         status: status.clone(),
         listening: listening.clone(),
+        stems: stems.clone(),
     };
     let thread = std::thread::Builder::new()
         .name("supervisor".into())
@@ -400,6 +441,7 @@ pub fn spawn(
         asks,
         status,
         listening,
+        stems,
         sample_rate,
     };
     (supervisor, thread)
@@ -536,7 +578,7 @@ impl Slot {
 /// Every plugin the project names: by slot, its strip and plugin key.
 /// Inserts on a track without an instrument have nothing to process and do
 /// not run.
-fn wanted(project: &Project) -> BTreeMap<SlotKey, (StripRef, &str)> {
+pub(super) fn wanted(project: &Project) -> BTreeMap<SlotKey, (StripRef, &str)> {
     fn inserts<'p>(
         wanted: &mut BTreeMap<SlotKey, (StripRef, &'p str)>,
         strip: StripRef,
@@ -577,6 +619,7 @@ struct State {
     sent: Option<u64>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
+    stems: Arc<Mutex<Listening>>,
 }
 
 impl State {
@@ -946,7 +989,8 @@ impl State {
             });
             listening.clone()
         };
-        let made_of = plan_inputs(project, &running, &listening);
+        let stems = self.stems.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let made_of = plan_inputs(project, &running, &listening, &stems);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
             return;
@@ -969,7 +1013,7 @@ impl State {
         if self
             .plans
             .plans
-            .push(Box::new(mix_plan(project, &running, &listening)))
+            .push(Box::new(mix_plan(project, &running, &listening, &stems)))
             .is_ok()
         {
             self.sent = Some(made_of);
@@ -1103,9 +1147,14 @@ impl State {
 
 /// A fingerprint of everything [`mix_plan`] reads, so a plan is only built
 /// and sent when something in it would change.
-fn plan_inputs(project: &Project, running: &[Running], listening: &Listening) -> u64 {
+fn plan_inputs(
+    project: &Project,
+    running: &[Running],
+    listening: &Listening,
+    stems: &Listening,
+) -> u64 {
     let mut h = DefaultHasher::new();
-    for (point, ring) in listening {
+    for (point, ring) in listening.iter().chain(stems) {
         (point, Arc::as_ptr(ring) as usize).hash(&mut h);
     }
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
