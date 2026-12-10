@@ -29,6 +29,8 @@ pub struct EngineApi {
     pub helper: PathBuf,
     pub data_dir: PathBuf,
     pub bouncer: Bouncer,
+    /// Saving and opening projects by name; `None` in tests without them.
+    pub projects: Option<crate::projects::Handle>,
 }
 
 impl EngineApi {

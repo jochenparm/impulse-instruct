@@ -616,9 +616,13 @@ pub fn spawn(
     conductor: conductor::Handle,
     registry: Registry,
     supervisor: Option<Supervisor>,
+    projects: Option<crate::projects::Handle>,
     mock: bool,
 ) -> Handle {
-    let outside = Outside::new(supervisor, paths::data_dir());
+    let outside = Outside {
+        projects,
+        ..Outside::new(supervisor, paths::data_dir())
+    };
     let outside = match mock {
         true => outside.without_provider(),
         false => outside,
