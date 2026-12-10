@@ -7,6 +7,7 @@
 //! and not undone.
 
 pub mod mixer;
+pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
 
@@ -306,7 +307,11 @@ pub struct Project {
     pub buses: Vec<Arc<Bus>>,
     #[serde(default)]
     pub master: Master,
-    /// The id the next track, clip, scene, insert or bus gets.
+    /// MIDI routes of this project; the studio's own routes are not part
+    /// of a project.
+    #[serde(default)]
+    pub routes: Vec<routing::Route>,
+    /// The id the next track, clip, scene, insert, bus or route gets.
     pub next_id: u32,
     /// Bumped once by every change.
     pub rev: u64,

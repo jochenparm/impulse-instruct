@@ -20,6 +20,7 @@ mod midi_export_tests;
 mod midi_import_tests;
 mod midi_io_tests;
 mod midi_loopback_tests;
+mod midi_rules_tests;
 mod mixer_tests;
 mod music_api_tests;
 mod music_tests;

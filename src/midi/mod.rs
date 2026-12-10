@@ -4,6 +4,7 @@
 pub mod alsa_out;
 pub mod file;
 pub mod io;
+pub mod rules;
 pub mod smf;
 
 /// MIDI timing-clock resolution: 24 pulses per quarter note, as specified by
