@@ -39,6 +39,7 @@ enum Editor {
     Steps,
     Scenes,
     Timeline,
+    Monitor,
     MixerRouting,
     MidiRouting,
 }
@@ -53,6 +54,7 @@ pub struct Shell {
     console_seen: u64,
     tempo_drag: Option<f64>,
     tracks: tracks::Tracks,
+    monitor: monitor::MonitorPanel,
     mixer: mixer::Mixer,
     mixer_routing: mixer_routing::MixerRouting,
     midi_routing: routing::Routing,
@@ -81,6 +83,7 @@ impl Shell {
             console_seen: 0,
             tempo_drag: None,
             tracks: Default::default(),
+            monitor: Default::default(),
             mixer: Default::default(),
             mixer_routing: Default::default(),
             midi_routing: Default::default(),
@@ -270,6 +273,7 @@ impl eframe::App for Shell {
                     ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
                     ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
                     ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
+                    ui.selectable_value(&mut self.editor, Editor::Monitor, "MIDI monitor");
                     ui.selectable_value(&mut self.editor, Editor::MixerRouting, "Mixer routing");
                     ui.selectable_value(&mut self.editor, Editor::MidiRouting, "MIDI routing");
                 });
@@ -298,6 +302,14 @@ impl eframe::App for Shell {
                 if self.editor == Editor::Timeline {
                     self.timeline
                         .show(ui, &view, self.tracks.clip, &self.handle);
+                    return;
+                }
+                if self.editor == Editor::Monitor {
+                    ScrollArea::vertical()
+                        .id_salt("midi_monitor")
+                        .show(ui, |ui| {
+                            self.monitor.show(ui, &session.project, &self.handle);
+                        });
                     return;
                 }
                 if self.editor == Editor::Scenes {
