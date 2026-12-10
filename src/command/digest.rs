@@ -77,6 +77,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(owner) => format!("gave {} to {owner}", track_name(*track)),
             None => format!("released {}", track_name(*track)),
         },
+        Command::SetStyle { player, style } => match style {
+            Some(style) => format!("told {player} how to play: {style}"),
+            None => format!("removed the style of {player}"),
+        },
         Command::SetInstrument { track, plugin } => match plugin {
             Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
             None => format!("removed the instrument of {}", track_name(*track)),

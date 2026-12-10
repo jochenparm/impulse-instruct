@@ -84,6 +84,8 @@ pub struct NoteSpec {
 
 /// Characters a project brief may have: it is sent with every agent turn.
 pub const BRIEF_MAX: usize = 2000;
+/// The longest style a player may have, in characters.
+pub const STYLE_MAX: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -109,6 +111,12 @@ pub enum Command {
     SetOwner {
         track: TrackId,
         owner: Option<String>,
+    },
+    /// Say how a player plays, in a sentence it reads on every turn; no
+    /// style removes it.  A player gets its tracks with set_owner.
+    SetStyle {
+        player: String,
+        style: Option<String>,
     },
     /// Play the track's notes with a plugin, named by its key from the
     /// plugin list; no plugin removes the instrument.
@@ -721,6 +729,20 @@ pub fn apply(
                 return invalid("an owner needs a name");
             }
             project = edit_track(project, *track, |t| Ok(Track { owner, ..t }))?;
+        }
+        Command::SetStyle { player, style } => {
+            let player = player.trim();
+            if player.is_empty() {
+                return invalid("a style needs the player's name");
+            }
+            let style = style.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if style.is_some_and(|s| s.chars().count() > STYLE_MAX) {
+                return invalid(format!("a style is limited to {STYLE_MAX} characters"));
+            }
+            match style {
+                Some(style) => project.styles.insert(player.into(), style.into()),
+                None => project.styles.remove(player),
+            };
         }
         Command::SetInstrument { track, plugin } => {
             let current = writable_track(&project, author, *track)?

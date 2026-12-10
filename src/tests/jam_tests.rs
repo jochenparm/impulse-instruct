@@ -314,15 +314,12 @@ fn hiring_gives_tracks_away_in_the_same_turn_and_dismissing_waits_for_it() {
     assert!(tool(&mut stage, "hire_player", hire("Pianist", json!([keys]))).0);
     assert_eq!(
         stage.cmds,
-        cmds(json!([{ "cmd": "set_owner", "track": keys, "owner": "Pianist" }]))
+        cmds(json!([
+            { "cmd": "set_owner", "track": keys, "owner": "Pianist" },
+            { "cmd": "set_style", "player": "Pianist", "style": "Sparse and warm." },
+        ]))
     );
-    assert_eq!(
-        stage.effects,
-        [Effect::Hire {
-            name: "Pianist".into(),
-            style: "Sparse and warm.".into()
-        }]
-    );
+    assert!(stage.effects.is_empty(), "a player is all in the project");
     // From here on the Producer no longer writes that track.
     let (ok, why) = tool(&mut stage, "add_clip", json!({ "track": keys }));
     assert!(!ok && why.contains("belongs to Pianist"), "{why}");
@@ -331,7 +328,7 @@ fn hiring_gives_tracks_away_in_the_same_turn_and_dismissing_waits_for_it() {
     assert!(tool(&mut stage, "dismiss_player", json!({ "name": "Bassist" })).0);
     assert_eq!(
         stage.cmds.len(),
-        1,
+        2,
         "a dismissal is the player's own to carry out"
     );
     let release = jam::release(&stage.session.project, "Bassist").unwrap();
@@ -341,6 +338,15 @@ fn hiring_gives_tracks_away_in_the_same_turn_and_dismissing_waits_for_it() {
         cmds(json!([{ "cmd": "set_owner", "track": 2, "owner": null }]))
     );
     assert!(jam::release(&stage.session.project, "Nobody").is_none());
+    // A player that leaves takes its style with it.
+    let release = jam::release(&stage.session.project, "Pianist").unwrap();
+    assert_eq!(
+        release.cmds,
+        cmds(json!([
+            { "cmd": "set_owner", "track": keys, "owner": null },
+            { "cmd": "set_style", "player": "Pianist", "style": null },
+        ]))
+    );
 }
 
 #[test]

@@ -525,3 +525,49 @@ fn giving_a_track_away_is_a_named_command_with_a_readable_log_line() {
         "released track 0 \"Bass\""
     );
 }
+
+#[test]
+fn a_players_style_is_part_of_the_project() {
+    let style = |player: &str, style: Option<&str>| {
+        vec![Command::SetStyle {
+            player: player.into(),
+            style: style.map(str::to_owned),
+        }]
+    };
+    let agent = Author::Agent("Producer".into());
+    let set = style(" Drummer ", Some("  Tight and sparse.  "));
+    let done = run(bass(), agent.clone(), set).unwrap();
+    let styles = &done.session.project.styles;
+    assert_eq!(
+        styles.get("Drummer").map(String::as_str),
+        Some("Tight and sparse.")
+    );
+    assert_eq!(
+        done.session.project.rev, 2,
+        "it is an edit, so it is undone and saved"
+    );
+    // It is saved with the project, and a project without styles still reads.
+    let json = serde_json::to_value(&done.session.project).unwrap();
+    assert_eq!(json["styles"]["Drummer"], "Tight and sparse.");
+    assert!(
+        serde_json::to_value(bass().project)
+            .unwrap()
+            .get("styles")
+            .is_none()
+    );
+    // No style, or an empty one, removes it.
+    for gone in [None, Some("  ")] {
+        let cleared = run(done.session.clone(), agent.clone(), style("Drummer", gone)).unwrap();
+        assert!(cleared.session.project.styles.is_empty());
+    }
+    let long = "x".repeat(crate::command::STYLE_MAX + 1);
+    for bad in [style(" ", Some("Loud.")), style("Drummer", Some(&long))] {
+        assert!(matches!(
+            run(bass(), agent.clone(), bad),
+            Err(Refusal::Invalid(_))
+        ));
+    }
+    let said = &style("Drummer", Some("Loud."))[0];
+    let line = crate::command::digest::describe(said, &bass().project);
+    assert_eq!(line, "told Drummer how to play: Loud.");
+}

@@ -295,11 +295,6 @@ pub enum Scope {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Device(StagedDeviceChange),
-    /// A new player; its tracks are given to it by the turn's transaction.
-    Hire {
-        name: String,
-        style: String,
-    },
     Dismiss {
         name: String,
     },
@@ -798,11 +793,9 @@ fn band(
     match name {
         "hire_player" => {
             let player = text_arg(args, "name")?;
-            let hired = |e: &Effect| matches!(e, Effect::Hire { name, .. } if *name == player);
-            if player == crate::agent::PRODUCER
-                || world.players.contains(&player)
-                || stage.effects.iter().any(hired)
-            {
+            // The band as this turn has made it so far.
+            let band = crate::agent::jam::band(&stage.session.project);
+            if player == crate::agent::PRODUCER || band.contains(&player) {
                 return Err(format!("the name {player} is taken"));
             }
             let tracks: Vec<TrackId> = args
@@ -819,19 +812,18 @@ fn band(
             if tracks.is_empty() {
                 return Err("a player needs at least one track".into());
             }
-            let give = tracks
+            let mut give: Vec<Command> = tracks
                 .iter()
                 .map(|&track| Command::SetOwner {
                     track,
                     owner: Some(player.clone()),
                 })
                 .collect();
-            stage_all(stage, world, give)?;
-            let style = text_arg(args, "style").unwrap_or_default();
-            stage.effects.push(Effect::Hire {
-                name: player,
-                style,
+            give.push(Command::SetStyle {
+                player,
+                style: text_arg(args, "style").ok(),
             });
+            stage_all(stage, world, give)?;
             Ok(json!({ "ok": true }))
         }
         "dismiss_player" => {
