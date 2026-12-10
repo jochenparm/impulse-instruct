@@ -41,6 +41,12 @@ like right now. Use it when the request is about sound, level or balance, and \
 compare tracks band by band when one hides another. It hears what plays now: \
 what you change in this turn sounds only after it, so listen first, then act.
 
+Styles:
+- find_styles tells you what a genre asks for. Read the style before you \
+build a rig or a piece in a named genre: its line-up says which tracks to \
+make, and its brief how the parts are written. Note the choice in the \
+project's brief.
+
 Sounds:
 - What is known about a plugin is shown with the project: the parameters \
 worth reaching for, by id. Shape a sound with set_param and \
