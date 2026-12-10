@@ -1,27 +1,21 @@
-// ─── llm/backend.rs ───────────────────────────────────────────────────────────
-// HTTPS inference backend for cloud models.
-//
-// One `HttpBackend` serves one pipeline turn for one model.  It implements
-// the pipeline's `PipelineBackend` trait over two wire formats:
-//
-//   • `openai`    — POST {base}/chat/completions, `Authorization: Bearer`
-//   • `anthropic` — POST {base}/messages, `x-api-key`
-//
-// The lane's JSON Schema is embedded in the system prompt (the lane schemas
-// use features neither provider's strict mode accepts); the reply is parsed
-// with the same `split_thinking` → `repair_json` chain as before.
-//
-// No sampling parameters are sent (current models reject them) and nothing
-// model-specific lives in code: each configured model may carry an `extra`
-// JSON object that is deep-merged into the request body.
-//
-// Everything except `HttpBackend::post` is pure and unit-tested in
-// `tests/backend_tests.rs`.
+//! The HTTPS side of a model conversation, and what it costs.
+//!
+//! One [`HttpBackend`] serves one agent turn on one model.  It sends each
+//! round of the conversation ([`crate::llm::chat`]) to the provider, counts
+//! what the reply cost against the session's spending limit, and stops for
+//! good on the first error that a retry cannot cure.
+//!
+//! Nothing model-specific lives in code: each configured model may carry an
+//! `extra` JSON object that is deep-merged into the request body, and its
+//! price.  Everything except `HttpBackend::post` is pure.
 
-use crate::config::{Config, ProviderKind};
-use crate::llm::json_repair::{repair_json, split_thinking};
-use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::config::{Config, Price, ProviderKind};
+use crate::llm::chat::{ChatBackend, Reply, Request, build_body, parse_reply};
 
 /// Tokens billed for one or more calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,6 +28,15 @@ impl Usage {
     pub fn total(self) -> u64 {
         self.input + self.output
     }
+
+    /// What these tokens cost, in millionths of a dollar.  A price is in
+    /// dollars per million tokens, so tokens times price is exactly that.
+    /// No price means the cost is unknown and counts as nothing.
+    pub fn micro_usd(self, price: Option<Price>) -> u64 {
+        price.map_or(0, |p| {
+            (self.input as f64 * p.input + self.output as f64 * p.output).round() as u64
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,30 +45,15 @@ pub enum BackendError {
     UnknownModel(String),
     /// The provider's key variable is not set (carries the variable name).
     MissingKey(String),
-    /// Session token budget is used up.
+    /// The session's spending limit is used up.
     BudgetExhausted,
-    /// Key rejected, no credit or unknown model — retrying cannot help.
+    /// Key rejected, no credit or unknown model: retrying cannot help.
     Auth(u16, String),
     /// 429 with the provider's `retry-after` seconds, if any.
     RateLimited(Option<u64>),
     /// Network failure or 5xx.
     Transient(String),
     Http(u16, String),
-    /// The model declined the request.
-    Refusal,
-    /// Output hit the token limit before the JSON was complete.
-    MaxTokens,
-    Empty,
-    NonJson(String),
-}
-
-impl BackendError {
-    /// Only a garbled or empty reply is worth a second paid call.  Provider
-    /// and account errors latch the backend; a refusal or a truncated reply
-    /// would be billed again for the same outcome.
-    pub fn worth_retry(&self) -> bool {
-        matches!(self, Self::Empty | Self::NonJson(_))
-    }
 }
 
 impl std::fmt::Display for BackendError {
@@ -77,38 +65,26 @@ impl std::fmt::Display for BackendError {
             Self::MissingKey(var) => write!(f, "{var} is not set (environment or .env)"),
             Self::BudgetExhausted => write!(
                 f,
-                "session token budget reached (token_budget in config.json)"
+                "the session's spending limit is reached (budget_usd in config.json)"
             ),
             Self::Auth(code, msg) => write!(f, "provider rejected the request ({code}): {msg}"),
             Self::RateLimited(_) => write!(f, "rate limited by the provider"),
             Self::Transient(msg) => write!(f, "provider unreachable: {msg}"),
             Self::Http(code, msg) => write!(f, "provider error {code}: {msg}"),
-            Self::Refusal => write!(f, "the model declined the request"),
-            Self::MaxTokens => write!(f, "reply hit the output token limit"),
-            Self::Empty => write!(f, "reply contained no text"),
-            Self::NonJson(text) => write!(f, "reply was not a JSON object: {text}"),
         }
     }
 }
 
 impl std::error::Error for BackendError {}
 
-// ── Pure request / reply helpers ──────────────────────────────────────────────
+// ── Pure helpers ──────────────────────────────────────────────────────────────
 
 pub fn endpoint(kind: ProviderKind, base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     match kind {
-        ProviderKind::Openai => format!("{base}/chat/completions"),
+        ProviderKind::Openai => format!("{base}/responses"),
         ProviderKind::Anthropic => format!("{base}/messages"),
     }
-}
-
-/// Append the lane schema to the system prompt.
-pub fn with_schema(system: &str, schema: &Value) -> String {
-    format!(
-        "{system}\n\nOUTPUT SCHEMA (JSON Schema). Reply with exactly one JSON object that \
-         validates against it; no code fences, no prose:\n{schema}"
-    )
 }
 
 /// Deep-merge `extra` into `base`; a `null` in `extra` deletes the key.
@@ -129,98 +105,6 @@ pub fn merge_extra(base: &mut Value, extra: &Value) {
             }
         }
     }
-}
-
-pub fn build_body(
-    kind: ProviderKind,
-    model: &str,
-    system: &str,
-    user: &str,
-    schema: &Value,
-    extra: &Value,
-) -> Value {
-    let system = with_schema(system, schema);
-    let mut body = match kind {
-        ProviderKind::Openai => json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ],
-        }),
-        // max_tokens is required by the Messages API; it is a ceiling that
-        // also covers thinking tokens, not a target.
-        ProviderKind::Anthropic => json!({
-            "model": model,
-            "max_tokens": 16000,
-            "system": system,
-            "messages": [{ "role": "user", "content": user }],
-        }),
-    };
-    merge_extra(&mut body, extra);
-    body
-}
-
-/// Extract usage and reply text.  Usage is returned even when the reply is
-/// an error, because a truncated or refused reply is still billed.
-pub fn parse_reply(kind: ProviderKind, reply: &Value) -> (Usage, Result<String, BackendError>) {
-    let n = |v: &Value| v.as_u64().unwrap_or(0);
-    let (usage, stop, text) = match kind {
-        ProviderKind::Openai => {
-            let u = &reply["usage"];
-            let choice = &reply["choices"][0];
-            let stop = match choice["finish_reason"].as_str() {
-                Some("length") => Some(BackendError::MaxTokens),
-                Some("content_filter") => Some(BackendError::Refusal),
-                _ if choice["message"]["refusal"].is_string() => Some(BackendError::Refusal),
-                _ => None,
-            };
-            let text = choice["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            (
-                Usage {
-                    input: n(&u["prompt_tokens"]),
-                    output: n(&u["completion_tokens"]),
-                },
-                stop,
-                text,
-            )
-        }
-        ProviderKind::Anthropic => {
-            let u = &reply["usage"];
-            let stop = match reply["stop_reason"].as_str() {
-                Some("refusal") => Some(BackendError::Refusal),
-                Some("max_tokens") => Some(BackendError::MaxTokens),
-                _ => None,
-            };
-            // Thinking blocks may precede the text block: never index content[0].
-            let text = reply["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
-                .collect::<String>();
-            (
-                Usage {
-                    input: n(&u["input_tokens"])
-                        + n(&u["cache_creation_input_tokens"])
-                        + n(&u["cache_read_input_tokens"]),
-                    output: n(&u["output_tokens"]),
-                },
-                stop,
-                text,
-            )
-        }
-    };
-    let result = match stop {
-        Some(err) => Err(err),
-        None if text.trim().is_empty() => Err(BackendError::Empty),
-        None => Ok(text),
-    };
-    (usage, result)
 }
 
 /// Map a non-2xx status to an error.  `retry_after` is the header in seconds.
@@ -254,24 +138,25 @@ pub fn retry_delay_ms(err: &BackendError) -> Option<u64> {
     }
 }
 
-/// Tokens left in the session budget; `None` = unlimited (`budget == 0`).
-pub fn budget_left(budget: u64, spent: u64) -> Option<u64> {
-    (budget > 0).then(|| budget.saturating_sub(spent))
+/// Whether a session that has spent `spent_usd` may make another call under
+/// a limit of `budget_usd` (0 = no limit).
+pub fn within_budget(budget_usd: f64, spent_usd: f64) -> bool {
+    budget_usd <= 0.0 || spent_usd < budget_usd
 }
 
 // ── Session spend ─────────────────────────────────────────────────────────────
 
-/// Tokens billed this session by inference and speech.  Process-wide and
-/// outside `AppState` on purpose: state is rolled back by undo, reset and
-/// project load, and none of those may refill the budget.
-static SESSION_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What this session's cloud calls have cost, in millionths of a dollar.
+/// Process-wide and outside the project on purpose: the project is rolled
+/// back by undo and replaced by loading, and neither may refill the budget.
+static SESSION_MICRO_USD: AtomicU64 = AtomicU64::new(0);
 
-pub fn session_tokens() -> u64 {
-    SESSION_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn session_spent_usd() -> f64 {
+    SESSION_MICRO_USD.load(Ordering::Relaxed) as f64 / 1e6
 }
 
-pub fn add_session_tokens(tokens: u64) {
-    SESSION_TOKENS.fetch_add(tokens, std::sync::atomic::Ordering::Relaxed);
+pub fn add_session_cost(micro_usd: u64) {
+    SESSION_MICRO_USD.fetch_add(micro_usd, Ordering::Relaxed);
 }
 
 // ── Backend ───────────────────────────────────────────────────────────────────
@@ -283,34 +168,29 @@ pub struct HttpBackend {
     key: String,
     model: String,
     extra: Value,
-    budget_left: Option<u64>,
+    price: Option<Price>,
+    budget_usd: f64,
     /// Tokens billed by this backend so far.
     pub usage: Usage,
-    /// Set by the first fatal error; later calls return it without a request.
+    /// Set by the first error; later rounds return it without a request.
     pub fatal: Option<BackendError>,
 }
 
 impl HttpBackend {
-    pub fn for_model(
-        id: &str,
-        cfg: &Config,
-        budget_left: Option<u64>,
-    ) -> Result<Self, BackendError> {
+    pub fn for_model(id: &str, cfg: &Config) -> Result<Self, BackendError> {
         let (provider, model) = crate::config::provider_for(cfg, id)
             .ok_or_else(|| BackendError::UnknownModel(id.to_string()))?;
         let key = crate::secrets::get(&provider.key_env)
             .ok_or_else(|| BackendError::MissingKey(provider.key_env.clone()))?;
+        let entry = cfg.models.iter().find(|m| m.id == id);
         Ok(Self {
             kind: provider.kind,
             url: endpoint(provider.kind, &provider.base_url),
             key,
             model: model.to_string(),
-            extra: cfg
-                .models
-                .iter()
-                .find(|m| m.id == id)
-                .map_or(Value::Null, |m| m.extra.clone()),
-            budget_left,
+            extra: entry.map_or(Value::Null, |m| m.extra.clone()),
+            price: entry.and_then(|m| m.price),
+            budget_usd: cfg.budget_usd,
             usage: Usage::default(),
             fatal: None,
         })
@@ -356,42 +236,33 @@ impl HttpBackend {
     }
 }
 
-impl HttpBackend {
-    /// One call that must answer with a JSON object matching `schema`.
-    /// Garbled replies are repaired where possible; provider errors latch.
-    pub fn infer_json(
-        &mut self,
-        system: &str,
-        user: &str,
-        schema: &Value,
-    ) -> Result<Value, BackendError> {
+impl ChatBackend for HttpBackend {
+    /// One round trip.  A rate limit or a network failure is retried once
+    /// after a pause; any error that remains ends this backend's turn.
+    fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
         if let Some(err) = &self.fatal {
             return Err(err.clone());
         }
-        if self
-            .budget_left
-            .is_some_and(|left| self.usage.total() >= left)
-        {
+        // Checked before every request: players run at the same time and
+        // spend from the same session.
+        if !within_budget(self.budget_usd, session_spent_usd()) {
             self.fatal = Some(BackendError::BudgetExhausted);
             return Err(BackendError::BudgetExhausted);
         }
-        let body = build_body(self.kind, &self.model, system, user, schema, &self.extra);
+        let body = build_body(self.kind, &self.model, request, &self.extra);
         let mut result = self.post(&body);
         if let Err(err) = &result
             && let Some(ms) = retry_delay_ms(err)
         {
-            log::warn!("LLM: {err} - retrying once in {ms} ms");
+            log::warn!("model: {err}; retrying once in {ms} ms");
             std::thread::sleep(Duration::from_millis(ms));
             result = self.post(&body);
         }
         let reply = result.inspect_err(|err| self.fatal = Some(err.clone()))?;
-        let (usage, text) = parse_reply(self.kind, &reply);
+        let (usage, reply) = parse_reply(self.kind, &reply);
         self.usage.input += usage.input;
         self.usage.output += usage.output;
-        let text = text?;
-        let (_thinking, json_text) = split_thinking(&text);
-        repair_json(json_text.trim())
-            .filter(Value::is_object)
-            .ok_or_else(|| BackendError::NonJson(json_text.chars().take(160).collect()))
+        add_session_cost(usage.micro_usd(self.price));
+        Ok(reply)
     }
 }

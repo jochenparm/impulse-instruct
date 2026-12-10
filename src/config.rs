@@ -2,10 +2,11 @@
 // User-editable config loaded from `config.json` at the project root.
 // Embedded defaults compile in so the binary works without the file.
 //
-// Besides startup prompts this holds the cloud LLM setup: which providers
-// exist (name, wire format, base URL, name of the key variable) and which
-// models are offered.  A model id is `<provider>:<model>`.  API keys are NOT
-// here — see `secrets.rs`.
+// It holds the cloud LLM setup: which providers exist (name, wire format,
+// base URL, name of the key variable), which models are offered and what
+// they cost, which model each agent role uses, and the session's spending
+// limit.  A model id is `<provider>:<model>`.  API keys are NOT here: see
+// `secrets.rs`.
 
 use serde::Deserialize;
 use std::sync::OnceLock;
@@ -18,7 +19,7 @@ const DEFAULT_JSON: &str = include_str!("../config.json");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
-    /// `POST {base_url}/chat/completions`, `Authorization: Bearer`.
+    /// `POST {base_url}/responses`, `Authorization: Bearer`.
     Openai,
     /// `POST {base_url}/messages`, `x-api-key`.
     Anthropic,
@@ -42,6 +43,29 @@ pub struct ModelCfg {
     /// (a `null` value deletes a key).  Keeps per-model knowledge out of code.
     #[serde(default)]
     pub extra: serde_json::Value,
+    /// What the provider charges; without it the model's calls count as free
+    /// and the spending limit cannot see them.
+    #[serde(default)]
+    pub price: Option<Price>,
+}
+
+/// US dollars per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+}
+
+/// Which model each kind of agent uses.  An id that is not usable (no key,
+/// not configured) falls back to the first usable model.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Roles {
+    /// Plans, builds the rig and arranges: judgement matters.
+    #[serde(default)]
+    pub producer: String,
+    /// Makes many small, bounded edits: speed and price matter.
+    #[serde(default)]
+    pub player: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -51,9 +75,11 @@ pub struct Config {
     /// Offered models, in order of preference (first usable one is the default).
     #[serde(default)]
     pub models: Vec<ModelCfg>,
-    /// Session token budget for cloud calls (inference and speech); 0 = unlimited.
     #[serde(default)]
-    pub token_budget: u64,
+    pub roles: Roles,
+    /// What one session may spend on cloud calls, in US dollars; 0 = no limit.
+    #[serde(default)]
+    pub budget_usd: f64,
     /// Speech model, `<provider>:<model>` on a provider with a Realtime endpoint.
     #[serde(default)]
     pub tts_model: String,
@@ -129,6 +155,17 @@ pub fn allowed_model(usable: &[String], requested: Option<&str>) -> Option<Strin
     requested
         .filter(|r| usable.iter().any(|u| u == r))
         .map(str::to_string)
+}
+
+/// The model a role uses: its configured id when that names a configured
+/// provider, otherwise the first usable model.  Pure.
+pub fn role_model(cfg: &Config, role: &str, usable: &[String]) -> String {
+    resolve_model(cfg, role, usable)
+}
+
+/// The configured price of a model, if any.  Pure.
+pub fn price_of(cfg: &Config, id: &str) -> Option<Price> {
+    cfg.models.iter().find(|m| m.id == id).and_then(|m| m.price)
 }
 
 /// Display name of a model id: the part after the provider prefix.  Pure.
