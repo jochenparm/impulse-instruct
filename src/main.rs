@@ -306,6 +306,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                 plan_ports,
                 to_midi,
             );
+            let stats = engine.stats();
             let config = supervisor::Config {
                 helper: helper.clone(),
                 sample_rate,
@@ -323,6 +324,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                     let states = supervisor.clone();
                     projects.engine(std::sync::Arc::new(move |rev| states.project_states(rev)));
                     engine_api.supervisor = Some(supervisor);
+                    engine_api.stats = Some(stats);
                     engine_api.audio = Some(output.info.clone());
                     Some(output)
                 }

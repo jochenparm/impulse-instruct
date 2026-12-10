@@ -31,6 +31,7 @@ use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
 use serde::{Deserialize, Serialize};
 
 use super::listen::ListenRing;
+use super::meter::Meter;
 use super::params::{Gestures, Parameters};
 use super::pcm::{self, PcmInput, PcmRing};
 use super::registry::{Entry, Registry};
@@ -126,6 +127,29 @@ pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
 /// that brings the app down loses nothing.
 pub type BeforeLoad = Arc<dyn Fn(&crate::command::Session, Vec<Seed>) + Send + Sync>;
 
+/// Every strip's level meter, the master's included.
+pub type Meters = BTreeMap<ListenPoint, Arc<Meter>>;
+
+/// What the callback keeps of points of the mix besides mixing them.
+#[derive(Clone, Default)]
+pub struct Taps {
+    /// The strips whose sound to keep.
+    pub listening: Listening,
+    /// The strips whose part of the master to keep.
+    pub stems: Listening,
+    pub meters: Meters,
+}
+
+/// One strip's level, at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Level {
+    pub point: ListenPoint,
+    /// Each side's peak, falling 20 dB a second (linear; 1 is full scale).
+    pub level: [f32; 2],
+    /// Each side's highest sample since the last reset.
+    pub held: [f32; 2],
+}
+
 /// Tracks fed sound from outside the plugins, and their rings.
 pub type Feeds = BTreeMap<TrackId, Arc<PcmRing>>;
 
@@ -191,17 +215,11 @@ fn chain_plan(
 /// `fed` names plays its ring the same way.  Delay lines hold each track
 /// back to the latest track and each bus to the latest bus, and the
 /// tracks' path to the master by the buses' latency as well, so every path
-/// arrives at once.  `listening` names the strips whose sound to keep,
-/// `stems` those whose part of the master to keep.
-pub fn mix_plan(
-    project: &Project,
-    running: &[Running],
-    listening: &Listening,
-    stems: &Listening,
-    fed: &Feeds,
-) -> MixPlan {
-    let ring = |point| listening.get(&point).cloned();
-    let stem = |point| stems.get(&point).cloned();
+/// arrives at once.  `taps` say what to keep of each point besides.
+pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds) -> MixPlan {
+    let ring = |point| taps.listening.get(&point).cloned();
+    let stem = |point| taps.stems.get(&point).cloned();
+    let meter = |point| taps.meters.get(&point).cloned();
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let tracks: Vec<_> = project
         .tracks
@@ -253,6 +271,7 @@ pub fn mix_plan(
                 listen: ring(ListenPoint::Track(t.id)),
                 stem: stem(ListenPoint::Track(t.id)),
                 pcm,
+                meter: meter(ListenPoint::Track(t.id)),
             }
         })
         .collect();
@@ -268,6 +287,7 @@ pub fn mix_plan(
             );
             strip.listen = ring(ListenPoint::Bus(b.id));
             strip.stem = stem(ListenPoint::Bus(b.id));
+            strip.meter = meter(ListenPoint::Bus(b.id));
             strip
         })
         .collect();
@@ -278,6 +298,7 @@ pub fn mix_plan(
             chain: master.map(|m| m.0),
             gain: project.master.gain,
             listen: ring(ListenPoint::Master),
+            meter: meter(ListenPoint::Master),
         },
         latency,
         master_latency,
@@ -335,6 +356,7 @@ pub struct Supervisor {
     listening: Arc<Mutex<Listening>>,
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
+    meters: Arc<Mutex<Meters>>,
     sample_rate: u32,
 }
 
@@ -393,6 +415,23 @@ impl Supervisor {
     /// Have `hook` called before each plugin starts (see [`BeforeLoad`]).
     pub fn before_load(&self, hook: BeforeLoad) {
         *self.before_load.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Every strip's level and the master's, as the callback left them.
+    pub fn levels(&self) -> Vec<Level> {
+        let meters = self.meters.lock().unwrap_or_else(|e| e.into_inner());
+        let level = |(point, meter): (&ListenPoint, &Arc<Meter>)| Level {
+            point: *point,
+            level: meter.level(),
+            held: meter.held(),
+        };
+        meters.iter().map(level).collect()
+    }
+
+    /// Forget every strip's highest sample.
+    pub fn reset_levels(&self) {
+        let meters = self.meters.lock().unwrap_or_else(|e| e.into_inner());
+        meters.values().for_each(|meter| meter.reset());
     }
 
     /// The last `seconds` of a point of the mix, off the audio thread.
@@ -585,6 +624,7 @@ pub fn spawn_seeded(
     let stems = Arc::new(Mutex::new(Listening::new()));
     let before_load = Arc::new(Mutex::new(None));
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let meters = Arc::new(Mutex::new(Meters::new()));
     let state = State {
         catalog: registry.list(),
         epoch: epoch.clone(),
@@ -602,6 +642,7 @@ pub fn spawn_seeded(
         listening: listening.clone(),
         fed: fed.clone(),
         stems: stems.clone(),
+        meters: meters.clone(),
         opened: None,
     };
     let thread = std::thread::Builder::new()
@@ -616,6 +657,7 @@ pub fn spawn_seeded(
         listening,
         fed,
         stems,
+        meters,
         sample_rate,
     };
     (supervisor, thread)
@@ -841,6 +883,7 @@ struct State {
     listening: Arc<Mutex<Listening>>,
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
+    meters: Arc<Mutex<Meters>>,
     /// The revision of the last project opened whose states are applied.
     opened: Option<u64>,
 }
@@ -1018,11 +1061,15 @@ impl State {
         fed.values().for_each(|ring| ring.retire());
         fed.clear();
         drop(fed);
-        // Nor is anything heard of it left to listen to.
+        // Nor is anything heard of it left to listen to or on a meter.
         let master = Arc::new(ListenRing::new(self.config.sample_rate));
         *self.listening.lock().unwrap_or_else(|e| e.into_inner()) =
             Listening::from([(ListenPoint::Master, master)]);
         self.stems.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.meters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Wait until the engine is done with what it sent `strips`' plugins:
@@ -1406,8 +1453,27 @@ impl State {
             listening.clone()
         };
         let stems = self.stems.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let meters = {
+            let mut meters = self.meters.lock().unwrap_or_else(|e| e.into_inner());
+            meters.retain(|point, _| match *point {
+                ListenPoint::Track(track) => project.track(track).is_some(),
+                ListenPoint::Bus(bus) => project.bus(bus).is_some(),
+                ListenPoint::Master => true,
+            });
+            let points = project.tracks.iter().map(|t| ListenPoint::Track(t.id));
+            let buses = project.buses.iter().map(|b| ListenPoint::Bus(b.id));
+            for point in points.chain(buses).chain([ListenPoint::Master]) {
+                meters.entry(point).or_default();
+            }
+            meters.clone()
+        };
+        let taps = Taps {
+            listening,
+            stems,
+            meters,
+        };
         let epoch = self.opened.unwrap_or(0);
-        let made_of = plan_inputs(epoch, project, &running, &listening, &stems, fed);
+        let made_of = plan_inputs(epoch, project, &running, &taps, fed);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
             return;
@@ -1427,7 +1493,7 @@ impl State {
             SlotKey::Insert { insert } => Some((*insert, banks(key)?)),
             SlotKey::Instrument { .. } => None,
         }));
-        let mut plan = mix_plan(project, &running, &listening, &stems, fed);
+        let mut plan = mix_plan(project, &running, &taps, fed);
         plan.epoch = epoch;
         if self.plans.plans.push(Box::new(plan)).is_ok() {
             self.sent = Some(made_of);
@@ -1682,14 +1748,16 @@ fn plan_inputs(
     epoch: u64,
     project: &Project,
     running: &[Running],
-    listening: &Listening,
-    stems: &Listening,
+    taps: &Taps,
     fed: &Feeds,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     epoch.hash(&mut h);
-    for (point, ring) in listening.iter().chain(stems) {
+    for (point, ring) in taps.listening.iter().chain(&taps.stems) {
         (point, Arc::as_ptr(ring) as usize).hash(&mut h);
+    }
+    for (point, meter) in &taps.meters {
+        (point, Arc::as_ptr(meter) as usize).hash(&mut h);
     }
     for (track, ring) in fed {
         (track, Arc::as_ptr(ring) as usize).hash(&mut h);

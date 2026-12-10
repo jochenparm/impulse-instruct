@@ -144,6 +144,11 @@ impl StereoLimiter {
     }
 
     /// One frame in, the frame from [`delay`](Self::delay) frames ago out.
+    /// The gain it applies now: 1 when it is not limiting.
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
     pub fn process(&mut self, (left, right): (f32, f32)) -> (f32, f32) {
         const MASK: usize = LIMITER_BUF - 1;
         self.buf[self.write] = [left, right];

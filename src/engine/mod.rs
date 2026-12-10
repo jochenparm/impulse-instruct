@@ -15,6 +15,7 @@
 pub mod bounce;
 pub mod device;
 pub mod listen;
+pub mod meter;
 pub mod mix;
 pub mod params;
 pub mod pcm;
@@ -114,6 +115,8 @@ pub struct Engine {
     timeout: Option<Duration>,
     /// Chains that gave nothing for a block (busy, late or out of time).
     missed: u64,
+    /// The callback's load and what went wrong, for the window and the API.
+    stats: Arc<meter::EngineStats>,
     cycle: u32,
     midi: Producer<Timed>,
 }
@@ -147,6 +150,7 @@ impl Engine {
             deadline: DEADLINE,
             timeout: None,
             missed: 0,
+            stats: Arc::default(),
             cycle: 0,
             midi,
         }
@@ -224,12 +228,15 @@ impl Engine {
     /// Fill `out`, interleaved frames of `channels` samples whose first
     /// frame is heard `latency` from now.
     pub fn process(&mut self, out: &mut [f32], channels: usize, latency: Duration) {
+        let started = Instant::now();
+        let missed = self.missed;
         self.take_messages();
         let channels = channels.max(1);
         let total = out.len() / channels;
         // Note events sound when their frame leaves the limiter.
         let delay = Duration::from_secs_f64(self.limiter.delay() as f64 / self.sample_rate);
-        let heard = Instant::now() + latency + delay;
+        let heard = started + latency + delay;
+        let mut limited = 1.0f32;
         let mut done = 0;
         while done < total {
             let frames = (total - done).min(MAX_FRAMES);
@@ -242,6 +249,7 @@ impl Engine {
                 .enumerate()
             {
                 let (l, r) = self.limiter.process((left[i], right[i]));
+                limited = limited.min(self.limiter.gain());
                 (heard_l[i], heard_r[i]) = (l, r);
                 frame[0] = l;
                 if channels > 1 {
@@ -252,9 +260,29 @@ impl Engine {
             if let Some(ring) = &self.plan.master.listen {
                 ring.write(&heard_l[..frames], &heard_r[..frames]);
             }
+            if let Some(meter) = &self.plan.master.meter {
+                let fall = meter::fall(frames as f64 / self.sample_rate);
+                meter.write(&heard_l[..frames], &heard_r[..frames], fall);
+            }
             done += frames;
         }
         self.shared.clock.set(self.state.playing, self.state.tick());
+        let seconds = total as f64 / self.sample_rate;
+        let share = started.elapsed().as_secs_f64() / seconds;
+        let late = self.missed != missed;
+        self.stats.block(share as f32, seconds, late, limited);
+    }
+
+    /// The callback's load, its late blocks and its limiter, kept for
+    /// whoever reads them.
+    pub fn stats(&self) -> Arc<meter::EngineStats> {
+        self.stats.clone()
+    }
+
+    /// Whether the thread that calls [`process`](Self::process) got
+    /// real-time priority.
+    pub fn report_realtime(&self, realtime: bool) {
+        self.stats.set_realtime(realtime);
     }
 
     /// One block of at most `MAX_FRAMES`, its first frame heard at `heard`.
@@ -267,6 +295,7 @@ impl Engine {
             return;
         };
         let sr = self.sample_rate;
+        let fall = meter::fall(frames as f64 / sr);
         let start_tick = self.state.tick();
         let start_sample = self.state.sample();
         let tempo = cur.tempo;
@@ -395,6 +424,9 @@ impl Engine {
             if let Some(ring) = &strip.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
             }
+            if let Some(meter) = &strip.meter {
+                meter.write(&post[0][..frames], &post[1][..frames], fall);
+            }
             let [near_l, near_r] = near;
             let [far_l, far_r] = far;
             strip.delay.run(
@@ -448,6 +480,9 @@ impl Engine {
             }
             if let Some(ring) = &bus.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
+            }
+            if let Some(meter) = &bus.meter {
+                meter.write(&post[0][..frames], &post[1][..frames], fall);
             }
             let [near_l, near_r] = near;
             let [far_l, far_r] = far;

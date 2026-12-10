@@ -37,7 +37,7 @@ impl Rig {
 
     /// Open `session` with `states` in place of the project, as a project
     /// file would; the revision it got.
-    fn open(&self, session: Session, states: Vec<supervisor::Seed>) -> u64 {
+    pub(super) fn open(&self, session: Session, states: Vec<supervisor::Seed>) -> u64 {
         let opened = self.handle.open(session, states, Author::User, "Open");
         opened.recv_timeout(Duration::from_secs(5)).expect("opened")
     }

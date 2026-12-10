@@ -261,12 +261,19 @@ pub fn start(
         BufferSize::Default => None,
     };
     let sample_rate = config.sample_rate;
+    let stats = handoff
+        .lock()
+        .ok()
+        .and_then(|e| e.as_ref().map(Engine::stats));
     let built = device.build_output_stream(
         config,
         move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
             if engine.is_none() {
                 engine = cell.lock().ok().and_then(|mut e| e.take());
-                settle_thread(cpu, out.len() / channels, sample_rate);
+                let realtime = settle_thread(cpu, out.len() / channels, sample_rate);
+                if let Some(engine) = &engine {
+                    engine.report_realtime(realtime);
+                }
             }
             let Some(engine) = engine.as_mut() else {
                 out.fill(0.0);
@@ -276,7 +283,12 @@ pub fn start(
             let latency = at.playback.saturating_duration_since(at.callback);
             engine.process(out, channels, latency);
         },
-        |e| log::error!("audio: {e}"),
+        move |e| {
+            log::error!("audio: {e}");
+            if let Some(stats) = &stats {
+                stats.device_error();
+            }
+        },
         Some(PROBE_TIMEOUT),
     );
     let stream = match built {
@@ -310,8 +322,9 @@ pub fn start(
 
 /// Once, on the callback thread: pin it, give it real-time priority, and
 /// raise its real-time CPU-time soft limit to the hard one, as the helpers
-/// do, so one slow block cannot get the app killed.
-fn settle_thread(cpu: Option<u16>, frames: usize, sample_rate: u32) {
+/// do, so one slow block cannot get the app killed.  Whether it got
+/// real-time priority.
+fn settle_thread(cpu: Option<u16>, frames: usize, sample_rate: u32) -> bool {
     if let Some(cpu) = cpu {
         let mut set = CpuSet::new();
         set.set(usize::from(cpu));
@@ -319,9 +332,9 @@ fn settle_thread(cpu: Option<u16>, frames: usize, sample_rate: u32) {
             log::warn!("audio: cannot pin the audio thread to core {cpu}: {e}");
         }
     }
-    if let Err(e) =
-        audio_thread_priority::promote_current_thread_to_real_time(frames as u32, sample_rate)
-    {
+    let promoted =
+        audio_thread_priority::promote_current_thread_to_real_time(frames as u32, sample_rate);
+    if let Err(e) = &promoted {
         log::warn!("audio: no real-time priority for the audio thread: {e}");
     }
     let limit = getrlimit(Resource::Rttime);
@@ -334,4 +347,5 @@ fn settle_thread(cpu: Option<u16>, frames: usize, sample_rate: u32) {
             },
         );
     }
+    promoted.is_ok()
 }

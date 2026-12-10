@@ -79,7 +79,7 @@ Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 - Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
 - In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
 - Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
-- Level meters, and the engine's state in the window: load, late blocks, helpers without real-time priority.
+- Level meters, and the engine's state in the window: load, late blocks, helpers without real-time priority. The API already reports them (`GET /api/meters`).
 - Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
 - A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
 
@@ -145,6 +145,8 @@ GET  /api/engine/params?track=0   the instrument's parameters
 GET  /api/audio/devices     output devices, for --audio-device
 POST /api/bounce            {"to": 15360, "stems": [{"track": 0}, {"bus": 1}]}: bounce in the background
 GET  /api/bounce            how far the bounce is; when done, its files
+GET  /api/meters            every strip's level and the master's, and the engine's load and late blocks
+POST /api/meters/reset      forget the held peaks
 ```
 
 A bounce renders the song faster than real time into 32-bit float WAV files in `~/.kapellmeister/exports/<name>-<time>/`: `master.wav` as you hear it, and a stem for each track or bus you name. A stem is what that track or bus adds to the master, before the master's own effects; a track's sends are in the buses' stems. The song plays from its start, without its loop, and ends on `to` (in ticks; the end of the timeline if you leave it out). Nothing starts on or after `to`; the `tail` (2 seconds unless you say otherwise) lets what sounds ring out. `from` starts the files later. Each plugin starts with the sound it has live, and MIDI to hardware synths is not in a bounce.

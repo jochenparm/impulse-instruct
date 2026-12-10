@@ -11,6 +11,7 @@ use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, MAX_FRAMES, T
 
 use super::StripStatus;
 use super::listen::ListenRing;
+use super::meter::Meter;
 use super::params::Parameters;
 use super::pcm::PcmRing;
 use crate::model::{BusId, InsertId, TrackId};
@@ -98,6 +99,8 @@ pub struct Strip {
     pub pcm: Option<Arc<PcmRing>>,
     /// Where to keep what it adds to the master (delay-compensated).
     pub stem: Option<Arc<ListenRing>>,
+    /// Its level after its fader.
+    pub meter: Option<Arc<Meter>>,
 }
 
 /// A bus: what tracks send it, through its inserts and fader.
@@ -112,6 +115,8 @@ pub struct BusStrip {
     pub listen: Option<Arc<ListenRing>>,
     /// Where to keep what it adds to the master (delay-compensated).
     pub stem: Option<Arc<ListenRing>>,
+    /// Its level after its fader.
+    pub meter: Option<Arc<Meter>>,
     /// What the tracks send it this block.
     pub(super) input: [Vec<f32>; 2],
 }
@@ -125,6 +130,7 @@ impl BusStrip {
             delay,
             listen: None,
             stem: None,
+            meter: None,
             input: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
         }
     }
@@ -136,6 +142,8 @@ pub struct MasterStrip {
     pub gain: f32,
     /// Where to keep what is heard, after the safety limiter.
     pub listen: Option<Arc<ListenRing>>,
+    /// The level of what is heard.
+    pub meter: Option<Arc<Meter>>,
 }
 
 /// Everything the callback mixes; replaced whole by the supervisor.
@@ -160,6 +168,7 @@ impl Default for MixPlan {
                 chain: None,
                 gain: 1.0,
                 listen: None,
+                meter: None,
             },
             latency: 0,
             master_latency: 0,
