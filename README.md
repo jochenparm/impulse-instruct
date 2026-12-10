@@ -1,33 +1,16 @@
 # Kapellmeister
 
-> **Fork.** Kapellmeister grew out of a fork of [Impulse Instruct](https://github.com/Tok/impulse-instruct) by Lukas Steiger (MIT). The original is a synthesizer with language-model agents inside it; this fork runs its agents on OpenAI and Anthropic models through your own API key, and is being rebuilt into a different program. Tag `v0.8.0` is the last version that is a synthesizer.
-
 <p align="center">
   <img src="assets/header.svg" alt="Kapellmeister" width="800"/>
 </p>
 
-Kapellmeister is becoming an **AI-first MIDI sequencer and plugin host** for Linux. Your instruments and effects are CLAP, VST3 and LV2 plugins, each running in its own helper process so a crashing plugin cannot take the program down. You write notes in a piano roll or step grid, arrange them in scenes and on a timeline, and mix them through inserts, sends and a master chain. A Producer agent and player agents work on the same project through the same commands you use - every change they make lands on a bar line as one step you can undo, and locks keep your parts out of their reach. External tools reach the same commands over an MCP server and a REST API.
+Kapellmeister is a Linux MIDI sequencer and plugin host. Write notes in a piano roll or step grid, arrange clips into scenes and songs, and mix CLAP, VST3 and LV2 instruments through inserts, sends and buses. Each plugin runs in a separate helper process. Connect hardware over ALSA MIDI or control the same project from an MCP client, HTTP or OSC.
 
-## Status: 0.9.0 - rebuild in progress
+The Producer and its players can compose alongside you. Give the Producer a musical direction in the side panel, or run with `--mock` to try the workflow locally. An agent's edits land together at a bar line, carry its name and can be undone in one step. Lock a part or parameter to keep it under your control.
 
-The built-in synthesizer, its effects and the old agent pipeline are gone. What is here today:
+Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The original built-in synthesizer is available at [v0.8.0](https://github.com/jochenparm/impulse-instruct/tree/v0.8.0).
 
-- **The project and its command set**: tracks, clips and notes (with probability, ratchets and A:B conditions), tempo, swing and locks. Every change, whoever makes it, is a command in a transaction: applied now or on the next bar line, one undo step each, logged with its author.
-- **The clock and MIDI out**: clips loop sample-accurately and each track can send its notes to any ALSA MIDI port, scheduled on the kernel's high-resolution queue.
-- **The window** lets you add tracks and clips, draw or move notes on a sixteenth-note grid, and launch a clip from the track list. The mixer has gain, pan, mute and solo for each track.
-- **Plugins that play**: each track can have an instrument, a CLAP, VST3 or LV2 plugin running in a helper process of its own. The sound card's callback hands it the track's notes through shared memory, to the sample, and mixes the tracks through a safety limiter. A plugin that crashes or hangs goes silent instead of taking the program down, and a reload brings it back with its last sound. Plugin windows open from the API. [docs/p0-probe-results.md](docs/p0-probe-results.md) has what the hand-over costs.
-- **The mixer**: up to seven effects as inserts on each track, each bus and the master, sends after the fader from tracks to buses, and the master's gain. Delay compensation holds every path back to the latest, so tracks, buses and their effects stay in time to the sample. Clips can automate parameters of their track's instrument and inserts, each change on its frame. An insert that crashes drops out of its chain while the rest plays on, and undo brings a removed insert back with its sound.
-- **MIDI routing**: routes carry MIDI from one port to another through rules (channel, transpose, key ranges and splits, note maps, velocity curves, conversions to controllers, notes, pitch bend, programs or NRPN), whether or not the song plays. Kapellmeister's own virtual ports let other programs connect, routes follow devices that are unplugged and come back, and `rtpmidid` sessions show as network ports. The studio's routes, in `~/.kapellmeister/studio.json`, outlive projects; each project adds its own.
-- **Live MIDI**: a route can end at a track, whose instrument then plays what you play, whether or not the song plays. Arm a track to record and play along: each run of the song becomes a new clip, every note on the tick you heard when you played it, from the kernel's own timestamps. Bind a hardware knob to any plugin parameter by learning: the next controller you move rides it. A monitor shows every message in and out, by port, with an incoming clock's tempo and jitter and the notes left hanging; it captures to a file, and a panic silences everything.
-- **The HTTP API** behind its access guard: commands, plugins, the engine and audio devices.
-- **The Producer**, an agent you talk to in the side panel. It looks at the project, then changes it with the same commands you use: tracks, instruments, clips, notes, parameters, the mix. Everything one request changes lands together on the next bar line and is one undo step, labelled with what you asked. It cannot touch what you locked, and it can only load plugins that are installed. What you type, and the project's contents, go to the model's provider; each request costs money.
-- **Players and the jam**: ask the Producer to hire players, each for one or a few tracks; from then on only that player writes those tracks. Switch JAM on and the band plays in sections: while one plays, the Producer plans the next and the players write their parts for it at the same time, and the switch happens on a bar line, so you never hear a model think. Each section played is added to the timeline. HEAT sets how long sections last and how far each departs from the last; at zero the band holds what plays. A jam costs money for as long as it runs and stops at the session's limit.
-- **Ears, a brief and respect for your edits**: an agent can listen to a track, a bus or the whole mix and gets numbers back (level, where the energy sits, stereo, the lowest pitch, the chord, how busy it is), so "the kick has disappeared" is something the Producer can find out and fix. It hears what plays now; what it changes in a turn sounds after that turn. The brief (the field under the Producer's panel) is where the piece's decisions live: genre, references, do and don't. Every agent reads it on every turn, and the Producer adds to it when you decide something. And each turn starts with what you changed since that agent's last one, so nobody puts back the notes you just deleted.
-- **It learns your plugins**: a plugin tells a host only names and ranges, and a big synthesizer has hundreds of parameters. The first time a plugin runs here, the Producer's model reads the whole list once (one small billed call per plugin) and writes a profile: the parameters worth reaching for, grouped by role, each with a sentence on what it does. Profiles live in `~/.kapellmeister/profiles/` as files you may edit; a model never writes over one, and a parameter you move by hand that the profile does not mention is added to it. Every agent turn opens with the profiles of the plugins it can shape, and `list_params` finds the rest, for instruments and for effects.
-- **A sound library**: ask the Producer to keep a sound and it is saved to `~/.kapellmeister/sounds/` with a name, a role and tags, some of them heard: how low it sits, bright or dark, short or sustained, wide or mono. Agents search the library by words and load a sound onto a track in any project. The presets a plugin exposes to a host are listed there too, the first time the plugin runs. Many synthesizers keep their presets to their own browser: Surge XT, as installed by the plugins-only archive, exposes none. Loading a sound replaces the instrument's current one, and undo brings back the instrument, not necessarily that sound: keep it first if it matters.
-- **Styles**: 29 genres, each with its tempo, key, a line-up of tracks and effects, what makes it, and a bar to start from. The Producer reads a style before it builds a rig for one.
-- **Hardware profiles from documentation**: `kapellmeister device-profile "Korg Minilogue" midi-chart.txt` has the Producer's model turn a device's MIDI implementation (as text) into named parameters, in `~/.kapellmeister/devices/`. The file is a draft and nothing of it is sent to the device until you have checked it and set `"reviewed": true`.
-- **A voice, both ways**: pick a voice under the Producer's panel and the Producer may speak: a short line, made by the speech model and played on a track called Voice, through that track's inserts, fader and sends like any other sound. Hold **Hold to talk** (or F9), say what you want and let go: the clip is transcribed and becomes your prompt. The microphone is open only while you hold. Both are billed and count against the session's limit (a spoken sentence costs about a third of a cent, a transcribed minute about half a cent), and neither happens with `--mock`.
+## Editing and playback
 
 Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
@@ -35,17 +18,33 @@ Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & son
 
 In **Automation**, choose an instrument or insert parameter for the selected clip. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
-Open **Mixer routing** to edit the selected track's inserts and sends, add buses or adjust the master chain. Select another track in the track list to route it through the same buses.
+Open **Mixer routing** to add up to seven inserts to a track, bus or the master. Track sends feed buses after the fader. The mixer compensates for plugin latency across each path. Use the plugin panel to reload a crashed instrument with its last sound.
 
 Open **MIDI routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them, then use the route list below the matrix to edit the rules.
 
-Open **MIDI monitor** to filter incoming and outgoing messages, learn a controller, or arm a track for recording.
+Open **MIDI monitor** to filter or capture messages, inspect clock jitter and hanging notes, or send a panic. Route a MIDI input to a track to play its instrument live. Arm it to record a new clip on each pass. Use controller learn to bind the next knob you turn to a plugin parameter.
 
 In **Timeline**, select a clip, set its start and length in ticks, and choose **Place selected clip**. A placement trims or repeats its clip. Click a placement to move, resize or remove it. **Append section** adds a scene on the first free bar. Set a loop with its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 
 In **Timeline**, open **Export audio** to write a stereo master WAV. Choose a tick range or the end of the arrangement, set the sample rate and tail, and select any track or bus stems. **Export WAV** runs in the background and shows the destination when it finishes. Each export gets its own folder under `~/.kapellmeister/exports/`.
 
 Open **MIDI file** in the timeline to import or export a `.mid` file. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
+
+## Working with the Producer
+
+Enter a musical request in the Producer panel, such as “keep the kick and give the bass a different rhythm.” Its changes land together on the next bar line as one undo step carrying its name. The field below the panel is the project brief: genre, references, what to do and what to avoid. Every agent reads it on every turn, and the Producer adds to it when you decide something lasting. Each turn also starts with what you changed since that agent's last one, so nobody puts back notes you just deleted.
+
+Agents can listen to the master, a track or a bus and get numbers back: level, balance across four frequency bands, stereo width, the lowest pitch, the chord and how busy the rhythm is. They hear what is playing now, so the song has to be running, and what an agent changes in a turn is heard on its next one.
+
+Ask the Producer to hire a player for a track or use a named style. From then on only that player writes its tracks' clips, notes and sound, while the Producer still plans, launches scenes and arranges. Each of the 29 styles describes its tempo, key, track line-up, effects and character. Switch **JAM** on to have the band compose one section while the previous section plays. The switch happens on a bar line, and completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
+
+Ask the Producer to keep an instrument sound under a name or find one by description. It renders a short phrase from the saved patch to tag the sound (how low it sits, bright or dark, short or sustained, wide or mono), even with playback stopped. The library stores patches in `~/.kapellmeister/sounds/` and indexes the factory or user presets each plugin exposes to the host. Many synthesizers keep their presets to their own browser and expose few or none. Undo can restore the instrument assignment after a sound change. To preserve its exact patch, ask the Producer to save it, wait for the library confirmation, then request the new sound in a separate turn.
+
+The first time a plugin runs here, the Producer's model reads its whole parameter list once and writes a profile: the parameters worth reaching for, grouped by musical purpose, each with a sentence on what it does. That is billed once per plugin. The profiles are editable files in `~/.kapellmeister/profiles/`. A model never writes over one, and a parameter you move by hand that its profile does not mention is added to it. Agents can also search the full parameter list of an instrument or an insert.
+
+To hear the Producer, choose a voice in the list below the **JAM** row. It is off by default. The Producer then says a short line when it has something to tell you, on a track called **Voice** that it adds to the project. Speech passes through that track's inserts, fader and sends like any other sound. To talk to the Producer, hold **Hold to talk** or F9, say what you want and let go. The microphone is open only while you hold, for at most 60 seconds. The clip is transcribed and becomes your request, and with a voice chosen the Producer answers aloud as well.
+
+Cloud requests include your prompt and project context, and a spoken request includes the recording. The panel shows the session's spend. With the default models, allow a few cents for a Producer turn, about two cents for a two-player jam section and about three cents for a large synthesizer's profile. A spoken sentence costs about a third of a cent and a transcribed minute about half a cent. A jam costs money for as long as it runs. The spending limit stops new billed work. With `--mock` nothing is sent to a provider: a keyword stand-in answers, and the jam, plugin profiles, speech and transcription are off.
 
 ## MIDI sync and hardware devices
 
@@ -55,7 +54,7 @@ In **Devices**, choose an input to follow MIDI clock or an output to send it. Cl
 
 The **Modulators** controls assign a periodic shape to a track's MIDI controller, instrument parameter or insert parameter. The period is in song ticks (960 per quarter). Parameter ranges use plugin units.
 
-Put hardware profiles in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
+Generate a hardware profile from a text MIDI implementation chart with `kapellmeister device-profile "Korg Minilogue" midi-chart.txt`, or write one in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
 
 ```json
 {"reviewed":false,"device":{"name":"Synth","parameters":{"cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}}}}
@@ -64,6 +63,18 @@ Put hardware profiles in `~/.kapellmeister/devices/<id>.json`. A profile maps pa
 Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Named sends appear in the monitor.
 
 The Producer and players can look up hardware controls by name with `list_device_parameters`. Their `device_param_set` tool uses the output and channel configured on a writable track and sends the named value when the turn takes effect.
+
+## Not yet built
+
+Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
+
+- Saving and reopening a project. The app starts empty. What survives a session is exported audio and MIDI, the sound library, plugin profiles and the studio's MIDI routes.
+- Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
+- In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
+- Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
+- Level meters, and the engine's state in the window: load, late blocks, helpers without real-time priority.
+- Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
+- A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
 
 ## Build and run
 
@@ -86,7 +97,7 @@ OPENAI_API_KEY=sk-...        # agents on OpenAI models, and speech
 ANTHROPIC_API_KEY=sk-ant-... # agents on Claude models
 ```
 
-Providers and models are data in `config.json` (a model id is `<provider>:<model>`); per-model request fields go in the model's `extra` object, and its `price` in dollars per million tokens. `roles` says which model the Producer uses, and `budget_usd` is what one session may spend before cloud calls stop (0 = no limit); the panel shows what has been spent. Without a key, or with `--mock`, a keyword stand-in answers instead of a model and nothing is sent or billed. Claude models are untested against the live service: the Anthropic adapter is unit-tested but has never made a real call.
+Choose the Producer and player models in the `roles` section of `config.json`. Each model has a provider, its price per million tokens and optional request fields in `extra`. Speech has its own entries: `tts_model`, `tts_voices` and `tts_price` (dollars per million tokens of a spoken response), and `stt_model` with `stt_price_per_minute` for transcription. As configured, speech and transcription use the OpenAI key. Set `budget_usd` to cap session spending. Zero allows unlimited spending. The Producer panel displays the running total. Use `--mock` for local composition with the keyword-driven backend.
 
 ## HTTP API
 

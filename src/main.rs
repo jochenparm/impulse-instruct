@@ -57,11 +57,12 @@ OPTIONS:
   --audio-device <id> Output device id or name, e.g. hw:CARD=PCH,DEV=0 for
                       the sound card itself (default: the system's; GET
                       /api/audio/devices lists them)
-  --frames <N>        Frames per audio callback: 64, 128 or 256 (default: 128)
+  --frames <N>        Frames per audio callback, 16 to 2048 (default: 128)
   --no-audio          No sound and no plugins, MIDI out only
   --mock              The Producer never calls a model provider: a keyword
                       stand-in answers (also used when no API key is set)
   --link              Join Ableton Link for tempo and bar-phase sync
+  -V, --version       Print the version
   -h, --help          Print this help
 
 Audio settings can also live in ~/.kapellmeister/settings.json
@@ -114,6 +115,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     return Err(format!("--frames {frames} is outside 16..=2048"));
                 }
                 parsed.frames = Some(frames);
+            }
+            "-V" | "--version" => {
+                println!("Kapellmeister {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
             }
             "-h" | "--help" => {
                 println!("{USAGE}");

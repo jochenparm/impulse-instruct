@@ -1,6 +1,6 @@
 [package]
 name = "kapellmeister"
-version = "0.9.0"
+version = "0.9.18"
 edition = "2024"
 license = "MIT"
 description = "An AI-first MIDI sequencer and plugin host"
