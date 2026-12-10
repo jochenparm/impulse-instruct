@@ -38,6 +38,8 @@ Open **MIDI file** in the timeline to import or export a `.mid` file. Import add
 
 ## MIDI sync and hardware devices
 
+Open **Devices** for sync, modulation and named hardware parameters. When MIDI clock or Link supplies the tempo, the transport shows that source's audible BPM beside the editable project tempo.
+
 In **Devices**, choose an input to follow MIDI clock or an output to send it. Clock uses 24 pulses per quarter note. Start, stop, continue and song position travel with it. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
 
 The **Modulators** controls assign a periodic shape to a track's MIDI controller, instrument parameter or insert parameter. The period is in song ticks (960 per quarter). Parameter ranges use plugin units.
