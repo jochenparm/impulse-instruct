@@ -118,7 +118,7 @@ impl Routing {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.studio, false, "Project routes");
             ui.selectable_value(&mut self.studio, true, "Studio routes")
-                .on_hover_text("Studio routes outlive projects and run first.");
+                .on_hover_text("Studio routes run before project routes and outlive projects. A track destination follows the same track ID in the open project.");
             ui.add_space(12.0);
             let name = TextEdit::singleline(&mut self.new_port)
                 .hint_text("Virtual port")
