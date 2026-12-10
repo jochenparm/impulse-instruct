@@ -1,0 +1,373 @@
+//! The routing matrix, for the window to mount.  Sources run down the side
+//! (ports that send MIDI, and Kapellmeister's virtual ports), destinations
+//! along the top (ports that take MIDI, and the virtual ports).  Clicking a
+//! cell routes its row to its column, or removes that route: in the
+//! project, or in the studio, whose routes outlive projects.  Below, each
+//! route can be switched off and on, removed, and its rules edited as
+//! JSON.  Network sessions (`rtpmidid`) are marked; ports a route names
+//! that are missing now show greyed.
+
+use egui::{Grid, RichText, ScrollArea, TextEdit, Ui};
+
+use crate::command::Command;
+use crate::conductor::Handle;
+use crate::midi::router::{self, RouteState, RouterStatus};
+use crate::midi::seq::Addr;
+use crate::midi::studio;
+use crate::model::Project;
+use crate::model::routing::{Endpoint, Route, RouteId, Rule};
+use crate::ui::{theme, widgets};
+
+/// What a row or column stands for.
+#[derive(Clone, PartialEq)]
+enum Spot {
+    Port(Addr),
+    Virtual(String),
+    /// A port a route names that is not there now.
+    Missing(String),
+}
+
+/// One row or column of the matrix.
+struct Line {
+    spot: Spot,
+    /// What a new route from or to it names.
+    end: Endpoint,
+    label: String,
+}
+
+/// The line a route's end lands on: the port it resolves to (whichever
+/// way it is named), our virtual port, or the missing name.
+fn spot(status: &RouterStatus, end: &Endpoint, sending: bool) -> Spot {
+    match end {
+        Endpoint::Virtual { name } => Spot::Virtual(name.clone()),
+        Endpoint::Port { name } => {
+            let usable = status
+                .ports
+                .iter()
+                .filter(|p| if sending { p.input } else { p.output });
+            match router::find(usable, name) {
+                Some(addr) => Spot::Port(addr),
+                None => Spot::Missing(name.clone()),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Routing {
+    /// The matrix edits the studio's routes (else the project's).
+    studio: bool,
+    /// Virtual ports named here but not routed yet.
+    new_ports: Vec<String>,
+    new_port: String,
+    /// The route whose rules are open, and their text.
+    editing: Option<(bool, RouteId, String)>,
+    /// Why the last rules edit was refused.
+    error: Option<String>,
+}
+
+fn port_lines(status: &RouterStatus, sending: bool) -> Vec<Line> {
+    let usable = status
+        .ports
+        .iter()
+        .filter(|p| if sending { p.input } else { p.output });
+    let lines = usable.map(|p| Line {
+        spot: Spot::Port(p.addr()),
+        end: Endpoint::Port {
+            name: p.name.clone(),
+        },
+        label: match p.network {
+            true => format!("{} (network)", p.name),
+            false => p.name.clone(),
+        },
+    });
+    lines.collect()
+}
+
+/// Rules as JSON to edit, without the tests they leave out.
+pub(crate) fn rules_text(rules: &[Rule]) -> String {
+    fn prune(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.retain(|_, v| !v.is_null());
+                map.values_mut().for_each(prune);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(prune),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(rules).unwrap_or_default();
+    prune(&mut value);
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+impl Routing {
+    pub fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
+        let shared = handle.shared();
+        let status = shared.routing();
+        let studio = shared.studio();
+        widgets::section_header(ui, "MIDI ROUTING");
+        if status.client.is_none() {
+            ui.label(RichText::new("No ALSA sequencer: routes wait.").color(theme::SMOKE));
+        }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.studio, false, "Project routes");
+            ui.selectable_value(&mut self.studio, true, "Studio routes")
+                .on_hover_text("Studio routes outlive projects and run first.");
+            ui.add_space(12.0);
+            let name = TextEdit::singleline(&mut self.new_port)
+                .hint_text("Virtual port")
+                .desired_width(110.0);
+            ui.add(name);
+            if ui.small_button("+ Port").clicked() && !self.new_port.trim().is_empty() {
+                self.new_ports.push(self.new_port.trim().to_string());
+                self.new_port.clear();
+            }
+        });
+        let routes: Vec<Route> = match self.studio {
+            true => studio.routes.clone(),
+            false => project.routes.clone(),
+        };
+        let mut virtuals: Vec<String> = status.virtual_ports.clone();
+        virtuals.extend(self.new_ports.iter().cloned());
+        virtuals.sort();
+        virtuals.dedup();
+        let virtual_lines = || {
+            virtuals.iter().map(|name| Line {
+                spot: Spot::Virtual(name.clone()),
+                end: Endpoint::Virtual { name: name.clone() },
+                label: format!("{name} (ours)"),
+            })
+        };
+        let mut rows = port_lines(&status, true);
+        rows.extend(virtual_lines());
+        let mut columns = port_lines(&status, false);
+        columns.extend(virtual_lines());
+        // Where each route sits: (from, to).
+        let spots: Vec<(Spot, Spot)> = routes
+            .iter()
+            .map(|r| (spot(&status, &r.from, true), spot(&status, &r.to, false)))
+            .collect();
+        for (r, (from, to)) in routes.iter().zip(&spots) {
+            for (lines, at, end) in [(&mut rows, from, &r.from), (&mut columns, to, &r.to)] {
+                if !lines.iter().any(|l| l.spot == *at) {
+                    lines.push(Line {
+                        spot: at.clone(),
+                        end: end.clone(),
+                        label: format!("{} (missing)", end.name()),
+                    });
+                }
+            }
+        }
+        if rows.is_empty() || columns.is_empty() {
+            ui.label(RichText::new("No ports to route.").color(theme::SMOKE));
+        } else {
+            ScrollArea::both()
+                .id_salt("routing_matrix")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    self.matrix(ui, &rows, &columns, &routes, &spots, handle);
+                });
+        }
+        let states: Vec<&RouteState> = status
+            .routes
+            .iter()
+            .filter(|r| r.studio == self.studio)
+            .collect();
+        ui.add_space(6.0);
+        for route in &routes {
+            ui.push_id(("route", self.studio, route.id), |ui| {
+                let state = states.iter().find(|s| s.id == route.id);
+                self.route_row(ui, route, state.copied(), &routes, handle);
+            });
+        }
+    }
+
+    fn matrix(
+        &mut self,
+        ui: &mut Ui,
+        rows: &[Line],
+        columns: &[Line],
+        routes: &[Route],
+        spots: &[(Spot, Spot)],
+        handle: &Handle,
+    ) {
+        Grid::new("routing_grid").striped(true).show(ui, |ui| {
+            ui.label(RichText::new("from \\ to").color(theme::SMOKE));
+            let missing = |l: &Line| matches!(l.spot, Spot::Missing(_));
+            for c in columns {
+                let color = if missing(c) { theme::ASH } else { theme::FOG };
+                let short: String = c.end.name().chars().take(14).collect();
+                ui.label(RichText::new(short).small().color(color))
+                    .on_hover_text(&c.label);
+            }
+            ui.end_row();
+            for r in rows {
+                let color = if missing(r) { theme::ASH } else { theme::FOG };
+                ui.label(RichText::new(&r.label).color(color));
+                for c in columns {
+                    if r.end == c.end {
+                        ui.label("");
+                        continue;
+                    }
+                    let here = |(from, to): &(Spot, Spot)| *from == r.spot && *to == c.spot;
+                    let found = spots.iter().position(here).map(|at| &routes[at]);
+                    let mark = match found {
+                        Some(route) if route.enabled => "●",
+                        Some(_) => "○",
+                        None => "·",
+                    };
+                    let hint = match found {
+                        Some(_) => "Remove this route",
+                        None => "Route this row to this column",
+                    };
+                    if ui.small_button(mark).on_hover_text(hint).clicked() {
+                        match found {
+                            Some(route) => self.remove(route.id, routes, handle),
+                            None => self.add(r.end.clone(), c.end.clone(), routes, handle),
+                        }
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    fn add(&mut self, from: Endpoint, to: Endpoint, routes: &[Route], handle: &Handle) {
+        if !self.studio {
+            let cmd = Command::AddRoute {
+                from,
+                to,
+                rules: None,
+            };
+            handle.user("Add MIDI route", cmd);
+            return;
+        }
+        let mut next = routes.to_vec();
+        next.push(Route {
+            id: RouteId::default(),
+            from,
+            to,
+            rules: Vec::new(),
+            enabled: true,
+        });
+        self.save_studio(next, handle);
+    }
+
+    fn remove(&mut self, id: RouteId, routes: &[Route], handle: &Handle) {
+        if !self.studio {
+            handle.user("Remove MIDI route", Command::RemoveRoute { route: id });
+            return;
+        }
+        let next = routes.iter().filter(|r| r.id != id).cloned().collect();
+        self.save_studio(next, handle);
+    }
+
+    fn save_studio(&mut self, routes: Vec<Route>, handle: &Handle) {
+        if let Err(why) = studio::update(handle.shared(), routes) {
+            log::warn!("MIDI: studio not changed: {why}");
+            self.error = Some(why);
+        }
+    }
+
+    /// A route: where from and to, how it runs, its switch and its rules.
+    fn route_row(
+        &mut self,
+        ui: &mut Ui,
+        route: &Route,
+        state: Option<&RouteState>,
+        routes: &[Route],
+        handle: &Handle,
+    ) {
+        let how = match state {
+            Some(s) if s.live => "running".to_string(),
+            Some(s) if !s.enabled => "off".to_string(),
+            Some(s) => {
+                let names: Vec<&str> = s.missing.iter().map(Endpoint::name).collect();
+                format!("waiting for {}", names.join(" and "))
+            }
+            None => "starting".to_string(),
+        };
+        ui.horizontal(|ui| {
+            widgets::led(ui, state.is_some_and(|s| s.live));
+            ui.label(format!("{} → {}", route.from.name(), route.to.name()));
+            ui.label(RichText::new(how).small().color(theme::SMOKE));
+            let switch = if route.enabled { "Off" } else { "On" };
+            if ui.small_button(switch).clicked() {
+                self.set(route.id, None, Some(!route.enabled), routes, handle);
+            }
+            let rules = format!("Rules ({})", route.rules.len());
+            let open = self
+                .editing
+                .as_ref()
+                .is_some_and(|(s, id, _)| *s == self.studio && *id == route.id);
+            if ui.selectable_label(open, rules).clicked() {
+                self.error = None;
+                self.editing = match open {
+                    true => None,
+                    false => Some((self.studio, route.id, rules_text(&route.rules))),
+                };
+            }
+            if ui.small_button("Remove").clicked() {
+                self.remove(route.id, routes, handle);
+            }
+        });
+        let Some((_, _, text)) = self
+            .editing
+            .as_mut()
+            .filter(|(s, id, _)| *s == self.studio && *id == route.id)
+        else {
+            return;
+        };
+        ui.add(
+            TextEdit::multiline(text)
+                .code_editor()
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        let parsed = serde_json::from_str::<Vec<Rule>>(text);
+        ui.horizontal(|ui| {
+            if ui.small_button("Apply rules").clicked() {
+                match parsed {
+                    Ok(rules) => {
+                        self.error = None;
+                        self.set(route.id, Some(rules), None, routes, handle);
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            }
+            if let Some(why) = &self.error {
+                ui.label(RichText::new(why).small().color(theme::CHALK));
+            }
+        });
+    }
+
+    fn set(
+        &mut self,
+        id: RouteId,
+        rules: Option<Vec<Rule>>,
+        enabled: Option<bool>,
+        routes: &[Route],
+        handle: &Handle,
+    ) {
+        if !self.studio {
+            let cmd = Command::SetRoute {
+                route: id,
+                rules,
+                enabled,
+            };
+            handle.user("Change MIDI route", cmd);
+            return;
+        }
+        let mut next = routes.to_vec();
+        if let Some(route) = next.iter_mut().find(|r| r.id == id) {
+            if let Some(rules) = rules {
+                route.rules = rules;
+            }
+            if let Some(enabled) = enabled {
+                route.enabled = enabled;
+            }
+        }
+        self.save_studio(next, handle);
+    }
+}
