@@ -427,6 +427,7 @@ fn list_params_reads_an_insert_as_well() {
         listen: &|_, _| Err("no engine".into()),
         insert_params: &insert_params,
         sounds: &[],
+        projects: None,
     };
     let mut stage = Stage::new(rig(), Author::Agent(PRODUCER.into()));
     let mut list = |args: Value| {

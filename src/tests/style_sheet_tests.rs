@@ -107,6 +107,7 @@ fn both_roles_can_ask_for_a_style() {
         listen: &|_, _| Err("no engine".into()),
         insert_params: &|_| None,
         sounds: &[],
+        projects: None,
     };
     let mut stage = Stage::new(Session::default(), Author::Agent("Producer".into()));
     let call = ToolCall {

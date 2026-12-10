@@ -159,6 +159,105 @@ fn say(stage: &mut Stage, world: &World<'_>, args: &Map<String, Value>) -> Resul
     Ok(json!({ "ok": true, "spoken": "once this turn is over" }))
 }
 
+/// The Producer's tools for its project files, offered where there are
+/// projects.  Saving, opening and starting one happen once the turn is over.
+const PROJECT_TOOLS: [&str; 3] = ["save_project", "open_project", "new_project"];
+const LIST_PROJECTS: &str = "list_projects";
+
+pub fn project_tools() -> [ToolDef; 4] {
+    let name = |what: &str| json!({ "type": "string", "description": what });
+    [
+        read_tool(
+            LIST_PROJECTS,
+            "The projects saved on this machine, the one changed last first, and which one is \
+             open and whether it has unsaved changes.",
+            json!({}),
+            &[],
+        ),
+        read_tool(
+            "save_project",
+            "Save the project once this turn is over, with this turn's changes: under its own \
+             name, or under a new name (it never writes over another project).",
+            json!({ "name": { "type": ["string", "null"],
+                              "description": "A new name, or null for the project's own." } }),
+            &["name"],
+        ),
+        read_tool(
+            "open_project",
+            "Open a saved project once this turn is over, in place of this one. Refused while \
+             this project has unsaved changes: call save_project first, in this turn or before.",
+            json!({ "name": name("The project's name, from list_projects.") }),
+            &["name"],
+        ),
+        read_tool(
+            "new_project",
+            "Start an empty project once this turn is over, in place of this one. Refused \
+             while this project has unsaved changes: call save_project first.",
+            json!({}),
+            &[],
+        ),
+    ]
+}
+
+/// The projects there are, as rows.
+fn list_projects(world: &World<'_>) -> Result<String, String> {
+    let projects = world.projects.ok_or("there are no project files here")?;
+    let status = projects.status();
+    let open = match &status.name {
+        Some(name) => format!("Open: \"{name}\""),
+        None => "Open: a project without a name".into(),
+    };
+    let unsaved = if status.dirty {
+        ", with unsaved changes"
+    } else {
+        ""
+    };
+    let rows: Vec<String> = projects
+        .list()?
+        .into_iter()
+        .map(|listed| listed.name)
+        .collect();
+    Ok(format!("{open}{unsaved}.\n{}", listing(rows, "projects")))
+}
+
+/// Stage a project tool: the file work happens once the turn has landed.
+fn project(
+    stage: &mut Stage,
+    world: &World<'_>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let projects = world.projects.ok_or("there are no project files here")?;
+    let replaces = |e: &Effect| matches!(e, Effect::OpenProject { .. } | Effect::NewProject);
+    if stage.effects.iter().any(replaces) {
+        return Err("this turn already replaces the project: nothing follows that".into());
+    }
+    let effect = match name {
+        "save_project" => {
+            let name = match args.get("name") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(text_arg(args, "name")?),
+            };
+            if let Some(name) = &name {
+                crate::projects::file::valid_name(name)?;
+            }
+            Effect::SaveProject { name }
+        }
+        "open_project" => {
+            let name = text_arg(args, "name")?;
+            if !projects.list()?.iter().any(|listed| listed.name == name) {
+                return Err(format!(
+                    "there is no project named \"{name}\"; list_projects lists them"
+                ));
+            }
+            Effect::OpenProject { name }
+        }
+        _ => Effect::NewProject,
+    };
+    stage.effects.push(effect);
+    Ok(json!({ "ok": true, "done": "once this turn is over" }))
+}
+
 /// The tools that keep a track's sound in the library and bring one back.
 const SOUND_TOOLS: [&str; 2] = ["save_sound", "load_sound"];
 
@@ -280,6 +379,8 @@ pub struct World<'a> {
     pub insert_params: &'a dyn Fn(InsertId) -> Option<Arc<Parameters>>,
     /// The sound library, by id.
     pub sounds: &'a [(String, Sound)],
+    /// Saving and opening projects by name, where there are projects.
+    pub projects: Option<&'a crate::projects::Handle>,
 }
 
 /// Whose turn a stage belongs to: it decides which tools exist and which
@@ -319,6 +420,16 @@ pub enum Effect {
         track: TrackId,
         text: String,
     },
+    /// Save the project, under `name` if given.
+    SaveProject {
+        name: Option<String>,
+    },
+    /// Open the saved project `name` in place of this one.
+    OpenProject {
+        name: String,
+    },
+    /// Start an empty project in place of this one.
+    NewProject,
 }
 
 /// A turn's private copy of the session and what the turn did to it.
@@ -589,6 +700,7 @@ fn read(
     let query = args.get("query").and_then(Value::as_str);
     Some(match name {
         "get_project" => Ok(summarize(project, perf, None)),
+        LIST_PROJECTS if stage.scope == Scope::Producer => list_projects(world),
         "get_track" => track_arg(args).and_then(|id| match project.track(id) {
             Some(_) => Ok(summarize(project, perf, Some(id))),
             None => Err(format!("there is no {id}")),
@@ -921,6 +1033,9 @@ fn write(
         Scope::Player if name == WRITE_PART => return write_part(stage, world, args),
         _ if SOUND_TOOLS.contains(&name) => return sound(stage, world, name, &args),
         Scope::Producer if name == SAY => return say(stage, world, &args),
+        Scope::Producer if PROJECT_TOOLS.contains(&name) => {
+            return project(stage, world, name, &args);
+        }
         Scope::Player if !PLAYER_COMMANDS.contains(&name) => {
             return Err(format!(
                 "{name} is not a player's tool: you write your own clips, notes and sound"

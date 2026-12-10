@@ -72,6 +72,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         listen: &|_, _| Err("no engine".into()),
         insert_params: &|_| None,
         sounds: &[],
+        projects: None,
     };
     let call = ToolCall {
         id: "c".into(),
@@ -208,6 +209,7 @@ fn a_turn_prepared_beside_another_is_replayed_with_its_ids_moved() {
         listen: &|_, _| Err("no engine".into()),
         insert_params: &|_| None,
         sounds: &[],
+        projects: None,
     };
     let fresh = Stage::for_player(after_drums.clone(), "Bassist");
     let (replayed, ids) = replay(fresh, &world, &bass.cmds, &bass.created).unwrap();

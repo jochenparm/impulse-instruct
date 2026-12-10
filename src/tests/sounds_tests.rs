@@ -521,6 +521,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         listen: &|_, _| Err("no engine".into()),
         insert_params: &|_| None,
         sounds: &library,
+        projects: None,
     };
     let call = ToolCall {
         id: "c".into(),
