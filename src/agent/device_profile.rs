@@ -159,6 +159,29 @@ pub fn write_device_profile(
     })
 }
 
+/// Have a model make a profile of the device `name` from the MIDI
+/// documentation in the text file `file`, and keep it in `dir` under an id
+/// made from the name.  A profile that is there already is not asked for
+/// again: nothing is billed for a file that could not be written.
+pub fn from_file(
+    backend: &mut dyn ChatBackend,
+    name: &str,
+    file: &Path,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let path = profile_path(dir, &crate::agent::sounds::slug(name))?;
+    if path.exists() {
+        return Err(format!(
+            "{} is there already; move it away to have a new one written",
+            path.display()
+        ));
+    }
+    let documentation =
+        std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let profile = write_device_profile(backend, name, &documentation)?;
+    save_new_profile_in(dir, &crate::agent::sounds::slug(name), &profile)
+}
+
 /// Save a newly generated profile in the studio's device directory.
 pub fn save_new_profile(id: &str, profile: &DeviceProfile) -> Result<PathBuf, String> {
     save_new_profile_in(&profile_dir(), id, profile)
