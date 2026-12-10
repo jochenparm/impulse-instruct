@@ -117,6 +117,14 @@ pub struct RouteState {
     pub missing: Vec<Endpoint>,
 }
 
+/// One of Kapellmeister's own ports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VirtualPort {
+    pub name: String,
+    /// Its number in Kapellmeister's client.
+    pub port: i32,
+}
+
 /// What the MIDI thread publishes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct RouterStatus {
@@ -125,7 +133,7 @@ pub struct RouterStatus {
     /// Other programs' ports.
     pub ports: Vec<PortInfo>,
     /// Kapellmeister's own ports that routes name.
-    pub virtual_ports: Vec<String>,
+    pub virtual_ports: Vec<VirtualPort>,
     pub routes: Vec<RouteState>,
 }
 
