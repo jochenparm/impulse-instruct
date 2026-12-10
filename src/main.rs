@@ -45,8 +45,8 @@ OPTIONS:
                       A non-loopback address requires KAPELLMEISTER_API_TOKEN
                       (environment or .env)
   --log <level>       error, warn, info, debug or trace (default: info)
-  --audio-device <name>
-                      Output device (default: the system's; GET
+  --audio-device <id> Output device id or name, e.g. hw:CARD=PCH,DEV=0 for
+                      the sound card itself (default: the system's; GET
                       /api/audio/devices lists them)
   --frames <N>        Frames per audio callback: 64, 128 or 256 (default: 128)
   --no-audio          No sound and no plugins, MIDI out only

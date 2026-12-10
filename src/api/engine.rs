@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::conductor::Handle;
 use crate::engine::device::{self, AudioInfo};
 use crate::engine::registry::{self, Registry};
-use crate::engine::supervisor::Supervisor;
+use crate::engine::supervisor::{StripInfo, Supervisor};
 use crate::model::TrackId;
 
 /// What the engine routes reach.  The default has no plugins and no sound.
@@ -100,17 +100,29 @@ async fn supervised<T: Serialize + Send + 'static>(
     }
 }
 
+/// The track's instrument as the supervisor sees it now.
+fn strip(supervisor: &Supervisor, track: TrackId) -> Result<StripInfo, String> {
+    let status = supervisor.status();
+    let found = status.iter().find(|s| s.track == track).cloned();
+    found.ok_or_else(|| format!("track {} has no instrument", track.0))
+}
+
 #[derive(Deserialize)]
 struct EditorBody {
     track: TrackId,
     open: bool,
 }
 
+/// Open or close the plugin's window; answers with the instrument.
 async fn post_editor(
     Extension(engine): Extension<EngineApi>,
     Json(body): Json<EditorBody>,
 ) -> Response {
-    supervised(engine, move |s| s.editor(body.track, body.open)).await
+    supervised(engine, move |s| {
+        s.editor(body.track, body.open)?;
+        strip(s, body.track)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -118,11 +130,16 @@ struct TrackBody {
     track: TrackId,
 }
 
+/// Restart a crashed or failed instrument; answers with the instrument.
 async fn post_reload(
     Extension(engine): Extension<EngineApi>,
     Json(body): Json<TrackBody>,
 ) -> Response {
-    supervised(engine, move |s| s.reload(body.track)).await
+    supervised(engine, move |s| {
+        s.reload(body.track)?;
+        strip(s, body.track)
+    })
+    .await
 }
 
 async fn get_params(
