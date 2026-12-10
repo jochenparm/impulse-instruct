@@ -3,7 +3,7 @@ name = "km-test-plugin"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Kapellmeister: tiny CLAP plugins for tests and probes (no real plugin can be installed in CI)"
+description = "Kapellmeister: a tiny instrument for tests and probes, as CLAP, VST3 and LV2 from one library (no real plugin can be installed in CI)"
 publish = false
 
 [lib]
@@ -12,3 +12,6 @@ crate-type = ["cdylib"]
 [dependencies]
 clack-plugin = "0.2"
 clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state"] }
+# The VST3 interfaces (implemented here, as a plugin) and the LV2 C structs.
+vst3 = "0.3"
+lv2-sys = "2"

@@ -1,0 +1,282 @@
+//! The CLAP face of the test instrument.
+
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+
+use clack_extensions::audio_ports::{
+    AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
+    PluginAudioPortsImpl,
+};
+use clack_extensions::note_ports::{
+    NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
+    PluginNotePortsImpl,
+};
+use clack_extensions::params::{
+    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
+    PluginMainThreadParams, PluginParams,
+};
+use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_plugin::events::spaces::CoreEventSpace;
+use clack_plugin::plugin::features::{INSTRUMENT, STEREO, SYNTHESIZER};
+use clack_plugin::prelude::*;
+use clack_plugin::stream::{InputStream, OutputStream};
+use clack_plugin::utils::Cookie;
+
+use crate::synth::{PARAMS, Params, Synth};
+
+/// The parameter values, shared by the audio and the main thread.
+pub struct Shared {
+    params: Params,
+}
+
+impl Shared {
+    /// Apply parameter changes; a CLAP id is the parameter's index + 1.
+    fn apply(&self, events: &InputEvents) {
+        for event in events {
+            if let Some(CoreEventSpace::ParamValue(e)) = event.as_core_event()
+                && let Some(id) = e.param_id()
+            {
+                self.params
+                    .set(id.get().wrapping_sub(1) as usize, e.value());
+            }
+        }
+    }
+}
+
+impl PluginShared<'_> for Shared {}
+
+pub struct Sine;
+
+impl Plugin for Sine {
+    type AudioProcessor<'a> = Processor<'a>;
+    type Shared<'a> = Shared;
+    type MainThread<'a> = MainThread<'a>;
+
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Shared>) {
+        builder
+            .register::<PluginAudioPorts>()
+            .register::<PluginNotePorts>()
+            .register::<PluginParams>()
+            .register::<PluginState>();
+    }
+}
+
+impl DefaultPluginFactory for Sine {
+    fn get_descriptor() -> PluginDescriptor {
+        PluginDescriptor::new("kapellmeister.test.sine", "KM Test Sine")
+            .with_vendor("Kapellmeister")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_features([INSTRUMENT, SYNTHESIZER, STEREO])
+    }
+
+    fn new_shared(_host: HostSharedHandle<'_>) -> Result<Shared, PluginError> {
+        Ok(Shared {
+            params: Params::default(),
+        })
+    }
+
+    fn new_main_thread<'a>(
+        _host: HostMainThreadHandle<'a>,
+        shared: &'a Shared,
+    ) -> Result<MainThread<'a>, PluginError> {
+        Ok(MainThread { shared })
+    }
+}
+
+pub struct MainThread<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> PluginMainThread<'a, Shared> for MainThread<'a> {}
+
+impl PluginAudioPortsImpl for MainThread<'_> {
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(!is_input)
+    }
+
+    fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        if !is_input && index == 0 {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(0),
+                name: b"main",
+                channel_count: 2,
+                flags: AudioPortFlags::IS_MAIN,
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: None,
+            });
+        }
+    }
+}
+
+impl PluginNotePortsImpl for MainThread<'_> {
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(is_input)
+    }
+
+    fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
+        if is_input && index == 0 {
+            writer.set(&NotePortInfo {
+                id: ClapId::new(0),
+                name: b"notes",
+                supported_dialects: NoteDialects::CLAP,
+                preferred_dialect: Some(NoteDialect::Clap),
+            });
+        }
+    }
+}
+
+impl PluginMainThreadParams for MainThread<'_> {
+    fn count(&self) -> u32 {
+        PARAMS.len() as u32
+    }
+
+    fn get_info(&self, param_index: u32, info: &mut ParamInfoWriter) {
+        let Some(param) = PARAMS.get(param_index as usize) else {
+            return;
+        };
+        let mut flags = ParamInfoFlags::IS_AUTOMATABLE;
+        flags.set(ParamInfoFlags::IS_STEPPED, param.stepped);
+        info.set(&ParamInfo {
+            id: ClapId::new(param_index + 1),
+            flags,
+            cookie: Cookie::empty(),
+            name: param.name.as_bytes(),
+            module: b"",
+            min_value: param.min,
+            max_value: param.max,
+            default_value: param.default,
+        });
+    }
+
+    fn get_value(&self, param_id: ClapId) -> Option<f64> {
+        let index = param_id.get().wrapping_sub(1) as usize;
+        (index < PARAMS.len()).then(|| self.shared.params.get(index))
+    }
+
+    fn value_to_text(
+        &self,
+        param_id: ClapId,
+        value: f64,
+        writer: &mut ParamDisplayWriter,
+    ) -> std::fmt::Result {
+        match PARAMS.get(param_id.get().wrapping_sub(1) as usize) {
+            Some(param) if param.stepped => write!(writer, "{value:+.0}"),
+            Some(_) => write!(writer, "{value:.2}"),
+            None => Err(std::fmt::Error),
+        }
+    }
+
+    fn text_to_value(&self, _param_id: ClapId, text: &std::ffi::CStr) -> Option<f64> {
+        text.to_str().ok()?.trim().parse().ok()
+    }
+
+    fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+        self.shared.apply(input);
+    }
+}
+
+impl PluginStateImpl for MainThread<'_> {
+    fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+        output.write_all(&self.shared.params.save())?;
+        Ok(())
+    }
+
+    fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        if !self.shared.params.load(&bytes) {
+            return Err(PluginError::Message("state is not 16 bytes"));
+        }
+        Ok(())
+    }
+}
+
+pub struct Processor<'a> {
+    shared: &'a Shared,
+    synth: Synth,
+}
+
+impl Processor<'_> {
+    fn event(&mut self, event: &UnknownEvent) {
+        match event.as_core_event() {
+            Some(CoreEventSpace::NoteOn(e)) => {
+                if let Some(&key) = e.key().as_specific()
+                    && let Ok(key) = u8::try_from(key)
+                {
+                    self.synth.note_on(key, e.velocity());
+                }
+            }
+            Some(CoreEventSpace::NoteOff(e)) => {
+                if let Some(&key) = e.key().as_specific()
+                    && let Ok(key) = u8::try_from(key)
+                {
+                    self.synth.note_off(key);
+                }
+            }
+            Some(CoreEventSpace::ParamValue(e)) => {
+                if let Some(id) = e.param_id() {
+                    self.shared
+                        .params
+                        .set(id.get().wrapping_sub(1) as usize, e.value());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
+    fn activate(
+        _host: HostAudioProcessorHandle<'a>,
+        _main_thread: &MainThread<'a>,
+        shared: &'a Shared,
+        audio_config: PluginAudioConfiguration,
+    ) -> Result<Self, PluginError> {
+        Ok(Processor {
+            shared,
+            synth: Synth::new(audio_config.sample_rate),
+        })
+    }
+
+    fn process(
+        &mut self,
+        _process: Process,
+        mut audio: Audio,
+        events: Events,
+    ) -> Result<ProcessStatus, PluginError> {
+        let mut port = audio
+            .output_port(0)
+            .ok_or(PluginError::Message("no output port"))?;
+        let mut channels = port
+            .channels()?
+            .into_f32()
+            .ok_or(PluginError::Message("output is not 32-bit"))?;
+        let mut channels = channels.iter_mut();
+        let left = channels
+            .next()
+            .ok_or(PluginError::Message("no output channel"))?;
+        let frames = left.len();
+        for batch in events.input.batch() {
+            for event in batch.events() {
+                self.event(event);
+            }
+            // A host's event times are not trusted to be in the block.
+            let start = batch.first_sample().min(frames);
+            let end = batch.next_batch_first_sample().unwrap_or(frames);
+            let stretch = &mut left[start..end.clamp(start, frames)];
+            self.synth.render(&self.shared.params, stretch);
+        }
+        for other in channels {
+            other.copy_from_slice(left);
+        }
+        Ok(ProcessStatus::Continue)
+    }
+}
+
+impl PluginAudioProcessorParams for Processor<'_> {
+    fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
+        self.shared.apply(input);
+    }
+}
+
+clack_export_entry!(SinglePluginEntry<Sine>);
