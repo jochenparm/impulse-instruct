@@ -8,6 +8,7 @@ pub mod engine;
 pub mod guard;
 mod mcp;
 pub mod midi;
+pub mod projects;
 
 pub use engine::EngineApi;
 
@@ -36,7 +37,8 @@ pub fn build_router(
     Router::new()
         .route("/api/status", get(get_status))
         .merge(cmd::routes())
-        .merge(mcp::routes(handle.clone()))
+        .merge(mcp::routes(handle.clone(), engine.projects.clone()))
+        .merge(projects::routes(engine.projects.clone()))
         .merge(engine::routes(engine))
         .merge(midi::routes())
         .layer(axum::middleware::from_fn_with_state(guard, guard::guard_mw))

@@ -18,8 +18,11 @@ use crate::command::{
     catalog::{COMMAND_TOOLS, from_named},
 };
 use crate::conductor::Handle;
+use crate::projects::Handle as Projects;
 
-struct Server(Handle);
+use super::projects::{blocking, listing};
+
+struct Server(Handle, Option<Projects>);
 
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut tools: Vec<_> = COMMAND_TOOLS
@@ -36,6 +39,26 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         (
             "get_project",
             "Read the project, performance, and available undo and redo.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "list_projects",
+            "List the saved projects and which one is open, with whether it has unsaved changes.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "save_project",
+            "Save the open project, or under a name. Never replaces another project. Save before opening or starting another project.",
+            json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}),
+        ),
+        (
+            "open_project",
+            "Open a saved project by name. Refused while the open project has unsaved changes: save it first.",
+            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}),
+        ),
+        (
+            "new_project",
+            "Start an empty project. Refused while the open project has unsaved changes: save it first.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         (
@@ -69,6 +92,18 @@ struct Batch {
     cmds: Vec<Map<String, Value>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveName {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenName {
+    name: String,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Since {
@@ -87,8 +122,44 @@ impl Server {
                 let mut p = view.session.project.clone();
                 p.midi_files.clear();
                 return Ok(
-                    json!({"project":p,"performance":view.session.perf,"undo":view.undo,"redo":view.redo}),
+                    json!({"project":p,"performance":view.session.perf,"undo":view.undo,"redo":view.redo,"epoch":view.epoch()}),
                 );
+            }
+            "list_projects" => {
+                if !args.is_empty() {
+                    return Err("list_projects takes no arguments".into());
+                }
+                return blocking(self.1.clone(), |p| listing(&p)).await;
+            }
+            "save_project" => {
+                let body: SaveName =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                return blocking(self.1.clone(), move |p| {
+                    let name = match body.name {
+                        Some(name) => p.save_as(&name, false)?,
+                        None => p.save()?,
+                    };
+                    Ok(json!({ "name": name }))
+                })
+                .await;
+            }
+            "open_project" => {
+                let body: OpenName =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                return blocking(self.1.clone(), move |p| {
+                    let rev = p.open(&body.name, false, Author::Mcp)?;
+                    Ok(json!({ "name": body.name, "rev": rev }))
+                })
+                .await;
+            }
+            "new_project" => {
+                if !args.is_empty() {
+                    return Err("new_project takes no arguments".into());
+                }
+                return blocking(self.1.clone(), |p| {
+                    Ok(json!({ "rev": p.new_project(false, Author::Mcp)? }))
+                })
+                .await;
             }
             "get_log" => {
                 let since: Since =
@@ -170,14 +241,14 @@ impl ServerHandler for Server {
     }
 }
 
-pub(super) fn routes(handle: Handle) -> Router<Handle> {
+pub(super) fn routes(handle: Handle, projects: Option<Projects>) -> Router<Handle> {
     // The outer HTTP guard checks the actual bind address, Host, Origin and token for every method.
     let config = StreamableHttpServerConfig::default()
         .disable_allowed_hosts()
         .with_legacy_session_mode(false)
         .with_json_response(true);
     let svc = StreamableHttpService::new(
-        move || Ok(Server(handle.clone())),
+        move || Ok(Server(handle.clone(), projects.clone())),
         LocalSessionManager::default().into(),
         config,
     );
