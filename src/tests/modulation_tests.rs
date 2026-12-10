@@ -41,6 +41,26 @@ fn cc() -> Value {
 }
 
 #[test]
+fn modulation_schema_advertises_the_playable_range() {
+    use crate::model::modulation::{ModTarget, Modulator};
+
+    let targets = schemars::schema_for!(ModTarget).to_value();
+    let controller = targets["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|target| target.pointer("/properties/controller"))
+        .unwrap();
+    assert_eq!(controller["maximum"].as_f64(), Some(127.0));
+
+    let oscillator = schemars::schema_for!(Modulator).to_value();
+    assert_eq!(
+        oscillator["properties"]["period_ticks"]["minimum"].as_f64(),
+        Some(1.0)
+    );
+}
+
+#[test]
 fn shapes_repeat_both_ways_and_reach_their_midpoints() {
     for (shape, quarter, half) in [
         (Shape::Sine, 0.5, 1.0),

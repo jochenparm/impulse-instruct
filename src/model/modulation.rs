@@ -37,13 +37,17 @@ pub enum ModTarget {
     /// A parameter of the track's instrument or of one of its inserts.
     Param { insert: Option<InsertId>, id: u32 },
     /// A controller on the track's assigned MIDI port and channel.
-    Cc { controller: u8 },
+    Cc {
+        #[schemars(range(max = 127))]
+        controller: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Modulator {
     pub shape: Shape,
     /// Song ticks per cycle (960 per quarter note).
+    #[schemars(range(min = 1))]
     pub period_ticks: u32,
     /// Output range, in plugin units or MIDI controller values.
     pub min: f64,
