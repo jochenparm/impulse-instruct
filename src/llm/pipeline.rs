@@ -93,6 +93,7 @@ pub fn run_pipeline<B: PipelineBackend>(
     user_prompt: &str,
     backend: &mut B,
     sampling: &SamplingParams,
+    agent_scope: &[String],
     is_jam: bool,
     live_state: Option<&std::sync::Arc<parking_lot::RwLock<AppState>>>,
     mut progress: impl FnMut(PipelineEvent),
@@ -147,12 +148,26 @@ pub fn run_pipeline<B: PipelineBackend>(
     // labels (e.g. after a style switch removes a voice mid-cycle), and
     // `default_plan` only reads the rack at construction.  Filtering
     // here means a no-op-prone lane never burns an inference call.
-    let mut plan = LanePlan {
-        lanes: plan
+    // An agent only runs lanes its control cables reach (empty scope = all).
+    let runnable = |l: LaneKind| {
+        crate::llm::planner::lane_is_live_pub(&state, l)
+            && crate::llm::pipeline_filter::lane_in_scope(l, agent_scope)
+    };
+    let mut lanes: Vec<LaneKind> = plan.lanes.into_iter().filter(|&l| runnable(l)).collect();
+    // A scoped agent's jam pick often lands outside its cables: rotate
+    // through its own lanes instead of idling the cycle.
+    if lanes.is_empty() && is_jam && !agent_scope.is_empty() {
+        let own: Vec<LaneKind> = default_plan(&state)
             .lanes
             .into_iter()
-            .filter(|&l| crate::llm::planner::lane_is_live_pub(&state, l))
-            .collect(),
+            .filter(|&l| runnable(l))
+            .collect();
+        if !own.is_empty() {
+            lanes.push(own[state.llm.jam_cycle_count as usize % own.len()]);
+        }
+    }
+    let mut plan = LanePlan {
+        lanes,
         rationale: plan.rationale,
         from_retry: plan.from_retry,
     };

@@ -766,7 +766,7 @@ mod transition_coverage_tests {
 // ─── Schema and rack tests ─────────────────────────────────────────────────────
 #[cfg(test)]
 mod schema_and_rack_tests {
-    use crate::llm::prompt::param_json_schema;
+    use crate::llm::param_json_schema;
     use crate::state::RackState;
     use crate::state::rack::CableColor;
 

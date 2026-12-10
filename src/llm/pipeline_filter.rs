@@ -35,6 +35,25 @@ pub fn lane_apply_scope(lane: LaneKind) -> Vec<String> {
     }
 }
 
+/// Whether an agent whose control cables give it `scope` may run `lane`.
+/// An empty scope (no cables) means the agent controls everything; the rack
+/// lane is reserved for unscoped agents.
+pub fn lane_in_scope(lane: LaneKind, scope: &[String]) -> bool {
+    let name = match lane {
+        LaneKind::Settings => "sequencer",
+        LaneKind::Bass(_) => "bass",
+        LaneKind::KitA => "kit_a",
+        LaneKind::KitB => "kit_b",
+        LaneKind::Amen => "amen",
+        LaneKind::Hoover => "hoover",
+        LaneKind::An1x => "an1x",
+        LaneKind::Fx => "fx",
+        LaneKind::Modulation => "lfo",
+        LaneKind::Rack => "rack",
+    };
+    scope.is_empty() || scope.iter().any(|s| s == name)
+}
+
 /// Strip JSON fields that aren't in this lane's scope.  The schema +
 /// grammar should already enforce this, but a belt-and-suspenders
 /// filter keeps us honest when the server is loose (e.g. older

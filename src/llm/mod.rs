@@ -19,22 +19,20 @@ pub mod pipeline_pool;
 pub mod planner;
 pub mod planner_heuristic;
 pub mod planner_jam;
-pub mod prompt;
 pub mod prompt_summary;
 pub mod schema;
 pub mod styles;
 pub mod vram;
 pub use mock::mock_response;
 use mock::run_mock_loop;
-pub use prompt::build_system_prompt;
-pub use prompt::param_json_schema;
+pub use schema::param_json_schema;
 
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::state::{AppState, ConversationMode, apply_llm_update};
+use crate::state::{AppState, ConversationMode};
 
 pub mod backend;
 pub mod types;
@@ -305,7 +303,6 @@ pub fn run_llm_loop(
             agent_custom_style,
             agent_instructions,
             agent_persona,
-            agent_prompt_override,
         ) = {
             let s = state.read();
             if let Some(aid) = agent_id {
@@ -322,7 +319,6 @@ pub fn run_llm_loop(
                         Some(a.custom_style_text.clone()),
                         Some(a.user_instructions.clone()),
                         Some(a.persona_name.clone()),
-                        Some(a.system_prompt_override.clone()),
                     )
                 } else {
                     (
@@ -331,7 +327,6 @@ pub fn run_llm_loop(
                         vec![],
                         s.llm.enable_thinking,
                         s.llm.model.clone(),
-                        None,
                         None,
                         None,
                         None,
@@ -346,7 +341,6 @@ pub fn run_llm_loop(
                     vec![],
                     s.llm.enable_thinking,
                     s.llm.model.clone(),
-                    None,
                     None,
                     None,
                     None,
@@ -437,19 +431,12 @@ pub fn run_llm_loop(
             }
         };
 
-        // ── Pipeline branch (default) ───────────────────────────────────────
-        // When `use_pipeline` is on, user turns go through planner +
-        // per-lane inferences instead of one monolithic call.  Each
-        // lane has its own focused prompt + required-fields schema so
-        // outputs are short and the model can't skip required arrays.
-        // The pipeline drives its own state apply + UI logging; on
-        // success we `continue` past the monolithic path below.
-        // Append /think or /no_think the same way the monolithic path does
-        // (see below).  Reasoning-capable models (Qwen, Gemma-thinking) honour
-        // this chat-template directive — without it they eat the entire
-        // max_tokens budget on <think> before any JSON is emitted and every
-        // lane fails with `content: ""` + `finish_reason: length`.  Plain
-        // models silently ignore the extra suffix.
+        // ── Lane pipeline ───────────────────────────────────────────────────
+        // Every turn is a planner call plus one focused call per lane; the
+        // pipeline drives its own state apply and UI logging.
+        // Local reasoning models (Qwen, Gemma-thinking) need the /think or
+        // /no_think chat-template directive, or they spend the whole token
+        // budget inside <think> before any JSON appears.
         let think_tag = if agent_enable_thinking {
             "/think"
         } else {
@@ -457,8 +444,7 @@ pub fn run_llm_loop(
         };
         let think_prompt = format!("{} {}", prompt, think_tag);
 
-        let use_pipeline_this_turn = state.read().llm.use_pipeline || cloud.is_some();
-        if use_pipeline_this_turn {
+        {
             log::info!(
                 "LLM: starting lane pipeline on port {} (prompt {} chars, {})",
                 infer_port,
@@ -484,9 +470,27 @@ pub fn run_llm_loop(
             if let Some(p) = agent_persona.clone() {
                 snap.llm.persona_name = p;
             }
+            if let Some(i) = agent_instructions.clone() {
+                snap.llm.user_instructions = i;
+            }
+            // Deliver hints other agents queued for this one, then clear them.
+            if let Some(aid) = agent_id
+                && let Some(a) = state.write().llm_agents.iter_mut().find(|a| a.id == aid)
+            {
+                for hint in a.pending_hints.drain(..) {
+                    snap.llm
+                        .user_instructions
+                        .push_str(&format!("\n[hint from another agent] {hint}"));
+                }
+            }
             snap.llm.heat = agent_heat;
+            let speaking = matches!(
+                snap.llm.conversation_mode,
+                ConversationMode::Mc | ConversationMode::Dj
+            );
 
             let mut lanes_ran = 0usize;
+            let mut turn_mc_line: Option<String> = None;
             // Per-lane write-back: as soon as a lane applies, copy its
             // sequencer/synth/fx state into the shared app state so the
             // audio thread hears the change immediately instead of
@@ -507,12 +511,19 @@ pub fn run_llm_loop(
             let tx_for_cb = output_tx.clone();
             let label_for_cb = agent_label.clone();
             let progress = |event| {
+                // Remember the first line a lane wrote for the voice.
+                if let pipeline::PipelineEvent::LaneApplied { update, .. } = &event
+                    && turn_mc_line.is_none()
+                {
+                    turn_mc_line = update["mc_line"].as_str().map(str::to_string);
+                }
                 pipeline_events::handle_pipeline_event(
                     event,
                     &state_for_progress,
                     &tx_for_cb,
                     agent_id,
                     &label_for_cb,
+                    !one_shot,
                     &mut lanes_ran,
                 )
             };
@@ -526,6 +537,7 @@ pub fn run_llm_loop(
                     prompt,
                     b,
                     &sampling,
+                    &agent_scope,
                     !one_shot,
                     Some(&state),
                     progress,
@@ -537,6 +549,7 @@ pub fn run_llm_loop(
                     &mut pool,
                     infer_port,
                     &sampling,
+                    &agent_scope,
                     !one_shot,
                     Some(&state),
                     progress,
@@ -544,14 +557,25 @@ pub fn run_llm_loop(
                 ),
             };
             if lanes_ran > 0 {
-                let call = jungle_mc::next_call(
-                    &state.read(),
-                    agent_id,
-                    last_mc_call.map(|at| at.elapsed().as_secs_f32()),
-                    mc_call_index,
-                );
+                // A line the model wrote this turn wins; otherwise jungle's
+                // canned calls keep their own cooldown.
+                let written = turn_mc_line.filter(|_| speaking).and_then(|line| {
+                    let s = state.read();
+                    jungle_mc::wired_tts(&s, agent_id.unwrap_or(0)).map(|tts| (line, tts.clone()))
+                });
+                let canned = written.is_none();
+                let call = written.or_else(|| {
+                    jungle_mc::next_call(
+                        &state.read(),
+                        agent_id,
+                        last_mc_call.map(|at| at.elapsed().as_secs_f32()),
+                        mc_call_index,
+                    )
+                });
                 if let Some((line, voice)) = call {
-                    last_mc_call = Some(Instant::now());
+                    if canned {
+                        last_mc_call = Some(Instant::now());
+                    }
                     mc_call_index = mc_call_index.wrapping_add(1);
                     speak_tts(&line, &voice, &tts_tx);
                     let _ = output_tx.try_send(LlmOutput {
@@ -623,371 +647,9 @@ pub fn run_llm_loop(
             // `pool.acquire(&agent_model)` above).  Without this, the pool's
             // ref_count grows on every inference and servers never unload —
             // so model switches never reclaim VRAM.
-            if cloud.is_none() {
-                pool.release(&agent_model);
-            }
-            continue;
         }
-
-        // ── Monolithic path (legacy, `use_pipeline=false`) ──────────────────
-        // Build system prompt with per-agent overrides patched in.
-        log::debug!("LLM: building system prompt...");
-        let system = {
-            let mut snap = state.read().clone();
-            log::debug!("LLM: state snapshot done");
-            if let Some(mode) = agent_conv_mode {
-                snap.llm.conversation_mode = mode;
-            }
-            if let Some(style) = agent_style {
-                snap.llm.active_style = style;
-            }
-            if let Some(custom) = agent_custom_style {
-                snap.llm.custom_style_text = custom;
-            }
-            if let Some(instr) = agent_instructions {
-                snap.llm.user_instructions = instr;
-            }
-            if let Some(persona) = agent_persona.clone() {
-                snap.llm.persona_name = persona;
-            }
-            if let Some(override_text) = agent_prompt_override
-                && !override_text.is_empty()
-            {
-                snap.llm.system_prompt_override = override_text;
-            }
-            snap.llm.heat = agent_heat;
-            let (agent_memory, style_obs, hints, recent_outputs) = agent_id
-                .and_then(|aid| snap.llm_agents.iter().find(|a| a.id == aid))
-                .map(|a| {
-                    (
-                        a.memory.clone(),
-                        a.style_observations.clone(),
-                        a.pending_hints.clone(),
-                        a.recent_outputs.clone(),
-                    )
-                })
-                .unwrap_or_default();
-            // Clear pending hints after reading
-            if let Some(aid) = agent_id {
-                let mut s = state.write();
-                if let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == aid) {
-                    a.pending_hints.clear();
-                }
-            }
-            // Combine memory with hints + recent-output trail for the prompt.
-            // Distinct prefixes let the model tell persistent memory apart
-            // from cross-agent hints and its own short-term trail.
-            let mut full_memory = agent_memory;
-            for h in &hints {
-                full_memory.push(format!("[hint from another agent] {}", h));
-            }
-            for (i, o) in recent_outputs.iter().enumerate() {
-                full_memory.push(format!("[cycle -{}] {}", recent_outputs.len() - i, o));
-            }
-            log::debug!("LLM: calling build_system_prompt_full...");
-            let result =
-                prompt::build_system_prompt_full(&snap, &agent_scope, &full_memory, &style_obs);
-            log::debug!("LLM: system prompt built ({} chars)", result.len());
-            result
-        };
-        {
-            state.write().llm.last_prompt = prompt.clone();
-        }
-
-        log::info!(
-            "LLM: sending inference to port {} ({} system chars, {} prompt chars, {})",
-            infer_port,
-            system.len(),
-            think_prompt.len(),
-            think_tag
-        );
-        let t0 = Instant::now();
-        let result = pool.infer(infer_port, &system, &think_prompt, &sampling);
-        let elapsed = t0.elapsed().as_secs_f32();
-        log::info!(
-            "LLM: inference returned after {:.1}s (ok={})",
-            elapsed,
-            result.is_ok()
-        );
-
-        match result {
-            Ok(output) => {
-                let tps = output.tokens_per_sec;
-                let ptok = output.prompt_tokens;
-                let ctok = output.completion_tokens;
-                let ctx = output.context_used;
-                let tthink = output.thinking.as_ref().map(|t| t.len() / 4).unwrap_or(0);
-                log::info!(
-                    "LLM: infer done (agent={}, {:.1}t/s, prompt={}, completion={}, ctx={}, think~{})",
-                    agent_label,
-                    tps,
-                    ptok,
-                    ctok,
-                    ctx,
-                    tthink
-                );
-
-                log::trace!("LLM JSON: {}", output.text);
-
-                // Apply LLM update: snapshot OUTSIDE the lock, apply, then
-                // selectively write back under a short lock.
-                let before_state = if let Some(ref update) = output.param_update {
-                    let t0 = Instant::now();
-                    // Snapshot outside the write lock to minimize hold time.
-                    let current = state.read().clone();
-                    let before = Box::new(current.clone());
-                    log::info!(
-                        "LLM apply: snapshot took {:.1}ms",
-                        t0.elapsed().as_secs_f64() * 1000.0
-                    );
-
-                    let t1 = Instant::now();
-                    let next = apply_llm_update(current, update, &agent_scope);
-                    log::info!(
-                        "LLM apply: apply_llm_update took {:.1}ms",
-                        t1.elapsed().as_secs_f64() * 1000.0
-                    );
-
-                    // Short write lock: only copy synth-parameter fields.
-                    let t2 = Instant::now();
-                    {
-                        let mut s = state.write();
-                        s.bass_voices = next.bass_voices;
-                        s.kit_a = next.kit_a;
-                        s.kit_b = next.kit_b;
-                        crate::state::preserve_sequencer_transport(
-                            &mut s.sequencer,
-                            next.sequencer,
-                        );
-                        s.fx = next.fx;
-                        s.hoover = next.hoover;
-                        s.an1x = next.an1x;
-                        s.noise_voice = next.noise_voice;
-                        s.lfo = next.lfo;
-                    } // write lock released here
-                    log::info!(
-                        "LLM apply: write-back took {:.1}ms",
-                        t2.elapsed().as_secs_f64() * 1000.0
-                    );
-
-                    Some(before)
-                } else {
-                    None
-                };
-
-                log::info!(
-                    "LLM apply: update done, has_param_update={}",
-                    output.param_update.is_some()
-                );
-                {
-                    let mut s = state.write();
-                    log::debug!("LLM: setting is_inferring=false");
-                    s.llm.is_inferring = false;
-                    s.llm.tokens_per_sec = tps;
-                    s.llm.prompt_tokens = ptok;
-                    s.llm.completion_tokens = ctok;
-                    s.llm.context_used = ctx;
-                    s.llm.thinking_tokens = tthink;
-                    s.llm.last_response = output.text.clone();
-                }
-
-                // Auto-compact: if context is > 85% full and the setting is on,
-                // restart the server now so the *next* inference starts fresh.
-                {
-                    let s = state.read();
-                    let pct = if s.llm.context_max > 0 {
-                        ctx as f32 / s.llm.context_max as f32
-                    } else {
-                        0.0
-                    };
-                    if s.llm.auto_compact && pct >= 0.85 {
-                        drop(s);
-                        log::info!(
-                            "LLM: context {:.0}% full — auto-compact: restarting server for {}",
-                            pct * 100.0,
-                            agent_model,
-                        );
-                        pool.shutdown_model(&agent_model);
-                        state.write().llm.context_used = 0;
-                        let live = pool.acquire(&agent_model).is_ok() && pool.is_any_live();
-                        state.write().llm.is_mock = !live;
-                        let _ = output_tx.try_send(LlmOutput {
-                            text: "[ Context auto-compacted ]".to_string(),
-                            ..LlmOutput::default()
-                        });
-                    }
-                }
-
-                if let Some(ref update) = output.param_update {
-                    let comment = update
-                        .get("_comment")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&output.text);
-                    let persona = agent_persona
-                        .clone()
-                        .unwrap_or_else(|| state.read().llm.persona_name.clone());
-                    if !one_shot {
-                        log::debug!("{} (jam): {}", persona, comment);
-                    }
-                }
-
-                // ── TTS via rack cable ────────────────────────────────────
-                // Trigger whenever the agent produced a spoken line — this
-                // must NOT be gated on param_update, since an MC/DJ agent
-                // commonly emits mc_line without changing any params.
-                if output.mc_line.is_some() {
-                    let mode = if let Some(aid) = agent_id {
-                        state
-                            .read()
-                            .llm_agents
-                            .iter()
-                            .find(|a| a.id == aid)
-                            .map(|a| a.conversation_mode.clone())
-                            .unwrap_or_default()
-                    } else {
-                        state.read().llm.conversation_mode.clone()
-                    };
-                    let tts_mode = matches!(mode, ConversationMode::Mc | ConversationMode::Dj);
-                    if tts_mode {
-                        let s = state.read();
-                        let src_id = agent_id.unwrap_or(0);
-                        let tts_mod = s.rack.cables.iter().find_map(|c| {
-                            if c.from.module_id == src_id
-                                && c.from.kind == crate::state::PortKind::Control
-                            {
-                                let target = c.to.module_id;
-                                if s.rack.modules.iter().any(|m| {
-                                    m.id == target
-                                        && m.kind == crate::state::ModuleKind::Tts
-                                        && m.enabled
-                                }) {
-                                    s.tts_modules.iter().find(|t| t.id == target)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(tts_mod) = tts_mod {
-                            let tts_text = output.mc_line.as_deref().unwrap_or_default();
-                            log::info!("[TTS] module={}: {}", tts_mod.id, tts_text);
-                            speak_tts(tts_text, tts_mod, &tts_tx);
-                        } else {
-                            log::warn!(
-                                "[TTS] agent {} emitted mc_line but no Tts module is cable-wired from it",
-                                src_id
-                            );
-                        }
-                    }
-                }
-                let mut output = output;
-                output.is_jam = !one_shot;
-                output.before_state = before_state;
-                output.agent_id = agent_id;
-                // Write stats back to agent
-                if let Some(aid) = agent_id {
-                    let mut s = state.write();
-                    if let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == aid) {
-                        a.is_inferring = false;
-                        a.tokens_per_sec = output.tokens_per_sec;
-                        a.last_response = output.text.clone();
-                        a.jam_cycle_count = a.jam_cycle_count.saturating_add(1);
-                        // Per-agent token-budget bookkeeping.  Lets the
-                        // UI show running totals + per-cycle averages
-                        // so the user can see which agents dominate
-                        // VRAM / throughput.
-                        a.total_prompt_tokens = a
-                            .total_prompt_tokens
-                            .saturating_add(output.prompt_tokens as u64);
-                        a.total_completion_tokens = a
-                            .total_completion_tokens
-                            .saturating_add(output.completion_tokens as u64);
-                        a.completed_cycles = a.completed_cycles.saturating_add(1);
-                        // Persist a memory snippet from this response
-                        if let Some(ref update) = output.param_update
-                            && let Some(comment) = update.get("_comment").and_then(|v| v.as_str())
-                        {
-                            a.memory.push(comment.to_string());
-                            if a.memory.len() > crate::state::AGENT_MEMORY_MAX {
-                                a.memory
-                                    .drain(..a.memory.len() - crate::state::AGENT_MEMORY_MAX);
-                            }
-                        }
-                        // Short-term recent-output trail — inject into the
-                        // next cycle's prompt so the agent sees its own
-                        // recent moves and can evolve instead of repeating.
-                        // Prefer the `_thinking` line when present (it
-                        // summarises the intent in one sentence); fall back
-                        // to `_comment` and then to a truncated raw text.
-                        let snippet = output
-                            .param_update
-                            .as_ref()
-                            .and_then(|u| u.get("_thinking").and_then(|v| v.as_str()))
-                            .map(|s| s.trim().to_string())
-                            .or_else(|| {
-                                output
-                                    .param_update
-                                    .as_ref()
-                                    .and_then(|u| u.get("_comment").and_then(|v| v.as_str()))
-                                    .map(|s| s.trim().to_string())
-                            })
-                            .unwrap_or_else(|| {
-                                let t = output.text.trim();
-                                let end =
-                                    t.char_indices().nth(200).map(|(i, _)| i).unwrap_or(t.len());
-                                t[..end].to_string()
-                            });
-                        if !snippet.is_empty() {
-                            a.recent_outputs.push_back(snippet);
-                            while a.recent_outputs.len() > crate::state::AGENT_RECENT_OUTPUTS_MAX {
-                                a.recent_outputs.pop_front();
-                            }
-                        }
-                    }
-                }
-                let _ = output_tx.try_send(output);
-                log::debug!("inference complete in {:.2}s", elapsed);
-            }
-            Err(e) => {
-                log::error!("LLM inference error: {}", e);
-                let mut s = state.write();
-                s.llm.is_inferring = false;
-                s.llm.last_response = format!("Error: {}", e);
-                if let Some(aid) = agent_id
-                    && let Some(a) = s.llm_agents.iter_mut().find(|a| a.id == aid)
-                {
-                    a.is_inferring = false;
-                }
-            }
-        }
-
-        // Release the per-inference acquire — paired with the acquire above.
-        // Without this the pool ref_count leaks every inference.
-        pool.release(&agent_model);
-
-        if one_shot {
-            // wait for next prompt
-        } else {
-            // NOTE: an old `let _ = input_rx.try_recv();` lived here as
-            // (apparently) jam-message dedup, but it would also discard
-            // the next user prompt or control message that happened to
-            // be queued — silent command loss.  The jam loop drives
-            // itself via the `[jam_cycle_done]` output below.
-            let _ = output_tx.send(LlmOutput {
-                text: "[jam_cycle_done]".to_string(),
-                param_update: None,
-                tokens_per_sec: 0.0,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                context_used: 0,
-                is_jam: true,
-                thinking: None,
-                mc_line: None,
-                before_state: None,
-                actions: vec![],
-                agent_id: None,
-            });
+        if cloud.is_none() {
+            pool.release(&agent_model);
         }
     }
 

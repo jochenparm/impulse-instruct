@@ -66,11 +66,25 @@ pub fn next_call(
     {
         return None;
     }
-    let tts = state
+    let tts = wired_tts(state, aid)?;
+    let lines: Vec<_> = crate::state::effective_mc_lines(state, "jungle")
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some((lines[index % lines.len()].clone(), tts.clone()))
+}
+
+/// The audible TTS module an agent speaks through: the target of one of its
+/// control cables that is an enabled Tts module with volume up.  Pure.
+pub fn wired_tts(state: &AppState, agent_id: u32) -> Option<&TtsModuleState> {
+    state
         .rack
         .cables
         .iter()
-        .filter(|c| c.from.module_id == aid && c.from.kind == PortKind::Control)
+        .filter(|c| c.from.module_id == agent_id && c.from.kind == PortKind::Control)
         .find_map(|c| {
             state
                 .rack
@@ -83,13 +97,5 @@ pub fn next_call(
                         .iter()
                         .find(|t| t.id == m.id && t.volume > 0.0)
                 })
-        })?;
-    let lines: Vec<_> = crate::state::effective_mc_lines(state, "jungle")
-        .into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some((lines[index % lines.len()].clone(), tts.clone()))
+        })
 }

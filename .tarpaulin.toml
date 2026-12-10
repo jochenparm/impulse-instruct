@@ -12,7 +12,6 @@ exclude-files = [
     "src/main.rs",
     "src/banner.rs",
     "src/bin/*",
-    "src/bin/model_eval/*",
     "src/ui/*",
     "src/ui/panels/*",
     "src/ui/widgets/*",
@@ -22,9 +21,6 @@ exclude-files = [
     "src/export.rs",
     "src/api/*",
     "src/llm/tts.rs",
-    "src/llm_suite.rs",
-    "src/llm_suite_style.rs",
-    "src/llm_suite_theory.rs",
 ]
 timeout = "120s"
 out = ["Xml"]

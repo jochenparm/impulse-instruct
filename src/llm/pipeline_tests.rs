@@ -233,6 +233,7 @@ fn pipeline_applies_each_lane_in_order() {
         "write a fresh acid bassline with subtle reverb",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false, // is_jam — user turn, exercise planner path
         None,  // no live_state — snapshot-only behaviour
         |e| events.borrow_mut().push(e),
@@ -290,6 +291,7 @@ fn pipeline_falls_back_when_planner_fails() {
         "start a jam",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false, // is_jam — exercise planner fallback path
         None,  // no live_state — snapshot-only behaviour
         |e| events.borrow_mut().push(e),
@@ -337,6 +339,7 @@ fn pipeline_continues_after_lane_failure() {
         "set the jam up",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false, // is_jam — exercise planner path
         None,  // no live_state — snapshot-only behaviour
         |e| events.borrow_mut().push(e),
@@ -395,6 +398,7 @@ fn pipeline_passes_bass_context_forward() {
         "two-voice acid bass",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false, // is_jam — exercise planner path
         None,  // no live_state — snapshot-only behaviour
         |_| {},
@@ -478,6 +482,7 @@ fn pipeline_skips_lane_when_module_removed_mid_cycle() {
         prompt,
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false,
         Some(&live_state),
         |e| events.borrow_mut().push(e),
@@ -526,6 +531,7 @@ fn pipeline_without_live_state_keeps_snapshot_behaviour() {
         prompt,
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false,
         None, // opt-out of mid-pipeline checks
         |e| events.borrow_mut().push(e),
@@ -572,6 +578,7 @@ fn lane_retry_succeeds_on_second_attempt_with_bumped_temp() {
         "tempo to 142",
         &mut backend,
         &sampling,
+        &[],
         false,
         None,
         |e| events.borrow_mut().push(e),
@@ -617,6 +624,7 @@ fn lane_retry_propagates_failure_when_both_attempts_fail() {
         "tempo to 142",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false,
         None,
         |e| events.borrow_mut().push(e),
@@ -650,6 +658,7 @@ fn lane_retry_temp_bump_clamps_to_two() {
         "tempo to 130",
         &mut backend,
         &sampling,
+        &[],
         false,
         None,
         |_| {},
@@ -680,6 +689,7 @@ fn lane_success_on_first_attempt_does_not_retry() {
         "tempo to 100",
         &mut backend,
         &SamplingParams::default(),
+        &[],
         false,
         None,
         |_| {},

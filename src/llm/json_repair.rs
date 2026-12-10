@@ -282,3 +282,46 @@ pub fn extract_llm_actions(
     obj.remove("settings");
     actions
 }
+
+/// Pull the non-parameter parts out of a lane's output: the spoken `mc_line`
+/// and any agent actions (`settings`, `save_project`).  Pure.
+pub fn take_lane_meta(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> (Option<String>, Vec<super::LlmAction>) {
+    let mc_line = obj
+        .remove("mc_line")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    (mc_line, extract_llm_actions(obj))
+}
+
+/// Trust boundary for LLM-emitted actions: a spawned agent may only use an
+/// offered model (otherwise it inherits), and a jam turn never changes the
+/// style.  Pure.
+pub fn sanitize_actions(
+    actions: Vec<super::LlmAction>,
+    is_jam: bool,
+    usable_models: &[String],
+) -> Vec<super::LlmAction> {
+    use super::LlmAction;
+    actions
+        .into_iter()
+        .filter(|a| !(is_jam && matches!(a, LlmAction::SetStyle(_))))
+        .map(|a| match a {
+            LlmAction::SpawnAgent {
+                persona,
+                scope,
+                model,
+                mode,
+                tts,
+            } => LlmAction::SpawnAgent {
+                persona,
+                scope,
+                model: crate::config::allowed_model(usable_models, model.as_deref()),
+                mode,
+                tts,
+            },
+            other => other,
+        })
+        .collect()
+}

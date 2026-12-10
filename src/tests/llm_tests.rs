@@ -1,39 +1,6 @@
 #[cfg(test)]
 mod prompt_tests {
-    use crate::llm::{build_system_prompt, param_json_schema};
-    use crate::state::AppState;
-    #[test]
-    fn build_system_prompt_contains_json_only_instruction() {
-        let state = AppState::default();
-        let prompt = build_system_prompt(&state, &[]);
-        assert!(
-            prompt.contains("Output ONLY valid JSON")
-                || prompt.contains("ONLY valid JSON")
-                || prompt.contains("Output JSON only")
-                || prompt.contains("Output ONLY"),
-            "prompt should instruct JSON-only output"
-        );
-    }
-    #[test]
-    fn build_system_prompt_reflects_current_cutoff() {
-        let mut state = AppState::default();
-        state.bass_voices[0].synth.cutoff = 0.5; // exact f32 representation
-        let prompt = build_system_prompt(&state, &[]);
-        assert!(
-            prompt.contains("0.5"),
-            "prompt should embed current cutoff value"
-        );
-    }
-    #[test]
-    fn build_system_prompt_lists_locked_params() {
-        use crate::state::lock_param;
-        let state = lock_param(AppState::default(), "bass.cutoff");
-        let prompt = build_system_prompt(&state, &[]);
-        assert!(
-            prompt.contains("bass.cutoff"),
-            "locked params should appear in prompt"
-        );
-    }
+    use crate::llm::param_json_schema;
     #[test]
     fn param_json_schema_has_bass_cutoff_range() {
         let schema = param_json_schema();
@@ -581,17 +548,6 @@ mod style_tests {
         assert!(
             has_hoover,
             "catalog should have a style with 'hoover' keyword"
-        );
-    }
-    #[test]
-    fn style_prompt_language_says_reset() {
-        use crate::llm::build_system_prompt;
-        let mut state = AppState::default();
-        state.llm.active_style = Some("acid_classic".to_string());
-        let prompt = build_system_prompt(&state, &[]);
-        assert!(
-            prompt.contains("RESET") || prompt.contains("from scratch"),
-            "style prompt should say RESET or 'from scratch', not 'evolve'"
         );
     }
 }

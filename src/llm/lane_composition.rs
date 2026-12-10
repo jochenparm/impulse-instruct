@@ -1,6 +1,6 @@
 //! State-aware generation constraints and musical context for lane writers.
 use super::lanes::{LaneKind, lane_schema};
-use crate::state::{AppState, DrumVoice, MAX_STEPS};
+use crate::state::{AppState, ConversationMode, DrumVoice, MAX_STEPS};
 use serde_json::{Value, json};
 
 /// Resolve the playing span, including polymetric voice lengths.
@@ -44,6 +44,11 @@ pub fn composition_schema(state: &AppState, lane: LaneKind) -> Value {
     let mut schema = lane_schema(lane);
     if lane == LaneKind::Settings {
         schema["properties"]["sequencer"]["properties"]["scale_snap"] = json!({"type":"boolean"});
+        schema["properties"]["save_project"] = json!({"type":"boolean"});
+        schema["properties"]["settings"] = actions_schema(state);
+    }
+    if speaks(state) {
+        schema["properties"]["mc_line"] = json!({"type":"string","maxLength":80});
     }
     if lane == LaneKind::Amen {
         schema["properties"]["amen"] = json!({
@@ -133,12 +138,102 @@ pub fn composition_schema(state: &AppState, lane: LaneKind) -> Value {
     schema
 }
 
+/// MC and DJ personas talk: their `_comment` is in character and they may
+/// add a spoken `mc_line`.
+fn speaks(state: &AppState) -> bool {
+    matches!(
+        state.llm.conversation_mode,
+        ConversationMode::Mc | ConversationMode::Dj
+    )
+}
+
+/// Schema of the `settings` object: the agent actions a Settings lane may
+/// request.  Spawn / dismiss need agent autonomy; style needs the lock off.
+fn actions_schema(state: &AppState) -> Value {
+    let hint = |target: &str| {
+        json!({
+            "type": "object", "additionalProperties": false, "required": [target, "hint"],
+            "properties": { target: {"type":"string"}, "hint": {"type":"string","maxLength":160} }
+        })
+    };
+    let mut props = json!({
+        "persona": {"type":"string","maxLength":24},
+        "conversation_mode": {"type":"string","enum":["off","producer","dj","mc"]},
+        "jam_bars": {"type":"number","minimum":0,"maximum":64},
+        "send_hint": hint("to"),
+        "broadcast_hint": hint("scope"),
+    });
+    if state.llm.agent_autonomy {
+        props["spawn_agent"] = json!({
+            "type": "object", "additionalProperties": false, "required": ["persona"],
+            "properties": {
+                "persona": {"type":"string","maxLength":24},
+                "scope": {"type":"array","items":{"type":"string"}},
+                "mode": {"type":"string","enum":["producer","dj","mc"]},
+                "tts": {"type":"boolean"}
+            }
+        });
+        props["dismiss"] = json!({"type":"boolean"});
+    }
+    if !state.llm.style_lock {
+        props["style"] = json!({"type":"string"});
+    }
+    json!({"type":"object","additionalProperties":false,"properties":props})
+}
+
+/// Persona, user instructions and (settings lane only) the action menu.
+fn persona_context(state: &AppState, lane: LaneKind) -> String {
+    let mut out = String::new();
+    let instructions = state.llm.user_instructions.trim();
+    if !instructions.is_empty() {
+        out.push_str(&format!("USER INSTRUCTIONS: {instructions}\n"));
+    }
+    match state.llm.conversation_mode {
+        ConversationMode::Dj => out.push_str(
+            "VOICE: write `_comment` as a hype DJ — punchy, first-person, party energy.\n",
+        ),
+        ConversationMode::Mc => out.push_str(
+            "VOICE: write `_comment` as a jungle/rave MC — short shout-outs with rave slang (SELECTOR, MASSIVE, REWIND, BIG UP).\n",
+        ),
+        _ => {}
+    }
+    if speaks(state) {
+        out.push_str("MC LINE: at big moments (drops, energy peaks) you may add `mc_line`, under 12 words; it is spoken aloud.\n");
+        let examples = state
+            .llm
+            .active_style
+            .as_deref()
+            .map(|id| crate::state::effective_mc_lines(state, id))
+            .unwrap_or_default();
+        if !examples.is_empty() {
+            let shown: Vec<&str> = examples.iter().take(4).map(String::as_str).collect();
+            out.push_str(&format!(
+                "Example lines for this style (reference, do not copy verbatim): {}\n",
+                shown.join(" | ")
+            ));
+        }
+    }
+    if lane == LaneKind::Settings {
+        out.push_str("ACTIONS (only when the user explicitly asks): `settings.persona`, `settings.conversation_mode` (off|producer|dj|mc), `settings.jam_bars`, `settings.send_hint` {to: another agent's persona, hint}, `settings.broadcast_hint` {scope: e.g. \"bass\", hint}, top-level `save_project: true`.\n");
+        if state.llm.agent_autonomy {
+            out.push_str("`settings.spawn_agent` {persona, scope, mode, tts} invites another agent — announce it in `_comment`; `settings.dismiss: true` signs this agent off (the last agent cannot dismiss itself).\n");
+        }
+        out.push_str(if state.llm.style_lock {
+            "The style is user-fixed: never write `settings.style`.\n"
+        } else {
+            "`settings.style` may name a style id when the params clearly match a known style.\n"
+        });
+    }
+    out
+}
+
 /// Concrete note/rhythm context plus phrasing guidance. No forced quantisation:
 /// explicit chromatic styles and user requests retain their musical freedom.
 pub fn composition_context(state: &AppState, lane: LaneKind) -> String {
     let mut out = String::from(
         "\nCOMPOSITION: The style brief and explicit user request override generic density, pitch-variety and rhythm examples. Silence is valid when requested or called for by the style; [] clears a rhythm. Otherwise develop the phrase across the whole playing loop, not only its first half. Repetition with a small ending variation is preferable to unrelated new material.\n",
     );
+    out.push_str(&persona_context(state, lane));
     out.push_str(&format!(
         "GRID: {} steps per beat, {} beats per bar. Scale example rhythms to this grid.\n",
         state.sequencer.step_division, state.sequencer.time_sig_num
