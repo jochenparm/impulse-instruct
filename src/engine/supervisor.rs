@@ -1,15 +1,21 @@
-//! The supervisor: one helper process per track instrument.
+//! The supervisor: one helper process per plugin, a track's instrument or
+//! an insert on a track, a bus or the master.
 //!
-//! It watches the project for instruments, starts a `km-host` for each and
-//! hands the engine a new [`MixPlan`] whenever the running chains change.
-//! It also looks after the helpers. One that dies, or whose chain stays
-//! late for [`STUCK`], is killed and its track goes silent until a reload.
-//! A plugin's state is captured after it has been quiet for [`QUIET`] and
-//! before its helper goes, and is kept per track and plugin, so a reload,
-//! or an undo that brings an instrument back, restores its sound.
+//! It watches the project for plugins, starts a `km-host` for each on its
+//! strip's chain (one block of shared memory per strip, a fixed stage per
+//! plugin) and hands the engine a new [`MixPlan`] whenever what runs, the
+//! faders, sends or delays change.  It also looks after the helpers.  One
+//! that dies, or whose chain stays late for [`STUCK`], is killed; its
+//! strip's chain is rebuilt for the others, so only that plugin is missing
+//! (a track without its instrument is silent) until a reload.  A plugin's
+//! state is captured after it has been quiet for [`QUIET`] and before its
+//! helper goes, and is kept per slot and plugin, so a reload, or an undo
+//! that brings a plugin back, restores its sound.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::AsFd;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -19,16 +25,18 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use km_ipc::client::HelperClient;
 use km_ipc::handover::now_ns;
-use km_ipc::shm::{Chain, MAX_FRAMES};
+use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
 use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
 use serde::Serialize;
 
 use super::params::{Gestures, Parameters};
 use super::registry::{Entry, Registry};
-use super::{MixPlan, PlanSender, Strip, StripStatus};
+use super::{
+    BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
+};
 use crate::command::Command;
 use crate::conductor::Handle;
-use crate::model::{Project, TrackId};
+use crate::model::{Insert, InsertId, Project, StripRef, TrackId};
 
 /// A chain late for this long has its helper killed.
 pub const STUCK: Duration = Duration::from_millis(500);
@@ -40,11 +48,19 @@ const TICK: Duration = Duration::from_millis(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest a helper that is about to go may take to hand over its state.
 const LAST_STATE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a removed chain's helper outlives it, so the engine has taken
+/// How long a removed plugin's helper outlives it, so the engine has taken
 /// the plan without it before the helper stops answering.
 const GRACE: Duration = Duration::from_millis(200);
-/// States of removed instruments kept for an undo, at most.
+/// States of removed plugins kept for an undo, at most.
 const SHELF: usize = 32;
+
+/// One plugin the supervisor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotKey {
+    Instrument { track: TrackId },
+    Insert { insert: InsertId },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,51 +73,155 @@ pub enum SlotState {
     Failed,
 }
 
-/// What the UI and the API see of one track's instrument.
+/// What the UI and the API see of one plugin.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StripInfo {
-    pub track: TrackId,
+    pub slot: SlotKey,
+    pub strip: StripRef,
     pub plugin: String,
     pub name: String,
     pub state: SlotState,
     /// Why it crashed or failed.
     pub message: Option<String>,
-    /// The chain is missing its deadlines right now.
+    /// Its chain is missing its deadlines right now.
     pub late: bool,
     pub editor: bool,
     /// The helper's audio thread got real-time priority.
     pub realtime: bool,
     pub pid: Option<u32>,
+    /// Frames the plugin delays its sound by.
+    pub latency: u32,
 }
 
-/// A chain the engine may mix.
-pub struct Running {
-    pub track: TrackId,
-    pub chain: Arc<Chain>,
-    pub stages: usize,
-    pub status: Arc<StripStatus>,
+/// A running plugin of a chain, for [`mix_plan`].
+pub struct RunningStage {
+    /// `None` for the instrument.
+    pub insert: Option<InsertId>,
+    pub slot: usize,
+    pub latency: u32,
     pub parameters: Arc<Parameters>,
 }
 
-/// The strips the engine mixes: each running chain whose track is still in
-/// `project`, in track order with the current stereo mix.
-pub fn mix_plan(project: &Project, running: &[Running]) -> Vec<Strip> {
+/// A strip's chain and the plugins running on it.
+pub struct Running {
+    pub strip: StripRef,
+    pub chain: Arc<Chain>,
+    pub status: Arc<StripStatus>,
+    pub stages: Vec<RunningStage>,
+}
+
+/// The chain of `strip` with the running plugins `inserts` names (after
+/// its instrument, if `instrument`), and the frames it delays by.
+fn chain_plan(
+    running: &[Running],
+    strip: StripRef,
+    instrument: bool,
+    inserts: &[Insert],
+) -> Option<(ChainPlan, usize)> {
+    let r = running.iter().find(|r| r.strip == strip)?;
+    let stage = |s: &RunningStage| Stage {
+        slot: s.slot,
+        parameters: s.parameters.clone(),
+        insert: s.insert,
+    };
+    let mut stages = Vec::new();
+    let mut latency = 0;
+    if instrument {
+        let s = r.stages.iter().find(|s| s.insert.is_none())?;
+        stages.push(stage(s));
+        latency += s.latency as usize;
+    }
+    for insert in inserts.iter().filter(|i| !i.bypass) {
+        if let Some(s) = r.stages.iter().find(|s| s.insert == Some(insert.id)) {
+            stages.push(stage(s));
+            latency += s.latency as usize;
+        }
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    let plan = ChainPlan {
+        chain: r.chain.clone(),
+        stages,
+        status: r.status.clone(),
+    };
+    Some((plan, latency))
+}
+
+/// What the engine mixes: every track whose instrument runs, in the
+/// project's order, through its running inserts and fader into its sends
+/// and the master; every bus through its running inserts and fader; the
+/// master's running inserts and gain.  Delay lines hold each track back to
+/// the latest track and each bus to the latest bus, and the tracks' path
+/// to the master by the buses' latency as well, so every path arrives at
+/// once.
+pub fn mix_plan(project: &Project, running: &[Running]) -> MixPlan {
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
-    project
+    let tracks: Vec<_> = project
         .tracks
         .iter()
-        .filter_map(|track| {
-            let r = running.iter().find(|r| r.track == track.id)?;
-            Some(Strip {
-                track: r.track,
-                chain: r.chain.clone(),
-                stages: r.stages,
-                gains: track.mix.channel_gains(any_solo),
-                status: r.status.clone(),
-                parameters: r.parameters.clone(),
-            })
+        .filter(|t| t.instrument.is_some())
+        .filter_map(|t| {
+            let strip = StripRef::Track { track: t.id };
+            let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
+            Some((t, chain, latency))
         })
-        .collect()
+        .collect();
+    let buses: Vec<_> = project
+        .buses
+        .iter()
+        .map(|b| {
+            let chain = chain_plan(running, StripRef::Bus { bus: b.id }, false, &b.inserts);
+            let latency = chain.as_ref().map_or(0, |c| c.1);
+            (b, chain.map(|c| c.0), latency)
+        })
+        .collect();
+    let track_latency = tracks.iter().map(|t| t.2).max().unwrap_or(0);
+    let bus_latency = buses.iter().map(|b| b.2).max().unwrap_or(0);
+    let master = chain_plan(running, StripRef::Master, false, &project.master.inserts);
+    let latency = track_latency + bus_latency + master.as_ref().map_or(0, |m| m.1);
+    let strips = tracks
+        .into_iter()
+        .map(|(t, chain, own)| {
+            let sends = t
+                .sends
+                .iter()
+                .filter_map(|s| {
+                    let at = project.buses.iter().position(|b| b.id == s.bus)?;
+                    Some((at, s.level))
+                })
+                .collect();
+            let near = track_latency - own;
+            Strip {
+                track: t.id,
+                chain,
+                gains: t.mix.channel_gains(any_solo),
+                sends,
+                delay: Delay::new(near, near + bus_latency),
+            }
+        })
+        .collect();
+    let buses = buses
+        .into_iter()
+        .map(|(b, chain, own)| {
+            let late = bus_latency - own;
+            BusStrip::new(
+                b.id,
+                chain,
+                b.mix.channel_gains(false),
+                Delay::new(late, late),
+            )
+        })
+        .collect();
+    MixPlan {
+        strips,
+        buses,
+        master: MasterStrip {
+            chain: master.map(|m| m.0),
+            gain: project.master.gain,
+        },
+        latency,
+    }
 }
 
 /// What the supervisor needs to start helpers.
@@ -113,11 +233,11 @@ pub struct Config {
 }
 
 enum Ask {
-    Editor(TrackId, bool, Sender<Result<(), String>>),
-    Reload(TrackId, Sender<Result<(), String>>),
-    Params(TrackId, Sender<Result<Vec<ParamInfo>, String>>),
-    State(TrackId, Sender<Result<Vec<u8>, String>>),
-    SetState(TrackId, Vec<u8>, Sender<Result<(), String>>),
+    Editor(SlotKey, bool, Sender<Result<(), String>>),
+    Reload(SlotKey, Sender<Result<(), String>>),
+    Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
+    State(SlotKey, Sender<Result<Vec<u8>, String>>),
+    SetState(SlotKey, Vec<u8>, Sender<Result<(), String>>),
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -129,7 +249,7 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Every track instrument, in track order.
+    /// Every plugin: instruments and inserts, by strip.
     pub fn status(&self) -> Arc<Vec<StripInfo>> {
         self.status
             .read()
@@ -137,29 +257,54 @@ impl Supervisor {
             .clone()
     }
 
-    /// Open or close the plugin's own window.
+    /// Open or close a plugin's own window.
+    pub fn slot_editor(&self, slot: SlotKey, open: bool) -> Result<(), String> {
+        self.ask(|reply| Ask::Editor(slot, open, reply))
+    }
+
+    /// Restart a crashed or failed plugin with its last state.
+    pub fn slot_reload(&self, slot: SlotKey) -> Result<(), String> {
+        self.ask(|reply| Ask::Reload(slot, reply))
+    }
+
+    /// A plugin's parameters and their values.
+    pub fn slot_params(&self, slot: SlotKey) -> Result<Vec<ParamInfo>, String> {
+        self.ask(|reply| Ask::Params(slot, reply))
+    }
+
+    /// A plugin's state as it saves it.
+    pub fn slot_state(&self, slot: SlotKey) -> Result<Vec<u8>, String> {
+        self.ask(|reply| Ask::State(slot, reply))
+    }
+
+    /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
+    pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
+        self.ask(|reply| Ask::SetState(slot, state, reply))
+    }
+
+    /// Open or close the instrument's own window.
     pub fn editor(&self, track: TrackId, open: bool) -> Result<(), String> {
-        self.ask(|reply| Ask::Editor(track, open, reply))
+        self.slot_editor(SlotKey::Instrument { track }, open)
     }
 
     /// Restart a crashed or failed instrument with its last state.
     pub fn reload(&self, track: TrackId) -> Result<(), String> {
-        self.ask(|reply| Ask::Reload(track, reply))
+        self.slot_reload(SlotKey::Instrument { track })
     }
 
     /// The instrument's parameters and their values.
     pub fn params(&self, track: TrackId) -> Result<Vec<ParamInfo>, String> {
-        self.ask(|reply| Ask::Params(track, reply))
+        self.slot_params(SlotKey::Instrument { track })
     }
 
     /// The instrument's state as the plugin saves it.
     pub fn state(&self, track: TrackId) -> Result<Vec<u8>, String> {
-        self.ask(|reply| Ask::State(track, reply))
+        self.slot_state(SlotKey::Instrument { track })
     }
 
     /// Load a state from [`state`](Self::state) into the instrument.
     pub fn set_state(&self, track: TrackId, state: Vec<u8>) -> Result<(), String> {
-        self.ask(|reply| Ask::SetState(track, state, reply))
+        self.slot_set_state(SlotKey::Instrument { track }, state)
     }
 
     fn ask<T>(&self, ask: impl FnOnce(Sender<Result<T, String>>) -> Ask) -> Result<T, String> {
@@ -188,9 +333,10 @@ pub fn spawn(
         registry,
         plans,
         slots: BTreeMap::new(),
+        chains: BTreeMap::new(),
         leaving: Vec::new(),
         shelf: VecDeque::new(),
-        sent: Vec::new(),
+        sent: None,
         status: status.clone(),
     };
     let thread = std::thread::Builder::new()
@@ -200,15 +346,34 @@ pub fn spawn(
     (Supervisor { asks, status }, thread)
 }
 
+/// A strip's block of shared memory, which every plugin on it maps.
+struct StripChain {
+    chain: Arc<Chain>,
+    fd: OwnedFd,
+    status: Arc<StripStatus>,
+}
+
+impl StripChain {
+    fn create() -> Result<StripChain, String> {
+        let (chain, fd) = Chain::create().map_err(|e| format!("cannot create a chain: {e}"))?;
+        Ok(StripChain {
+            chain: Arc::new(chain),
+            fd,
+            status: Arc::default(),
+        })
+    }
+}
+
 struct Slot {
+    strip: StripRef,
     plugin: String,
     name: String,
     state: SlotState,
     message: Option<String>,
     helper: Option<HelperClient>,
-    /// Set while the instrument runs.
-    chain: Option<Arc<Chain>>,
-    status: Arc<StripStatus>,
+    /// Its place in the strip's chain while it runs.
+    stage: Option<usize>,
+    latency: u32,
     editor: bool,
     realtime: bool,
     /// The plugin's last captured state.
@@ -221,15 +386,16 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(plugin: &str, name: &str) -> Slot {
+    fn new(strip: StripRef, plugin: &str, name: &str) -> Slot {
         Slot {
+            strip,
             plugin: plugin.into(),
             name: name.into(),
             state: SlotState::Loading,
             message: None,
             helper: None,
-            chain: None,
-            status: Arc::default(),
+            stage: None,
+            latency: 0,
             editor: false,
             realtime: false,
             saved: None,
@@ -240,13 +406,13 @@ impl Slot {
         }
     }
 
-    /// Stop the helper; the track goes silent.
+    /// Stop the helper; the plugin leaves its chain.
     fn down(&mut self, state: SlotState, why: &str) {
         log::warn!("engine: {}: {why}", self.name);
         self.state = state;
         self.message = Some(why.into());
         self.helper = None;
-        self.chain = None;
+        self.stage = None;
         self.editor = false;
         self.gestures = Gestures::default();
     }
@@ -308,18 +474,48 @@ impl Slot {
     }
 }
 
+/// Every plugin the project names: by slot, its strip and plugin key.
+/// Inserts on a track without an instrument have nothing to process and do
+/// not run.
+fn wanted(project: &Project) -> BTreeMap<SlotKey, (StripRef, &str)> {
+    fn inserts<'p>(
+        wanted: &mut BTreeMap<SlotKey, (StripRef, &'p str)>,
+        strip: StripRef,
+        list: &'p [Insert],
+    ) {
+        for i in list {
+            wanted.insert(SlotKey::Insert { insert: i.id }, (strip, i.plugin.as_str()));
+        }
+    }
+    let mut wanted = BTreeMap::new();
+    for t in &project.tracks {
+        if let Some(instrument) = &t.instrument {
+            let strip = StripRef::Track { track: t.id };
+            let plugin = instrument.plugin.as_str();
+            wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin));
+            inserts(&mut wanted, strip, &t.inserts);
+        }
+    }
+    for b in &project.buses {
+        inserts(&mut wanted, StripRef::Bus { bus: b.id }, &b.inserts);
+    }
+    inserts(&mut wanted, StripRef::Master, &project.master.inserts);
+    wanted
+}
+
 struct State {
     config: Config,
     conductor: Handle,
     registry: Registry,
     plans: PlanSender,
-    slots: BTreeMap<TrackId, Slot>,
-    /// Helpers of removed instruments, until [`GRACE`] has passed.
+    slots: BTreeMap<SlotKey, Slot>,
+    chains: BTreeMap<StripRef, StripChain>,
+    /// Helpers of removed plugins, until [`GRACE`] has passed.
     leaving: Vec<(Instant, HelperClient)>,
-    /// States of removed instruments, oldest first.
-    shelf: VecDeque<(TrackId, String, Vec<u8>)>,
-    /// The chains of the last plan the engine was sent.
-    sent: Vec<(TrackId, usize, [f32; 2], usize)>,
+    /// States of removed plugins, oldest first.
+    shelf: VecDeque<(SlotKey, String, Vec<u8>)>,
+    /// What the last plan the engine took was made of.
+    sent: Option<u64>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
 }
 
@@ -342,32 +538,27 @@ impl State {
         }
     }
 
-    /// Start and stop helpers until each track has the instrument the
-    /// project names.
+    /// Start and stop helpers until the project's plugins run.
     fn reconcile(&mut self, project: &Project) {
-        let wanted: BTreeMap<TrackId, &str> = project
-            .tracks
-            .iter()
-            .filter_map(|t| Some((t.id, t.instrument.as_ref()?.plugin.as_str())))
-            .collect();
-        let gone: Vec<TrackId> = self
+        let wanted = wanted(project);
+        let gone: Vec<SlotKey> = self
             .slots
             .iter()
-            .filter(|(track, slot)| wanted.get(track) != Some(&slot.plugin.as_str()))
-            .map(|(track, _)| *track)
+            .filter(|(key, slot)| wanted.get(key) != Some(&(slot.strip, slot.plugin.as_str())))
+            .map(|(key, _)| *key)
             .collect();
-        for track in gone {
-            self.remove(track);
+        for key in gone {
+            self.remove(key);
         }
-        for (track, plugin) in wanted {
-            if !self.slots.contains_key(&track) {
-                self.start(track, plugin);
+        for (key, (strip, plugin)) in wanted {
+            if !self.slots.contains_key(&key) {
+                self.start(key, strip, plugin);
             }
         }
     }
 
-    fn remove(&mut self, track: TrackId) {
-        let Some(mut slot) = self.slots.remove(&track) else {
+    fn remove(&mut self, key: SlotKey) {
+        let Some(mut slot) = self.slots.remove(&key) else {
             return;
         };
         if slot.state == SlotState::Running
@@ -379,7 +570,7 @@ impl State {
             }
         }
         if let Some(state) = slot.saved.take() {
-            self.shelf.push_back((track, slot.plugin.clone(), state));
+            self.shelf.push_back((key, slot.plugin.clone(), state));
             if self.shelf.len() > SHELF {
                 self.shelf.pop_front();
             }
@@ -387,40 +578,78 @@ impl State {
         if let Some(helper) = slot.helper.take() {
             self.leaving.push((Instant::now(), helper));
         }
-        log::info!("engine: removed {} from track {}", slot.name, track.0);
+        if !self.slots.values().any(|s| s.strip == slot.strip) {
+            self.chains.remove(&slot.strip);
+        }
+        log::info!("engine: removed {}", slot.name);
     }
 
-    fn start(&mut self, track: TrackId, plugin: &str) {
+    fn start(&mut self, key: SlotKey, strip: StripRef, plugin: &str) {
         let entry = self.registry.get(plugin);
         let name = entry.as_ref().map_or(plugin, |e| e.desc.name.as_str());
-        let mut slot = Slot::new(plugin, name);
+        let mut slot = Slot::new(strip, plugin, name);
         let shelved = self
             .shelf
             .iter()
-            .rposition(|(t, p, _)| *t == track && p == plugin);
+            .rposition(|(k, p, _)| *k == key && p == plugin);
         slot.saved = shelved
             .and_then(|i| self.shelf.remove(i))
             .map(|(_, _, state)| state);
-        self.slots.insert(track, slot);
+        self.slots.insert(key, slot);
         self.publish();
-        self.launch(track);
+        self.launch(key);
     }
 
-    /// Start the slot's helper, with its saved state if it has one.
-    fn launch(&mut self, track: TrackId) {
-        let Some(slot) = self.slots.get_mut(&track) else {
+    /// A stage of `strip`'s chain no running plugin holds; an instrument's
+    /// is always the first.
+    fn free_stage(&self, key: SlotKey, strip: StripRef) -> Option<usize> {
+        let used: BTreeSet<usize> = self
+            .slots
+            .values()
+            .filter(|s| s.strip == strip)
+            .filter_map(|s| s.stage)
+            .collect();
+        match (key, strip) {
+            (SlotKey::Instrument { .. }, _) => Some(0).filter(|s| !used.contains(s)),
+            (_, StripRef::Track { .. }) => (1..MAX_STAGES).find(|s| !used.contains(s)),
+            _ => (0..MAX_STAGES).find(|s| !used.contains(s)),
+        }
+    }
+
+    /// Start the slot's helper on its strip's chain, with its saved state
+    /// if it has one.
+    fn launch(&mut self, key: SlotKey) {
+        let Some(strip) = self.slots.get(&key).map(|s| s.strip) else {
             return;
         };
+        if let std::collections::btree_map::Entry::Vacant(vacant) = self.chains.entry(strip) {
+            match StripChain::create() {
+                Ok(chain) => {
+                    vacant.insert(chain);
+                }
+                Err(why) => {
+                    let slot = self.slots.get_mut(&key).expect("checked above");
+                    slot.down(SlotState::Failed, &why);
+                    return;
+                }
+            }
+        }
+        let stage = self.free_stage(key, strip);
+        let slot = self.slots.get_mut(&key).expect("checked above");
+        let Some(stage) = stage else {
+            slot.down(SlotState::Failed, "its chain has no room");
+            return;
+        };
+        let fd = self.chains[&strip].fd.as_fd();
         let result = match self.registry.get(&slot.plugin) {
-            Some(entry) => start_helper(&self.config, &entry, slot.saved.as_deref()),
+            Some(entry) => start_helper(&self.config, &entry, slot.saved.as_deref(), stage, fd),
             None => Err(format!("no plugin {} on this machine", slot.plugin)),
         };
         match result {
-            Ok((helper, chain, realtime)) => {
+            Ok((helper, realtime, latency)) => {
                 log::info!(
-                    "engine: {} runs for track {}{}",
+                    "engine: {} runs{}",
                     slot.name,
-                    track.0,
                     if realtime {
                         ""
                     } else {
@@ -430,8 +659,8 @@ impl State {
                 slot.state = SlotState::Running;
                 slot.message = None;
                 slot.helper = Some(helper);
-                slot.chain = Some(Arc::new(chain));
-                slot.status = Arc::default();
+                slot.stage = Some(stage);
+                slot.latency = latency;
                 slot.realtime = realtime;
                 slot.applied.clear();
                 slot.refresh_parameters();
@@ -440,10 +669,85 @@ impl State {
         }
     }
 
+    /// Give `strip` a fresh chain and move its running plugins onto it:
+    /// one that crashed in the middle of a block leaves the old one stuck.
+    fn rebuild(&mut self, strip: StripRef) {
+        let chain = match StripChain::create() {
+            Ok(chain) => chain,
+            Err(why) => {
+                log::error!("engine: {why}");
+                return;
+            }
+        };
+        let (rate, cpu) = (self.config.sample_rate, self.config.cpu);
+        for slot in self.slots.values_mut().filter(|s| s.strip == strip) {
+            let (Some(stage), Some(helper)) = (slot.stage, slot.helper.as_mut()) else {
+                continue;
+            };
+            let fd = chain.fd.as_fd();
+            match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
+                Ok(Reply::Activated {
+                    latency, realtime, ..
+                }) => {
+                    slot.latency = latency;
+                    slot.realtime = realtime;
+                }
+                _ => slot.down(SlotState::Crashed, "could not restart with its chain"),
+            }
+        }
+        if self.slots.values().any(|s| s.strip == strip) {
+            self.chains.insert(strip, chain);
+        } else {
+            self.chains.remove(&strip);
+        }
+    }
+
     /// Notice helpers that died or hang, take their notices and capture
     /// states that settled.
     fn watch(&mut self) {
-        for (&track, slot) in &mut self.slots {
+        let mut broken = BTreeSet::new();
+        for (strip, chain) in &self.chains {
+            let late_since = chain.status.late_since.load(Ordering::Relaxed);
+            if late_since == 0 || now_ns().saturating_sub(late_since) <= STUCK.as_nanos() as u64 {
+                continue;
+            }
+            // The plugin that took the block and has not passed it on, or
+            // failing that the slowest one.
+            let started = chain.status.started.load(Ordering::Relaxed);
+            let words = |slot: &Slot| slot.stage.map(|s| &chain.chain.stages[s]);
+            let on_strip = || {
+                self.slots
+                    .iter()
+                    .filter(|(_, s)| s.strip == *strip && s.state == SlotState::Running)
+            };
+            let stuck = on_strip()
+                .find(|(_, s)| {
+                    words(s).is_some_and(|w| {
+                        w.go.load(Ordering::Acquire) == started
+                            && w.done.load(Ordering::Acquire) != started
+                    })
+                })
+                .or_else(|| {
+                    on_strip().max_by_key(|(_, s)| {
+                        words(s).map_or(0, |w| {
+                            let woken = w.woken_ns.load(Ordering::Relaxed);
+                            w.done_ns.load(Ordering::Relaxed).saturating_sub(woken)
+                        })
+                    })
+                })
+                .map(|(key, _)| *key);
+            if let Some(key) = stuck {
+                broken.insert((*strip, key));
+            }
+        }
+        let mut rebuild = BTreeSet::new();
+        for (strip, key) in broken {
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.down(SlotState::Crashed, "stopped responding and was stopped");
+            }
+            rebuild.insert(strip);
+        }
+        for (key, slot) in &mut self.slots {
             let Some(helper) = slot
                 .helper
                 .as_mut()
@@ -451,18 +755,10 @@ impl State {
             else {
                 continue;
             };
-            if helper.exited() {
-                slot.down(SlotState::Crashed, "crashed");
-                continue;
-            }
-            let late_since = slot.status.late_since.load(Ordering::Relaxed);
-            if late_since != 0 && now_ns().saturating_sub(late_since) > STUCK.as_nanos() as u64 {
-                slot.down(SlotState::Crashed, "stopped responding and was stopped");
-                continue;
-            }
             // A dead helper's socket can close before it can be reaped.
-            if helper.poll_notices().is_err() {
+            if helper.exited() || helper.poll_notices().is_err() {
                 slot.down(SlotState::Crashed, "crashed");
+                rebuild.insert(slot.strip);
                 continue;
             }
             let now = Instant::now();
@@ -488,26 +784,29 @@ impl State {
                             completed.push(done);
                         }
                     }
-                    Notice::LatencyChanged { .. } | Notice::EditorResized { .. } => {}
+                    Notice::LatencyChanged { samples } => slot.latency = samples,
+                    Notice::EditorResized { .. } => {}
                 }
             }
             slot.gestures.finish(now, closed, &mut completed);
             for (id, before, value) in completed {
-                if let Some(p) = slot.parameters.get(id)
-                    && (p.min..=p.max).contains(&value)
-                    && before != value
-                {
-                    self.conductor.user_edit(
-                        &format!("Set {}", p.name),
-                        Command::SetParam {
-                            track,
-                            plugin: slot.plugin.clone(),
-                            id,
-                            value,
-                        },
-                        Some(before),
-                    );
+                let Some(p) = slot.parameters.get(id) else {
+                    continue;
+                };
+                if !(p.min..=p.max).contains(&value) || before == value {
+                    continue;
                 }
+                let cmd = match *key {
+                    SlotKey::Instrument { track } => Command::SetParam {
+                        track,
+                        plugin: slot.plugin.clone(),
+                        id,
+                        value,
+                    },
+                    SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
+                };
+                self.conductor
+                    .user_edit(&format!("Set {}", p.name), cmd, Some(before));
             }
             if refresh {
                 slot.refresh_parameters();
@@ -519,52 +818,91 @@ impl State {
                 let _ = slot.capture();
             }
         }
+        for strip in rebuild {
+            self.rebuild(strip);
+        }
     }
 
-    /// Send the engine the running chains, if they changed.
+    /// The running plugins, by strip.
+    fn running(&self) -> Vec<Running> {
+        self.chains
+            .iter()
+            .map(|(strip, chain)| Running {
+                strip: *strip,
+                chain: chain.chain.clone(),
+                status: chain.status.clone(),
+                stages: self
+                    .slots
+                    .iter()
+                    .filter(|(_, s)| s.strip == *strip && s.state == SlotState::Running)
+                    .filter_map(|(key, s)| {
+                        Some(RunningStage {
+                            insert: match key {
+                                SlotKey::Instrument { .. } => None,
+                                SlotKey::Insert { insert } => Some(*insert),
+                            },
+                            slot: s.stage?,
+                            latency: s.latency,
+                            parameters: s.parameters.clone(),
+                        })
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Send the engine what it mixes, if that changed.
     fn send_plan(&mut self, project: &Project) {
         for t in &project.tracks {
             if let Some(instrument) = &t.instrument
-                && let Some(slot) = self.slots.get_mut(&t.id)
+                && let Some(slot) = self.slots.get_mut(&SlotKey::Instrument { track: t.id })
                 && slot.plugin == instrument.plugin
                 && slot.state == SlotState::Running
             {
                 slot.apply_parameters(&instrument.params);
             }
         }
-        let running: Vec<Running> = self
-            .slots
+        let inserts = project
+            .tracks
             .iter()
-            .filter_map(|(track, slot)| {
-                Some(Running {
-                    track: *track,
-                    chain: slot.chain.clone()?,
-                    stages: 1,
-                    status: slot.status.clone(),
-                    parameters: slot.parameters.clone(),
-                })
-            })
-            .collect();
-        let strips = mix_plan(project, &running);
-        let sent: Vec<_> = strips
-            .iter()
-            .map(|s| {
-                (
-                    s.track,
-                    Arc::as_ptr(&s.chain) as usize,
-                    s.gains,
-                    Arc::as_ptr(&s.parameters) as usize,
-                )
-            })
-            .collect();
-        // A full ring: the engine is not running; try again next time.
-        if sent != self.sent && self.plans.plans.slots() > 0 {
-            self.conductor
-                .shared()
-                .publish_controls(strips.iter().map(|s| (s.track, s.parameters.clone())));
-            if self.plans.plans.push(Box::new(MixPlan { strips })).is_ok() {
-                self.sent = sent;
+            .flat_map(|t| &t.inserts)
+            .chain(project.buses.iter().flat_map(|b| &b.inserts))
+            .chain(&project.master.inserts);
+        for insert in inserts {
+            if let Some(slot) = self.slots.get_mut(&SlotKey::Insert { insert: insert.id })
+                && slot.state == SlotState::Running
+            {
+                slot.apply_parameters(&insert.params);
             }
+        }
+        let running = self.running();
+        let made_of = plan_inputs(project, &running);
+        // A full ring: the engine is not running; try again next time.
+        if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
+            return;
+        }
+        let shared = self.conductor.shared();
+        let banks = |key: &SlotKey| {
+            self.slots
+                .get(key)
+                .filter(|s| s.state == SlotState::Running)
+                .map(|s| s.parameters.clone())
+        };
+        shared.publish_controls(self.slots.keys().filter_map(|key| match key {
+            SlotKey::Instrument { track } => Some((*track, banks(key)?)),
+            SlotKey::Insert { .. } => None,
+        }));
+        shared.publish_insert_controls(self.slots.keys().filter_map(|key| match key {
+            SlotKey::Insert { insert } => Some((*insert, banks(key)?)),
+            SlotKey::Instrument { .. } => None,
+        }));
+        if self
+            .plans
+            .plans
+            .push(Box::new(mix_plan(project, &running)))
+            .is_ok()
+        {
+            self.sent = Some(made_of);
         }
     }
 
@@ -572,16 +910,21 @@ impl State {
         let info: Vec<StripInfo> = self
             .slots
             .iter()
-            .map(|(track, slot)| StripInfo {
-                track: *track,
+            .map(|(key, slot)| StripInfo {
+                slot: *key,
+                strip: slot.strip,
                 plugin: slot.plugin.clone(),
                 name: slot.name.clone(),
                 state: slot.state,
                 message: slot.message.clone(),
-                late: slot.status.late_since.load(Ordering::Relaxed) != 0,
+                late: self
+                    .chains
+                    .get(&slot.strip)
+                    .is_some_and(|c| c.status.late_since.load(Ordering::Relaxed) != 0),
                 editor: slot.editor,
                 realtime: slot.realtime,
                 pid: slot.helper.as_ref().map(HelperClient::pid),
+                latency: slot.latency,
             })
             .collect();
         let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
@@ -591,12 +934,15 @@ impl State {
     }
 
     fn answer(&mut self, ask: Ask) {
-        let not_found = |track: TrackId| format!("track {} has no instrument", track.0);
+        let not_found = |key: SlotKey| match key {
+            SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
+            SlotKey::Insert { insert } => format!("{insert} is not running"),
+        };
         let send: Box<dyn FnOnce()> = match ask {
-            Ask::Editor(track, open, reply) => {
-                let title = self.title(track);
-                let result = match self.slots.get_mut(&track) {
-                    None => Err(not_found(track)),
+            Ask::Editor(key, open, reply) => {
+                let title = self.title(key);
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
                     Some(slot) if !open => slot
                         .request(Request::CloseEditor, &[])
                         .map(|_| slot.editor = false),
@@ -611,13 +957,13 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::Reload(track, reply) => {
-                let result = match self.slots.get(&track).map(|s| s.state) {
-                    None => Err(not_found(track)),
+            Ask::Reload(key, reply) => {
+                let result = match self.slots.get(&key).map(|s| s.state) {
+                    None => Err(not_found(key)),
                     Some(SlotState::Running | SlotState::Loading) => Ok(()),
                     Some(SlotState::Crashed | SlotState::Failed) => {
-                        self.launch(track);
-                        match &self.slots[&track] {
+                        self.launch(key);
+                        match &self.slots[&key] {
                             slot if slot.state == SlotState::Running => Ok(()),
                             slot => Err(slot.message.clone().unwrap_or_default()),
                         }
@@ -625,9 +971,9 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::Params(track, reply) => {
-                let result = match self.slots.get_mut(&track) {
-                    None => Err(not_found(track)),
+            Ask::Params(key, reply) => {
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
                     Some(slot) => match slot.request(Request::GetParams, &[]) {
                         Ok((Reply::Params { params }, _)) => Ok(params),
                         Ok((other, _)) => Err(format!("unexpected reply: {other:?}")),
@@ -636,9 +982,9 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::State(track, reply) => {
-                let result = match self.slots.get_mut(&track) {
-                    None => Err(not_found(track)),
+            Ask::State(key, reply) => {
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
                     Some(slot) if slot.state == SlotState::Running => slot.capture(),
                     Some(slot) => slot
                         .saved
@@ -647,9 +993,9 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::SetState(track, state, reply) => {
-                let result = match self.slots.get_mut(&track) {
-                    None => Err(not_found(track)),
+            Ask::SetState(key, state, reply) => {
+                let result = match self.slots.get_mut(&key) {
+                    None => Err(not_found(key)),
                     Some(slot) => slot.request(Request::SetState, &state).map(|_| {
                         slot.saved = Some(state);
                         slot.dirty_since = None;
@@ -667,28 +1013,71 @@ impl State {
         send();
     }
 
-    /// The plugin window's title: track and plugin.
-    fn title(&self, track: TrackId) -> String {
+    /// A plugin window's title: its strip and the plugin.
+    fn title(&self, key: SlotKey) -> String {
         let view = self.conductor.view();
-        let track_name = view
-            .session
-            .project
-            .tracks
-            .iter()
-            .find(|t| t.id == track)
-            .map_or_else(|| format!("Track {}", track.0), |t| t.name.clone());
-        let plugin = self.slots.get(&track).map_or("", |s| s.name.as_str());
-        format!("{track_name}: {plugin}")
+        let project = &view.session.project;
+        let plugin = self.slots.get(&key).map_or("", |s| s.name.as_str());
+        let strip = match self.slots.get(&key).map(|s| s.strip) {
+            Some(StripRef::Track { track }) => project
+                .track(track)
+                .map_or_else(|| format!("Track {}", track.0), |t| t.name.clone()),
+            Some(StripRef::Bus { bus }) => project
+                .bus(bus)
+                .map_or_else(|| format!("Bus {}", bus.0), |b| b.name.clone()),
+            Some(StripRef::Master) | None => "Master".to_string(),
+        };
+        format!("{strip}: {plugin}")
     }
 }
 
-/// Start a helper for `entry`, restore `state` if given, and activate it
-/// on a fresh chain.
+/// A fingerprint of everything [`mix_plan`] reads, so a plan is only built
+/// and sent when something in it would change.
+fn plan_inputs(project: &Project, running: &[Running]) -> u64 {
+    let mut h = DefaultHasher::new();
+    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
+    let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
+    let inserts = |list: &[Insert]| -> Vec<(InsertId, bool)> {
+        list.iter().map(|i| (i.id, i.bypass)).collect()
+    };
+    for t in &project.tracks {
+        let sends: Vec<_> = t.sends.iter().map(|s| (s.bus, s.level.to_bits())).collect();
+        (
+            t.id,
+            t.instrument.is_some(),
+            bits(t.mix.channel_gains(any_solo)),
+        )
+            .hash(&mut h);
+        (sends, inserts(&t.inserts)).hash(&mut h);
+    }
+    for b in &project.buses {
+        (b.id, bits(b.mix.channel_gains(false)), inserts(&b.inserts)).hash(&mut h);
+    }
+    (
+        project.master.gain.to_bits(),
+        inserts(&project.master.inserts),
+    )
+        .hash(&mut h);
+    for r in running {
+        (r.strip, Arc::as_ptr(&r.chain) as usize).hash(&mut h);
+        for s in &r.stages {
+            let parameters = Arc::as_ptr(&s.parameters) as usize;
+            (s.insert, s.slot, s.latency, parameters).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Start a helper for `entry`, restore `state` if given, and activate it as
+/// stage `stage` of the chain `fd` names.  The helper, whether it got
+/// real-time priority, and its latency.
 fn start_helper(
     config: &Config,
     entry: &Entry,
     state: Option<&[u8]>,
-) -> Result<(HelperClient, Chain, bool), String> {
+    stage: usize,
+    fd: BorrowedFd<'_>,
+) -> Result<(HelperClient, bool, u32), String> {
     let name = &entry.desc.name;
     let mut helper = HelperClient::spawn(&config.helper)
         .map_err(|e| format!("cannot start {}: {e}", config.helper.display()))?;
@@ -710,10 +1099,11 @@ fn start_helper(
     {
         log::warn!("engine: {name} did not take its last state: {e}");
     }
-    let (chain, fd) = Chain::create().map_err(|e| format!("cannot create a chain: {e}"))?;
-    let sample_rate = config.sample_rate;
-    match helper.activate(sample_rate, MAX_FRAMES as u32, 0, config.cpu, fd.as_fd()) {
-        Ok(Reply::Activated { realtime, .. }) => Ok((helper, chain, realtime)),
+    let (rate, cpu) = (config.sample_rate, config.cpu);
+    match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
+        Ok(Reply::Activated {
+            realtime, latency, ..
+        }) => Ok((helper, realtime, latency)),
         Ok(other) => Err(format!("unexpected reply to Activate: {other:?}")),
         Err(e) => Err(format!("{name} did not start: {e}")),
     }

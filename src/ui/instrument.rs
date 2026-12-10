@@ -8,7 +8,7 @@ use crate::api::EngineApi;
 use crate::command::Command;
 use crate::conductor::Handle;
 use crate::engine::params::Parameters;
-use crate::engine::supervisor::SlotState;
+use crate::engine::supervisor::{SlotKey, SlotState};
 use crate::model::{Instrument, LockTarget, Track, TrackId};
 
 struct Drag {
@@ -77,7 +77,7 @@ impl Panel {
         let status = supervisor.status();
         let Some(s) = status
             .iter()
-            .find(|s| s.track == track.id && s.plugin == slot.plugin)
+            .find(|s| s.slot == SlotKey::Instrument { track: track.id } && s.plugin == slot.plugin)
         else {
             ui.label("Loading…");
             return;
