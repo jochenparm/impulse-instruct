@@ -83,8 +83,8 @@ struct Inner {
     /// conductor on purpose.  None of them calls back into here.
     op: Mutex<()>,
     /// Serializes recovery writes and selection of the project they belong to.
-    /// Never held while asking the engine for plugin states.
-    recovery: Mutex<()>,
+    /// Counts supervisor checkpoints so captures at the same song revision can be ordered.
+    recovery: Mutex<u64>,
     busy: AtomicBool,
     state: Mutex<State>,
     /// The autosave is this instance's while it holds the lock file.
@@ -168,7 +168,7 @@ impl Handle {
                 home,
                 engine: OnceLock::new(),
                 op: Mutex::new(()),
-                recovery: Mutex::new(()),
+                recovery: Mutex::new(0),
                 busy: AtomicBool::new(false),
                 state: Mutex::new(State::new_project()),
                 lock,
@@ -266,7 +266,7 @@ impl Handle {
             (state.name.as_deref() == Some(name), state.file)
         };
         let path = self.path(name);
-        let (rev, content) = self.snapshot()?;
+        let (rev, content, _recovery) = self.snapshot_for_recovery()?;
         // Every instance writes the projects folder one save at a time, so
         // that the check below and the write go together.
         let _writers = self.writers()?;
@@ -287,7 +287,6 @@ impl Handle {
                 ErrorKind::AlreadyExists => format!("there is a project named \"{name}\" already"),
                 _ => format!("\"{name}\" was not saved: {e}"),
             })?;
-        let _recovery = self.recovery();
         {
             let mut state = self.state();
             state.name = Some(name.into());
@@ -377,13 +376,14 @@ impl Handle {
         if self.0.lock.is_none() {
             return;
         }
-        let _recovery = self.recovery();
+        let mut checkpoints = self.recovery();
         if session.project.rev < self.0.conductor.view().epoch() {
             return;
         }
         let content = Content::of(&session.project, &session.perf, states);
-        if let Err(why) = self.write_autosave(session.project.rev, content) {
-            log::warn!("projects: no autosave before a plugin starts: {why}");
+        match self.write_autosave(session.project.rev, content) {
+            Ok(_) => *checkpoints += 1,
+            Err(why) => log::warn!("projects: no autosave before a plugin starts: {why}"),
         }
     }
 
@@ -394,12 +394,11 @@ impl Handle {
             return Ok(false);
         }
         let _op = self.op()?;
-        let (rev, content) = self.snapshot()?;
-        let _recovery = self.recovery();
+        let (rev, content, _recovery) = self.snapshot_for_recovery()?;
         self.write_autosave(rev, content)
     }
 
-    fn recovery(&self) -> MutexGuard<'_, ()> {
+    fn recovery(&self) -> MutexGuard<'_, u64> {
         self.0.recovery.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -460,6 +459,25 @@ impl Handle {
         };
         state.judged = Some((project.rev, dirty));
         dirty
+    }
+
+    /// Keep a checkpoint from overtaking this capture on its way to disk. A plugin
+    /// can change state without a project edit, so repeat an unordered capture.
+    fn snapshot_for_recovery(&self) -> Result<(u64, Content, MutexGuard<'_, u64>), String> {
+        for _ in 0..ATTEMPTS {
+            let before = *self.recovery();
+            let (rev, content) = self.snapshot()?;
+            let checkpoints = self.recovery();
+            let same_revision = self
+                .state()
+                .autosaved
+                .as_ref()
+                .is_some_and(|last| last.rev == rev);
+            if *checkpoints == before || !same_revision {
+                return Ok((rev, content, checkpoints));
+            }
+        }
+        Err("plugin states kept changing during capture: save again".into())
     }
 
     /// The session and every plugin's state, of one revision.
