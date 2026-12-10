@@ -1,0 +1,333 @@
+//! Every backend against the in-repository test plugin: `km-test-plugin`
+//! is one library that is a CLAP plugin, a VST3 plugin and an LV2 plugin,
+//! so CI holds the three backends to the same tests.  LV2 needs the `lv2`
+//! feature (and liblilv):
+//!
+//! ```text
+//! cargo test -p km-host --features lv2 --test formats
+//! ```
+
+use std::f64::consts::TAU;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use km_ipc::client::HelperClient;
+use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
+use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, Transport};
+use km_ipc::wire::{Format, ParamInfo, PluginDesc, Reply, Request};
+
+const RATE: u32 = 48_000;
+
+/// The test plugin in one format.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plugin {
+    Clap,
+    Vst3,
+    #[cfg(feature = "lv2")]
+    Lv2,
+}
+
+const ALL: &[Plugin] = &[
+    Plugin::Clap,
+    Plugin::Vst3,
+    #[cfg(feature = "lv2")]
+    Plugin::Lv2,
+];
+
+/// The library cargo built for this run: a dev-dependency, so it lies
+/// beside the test executable.
+fn library() -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable path");
+    let library = exe.with_file_name("libkm_test_plugin.so");
+    assert!(library.exists(), "{} is missing", library.display());
+    library
+}
+
+/// The VST3 and LV2 bundles: folders around a copy of the library, made
+/// once per run.
+fn bundles() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("km-test-plugin");
+        let _ = std::fs::remove_dir_all(&dir);
+        let vst3 = dir.join("KM Test Sine.vst3/Contents/x86_64-linux");
+        std::fs::create_dir_all(&vst3).unwrap();
+        std::fs::copy(library(), vst3.join("KM Test Sine.so")).unwrap();
+        let lv2 = dir.join("km-test-sine.lv2");
+        std::fs::create_dir_all(&lv2).unwrap();
+        std::fs::copy(library(), lv2.join("libkm_test_plugin.so")).unwrap();
+        let ttl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../km-test-plugin/lv2");
+        for file in ["manifest.ttl", "km-test-sine.ttl"] {
+            std::fs::copy(ttl.join(file), lv2.join(file)).unwrap();
+        }
+        dir
+    })
+}
+
+impl Plugin {
+    fn format(self) -> Format {
+        match self {
+            Plugin::Clap => Format::Clap,
+            Plugin::Vst3 => Format::Vst3,
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => Format::Lv2,
+        }
+    }
+
+    fn path(self) -> PathBuf {
+        match self {
+            Plugin::Clap => library(),
+            Plugin::Vst3 => bundles().join("KM Test Sine.vst3"),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => bundles().join("km-test-sine.lv2"),
+        }
+    }
+
+    /// The id the plugin is known by.
+    fn id(self) -> &'static str {
+        match self {
+            Plugin::Clap => "kapellmeister.test.sine",
+            Plugin::Vst3 => "4B4D544553542053494E452056535433",
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => "urn:kapellmeister:test-sine",
+        }
+    }
+
+    /// The id of parameter `index` (0 gain, 1 octave).
+    fn param(self, index: u32) -> u32 {
+        match self {
+            Plugin::Clap | Plugin::Vst3 => index + 1,
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => index,
+        }
+    }
+
+    /// The velocity the plugin hears for `velocity`: LV2 gets MIDI's
+    /// seven bits.
+    fn heard(self, velocity: f64) -> f64 {
+        match self {
+            Plugin::Clap => velocity,
+            Plugin::Vst3 => f64::from(velocity as f32),
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => (velocity * 127.0).round() / 127.0,
+        }
+    }
+
+    fn load(self) -> (HelperClient, PluginDesc) {
+        let mut helper =
+            HelperClient::spawn(Path::new(env!("CARGO_BIN_EXE_km-host"))).expect("helper starts");
+        let request = Request::Load {
+            format: self.format(),
+            path: self.path(),
+            plugin_id: String::new(),
+        };
+        match helper.request(request, &[]) {
+            Ok((Reply::Loaded(desc), _)) => (helper, desc),
+            other => panic!("{self:?}: unexpected reply to Load: {other:?}"),
+        }
+    }
+}
+
+fn params(helper: &mut HelperClient) -> Vec<ParamInfo> {
+    match helper.request(Request::GetParams, &[]).unwrap().0 {
+        Reply::Params { params } => params,
+        other => panic!("unexpected reply to GetParams: {other:?}"),
+    }
+}
+
+fn event(offset: u32, kind: u16, key_or_id: u32, value: f64) -> Event {
+    Event {
+        offset,
+        kind,
+        key: key_or_id as u8,
+        id: key_or_id,
+        value,
+        ..Event::default()
+    }
+}
+
+/// A helper whose plugin is the only stage of a chain.
+struct Session {
+    plugin: Plugin,
+    helper: HelperClient,
+    chain: Chain,
+    _chain_fd: OwnedFd,
+    frames: usize,
+    cycle: u32,
+}
+
+impl Session {
+    fn start(plugin: Plugin, frames: usize) -> Session {
+        let (mut helper, _) = plugin.load();
+        let (chain, chain_fd) = Chain::create().unwrap();
+        let reply = helper.activate(RATE, frames as u32, 0, None, chain_fd.as_fd());
+        assert!(
+            matches!(reply, Ok(Reply::Activated { .. })),
+            "{plugin:?}: {reply:?}"
+        );
+        Session {
+            plugin,
+            helper,
+            chain,
+            _chain_fd: chain_fd,
+            frames,
+            cycle: 0,
+        }
+    }
+
+    /// Run one cycle with `events` and return the stereo output.
+    fn run(&mut self, events: &[Event]) -> [Vec<f32>; 2] {
+        self.cycle += 1;
+        let transport = Transport {
+            frames: self.frames as u32,
+            ..Transport::default()
+        };
+        // SAFETY: the chain is idle: every cycle is waited for below.
+        unsafe {
+            write_transport(&self.chain, transport);
+            write_events(&self.chain, 0, events);
+        }
+        start_cycle(&self.chain, self.cycle, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let done = finish_cycle(&self.chain, self.cycle, Duration::ZERO, Some(deadline));
+        assert!(done, "{:?}: cycle {} timed out", self.plugin, self.cycle);
+        // SAFETY: idle again.  Stage 0 reads buffer 0 and writes buffer 1.
+        let [left, right] = unsafe { &*self.chain.buffer_ptr(1) };
+        [left[..self.frames].to_vec(), right[..self.frames].to_vec()]
+    }
+
+    /// Run `blocks` cycles without events and return the left channel.
+    fn run_on(&mut self, blocks: usize) -> Vec<f32> {
+        (0..blocks)
+            .flat_map(|_| {
+                let [left, right] = self.run(&[]);
+                assert_eq!(left, right, "{:?}", self.plugin);
+                left
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn load_reports_the_descriptor() {
+    for &plugin in ALL {
+        let (_helper, desc) = plugin.load();
+        assert_eq!(desc.id, plugin.id(), "{plugin:?}");
+        assert_eq!(desc.name, "KM Test Sine", "{plugin:?}");
+        assert!(desc.is_instrument, "{plugin:?}");
+        assert!(!desc.has_editor, "{plugin:?}");
+    }
+}
+
+#[test]
+fn parameters_are_listed_in_plain_units() {
+    for &plugin in ALL {
+        let (mut helper, _) = plugin.load();
+        let gain = ParamInfo {
+            id: plugin.param(0),
+            name: "gain".into(),
+            max: 1.0,
+            default: 0.5,
+            value: 0.5,
+            automatable: true,
+            ..ParamInfo::default()
+        };
+        let octave = ParamInfo {
+            id: plugin.param(1),
+            name: "octave".into(),
+            min: -2.0,
+            max: 2.0,
+            steps: 4,
+            automatable: true,
+            ..ParamInfo::default()
+        };
+        assert_eq!(params(&mut helper), [gain, octave], "{plugin:?}");
+    }
+}
+
+#[test]
+fn a_note_starts_and_stops_on_its_frame() {
+    for &plugin in ALL {
+        for frames in [128, 64, 256] {
+            let at = format!("{plugin:?}, {frames} frames");
+            let mut s = Session::start(plugin, frames);
+            let [left, right] = s.run(&[event(37, EV_NOTE_ON, 69, 0.8)]);
+            assert_eq!(left, right, "{at}");
+            assert!(left[..37].iter().all(|&v| v == 0.0), "{at}");
+            // Gain 0.5 times the velocity times cos(0).
+            let amplitude = 0.5 * plugin.heard(0.8);
+            assert_eq!(left[37], amplitude as f32, "{at}");
+
+            // A second of A4, sample by sample.
+            let mut tone = left[37..].to_vec();
+            tone.extend(s.run_on(RATE as usize / frames));
+            let [last, _] = s.run(&[event(10, EV_NOTE_OFF, 69, 0.0)]);
+            tone.extend(&last[..10]);
+            for (n, &sample) in tone.iter().enumerate() {
+                let expected = amplitude * (TAU * 440.0 * n as f64 / f64::from(RATE)).cos();
+                assert!(
+                    (f64::from(sample) - expected).abs() < 1e-5,
+                    "{at}, sample {n}: {sample} is not {expected}"
+                );
+            }
+            assert!(last[10..].iter().all(|&v| v == 0.0), "{at}");
+            assert!(s.run_on(1).iter().all(|&v| v == 0.0), "{at}");
+        }
+    }
+}
+
+#[test]
+fn a_gain_change_applies_at_its_offset() {
+    for &plugin in ALL {
+        let note = event(0, EV_NOTE_ON, 69, 1.0);
+        let gain = event(64, EV_PARAM, plugin.param(0), 0.25);
+        let [plain, _] = Session::start(plugin, 128).run(&[note]);
+        let [halved, _] = Session::start(plugin, 128).run(&[note, gain]);
+        assert!(plain[63] != 0.0 && plain[64] != 0.0, "{plugin:?}");
+        assert_eq!(halved[..64], plain[..64], "{plugin:?}");
+        // Gain 0.5 -> 0.25: halving is exact in floating point.
+        let expected: Vec<f32> = plain[64..].iter().map(|v| v * 0.5).collect();
+        assert_eq!(halved[64..], expected, "{plugin:?}");
+    }
+}
+
+#[test]
+fn state_round_trips_into_a_second_helper() {
+    for &plugin in ALL {
+        let mut s = Session::start(plugin, 128);
+        s.run(&[
+            event(0, EV_PARAM, plugin.param(0), 0.75),
+            event(5, EV_PARAM, plugin.param(1), -1.0),
+        ]);
+        let saved = s.helper.request(Request::GetState, &[]).unwrap().1;
+        if plugin == Plugin::Clap {
+            let bytes = [0.75f64.to_le_bytes(), (-1.0f64).to_le_bytes()].concat();
+            assert_eq!(saved, bytes);
+        }
+
+        let (mut second, _) = plugin.load();
+        assert!(
+            second.request(Request::SetState, b"not a state").is_err(),
+            "{plugin:?} took a state that is not one"
+        );
+        second.request(Request::SetState, &saved).unwrap();
+        let values: Vec<f64> = params(&mut second).iter().map(|p| p.value).collect();
+        assert_eq!(values, [0.75, -1.0], "{plugin:?}");
+    }
+}
+
+#[test]
+fn open_editor_without_a_gui_is_refused_not_fatal() {
+    for &plugin in ALL {
+        let (mut helper, _) = plugin.load();
+        let title = "no editor".into();
+        assert!(
+            helper.request(Request::OpenEditor { title }, &[]).is_err(),
+            "{plugin:?}"
+        );
+        assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
+        assert_eq!(params(&mut helper).len(), 2, "{plugin:?}");
+    }
+}
