@@ -491,7 +491,7 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         max: 10.0,
         ..ParamInfo::default()
     };
-    let bank = Arc::new(Parameters::new("clap:test".into(), vec![cutoff]));
+    let bank = Arc::new(Parameters::new("clap:test".into(), vec![cutoff.clone()]));
     shared.publish_controls([(TrackId(0), bank.clone())].into_iter());
     let seq = Seq::open(None, None, false).expect("ALSA sequencer");
     seq.set_client_name(c"km learn test").unwrap();
@@ -595,15 +595,43 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
     assert_eq!(binding.when.channels, Some(vec![1]));
     assert_eq!(binding.target, target);
 
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        turn(127);
-        if bank.current(7) == Some(10.0) {
-            break;
+    let ride = |value, bank: &Parameters, expected| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            turn(value);
+            if bank.current(7) == Some(expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "the knob did not ride {}",
+                bank.plugin
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(Instant::now() < until, "the knob rides nothing");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    };
+    ride(127, &bank, 10.0);
+
+    // Keep the binding and track ID but open a different instrument on that track.
+    let mut other = handle.view().session.clone();
+    let track = Arc::make_mut(&mut other.project.tracks[0]);
+    let replacement = "clap:replacement";
+    track.instrument.as_mut().unwrap().plugin = replacement.into();
+    handle
+        .open(other, Vec::new(), Author::Api, "Open C")
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let next = Arc::new(Parameters::new(
+        replacement.into(),
+        vec![ParamInfo {
+            value: 5.0,
+            ..cutoff
+        }],
+    ));
+    shared.publish_controls([(TrackId(0), next.clone())].into_iter());
+    assert_eq!(next.current(7), Some(5.0));
+    ride(0, &next, 0.0);
+    assert_eq!(bank.current(7), Some(10.0));
 }
 
 #[test]
