@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use audio_thread_priority::promote_current_thread_to_real_time;
 use km_ipc::handover::{finish_cycle, now_ns, start_cycle, write_events, write_transport};
 use km_ipc::shm::{EV_NOTE_ON, Event, TRANSPORT_PLAYING, Transport};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use crate::Options;
@@ -126,6 +127,16 @@ fn measure(options: &Options, frames: u32) -> Result<(), String> {
     // The driver stands in for the app's audio callback, which has
     // real-time priority from the audio server.
     let _priority = promote_current_thread_to_real_time(frames, SAMPLE_RATE);
+    // The priority crate allows one buffer period of real-time CPU time
+    // without a blocking call; sorting the samples at the end takes longer.
+    let limit = getrlimit(Resource::Rttime);
+    let _ = setrlimit(
+        Resource::Rttime,
+        Rlimit {
+            current: limit.maximum,
+            maximum: limit.maximum,
+        },
+    );
     if options.pin {
         pin_current_thread(0);
     }
