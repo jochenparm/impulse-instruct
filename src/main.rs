@@ -313,6 +313,11 @@ fn run(args: Args) -> anyhow::Result<()> {
             };
             let (supervisor, _) =
                 supervisor::spawn(config, handle.clone(), registry.clone(), plans);
+            // The autosave is written before a plugin starts.
+            let checkpoints = projects.clone();
+            supervisor.before_load(std::sync::Arc::new(move |session, states| {
+                checkpoints.checkpoint(session, states)
+            }));
             match device::start(prepared, engine, cpu) {
                 Ok(output) => {
                     let states = supervisor.clone();

@@ -21,6 +21,8 @@ pub struct PcmRing {
     drop_before: AtomicU64,
     /// Whether its producer still lives.
     open: AtomicBool,
+    /// Taken from its track because another project was opened.
+    retired: AtomicBool,
 }
 
 impl PcmRing {
@@ -32,7 +34,14 @@ impl PcmRing {
             read: AtomicU64::new(0),
             drop_before: AtomicU64::new(0),
             open: AtomicBool::new(true),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    /// No track plays it any more (another project was opened): what its
+    /// producer still pushes goes nowhere.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
     }
 
     /// Samples queued and not played yet.
@@ -190,6 +199,12 @@ impl PcmInput {
     /// Samples queued at the engine's rate and not played yet.
     pub fn queued(&self) -> usize {
         self.ring.queued()
+    }
+
+    /// Whether its track no longer takes it, because another project was
+    /// opened: a new input is needed, for the track of that project.
+    pub fn retired(&self) -> bool {
+        self.ring.retired.load(Ordering::Acquire)
     }
 
     /// The engine's sample rate.
