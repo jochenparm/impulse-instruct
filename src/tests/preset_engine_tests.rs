@@ -34,3 +34,53 @@ fn a_preset_loads_by_its_id_and_its_sound_becomes_the_state() {
         sine_state(0.25, 0.0)
     );
 }
+
+#[test]
+fn a_call_for_a_plugin_the_track_no_longer_plays_is_refused() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let quiet = rig.supervisor.presets_for(TRACK, SINE).unwrap();
+    let quiet = quiet.into_iter().find(|p| p.name == "Quiet").unwrap();
+    let before = rig.supervisor.state_for(TRACK, SINE).unwrap();
+    for refused in [
+        rig.supervisor.state_for(TRACK, DELAY).err(),
+        rig.supervisor.presets_for(TRACK, DELAY).err(),
+        rig.supervisor
+            .load_preset_for(TRACK, DELAY, &quiet.id)
+            .err(),
+        rig.supervisor
+            .set_state_for(TRACK, DELAY, before.clone())
+            .err(),
+    ] {
+        let why = refused.expect("refused");
+        assert!(why.contains(SINE) && why.contains(DELAY), "{why}");
+    }
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), before);
+
+    rig.supervisor
+        .load_preset_for(TRACK, SINE, &quiet.id)
+        .unwrap();
+    let quiet_state = sine_state(0.25, 0.0);
+    assert_eq!(rig.supervisor.state_for(TRACK, SINE).unwrap(), quiet_state);
+    rig.supervisor
+        .set_state_for(TRACK, SINE, before.clone())
+        .unwrap();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), before);
+
+    // Another plugin takes the track: calls meant for the sine fail.
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: Some(DELAY.into()),
+    }]);
+    rig.wait_for("the new instrument", |s| {
+        s.iter()
+            .any(|i| i.plugin == DELAY && i.state == SlotState::Running)
+    });
+    assert!(rig.supervisor.state_for(TRACK, SINE).is_err());
+    assert!(
+        rig.supervisor
+            .load_preset_for(TRACK, SINE, &quiet.id)
+            .is_err()
+    );
+}
