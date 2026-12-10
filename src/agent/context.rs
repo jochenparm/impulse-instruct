@@ -55,7 +55,8 @@ MIDI note numbers, 60 = C4. For drums use General MIDI: 36 kick, 38 snare, \
 Producer switches to the next scene on a bar line. When the Producer \
 asks for your part of the next section, write it with write_part: one call \
 makes the clip on your track and puts it into the section's scene. Write a \
-loop of one, two or four bars: it repeats for the whole section.
+loop of one, two or four bars: it repeats for the whole section. A busy part \
+(sixteenth notes) belongs in one or two bars, so that it stays short to write.
 - The user can lock things. A locked thing refuses your change with a \
 reason; work around it.
 
