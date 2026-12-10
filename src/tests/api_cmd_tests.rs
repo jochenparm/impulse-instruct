@@ -126,3 +126,38 @@ async fn undo_and_redo_answer_with_the_label() {
     let (status, _) = call(addr, "POST", "/api/redo", "").await;
     assert_eq!(status, 200);
 }
+
+#[tokio::test]
+async fn studio_routes_are_replaced_whole_and_checked_and_routes_report_their_state() {
+    let addr = serve().await;
+    let (status, body) = call(addr, "GET", "/api/midi/routes", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["client"], Value::Null, "no MIDI thread here");
+    assert_eq!(body["routes"], serde_json::json!([]));
+
+    let studio = r#"{"routes": [
+        {"from": {"kind": "port", "name": "Keystation"}, "to": {"kind": "virtual", "name": "Keys"}},
+        {"from": {"kind": "virtual", "name": "Keys"}, "to": {"kind": "port", "name": "20:0"},
+         "rules": [{"when": {"kinds": ["note"]}, "then": [{"action": "transpose", "semitones": -12}]}],
+         "enabled": false}]}"#;
+    let (status, body) = call(addr, "PUT", "/api/midi/studio", studio).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["routes"][1]["id"], 1);
+    assert_eq!(
+        body["routes"][0]["enabled"], true,
+        "on unless said otherwise"
+    );
+    let (_, stored) = call(addr, "GET", "/api/midi/studio", "").await;
+    assert_eq!(stored, body);
+
+    let looped = r#"{"routes": [{"from": {"kind": "virtual", "name": "Keys"},
+                                 "to": {"kind": "virtual", "name": "Keys"}}]}"#;
+    let (status, body) = call(addr, "PUT", "/api/midi/studio", looped).await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"].as_str().unwrap().contains("to itself"),
+        "{body}"
+    );
+    let (_, stored) = call(addr, "GET", "/api/midi/studio", "").await;
+    assert_eq!(stored["routes"].as_array().unwrap().len(), 2, "unchanged");
+}
