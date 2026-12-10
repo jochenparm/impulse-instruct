@@ -17,7 +17,7 @@ use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComRef, ComWrapper, uid};
 
-use crate::synth::{PARAMS, Params, STATE_BYTES, Synth};
+use crate::synth::{GAIN, OCTAVE, PARAMS, Params, STATE_BYTES, Synth};
 
 const NAME: &str = "KM Test Sine";
 // The SDK's constants, under names a pattern can use.
@@ -30,6 +30,12 @@ const NOTE_OFF: EventTypes = kNoteOffEvent;
 const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
 /// Notes and parameter points one block can carry; more are dropped.
 const MAX_CHANGES: usize = 256;
+/// The program-change parameter, after the sound's parameters.
+const PROGRAM: ParamID = PARAMS.len() as ParamID + 1;
+/// The one program list, of the root unit.
+const PROGRAM_LIST: ProgramListID = 1;
+/// Its programs: a name, the gain and the octave.
+const PROGRAMS: [(&str, f64, f64); 2] = [("Default", 0.5, 0.0), ("Quiet", 0.25, 0.0)];
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let src = CString::new(src).unwrap_or_default();
@@ -77,6 +83,8 @@ enum What {
     Nothing,
     /// A parameter index and its plain value.
     Param(usize, f64),
+    /// The program-change parameter's normalized value.
+    Program(f64),
     Off(u8),
     On(u8, f64),
 }
@@ -91,7 +99,7 @@ impl Change {
     /// Within one frame: parameters first, then note-offs, then note-ons.
     fn order(&self) -> (i32, u8) {
         let rank = match self.what {
-            What::Nothing | What::Param(..) => 0,
+            What::Nothing | What::Param(..) | What::Program(_) => 0,
             What::Off(_) => 1,
             What::On(..) => 2,
         };
@@ -101,6 +109,8 @@ impl Change {
 
 struct Sine {
     params: Params,
+    /// The program-change parameter's normalized value, as `f64` bits.
+    program: AtomicU64,
     sample_rate: AtomicU64,
     /// The audio thread's; the main thread replaces it only while the
     /// plugin is inactive.
@@ -108,16 +118,28 @@ struct Sine {
 }
 
 impl Class for Sine {
-    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+    type Interfaces = (IComponent, IAudioProcessor, IEditController, IUnitInfo);
 }
 
 impl Sine {
     fn new() -> Sine {
         Sine {
             params: Params::default(),
+            program: AtomicU64::new(0),
             sample_rate: AtomicU64::new(48_000f64.to_bits()),
             synth: Mutex::new(Synth::new(48_000.0)),
         }
+    }
+
+    /// Switch to the program the program-change parameter's `normalized`
+    /// value selects.
+    fn load_program(&self, normalized: f64) {
+        let last = (PROGRAMS.len() - 1) as f64;
+        let index = (normalized.clamp(0.0, 1.0) * last).round() as usize;
+        let (_, gain, octave) = PROGRAMS[index];
+        self.params.set(GAIN, gain);
+        self.params.set(OCTAVE, octave);
+        self.program.store(normalized.to_bits(), Relaxed);
     }
 
     /// Notes and parameter points of the block, in the order they apply.
@@ -152,18 +174,18 @@ impl Sine {
                 else {
                     continue;
                 };
-                let Some(param) = param(unsafe { queue.getParameterId() }) else {
-                    continue;
+                let id = unsafe { queue.getParameterId() };
+                let what = |value: f64| match param(id) {
+                    Some(param) => Some(What::Param(param, to_plain(param, value))),
+                    None => (id == PROGRAM).then_some(What::Program(value)),
                 };
                 for point in 0..unsafe { queue.getPointCount() } {
                     let (mut offset, mut value) = (0, 0.0);
                     if n < MAX_CHANGES
                         && unsafe { queue.getPoint(point, &mut offset, &mut value) } == kResultOk
+                        && let Some(what) = what(value)
                     {
-                        out[n] = Change {
-                            offset,
-                            what: What::Param(param, to_plain(param, value)),
-                        };
+                        out[n] = Change { offset, what };
                         n += 1;
                     }
                 }
@@ -383,8 +405,10 @@ impl IAudioProcessorTrait for Sine {
         let Some((&left, rest)) = channels.split_first() else {
             // No audio: parameters only (a flush).
             for change in &changes[..n] {
-                if let What::Param(index, value) = change.what {
-                    self.params.set(index, value);
+                match change.what {
+                    What::Param(index, value) => self.params.set(index, value),
+                    What::Program(value) => self.load_program(value),
+                    _ => {}
                 }
             }
             return kResultOk;
@@ -401,6 +425,7 @@ impl IAudioProcessorTrait for Sine {
             match change.what {
                 What::Nothing => {}
                 What::Param(index, value) => self.params.set(index, value),
+                What::Program(value) => self.load_program(value),
                 What::Off(key) => synth.note_off(key),
                 What::On(key, velocity) => synth.note_on(key, velocity),
             }
@@ -436,10 +461,24 @@ impl IEditControllerTrait for Sine {
     }
 
     unsafe fn getParameterCount(&self) -> int32 {
-        PARAMS.len() as int32
+        PARAMS.len() as int32 + 1
     }
 
     unsafe fn getParameterInfo(&self, index: int32, info: *mut ParameterInfo) -> tresult {
+        if index == PARAMS.len() as int32 {
+            // SAFETY: the host passes a valid out-pointer.
+            let info = unsafe { &mut *info };
+            info.id = PROGRAM;
+            copy_wstring("Program", &mut info.title);
+            copy_wstring("Program", &mut info.shortTitle);
+            copy_wstring("", &mut info.units);
+            info.stepCount = PROGRAMS.len() as int32 - 1;
+            info.defaultNormalizedValue = 0.0;
+            info.unitId = kRootUnitId;
+            info.flags = (ParameterInfo_::ParameterFlags_::kIsProgramChange
+                | ParameterInfo_::ParameterFlags_::kIsList) as int32;
+            return kResultOk;
+        }
         let Some(p) = usize::try_from(index).ok().and_then(|i| PARAMS.get(i)) else {
             return kInvalidArgument;
         };
@@ -508,6 +547,9 @@ impl IEditControllerTrait for Sine {
     }
 
     unsafe fn getParamNormalized(&self, id: ParamID) -> ParamValue {
+        if id == PROGRAM {
+            return f64::from_bits(self.program.load(Relaxed));
+        }
         param(id).map_or(0.0, |index| to_normalized(index, self.params.get(index)))
     }
 
@@ -515,6 +557,10 @@ impl IEditControllerTrait for Sine {
         match param(id) {
             Some(index) => {
                 self.params.set(index, to_plain(index, value));
+                kResultOk
+            }
+            None if id == PROGRAM => {
+                self.load_program(value);
                 kResultOk
             }
             None => kInvalidArgument,
@@ -527,6 +573,110 @@ impl IEditControllerTrait for Sine {
 
     unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
         ptr::null_mut()
+    }
+}
+
+impl IUnitInfoTrait for Sine {
+    unsafe fn getUnitCount(&self) -> int32 {
+        1
+    }
+
+    unsafe fn getUnitInfo(&self, index: int32, info: *mut UnitInfo) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        // SAFETY: the host passes a valid out-pointer.
+        let info = unsafe { &mut *info };
+        info.id = kRootUnitId;
+        info.parentUnitId = kNoParentUnitId;
+        copy_wstring("Root", &mut info.name);
+        info.programListId = PROGRAM_LIST;
+        kResultOk
+    }
+
+    unsafe fn getProgramListCount(&self) -> int32 {
+        1
+    }
+
+    unsafe fn getProgramListInfo(&self, index: int32, info: *mut ProgramListInfo) -> tresult {
+        if index != 0 {
+            return kInvalidArgument;
+        }
+        // SAFETY: the host passes a valid out-pointer.
+        let info = unsafe { &mut *info };
+        info.id = PROGRAM_LIST;
+        copy_wstring("Factory", &mut info.name);
+        info.programCount = PROGRAMS.len() as int32;
+        kResultOk
+    }
+
+    unsafe fn getProgramName(
+        &self,
+        list: ProgramListID,
+        index: int32,
+        name: *mut String128,
+    ) -> tresult {
+        let program = usize::try_from(index).ok().and_then(|i| PROGRAMS.get(i));
+        match program.filter(|_| list == PROGRAM_LIST) {
+            Some((text, ..)) => {
+                // SAFETY: the host passes a valid out-pointer.
+                copy_wstring(text, unsafe { &mut *name });
+                kResultOk
+            }
+            None => kInvalidArgument,
+        }
+    }
+
+    unsafe fn getProgramInfo(
+        &self,
+        _list: ProgramListID,
+        _index: int32,
+        _attribute: *const c_char,
+        _value: *mut String128,
+    ) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn hasProgramPitchNames(&self, _list: ProgramListID, _index: int32) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn getProgramPitchName(
+        &self,
+        _list: ProgramListID,
+        _index: int32,
+        _pitch: int16,
+        _name: *mut String128,
+    ) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn getSelectedUnit(&self) -> UnitID {
+        kRootUnitId
+    }
+
+    unsafe fn selectUnit(&self, _unit: UnitID) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getUnitByBus(
+        &self,
+        _type: MediaType,
+        _dir: BusDirection,
+        _bus: int32,
+        _channel: int32,
+        _unit: *mut UnitID,
+    ) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn setUnitProgramData(
+        &self,
+        _list_or_unit: int32,
+        _index: int32,
+        _data: *mut IBStream,
+    ) -> tresult {
+        kResultFalse
     }
 }
 

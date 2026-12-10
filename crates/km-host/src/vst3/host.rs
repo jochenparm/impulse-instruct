@@ -108,6 +108,14 @@ impl Handler {
         kResultOk
     }
 
+    /// Pass a value the host set on the controller to the processor with
+    /// the next block, as an edit of the plugin's would go.
+    pub fn to_audio(&self, id: u32, value: f64) {
+        if let Some(to_audio) = lock(&self.pending).to_audio.as_mut() {
+            let _ = to_audio.push((id, value));
+        }
+    }
+
     pub fn take_edits(&self) -> Vec<(u32, Gesture)> {
         std::mem::take(&mut lock(&self.pending).edits)
     }
