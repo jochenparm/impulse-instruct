@@ -228,10 +228,6 @@ fn project(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
-    let replaces = |e: &Effect| matches!(e, Effect::OpenProject { .. } | Effect::NewProject);
-    if stage.effects.iter().any(replaces) {
-        return Err("this turn already replaces the project: nothing follows that".into());
-    }
     let effect = match name {
         "save_project" => {
             let name = match args.get("name") {
@@ -1020,6 +1016,10 @@ fn write(
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
         return Err("only the user may lock, unlock, route MIDI and bind controllers".into());
+    }
+    let replaces = |e: &Effect| matches!(e, Effect::OpenProject { .. } | Effect::NewProject);
+    if stage.effects.iter().any(replaces) {
+        return Err("this turn already replaces the project: nothing follows that".into());
     }
     if name == "device_param_set" {
         let change: NamedDeviceChange =
