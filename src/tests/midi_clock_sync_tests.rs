@@ -69,6 +69,34 @@ fn song_position_continue_stop_start_and_timeout() {
 }
 
 #[test]
+fn continue_keeps_the_song_position_across_a_silent_stop() {
+    let origin = Instant::now();
+    let at = |ms| origin + Duration::from_millis(ms);
+    for continue_before_timeout in [false, true] {
+        let mut f = Follower::default();
+        f.receive(at(0), Msg::SongPosition { sixteenths: 23 }, None);
+        f.receive(at(1), Msg::Continue, None);
+        assert_eq!(
+            f.receive(at(2), Msg::Clock, None).transport,
+            Some(Motion::Play(5520))
+        );
+        f.receive(at(3), Msg::Stop, None);
+        if continue_before_timeout {
+            f.receive(at(490), Msg::Continue, None);
+        }
+        assert!(f.expired(at(510)));
+        if !continue_before_timeout {
+            assert_eq!(f.receive(at(580), Msg::Clock, None).transport, None);
+            f.receive(at(590), Msg::Continue, None);
+        }
+        assert_eq!(
+            f.receive(at(600), Msg::Clock, None).transport,
+            Some(Motion::Play(5560))
+        );
+    }
+}
+
+#[test]
 fn output_locates_and_stops_once_at_a_loop_or_transport_boundary() {
     let t = Instant::now();
     let mut clock = Sender::default();

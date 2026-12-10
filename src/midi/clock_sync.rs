@@ -108,7 +108,12 @@ impl Follower {
             .last
             .is_some_and(|t| now.saturating_duration_since(t) >= SILENCE)
         {
-            *self = Self::default();
+            // A stopped device can stay silent until Continue, without resending SPP.
+            *self = Self {
+                next: self.next,
+                start_pending: self.start_pending,
+                ..Self::default()
+            };
             true
         } else {
             false
