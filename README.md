@@ -156,6 +156,12 @@ Positions are ticks, 960 to a quarter note.
 
 `/kapellmeister/cmd/<name>` accepts a JSON string containing the command arguments. A command with one required field can also take a single scalar. Use `/kapellmeister/next_bar/<name>` for a bar-line change. An immediate OSC bundle applies all its commands together. On a non-loopback bind, its first message must be `/kapellmeister/auth` with the API token as a string.
 
+## Record a performance
+
+With Kapellmeister open on X11 or XWayland, run `demo/record-demo.sh performance.mp4 --seconds 30`, then play or edit as usual. The recorder captures the visible part of the window and its own PulseAudio or PipeWire-Pulse playback stream. It writes H.264 video and stereo AAC audio. Keep the window visible during capture.
+
+On a Wayland desktop you can launch the app on XWayland with `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET ./start.sh`. Use `--audio-source NAME` to record a particular source listed by `pactl list short sources`, or `--no-audio` for video only. The recorder uses FFmpeg, Python 3, `xwininfo`, `xprop` and the PulseAudio client tools.
+
 ## Tests
 
 With the app running, `demo/test-api-minimal.sh` reads the project over MCP and checks a refusal. `demo/test-api.sh` also creates and removes a scratch track through REST and MCP. Both accept `--url` for another running instance.
