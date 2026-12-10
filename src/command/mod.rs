@@ -398,8 +398,8 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal::Invalid(why.into()))
 }
 
-/// Check that `author` may change `track` (and `clip` on it).
-fn writable(
+/// Check that no lock keeps `author` from `track` (and `clip` on it).
+fn unlocked(
     project: &Project,
     author: &Author,
     track: &Track,
@@ -417,6 +417,39 @@ fn writable(
     {
         return Err(Refusal::Locked(clip));
     }
+    Ok(())
+}
+
+/// Check that `author` may launch `track`'s clip or place it in the song.
+///
+/// Ownership protects what a track contains, not what plays or where it
+/// sits in the arrangement.  An agent that owns no track (the Producer)
+/// may therefore launch and arrange the players' tracks.  A player, an
+/// agent that owns tracks, may do so only with its own.  Locks hold for
+/// both.
+fn arrangeable(
+    project: &Project,
+    author: &Author,
+    track: &Track,
+    clip: Option<ClipId>,
+) -> Result<(), Refusal> {
+    let is_player = matches!(author, Author::Agent(name)
+        if project.tracks.iter().any(|t| t.owner.as_ref() == Some(name)));
+    if is_player {
+        writable(project, author, track, clip)
+    } else {
+        unlocked(project, author, track, clip)
+    }
+}
+
+/// Check that `author` may change `track` (and `clip` on it).
+fn writable(
+    project: &Project,
+    author: &Author,
+    track: &Track,
+    clip: Option<ClipId>,
+) -> Result<(), Refusal> {
+    unlocked(project, author, track, clip)?;
     if let (Author::Agent(name), Some(owner)) = (author, &track.owner)
         && name != owner
     {
@@ -961,7 +994,7 @@ pub fn apply(
             timeline::use_if_arranged(&project, &mut perf);
             for (&id, &clip) in &row.clips {
                 let t = project.track(id).ok_or(Refusal::NoTrack(id))?;
-                writable(&project, author, t, Some(clip))?;
+                arrangeable(&project, author, t, Some(clip))?;
                 perf.take_over(id);
                 perf.active.insert(
                     id,
