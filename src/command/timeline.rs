@@ -1,4 +1,4 @@
-use super::{Author, Refusal, invalid, writable};
+use super::{Author, Refusal, arrangeable, invalid, writable};
 use crate::model::{Performance, Placement, Project, SceneId, SongTransport};
 use std::sync::Arc;
 
@@ -11,12 +11,18 @@ pub(super) fn use_if_arranged(project: &Project, perf: &mut Performance) {
     }
 }
 
+/// Place one clip: an edit of its track, so its owner's to make.
 pub(super) fn place(project: &mut Project, author: &Author, p: Placement) -> Result<(), Refusal> {
+    let (track, _) = project.clip(p.clip).ok_or(Refusal::NoClip(p.clip))?;
+    writable(project, author, track, Some(p.clip))?;
+    insert(project, p)
+}
+
+fn insert(project: &mut Project, p: Placement) -> Result<(), Refusal> {
     if p.len == 0 || p.start.checked_add(p.len).is_none() {
         return invalid("a placement needs a positive length within the timeline");
     }
     let (track, _) = project.clip(p.clip).ok_or(Refusal::NoClip(p.clip))?;
-    writable(project, author, track, Some(p.clip))?;
     let at = track
         .timeline
         .partition_point(|other| other.start < p.start);
@@ -57,9 +63,13 @@ pub(super) fn append(
     let len = u32::from(bars)
         .checked_mul(bar)
         .ok_or_else(|| Refusal::Invalid("the section exceeds the timeline".into()))?;
+    // Arranging a whole section is the Producer's work, also on tracks the
+    // players own; see `arrangeable`.
     let clips: Vec<_> = scene.clips.values().copied().collect();
     for clip in clips {
-        place(project, author, Placement { clip, start, len })?;
+        let (track, _) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
+        arrangeable(project, author, track, Some(clip))?;
+        insert(project, Placement { clip, start, len })?;
     }
     Ok(())
 }
