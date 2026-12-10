@@ -1,0 +1,500 @@
+//! Kapellmeister's ALSA sequencer client: an output port for the tracks'
+//! notes, scheduled on a queue on the high-resolution timer at the real
+//! time each should leave; an input port that takes the MIDI of the ports
+//! routes start at, and hears ports come and go; and the virtual ports
+//! routes name, which other programs connect to.
+//!
+//! The kernel delivers scheduled notes independently of this program's
+//! threads, at most one queue tick late.  Routed MIDI leaves at once.  The
+//! `alsa` crate can neither set a queue's timer nor send scheduled events
+//! from a client it does not own, so this module talks to alsa-lib
+//! directly.
+
+use std::ffi::{CString, c_int};
+use std::ptr;
+use std::time::Duration;
+
+use alsa_sys as sys;
+
+use crate::model::routing::Msg;
+
+/// Ticks per second of the queue: events leave at most 250 µs late.
+pub const TICK_RATE: u32 = 4000;
+
+/// `SND_TIMER_GLOBAL_HRTIMER` in alsa-lib's timer.h (not in the bindings).
+const GLOBAL_HRTIMER: c_int = 3;
+// seq.h: port capabilities and types.
+const CAP_READ: u32 = 1 << 0;
+const CAP_WRITE: u32 = 1 << 1;
+const CAP_SUBS_READ: u32 = 1 << 5;
+const CAP_SUBS_WRITE: u32 = 1 << 6;
+const TYPE_MIDI_GENERIC: u32 = 1 << 1;
+const TYPE_APPLICATION: u32 = 1 << 20;
+/// `SND_SEQ_CLIENT_SYSTEM` and `SND_SEQ_PORT_SYSTEM_ANNOUNCE`: where the
+/// kernel announces clients and ports coming and going.
+const ANNOUNCE: Addr = Addr { client: 0, port: 1 };
+
+/// A sequencer address: client and port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Addr {
+    pub client: i32,
+    pub port: i32,
+}
+
+/// A MIDI message this output sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+    NoteOn { channel: u8, pitch: u8, vel: u8 },
+    NoteOff { channel: u8, pitch: u8 },
+}
+
+fn check(what: &str, result: c_int) -> Result<c_int, String> {
+    if result < 0 {
+        Err(format!("ALSA sequencer, {what}: error {result}"))
+    } else {
+        Ok(result)
+    }
+}
+
+pub struct Client {
+    seq: *mut sys::snd_seq_t,
+    port: i32,
+    input: i32,
+    queue: i32,
+    client: i32,
+}
+
+/// What arrived at the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// A client or port came, went or changed.
+    Changed,
+    /// MIDI from `from`, arrived at our port `at`.
+    Midi { at: i32, from: Addr, msg: Msg },
+}
+
+// SAFETY: the handle is used from one thread at a time (the owner's).
+unsafe impl Send for Client {}
+
+impl Client {
+    /// Open a client called `name` with an output and an input port, start
+    /// its queue on the high-resolution timer at [`TICK_RATE`], and listen
+    /// for ports coming and going.
+    pub fn open(name: &str) -> Result<Client, String> {
+        let name = CString::new(name).map_err(|e| e.to_string())?;
+        let mut seq = ptr::null_mut();
+        // SAFETY: plain alsa-lib calls with valid pointers; every object
+        // allocated here is freed here, and the client is closed in `Drop`.
+        unsafe {
+            let duplex = sys::SND_SEQ_OPEN_DUPLEX;
+            check(
+                "open",
+                sys::snd_seq_open(&mut seq, c"default".as_ptr(), duplex, 0),
+            )?;
+            let mut out = Client {
+                seq,
+                port: -1,
+                input: -1,
+                queue: -1,
+                client: -1,
+            };
+            check("name", sys::snd_seq_set_client_name(seq, name.as_ptr()))?;
+            out.client = check("client id", sys::snd_seq_client_id(seq))?;
+            let (caps, kind) = (
+                CAP_READ | CAP_SUBS_READ,
+                TYPE_MIDI_GENERIC | TYPE_APPLICATION,
+            );
+            let port = sys::snd_seq_create_simple_port(seq, c"out".as_ptr(), caps, kind);
+            out.port = check("port", port)?;
+            let caps = CAP_WRITE | CAP_SUBS_WRITE;
+            let input = sys::snd_seq_create_simple_port(seq, c"in".as_ptr(), caps, kind);
+            out.input = check("input port", input)?;
+            out.connect_from(ANNOUNCE)?;
+            out.queue = check("queue", sys::snd_seq_alloc_named_queue(seq, name.as_ptr()))?;
+            out.set_timer(TICK_RATE)?;
+            let start = sys::SND_SEQ_EVENT_START as c_int;
+            let queue = out.queue;
+            check(
+                "start",
+                sys::snd_seq_control_queue(seq, queue, start, 0, ptr::null_mut()),
+            )?;
+            check("drain", sys::snd_seq_drain_output(seq))?;
+            Ok(out)
+        }
+    }
+
+    /// Put the queue on the high-resolution timer at `hz` ticks per second.
+    unsafe fn set_timer(&self, hz: u32) -> Result<(), String> {
+        // SAFETY: as in `open`.
+        unsafe {
+            let mut timer = ptr::null_mut();
+            check("timer", sys::snd_seq_queue_timer_malloc(&mut timer))?;
+            let mut id = ptr::null_mut();
+            if let Err(e) = check("timer id", sys::snd_timer_id_malloc(&mut id)) {
+                sys::snd_seq_queue_timer_free(timer);
+                return Err(e);
+            }
+            sys::snd_seq_get_queue_timer(self.seq, self.queue, timer);
+            sys::snd_timer_id_set_class(id, sys::SND_TIMER_CLASS_GLOBAL);
+            sys::snd_timer_id_set_sclass(id, sys::SND_TIMER_SCLASS_NONE as c_int);
+            sys::snd_timer_id_set_card(id, -1);
+            sys::snd_timer_id_set_device(id, GLOBAL_HRTIMER);
+            sys::snd_timer_id_set_subdevice(id, 0);
+            sys::snd_seq_queue_timer_set_type(timer, sys::SND_SEQ_TIMER_ALSA);
+            sys::snd_seq_queue_timer_set_id(timer, id);
+            // For a queue on an ALSA timer this is the tick rate it asks for.
+            sys::snd_seq_queue_timer_set_resolution(timer, hz);
+            let set = sys::snd_seq_set_queue_timer(self.seq, self.queue, timer);
+            sys::snd_timer_id_free(id);
+            sys::snd_seq_queue_timer_free(timer);
+            check("set timer", set).map(|_| ())
+        }
+    }
+
+    /// This client's output port.
+    pub fn addr(&self) -> Addr {
+        Addr {
+            client: self.client,
+            port: self.port,
+        }
+    }
+
+    /// The queue's real time.
+    pub fn now(&self) -> Result<Duration, String> {
+        // SAFETY: a status object allocated, read and freed here.
+        unsafe {
+            let mut status = ptr::null_mut();
+            check("status", sys::snd_seq_queue_status_malloc(&mut status))?;
+            let got = sys::snd_seq_get_queue_status(self.seq, self.queue, status);
+            let time = *sys::snd_seq_queue_status_get_real_time(status);
+            sys::snd_seq_queue_status_free(status);
+            check("queue status", got)?;
+            Ok(Duration::new(u64::from(time.tv_sec), time.tv_nsec))
+        }
+    }
+
+    /// Schedule `message` for `dest` at queue time `at`.  Call [`drain`]
+    /// to hand what was queued to the kernel.
+    ///
+    /// [`drain`]: Client::drain
+    pub fn send(&self, dest: Addr, at: Duration, message: Message) -> Result<(), String> {
+        let (kind, channel, pitch, vel) = match message {
+            Message::NoteOn {
+                channel,
+                pitch,
+                vel,
+            } => (sys::SND_SEQ_EVENT_NOTEON, channel, pitch, vel),
+            Message::NoteOff { channel, pitch } => (sys::SND_SEQ_EVENT_NOTEOFF, channel, pitch, 0),
+        };
+        // SAFETY: an all-zero event is valid; the fields set make it a note
+        // event at an absolute real time on this client's queue, which
+        // alsa-lib copies into its output buffer.
+        unsafe {
+            let mut ev: sys::snd_seq_event_t = std::mem::zeroed();
+            ev.type_ = kind as u8;
+            ev.flags = sys::SND_SEQ_TIME_STAMP_REAL | sys::SND_SEQ_TIME_MODE_ABS;
+            ev.queue = self.queue as u8;
+            ev.time.time = sys::snd_seq_real_time {
+                tv_sec: at.as_secs() as u32,
+                tv_nsec: at.subsec_nanos(),
+            };
+            ev.source.port = self.port as u8;
+            ev.dest.client = dest.client as u8;
+            ev.dest.port = dest.port as u8;
+            ev.data.note = sys::snd_seq_ev_note {
+                channel: channel & 0x0F,
+                note: pitch & 0x7F,
+                velocity: vel & 0x7F,
+                off_velocity: 0,
+                duration: 0,
+            };
+            check("output", sys::snd_seq_event_output(self.seq, &mut ev)).map(|_| ())
+        }
+    }
+
+    /// The port routed MIDI from other programs' ports arrives at.
+    pub fn input_port(&self) -> i32 {
+        self.input
+    }
+
+    /// This client's number.
+    pub fn client(&self) -> i32 {
+        self.client
+    }
+
+    /// A port of this client's own called `name`, which other programs can
+    /// send to and take from.
+    pub fn create_port(&self, name: &str) -> Result<i32, String> {
+        let name = CString::new(name).map_err(|e| e.to_string())?;
+        let caps = CAP_READ | CAP_SUBS_READ | CAP_WRITE | CAP_SUBS_WRITE;
+        let kind = TYPE_MIDI_GENERIC | TYPE_APPLICATION;
+        // SAFETY: this client's handle and a valid C string.
+        let port = unsafe { sys::snd_seq_create_simple_port(self.seq, name.as_ptr(), caps, kind) };
+        check("virtual port", port)
+    }
+
+    pub fn delete_port(&self, port: i32) -> Result<(), String> {
+        // SAFETY: this client's handle.
+        check("delete port", unsafe {
+            sys::snd_seq_delete_simple_port(self.seq, port)
+        })
+        .map(|_| ())
+    }
+
+    /// Take the MIDI `source` sends, on the input port.
+    pub fn connect_from(&self, source: Addr) -> Result<(), String> {
+        // SAFETY: this client's handle.
+        let done =
+            unsafe { sys::snd_seq_connect_from(self.seq, self.input, source.client, source.port) };
+        check("subscribe", done).map(|_| ())
+    }
+
+    pub fn disconnect_from(&self, source: Addr) -> Result<(), String> {
+        // SAFETY: this client's handle.
+        let done = unsafe {
+            sys::snd_seq_disconnect_from(self.seq, self.input, source.client, source.port)
+        };
+        check("unsubscribe", done).map(|_| ())
+    }
+
+    /// Send `msg` at once from our port `from`: to `to`, or to whoever is
+    /// connected to `from` when `to` is `None`.
+    pub fn send_now(&self, from: i32, to: Option<Addr>, msg: Msg) -> Result<(), String> {
+        // SAFETY: an all-zero event is valid; filled in as a direct event,
+        // alsa-lib hands it to the kernel at once.
+        unsafe {
+            let mut ev: sys::snd_seq_event_t = std::mem::zeroed();
+            encode(msg, &mut ev);
+            ev.queue = sys::SND_SEQ_QUEUE_DIRECT;
+            ev.source.port = from as u8;
+            match to {
+                Some(dest) => {
+                    ev.dest.client = dest.client as u8;
+                    ev.dest.port = dest.port as u8;
+                }
+                None => {
+                    ev.dest.client = sys::SND_SEQ_ADDRESS_SUBSCRIBERS;
+                    ev.dest.port = sys::SND_SEQ_ADDRESS_UNKNOWN;
+                }
+            }
+            check("send", sys::snd_seq_event_output_direct(self.seq, &mut ev)).map(|_| ())
+        }
+    }
+
+    /// Wait up to `timeout` for something to arrive; whether it did.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        // SAFETY: this client's handle, and space for as many descriptors
+        // as it says it has.
+        unsafe {
+            if sys::snd_seq_event_input_pending(self.seq, 0) > 0 {
+                return true;
+            }
+            let pollin = alsa::poll::Flags::IN.bits();
+            let count = sys::snd_seq_poll_descriptors_count(self.seq, pollin);
+            let empty = alsa::poll::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            };
+            let mut fds = vec![empty; count.max(0) as usize];
+            let space = fds.len() as u32;
+            let filled = sys::snd_seq_poll_descriptors(self.seq, fds.as_mut_ptr(), space, pollin);
+            fds.truncate(filled.max(0) as usize);
+            let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+            matches!(alsa::poll::poll(&mut fds, ms), Ok(n) if n > 0)
+        }
+    }
+
+    /// The next thing that arrived, without waiting; `None` when nothing
+    /// has (or nothing this client understands).
+    pub fn read(&self) -> Option<Input> {
+        // SAFETY: input is only read when some is pending, so this does not
+        // block; the event stays valid until the next read, and is copied
+        // out of before it.
+        unsafe {
+            while sys::snd_seq_event_input_pending(self.seq, 1) > 0 {
+                let mut ev: *mut sys::snd_seq_event_t = ptr::null_mut();
+                if sys::snd_seq_event_input(self.seq, &mut ev) < 0 || ev.is_null() {
+                    // An overrun lost events; what follows is still good.
+                    continue;
+                }
+                let ev = &*ev;
+                let from = Addr {
+                    client: i32::from(ev.source.client),
+                    port: i32::from(ev.source.port),
+                };
+                let ty = u32::from(ev.type_);
+                if (sys::SND_SEQ_EVENT_CLIENT_START..=sys::SND_SEQ_EVENT_PORT_CHANGE).contains(&ty)
+                {
+                    let about = ev.data.addr;
+                    if i32::from(about.client) == self.client {
+                        continue;
+                    }
+                    return Some(Input::Changed);
+                }
+                if let Some(msg) = decode(ev) {
+                    let at = i32::from(ev.dest.port);
+                    return Some(Input::Midi { at, from, msg });
+                }
+            }
+            None
+        }
+    }
+
+    /// Hand every queued event to the kernel.
+    pub fn drain(&self) -> Result<(), String> {
+        // SAFETY: this client's handle.
+        check("drain", unsafe { sys::snd_seq_drain_output(self.seq) }).map(|_| ())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // SAFETY: the client opened in `open`, closed once.
+        unsafe {
+            if self.queue >= 0 {
+                sys::snd_seq_free_queue(self.seq, self.queue);
+            }
+            sys::snd_seq_close(self.seq);
+        }
+    }
+}
+
+/// What an event's data holds.
+enum Data {
+    Note(sys::snd_seq_ev_note),
+    Control(sys::snd_seq_ev_ctrl),
+    Nothing,
+}
+
+/// Fill in `ev`'s type and data for `msg`.
+fn encode(msg: Msg, ev: &mut sys::snd_seq_event_t) {
+    let note = |channel: u8, key: u8, velocity: u8| {
+        Data::Note(sys::snd_seq_ev_note {
+            channel: channel & 0x0F,
+            note: key & 0x7F,
+            velocity: velocity & 0x7F,
+            off_velocity: 0,
+            duration: 0,
+        })
+    };
+    let control = |channel: u8, param: u8, value: i32| {
+        Data::Control(sys::snd_seq_ev_ctrl {
+            channel: channel & 0x0F,
+            unused: [0; 3],
+            param: u32::from(param),
+            value,
+        })
+    };
+    let (ty, data) = match msg {
+        Msg::NoteOn {
+            channel,
+            key,
+            velocity,
+        } => (sys::SND_SEQ_EVENT_NOTEON, note(channel, key, velocity)),
+        Msg::NoteOff {
+            channel,
+            key,
+            velocity,
+        } => (sys::SND_SEQ_EVENT_NOTEOFF, note(channel, key, velocity)),
+        Msg::PolyPressure {
+            channel,
+            key,
+            value,
+        } => (sys::SND_SEQ_EVENT_KEYPRESS, note(channel, key, value)),
+        Msg::Control {
+            channel,
+            controller,
+            value,
+        } => (
+            sys::SND_SEQ_EVENT_CONTROLLER,
+            control(channel, controller, i32::from(value)),
+        ),
+        Msg::Program { channel, program } => (
+            sys::SND_SEQ_EVENT_PGMCHANGE,
+            control(channel, 0, i32::from(program)),
+        ),
+        Msg::ChannelPressure { channel, value } => (
+            sys::SND_SEQ_EVENT_CHANPRESS,
+            control(channel, 0, i32::from(value)),
+        ),
+        Msg::PitchBend { channel, value } => (
+            sys::SND_SEQ_EVENT_PITCHBEND,
+            control(channel, 0, i32::from(value)),
+        ),
+        Msg::SongPosition { sixteenths } => (
+            sys::SND_SEQ_EVENT_SONGPOS,
+            control(0, 0, i32::from(sixteenths)),
+        ),
+        Msg::Clock => (sys::SND_SEQ_EVENT_CLOCK, Data::Nothing),
+        Msg::Start => (sys::SND_SEQ_EVENT_START, Data::Nothing),
+        Msg::Continue => (sys::SND_SEQ_EVENT_CONTINUE, Data::Nothing),
+        Msg::Stop => (sys::SND_SEQ_EVENT_STOP, Data::Nothing),
+    };
+    ev.type_ = ty as u8;
+    match data {
+        Data::Note(note) => ev.data.note = note,
+        Data::Control(control) => ev.data.control = control,
+        Data::Nothing => {}
+    }
+}
+
+/// The MIDI message `ev` carries, if it is one.
+///
+/// # Safety
+/// `ev` is a valid event as alsa-lib delivered it.
+unsafe fn decode(ev: &sys::snd_seq_event_t) -> Option<Msg> {
+    let ty = u32::from(ev.type_);
+    // SAFETY: each arm reads the union member alsa-lib fills for its type.
+    let (note, control) = unsafe { (ev.data.note, ev.data.control) };
+    let (channel, key, velocity) = (note.channel & 0x0F, note.note & 0x7F, note.velocity & 0x7F);
+    let cc_channel = control.channel & 0x0F;
+    let seven = |value: i32| value.clamp(0, 127) as u8;
+    Some(match ty {
+        sys::SND_SEQ_EVENT_NOTEON if velocity == 0 => Msg::NoteOff {
+            channel,
+            key,
+            velocity: 0,
+        },
+        sys::SND_SEQ_EVENT_NOTEON => Msg::NoteOn {
+            channel,
+            key,
+            velocity,
+        },
+        sys::SND_SEQ_EVENT_NOTEOFF => Msg::NoteOff {
+            channel,
+            key,
+            velocity,
+        },
+        sys::SND_SEQ_EVENT_KEYPRESS => Msg::PolyPressure {
+            channel,
+            key,
+            value: velocity,
+        },
+        sys::SND_SEQ_EVENT_CONTROLLER if control.param <= 127 => Msg::Control {
+            channel: cc_channel,
+            controller: control.param as u8,
+            value: seven(control.value),
+        },
+        sys::SND_SEQ_EVENT_PGMCHANGE => Msg::Program {
+            channel: cc_channel,
+            program: seven(control.value),
+        },
+        sys::SND_SEQ_EVENT_CHANPRESS => Msg::ChannelPressure {
+            channel: cc_channel,
+            value: seven(control.value),
+        },
+        sys::SND_SEQ_EVENT_PITCHBEND => Msg::PitchBend {
+            channel: cc_channel,
+            value: control.value.clamp(-8192, 8191) as i16,
+        },
+        sys::SND_SEQ_EVENT_SONGPOS => Msg::SongPosition {
+            sixteenths: control.value.clamp(0, 0x3FFF) as u16,
+        },
+        sys::SND_SEQ_EVENT_CLOCK => Msg::Clock,
+        sys::SND_SEQ_EVENT_START => Msg::Start,
+        sys::SND_SEQ_EVENT_CONTINUE => Msg::Continue,
+        sys::SND_SEQ_EVENT_STOP => Msg::Stop,
+        _ => return None,
+    })
+}

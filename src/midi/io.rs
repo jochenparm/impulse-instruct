@@ -1,16 +1,24 @@
-//! The MIDI output thread: takes timed note events from the clock and
-//! schedules them on the ALSA queue for each track's port and channel.
+//! The MIDI thread.  It schedules the clock's timed note events on the ALSA
+//! queue for each track's port and channel, and runs the MIDI routes: what
+//! arrives from a route's source goes through its rules to its destination
+//! at once, whether or not the song plays.  Ports that come and go are
+//! followed by name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rtrb::Consumer;
 
-use super::alsa_out::{Addr, Message, SeqOut};
+use super::router::{End, Key, PortInfo, RouterStatus, Table};
+use super::rules::Held;
+use super::seq::{Addr, Client, Input, Message};
+use super::studio::Studio;
 use crate::clock::Timed;
-use crate::conductor::Handle;
+use crate::conductor::{Handle, Shared};
 use crate::model::TrackId;
+use crate::model::routing::{Msg, Route};
 use crate::sequencer::render::EventKind;
 
 /// How often an unknown port name may trigger a new scan of the ports.
@@ -26,28 +34,41 @@ pub struct Port {
 /// Every sequencer port that takes MIDI from other clients, except
 /// `skip_client`'s own.
 pub fn scan(skip_client: Option<i32>) -> Result<Vec<Port>, String> {
+    let ports = scan_ports(skip_client)?.into_iter().filter(|p| p.output);
+    let ports = ports.map(|p| Port {
+        addr: p.addr(),
+        name: p.name,
+    });
+    Ok(ports.collect())
+}
+
+/// Every other program's sequencer port that sends or takes MIDI, except
+/// `skip_client`'s and the system's own.
+pub fn scan_ports(skip_client: Option<i32>) -> Result<Vec<PortInfo>, String> {
     use alsa::seq::{ClientIter, PortCap, PortIter, Seq};
-    let seq = Seq::open(None, Some(alsa::Direction::Playback), false).map_err(|e| e.to_string())?;
+    let seq = Seq::open(None, None, false).map_err(|e| e.to_string())?;
     let mut ports = Vec::new();
     for client in ClientIter::new(&seq) {
-        if Some(client.get_client()) == skip_client {
+        let id = client.get_client();
+        if id == 0 || Some(id) == skip_client {
             continue;
         }
         let client_name = client.get_name().unwrap_or_default().to_string();
-        for port in PortIter::new(&seq, client.get_client()) {
+        for port in PortIter::new(&seq, id) {
             let caps = port.get_capability();
-            if !caps.contains(PortCap::WRITE | PortCap::SUBS_WRITE)
-                || caps.contains(PortCap::NO_EXPORT)
-            {
+            if caps.contains(PortCap::NO_EXPORT) {
                 continue;
             }
-            ports.push(Port {
-                name: format!("{client_name}:{}", port.get_name().unwrap_or_default()),
-                addr: Addr {
-                    client: port.get_client(),
+            let input = caps.contains(PortCap::READ | PortCap::SUBS_READ);
+            let output = caps.contains(PortCap::WRITE | PortCap::SUBS_WRITE);
+            if input || output {
+                let addr = Addr {
+                    client: id,
                     port: port.get_port(),
-                },
-            });
+                };
+                let name = port.get_name().unwrap_or_default();
+                ports.push(PortInfo::new(&client_name, name, addr, input, output));
+            }
         }
     }
     Ok(ports)
@@ -114,7 +135,7 @@ pub fn queue_time(origin: (Instant, Duration), due: Instant) -> Duration {
 }
 
 struct Output {
-    out: SeqOut,
+    out: Client,
     origin: (Instant, Duration),
     ports: Vec<Port>,
     scanned: Option<Instant>,
@@ -142,28 +163,168 @@ impl Output {
     }
 }
 
-/// Run the MIDI output on its own thread.  Without an ALSA sequencer the
-/// thread logs why and discards events.
+/// The routes as the MIDI thread runs them.
+#[derive(Default)]
+struct Routing {
+    table: Table,
+    held: BTreeMap<Key, Held>,
+    /// The ports our input port takes MIDI from.
+    subscribed: BTreeSet<Addr>,
+    /// Our virtual ports, by name.
+    virtuals: BTreeMap<String, i32>,
+    /// Other programs' ports at the last scan.
+    ports: Vec<PortInfo>,
+    /// What the table was made from.
+    studio: Option<Arc<Studio>>,
+    project: Vec<Route>,
+    /// Ports came or went since the last scan.
+    rescan: bool,
+}
+
+impl Routing {
+    /// Follow changed routes or ports: end the notes of routes that moved
+    /// or stopped, then create and remove virtual ports and subscribe to
+    /// the sources the running routes need.
+    fn update(&mut self, client: &Client, shared: &Shared, project: &[Route]) {
+        let studio = shared.studio();
+        let same_studio = self
+            .studio
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &studio));
+        if !self.rescan && same_studio && self.project == project {
+            return;
+        }
+        if std::mem::take(&mut self.rescan) {
+            match scan_ports(Some(client.client())) {
+                Ok(ports) => self.ports = ports,
+                Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
+            }
+        }
+        let next = Table::compile(&studio.routes, project, &self.ports);
+        let mut ends = Vec::new();
+        self.table.retire(&next, &mut self.held, &mut ends);
+        for (to, msg) in ends {
+            self.send(client, &to, msg);
+        }
+        for name in &next.virtuals {
+            if !self.virtuals.contains_key(name) {
+                match client.create_port(name) {
+                    Ok(port) => {
+                        self.virtuals.insert(name.clone(), port);
+                    }
+                    Err(e) => log::warn!("MIDI: no virtual port \"{name}\": {e}"),
+                }
+            }
+        }
+        self.virtuals.retain(|name, port| {
+            let keep = next.virtuals.contains(name);
+            if !keep && let Err(e) = client.delete_port(*port) {
+                log::warn!("MIDI: {e}");
+            }
+            keep
+        });
+        let wanted = next.sources();
+        for &source in self.subscribed.difference(&wanted) {
+            // The port may be gone already, and its subscription with it.
+            let _ = client.disconnect_from(source);
+        }
+        self.subscribed.retain(|s| wanted.contains(s));
+        for &source in &wanted {
+            if self.subscribed.contains(&source) {
+                continue;
+            }
+            match client.connect_from(source) {
+                Ok(()) => {
+                    self.subscribed.insert(source);
+                }
+                Err(e) => log::warn!(
+                    "MIDI: cannot take from {}:{}: {e}",
+                    source.client,
+                    source.port
+                ),
+            }
+        }
+        self.table = next;
+        self.studio = Some(studio);
+        self.project = project.to_vec();
+        shared.publish_routing(RouterStatus {
+            client: Some(client.client()),
+            ports: self.ports.clone(),
+            virtual_ports: self.virtuals.keys().cloned().collect(),
+            routes: self.table.routes.clone(),
+        });
+    }
+
+    /// Send what arrived at our port `at` from `from` through the routes.
+    fn arrived(&mut self, client: &Client, at: i32, from: Addr, msg: Msg) {
+        let origin = if at == client.input_port() {
+            End::Port(from)
+        } else {
+            match self.virtuals.iter().find(|(_, port)| **port == at) {
+                Some((name, _)) => End::Virtual(name.clone()),
+                None => return,
+            }
+        };
+        let mut out = Vec::new();
+        self.table.deliver(&mut self.held, &origin, msg, &mut out);
+        for (to, msg) in out {
+            self.send(client, &to, msg);
+        }
+    }
+
+    fn send(&self, client: &Client, to: &End, msg: Msg) {
+        let sent = match to {
+            End::Port(addr) => client.send_now(client.addr().port, Some(*addr), msg),
+            End::Virtual(name) => match self.virtuals.get(name) {
+                Some(&port) => client.send_now(port, None, msg),
+                None => return,
+            },
+        };
+        if let Err(e) = sent {
+            // A port that just went: the next scan takes its routes down.
+            log::debug!("MIDI route: {e}");
+        }
+    }
+}
+
+/// Without a sequencer no route can run: show them all waiting.
+fn publish_offline(shared: &Shared, project: &[Route]) {
+    let table = Table::compile(&shared.studio().routes, project, &[]);
+    shared.publish_routing(RouterStatus {
+        routes: table.routes,
+        ..RouterStatus::default()
+    });
+}
+
+/// Run the MIDI thread.  Without an ALSA sequencer it logs why and
+/// discards events.
 pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
     std::thread::Builder::new()
-        .name("midi-out".into())
+        .name("midi-io".into())
         .spawn(move || {
-            let out = match SeqOut::open("Kapellmeister") {
+            let shared = handle.shared().clone();
+            let out = match Client::open("Kapellmeister") {
                 Ok(out) => out,
                 Err(e) => {
-                    log::warn!("MIDI output unavailable: {e}");
+                    log::warn!("MIDI unavailable: {e}");
                     loop {
                         while events.pop().is_ok() {}
+                        publish_offline(&shared, &handle.view().session.project.routes);
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             };
             let origin = (Instant::now(), out.now().unwrap_or_default());
             log::info!(
-                "MIDI output: sequencer client {} port {}",
-                out.addr().client,
-                out.addr().port
+                "MIDI: sequencer client {} (out port {}, in port {})",
+                out.client(),
+                out.addr().port,
+                out.input_port()
             );
+            let mut routing = Routing {
+                rescan: true,
+                ..Routing::default()
+            };
             let mut output = Output {
                 out,
                 origin,
@@ -172,7 +333,22 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 sounding: HashMap::new(),
             };
             loop {
+                output.out.wait(Duration::from_millis(1));
+                while let Some(input) = output.out.read() {
+                    match input {
+                        Input::Changed => routing.rescan = true,
+                        Input::Midi { at, from, msg } => {
+                            routing.arrived(&output.out, at, from, msg);
+                        }
+                    }
+                }
+                if routing.rescan {
+                    // Track outputs look their ports up again as well.
+                    output.ports.clear();
+                    output.scanned = None;
+                }
                 let view = handle.view();
+                routing.update(&output.out, &shared, &view.session.project.routes);
                 let mut sent = false;
                 while let Ok(ev) = events.pop() {
                     let dest = view
@@ -194,8 +370,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 if sent && let Err(e) = output.out.drain() {
                     log::warn!("MIDI: {e}");
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
         })
-        .expect("failed to spawn the MIDI output thread")
+        .expect("failed to spawn the MIDI thread")
 }

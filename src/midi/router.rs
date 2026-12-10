@@ -1,0 +1,227 @@
+//! Which MIDI goes where: the studio's and the project's routes resolved
+//! against the sequencer ports that exist now, the notes each route holds,
+//! and what a changed set of routes has to let go of.  Pure; the MIDI
+//! thread feeds it what arrives and sends what it returns.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use super::rules::{self, Held};
+use super::seq::Addr;
+use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
+
+/// The sequencer client name of `rtpmidid`: its ports are network sessions.
+pub const RTPMIDID: &str = "rtpmidid";
+
+/// Another program's sequencer port.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PortInfo {
+    /// "client:port".
+    pub name: String,
+    pub client: i32,
+    pub port: i32,
+    /// It sends MIDI a route can take.
+    pub input: bool,
+    /// It takes MIDI a route can send.
+    pub output: bool,
+    /// A network session, through `rtpmidid`.
+    pub network: bool,
+}
+
+impl PortInfo {
+    pub fn new(client: &str, port: &str, addr: Addr, input: bool, output: bool) -> PortInfo {
+        PortInfo {
+            name: format!("{client}:{port}"),
+            client: addr.client,
+            port: addr.port,
+            input,
+            output,
+            network: client == RTPMIDID,
+        }
+    }
+
+    pub fn addr(&self) -> Addr {
+        Addr {
+            client: self.client,
+            port: self.port,
+        }
+    }
+}
+
+/// The port `name` stands for among `ports`: "client:port" exactly, a
+/// client's name alone (its first port), or numbers like "20:0".
+pub fn find<'a>(ports: impl Iterator<Item = &'a PortInfo> + Clone, name: &str) -> Option<Addr> {
+    let name = name.trim();
+    if let Some((c, p)) = name.split_once(':')
+        && let (Ok(client), Ok(port)) = (c.trim().parse::<i32>(), p.trim().parse::<i32>())
+    {
+        let addr = Addr { client, port };
+        return ports.into_iter().map(PortInfo::addr).find(|a| *a == addr);
+    }
+    let exact = ports.clone().find(|p| p.name.eq_ignore_ascii_case(name));
+    let by_client = || {
+        ports.into_iter().find(|p| {
+            p.name
+                .split_once(':')
+                .is_some_and(|(client, _)| client.eq_ignore_ascii_case(name))
+        })
+    };
+    exact.or_else(by_client).map(PortInfo::addr)
+}
+
+/// A route, by where it is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Studio(RouteId),
+    Project(RouteId),
+}
+
+/// One end of a running route: another program's port, or one of ours.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum End {
+    Port(Addr),
+    Virtual(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Live {
+    from: End,
+    to: End,
+    rules: Vec<Rule>,
+}
+
+/// What the API and the window show of a route.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RouteState {
+    /// A studio route (else the project's).
+    pub studio: bool,
+    pub id: RouteId,
+    pub from: Endpoint,
+    pub to: Endpoint,
+    pub enabled: bool,
+    /// On, and both ends exist: its MIDI flows.
+    pub live: bool,
+    /// The ends no port stands for now.
+    pub missing: Vec<Endpoint>,
+}
+
+/// What the MIDI thread publishes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RouterStatus {
+    /// Kapellmeister's sequencer client; `None` without an ALSA sequencer.
+    pub client: Option<i32>,
+    /// Other programs' ports.
+    pub ports: Vec<PortInfo>,
+    /// Kapellmeister's own ports that routes name.
+    pub virtual_ports: Vec<String>,
+    pub routes: Vec<RouteState>,
+}
+
+/// The routes, resolved against the ports there are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    live: BTreeMap<Key, Live>,
+    pub routes: Vec<RouteState>,
+    /// The virtual ports every route (on or off) names.
+    pub virtuals: BTreeSet<String>,
+}
+
+impl Table {
+    /// The studio's routes, then the project's, against `ports` (other
+    /// programs' ports only, so no route can loop through our own).
+    pub fn compile(studio: &[Route], project: &[Route], ports: &[PortInfo]) -> Table {
+        let mut table = Table::default();
+        let studio = studio.iter().map(|r| (Key::Studio(r.id), r));
+        let project = project.iter().map(|r| (Key::Project(r.id), r));
+        for (key, route) in studio.chain(project) {
+            let end = |endpoint: &Endpoint, sending: bool| match endpoint {
+                Endpoint::Virtual { name } => Some(End::Virtual(name.clone())),
+                Endpoint::Port { name } => {
+                    let usable = ports
+                        .iter()
+                        .filter(|p| if sending { p.input } else { p.output });
+                    find(usable, name).map(End::Port)
+                }
+            };
+            for endpoint in [&route.from, &route.to] {
+                if let Endpoint::Virtual { name } = endpoint {
+                    table.virtuals.insert(name.clone());
+                }
+            }
+            let (from, to) = (end(&route.from, true), end(&route.to, false));
+            let missing: Vec<Endpoint> = [(&from, &route.from), (&to, &route.to)]
+                .into_iter()
+                .filter(|(end, _)| end.is_none())
+                .map(|(_, endpoint)| endpoint.clone())
+                .collect();
+            let live = route.enabled && missing.is_empty();
+            if let (true, Some(from), Some(to)) = (live, from, to) {
+                let rules = route.rules.clone();
+                table.live.insert(key, Live { from, to, rules });
+            }
+            table.routes.push(RouteState {
+                studio: matches!(key, Key::Studio(_)),
+                id: route.id,
+                from: route.from.clone(),
+                to: route.to.clone(),
+                enabled: route.enabled,
+                live,
+                missing,
+            });
+        }
+        table
+    }
+
+    /// The ports whose MIDI the running routes take.
+    pub fn sources(&self) -> BTreeSet<Addr> {
+        let ports = self.live.values().filter_map(|l| match l.from {
+            End::Port(addr) => Some(addr),
+            End::Virtual(_) => None,
+        });
+        ports.collect()
+    }
+
+    /// Send `msg`, arrived from `from`, through every running route that
+    /// starts there: where each result goes, in route order.
+    pub fn deliver(
+        &self,
+        held: &mut BTreeMap<Key, Held>,
+        from: &End,
+        msg: Msg,
+        out: &mut Vec<(End, Msg)>,
+    ) {
+        let mut produced = Vec::new();
+        for (key, live) in self.live.iter().filter(|(_, l)| l.from == *from) {
+            produced.clear();
+            rules::process(
+                &live.rules,
+                held.entry(*key).or_default(),
+                msg,
+                &mut produced,
+            );
+            out.extend(produced.drain(..).map(|m| (live.to.clone(), m)));
+        }
+    }
+
+    /// Going from this table to `next`: end every note a route holds whose
+    /// ends changed, or which stopped running, where its note-ons went.
+    /// (Its note-offs would no longer arrive, or would go elsewhere.)
+    pub fn retire(&self, next: &Table, held: &mut BTreeMap<Key, Held>, out: &mut Vec<(End, Msg)>) {
+        for (key, live) in &self.live {
+            let same_ends = next
+                .live
+                .get(key)
+                .is_some_and(|n| n.from == live.from && n.to == live.to);
+            if same_ends {
+                continue;
+            }
+            if let Some(mut notes) = held.remove(key) {
+                let mut ends = Vec::new();
+                notes.release_all(&mut ends);
+                out.extend(ends.into_iter().map(|m| (live.to.clone(), m)));
+            }
+        }
+        held.retain(|key, _| next.live.contains_key(key));
+    }
+}
