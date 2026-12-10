@@ -21,6 +21,7 @@ mod midi_io_tests;
 mod midi_loopback_tests;
 mod music_api_tests;
 mod music_tests;
+mod piano_roll_tests;
 mod render_tests;
 mod rhythm_tests;
 mod secrets_tests;

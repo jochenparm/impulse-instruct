@@ -4,7 +4,10 @@
 //! transactions; what is shown comes from its published view.
 
 pub mod icon;
+mod mixer;
+pub(crate) mod piano_roll;
 pub mod theme;
+mod tracks;
 pub mod widgets;
 
 use std::time::Duration;
@@ -27,6 +30,10 @@ pub struct Shell {
     handle: Handle,
     /// Console lines seen at the last repaint.
     console_seen: u64,
+    tempo_drag: Option<f64>,
+    tracks: tracks::Tracks,
+    mixer: mixer::Mixer,
+    roll: piano_roll::PianoRoll,
 }
 
 impl Shell {
@@ -36,6 +43,10 @@ impl Shell {
             api,
             handle,
             console_seen: 0,
+            tempo_drag: None,
+            tracks: Default::default(),
+            mixer: Default::default(),
+            roll: Default::default(),
         }
     }
 
@@ -57,7 +68,23 @@ impl Shell {
             }
             ui.add_space(12.0);
             theme::screen_chip(ui, theme::VOID, |ui| {
-                ui.label(RichText::new(format!("{:.1} BPM", tempo.bpm)).color(theme::HAZE));
+                let mut bpm = self.tempo_drag.unwrap_or(tempo.bpm);
+                let edit = ui.add(
+                    egui::DragValue::new(&mut bpm)
+                        .range(20.0..=400.0)
+                        .speed(0.25)
+                        .fixed_decimals(1)
+                        .update_while_editing(false)
+                        .suffix(" BPM"),
+                );
+                if edit.changed() {
+                    self.tempo_drag = Some(bpm);
+                }
+                if !edit.dragged()
+                    && let Some(bpm) = self.tempo_drag.take()
+                {
+                    self.handle.user("Set tempo", Command::SetTempo { bpm });
+                }
             });
             theme::screen_chip(ui, theme::VOID, |ui| {
                 ui.label(RichText::new(format!("{}/{}", tempo.num, tempo.den)).color(theme::HAZE));
@@ -72,8 +99,6 @@ impl Shell {
                     None => "API off".to_string(),
                 };
                 ui.label(RichText::new(api).color(theme::SMOKE));
-                ui.add_space(8.0);
-                ui.label(RichText::new("no audio engine").color(theme::ASH));
             });
         });
     }
@@ -108,12 +133,6 @@ fn level_color(level: log::Level) -> egui::Color32 {
         log::Level::Debug => theme::SMOKE,
         log::Level::Trace => theme::ASH,
     }
-}
-
-/// A pane with a heading and one line saying it is empty.
-fn empty_pane(ui: &mut egui::Ui, title: &str, note: &str) {
-    widgets::section_header(ui, title);
-    ui.label(RichText::new(note).color(theme::ASH));
 }
 
 impl Shell {
@@ -155,22 +174,52 @@ impl eframe::App for Shell {
         Panel::right("side")
             .frame(pane)
             .resizable(true)
-            .default_size(380.0)
+            .default_size(240.0)
+            .max_size(root.available_width() * 0.32)
             .show(root, |ui| self.side(ui));
+        self.tracks.poll_created(&self.handle);
+        let view = self.handle.view();
+        let session = &view.session;
+        self.tracks.reconcile(session);
         Panel::bottom("mixer")
             .frame(pane)
             .resizable(true)
             .default_size(180.0)
-            .show(root, |ui| empty_pane(ui, "MIXER", "No tracks."));
+            .show(root, |ui| {
+                if let Some(id) =
+                    self.mixer
+                        .show(ui, &session.project, self.tracks.track, &self.handle)
+                {
+                    self.tracks.track = Some(id);
+                    self.tracks.reconcile(session);
+                }
+            });
         Panel::left("tracks")
             .frame(pane)
             .resizable(true)
-            .default_size(220.0)
-            .show(root, |ui| empty_pane(ui, "TRACKS", "No tracks."));
+            .default_size(176.0)
+            .max_size(root.available_width() * 0.40)
+            .show(root, |ui| self.tracks.show(ui, session, &self.handle));
         CentralPanel::default()
             .frame(Frame::NONE.fill(theme::VOID).inner_margin(Margin::same(6)))
             .show(root, |ui| {
-                empty_pane(ui, "ARRANGEMENT", "Nothing arranged.")
+                widgets::section_header(ui, "PIANO ROLL");
+                if let Some((track, clip)) =
+                    self.tracks.clip.and_then(|id| session.project.clip(id))
+                {
+                    let (playing, tick) = self.handle.clock();
+                    let playhead = session
+                        .perf
+                        .active
+                        .get(&track.id)
+                        .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
+                        .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32);
+                    if let Some(cmd) = self.roll.show(ui, clip, session.project.tempo, playhead) {
+                        self.handle.user("Edit piano roll", cmd);
+                    }
+                } else {
+                    self.tracks.editor(ui, &session.project);
+                }
             });
     }
 }

@@ -394,6 +394,7 @@ fn the_mix_plan_follows_the_project_track_order() {
                 role: crate::model::Role::default(),
                 owner: None,
                 instrument: None,
+                mix: Default::default(),
                 midi_out: None,
                 clips: Vec::new(),
             }));

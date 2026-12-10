@@ -99,6 +99,14 @@ pub enum Command {
         track: TrackId,
         plugin: Option<String>,
     },
+    /// Change the supplied fields of the mixer strip. Gain is linear, pan is -1 (left) to 1 (right).
+    SetMix {
+        track: TrackId,
+        gain: Option<f32>,
+        pan: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+    },
     /// Send the track's notes to an ALSA sequencer port ("client:port") as
     /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
     SetMidiOut {
@@ -408,6 +416,7 @@ pub fn apply(
                 owner: None,
                 instrument: None,
                 midi_out: None,
+                mix: Default::default(),
                 clips: Vec::new(),
             }));
             created = Some(Created::Track(id));
@@ -444,6 +453,25 @@ pub fn apply(
                 plugin: plugin.clone(),
             });
             project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
+        }
+        Command::SetMix {
+            track,
+            gain,
+            pan,
+            mute,
+            solo,
+        } => {
+            let t = writable_track(&project, author, *track)?;
+            let mix = crate::model::StripMix {
+                gain: gain.unwrap_or(t.mix.gain),
+                pan: pan.unwrap_or(t.mix.pan),
+                mute: mute.unwrap_or(t.mix.mute),
+                solo: solo.unwrap_or(t.mix.solo),
+            };
+            if !(0.0..=2.0).contains(&mix.gain) || !(-1.0..=1.0).contains(&mix.pan) {
+                return invalid("gain must be 0..=2 and pan must be -1..=1");
+            }
+            project = edit_track(project, *track, |t| Ok(Track { mix, ..t }))?;
         }
         Command::SetMidiOut {
             track,

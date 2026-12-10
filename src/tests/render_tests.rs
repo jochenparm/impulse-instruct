@@ -38,6 +38,7 @@ fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
             swing,
             ..Tempo::default()
         },
+        muted: Default::default(),
         tracks: vec![TrackPlay {
             track: TrackId(0),
             clip: ClipId(1),
@@ -307,4 +308,16 @@ fn a_clip_launched_on_a_later_bar_starts_its_first_pass_there() {
     cur.tracks[0].launch = u64::from(BAR);
     let (events, _) = golden(cur, None, u64::from(2 * BAR) * SPT);
     assert_eq!(events, [on(3840, 36), off(4080, 36)]);
+}
+
+#[test]
+fn mute_cuts_a_held_midi_note_at_the_switch_sample() {
+    let a = snap(120.0, 0.0, BAR, vec![n(1, 0, crate::model::PPQ, 60)]);
+    let mut b = a.clone();
+    b.tracks.clear();
+    b.muted.insert(TrackId(0));
+    b.switch_at = Some(10);
+    let (events, switched) = play(a, Some((128, b)), 128, 512);
+    assert_eq!(switched, Some(250));
+    assert_eq!(events, vec![(0, true, 60), (250, false, 60)]);
 }
