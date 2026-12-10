@@ -13,7 +13,6 @@ use crossbeam_channel::Sender;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::llm::LlmInput;
 use crate::state::{AppState, apply_llm_update, lock_params, unlock_params};
@@ -136,6 +135,7 @@ pub use midi_import::{MidiImportRequest, MidiImportResponse, post_midi_import};
 mod ui_prefs_api;
 pub use ui_prefs_api::post_ui_prefs;
 
+pub mod guard;
 pub mod ws;
 pub use ws::{ws_state_handler, ws_state_hash};
 
@@ -346,12 +346,7 @@ async fn post_collapse(
 
 // ─── Server entry point ───────────────────────────────────────────────────────
 
-pub fn build_router(api_state: ApiState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
+pub fn build_router(api_state: ApiState, guard: guard::Guard) -> Router {
     Router::new()
         .route("/api/state", get(get_state))
         .route("/api/ws/state", get(ws_state_handler))
@@ -392,15 +387,27 @@ pub fn build_router(api_state: ApiState) -> Router {
         .route("/api/midi/import", post(post_midi_import))
         .route("/api/midi/granulise", post(post_midi_granulise))
         .route("/api/ui_prefs", post(post_ui_prefs))
-        .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(guard, guard::guard_mw))
         .with_state(api_state)
 }
 
-pub async fn run_server(api_state: ApiState, port: u16) -> anyhow::Result<()> {
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    log::info!("HTTP API listening on http://{}", addr);
+pub async fn run_server(
+    api_state: ApiState,
+    host: std::net::IpAddr,
+    port: u16,
+    guard: guard::Guard,
+) -> anyhow::Result<()> {
+    let addr = std::net::SocketAddr::new(host, port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    log::info!(
+        "HTTP API listening on http://{addr}{}",
+        if guard.token.is_some() {
+            " (Bearer token required)"
+        } else {
+            ""
+        }
+    );
 
-    axum::serve(listener, build_router(api_state)).await?;
+    axum::serve(listener, build_router(api_state, guard)).await?;
     Ok(())
 }

@@ -44,10 +44,15 @@ use std::sync::Arc;
 pub struct OscListener;
 
 impl OscListener {
-    pub fn start(port: u16, state: Arc<RwLock<AppState>>, llm_tx: Sender<LlmInput>) -> Self {
+    pub fn start(
+        host: std::net::IpAddr,
+        port: u16,
+        state: Arc<RwLock<AppState>>,
+        llm_tx: Sender<LlmInput>,
+    ) -> Self {
         std::thread::Builder::new()
             .name("osc".into())
-            .spawn(move || run_osc_loop(port, state, llm_tx))
+            .spawn(move || run_osc_loop(host, port, state, llm_tx))
             .expect("failed to spawn OSC thread");
         Self
     }
@@ -76,9 +81,18 @@ pub(crate) enum OscAction {
 
 // ─── Receive loop ─────────────────────────────────────────────────────────────
 
-fn run_osc_loop(port: u16, state: Arc<RwLock<AppState>>, llm_tx: Sender<LlmInput>) {
-    let addr = format!("0.0.0.0:{port}");
-    let socket = match std::net::UdpSocket::bind(&addr) {
+fn run_osc_loop(
+    host: std::net::IpAddr,
+    port: u16,
+    state: Arc<RwLock<AppState>>,
+    llm_tx: Sender<LlmInput>,
+) {
+    let addr = std::net::SocketAddr::new(host, port);
+    if !host.is_loopback() {
+        // OSC has no authentication, and /impulse/prompt starts billed inference.
+        log::warn!("OSC: unauthenticated and reachable beyond this machine on udp://{addr}");
+    }
+    let socket = match std::net::UdpSocket::bind(addr) {
         Ok(s) => {
             log::info!("OSC: listening on udp://{addr}");
             s
