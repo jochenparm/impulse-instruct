@@ -276,3 +276,70 @@ fn automation_runs_in_straight_lines_between_its_points() {
     };
     assert_eq!(empty.value_at(0.0), None);
 }
+
+#[test]
+fn undoing_an_insert_parameter_restores_what_the_plugin_played() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use km_ipc::wire::ParamInfo;
+
+    use crate::conductor::Handle;
+    use crate::engine::params::Parameters;
+
+    let (handle, _ports, _) = crate::conductor::spawn(session(), Box::new(|_| true));
+    let submit = |cmds| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "test".into(),
+            at: At::Now,
+            cmds,
+        };
+        let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
+        done.expect("the conductor answers").expect("it applies")
+    };
+    let done = submit(vec![
+        add_insert(StripRef::Master, "clap:fx", None),
+        add_insert(StripRef::Master, "clap:fx", None),
+    ]);
+    let [Created::Insert(dragged), Created::Insert(typed)] = done.created[..] else {
+        panic!("{:?}", done.created);
+    };
+    let gain = ParamInfo {
+        id: 1,
+        name: "gain".into(),
+        min: 0.0,
+        max: 2.0,
+        value: 1.0,
+        ..ParamInfo::default()
+    };
+    let bank = || Arc::new(Parameters::new("clap:fx".into(), vec![gain.clone()]));
+    let shared = handle.shared();
+    shared.publish_insert_controls([(dragged, bank()), (typed, bank())].into_iter());
+    let gain_of = |handle: &Handle, insert| {
+        let view = handle.view();
+        let (_, _, i) = view.session.project.insert(insert).expect("the insert");
+        i.params.get(&1).copied()
+    };
+    let set = |insert, value| Command::SetInsertParam {
+        insert,
+        id: 1,
+        value,
+    };
+
+    // Turned in the plugin's own window from 1.5, after its bank was read.
+    handle.user_edit("Set gain", set(dragged, 0.5), Some(1.5));
+    let until = Instant::now() + Duration::from_secs(5);
+    while gain_of(&handle, dragged) != Some(0.5) {
+        assert!(Instant::now() < until, "the edit never landed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let undone = handle.undo().recv_timeout(Duration::from_secs(5));
+    assert_eq!(undone.unwrap().as_deref(), Some("Set gain"));
+    assert_eq!(gain_of(&handle, dragged), Some(1.5));
+
+    // Without a gesture, undo returns to the value the plugin reported.
+    submit(vec![set(typed, 0.25)]);
+    handle.undo().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(gain_of(&handle, typed), Some(1.0));
+}

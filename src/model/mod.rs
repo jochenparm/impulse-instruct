@@ -364,6 +364,23 @@ impl Project {
         })
     }
 
+    /// Insert `id`, to change in place (its track or bus copied if shared).
+    pub fn insert_mut(&mut self, id: InsertId) -> Option<&mut Insert> {
+        let (strip, at, _) = self.insert(id)?;
+        let inserts = match strip {
+            StripRef::Track { track } => {
+                let t = self.tracks.iter_mut().find(|t| t.id == track)?;
+                &mut Arc::make_mut(t).inserts
+            }
+            StripRef::Bus { bus } => {
+                let b = self.buses.iter_mut().find(|b| b.id == bus)?;
+                &mut Arc::make_mut(b).inserts
+            }
+            StripRef::Master => &mut self.master.inserts,
+        };
+        inserts.get_mut(at)
+    }
+
     /// The track holding clip `id`, and the clip.
     pub fn clip(&self, id: ClipId) -> Option<(&Arc<Track>, &Arc<Clip>)> {
         self.tracks
