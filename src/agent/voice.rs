@@ -93,11 +93,20 @@ pub fn player(supervisor: Option<Supervisor>) -> Gives<Speech> {
         let mut inputs = inputs.lock().unwrap_or_else(|e| e.into_inner());
         let mut rest = speech.samples.as_slice();
         let (mut moved, mut reopened) = (Instant::now(), false);
+        // An input kept from the project before is not this track's.
+        if inputs.get(&track).is_some_and(PcmInput::retired) {
+            inputs.remove(&track);
+        }
         while !rest.is_empty() {
             let input = match inputs.entry(track) {
                 Entry::Occupied(input) => input.into_mut(),
                 Entry::Vacant(slot) => slot.insert(supervisor.pcm_input(track)?),
             };
+            if input.retired() {
+                // Another project was opened while this line played.
+                inputs.remove(&track);
+                return Err(crate::conductor::REPLACED.into());
+            }
             let took = input.push(rest, speech.rate);
             rest = &rest[took..];
             if took > 0 {

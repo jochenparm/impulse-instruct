@@ -363,13 +363,13 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
         }),
         set_state: Arc::new({
             let loaded = loaded.clone();
-            move |track, _, state| {
+            move |track, _, state, _| {
                 loaded.lock().unwrap().push((track, state));
                 Ok(())
             }
         }),
         presets: Arc::new(|_, _| Ok(shipped())),
-        load_preset: Arc::new(move |track, _, id| {
+        load_preset: Arc::new(move |track, _, id, _| {
             loaded.lock().unwrap().push((track, id.into_bytes()));
             Ok(())
         }),
@@ -695,7 +695,7 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
     let (observed, entered) = std::sync::mpsc::channel();
     let (release, gate) = std::sync::mpsc::channel();
     let gate = Mutex::new(gate);
-    outside.set_state = Arc::new(move |track, plugin, state| {
+    outside.set_state = Arc::new(move |track, plugin, state, epoch| {
         observed
             .send((track, state.clone()))
             .map_err(|e| e.to_string())?;
@@ -705,7 +705,7 @@ fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
         }
-        set_state(track, plugin, state)
+        set_state(track, plugin, state, epoch)
     });
     let mut session = rig();
     Arc::make_mut(&mut session.project.tracks[0]).owner = None;
