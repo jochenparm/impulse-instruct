@@ -13,6 +13,7 @@ cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
 cargo test --workspace surge_xt -- --ignored   # Surge XT plays A4 through the engine
 ./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
 cargo run -- --mock                  # the Producer never calls a provider (a keyword stand-in answers)
+cargo run -- device-profile "Name" chart.txt   # a hardware profile from MIDI documentation (billed, no window)
 cargo test live_ -- --ignored        # billed live checks, need a key (one Producer turn: a few cents)
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
 ./scripts/run-tests.sh --coverage    # HTML coverage report
@@ -53,15 +54,19 @@ Linux only.
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
 | `src/agent/mod.rs` | **The agents**: the band leader thread and `Handle` (prompt, cancel, jam, heat). `take_turn` runs one turn for the Producer or a player and lands what it staged as one transaction (`submit_expecting`, staged again on the current project if ids moved); `prompt_turn` is a Producer turn for the user. |
-| `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session. The Producer's tools: the command catalog minus lock/unlock, five read tools (`listen` among them: it hears the live project, not the turn's own changes), and the band tools (`hire_player`, `dismiss_player`, `plan_section`). A player's tools: its own clips, notes and sound, and `write_part`; on its copy every other track belongs to someone else. `replay` rewrites a turn's ids for a newer project. The standing prompts. |
+| `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session. The Producer's tools: the command catalog minus lock/unlock, the read tools (`listen` hears the live project, not the turn's own changes; `list_params` also reads inserts; `find_sounds`, `find_styles`), `save_sound` and `load_sound` (staged as effects, carried out once the turn has landed), and the band tools (`hire_player`, `dismiss_player`, `plan_section`). A player's tools: its own clips, notes and sound, and `write_part`; on its copy every other track belongs to someone else. `replay` rewrites a turn's ids for a newer project. The standing prompts. |
 | `src/agent/schedule.rs`, `src/agent/jam.rs` | **The jam**: `schedule` (pure) says who starts what on each bar, `after` what follows from an event: plan, compose, touch, launch, extend, back-off. `jam.rs`: the band (whoever owns tracks), what each kind of turn is told, the section switch. A jam turn is also told what the user changed since that agent's last one (`user_edits`). |
 | `src/agent/listen.rs` | **What an agent hears**: `report` (pure) turns the last seconds of a track, a bus or the master (`Supervisor::listen`) into text: peak and average level, four band levels from an averaged spectrum per channel, stereo width and side, the lowest strong pitch, a triad only when one really sounds, onsets per bar. `agent::ears` reaches the engine and waits once for a point that was not kept yet. |
+| `src/agent/outside.rs` | **What agents reach outside the project**: `Outside { ears, state, set_state, presets, load_preset, home }`, built on the supervisor (`Outside::new`) or by tests. Every turn takes one. |
+| `src/agent/profile.rs` | **What is known about a plugin**: `write_profile` (one model call per 800 parameters, the answer checked against the plugin), `Profiles` (`~/.kapellmeister/profiles/`: `save_new` never writes over a file, `touch` adds a parameter the user moved), `notes` (what a turn's opening says). The band leader asks for a profile the first time a plugin runs without one. |
+| `src/agent/sounds.rs` | **The sound library**: `Sounds` (`~/.kapellmeister/sounds/`: `<id>.json` and `<id>.state`, and the presets each plugin exposes in `presets/`), `rows` (search), `keep` and `put` (through the engine, after a turn has landed). `listen::tags` describes a kept sound from what was heard. |
+| `src/agent/device_profile.rs`, `src/midi/device.rs` | Hardware profiles: `write_device_profile` has a model extract named CC, NRPN and SysEx parameters from MIDI documentation (always unreviewed), `from_file` is the `device-profile` command; `DeviceProfile`, `load_profile`, `encode_param` (pure) in `midi/device.rs`. |
 | `src/llm/chat.rs` | The tool-calling conversation: `ChatBackend::round`, and the pure request bodies and reply parsing for both wire formats (OpenAI Responses, Anthropic Messages). |
 | `src/llm/backend.rs` | The HTTPS backend behind `ChatBackend`: one retry, error taxonomy, what a call cost and the session's spend. Everything but `post` is pure. |
 | `src/llm/mock.rs` | A stand-in model: scripted for tests, keyword-driven for `--mock` and for running without a key. |
 | `src/llm/tool_schema.rs` | Strict tool schemas derived from Rust types (schemars) for the Responses API. |
 | `src/llm/tts.rs` | Speech through the Realtime API (WebSocket). |
-| `src/llm/styles.rs` | Genre briefs from `styles.json`. |
+| `src/llm/styles.rs` | The style catalogue from `styles.json`: per genre a tempo, key, line-up of tracks and effects, brief and a starting bar; `Style::sheet` and `StyleCatalog::find` are what the `find_styles` tool answers. |
 | `src/config.rs` | `config.json`: providers, models (each with its price and its `extra` request fields), the model per agent role, the session's spending limit in dollars, speech model and voices. |
 | `src/secrets.rs` | API keys and the API token: environment first, then `.env`. |
 | `src/console.rs` | Logger: stderr plus the console pane. |
