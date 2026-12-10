@@ -136,9 +136,10 @@ checks their spacing; it refuses to run if anything else listens there.
 cargo test midi_loopback -- --ignored --nocapture
 ```
 
-The routing test runs routes end to end through the sequencer with a test
-client of its own: a route that waits for its ports, a virtual port, and
-ports that go away.
+The routing tests run end to end through the sequencer with test clients of
+their own: a route that waits for its ports, a virtual port, ports that go
+away, notes played into a track, recording on exact ticks, learning a
+controller, and panic.  They take turns, as learning listens to every port.
 
 ```bash
 cargo test midi_thru -- --ignored
