@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Active, Clip, ClipId, Cond, Instrument, LockTarget, MidiOut, Note, Performance, Project, Role,
-    Tempo, Track, TrackId,
+    Scene, SceneId, Song, SongSlot, SongTransport, Tempo, Track, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -187,6 +187,33 @@ pub enum Command {
     StopClip {
         track: TrackId,
     },
+    AddScene {
+        name: String,
+    },
+    RenameScene {
+        scene: SceneId,
+        name: String,
+    },
+    RemoveScene {
+        scene: SceneId,
+    },
+    /// Assign a clip belonging to this track, or clear its cell.
+    SetSceneClip {
+        scene: SceneId,
+        track: TrackId,
+        clip: Option<ClipId>,
+    },
+    /// Replace the ordered song chain in a single undoable edit.
+    SetSong {
+        slots: Vec<SongSlot>,
+        looped: bool,
+    },
+    /// Launch the scene's occupied cells together on the next bar.
+    LaunchScene {
+        scene: SceneId,
+    },
+    /// Start the song chain from its first scene on the next bar.
+    PlaySong,
     Play,
     Stop,
 }
@@ -197,7 +224,12 @@ impl Command {
     pub fn edits_project(&self) -> bool {
         !matches!(
             self,
-            Command::LaunchClip { .. } | Command::StopClip { .. } | Command::Play | Command::Stop
+            Command::LaunchClip { .. }
+                | Command::StopClip { .. }
+                | Command::LaunchScene { .. }
+                | Command::PlaySong
+                | Command::Play
+                | Command::Stop
         )
     }
 }
@@ -216,6 +248,7 @@ pub struct Transaction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Created {
+    Scene(SceneId),
     Track(TrackId),
     Clip(ClipId),
 }
@@ -223,6 +256,7 @@ pub enum Created {
 /// Why a command was not applied.  Readable: agents get it back as text.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Refusal {
+    NoScene(SceneId),
     NoTrack(TrackId),
     NoClip(ClipId),
     Locked(LockTarget),
@@ -235,6 +269,7 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::NoTrack(id) => write!(f, "there is no {id}"),
+            Refusal::NoScene(id) => write!(f, "there is no scene {}", id.0),
             Refusal::NoClip(id) => write!(f, "there is no {id}"),
             Refusal::Locked(LockTarget::Track(id)) => {
                 write!(f, "{id} is locked: only the user may change it")
@@ -457,6 +492,14 @@ pub fn apply(
             let clips: Vec<ClipId> = t.clips.iter().map(|c| c.id).collect();
             remove_param_locks(&mut project, author, *track)?;
             project.tracks.retain(|t| t.id != *track);
+            for scene in &mut project.scenes {
+                if scene.clips.contains_key(track) {
+                    Arc::make_mut(scene).clips.remove(track);
+                }
+            }
+            if let Some(song) = &mut perf.song {
+                song.overrides.remove(track);
+            }
             project.locks.retain(|l| match l {
                 LockTarget::Track(id) => id != track,
                 LockTarget::Clip(id) => !clips.contains(id),
@@ -578,6 +621,7 @@ pub fn apply(
                 Ok(t)
             })?;
             if launch.unwrap_or(false) {
+                perf.take_over(*track);
                 perf.active.insert(
                     *track,
                     Active {
@@ -597,6 +641,11 @@ pub fn apply(
                 Ok(t)
             })?;
             project.locks.remove(&LockTarget::Clip(*clip));
+            for scene in &mut project.scenes {
+                if scene.clips.get(&track) == Some(clip) {
+                    Arc::make_mut(scene).clips.remove(&track);
+                }
+            }
             if perf.active.get(&track).is_some_and(|a| a.clip == *clip) {
                 perf.active.remove(&track);
             }
@@ -722,9 +771,110 @@ pub fn apply(
                 project.locks.remove(target);
             }
         }
+        Command::AddScene { name } => {
+            let id = SceneId(project.next_id);
+            project.next_id += 1;
+            project.scenes.push(Arc::new(Scene {
+                id,
+                name: name.clone(),
+                clips: Default::default(),
+            }));
+            created = Some(Created::Scene(id));
+        }
+        Command::RenameScene { scene, name } => {
+            let row = project.scene_mut(*scene).ok_or(Refusal::NoScene(*scene))?;
+            row.name.clone_from(name);
+        }
+        Command::RemoveScene { scene } => {
+            let row = project.scene(*scene).ok_or(Refusal::NoScene(*scene))?;
+            for (&track, &clip) in &row.clips {
+                let t = project.track(track).ok_or(Refusal::NoTrack(track))?;
+                writable(&project, author, t, Some(clip))?;
+            }
+            project.scenes.retain(|s| s.id != *scene);
+            if project.song.slots.iter().any(|s| s.scene == *scene) {
+                Arc::make_mut(&mut project.song)
+                    .slots
+                    .retain(|s| s.scene != *scene);
+            }
+            if project.song.slots.is_empty() && perf.song.take().is_some() {
+                perf.playing = false;
+            }
+        }
+        Command::SetSceneClip { scene, track, clip } => {
+            let t = writable_track(&project, author, *track)?;
+            let previous = project
+                .scene(*scene)
+                .ok_or(Refusal::NoScene(*scene))?
+                .clips
+                .get(track)
+                .copied();
+            writable(&project, author, t, previous)?;
+            if let Some(id) = clip {
+                if !t.clips.iter().any(|c| c.id == *id) {
+                    return invalid(format!("{id} does not belong to {track}"));
+                }
+                writable(&project, author, t, Some(*id))?;
+                project
+                    .scene_mut(*scene)
+                    .ok_or(Refusal::NoScene(*scene))?
+                    .clips
+                    .insert(*track, *id);
+            } else {
+                project
+                    .scene_mut(*scene)
+                    .ok_or(Refusal::NoScene(*scene))?
+                    .clips
+                    .remove(track);
+            }
+        }
+        Command::SetSong { slots, looped } => {
+            for s in slots {
+                if s.bars == 0 {
+                    return invalid("a song slot needs at least one bar");
+                }
+                if project.scene(s.scene).is_none() {
+                    return Err(Refusal::NoScene(s.scene));
+                }
+            }
+            project.song = Arc::new(Song {
+                slots: slots.clone(),
+                looped: *looped,
+            });
+            if slots.is_empty() && perf.song.take().is_some() {
+                perf.playing = false;
+            }
+        }
+        Command::LaunchScene { scene } => {
+            let row = project.scene(*scene).ok_or(Refusal::NoScene(*scene))?;
+            for (&id, &clip) in &row.clips {
+                let t = project.track(id).ok_or(Refusal::NoTrack(id))?;
+                writable(&project, author, t, Some(clip))?;
+                perf.take_over(id);
+                perf.active.insert(
+                    id,
+                    Active {
+                        clip,
+                        launch: at_tick,
+                    },
+                );
+            }
+            perf.playing = true;
+        }
+        Command::PlaySong => {
+            if project.song.slots.is_empty() {
+                return invalid("the song chain is empty");
+            }
+            perf.song = Some(SongTransport {
+                start: at_tick,
+                overrides: Default::default(),
+            });
+            perf.playing = true;
+        }
         Command::LaunchClip { clip } => {
             let (track, _) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
             writable(&project, author, track, None)?;
+            perf.take_over(track.id);
             perf.active.insert(
                 track.id,
                 Active {
@@ -735,6 +885,7 @@ pub fn apply(
         }
         Command::StopClip { track } => {
             writable_track(&project, author, *track)?;
+            perf.take_over(*track);
             perf.active.remove(track);
         }
         Command::Play => perf.playing = true,

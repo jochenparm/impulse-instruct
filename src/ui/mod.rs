@@ -8,6 +8,8 @@ pub(crate) mod instrument;
 mod mixer;
 pub(crate) mod piano_roll;
 pub mod producer;
+mod scenes;
+pub(crate) mod step_grid;
 pub mod theme;
 mod tracks;
 pub mod widgets;
@@ -26,6 +28,13 @@ const CONSOLE_POLL: Duration = Duration::from_millis(250);
 /// How often the position display updates while playing.
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Editor {
+    Piano,
+    Steps,
+    Scenes,
+}
+
 pub struct Shell {
     /// Where the HTTP API listens; `None` when it is off.
     api: Option<String>,
@@ -39,6 +48,9 @@ pub struct Shell {
     mixer: mixer::Mixer,
     roll: piano_roll::PianoRoll,
     producer: producer::ProducerPanel,
+    editor: Editor,
+    scenes: scenes::Scenes,
+    steps: step_grid::Steps,
 }
 
 impl Shell {
@@ -61,6 +73,9 @@ impl Shell {
             mixer: Default::default(),
             roll: Default::default(),
             producer: producer::ProducerPanel::new(agent),
+            editor: Editor::Piano,
+            scenes: Default::default(),
+            steps: Default::default(),
         }
     }
 
@@ -232,22 +247,33 @@ impl eframe::App for Shell {
             .min_size(168.0)
             .default_size(176.0)
             .max_size(root.available_width() * 0.40)
-            .show(root, |ui| self.tracks.show(ui, session, &self.handle));
+            .show(root, |ui| self.tracks.show(ui, &view, &self.handle));
         CentralPanel::default()
             .frame(Frame::NONE.fill(theme::VOID).inner_margin(Margin::same(6)))
             .show(root, |ui| {
-                widgets::section_header(ui, "PIANO ROLL");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.editor, Editor::Piano, "Piano roll");
+                    ui.selectable_value(&mut self.editor, Editor::Steps, "Steps");
+                    ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
+                });
+                if self.editor == Editor::Scenes {
+                    self.scenes
+                        .show(ui, &session.project, &session.perf, &self.handle);
+                    return;
+                }
                 if let Some((track, clip)) =
                     self.tracks.clip.and_then(|id| session.project.clip(id))
                 {
                     let (playing, tick) = self.handle.clock();
-                    let playhead = session
-                        .perf
-                        .active
-                        .get(&track.id)
+                    let playhead = view
+                        .active_at(track.id, tick.max(0.0) as u64)
                         .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
                         .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32);
-                    if let Some(cmd) = self.roll.show(ui, clip, session.project.tempo, playhead) {
+                    if self.editor == Editor::Steps {
+                        self.steps.show(ui, clip, playhead, &self.handle);
+                    } else if let Some(cmd) =
+                        self.roll.show(ui, clip, session.project.tempo, playhead)
+                    {
                         self.handle.user("Edit piano roll", cmd);
                     }
                 } else {

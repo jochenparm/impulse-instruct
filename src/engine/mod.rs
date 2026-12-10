@@ -165,11 +165,21 @@ impl Engine {
             // A snapshot can replace a pending one, which goes back.
             let room = self.clock.retire.slots() > 0;
             let msg = match self.clock.from_conductor.peek() {
+                Ok(ClockMsg::BeforeBar { .. }) if self.clock.retire.slots() < 2 => break,
                 Ok(ClockMsg::Snapshot(_)) if !room => break,
                 Ok(_) => self.clock.from_conductor.pop().expect("peeked"),
                 Err(_) => break,
             };
             match msg {
+                ClockMsg::BeforeBar { now, on_bar } => {
+                    if let Some(old) = self.cur.replace(now) {
+                        let _ = self.clock.retire.push(old);
+                    }
+                    if let Some(old) = self.next.replace(on_bar) {
+                        let _ = self.clock.retire.push(old);
+                    }
+                    self.state.recheck_mutes = true;
+                }
                 ClockMsg::Snapshot(snap) => {
                     if self.cur.is_none() {
                         self.cur = Some(snap);
@@ -239,6 +249,7 @@ impl Engine {
             0 => None,
             _ => self.next.as_deref(),
         };
+        let was_playing = self.state.playing;
         let switched = render_block(
             cur,
             next,
@@ -247,6 +258,12 @@ impl Engine {
             sr,
             &mut self.events,
         );
+        if was_playing && !self.state.playing {
+            self.shared
+                .clock
+                .song_finished
+                .store(true, Ordering::Release);
+        }
         for e in self.events.as_slice() {
             let _ = self.midi.push(Timed {
                 due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
