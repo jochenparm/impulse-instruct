@@ -336,13 +336,21 @@ impl Backend for Vst3Backend {
         if set != kResultOk {
             return Err(format!("the plugin did not switch to preset {id}"));
         }
-        self.handler.to_audio(param, value);
+        let queued = self.handler.to_audio(param, value);
+        if split && !queued {
+            // Edits from the plugin's window fill the way to the processor.
+            // SAFETY: as above.
+            unsafe { self.controller.setParamNormalized(param, before) };
+            return Err("the plugin is busy with edits, so it cannot switch presets now".into());
+        }
         if split {
             if !self.handler.wait_taken(PRESET_WAIT) {
-                // No block came: switch both halves back, so they agree.
-                // SAFETY: as above.
-                unsafe { self.controller.setParamNormalized(param, before) };
-                self.handler.to_audio(param, before);
+                // No block came: switch both halves back, so they agree; if
+                // the old value cannot follow, both switch once blocks run.
+                if self.handler.to_audio(param, before) {
+                    // SAFETY: as above.
+                    unsafe { self.controller.setParamNormalized(param, before) };
+                }
                 return Err(
                     "the plugin's audio is not running, so it cannot switch presets".into(),
                 );
