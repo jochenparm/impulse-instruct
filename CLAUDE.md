@@ -170,8 +170,3 @@ GET  /api/bounce                 {"state": "idle" | "running" (progress) | "done
 
 `POST /api/cmd` answers `{"rev", "created"}`, or 409 with the refusal (an unknown
 plugin key included).
-
-## Not yet built
-
-- Plugin parameters set from the app, and plugin state in project files.
-- Editors (piano roll, step grid, scenes, timeline), the mixer, MCP.
