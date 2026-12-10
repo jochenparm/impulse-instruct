@@ -204,3 +204,66 @@ pub fn encode_param(
         }
     })
 }
+
+/// Identifiers of installed profiles, in the order shown in the device panel.
+pub fn list_profiles(dir: &Path) -> Result<Vec<String>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && path.is_file()
+            && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// The MIDI thread only takes device messages produced by a named parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterSend {
+    pub(super) label: std::sync::Arc<str>,
+    pub(super) messages: Vec<Vec<u8>>,
+}
+
+impl ParameterSend {
+    pub fn prepare(
+        profile: &DeviceProfile,
+        name: &str,
+        channel: u8,
+        value: u16,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            label: format!("{} · {name}", profile.definition().name).into(),
+            messages: encode_param(profile, name, channel, value)?,
+        })
+    }
+}
+
+/// Queue one parameter change using the device file currently on disk.
+pub fn send(
+    shared: &crate::conductor::Shared,
+    id: &str,
+    port: &str,
+    name: &str,
+    channel: u8,
+    value: u16,
+) -> Result<(), String> {
+    let profile = load_profile(&profile_dir(), id)?;
+    let param = ParameterSend::prepare(&profile, name, channel, value)?;
+    let status = shared.routing();
+    if super::router::find(status.ports.iter().filter(|p| p.output), port).is_none() {
+        return Err(format!("no MIDI output destination named {port}"));
+    }
+    shared.midi(super::io::MidiRequest::Device {
+        port: port.into(),
+        param,
+    })
+}

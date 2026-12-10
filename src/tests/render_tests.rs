@@ -40,6 +40,7 @@ fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
             ..Tempo::default()
         },
         muted: Default::default(),
+        modulators: Vec::new(),
         tracks: vec![TrackPlay {
             track: TrackId(0),
             clip: ClipId(1),
@@ -85,7 +86,9 @@ fn play(
             let (on, pitch) = match e.kind {
                 EventKind::NoteOn { pitch, .. } => (true, pitch),
                 EventKind::NoteOff { pitch } => (false, pitch),
-                EventKind::Param { .. } => panic!("no automation here"),
+                EventKind::ModParam { .. } | EventKind::Param { .. } => {
+                    panic!("no automation here")
+                }
             };
             events.push((at + u64::from(e.frame), on, pitch));
         }

@@ -12,13 +12,41 @@ use crate::model::routing::{Route, RouteId};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
+pub struct ClockPortsConfig {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+impl ClockPortsConfig {
+    pub fn check(&self) -> Result<(), String> {
+        if self
+            .input
+            .iter()
+            .chain(&self.output)
+            .any(|s| s.trim().is_empty())
+        {
+            return Err("a MIDI clock port needs a name".into());
+        }
+        if let (Some(input), Some(output)) = (&self.input, &self.output)
+            && input.trim().eq_ignore_ascii_case(output.trim())
+        {
+            return Err("the MIDI clock source and destination must differ".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct Studio {
+    pub clock: ClockPortsConfig,
     pub routes: Vec<Route>,
 }
 
 impl Studio {
     /// The same routes, each checked, numbered by place from 0.
     pub fn checked(mut self) -> Result<Studio, String> {
+        self.clock.check()?;
         for (at, route) in self.routes.iter_mut().enumerate() {
             route.id = RouteId(at as u32);
             route
@@ -79,7 +107,24 @@ pub fn open(shared: &Shared, file: PathBuf) {
 /// Replace the studio's routes: checked, saved (when the studio has a
 /// file) and then in force.  The studio as it now is.
 pub fn update(shared: &Shared, routes: Vec<Route>) -> Result<Studio, String> {
-    let studio = Studio { routes }.checked()?;
+    update_settings(shared, Some(routes), None)
+}
+
+/// Update only the supplied settings, including when a route-only client saves.
+pub fn update_settings(
+    shared: &Shared,
+    routes: Option<Vec<Route>>,
+    clock: Option<ClockPortsConfig>,
+) -> Result<Studio, String> {
+    let _edit = shared.studio_edit.lock().unwrap_or_else(|e| e.into_inner());
+    let mut studio = (*shared.studio()).clone();
+    if let Some(routes) = routes {
+        studio.routes = routes;
+    }
+    if let Some(clock) = clock {
+        studio.clock = clock;
+    }
+    let studio = studio.checked()?;
     if let Some(file) = shared.studio_file() {
         save(&file, &studio)?;
     }

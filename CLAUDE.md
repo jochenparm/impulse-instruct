@@ -5,7 +5,7 @@
 ```bash
 cargo check                          # fast type-check, no binary
 cargo build -p kapellmeister -p km-host   # debug build of the app and its plugin helper
-cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio
+cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link
 ./start.sh                           # release build of app + plugin helper, then launch
 ./start.sh --dev                     # debug build + verbose log
 cargo test --workspace               # unit tests, no network/audio/display (builds km-host first)
@@ -51,6 +51,9 @@ Linux only.
 | `src/midi/rules.rs`, `src/midi/router.rs` | Pure: `process` runs a message through rules (`Held` keeps what each note-on became, so its note-off follows); `Table::compile` resolves routes against the ports there are, `deliver` and `retire` (ends the notes of a route that moved or stopped). |
 | `src/midi/monitor.rs` | Taps from the MIDI thread through a ring into a bounded log (`Shared::monitor`); `Filter` is a route's `Match` plus direction and port; pure statistics: counts, `clock_stats` (tempo, jitter), hanging notes; capture as JSON lines. |
 | `src/midi/record.rs` | `Take`: notes routed to the armed track, at `Anchor::tick_at` of their kernel timestamp; `finish` makes the clip (from the bar of the first note). The MIDI thread adds it as "Take N" when the song stops. |
+| `src/midi/clock_sync.rs`, `src/sync/runtime.rs` | MIDI clock and song position, and opt-in Link tempo and bar phase. Both use the conductor's audible block anchor. |
+| `src/model/modulation.rs`, `src/midi/modulation.rs` | Transport-synced plugin parameters and controller output. |
+| `src/midi/device.rs`, `src/ui/devices.rs` | Named hardware profiles, reviewed SysEx and the Devices panel. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
 | `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. Not mounted in the window yet. |
@@ -132,7 +135,7 @@ GET  /api/log?since=<rev>        log entries after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
-GET  /api/midi/studio            the studio's routes; PUT {"routes": [...]} replaces them (checked whole)
+GET  /api/midi/studio            studio routes and clock ports; PUT updates the supplied settings
 GET  /api/midi/monitor?since=N   records after N; POST {"since", "limit", "filter"} filters
 GET  /api/midi/stats             per port and way: counts, clock tempo and jitter, hanging notes
 POST /api/midi/capture           {"on": bool}

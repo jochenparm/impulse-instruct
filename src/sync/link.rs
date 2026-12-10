@@ -1,38 +1,8 @@
-// ─── sync/link.rs ────────────────────────────────────────────────────────────
-// Ableton Link integration — bidirectional tempo + bar-phase sync
-// over UDP multicast.  Compatible with Ableton Live, AUM, Algoriddim
-// djay, MOD devices, the official LinkHut tester, and any other Link-
-// aware app on the same LAN.
-//
-// Two implementations behind a Cargo feature:
-//
-//   * `link` feature ON  → wraps `rusty_link::AblLink` (which in
-//     turn wraps Ableton's official C++ Link library).  Real
-//     network participation, peer discovery, beat-time clock.
-//   * `link` feature OFF → no-op stub.  Methods compile to nothing
-//     so the rest of the codebase doesn't need conditional plumbing
-//     at every call site.  UI shows "unavailable" when stub.
-//
-// API surface is intentionally narrow.  Three operations the rest of
-// the app needs:
-//   1. `enable(bool)` — opt in / out of network participation.
-//   2. `pull(local_bpm) -> Option<f32>` — call once per UI tick;
-//      returns `Some(bpm)` when the network tempo differs from
-//      `local_bpm` (so the caller can write it back to AppState).
-//   3. `push(local_bpm)` — call when the user changes BPM locally,
-//      so peers see the new tempo.
-//
-// V2 adds bar-phase alignment (`pull_phase`) — snap our sequencer
-// step counter to the network's bar boundary on enable.  The snap
-// itself happens audio-side via `AudioCommand::SnapClock`; this
-// module's job is just to report the network phase.  Continuous
-// drift correction within a session is intentionally deferred.
+//! The Ableton Link session. Network participation is explicitly enabled.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Link's "quantum" — bars per cycle.  4 = 1 bar at 4/4, the default
-/// across Live + LinkHut + most mobile apps.  Used by phase queries
-/// in the (future) bar-phase-sync path.
+/// Quarter-note beats in a bar of 4/4.
 pub const LINK_QUANTUM: f64 = 4.0;
 
 #[cfg(feature = "link")]
@@ -85,16 +55,20 @@ mod imp {
             self.link.commit_app_session_state(&self.scratch);
         }
 
-        /// Read the network's current beat-phase within `quantum`
-        /// (typically `LINK_QUANTUM` = 4 beats).  Returns a value in
-        /// `[0, quantum)` representing how far into the current bar
-        /// the shared clock thinks we are.  Used by bar-phase
-        /// alignment to snap our sequencer to the network's bar
-        /// boundary.
-        pub fn pull_phase(&mut self, quantum: f64) -> f64 {
+        pub fn timeline(&mut self, quantum: f64) -> (f64, f64) {
+            self.link.capture_app_session_state(&mut self.scratch);
+            let phase = self
+                .scratch
+                .phase_at_time(self.link.clock_micros(), quantum);
+            (self.scratch.tempo(), phase)
+        }
+
+        /// Publish the local downbeat while we are the only participant.
+        pub fn set_beat(&mut self, beat: f64, quantum: f64) {
             self.link.capture_app_session_state(&mut self.scratch);
             self.scratch
-                .phase_at_time(self.link.clock_micros(), quantum)
+                .request_beat_at_time(beat, self.link.clock_micros(), quantum);
+            self.link.commit_app_session_state(&self.scratch);
         }
     }
 }
@@ -119,12 +93,10 @@ mod imp {
             None
         }
         pub fn push_tempo(&mut self, _local_bpm: f32) {}
-        /// Stub returns 0.0 — the LinkSync wrapper never calls this on
-        /// the disabled / stub path (the public `pull_phase` early-
-        /// returns `None`), so the value is unused.
-        pub fn pull_phase(&mut self, _quantum: f64) -> f64 {
-            0.0
+        pub fn timeline(&mut self, _quantum: f64) -> (f64, f64) {
+            (0.0, 0.0)
         }
+        pub fn set_beat(&mut self, _beat: f64, _quantum: f64) {}
     }
 }
 
@@ -192,7 +164,14 @@ impl LinkSync {
         if !self.is_enabled() || !Self::is_supported() {
             return None;
         }
-        Some(self.inner.pull_phase(quantum))
+        Some(self.inner.timeline(quantum).1)
+    }
+    pub(super) fn timeline(&mut self, quantum: f64) -> (f64, f64) {
+        self.inner.timeline(quantum)
+    }
+
+    pub(super) fn set_beat(&mut self, beat: f64, quantum: f64) {
+        self.inner.set_beat(beat, quantum);
     }
 }
 

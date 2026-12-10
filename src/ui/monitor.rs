@@ -177,11 +177,21 @@ impl MonitorPanel {
                         Dir::In => "in ",
                         Dir::Out => "out",
                     };
+                    let mut message = match r.msg {
+                        crate::midi::monitor::Observed::Midi(msg) => describe(&msg),
+                        crate::midi::monitor::Observed::SysEx { sysex_bytes } => {
+                            format!("SysEx ({sysex_bytes} bytes)")
+                        }
+                    };
+                    if let Some(name) = &r.parameter {
+                        message.push_str("  ");
+                        message.push_str(name);
+                    }
                     let line = format!(
                         "{:>9.3}  {arrow}  {:<26} {}",
                         r.at as f64 / 1e9,
                         port_name(&status, project, r.client, r.port),
-                        describe(&r.msg)
+                        message
                     );
                     ui.label(RichText::new(line).monospace().color(theme::FOG));
                 }

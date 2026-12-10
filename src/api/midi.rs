@@ -3,7 +3,7 @@
 //! everything that comes in and goes out.  The project's routes change
 //! through commands like everything else in it.
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
@@ -32,20 +32,27 @@ async fn get_studio(State(handle): State<Handle>) -> Response {
 
 #[derive(Deserialize)]
 struct StudioBody {
-    routes: Vec<Route>,
+    routes: Option<Vec<Route>>,
+    clock: Option<studio::ClockPortsConfig>,
 }
 
 /// Replace the studio's routes (their ids are their places in the list).
 async fn put_studio(State(handle): State<Handle>, Json(body): Json<StudioBody>) -> Response {
-    let routes = body.routes;
+    if body.routes.is_none() && body.clock.is_none() {
+        return refused(StatusCode::BAD_REQUEST, "supply routes or clock");
+    }
     let check = studio::Studio {
-        routes: routes.clone(),
+        clock: body.clock.clone().unwrap_or_default(),
+        routes: body.routes.clone().unwrap_or_default(),
     };
     if let Err(why) = check.checked() {
         return refused(StatusCode::BAD_REQUEST, why);
     }
     let shared = handle.shared().clone();
-    let done = tokio::task::spawn_blocking(move || studio::update(&shared, routes)).await;
+    let done = tokio::task::spawn_blocking(move || {
+        studio::update_settings(&shared, body.routes, body.clock)
+    })
+    .await;
     match done {
         Ok(Ok(studio)) => Json(studio).into_response(),
         Ok(Err(why)) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
@@ -184,9 +191,45 @@ async fn post_learn(State(handle): State<Handle>, Json(body): Json<LearnBody>) -
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParameterBody {
+    port: String,
+    name: String,
+    channel: u8,
+    value: u16,
+}
+
+async fn post_parameter(
+    State(handle): State<Handle>,
+    Path(id): Path<String>,
+    Json(body): Json<ParameterBody>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        crate::midi::device::send(
+            handle.shared(),
+            &id,
+            &body.port,
+            &body.name,
+            body.channel,
+            body.value,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => (StatusCode::ACCEPTED, Json(json!({ "queued": true }))).into_response(),
+        Ok(Err(why)) => refused(StatusCode::BAD_REQUEST, why),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 /// The MIDI routes, for the guarded router.
 pub fn routes() -> Router<Handle> {
     Router::new()
+        .route(
+            "/api/midi/devices/{id}/parameter",
+            axum::routing::post(post_parameter),
+        )
         .route("/api/midi/routes", get(get_routes))
         .route("/api/midi/studio", get(get_studio).put(put_studio))
         .route("/api/midi/monitor", get(get_monitor).post(post_monitor))

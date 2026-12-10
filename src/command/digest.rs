@@ -159,6 +159,28 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             ),
         },
         Command::SetMasterGain { gain } => format!("set the master gain to {gain:.2}"),
+        Command::SetModulator {
+            track,
+            target,
+            modulator,
+        } => {
+            let target = match target {
+                crate::model::ModTarget::Cc { controller } => format!("CC {controller}"),
+                crate::model::ModTarget::Param { insert: None, id } => {
+                    format!("instrument parameter {id}")
+                }
+                crate::model::ModTarget::Param {
+                    insert: Some(i),
+                    id,
+                } => format!("parameter {id} of {}", insert_name(*i)),
+            };
+            let action = if modulator.is_some() {
+                "set"
+            } else {
+                "removed"
+            };
+            format!("{action} modulation of {target} on {}", track_name(*track))
+        }
         Command::SetAutomation {
             clip,
             target,

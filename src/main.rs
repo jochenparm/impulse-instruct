@@ -30,6 +30,7 @@ struct Args {
     log_level: log::LevelFilter,
     no_audio: bool,
     mock: bool,
+    link: bool,
     audio_device: Option<String>,
     frames: Option<u32>,
 }
@@ -53,6 +54,7 @@ OPTIONS:
   --no-audio          No sound and no plugins, MIDI out only
   --mock              The Producer never calls a model provider: a keyword
                       stand-in answers (also used when no API key is set)
+  --link              Join Ableton Link for tempo and bar-phase sync
   -h, --help          Print this help
 
 Audio settings can also live in ~/.kapellmeister/settings.json
@@ -65,6 +67,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         api_host: None,
         log_level: log::LevelFilter::Info,
         no_audio: false,
+        link: false,
         audio_device: None,
         frames: None,
         mock: false,
@@ -85,6 +88,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--no-audio" => parsed.no_audio = true,
             "--mock" => parsed.mock = true,
+            "--link" if kapellmeister::sync::LinkSync::is_supported() => parsed.link = true,
+            "--link" => return Err("--link requires a build with the link feature".into()),
             "--audio-device" => parsed.audio_device = Some(value("--audio-device")?.clone()),
             "--frames" => {
                 let v = value("--frames")?;
@@ -212,6 +217,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
     midi::io::spawn(from_clock, handle.clone());
+    if args.link {
+        kapellmeister::sync::spawn(handle.clone())?;
+    }
     let mut engine_api = api::EngineApi {
         registry: registry.clone(),
         helper: helper.clone(),

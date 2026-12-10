@@ -7,6 +7,8 @@
 //! and not undone.
 
 pub mod mixer;
+pub mod modulation;
+pub use modulation::{ModTarget, Modulation, Modulator};
 pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
@@ -314,6 +316,8 @@ pub struct Project {
     /// Controllers bound to plugin parameters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<routing::Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modulators: Vec<Modulation>,
     /// The id the next track, clip, scene, insert, bus or route gets.
     pub next_id: u32,
     /// Bumped once by every change.

@@ -286,7 +286,7 @@ impl Engine {
             rate,
         });
         for e in self.events.as_slice() {
-            if !matches!(e.kind, EventKind::Param { .. }) {
+            if matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }) {
                 let _ = self.midi.push(Timed {
                     due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
                     track: e.track,

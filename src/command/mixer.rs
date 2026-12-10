@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::{Author, Command, Created, Refusal, edit_clip, edit_track, invalid, writable_track};
 use crate::model::{
-    Automation, Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripMix, StripRef,
+    Automation, Bus, BusId, Insert, InsertId, LockTarget, MAX_INSERTS, ModTarget, Modulation,
+    Project, StripMix, StripRef,
 };
 
 /// Linear gains a fader, send or the master may take.
@@ -111,6 +112,9 @@ pub(super) fn apply(
         }
         Command::RemoveInsert { insert } => {
             let (strip, at) = writable_insert(&project, author, *insert)?;
+            project.modulators.retain(
+                |m| !matches!(m.target, ModTarget::Param {insert: Some(i), ..} if i == *insert),
+            );
             project = edit_inserts(project, strip, |inserts| {
                 inserts.remove(at);
                 Ok(())
@@ -223,6 +227,49 @@ pub(super) fn apply(
         Command::SetMasterGain { gain } => {
             check_gain(*gain)?;
             project.master.gain = *gain;
+        }
+        Command::SetModulator {
+            track,
+            target,
+            modulator,
+        } => {
+            let owner = writable_track(&project, author, *track)?;
+            match *target {
+                ModTarget::Param { insert: None, id } => {
+                    let lock = LockTarget::Param { track: *track, id };
+                    if *author != Author::User && project.is_locked(lock) {
+                        return Err(Refusal::Locked(lock));
+                    }
+                    if owner.instrument.is_none() {
+                        return invalid(format!("{track} has no instrument"));
+                    }
+                }
+                ModTarget::Param {
+                    insert: Some(insert),
+                    ..
+                } => {
+                    if !owner.inserts.iter().any(|i| i.id == insert) {
+                        return invalid(format!("{insert} is not on {track}"));
+                    }
+                }
+                ModTarget::Cc { .. } => {
+                    if matches!(author, Author::Agent(_)) {
+                        return invalid("agents address named device parameters only");
+                    }
+                }
+            }
+            project
+                .modulators
+                .retain(|m| m.track != *track || m.target != *target);
+            if let Some(m) = modulator {
+                m.check(*target)
+                    .map_err(|why| Refusal::Invalid(why.into()))?;
+                project.modulators.push(Modulation {
+                    track: *track,
+                    target: *target,
+                    modulator: *m,
+                });
+            }
         }
         Command::SetAutomation {
             clip,

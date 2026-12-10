@@ -99,3 +99,91 @@ fn bad_addresses_ranges_names_and_incomplete_templates_are_rejected() {
         assert!(unreviewed(device).is_err(), "{field} accepted {bad}");
     }
 }
+
+#[test]
+fn the_monitor_keeps_the_profile_name_on_reviewed_sysex() {
+    use crate::midi::monitor::{Dir, Filter, Monitor, Observed, Tap};
+    let monitor = Monitor::default();
+    monitor.push([Tap {
+        at: std::time::Instant::now(),
+        dir: Dir::Out,
+        client: 20,
+        port: 1,
+        msg: Observed::SysEx { sysex_bytes: 8 },
+        parameter: Some("Rack synth · shape".into()),
+    }]);
+    let row = &monitor.since(0, &Filter::default(), 1)[0];
+    assert_eq!(row.parameter.as_deref(), Some("Rack synth · shape"));
+    assert_eq!(monitor.stats()[0].kinds["sysex"], 1);
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_device_reaches_a_software_port_with_reviewed_sysex_and_a_named_monitor_record() {
+    use crate::midi::{device::ParameterSend, io::MidiRequest, monitor::Filter};
+    use alsa::seq::{EventType, PortCap, PortType, Seq};
+    use std::time::{Duration, Instant};
+
+    let seq = Seq::open(None, None, true).expect("ALSA sequencer");
+    seq.set_client_name(c"km device profile test").unwrap();
+    seq.create_simple_port(
+        c"sink",
+        PortCap::WRITE | PortCap::SUBS_WRITE,
+        PortType::MIDI_GENERIC,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("km-device-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("synth.json");
+    std::fs::write(
+        &file,
+        json!({"reviewed": true, "device": definition()}).to_string(),
+    )
+    .unwrap();
+    let profile = load_profile(&dir, "synth").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let param = ParameterSend::prepare(&profile, "shape", 2, 129).unwrap();
+    let (handle, _clock, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    let (_events, incoming) = rtrb::RingBuffer::new(8);
+    crate::midi::io::spawn(incoming, handle.clone());
+    let shared = handle.shared();
+    let port = "km device profile test:sink";
+    let until = Instant::now() + Duration::from_secs(3);
+    while !shared
+        .routing()
+        .ports
+        .iter()
+        .any(|p| p.output && p.name == port)
+    {
+        assert!(Instant::now() < until, "test port missing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared
+        .midi(MidiRequest::Device {
+            port: port.into(),
+            param,
+        })
+        .unwrap();
+    let mut input = seq.input();
+    loop {
+        if let Ok(ev) = input.event_input()
+            && ev.get_type() == EventType::Sysex
+        {
+            assert_eq!(ev.get_ext().unwrap(), [240, 125, 2, 1, 1, 1, 247]);
+            break;
+        }
+        assert!(Instant::now() < until, "SysEx did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    loop {
+        let rows = shared.monitor.since(0, &Filter::default(), 10);
+        if rows
+            .iter()
+            .any(|r| r.parameter.as_deref() == Some("Rack synth · shape"))
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "named record missing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
