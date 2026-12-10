@@ -62,6 +62,17 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
             None => format!("removed the instrument of {}", track_name(*track)),
         },
+        Command::SetParam {
+            track,
+            plugin,
+            id,
+            value,
+        } => {
+            format!(
+                "set {plugin} parameter {id} on {} to {value}",
+                track_name(*track)
+            )
+        }
         Command::SetMix {
             track,
             gain,
@@ -145,6 +156,7 @@ fn lock_name(target: LockTarget) -> String {
     match target {
         LockTarget::Track(id) => id.to_string(),
         LockTarget::Clip(id) => id.to_string(),
+        LockTarget::Param { track, id } => format!("parameter {id} on {track}"),
     }
 }
 

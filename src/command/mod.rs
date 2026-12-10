@@ -99,6 +99,13 @@ pub enum Command {
         track: TrackId,
         plugin: Option<String>,
     },
+    /// Set a parameter of this track's current instrument, in plugin units.
+    SetParam {
+        track: TrackId,
+        plugin: String,
+        id: u32,
+        value: f64,
+    },
     /// Change the supplied fields of the mixer strip. Gain is linear, pan is -1 (left) to 1 (right).
     SetMix {
         track: TrackId,
@@ -233,6 +240,9 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::Locked(LockTarget::Clip(id)) => {
                 write!(f, "{id} is locked: only the user may change it")
+            }
+            Refusal::Locked(LockTarget::Param { track, id }) => {
+                write!(f, "parameter {id} on {track} is locked")
             }
             Refusal::NotYours { track, owner } => {
                 write!(f, "{track} belongs to {owner}; only {owner} may write it")
@@ -392,6 +402,23 @@ fn writable_track<'p>(
     Ok(track)
 }
 
+/// Replacing a plugin also replaces its parameter IDs.
+fn remove_param_locks(
+    project: &mut Project,
+    author: &Author,
+    track: TrackId,
+) -> Result<(), Refusal> {
+    let belongs =
+        |lock: &LockTarget| matches!(lock, LockTarget::Param { track: t, .. } if *t == track);
+    if *author != Author::User
+        && let Some(lock) = project.locks.iter().copied().find(belongs)
+    {
+        return Err(Refusal::Locked(lock));
+    }
+    project.locks.retain(|l| !belongs(l));
+    Ok(())
+}
+
 /// Apply one command.  `at_tick` is the song tick the change takes effect
 /// at; a launched clip starts its first pass there.
 pub fn apply(
@@ -427,10 +454,12 @@ pub fn apply(
                 writable(&project, author, t, Some(clip.id))?;
             }
             let clips: Vec<ClipId> = t.clips.iter().map(|c| c.id).collect();
+            remove_param_locks(&mut project, author, *track)?;
             project.tracks.retain(|t| t.id != *track);
             project.locks.retain(|l| match l {
                 LockTarget::Track(id) => id != track,
                 LockTarget::Clip(id) => !clips.contains(id),
+                LockTarget::Param { .. } => true,
             });
             perf.active.remove(track);
         }
@@ -448,11 +477,42 @@ pub fn apply(
             project = edit_track(project, *track, |t| Ok(Track { role: *role, ..t }))?;
         }
         Command::SetInstrument { track, plugin } => {
+            let current = writable_track(&project, author, *track)?
+                .instrument
+                .as_ref();
+            if current.map(|i| &i.plugin) != plugin.as_ref() {
+                remove_param_locks(&mut project, author, *track)?;
+                let instrument = plugin.as_ref().map(|plugin| Instrument {
+                    plugin: plugin.clone(),
+                    params: Default::default(),
+                });
+                project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
+            }
+        }
+        Command::SetParam {
+            track,
+            plugin,
+            id,
+            value,
+        } => {
             writable_track(&project, author, *track)?;
-            let instrument = plugin.as_ref().map(|plugin| Instrument {
-                plugin: plugin.clone(),
-            });
-            project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
+            let lock = LockTarget::Param {
+                track: *track,
+                id: *id,
+            };
+            if *author != Author::User && project.is_locked(lock) {
+                return Err(Refusal::Locked(lock));
+            }
+            if !value.is_finite() {
+                return invalid("a parameter value must be finite");
+            }
+            project = edit_track(project, *track, |mut t| {
+                let Some(slot) = t.instrument.as_mut().filter(|i| &i.plugin == plugin) else {
+                    return invalid(format!("track {} does not use {plugin}", track.0));
+                };
+                slot.params.insert(*id, *value);
+                Ok(t)
+            })?;
         }
         Command::SetMix {
             track,
@@ -644,6 +704,9 @@ pub fn apply(
                 return Err(Refusal::UserOnly);
             }
             match target {
+                LockTarget::Param { track, .. } if project.track(*track).is_none() => {
+                    return Err(Refusal::NoTrack(*track));
+                }
                 LockTarget::Track(id) if project.track(*id).is_none() => {
                     return Err(Refusal::NoTrack(*id));
                 }

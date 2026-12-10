@@ -23,8 +23,10 @@ use km_ipc::shm::{Chain, MAX_FRAMES};
 use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
 use serde::Serialize;
 
+use super::params::{Gestures, Parameters};
 use super::registry::{Entry, Registry};
 use super::{MixPlan, PlanSender, Strip, StripStatus};
+use crate::command::Command;
 use crate::conductor::Handle;
 use crate::model::{Project, TrackId};
 
@@ -78,6 +80,7 @@ pub struct Running {
     pub chain: Arc<Chain>,
     pub stages: usize,
     pub status: Arc<StripStatus>,
+    pub parameters: Arc<Parameters>,
 }
 
 /// The strips the engine mixes: each running chain whose track is still in
@@ -95,6 +98,7 @@ pub fn mix_plan(project: &Project, running: &[Running]) -> Vec<Strip> {
                 stages: r.stages,
                 gains: track.mix.channel_gains(any_solo),
                 status: r.status.clone(),
+                parameters: r.parameters.clone(),
             })
         })
         .collect()
@@ -211,6 +215,9 @@ struct Slot {
     saved: Option<Vec<u8>>,
     /// When the plugin last reported a change not captured yet.
     dirty_since: Option<Instant>,
+    parameters: Arc<Parameters>,
+    applied: BTreeMap<u32, f64>,
+    gestures: Gestures,
 }
 
 impl Slot {
@@ -227,6 +234,9 @@ impl Slot {
             realtime: false,
             saved: None,
             dirty_since: None,
+            parameters: Arc::default(),
+            applied: BTreeMap::new(),
+            gestures: Gestures::default(),
         }
     }
 
@@ -238,6 +248,7 @@ impl Slot {
         self.helper = None;
         self.chain = None;
         self.editor = false;
+        self.gestures = Gestures::default();
     }
 
     /// The running helper.
@@ -263,6 +274,32 @@ impl Slot {
         })
     }
 
+    fn refresh_parameters(&mut self) {
+        match self.request(Request::GetParams, &[]) {
+            Ok((Reply::Params { params }, _)) => {
+                self.parameters = Arc::new(Parameters::new(self.plugin.clone(), params));
+            }
+            other => log::warn!("{}: could not read its parameters: {other:?}", self.name),
+        }
+    }
+
+    fn apply_parameters(&mut self, desired: &BTreeMap<u32, f64>) {
+        if desired == &self.applied {
+            return;
+        }
+        for (&id, &value) in desired {
+            if self.applied.get(&id) != Some(&value) {
+                self.parameters.preview(id, value);
+            }
+        }
+        for id in self.applied.keys().filter(|id| !desired.contains_key(id)) {
+            if let Some(p) = self.parameters.get(*id) {
+                self.parameters.preview(*id, p.value);
+            }
+        }
+        self.applied.clone_from(desired);
+    }
+
     fn capture(&mut self) -> Result<Vec<u8>, String> {
         let (_, state) = self.request(Request::GetState, &[])?;
         self.saved = Some(state.clone());
@@ -282,7 +319,7 @@ struct State {
     /// States of removed instruments, oldest first.
     shelf: VecDeque<(TrackId, String, Vec<u8>)>,
     /// The chains of the last plan the engine was sent.
-    sent: Vec<(TrackId, usize, [f32; 2])>,
+    sent: Vec<(TrackId, usize, [f32; 2], usize)>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
 }
 
@@ -396,6 +433,8 @@ impl State {
                 slot.chain = Some(Arc::new(chain));
                 slot.status = Arc::default();
                 slot.realtime = realtime;
+                slot.applied.clear();
+                slot.refresh_parameters();
             }
             Err(why) => slot.down(SlotState::Failed, &why),
         }
@@ -404,7 +443,7 @@ impl State {
     /// Notice helpers that died or hang, take their notices and capture
     /// states that settled.
     fn watch(&mut self) {
-        for slot in self.slots.values_mut() {
+        for (&track, slot) in &mut self.slots {
             let Some(helper) = slot
                 .helper
                 .as_mut()
@@ -426,17 +465,52 @@ impl State {
                 slot.down(SlotState::Crashed, "crashed");
                 continue;
             }
-            while let Some(notice) = helper.notices.pop_front() {
+            let now = Instant::now();
+            let mut closed = false;
+            let mut refresh = false;
+            let mut completed = Vec::new();
+            for notice in std::mem::take(&mut helper.notices) {
                 match notice {
-                    Notice::EditorClosed => slot.editor = false,
-                    Notice::StateDirty => slot.dirty_since = Some(Instant::now()),
-                    // P4 turns gestures in the plugin's window into one
-                    // command each; for now they only mark the state.
-                    Notice::ParamEdit { .. } | Notice::ParamsChanged => {
-                        slot.dirty_since = Some(Instant::now());
+                    Notice::EditorClosed => {
+                        slot.editor = false;
+                        closed = true;
+                    }
+                    Notice::StateDirty => slot.dirty_since = Some(now),
+                    Notice::ParamsChanged => {
+                        refresh = true;
+                        slot.dirty_since = Some(now);
+                    }
+                    Notice::ParamEdit { id, edit } => {
+                        slot.dirty_since = Some(now);
+                        if let Some(before) = slot.parameters.current(id)
+                            && let Some(done) = slot.gestures.edit(id, edit, before, now)
+                        {
+                            completed.push(done);
+                        }
                     }
                     Notice::LatencyChanged { .. } | Notice::EditorResized { .. } => {}
                 }
+            }
+            slot.gestures.finish(now, closed, &mut completed);
+            for (id, before, value) in completed {
+                if let Some(p) = slot.parameters.get(id)
+                    && (p.min..=p.max).contains(&value)
+                    && before != value
+                {
+                    self.conductor.user_edit(
+                        &format!("Set {}", p.name),
+                        Command::SetParam {
+                            track,
+                            plugin: slot.plugin.clone(),
+                            id,
+                            value,
+                        },
+                        Some(before),
+                    );
+                }
+            }
+            if refresh {
+                slot.refresh_parameters();
             }
             if slot
                 .dirty_since
@@ -449,6 +523,15 @@ impl State {
 
     /// Send the engine the running chains, if they changed.
     fn send_plan(&mut self, project: &Project) {
+        for t in &project.tracks {
+            if let Some(instrument) = &t.instrument
+                && let Some(slot) = self.slots.get_mut(&t.id)
+                && slot.plugin == instrument.plugin
+                && slot.state == SlotState::Running
+            {
+                slot.apply_parameters(&instrument.params);
+            }
+        }
         let running: Vec<Running> = self
             .slots
             .iter()
@@ -458,17 +541,30 @@ impl State {
                     chain: slot.chain.clone()?,
                     stages: 1,
                     status: slot.status.clone(),
+                    parameters: slot.parameters.clone(),
                 })
             })
             .collect();
         let strips = mix_plan(project, &running);
         let sent: Vec<_> = strips
             .iter()
-            .map(|s| (s.track, Arc::as_ptr(&s.chain) as usize, s.gains))
+            .map(|s| {
+                (
+                    s.track,
+                    Arc::as_ptr(&s.chain) as usize,
+                    s.gains,
+                    Arc::as_ptr(&s.parameters) as usize,
+                )
+            })
             .collect();
         // A full ring: the engine is not running; try again next time.
-        if sent != self.sent && self.plans.plans.push(Box::new(MixPlan { strips })).is_ok() {
-            self.sent = sent;
+        if sent != self.sent && self.plans.plans.slots() > 0 {
+            self.conductor
+                .shared()
+                .publish_controls(strips.iter().map(|s| (s.track, s.parameters.clone())));
+            if self.plans.plans.push(Box::new(MixPlan { strips })).is_ok() {
+                self.sent = sent;
+            }
         }
     }
 
@@ -557,6 +653,7 @@ impl State {
                     Some(slot) => slot.request(Request::SetState, &state).map(|_| {
                         slot.saved = Some(state);
                         slot.dirty_since = None;
+                        slot.refresh_parameters();
                     }),
                 };
                 Box::new(move || drop(reply.send(result)))
