@@ -111,7 +111,7 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
-fn device_info(device: &cpal::Device) -> DeviceInfo {
+pub(crate) fn device_info(device: &cpal::Device) -> DeviceInfo {
     let name = device.to_string();
     let id = device
         .id()

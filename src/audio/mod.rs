@@ -1,6 +1,7 @@
 //! Audio analysis and the master's safety limiter.
 
 pub mod analysis;
+pub mod capture;
 pub mod limiter;
 pub mod onset;
 pub mod spectrum;
