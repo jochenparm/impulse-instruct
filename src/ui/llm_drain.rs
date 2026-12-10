@@ -231,59 +231,12 @@ impl ImpulseApp {
                                 .and_then(|aid| s.llm_agents.iter().find(|a| a.id == aid))
                                 .map(|a| a.can_spawn)
                                 .unwrap_or(true);
-                        // VRAM budget check — when the agent's preferred
-                        // model blows the budget, fall back to the
-                        // nearest-quality lighter model that still fits.
-                        let vram_total = self
-                            .sys_info
-                            .lock()
-                            .ok()
-                            .map(|si| si.vram_total_mb)
-                            .unwrap_or(0);
                         // Trust boundary: an LLM-chosen model must be one of
                         // the offered ids, otherwise the agent inherits.
-                        let mut chosen_model =
+                        let chosen_model =
                             crate::config::allowed_model(&self.available_models, model.as_deref());
-                        let mut vram_ok = !ok
-                            || !crate::llm::vram::would_exceed_vram(
-                                &s.llm_agents,
-                                &s.llm.model,
-                                chosen_model.as_deref(),
-                                vram_total,
-                            );
-                        if ok && !vram_ok {
-                            // Try to downgrade before giving up.
-                            let candidate_path =
-                                chosen_model.clone().unwrap_or_else(|| s.llm.model.clone());
-                            let fallback = crate::llm::vram::pick_fallback_model(
-                                &s.llm_agents,
-                                &s.llm.model,
-                                &candidate_path,
-                                &self.available_models,
-                                vram_total,
-                            );
-                            if let Some(fb) = fallback {
-                                log::warn!(
-                                    "Agent spawn '{}': '{}' too heavy, falling back to '{}'",
-                                    persona,
-                                    candidate_path,
-                                    fb
-                                );
-                                self.log_text.push_str(&format!(
-                                    "Agent spawn '{}': downgraded to '{}' (VRAM)\n",
-                                    persona, fb
-                                ));
-                                chosen_model = Some(fb);
-                                vram_ok = true;
-                            } else {
-                                log::warn!(
-                                    "Rejected agent spawn '{}': would exceed VRAM budget",
-                                    persona
-                                );
-                            }
-                        }
                         drop(s);
-                        if ok && vram_ok {
+                        if ok {
                             self.push_history();
                             let snapshot = self.state.read().clone();
                             let (spawned, agent_id) = crate::state::spawn_agent(

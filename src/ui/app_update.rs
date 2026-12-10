@@ -148,7 +148,7 @@ impl eframe::App for ImpulseApp {
                 if cooldown_left.is_zero() {
                     let next = {
                         let s = self.state.read();
-                        // Sleeping agents are skipped — they save VRAM
+                        // Sleeping agents are skipped — they save tokens
                         // by parking until explicitly woken.  Disabled
                         // rack modules have always been excluded; sleep
                         // is the in-app analogue.

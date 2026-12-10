@@ -30,7 +30,6 @@ pub struct LlmAgentState {
     pub id: u32, // matches RackModule.id
     pub persona_name: String,
     pub heat: f32,
-    pub temperature: f32,
     pub scope: Vec<String>, // top-level keys this agent may write (empty = all)
     /// Agent role — affects system prompt personality flavor.
     #[serde(default)]
@@ -46,10 +45,6 @@ pub struct LlmAgentState {
     pub active_style: Option<String>,
     pub custom_style_text: String,
     pub user_instructions: String,
-    pub enable_thinking: bool,
-    /// Per-agent system prompt override. Empty = use auto-generated prompt.
-    #[serde(default)]
-    pub system_prompt_override: String,
     /// Per-agent model override. `None` = inherit from global `LlmState.model`.
     #[serde(default)]
     #[serde(alias = "model_path")]
@@ -85,21 +80,13 @@ pub struct LlmAgentState {
     /// global style is changed. When false (default), style syncs with global.
     #[serde(default)]
     pub style_locked: bool,
-    /// Per-agent random seed.  -1 = random each call.  Inherited from the
-    /// global LlmState.seed via `propagate_seed` when not locked.
-    #[serde(default = "default_agent_seed")]
-    pub seed: i64,
-    /// When true, this agent's seed is independent and won't change when the
-    /// global seed is changed. When false (default), seed syncs with global.
-    #[serde(default)]
-    pub seed_locked: bool,
     /// Live pipeline progress for this agent's current inference, or `None`
     /// when idle.  Transient — not serialised.
     #[serde(skip)]
     pub pipeline_progress: Option<PipelineProgress>,
     /// Cumulative prompt + completion tokens consumed by this agent
     /// across the session.  Surfaced on the agent card so the user can
-    /// see which agents dominate VRAM / throughput.  Transient — not
+    /// see which agents dominate token spend / throughput.  Transient — not
     /// serialised; resets each launch.
     #[serde(skip)]
     pub total_prompt_tokens: u64,
@@ -120,10 +107,6 @@ pub struct LlmAgentState {
     pub sleeping: bool,
 }
 
-fn default_agent_seed() -> i64 {
-    -1
-}
-
 /// Maximum number of memory entries per agent.
 pub const AGENT_MEMORY_MAX: usize = 20;
 /// Maximum number of style observations.
@@ -140,7 +123,6 @@ impl LlmAgentState {
             id,
             persona_name: "PULSE".to_string(),
             heat: 0.5,
-            temperature: 0.9,
             scope: Vec::new(),
             role: AgentRole::Producer,
             can_spawn: true,
@@ -150,8 +132,6 @@ impl LlmAgentState {
             active_style: None,
             custom_style_text: String::new(),
             user_instructions: String::new(),
-            enable_thinking: true,
-            system_prompt_override: String::new(),
             model: None,
             is_inferring: false,
             last_response: String::new(),
@@ -162,8 +142,6 @@ impl LlmAgentState {
             pending_hints: Vec::new(),
             recent_outputs: VecDeque::new(),
             style_locked: false,
-            seed: -1,
-            seed_locked: false,
             pipeline_progress: None,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
@@ -178,7 +156,6 @@ impl LlmAgentState {
             id,
             persona_name: llm.persona_name.clone(),
             heat: llm.heat,
-            temperature: llm.temperature,
             scope: Vec::new(),
             role: AgentRole::Producer,
             can_spawn: true,
@@ -188,8 +165,6 @@ impl LlmAgentState {
             active_style: llm.active_style.clone(),
             custom_style_text: llm.custom_style_text.clone(),
             user_instructions: llm.user_instructions.clone(),
-            enable_thinking: llm.enable_thinking,
-            system_prompt_override: String::new(),
             model: None,
             is_inferring: false,
             last_response: String::new(),
@@ -200,8 +175,6 @@ impl LlmAgentState {
             pending_hints: Vec::new(),
             recent_outputs: VecDeque::new(),
             style_locked: false,
-            seed: llm.seed,
-            seed_locked: false,
             pipeline_progress: None,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,

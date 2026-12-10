@@ -1,50 +1,13 @@
 // ─── ui/util.rs ──────────────────────────────────────────────────────────────
-// Small UI utilities: model scanning, browser open.
+// Small UI utilities: browser open, spend-guard helpers, token formatting.
 
-/// Scan for .gguf model files. Checks:
-///   1. models/ relative to CWD (dev: cargo run from repo root)
-///   2. models/ next to the binary (dist: user unpacked the release)
-///   3. The repo root itself (for convenience when a .gguf is dropped there)
-pub(crate) fn scan_models() -> Vec<String> {
-    let mut dirs: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("models")];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        let sibling = parent.join("models");
-        if sibling != std::path::Path::new("models") {
-            dirs.push(sibling);
-        }
+/// Compact token count for the console: 950, 12.3k, 2.0M.
+pub(crate) fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
     }
-    let mut found: Vec<String> = dirs
-        .into_iter()
-        .flat_map(|dir| {
-            std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().map(|x| x == "gguf").unwrap_or(false))
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    found.sort();
-    found.dedup();
-    found.extend(crate::config::selectable_models());
-    found
-}
-
-/// Picker label for a model: the provider's model name for a cloud id, the
-/// file stem for a local path.
-pub(crate) fn model_label(id: &str) -> String {
-    if crate::config::provider_for(crate::config::get(), id).is_some() {
-        return crate::config::model_short(id).to_string();
-    }
-    std::path::Path::new(id)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(id)
-        .to_string()
 }
 
 /// Spend-guard inputs for the jam loop: (model is billed, consecutive failed

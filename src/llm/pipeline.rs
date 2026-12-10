@@ -16,29 +16,26 @@
 // can counterpoint bass #1 because bass #1 is already in the snapshot
 // by the time bass #2's prompt is built).
 //
-// The `PipelineBackend` trait is narrow on purpose — the real
-// LlamaServerBackend gets a wrapper, and tests get a mock, without
-// reshaping the app-wide `LlmBackend` trait.
+// The `PipelineBackend` trait is narrow on purpose: production plugs in the
+// HTTPS backend (`backend.rs`), tests plug in canned replies.
 
 use crate::llm::lanes::{LaneKind, build_lane_prompt};
 use crate::llm::planner::{
     LanePlan, build_planner_prompt, default_plan, parse_planner_output, planner_schema,
 };
 use crate::llm::planner_heuristic::heuristic_plan;
-use crate::llm::{SamplingParams, json_repair};
 use crate::state::AppState;
 use serde_json::Value;
 
-/// A structured-output LLM call.  Separated from `LlmBackend::infer` so
-/// the pipeline can plug in any backend (real llama-server, mock in
-/// tests, future alternatives) without touching the monolithic trait.
+/// A structured-output LLM call: one JSON object for `schema`.  The seam
+/// between the pipeline and whatever answers it (the HTTPS backend in
+/// production, canned replies in tests).
 pub trait PipelineBackend {
     fn infer_lane_json(
         &mut self,
         system: &str,
         user: &str,
         schema: &Value,
-        sampling: &SamplingParams,
     ) -> anyhow::Result<Value>;
 }
 
@@ -92,7 +89,6 @@ pub fn run_pipeline<B: PipelineBackend>(
     mut state: AppState,
     user_prompt: &str,
     backend: &mut B,
-    sampling: &SamplingParams,
     agent_scope: &[String],
     is_jam: bool,
     live_state: Option<&std::sync::Arc<parking_lot::RwLock<AppState>>>,
@@ -117,24 +113,11 @@ pub fn run_pipeline<B: PipelineBackend>(
             log::info!("pipeline: {}", jp.rationale);
             jp
         }
-    } else if let Some(heur) = {
-        // Strip the trailing /think or /no_think directive the LLM worker
-        // appends before reaching the pipeline.  The heuristic's 120-char
-        // sanity cap (see `heuristic_plan`) was firing on otherwise-short
-        // prompts because the 7–10 extra tag characters pushed them over,
-        // forcing a slow LLM planner + fallback plan that drops the
-        // requested lane.  The think tag is for the inference server,
-        // not for natural-language matching.
-        let raw = user_prompt
-            .strip_suffix(" /no_think")
-            .or_else(|| user_prompt.strip_suffix(" /think"))
-            .unwrap_or(user_prompt);
-        heuristic_plan(&state, raw)
-    } {
+    } else if let Some(heur) = heuristic_plan(&state, user_prompt) {
         log::info!("pipeline: heuristic plan hit — {}", heur.rationale);
         heur
     } else {
-        run_planner(&state, user_prompt, backend, sampling).unwrap_or_else(|e| {
+        run_planner(&state, user_prompt, backend).unwrap_or_else(|e| {
             log::info!(
                 "pipeline: planner fell back to default plan — {}",
                 truncate(&e.to_string(), 200)
@@ -214,7 +197,6 @@ pub fn run_pipeline<B: PipelineBackend>(
             &system,
             user_prompt,
             &schema,
-            sampling,
             lane,
             state.llm.active_style.as_deref() == Some("jungle"),
         ) {
@@ -273,49 +255,34 @@ fn run_planner<B: PipelineBackend>(
     state: &AppState,
     user_prompt: &str,
     backend: &mut B,
-    sampling: &SamplingParams,
 ) -> anyhow::Result<LanePlan> {
     let system = build_planner_prompt(state);
     let schema = planner_schema();
-    // Planner should be deterministic-ish — keep heat low regardless
-    // of jam heat so the planner picks the obvious lane set.
-    let planner_sampling = SamplingParams {
-        heat: 0.1,
-        temperature: 0.4,
-        ..sampling.clone()
-    };
-    let raw = backend.infer_lane_json(&system, user_prompt, &schema, &planner_sampling)?;
+    let raw = backend.infer_lane_json(&system, user_prompt, &schema)?;
     parse_planner_output(state, &raw).ok_or_else(|| anyhow::anyhow!("planner returned empty plan"))
 }
 
-/// Lane inference with a one-shot temperature-bump retry on failure.
-/// First attempt uses `sampling` as-is; if the model returns Err
-/// (parse / repair / server error), retry once with `temperature +
-/// LANE_RETRY_TEMP_BUMP` before propagating the failure.  The bump
-/// breaks the model out of stuck-output modes that triggered the
-/// initial parse failure (most commonly: the grammar-constrained
-/// decode hit a dead-end token sequence and the JSON came back
-/// truncated or malformed).  One retry only — chained retries would
-/// stall the whole pipeline if a lane is fundamentally broken.
-pub(crate) const LANE_RETRY_TEMP_BUMP: f32 = 0.1;
-
+/// Lane inference with one retry.  A garbled or empty reply (and, for
+/// jungle, a rhythm that fails validation) gets a second attempt; provider
+/// and account errors, refusals and truncated replies do not — they would be
+/// billed again for the same outcome.  One retry only, so a fundamentally
+/// broken lane cannot stall the pipeline.
 pub(crate) fn infer_lane_with_retry<B: PipelineBackend>(
     backend: &mut B,
     system: &str,
     user: &str,
     schema: &Value,
-    sampling: &SamplingParams,
     lane: LaneKind,
     strict_rhythms: bool,
 ) -> anyhow::Result<Value> {
-    let mut infer = |prompt: &str, params: &SamplingParams| -> anyhow::Result<Value> {
-        let value = backend.infer_lane_json(system, prompt, schema, params)?;
+    let mut infer = |prompt: &str| -> anyhow::Result<Value> {
+        let value = backend.infer_lane_json(system, prompt, schema)?;
         if strict_rhythms {
             crate::llm::jungle::validate_rhythms(&value)?;
         }
         Ok(value)
     };
-    match infer(user, sampling) {
+    match infer(user) {
         Ok(v) => Ok(v),
         Err(first_err) => {
             if first_err
@@ -324,14 +291,9 @@ pub(crate) fn infer_lane_with_retry<B: PipelineBackend>(
             {
                 return Err(first_err);
             }
-            let bumped = SamplingParams {
-                temperature: (sampling.temperature + LANE_RETRY_TEMP_BUMP).min(2.0),
-                ..sampling.clone()
-            };
             log::info!(
-                "pipeline: {} retry @ temp={:.2} — first attempt: {}",
+                "pipeline: {} retry — first attempt: {}",
                 lane.label(),
-                bumped.temperature,
                 truncate(&first_err.to_string(), 160)
             );
             let retry_prompt = if strict_rhythms {
@@ -342,7 +304,7 @@ pub(crate) fn infer_lane_with_retry<B: PipelineBackend>(
             } else {
                 user.to_string()
             };
-            infer(&retry_prompt, &bumped)
+            infer(&retry_prompt)
         }
     }
 }
@@ -353,7 +315,7 @@ pub(crate) fn infer_lane_with_retry<B: PipelineBackend>(
 pub use crate::llm::pipeline_filter::{filter_lane_output, lane_apply_scope};
 
 /// Tight string truncation for log messages — avoids dumping a whole
-/// llama-server stack trace into the UI log when a lane fails.
+/// provider error body into the UI log when a lane fails.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -368,19 +330,6 @@ fn truncate(s: &str, max: usize) -> String {
         format!("{}…", &s[..end])
     }
 }
-
-// Keep `json_repair` referenced so the module-level use line doesn't
-// warn if future refactors drop its direct use — the real backend
-// wrapper (Phase 5) will call `json_repair::repair_truncated_json` on
-// the raw server response before handing it to the pipeline.
-#[allow(unused_imports)]
-use json_repair as _json_repair_keepalive;
-
-// `PoolBackend` + `run_pipeline_via_pool` live in `pipeline_pool.rs`
-// (extracted to keep this file under the 1000-line cap).  Re-exported
-// here so existing imports (`crate::llm::pipeline::run_pipeline_via_pool`)
-// keep working.
-pub use crate::llm::pipeline_pool::{PoolBackend, run_pipeline_via_pool};
 
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]

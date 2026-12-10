@@ -87,7 +87,12 @@ impl ImpulseApp {
     pub(super) fn load_project_from_path(&mut self, path: &Path) {
         match load_project(path) {
             Ok(loaded) => {
-                *self.state.write() = loaded;
+                // The file's model may be unusable here, and its spend
+                // counters belong to another session.
+                let cfg = crate::config::get();
+                let loaded = crate::state::normalize_models(loaded, cfg, &self.available_models);
+                let live = self.state.read().clone();
+                *self.state.write() = crate::state::carry_llm_runtime(loaded, &live);
                 self.push_audio_params();
                 let msg = format!("[ loaded ← {} ]", path.display());
                 log::info!("{}", msg);

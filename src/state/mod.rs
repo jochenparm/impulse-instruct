@@ -218,6 +218,8 @@ pub use module_kind::{GRID_COLS, ModuleKind, Zone};
 pub use rack::{
     Cable, CableColor, FEEDBACK_GAIN_MAX, PortDir, PortKind, PortRef, RackModule, RackState,
 };
+pub mod agent_presets;
+pub use agent_presets::{AGENT_PRESETS, AgentPreset, PresetAgent, styled_preset_name};
 pub use rack_presets::{RACK_PRESETS, add_setup_visualizations};
 pub use rack_scope::{parse_module_kind, rack_kind_name_matches, scope_from_control_cables};
 
@@ -596,14 +598,10 @@ pub struct LlmState {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub thinking_tokens: usize, // chars in last _thinking field ÷ 4 (approx)
-    pub context_used: usize,
-    pub context_max: usize,
     pub locked_params: HashSet<String>, // UserOwned: LLM skips these entirely
     pub focused_params: HashSet<String>, // LlmFocus: LLM should prioritize these
-    pub auto_jam: bool,                 // LLM continuously generates pattern variations
-    pub heat: f32,                      // 0–1: jam mutation intensity (low=subtle, high=wild)
-    #[serde(default = "LlmState::default_temperature")]
-    pub temperature: f32, // 0–2: inference sampling temperature sent to llama-server (decoupled from heat)
+    pub auto_jam: bool,         // LLM continuously generates pattern variations
+    pub heat: f32,              // 0–1: jam mutation intensity (low=subtle, high=wild)
     pub conversation_mode: ConversationMode,
     pub active_style: Option<String>, // style id from styles.json, "__free__", "__custom__", or None
     pub custom_style_text: String,    // used when active_style == Some("__custom__")
@@ -612,24 +610,12 @@ pub struct LlmState {
     pub style_lock: bool,
     pub user_instructions: String, // persistent user instructions injected into every system prompt
     pub persona_name: String,      // AI persona name shown in UI and used in system prompt
-    pub system_prompt_override: String, // if non-empty, replaces the generated system prompt entirely
-    pub enable_thinking: bool,          // append /think or /no_think to prompt (Qwen3)
-    pub show_thinking_in_log: bool,     // display reasoning blocks inline in the log
-    // ── Sampling params (passed to llama-server on every inference call) ──────
-    pub top_k: i32,             // 0 = disabled; Gemma default 64
-    pub top_p: f32,             // nucleus sampling; Gemma default 0.95
-    pub min_p: f32,             // min-prob floor; default 0.05
-    pub repeat_penalty: f32,    // 1.0 = off; >1.0 penalises repeated tokens
-    pub frequency_penalty: f32, // OpenAI-compat; 0.0 = off
-    pub seed: i64,              // -1 = random each call
+    pub show_thinking_in_log: bool, // display reasoning blocks inline in the log
     // TTS settings moved to per-module TtsModuleState (AppState.tts_modules).
     pub style_verbosity: StyleVerbosity, // Brief = ~50 token brief, Full = ~150 token description
     pub auto_lock_on_touch: bool,        // if true, touching a knob locks it to user-only control
-    pub auto_compact: bool,              // restart server automatically when context > 85% full
-    pub is_mock: bool,                   // true when running without a real model (no llama-server)
-    pub llm_initializing: bool, // true while wait_for_ready is running (suppress false mock warning)
-    #[serde(default)]
-    pub model_missing: bool, // no model file found on startup — prompt user to download
+    pub is_mock: bool, // true when no usable cloud model is configured (canned responses)
+    pub llm_initializing: bool, // true until the LLM thread has checked the model (suppresses a false mock warning)
     #[serde(default)]
     pub active_ramps: Vec<ParamRamp>, // ongoing smooth parameter transitions
     #[serde(default)]
@@ -814,16 +800,10 @@ fn default_true() -> bool {
     true
 }
 
-impl LlmState {
-    fn default_temperature() -> f32 {
-        0.9
-    }
-}
-
 impl Default for LlmState {
     fn default() -> Self {
         Self {
-            model: String::from("models/gemma-4-E4B-it-Q4_K_M.gguf"),
+            model: String::new(), // resolved at startup to the first usable configured model
             last_prompt: String::new(),
             last_response: String::new(),
             is_inferring: false,
@@ -831,33 +811,20 @@ impl Default for LlmState {
             prompt_tokens: 0,
             completion_tokens: 0,
             thinking_tokens: 0,
-            context_used: 0,
-            context_max: 65536,
             locked_params: HashSet::new(),
             focused_params: HashSet::new(),
             auto_jam: true,
             heat: 0.5,
-            temperature: 0.9,
             conversation_mode: ConversationMode::Producer,
             active_style: None,
             custom_style_text: String::new(),
             style_lock: true,
             user_instructions: String::new(),
             persona_name: String::from("PULSE"),
-            system_prompt_override: String::new(),
-            enable_thinking: true,
             show_thinking_in_log: true,
-            top_k: 64,
-            top_p: 0.95,
-            min_p: 0.05,
-            repeat_penalty: 1.0,
-            frequency_penalty: 0.0,
-            seed: -1,
             style_verbosity: StyleVerbosity::Full,
             auto_lock_on_touch: false,
-            auto_compact: true,
             is_mock: false,
-            model_missing: false,
             llm_initializing: true, // cleared by LLM thread once live/mock status is known
             active_ramps: Vec::new(),
             jam_bars: 0.0,
@@ -920,6 +887,6 @@ pub use transport::preserve_sequencer_transport;
 
 pub mod persistence;
 pub use persistence::{
-    SESSION_PATH, SETTINGS_PATH, apply_session, load_model_setting, load_project, load_session,
-    normalize_models, save_model_setting, save_project, save_session, save_session_ext,
+    SESSION_PATH, apply_session, carry_llm_runtime, load_project, load_session, normalize_models,
+    save_project, save_session, save_session_ext,
 };

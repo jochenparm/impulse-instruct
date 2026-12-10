@@ -170,7 +170,6 @@ impl ImpulseApp {
                 }
                 self.apply_style_rack_modules(&rack_modules);
                 self.state.write().llm.active_style = Some(id);
-                let _ = self.llm_tx.try_send(LlmInput::ResetContext);
                 self.log_text
                     .push_str(&format!("Style → {} (reset)\n", name));
                 self.send_llm_infer(
@@ -255,20 +254,16 @@ impl ImpulseApp {
         // ── Model selector + context bar ─────────────────────────────
         ui.horizontal(|ui| {
             // Model dropdown (global default)
-            if self.available_models.is_empty() {
-                self.available_models = super::scan_models();
-            }
-            let (cur_model, ctx_used, ctx_max, is_mock, is_initializing) = {
+            let (cur_model, tokens_used, is_mock, is_initializing) = {
                 let s = self.state.read();
                 (
                     s.llm.model.clone(),
-                    s.llm.context_used,
-                    s.llm.context_max,
+                    s.llm.tokens_used,
                     s.llm.is_mock,
                     s.llm.llm_initializing,
                 )
             };
-            let cur_short = super::model_label(&cur_model);
+            let cur_short = crate::config::model_short(&cur_model).to_string();
             ui.label(
                 egui::RichText::new("MODEL")
                     .monospace()
@@ -285,7 +280,7 @@ impl ImpulseApp {
                 .width(180.0)
                 .show_ui(ui, |ui| {
                     for path in &self.available_models.clone() {
-                        let short = super::model_label(path);
+                        let short = crate::config::model_short(path).to_string();
                         let selected = *path == cur_model;
                         if ui
                             .selectable_label(
@@ -301,9 +296,7 @@ impl ImpulseApp {
                             // Optimistic UI: reset every agent override to None
                             // immediately so the agent dropdowns flip to (Default)
                             // this frame, without waiting for the LLM thread to
-                            // process the SwitchModel message.  The LLM thread's
-                            // SwitchModel handler GCs the pool via shutdown_all_except,
-                            // which is robust to this state already being None.
+                            // process the SwitchModel message.
                             {
                                 let mut s = self.state.write();
                                 for a in s.llm_agents.iter_mut() {
@@ -316,18 +309,31 @@ impl ImpulseApp {
                     }
                 });
             ui.separator();
-            // Context bar
-            let pct = if ctx_max > 0 {
-                ctx_used as f32 / ctx_max as f32
+            // Session token spend against the budget (config.json).
+            let budget = crate::config::get().token_budget;
+            let pct = if budget > 0 {
+                tokens_used as f32 / budget as f32
             } else {
                 0.0
             };
+            let spend = if crate::state::jam_tools::budget_exhausted(tokens_used, budget) {
+                format!("BUDGET REACHED {}", super::fmt_tokens(tokens_used))
+            } else if budget > 0 {
+                format!(
+                    "TOKENS {} / {}",
+                    super::fmt_tokens(tokens_used),
+                    super::fmt_tokens(budget)
+                )
+            } else {
+                format!("TOKENS {}", super::fmt_tokens(tokens_used))
+            };
             ui.label(
-                egui::RichText::new(format!("CONTEXT {:.0}%", pct * 100.0))
+                egui::RichText::new(spend)
                     .monospace()
                     .size(8.0)
                     .color(if pct > 0.85 { theme::FOG } else { theme::ASH }),
-            );
+            )
+            .on_hover_text("Tokens billed this session; the limit is token_budget in config.json");
             let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 6.0), egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(bar_rect, 1.0, egui::Color32::from_gray(38));
@@ -338,22 +344,6 @@ impl ImpulseApp {
                     1.0,
                     egui::Color32::from_gray(if pct > 0.85 { 160 } else { 90 }),
                 );
-            }
-            // Reset button
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("RESET")
-                            .monospace()
-                            .size(7.5)
-                            .color(theme::IRON),
-                    )
-                    .fill(egui::Color32::TRANSPARENT),
-                )
-                .on_hover_text("Reset context (restart server)")
-                .clicked()
-            {
-                let _ = self.llm_tx.try_send(LlmInput::ResetContext);
             }
             if is_mock {
                 ui.label(
@@ -657,84 +647,6 @@ impl ImpulseApp {
                 .changed()
             {
                 self.state.write().llm.user_instructions = instr;
-            }
-        });
-
-        // ── Seed row (mirrors STYLE: lock + editable value + random reset) ──
-        ui.horizontal(|ui| {
-            // Reuse `style_lock` as a "global broadcast lock" toggle?  No —
-            // seed has its own lock semantics: when locked, agents won't
-            // auto-pick up global seed changes.  Stored on each agent;
-            // here the global "[L]" suffix is informational, indicating
-            // whether changes propagate (i.e. NOT locked across all agents).
-            let any_agent_locked = self
-                .state
-                .read()
-                .llm_agents
-                .iter()
-                .any(|a| a.seed_locked);
-            let lock_label = if any_agent_locked {
-                "SEED [L]"
-            } else {
-                "SEED"
-            };
-            let lock_col = if any_agent_locked {
-                theme::FOG
-            } else {
-                theme::ASH
-            };
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(lock_label)
-                        .monospace()
-                        .size(9.0)
-                        .color(lock_col),
-                )
-                .selectable(false),
-            )
-            .on_hover_text(if any_agent_locked {
-                "At least one agent has its own locked seed. Use the agent card to clear locks."
-            } else {
-                "Seed change propagates to every agent."
-            });
-            ui.add_space(4.0);
-            let mut seed = self.state.read().llm.seed;
-            if ui
-                .add(
-                    egui::DragValue::new(&mut seed)
-                        .range(-1..=i64::MAX)
-                        .speed(1)
-                        .custom_formatter(|n, _| {
-                            if (n as i64) < 0 {
-                                "random".to_string()
-                            } else {
-                                format!("{}", n as i64)
-                            }
-                        }),
-                )
-                .on_hover_text("Random seed (-1 = randomise on every call). Propagates to all unlocked agents.")
-                .changed()
-            {
-                let snap = self.state.read().clone();
-                let new_state = crate::state::propagate_seed(snap, seed);
-                *self.state.write() = new_state;
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("RANDOM")
-                            .monospace()
-                            .size(8.0)
-                            .color(theme::ASH),
-                    )
-                    .fill(egui::Color32::TRANSPARENT),
-                )
-                .on_hover_text("Reset to random (seed = -1)")
-                .clicked()
-            {
-                let snap = self.state.read().clone();
-                let new_state = crate::state::propagate_seed(snap, -1);
-                *self.state.write() = new_state;
             }
         });
 

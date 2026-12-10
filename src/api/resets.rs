@@ -14,21 +14,11 @@ use super::{ApiState, OkResponse, api_log};
 pub async fn post_state_reset(AxumState(api): AxumState<ApiState>) -> Json<OkResponse> {
     use crate::state::{AppState, RACK_PRESETS, RackState};
     let mut s = api.app_state.write();
-    // Preserve LLM-thread-owned runtime flags.  These are set once by the
-    // LLM thread at startup (see src/llm/mod.rs) and never re-asserted.
-    // Clobbering them to AppState::default() would flip llm_initializing
-    // back to true while the server is actually already live, making
-    // wait_for_llm poll forever.
-    let model_path = s.llm.model.clone();
-    let is_mock = s.llm.is_mock;
-    let model_missing = s.llm.model_missing;
-    let llm_initializing = s.llm.llm_initializing;
+    // Keep what the LLM thread and the session own (model, mock flag,
+    // spend counters): the thread sets them once and never re-asserts them.
     let ui_scale = s.ui_prefs.ui_scale;
-    *s = AppState::default();
-    s.llm.model = model_path;
-    s.llm.is_mock = is_mock;
-    s.llm.model_missing = model_missing;
-    s.llm.llm_initializing = llm_initializing;
+    let fresh = crate::state::carry_llm_runtime(AppState::default(), &s);
+    *s = fresh;
     s.ui_prefs.ui_scale = ui_scale;
     s.rack = RackState::from_preset(&RACK_PRESETS[0]);
     drop(s);

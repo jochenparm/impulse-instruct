@@ -28,16 +28,6 @@ pub struct PersonaPreset {
     pub conversation_mode: ConversationMode,
     #[serde(default)]
     pub user_instructions: String,
-    #[serde(default)]
-    pub system_prompt_override: String,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default)]
-    pub enable_thinking: bool,
-}
-
-fn default_temperature() -> f32 {
-    0.9
 }
 
 impl PersonaPreset {
@@ -49,9 +39,6 @@ impl PersonaPreset {
             role: agent.role,
             conversation_mode: agent.conversation_mode.clone(),
             user_instructions: agent.user_instructions.clone(),
-            system_prompt_override: agent.system_prompt_override.clone(),
-            temperature: agent.temperature,
-            enable_thinking: agent.enable_thinking,
         }
     }
 
@@ -64,9 +51,6 @@ impl PersonaPreset {
         agent.role = self.role;
         agent.conversation_mode = self.conversation_mode.clone();
         agent.user_instructions = self.user_instructions.clone();
-        agent.system_prompt_override = self.system_prompt_override.clone();
-        agent.temperature = self.temperature.clamp(0.0, 2.0);
-        agent.enable_thinking = self.enable_thinking;
     }
 }
 

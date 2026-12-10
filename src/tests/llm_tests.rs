@@ -574,42 +574,41 @@ mod dsp_tests {
 /// `state.write()` guard while calling `state.read()` for the persona
 /// name.  parking_lot's RwLock is not reentrant, so the LLM thread
 /// deadlocked on itself and froze UI, audio and API threads behind it.
-/// Mock mode is what every no-model / failed-llama-server start runs.
+/// Mock mode is what every start without a usable API key runs.
 #[cfg(test)]
-mod mock_loop_tests {
-    use crate::llm::LlmInput;
-    use crate::llm::mock::run_mock_loop;
+mod mock_turn_tests {
+    use crate::llm::mock::mock_turn;
     use crate::state::AppState;
     use parking_lot::RwLock;
     use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
-    fn mock_infer_with_param_update_does_not_deadlock() {
+    fn mock_turn_with_param_update_does_not_deadlock() {
         let state = Arc::new(RwLock::new(AppState::default()));
-        let (in_tx, in_rx) = crossbeam_channel::unbounded();
         let (out_tx, out_rx) = crossbeam_channel::unbounded();
-        let loop_state = Arc::clone(&state);
-        let worker = std::thread::spawn(move || run_mock_loop(loop_state, in_rx, out_tx));
-
-        in_tx
-            .send(LlmInput::Infer {
-                prompt: "make it acid".to_string(),
-                one_shot: true,
-                agent_id: None,
-            })
-            .unwrap();
+        let turn_state = Arc::clone(&state);
+        let worker =
+            std::thread::spawn(move || mock_turn(&turn_state, "make it acid", true, None, &out_tx));
         let out = out_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("mock loop produced no output — deadlocked on AppState?");
+            .expect("mock turn produced no output — deadlocked on AppState?");
         assert!(
             out.param_update.is_some(),
             "prompt must exercise the param-update writeback path"
         );
-        // Lock must be free again for other threads.
-        assert!(state.try_write_for(Duration::from_secs(1)).is_some());
-
-        drop(in_tx);
         worker.join().unwrap();
+        // Lock must be free again for other threads, and the turn is over.
+        assert!(state.try_write_for(Duration::from_secs(1)).is_some());
+        assert!(!state.read().llm.is_inferring);
+    }
+
+    #[test]
+    fn mock_jam_turn_hands_off_to_the_next_cycle() {
+        let state = Arc::new(RwLock::new(AppState::default()));
+        let (out_tx, out_rx) = crossbeam_channel::unbounded();
+        mock_turn(&state, "jam", false, None, &out_tx);
+        let texts: Vec<String> = out_rx.try_iter().map(|o| o.text).collect();
+        assert_eq!(texts.last().map(String::as_str), Some("[jam_cycle_done]"));
     }
 }

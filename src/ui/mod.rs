@@ -43,7 +43,7 @@ mod ui_helpers;
 pub(crate) mod util;
 pub mod widgets;
 pub(crate) use note::{ansi_colorize_notes, note_freq_label, note_name};
-pub(crate) use util::{jam_guard, model_label, scan_models, webbrowser_open};
+pub(crate) use util::{fmt_tokens, jam_guard, webbrowser_open};
 mod prefs_controls;
 mod windows;
 mod windows_about;
@@ -622,7 +622,7 @@ impl ImpulseApp {
             seq_prefix_width: 0.0,
             expanded_seq_voices: std::collections::HashSet::new(),
             drum_clipboard: None,
-            available_models: Vec::new(),
+            available_models: crate::config::selectable_models(),
             sys_info: {
                 let shared =
                     std::sync::Arc::new(std::sync::Mutex::new(crate::sysinfo::SysInfo::default()));
