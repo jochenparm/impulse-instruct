@@ -39,6 +39,7 @@ pub enum Author {
     Agent(String),
     Api,
     Mcp,
+    Osc,
 }
 
 impl std::fmt::Display for Author {
@@ -48,6 +49,7 @@ impl std::fmt::Display for Author {
             Author::Agent(name) => write!(f, "{name}"),
             Author::Api => write!(f, "API"),
             Author::Mcp => write!(f, "MCP"),
+            Author::Osc => write!(f, "OSC"),
         }
     }
 }

@@ -79,10 +79,13 @@ Providers and models are data in `config.json` (a model id is `<provider>:<model
 
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
+Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
+
 ```
 GET  /api/status            name and version
 GET  /api/project           the project and what is playing
 POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
+POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports        MIDI ports a track can send to
@@ -134,7 +137,15 @@ Positions are ticks, 960 to a quarter note.
 
 `set_mix` accepts a track and any of `gain` (0–2, with 1 at unity), `pan` (−1 to 1), `mute` and `solo`. For `set_param`, send the track, its current plugin key, the parameter ID and a value in the plugin's own units. The parameter list for a running instrument gives its IDs, ranges and steps.
 
+## OSC
+
+`--osc` enables UDP on port 57120. Choose a port with `--osc-port <N>`. OSC uses the same bind address as HTTP. Send `/kapellmeister/tempo` with a number, `/kapellmeister/play` or `/kapellmeister/stop` without arguments, or `/kapellmeister/track/<id>/gain`, `pan`, `mute` or `solo` with a value.
+
+`/kapellmeister/cmd/<name>` accepts a JSON string containing the command arguments. A command with one required field can also take a single scalar. Use `/kapellmeister/next_bar/<name>` for a bar-line change. An immediate OSC bundle applies all its commands together. On a non-loopback bind, its first message must be `/kapellmeister/auth` with the API token as a string.
+
 ## Tests
+
+With the app running, `demo/test-api-minimal.sh` reads the project over MCP and checks a refusal. `demo/test-api.sh` also creates and removes a scratch track through REST and MCP. Both accept `--url` for another running instance.
 
 ```bash
 cargo test --workspace                       # no network, no audio device, no display

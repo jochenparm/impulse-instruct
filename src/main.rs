@@ -25,6 +25,7 @@ const DEFAULT_API_PORT: u16 = 8765;
 struct Args {
     no_api: bool,
     port: u16,
+    osc_port: Option<u16>,
     /// `None` = loopback.
     api_host: Option<String>,
     log_level: log::LevelFilter,
@@ -43,6 +44,8 @@ USAGE: kapellmeister [OPTIONS]
 OPTIONS:
   --no-api            Do not start the HTTP API (default: on)
   --port <N>          HTTP API port (default: 8765)
+  --osc               Enable the OSC UDP listener on port 57120
+  --osc-port <N>      Enable OSC on a custom UDP port
   --api-host <addr>   Bind address for the HTTP API (default: 127.0.0.1).
                       A non-loopback address requires KAPELLMEISTER_API_TOKEN
                       (environment or .env)
@@ -64,6 +67,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
         no_api: false,
         port: DEFAULT_API_PORT,
+        osc_port: None,
         api_host: None,
         log_level: log::LevelFilter::Info,
         no_audio: false,
@@ -77,6 +81,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
             "--no-api" => parsed.no_api = true,
+            "--osc" => parsed.osc_port = Some(57120),
+            "--osc-port" => {
+                let port = value("--osc-port")?;
+                parsed.osc_port = Some(
+                    port.parse()
+                        .map_err(|_| format!("invalid OSC port {port}"))?,
+                );
+            }
             "--port" => {
                 let v = value("--port")?;
                 parsed.port = v.parse().map_err(|_| format!("bad port {v}"))?;
@@ -179,7 +191,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         Some(host) => api::guard::parse_api_host(host).map_err(|e| anyhow::anyhow!(e))?,
         None => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     };
-    let api_guard = if args.no_api {
+    let api_guard = if args.no_api && args.osc_port.is_none() {
         None
     } else {
         let token = kapellmeister::secrets::get(api::guard::TOKEN_VAR);
@@ -275,7 +287,11 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
-    let api_addr = api_guard.map(|guard| {
+    if let (Some(port), Some(guard)) = (args.osc_port, &api_guard) {
+        let addr = kapellmeister::osc::start(api_host, port, guard.clone(), handle.clone())?;
+        log::info!("OSC listening on {addr}");
+    }
+    let api_addr = api_guard.filter(|_| !args.no_api).map(|guard| {
         let port = args.port;
         let handle = handle.clone();
         let engine_api = engine_api.clone();

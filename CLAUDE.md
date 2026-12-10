@@ -63,6 +63,7 @@ Linux only.
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
+| `src/command/catalog.rs`, `src/api/mcp.rs`, `src/osc.rs` | Named command schemas come from `Command`. Streamable HTTP MCP at `/mcp`, named REST routes and OSC submit edits through the conductor. |
 | `src/agent/mod.rs` | **The Producer**: its thread and `Handle`; `take_turn` runs one turn and sends what it staged to the conductor as one bar-line transaction (`submit_expecting`), labelled `Producer: <request>`. |
 | `src/agent/turn.rs`, `src/agent/tools.rs`, `src/agent/context.rs` | The bounded turn loop on a private copy of the session; the tools (the command catalog minus lock/unlock, plus four read tools) and what the live conductor would refuse; the system prompt and a turn's opening message. |
 | `src/llm/chat.rs` | The tool-calling conversation: `ChatBackend::round`, and the pure request bodies and reply parsing for both wire formats (OpenAI Responses, Anthropic Messages). |
