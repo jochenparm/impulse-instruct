@@ -115,6 +115,10 @@ pub struct Engine {
     timeout: Option<Duration>,
     /// Chains that gave nothing for a block (busy, late or out of time).
     missed: u64,
+    /// Whether the chains of one kind (tracks, then buses) all start
+    /// before the callback waits for any: their helpers run on other
+    /// cores, kept awake.
+    parallel: bool,
     /// The callback's load and what went wrong, for the window and the API.
     stats: Arc<meter::EngineStats>,
     cycle: u32,
@@ -150,6 +154,7 @@ impl Engine {
             deadline: DEADLINE,
             timeout: None,
             missed: 0,
+            parallel: false,
             stats: Arc::default(),
             cycle: 0,
             midi,
@@ -177,6 +182,13 @@ impl Engine {
 
     /// Give every block `timeout`, whatever its length: offline, a block
     /// waits for its plugins rather than keep a period.
+    /// Start every track's chain, then every bus's, before waiting for
+    /// them, instead of one after another (for helpers on other cores).
+    pub fn with_parallel_chains(mut self, parallel: bool) -> Engine {
+        self.parallel = parallel;
+        self
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Engine {
         self.timeout = Some(timeout);
         self
@@ -368,7 +380,8 @@ impl Engine {
         };
         self.cycle = self.cycle.wrapping_add(1).max(1);
         // The chains run one after another on this thread's core (see
-        // docs/p0-probe-results.md), against one deadline for all.
+        // docs/p0-probe-results.md), or with parallel chains side by side
+        // on cores kept awake, against one deadline for all.
         let cycle = mix::Cycle {
             number: self.cycle,
             transport,
@@ -393,16 +406,32 @@ impl Engine {
             bus.input[1][..frames].fill(0.0);
         }
         let pcm = &mut self.pcm;
+        let parallel = self.parallel;
+        if parallel {
+            for strip in strips.iter() {
+                if let Some(chain) = &strip.chain {
+                    if let Some(ring) = &strip.pcm {
+                        ring.read_into(&mut pcm[..frames]);
+                    }
+                    let input = strip.pcm.as_ref().map(|_| [&pcm[..frames], &pcm[..frames]]);
+                    chain.start(Some(strip.track), input, &cycle, &mut self.scratch);
+                }
+            }
+        }
         for strip in strips.iter_mut() {
             // Sound from outside the plugins goes into the first insert,
             // or with none straight to the fader, on both sides.
-            if let Some(ring) = &strip.pcm {
+            let started = parallel && strip.chain.is_some();
+            if let Some(ring) = strip.pcm.as_ref().filter(|_| !started) {
                 ring.read_into(&mut pcm[..frames]);
             }
             let input = strip.pcm.as_ref().map(|_| [&pcm[..frames], &pcm[..frames]]);
-            let ran = strip.chain.as_ref().map(|chain| {
-                let track = Some(strip.track);
-                (chain, chain.run(track, input, &cycle, &mut self.scratch))
+            let ran = strip.chain.as_ref().map(|chain| match parallel {
+                true => (chain, chain.finish(&cycle)),
+                false => {
+                    let track = Some(strip.track);
+                    (chain, chain.run(track, input, &cycle, &mut self.scratch))
+                }
             });
             if let Some((chain, None)) = ran
                 && !chain.stages.is_empty()
@@ -453,13 +482,22 @@ impl Engine {
                 *m += f;
             }
         }
+        if parallel {
+            for bus in buses.iter() {
+                if let Some(chain) = &bus.chain {
+                    let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
+                    chain.start(None, Some(input), &cycle, &mut self.scratch);
+                }
+            }
+        }
         for bus in buses.iter_mut() {
             let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
-            let ran = bus.chain.as_ref().map(|chain| {
-                (
+            let ran = bus.chain.as_ref().map(|chain| match parallel {
+                true => (chain, chain.finish(&cycle)),
+                false => (
                     chain,
                     chain.run(None, Some(input), &cycle, &mut self.scratch),
-                )
+                ),
             });
             for c in 0..2 {
                 let source: &[f32] = match ran {

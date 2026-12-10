@@ -34,6 +34,7 @@ struct Args {
     link: bool,
     audio_device: Option<String>,
     frames: Option<u32>,
+    parallel_chains: bool,
 }
 
 const USAGE: &str = "\
@@ -59,6 +60,8 @@ OPTIONS:
                       /api/audio/devices lists them)
   --frames <N>        Frames per audio callback, 16 to 2048 (default: 128)
   --no-audio          No sound and no plugins, MIDI out only
+  --parallel-chains   Run the plugin chains side by side on several cores,
+                      kept awake while the app runs (more power)
   --mock              The Producer never calls a model provider: a keyword
                       stand-in answers (also used when no API key is set)
   --link              Join Ableton Link for tempo and bar-phase sync
@@ -66,7 +69,7 @@ OPTIONS:
   -h, --help          Print this help
 
 Audio settings can also live in ~/.kapellmeister/settings.json
-(audio_device, frames, audio_cpu); options override them.";
+(audio_device, frames, audio_cpu, parallel_chains); options override them.";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
@@ -80,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         audio_device: None,
         frames: None,
         mock: false,
+        parallel_chains: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -104,6 +108,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.log_level = v.parse().map_err(|_| format!("bad log level {v}"))?;
             }
             "--no-audio" => parsed.no_audio = true,
+            "--parallel-chains" => parsed.parallel_chains = true,
             "--mock" => parsed.mock = true,
             "--link" if kapellmeister::sync::LinkSync::is_supported() => parsed.link = true,
             "--link" => return Err("--link requires a build with the link feature".into()),
@@ -297,6 +302,8 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
         Ok(prepared) => {
             let cpu = settings.audio_cpu.or_else(device::default_cpu);
+            let wanted = args.parallel_chains || settings.parallel_chains;
+            let (chains, awake) = device::parallel_chains(wanted, cpu);
             let sample_rate = prepared.sample_rate();
             let (plans, plan_ports) = engine::plan_rings();
             let engine = engine::Engine::new(
@@ -305,12 +312,14 @@ fn run(args: Args) -> anyhow::Result<()> {
                 handle.shared().clone(),
                 plan_ports,
                 to_midi,
-            );
+            )
+            .with_parallel_chains(!chains.cores.is_empty());
             let stats = engine.stats();
             let config = supervisor::Config {
                 helper: helper.clone(),
                 sample_rate,
                 cpu,
+                cores: chains.cores.clone(),
             };
             let (supervisor, _) =
                 supervisor::spawn(config, handle.clone(), registry.clone(), plans);
@@ -320,7 +329,9 @@ fn run(args: Args) -> anyhow::Result<()> {
                 checkpoints.checkpoint(session, states)
             }));
             match device::start(prepared, engine, cpu) {
-                Ok(output) => {
+                Ok(mut output) => {
+                    output.info.chains = chains;
+                    output.awake = awake;
                     let states = supervisor.clone();
                     projects.engine(std::sync::Arc::new(move |rev| states.project_states(rev)));
                     engine_api.supervisor = Some(supervisor);
