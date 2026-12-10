@@ -818,3 +818,90 @@ fn surge_xt_plays_a4_through_the_engine() {
         assert!((436.0..444.0).contains(&hz), "{key}: {hz} Hz");
     }
 }
+
+#[test]
+fn modulation_of_instrument_and_insert_is_audible_on_their_own_sample_frames() {
+    use crate::command::Created;
+    use crate::model::modulation::{Envelope, Shape};
+    use crate::model::{ModTarget, Modulator};
+    let lead = NoteSpec {
+        start: 5,
+        len: 100,
+        ..a4_all_bar()[0]
+    };
+    let Some(mut rig) = Rig::start(128, 50.0, vec![lead]) else {
+        return;
+    };
+    let done = rig.submit(vec![Command::AddInsert {
+        strip: StripRef::Track { track: TRACK },
+        plugin: DELAY.into(),
+        at: None,
+    }]);
+    let [Created::Insert(delay)] = done.created[..] else {
+        panic!("missing insert")
+    };
+    rig.wait_for("delay parameter bank", |s| {
+        s.iter().filter(|i| i.state == SlotState::Running).count() == 2
+    });
+    rig.sync();
+    let step = Modulator {
+        shape: Shape::Step,
+        period_ticks: 10,
+        min: 0.2,
+        max: 0.4,
+        steps: vec![0.0, 1.0],
+        ..Modulator::default()
+    };
+    let envelope = Modulator {
+        shape: Shape::Envelope,
+        envelope: Envelope {
+            attack_ticks: 20,
+            decay_ticks: 0,
+            sustain: 1.,
+            release_ticks: 8,
+        },
+        ..Modulator::default()
+    };
+    rig.submit(vec![
+        Command::SetModulator {
+            track: TRACK,
+            target: ModTarget::Param {
+                insert: None,
+                id: 1,
+            },
+            modulator: Some(step),
+        },
+        Command::SetModulator {
+            track: TRACK,
+            target: ModTarget::Param {
+                insert: Some(delay),
+                id: 1,
+            },
+            modulator: Some(envelope),
+        },
+    ]);
+    rig.sync();
+    let left = rig.play(24);
+    let onset = 5 * SAMPLES_PER_TICK;
+    for i in 0..2200 {
+        let source = onset + i;
+        let after_delay = source + 100;
+        let gain = if (source / (10 * SAMPLES_PER_TICK)).is_multiple_of(2) {
+            0.2
+        } else {
+            0.4
+        };
+        let envelope_tick = if after_delay >= 25 * SAMPLES_PER_TICK {
+            25.
+        } else {
+            (after_delay / (4 * SAMPLES_PER_TICK) * 4) as f64
+        };
+        let gate = ((envelope_tick - 5.) / 20.).clamp(0., 1.);
+        let want = (std::f64::consts::TAU * 440. * i as f64 / f64::from(RATE)).cos() * gain * gate;
+        let got = left[after_delay + LIMITER_DELAY];
+        assert!(
+            (f64::from(got) - want).abs() < 2e-5,
+            "sample {i}, got {got}, wanted {want}"
+        );
+    }
+}

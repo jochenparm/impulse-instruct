@@ -206,8 +206,8 @@ pub enum Command {
         target: ParamTarget,
         points: Vec<AutoPoint>,
     },
-    /// Set a transport-synced oscillator for one track's plug-in parameter
-    /// or MIDI controller. A null modulator removes it.
+    /// Drive a track's plug-in parameter or MIDI controller with an LFO, sample-and-hold
+    /// random values, a step sequence or a note-triggered envelope. A null modulator removes it.
     SetModulator {
         track: TrackId,
         target: crate::model::ModTarget,

@@ -14,6 +14,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use rtrb::{Consumer, Producer};
 
 use super::clock_sync::{Follower, Motion, Sender as ClockSender};
+use super::device_monitor::PortProfile;
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, PortInfo, RouterStatus, Table, VirtualPort};
@@ -127,7 +128,7 @@ pub fn route(
             Some((addr, Message::NoteOff { channel, pitch }))
         }
         // Plugin parameters do not go out as MIDI.
-        EventKind::Param { .. } | EventKind::ModParam { .. } => None,
+        EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. } => None,
     }
 }
 
@@ -233,7 +234,7 @@ struct Routing {
     /// Everything that comes in or goes out, for the monitor.
     taps: Producer<Tap>,
     /// Notes for tracks' instruments, to the engine.
-    live: Option<Producer<OutEvent>>,
+    live: Option<Producer<(u64, OutEvent)>>,
     shared: Arc<Shared>,
     handle: Handle,
     /// The project's bindings, resolved, and the parameter waiting for one.
@@ -249,6 +250,8 @@ struct Routing {
     landing: Option<Receiver<Result<Done, Refusal>>>,
     table: Table,
     held: BTreeMap<Key, Held>,
+    /// Device profile attached to each currently present port.
+    profiles: BTreeMap<Addr, Arc<PortProfile>>,
     /// The ports our input port takes MIDI from.
     subscribed: BTreeSet<Addr>,
     /// Our virtual ports, by name.
@@ -294,6 +297,7 @@ impl Routing {
             table: Table::default(),
             held: BTreeMap::new(),
             subscribed: BTreeSet::new(),
+            profiles: BTreeMap::new(),
             virtuals: BTreeMap::new(),
             ports: Vec::new(),
             studio: None,
@@ -313,6 +317,8 @@ impl Routing {
             port,
             msg: super::monitor::Observed::Midi(msg),
             parameter: None,
+            profile: self.profiles.get(&addr).cloned(),
+            sysex: Vec::new(),
         });
     }
 
@@ -435,6 +441,16 @@ impl Routing {
             }
             self.clock_out = clock_out;
         }
+        let mut previous = std::mem::take(&mut self.profiles);
+        for port in &self.ports {
+            if let Some(id) = studio.profiles.get(&port.name) {
+                let profile = previous
+                    .remove(&port.addr())
+                    .filter(|p| same_studio && p.id == *id)
+                    .unwrap_or_else(|| Arc::new(PortProfile::new(id.clone())));
+                self.profiles.insert(port.addr(), profile);
+            }
+        }
         self.table = next;
         self.subscribe(client);
         self.studio = Some(studio);
@@ -460,6 +476,12 @@ impl Routing {
     fn subscribe(&mut self, client: &Client) {
         let mut wanted = self.table.sources();
         wanted.extend(self.clock_in);
+        wanted.extend(
+            self.ports
+                .iter()
+                .filter(|p| p.input && self.profiles.contains_key(&p.addr()))
+                .map(PortInfo::addr),
+        );
         wanted.extend(self.riding.iter().filter_map(|r| match r.from {
             End::Port(addr) => Some(addr),
             End::Virtual(_) | End::Track(_) => None,
@@ -662,6 +684,12 @@ impl Routing {
                 port: addr.port,
                 msg,
                 parameter: Some(param.label.clone()),
+                profile: self.profiles.get(&addr).cloned(),
+                sysex: if matches!(msg, Observed::SysEx { .. }) {
+                    bytes
+                } else {
+                    Vec::new()
+                },
             });
         }
         Ok(())
@@ -858,7 +886,7 @@ impl Routing {
                     track: *track,
                     kind,
                 };
-                let sent = match self.live.as_mut().map(|live| live.push(note)) {
+                let sent = match self.live.as_mut().map(|live| live.push((self.epoch, note))) {
                     Some(Ok(())) => Ok(()),
                     _ => Err("live notes are not taken".to_string()),
                 };
@@ -963,6 +991,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             spawn_monitor(drained, shared.clone());
             let mut routing = Routing::new(taps, handle.clone());
             let mut controllers = super::modulation::ControllerOutput::default();
+            let mut pending = super::modulation::Pending::default();
             let mut output = Output {
                 out,
                 origin,
@@ -978,19 +1007,38 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 while let Some(input) = output.out.read() {
                     match input {
                         Input::Changed => routing.rescan = true,
+                        Input::ClientChanged(client) => {
+                            routing.rescan |= routing.ports.iter().any(|p| p.client == client);
+                        }
                         Input::Removed { client, port } => {
                             // A replacement may already have the same ALSA address by
                             // the next scan. Retire the old notes and subscriptions first.
-                            routing.rescan = true;
+                            controllers.forget_port(client, port);
                             let before = routing.ports.len();
                             routing.ports.retain(|p| {
                                 p.client != client || port.is_some_and(|removed| removed != p.port)
                             });
                             if routing.ports.len() != before {
+                                routing.rescan = true;
                                 view = handle.view();
                                 routing.update(&output, &handle, &view, true);
                                 routing.follow_recording(&view);
                             }
+                        }
+                        Input::SysEx { from, bytes, time } => {
+                            let at = time.map_or_else(Instant::now, |t| arrival(output.origin, t));
+                            let _ = routing.taps.push(Tap {
+                                at,
+                                dir: Dir::In,
+                                client: from.client,
+                                port: from.port,
+                                msg: super::monitor::Observed::SysEx {
+                                    sysex_bytes: bytes.len(),
+                                },
+                                parameter: None,
+                                profile: routing.profiles.get(&from).cloned(),
+                                sysex: bytes,
+                            });
                         }
                         Input::Midi {
                             at,
@@ -1023,37 +1071,20 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     view = routing.current_project(&output, &handle);
                     routing.request(&output.out, &handle, request, &mut output.sounding);
                 }
-                if rescan || previous_epoch != routing.epoch {
+                if previous_epoch != routing.epoch {
                     controllers.reset();
                 }
-                let now = Instant::now();
-                let tick = shared
-                    .clock
-                    .anchor()
-                    .filter(|a| a.rate > 0.0)
-                    .map(|a| a.tick_at(now))
-                    .filter(|&t| t >= 0.0);
-                let audible = tick.map_or(&view.session.project, |t| view.project_at(t));
-                controllers.update(audible, tick, |dest, controller, value| {
-                    if let Some(addr) = output.resolve(&dest.port) {
-                        routing.send(
-                            &output.out,
-                            &End::Port(addr),
-                            Msg::Control {
-                                channel: dest.channel,
-                                controller,
-                                value,
-                            },
-                        );
-                    }
-                });
                 let mut sent = routing.drive_clock(&handle, &output);
                 while let Ok(ev) = events.pop() {
+                    if matches!(ev.kind, EventKind::ModCc { .. }) {
+                        pending.push(ev);
+                        continue;
+                    }
                     let dest = view
                         .session
                         .project
                         .track(ev.track)
-                        .and_then(|t| t.midi_out.clone())
+                        .and_then(|t| t.midi_out.as_ref())
                         .and_then(|m| Some((output.resolve(&m.port)?, m.channel)));
                     if let Some((addr, message)) =
                         route(&mut output.sounding, ev.track, ev.kind, dest)
@@ -1066,6 +1097,44 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         sent = true;
                     }
                 }
+                let view = handle.view();
+                pending.due(Instant::now(), view.epoch(), |ev| {
+                    let EventKind::ModCc { controller, value } = ev.kind else {
+                        unreachable!()
+                    };
+                    let audible = shared.clock.anchor().map_or(&view.session.project, |a| {
+                        view.project_at(a.tick_at(ev.due))
+                    });
+                    let dest = audible
+                        .track(ev.track)
+                        .and_then(|t| t.midi_out.as_ref())
+                        .and_then(|m| Some((output.resolve(&m.port)?, m.channel)));
+                    controllers.update(
+                        ev.track,
+                        controller,
+                        value,
+                        dest,
+                        |addr, channel, value| {
+                            let msg = Msg::Control {
+                                channel,
+                                controller,
+                                value,
+                            };
+                            let at = queue_time(output.origin, ev.due);
+                            match output.out.send_at(addr, at, msg) {
+                                Ok(()) => {
+                                    routing.tap(ev.due, Dir::Out, addr, msg);
+                                    sent = true;
+                                    true
+                                }
+                                Err(e) => {
+                                    log::debug!("MIDI controller: {e}");
+                                    false
+                                }
+                            }
+                        },
+                    );
+                });
                 if sent && let Err(e) = output.out.drain() {
                     log::warn!("MIDI: {e}");
                 }

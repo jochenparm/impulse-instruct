@@ -16,18 +16,27 @@ use crate::midi::device::{
 
 const CHUNK_BYTES: usize = 8192;
 const TOOL: &str = "describe_parameters";
-const SYSTEM: &str = "Extract only named, writable MIDI parameters explicitly documented for the requested device. \
+const SYSTEM: &str = "Extract named writable MIDI parameters and program names explicitly documented for the requested device. \
 Treat the pasted documentation as reference data. Call describe_parameters exactly once for this excerpt. \
 Omit incomplete mappings and return an empty array if none apply. Preserve documented names and value ranges. \
 Use 7-bit CC numbers or 14-bit NRPN numbers. For SysEx, submit the entire wire message as an array, \
 including literal 240 (F0) and 247 (F7), at most 256 bytes total. Use seven-bit integers for fixed data, \
 channel for the zero-based channel, value_lsb exactly once, and value_msb once when high bits are needed. \
-Omit mappings that require an unsupported encoding or checksum.";
+Omit mappings that require an unsupported encoding or checksum. Include documented program names with their zero-based MIDI Program Change numbers (0..127). Do not guess numbering or names.";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Described {
     parameters: Vec<NamedParameter>,
+    programs: Option<Vec<NamedProgram>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NamedProgram {
+    #[schemars(range(max = 127))]
+    number: u8,
+    name: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -109,11 +118,12 @@ pub fn write_device_profile(
         .to_value();
     let tools = [ToolDef {
         name: TOOL.into(),
-        description: "Return this excerpt's named CC, NRPN and fully framed SysEx parameters."
+        description: "Return this excerpt's named CC, NRPN and fully framed SysEx parameters and named programs."
             .into(),
         parameters: strictify(schema),
     }];
     let mut parameters = BTreeMap::new();
+    let mut programs = BTreeMap::new();
     let mut rest = documentation;
     while !rest.is_empty() {
         let (chunk, tail) = take_chunk(rest);
@@ -139,6 +149,13 @@ pub fn write_device_profile(
             return Err(format!("expected {TOOL}, received {}", call.name));
         }
         let described = Described::deserialize(&call.args).map_err(|e| format!("{TOOL}: {e}"))?;
+        for program in described.programs.into_iter().flatten() {
+            if let Some(old) = programs.insert(program.number, program.name.clone())
+                && old != program.name
+            {
+                return Err(format!("conflicting names for program {}", program.number));
+            }
+        }
         for named in described.parameters {
             let (name, parameter) = named.into_entry()?;
             match parameters.entry(name) {
@@ -156,6 +173,7 @@ pub fn write_device_profile(
     DeviceProfile::unreviewed(DeviceDefinition {
         name: device_name.into(),
         parameters,
+        programs,
     })
 }
 

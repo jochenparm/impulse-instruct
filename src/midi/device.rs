@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct DeviceDefinition {
     pub name: String,
+    #[serde(default)]
     pub parameters: BTreeMap<String, Parameter>,
+    /// Program change numbers are zero-based, as on the wire.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<u8, String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -63,8 +67,17 @@ pub struct DeviceProfile {
 
 impl DeviceProfile {
     pub fn unreviewed(device: DeviceDefinition) -> Result<Self, String> {
-        if device.name.trim().is_empty() || device.parameters.is_empty() {
-            return Err("a device needs a name and at least one parameter".into());
+        if device.name.trim().is_empty()
+            || (device.parameters.is_empty() && device.programs.is_empty())
+        {
+            return Err("a device needs a name and at least one parameter or program".into());
+        }
+        if device
+            .programs
+            .iter()
+            .any(|(n, name)| *n > 127 || name.trim().is_empty())
+        {
+            return Err("each named program needs a number in 0..=127 and a name".into());
         }
         for (name, param) in &device.parameters {
             if name.trim().is_empty() {

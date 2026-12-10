@@ -1,68 +1,118 @@
-//! Send a controller when its quantized oscillator value or destination changes.
+//! Deliver the renderer's quantized controllers once per value and destination.
 
 use std::collections::BTreeMap;
 
-use crate::model::{MidiOut, ModTarget, Project, TrackId};
+use super::seq::Addr;
+use crate::model::TrackId;
 
 #[derive(Default)]
 pub struct ControllerOutput {
-    last: BTreeMap<(TrackId, u8), (MidiOut, u8)>,
-    revision: Option<u64>,
+    last: BTreeMap<(TrackId, u8), (Addr, u8, u8)>,
 }
 
 impl ControllerOutput {
-    /// Forget destinations after a port rescan. A reconnected synth needs its value again.
     pub fn reset(&mut self) {
         self.last.clear();
     }
 
-    /// Called by the MIDI I/O thread at the heard song tick (None while stopped).
+    /// A replugged endpoint may reuse the same ALSA address.
+    pub fn forget_port(&mut self, client: i32, port: Option<i32>) {
+        self.last.retain(|_, (addr, _, _)| {
+            addr.client != client || port.is_some_and(|p| p != addr.port)
+        });
+    }
+
+    /// Keep a controller pending when the send failed. A newly connected
+    /// synth must receive its value even if the old synth took that value.
     pub fn update(
         &mut self,
-        project: &Project,
-        tick: Option<f64>,
-        mut send: impl FnMut(&MidiOut, u8, u8),
+        track: TrackId,
+        controller: u8,
+        value: Option<u8>,
+        dest: Option<(Addr, u8)>,
+        send: impl FnOnce(Addr, u8, u8) -> bool,
     ) {
-        let Some(tick) = tick else {
-            self.reset();
+        let key = (track, controller);
+        let (Some(value), Some((addr, channel))) = (value, dest) else {
+            self.last.remove(&key);
             return;
         };
-        if self.revision != Some(project.rev) {
-            self.reset();
-            self.revision = Some(project.rev);
+        let delivery = (addr, channel, value);
+        if self.last.get(&key) != Some(&delivery) && send(addr, channel, value) {
+            self.last.insert(key, delivery);
         }
-        if project.modulators.is_empty() {
-            return;
+    }
+}
+
+/// Clock-only playback renders ahead of real time. Keep these controls here
+/// until due so a project switch can still abandon the previous song.
+#[derive(Default)]
+pub(super) struct Pending(Vec<crate::clock::Timed>);
+
+impl Pending {
+    pub(super) fn push(&mut self, event: crate::clock::Timed) {
+        use crate::sequencer::render::EventKind::ModCc;
+        if let ModCc {
+            controller,
+            value: None,
+        } = event.kind
+        {
+            // A stop or seek can arrive before events already rendered ahead.
+            self.0.retain(|p| {
+                !(p.epoch == event.epoch
+                    && p.track == event.track
+                    && p.due >= event.due
+                    && matches!(p.kind,ModCc{controller:c,..} if c==controller))
+            });
         }
-        let solo = project.tracks.iter().any(|t| t.mix.solo);
-        for lane in &project.modulators {
-            let ModTarget::Cc { controller } = lane.target else {
-                continue;
-            };
-            if lane.modulator.check(lane.target).is_err() {
-                continue;
+        self.0.push(event);
+    }
+
+    pub(super) fn due(
+        &mut self,
+        now: std::time::Instant,
+        epoch: u64,
+        mut send: impl FnMut(crate::clock::Timed),
+    ) {
+        self.0.retain(|ev| {
+            if ev.epoch != epoch {
+                return false;
             }
-            let Some(dest) = project
-                .track(lane.track)
-                .filter(|t| t.mix.audible(solo))
-                .and_then(|t| t.midi_out.as_ref())
-                .filter(|d| d.channel < 16)
-            else {
-                continue;
-            };
-            let value = lane.modulator.value_at(tick).round() as u8;
-            let key = (lane.track, controller);
-            if let Some((old_dest, old_value)) = self.last.get_mut(&key)
-                && old_dest == dest
-            {
-                if *old_value != value {
-                    *old_value = value;
-                    send(dest, controller, value);
-                }
-            } else {
-                self.last.insert(key, (dest.clone(), value));
-                send(dest, controller, value);
+            if ev.due > now {
+                return true;
             }
-        }
+            send(*ev);
+            false
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clock::Timed, sequencer::render::EventKind};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn old_or_discontinued_lookahead_cannot_reach_the_port() {
+        let start = Instant::now();
+        let event = |epoch, ms, value| Timed {
+            epoch,
+            due: start + Duration::from_millis(ms),
+            track: TrackId(0),
+            kind: EventKind::ModCc {
+                controller: 74,
+                value,
+            },
+        };
+        let mut pending = Pending::default();
+        pending.push(event(2, 5, Some(12)));
+        pending.due(start, 2, |_| panic!("ahead of its timestamp"));
+        pending.push(event(3, 10, Some(50)));
+        pending.push(event(3, 15, Some(70)));
+        pending.push(event(3, 12, None));
+        let mut sent = vec![];
+        pending.due(start + Duration::from_millis(16), 3, |ev| sent.push(ev));
+        assert_eq!(sent, [event(3, 10, Some(50)), event(3, 12, None)]);
     }
 }

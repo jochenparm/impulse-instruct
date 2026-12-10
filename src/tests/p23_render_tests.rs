@@ -1,0 +1,250 @@
+//! The same emitted notes and control samples drive plugin and MIDI destinations.
+use super::{n, snap};
+use crate::model::modulation::{Envelope, Shape};
+use crate::model::{ModTarget, Modulation, Modulator, TrackId};
+use crate::sequencer::render::{
+    EventKind, Events, OutEvent, PlaybackSnapshot, RenderState, render_block, render_with_live,
+};
+
+fn lanes(snap: &mut PlaybackSnapshot, shape: Shape) {
+    for target in [
+        ModTarget::Param {
+            insert: None,
+            id: 7,
+        },
+        ModTarget::Cc { controller: 74 },
+    ] {
+        snap.modulators.push(Modulation {
+            track: TrackId(0),
+            target,
+            modulator: Modulator {
+                shape,
+                period_ticks: 3,
+                min: 0.0,
+                max: 100.0,
+                steps: vec![0.1, 0.8, 0.4],
+                seed: 625,
+                envelope: Envelope {
+                    attack_ticks: 4,
+                    decay_ticks: 4,
+                    sustain: 0.6,
+                    release_ticks: 8,
+                },
+            },
+        });
+    }
+}
+
+fn controls(snap: &PlaybackSnapshot, block: u32, total: u32, start: f64) -> Vec<(f64, u8)> {
+    let mut state = RenderState::default();
+    state.play_from(start);
+    let mut out = Events::with_capacity(256);
+    let mut heard = Vec::new();
+    let mut param = None;
+    let mut cc = None;
+    let mut at = 0;
+    while at < total {
+        let n = block.min(total - at);
+        render_block(snap, None, &mut state, n, 1920.0, &mut out);
+        assert_eq!(out.dropped, 0);
+        let mut events = out.as_slice().iter().peekable();
+        for f in 0..n {
+            while let Some(e) = events.next_if(|e| e.frame == f) {
+                match e.kind {
+                    EventKind::ModParam { value, .. } => param = value,
+                    EventKind::ModCc { value, .. } => cc = value,
+                    _ => {}
+                }
+            }
+            let v = param.unwrap();
+            assert_eq!(cc, Some(v.round() as u8));
+            heard.push((v, cc.unwrap()));
+        }
+        at += n;
+    }
+    heard
+}
+
+#[test]
+fn held_steps_and_random_change_on_period_boundaries_and_seek_exactly() {
+    for shape in [Shape::Step, Shape::Random] {
+        let mut s = snap(120.0, 0.0, 100, vec![]);
+        lanes(&mut s, shape);
+        for block in [1, 5, 16, 63] {
+            for (i, (v, _)) in controls(&s, block, 50, 5.0).into_iter().enumerate() {
+                assert_eq!(v, s.modulators[0].modulator.value_at(5.0 + i as f64));
+            }
+        }
+    }
+}
+
+#[test]
+fn envelope_follows_the_notes_that_sounded_including_retriggers_and_the_last_release() {
+    let mut missed = n(3, 3, 10, 57);
+    missed.prob = 0.0;
+    let mut s = snap(
+        120.0,
+        0.0,
+        128,
+        vec![missed, n(8, 8, 19, 60), n(16, 16, 24, 64)],
+    );
+    lanes(&mut s, Shape::Envelope);
+    let reference = controls(&s, 1, 55, 0.);
+    for block in [7, 11, 24, 64] {
+        assert_eq!(controls(&s, block, 55, 0.), reference);
+    }
+    for (tick, v) in [
+        (7, 0),
+        (8, 0),
+        (12, 100),
+        (16, 0),
+        (20, 100),
+        (24, 60),
+        (27, 60),
+        (40, 60),
+        (44, 30),
+        (48, 0),
+    ] {
+        assert_eq!(reference[tick].1, v, "tick {tick}");
+    }
+    // A seek into the middle of a note doesn't synthesize an onset.
+    assert!(controls(&s, 11, 6, 30.).iter().all(|&(v, _)| v == 0.));
+}
+
+#[test]
+fn routed_live_notes_use_their_own_track_and_epoch_even_when_stopped() {
+    let mut s = snap(120.0, 0.0, 128, vec![]);
+    s.epoch = 42;
+    lanes(&mut s, Shape::Envelope);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(64);
+    let on = EventKind::NoteOn {
+        pitch: 60,
+        vel: 100,
+    };
+    let off = EventKind::NoteOff { pitch: 60 };
+    let mut run = |notes: &[(u64, u32, EventKind)], n: u32| {
+        let live = notes.iter().map(|&(epoch, id, kind)| {
+            (
+                epoch,
+                OutEvent {
+                    frame: 0,
+                    track: TrackId(id),
+                    kind,
+                },
+            )
+        });
+        render_with_live(&s, None, &mut state, n, 1920.0, &mut out, live);
+        out.as_slice()
+            .iter()
+            .filter_map(|e| {
+                if let EventKind::ModCc { value: Some(v), .. } = e.kind {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(run(&[(41, 0, on), (42, 1, on)], 4).is_empty());
+    assert_eq!(run(&[(42, 0, on)], 8), [0, 100]);
+    assert_eq!(run(&[(42, 0, on)], 8), [0, 100]);
+    assert_eq!(run(&[(42, 0, off)], 8), [60]);
+    assert_eq!(run(&[(42, 0, off)], 12), [60, 30, 0]);
+}
+
+#[test]
+fn dense_step_events_leave_space_for_later_note_offs_and_plugin_restores() {
+    let mut s = snap(120., 0., 128, vec![n(0, 0, 40, 60)]);
+    lanes(&mut s, Shape::Step);
+    for m in &mut s.modulators {
+        m.modulator.period_ticks = 1;
+    }
+    let mut new = s.clone();
+    new.switch_at = Some(20);
+    new.modulators.clear();
+    let mut state = RenderState::default();
+    state.play_from(0.);
+    let mut out = Events::with_capacity(8);
+    render_block(&s, Some(&new), &mut state, 64, 1920., &mut out);
+    assert!(out.dropped > 0);
+    for (frame, kind) in [
+        (
+            0,
+            EventKind::NoteOn {
+                pitch: 60,
+                vel: 100,
+            },
+        ),
+        (
+            20,
+            EventKind::ModParam {
+                insert: None,
+                id: 7,
+                value: None,
+            },
+        ),
+        (
+            20,
+            EventKind::ModCc {
+                controller: 74,
+                value: None,
+            },
+        ),
+        (40, EventKind::NoteOff { pitch: 60 }),
+    ] {
+        assert!(
+            out.as_slice()
+                .iter()
+                .any(|e| e.frame == frame && e.kind == kind),
+            "{frame}: {kind:?}, {:?}",
+            out.as_slice()
+        );
+    }
+}
+
+#[test]
+fn the_placement_gates_the_envelope_at_each_loop_and_its_trim_releases_it() {
+    use crate::command::{Author, Session, apply};
+    use crate::sequencer::render::compile_playback;
+    use serde_json::json;
+    let mut session = Session::default();
+    for cmd in [
+        json!({"cmd":"add_track","name":"Placed"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"notes":[{"start":0,"len":100,"pitch":42}]}),
+        json!({"cmd":"place_clip","clip":1,"start":10,"len":20}),
+        json!({"cmd":"set_loop_region","region":{"start":10,"end":50}}),
+        json!({"cmd":"play"}),
+    ] {
+        session = apply(
+            session,
+            &serde_json::from_value(cmd).unwrap(),
+            &Author::User,
+            0,
+        )
+        .unwrap()
+        .0;
+    }
+    let mut s = compile_playback(&session.project, &session.perf, None);
+    for shape in [Shape::Random, Shape::Step] {
+        lanes(&mut s, shape);
+        for block in [7, 53, 128] {
+            let heard = controls(&s, block, 100, 0.);
+            assert_eq!(heard[10..50], heard[50..90]);
+        }
+        s.modulators.clear();
+    }
+    lanes(&mut s, Shape::Envelope);
+    let first = controls(&s, 1, 100, 0.);
+    for block in [7, 53, 128] {
+        assert_eq!(controls(&s, block, 100, 0.), first);
+    }
+    for tick in [10, 50, 90] {
+        assert_eq!(first[tick].1, 0);
+        assert_eq!(first[tick + 4].1, 100);
+    }
+    for tick in [30, 70] {
+        assert_eq!(first[tick].1, 60);
+        assert_eq!(first[tick + 8].1, 0);
+    }
+}

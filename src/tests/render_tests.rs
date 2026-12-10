@@ -32,6 +32,7 @@ fn n(id: u32, start: u32, len: u32, pitch: u8) -> Note {
 
 fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
     PlaybackSnapshot {
+        epoch: 0,
         song: None,
         rev: 0,
         tempo: Tempo {
@@ -86,7 +87,7 @@ fn play(
             let (on, pitch) = match e.kind {
                 EventKind::NoteOn { pitch, .. } => (true, pitch),
                 EventKind::NoteOff { pitch } => (false, pitch),
-                EventKind::ModParam { .. } | EventKind::Param { .. } => {
+                EventKind::ModParam { .. } | EventKind::ModCc { .. } | EventKind::Param { .. } => {
                     panic!("no automation here")
                 }
             };
@@ -327,6 +328,7 @@ fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
             period_ticks: 960,
             min: 0.0,
             max: 1.0,
+            ..Modulator::default()
         },
     });
     for block in [64, 77, 128, 1000] {
@@ -351,7 +353,9 @@ fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
                         }
                         continue;
                     }
-                    EventKind::Param { .. } => panic!("no automation here"),
+                    EventKind::Param { .. } | EventKind::ModCc { .. } => {
+                        panic!("no automation here")
+                    }
                 };
                 events.push((sample, on, pitch));
             }
@@ -462,3 +466,6 @@ fn a_point_on_the_frame_a_block_starts_leaves_one_value_there() {
         .collect();
     assert_eq!(at_1024, [1.0]);
 }
+
+#[path = "p23_render_tests.rs"]
+mod modulation;

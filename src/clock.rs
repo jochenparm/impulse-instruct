@@ -14,7 +14,9 @@ use rtrb::Producer;
 
 use crate::conductor::{ClockMsg, ClockPorts, Shared};
 use crate::model::TrackId;
-use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
+use crate::sequencer::render::{
+    EventKind, Events, PlaybackSnapshot, RenderState, render_with_live,
+};
 
 pub const SAMPLE_RATE: f64 = 48_000.0;
 pub const BLOCK: u32 = 128;
@@ -26,6 +28,7 @@ const EVENTS: usize = 1024;
 /// A note event and the moment it should sound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timed {
+    pub epoch: u64,
     pub due: Instant,
     pub track: TrackId,
     pub kind: EventKind,
@@ -34,6 +37,35 @@ pub struct Timed {
 /// The real-time instant of sample `sample` when sample 0 sounds at `origin`.
 pub fn due(origin: Instant, sample: u64, sample_rate: f64) -> Instant {
     origin + Duration::from_secs_f64(sample as f64 / sample_rate)
+}
+
+/// Feed the same timestamped MIDI stream from the software clock and audio engine.
+/// Keep headroom for notes and releases when a dense control lane floods the ring.
+pub(crate) fn send_midi(
+    ring: &mut Producer<Timed>,
+    events: &Events,
+    heard: Instant,
+    rate: f64,
+    epoch: u64,
+    change: Option<(u32, u64)>,
+) {
+    let reserve = (ring.buffer().capacity() / 4).min(crate::sequencer::render::MAX_SOUNDING);
+    for e in events.as_slice() {
+        match e.kind {
+            EventKind::Param { .. } | EventKind::ModParam { .. } => continue,
+            EventKind::ModCc { value: Some(_), .. } if ring.slots() <= reserve => continue,
+            _ => {}
+        }
+        let epoch = change
+            .filter(|(frame, _)| e.frame >= *frame)
+            .map_or(epoch, |(_, new)| new);
+        let _ = ring.push(Timed {
+            epoch,
+            due: due(heard, u64::from(e.frame), rate),
+            track: e.track,
+            kind: e.kind,
+        });
+    }
 }
 
 /// Run the clock on its own thread.  Events go to `events`; when that ring
@@ -94,40 +126,33 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
                 continue;
             }
         }
+        let began = Instant::now();
         let start = state.sample();
         let start_tick = state.tick();
         let bpm = snap.tempo.bpm;
         let was_playing = state.playing;
-        let switched = render_block(
+        let switched = render_with_live(
             snap,
             next.as_deref(),
             &mut state,
             BLOCK,
             SAMPLE_RATE,
             &mut out,
+            std::iter::from_fn(|| ports.live.pop().ok()),
         );
-        let mut live = false;
-        while let Ok(note) = ports.live.pop() {
-            out.add(note);
-            live = true;
-        }
-        if live {
-            out.sort();
-        }
         if was_playing && !state.playing {
             shared
                 .clock
                 .song_finished
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        for e in out.as_slice() {
-            let timed = Timed {
-                due: due(origin, start + u64::from(e.frame), SAMPLE_RATE),
-                track: e.track,
-                kind: e.kind,
-            };
-            let _ = events.push(timed);
-        }
+        let heard = if was_playing {
+            due(origin, start, SAMPLE_RATE)
+        } else {
+            began
+        };
+        let change = switched.zip(next.as_deref().map(|n| n.epoch));
+        send_midi(&mut events, &out, heard, SAMPLE_RATE, snap.epoch, change);
         if switched.is_some()
             && let Some(new) = next.take()
             && let Some(old) = cur.replace(new)
@@ -145,7 +170,10 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             rate,
         });
         if !state.playing {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(
+                Duration::from_secs_f64(f64::from(BLOCK) / SAMPLE_RATE)
+                    .saturating_sub(began.elapsed()),
+            );
         }
     }
 }

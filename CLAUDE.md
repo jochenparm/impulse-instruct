@@ -56,8 +56,8 @@ Linux only.
 | `src/midi/monitor.rs` | Taps from the MIDI thread through a ring into a bounded log (`Shared::monitor`); `Filter` is a route's `Match` plus direction and port; pure statistics: counts, `clock_stats` (tempo, jitter), hanging notes; capture as JSON lines. |
 | `src/midi/record.rs` | `Take`: notes routed to the armed track, at `Anchor::tick_at` of their kernel timestamp; `finish` makes the clip (from the bar of the first note). The MIDI thread adds it as "Take N" when the song stops; until the conductor has answered for it, `Shared::take_pending` keeps another project from opening, and `projects::Handle` waits up to a second for it to land. |
 | `src/midi/clock_sync.rs`, `src/sync/runtime.rs` | MIDI clock and song position, and opt-in Link tempo and bar phase. Both use the conductor's audible block anchor. |
-| `src/model/modulation.rs`, `src/midi/modulation.rs` | Transport-synced plugin parameters and controller output. |
-| `src/midi/device.rs`, `src/ui/devices.rs` | Named hardware profiles, reviewed SysEx and the Devices panel. |
+| `src/model/modulation.rs`, `src/midi/modulation.rs` | LFOs, seeded sample and hold, steps and note-triggered ADSR envelopes for plugin parameters and MIDI controllers. |
+| `src/midi/device.rs`, `src/ui/devices.rs` | Hardware parameter and program names, port profiles for the MIDI monitor, reviewed SysEx sends and the Devices panel. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, clip automation, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
 | `src/ui/projects.rs` | The Project menu (Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S): named projects, confirmations before replacing or discarding, export and import through the desktop's file chooser (rfd); every operation, edit and queued shortcut bound to the project the window showed. |
@@ -158,7 +158,7 @@ POST /api/projects/save          {"name"?, "replace"?}; /open {"name", "discard"
 POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
-GET  /api/midi/studio            studio routes and clock ports; PUT updates the supplied settings
+GET  /api/midi/studio            studio routes, clock ports and port profiles; PUT updates the supplied settings
 GET  /api/midi/monitor?since=N   records after N; POST {"since", "limit", "filter"} filters
 GET  /api/midi/stats             per port and way: counts, clock tempo and jitter, hanging notes
 POST /api/midi/capture           {"on": bool}
@@ -187,6 +187,5 @@ once another project has been opened.
 ## Not yet built
 
 - Piano roll: velocity, length edits, other grids, per-note probability, ratchet and condition. Clip and track locks, swing and meter controls, hiring and dismissing players in the window.
-- Modulators beyond the LFO shapes; device profiles in the monitor and program names; a tested `rtpmidid` session.
 - A drum map per track, tempo changes inside a song, a turn deadline before the bar line.
 - Version 1.0.0 is set only when all of this is built or listed as a known limit, each phase ended with a run of the real binary through its API, the user's acceptance run is done, and every pull request is merged.

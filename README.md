@@ -62,17 +62,34 @@ Open **Devices** for sync, modulation and named hardware parameters. When MIDI c
 
 In **Devices**, choose an input to follow MIDI clock or an output to send it. Clock uses 24 pulses per quarter note. Start, stop, continue and song position travel with it. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
 
-The **Modulators** controls assign a periodic shape to a track's MIDI controller, instrument parameter or insert parameter. The period is in song ticks (960 per quarter). Parameter ranges use plugin units.
+In **Devices → Modulators**, choose a track, its instrument or insert parameter, or a MIDI controller on its output. Set the minimum and maximum in plugin units or controller values (0–127). Times are in song ticks, with 960 ticks per quarter note.
+
+| Shape | What you hear |
+| --- | --- |
+| Sine, triangle, square, saw | One LFO cycle per period. |
+| Random (sample and hold) | A new level each period. The same seed gives the same levels at the same song positions. |
+| Step | Each step holds its level for one period. The sequence repeats. A level of 0 selects the minimum and 1 selects the maximum. |
+| Note envelope | Each note the track plays restarts the attack. Decay leads to the sustain level. The last note-off starts release from the current level. |
+
+The same settings are available to HTTP and MCP clients through `set_modulator`. For example, post the following to `/api/cmd` to alternate between CC 74 values 32 and 96 every eighth note on track 0.
+
+```json
+{"cmd":"set_modulator","track":0,"target":{"kind":"cc","controller":74},"modulator":{"shape":"step","period_ticks":480,"steps":[0,1],"min":32,"max":96}}
+```
 
 Generate a hardware profile from a text MIDI implementation chart with `kapellmeister device-profile "Korg Minilogue" midi-chart.txt`, or write one in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
 
 ```json
-{"reviewed":false,"device":{"name":"Synth","parameters":{"cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}}}}
+{"reviewed":false,"device":{"name":"Synth","parameters":{"Cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}},"programs":{"7":"Warm Pad"}}}
 ```
 
-Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Named sends appear in the monitor.
+Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Choose **Monitor port** and **Monitor profile** to see names and values in **MIDI monitor**. In the example, controller 74 reads as Cutoff and program change 7 reads as Warm Pad. Program numbers in profiles are zero-based. The studio remembers port assignments across songs.
+
+API clients can assign the example profile with `PUT /api/midi/studio` and `{"profiles":{"Synth:Input":"synth"}}` when the file is named `synth.json`. Use the exact port name from `GET /api/midi/routes`. Supplying `profiles` replaces the assignment map. A decoded monitor row keeps its raw `msg` and includes `"decoded":{"parameter":"Cutoff","value":96}` or `"decoded":{"program":"Warm Pad","value":7}` when the profile matches.
 
 The Producer and players can look up hardware controls by name with `list_device_parameters`. Their `device_param_set` tool uses the output and channel configured on a writable track and sends the named value when the turn takes effect.
+
+To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/network-midi.md).
 
 ## Not yet built
 
@@ -80,7 +97,6 @@ Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 
 - In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
 - Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
-- Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
 - A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
 
 ## Build and run
@@ -134,7 +150,7 @@ POST /api/undo, /api/redo
 GET  /api/midi/ports        MIDI ports a track can send to
 POST /api/midi/devices/{id}/parameter   {port,name,channel,value}; channels are 0..15
 GET  /api/midi/routes       every route: running, off or waiting for a port; the ports
-GET  /api/midi/studio       studio settings; PUT with routes or clock updates those fields
+GET  /api/midi/studio       studio settings; PUT with routes, clock or profiles updates those fields
 GET  /api/midi/monitor?since=0   messages in and out; POST with {"since", "limit", "filter"}
 GET  /api/midi/stats        per port: counts, an incoming clock's tempo and jitter, hanging notes
 POST /api/midi/capture      {"on": true} starts a capture file, {"on": false} stops it
