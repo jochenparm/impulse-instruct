@@ -22,7 +22,7 @@ cp .env.example .env    # optional: API keys for the agents
 | Script | What it does |
 |---|---|
 | `./start.sh` | Release build of `kapellmeister` and `km-host`, then launch (`--dev`: debug build, verbose log) |
-| `./scripts/run-tests.sh` | Unit tests (`--coverage`: HTML report, `--watch`: re-run on change) |
+| `./scripts/run-tests.sh` | Unit tests, coverage (`--coverage`), watch mode (`--watch`) or the local plugin suites (`--plugins`) |
 | `./scripts/build-all.sh` | Release binaries of the app and the helper into `dist/` |
 | `./scripts/bump-version.sh <version>` | Set the version, commit, and tag a release |
 
@@ -77,12 +77,27 @@ cargo test --workspace                 # no network, no audio device, no display
 cargo test -p km-host --features lv2   # the LV2 backend's unit tests
 ```
 
-Tests that need real plugins (Surge XT in `~/.clap`, `~/.vst3`, `~/.lv2`), a
-display, or an API key are `#[ignore]`d; calls to model providers are billed.
+For the local plugin suites, install Surge XT and Surge XT Effects in
+`~/.clap`, `~/.vst3` and `~/.lv2`. Install the virtual display packages once
+on the machine or container that runs the tests.
 
 ```bash
-cargo test -p km-host --test clap -- --ignored --test-threads=1
-cargo test -p km-host --test vst3 -- --ignored --test-threads=1
-cargo test -p km-host --features lv2 --test lv2 -- --ignored --test-threads=1
-cargo test live_ -- --ignored --nocapture   # billed
+sudo apt install --no-install-recommends xvfb openbox xauth x11-utils libgl1-mesa-dri
 ```
+
+```bash
+./scripts/run-tests.sh --plugins                               # all three plugin formats
+./scripts/run-tests.sh --plugins surge_editor_embeds_and_paints # one CLAP editor test
+```
+
+Each invocation starts a private 1920×1080 X11 display and waits for Openbox
+before opening any editors. Use the same wrapper for development or debugging.
+Keep the app and its screenshot or inspection commands in the same invocation
+so they share the display.
+
+```bash
+./scripts/with-xvfb.sh cargo run -- --no-api --log debug
+```
+
+Live model tests require an API key and incur charges. Run them explicitly
+with `cargo test live_ -- --ignored --nocapture`.

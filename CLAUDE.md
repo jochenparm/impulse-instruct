@@ -10,6 +10,7 @@ cargo run -- --help                  # options: --no-api, --port, --api-host, --
 ./start.sh --dev                     # debug build + verbose log
 cargo test --workspace               # unit tests, no network/audio/display
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
+./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
 cargo test live_ -- --ignored        # billed live checks, need a key
 ./scripts/run-tests.sh --coverage    # HTML coverage report
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
