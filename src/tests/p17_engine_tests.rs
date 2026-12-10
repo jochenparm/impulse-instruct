@@ -143,7 +143,7 @@ fn a_spoken_line_plays_on_its_track_and_the_next_one_follows() {
         rate: 24_000,
     };
     let speak = player(Some(rig.supervisor.clone()));
-    speak(voice, line.clone()).expect("the first line");
+    speak(voice, line.clone(), None).expect("the first line");
     rig.sync();
     let heard = rig.run(48);
     assert!((peak(&heard) - 0.25).abs() < 1e-3, "peak {}", peak(&heard));
@@ -152,7 +152,7 @@ fn a_spoken_line_plays_on_its_track_and_the_next_one_follows() {
     assert!((4_600..=4_800).contains(&sounding), "{sounding} frames");
 
     // The track's input is kept: the next line goes through it.
-    speak(voice, line).expect("the second line");
+    speak(voice, line, None).expect("the second line");
     let heard = rig.run(48);
     assert!((peak(&heard) - 0.25).abs() < 1e-3, "peak {}", peak(&heard));
 }

@@ -329,6 +329,7 @@ enum Ask {
 #[derive(Clone)]
 pub struct Supervisor {
     asks: Sender<Ask>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
@@ -343,13 +344,31 @@ impl Supervisor {
     /// sends, as long as the track has no instrument.  One input a track;
     /// dropping it lets what is queued play out.
     pub fn pcm_input(&self, track: TrackId) -> Result<PcmInput, String> {
+        self.pcm_input_in(None, track)
+    }
+
+    /// [`pcm_input`](Self::pcm_input) for the project of `epoch`, if one is
+    /// named: refused once another one is open, so that its tracks never
+    /// play what was meant for the one before.
+    pub fn pcm_input_in(&self, epoch: Option<u64>, track: TrackId) -> Result<PcmInput, String> {
         let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
+        // Checked under the feeds' lock, which an opening holds while it
+        // moves the epoch on and retires the feeds.
+        if epoch.is_some_and(|e| e != self.epoch()) {
+            return Err(crate::conductor::REPLACED.into());
+        }
         if fed.get(&track).is_some_and(|ring| ring.is_open()) {
             return Err(format!("track {} has a sound input already", track.0));
         }
         let (input, ring) = pcm::channel(self.sample_rate);
         fed.insert(track, ring);
         Ok(input)
+    }
+
+    /// The project the plugins are of ([`View::epoch`]), as far as the
+    /// supervisor has opened it.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Every plugin: instruments and inserts, by strip.
@@ -565,7 +584,9 @@ pub fn spawn_seeded(
     let fed = Arc::new(Mutex::new(Feeds::new()));
     let stems = Arc::new(Mutex::new(Listening::new()));
     let before_load = Arc::new(Mutex::new(None));
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let state = State {
+        epoch: epoch.clone(),
         before_load: before_load.clone(),
         config,
         conductor,
@@ -588,6 +609,7 @@ pub fn spawn_seeded(
         .expect("failed to spawn the supervisor thread");
     let supervisor = Supervisor {
         asks,
+        epoch,
         before_load,
         status,
         listening,
@@ -793,6 +815,8 @@ pub(super) fn wanted<'p>(
 }
 
 struct State {
+    /// The epoch of the project opened last, for the handles.
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     /// What to call before a plugin starts.
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     config: Config,
@@ -958,6 +982,8 @@ impl State {
         }
         // Sound fed from outside was for its tracks, not this project's.
         let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch
+            .store(self.opened.unwrap_or(0), Ordering::Release);
         fed.values().for_each(|ring| ring.retire());
         fed.clear();
         drop(fed);

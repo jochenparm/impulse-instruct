@@ -447,10 +447,18 @@ fn sound_fed_to_a_track_stops_when_another_project_opens() {
     let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
     };
-    let input = rig.supervisor.pcm_input(TrackId(7)).unwrap();
+    let before = rig.supervisor.epoch();
+    let input = rig
+        .supervisor
+        .pcm_input_in(Some(before), TrackId(7))
+        .unwrap();
     assert!(!input.retired());
     let session = rig.handle.view().session.clone();
     let rev = rig.open(session, Vec::new());
     rig.supervisor.project_states(rev).unwrap();
     assert!(input.retired());
+    // A line still meant for the project before gets no new input.
+    let late = rig.supervisor.pcm_input_in(Some(before), TrackId(7));
+    assert_eq!(late.err().as_deref(), Some(crate::conductor::REPLACED));
+    assert!(rig.supervisor.pcm_input_in(Some(rev), TrackId(7)).is_ok());
 }

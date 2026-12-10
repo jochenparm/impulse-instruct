@@ -20,8 +20,9 @@ pub type Asks<T> = Arc<dyn Fn(TrackId, &str) -> Result<T, String> + Send + Sync>
 pub type PluginWrite<T> =
     Arc<dyn Fn(TrackId, &str, T, Option<u64>) -> Result<(), String> + Send + Sync>;
 
-/// Send audio to a track's mixer input.
-pub type Gives<T> = Arc<dyn Fn(TrackId, T) -> Result<(), String> + Send + Sync>;
+/// Send audio to a track's mixer input, for the project of an epoch if one
+/// is named.
+pub type Gives<T> = Arc<dyn Fn(TrackId, T, Option<u64>) -> Result<(), String> + Send + Sync>;
 
 const NO_ENGINE: &str = "the app runs without an audio device";
 
