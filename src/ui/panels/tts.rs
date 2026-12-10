@@ -4,26 +4,13 @@
 //
 // The panel can trigger speech two ways:
 //   1. SAY — user types a line, we synthesise it immediately through
-//      the TTS server using this module's voice_ref / temp / top_k / top_p.
+//      the speech model using this module's voice.
 //   2. THEME / RHYME / SING — send a prompt to whichever agent
 //      controls this TTS module (via control cable) and let it emit
 //      an mc_line; the existing LLM → TTS pipeline handles playback.
 
 use crate::state::TtsModuleState;
-use crate::state::tts_types::TTS_PORT;
 use crate::ui::{ImpulseApp, theme, widgets};
-
-/// Quick health check of the Qwen3-TTS Python server.  Returns true if
-/// GET http://127.0.0.1:TTS_PORT/health answers with 2xx.  Uses a
-/// 250ms timeout so a dead server doesn't stall the UI thread.
-/// Called infrequently (~1 Hz) — cached on `tts_server_online_at` below.
-fn check_tts_alive() -> bool {
-    crate::llm::tts_service::is_online()
-}
-
-fn spawn_tts_server() {
-    std::thread::spawn(crate::llm::tts_service::ensure_server);
-}
 
 /// Mutate the TtsModuleState for `mid` inside `app`.
 fn with_tts(app: &mut ImpulseApp, mid: u32, f: impl FnOnce(&mut TtsModuleState)) {
@@ -63,25 +50,12 @@ fn controlling_agent(app: &ImpulseApp, tts_module_id: u32) -> Option<(u32, Strin
 
 /// Send a one-shot inference prompt to the agent controlling this TTS
 /// module.  The agent's MC/DJ conversation mode causes it to emit an
-/// mc_line which the LLM thread routes back through the TTS server.
+/// mc_line which the LLM thread speaks through this module's voice.
 fn ask_controller(app: &mut ImpulseApp, tts_module_id: u32, prompt: &str) {
     let Some((agent_id, _)) = controlling_agent(app, tts_module_id) else {
         return;
     };
     app.send_llm_infer(prompt.to_string(), true, Some(agent_id));
-}
-
-/// Load the first line of voices/<name>.txt as a transcript preview.
-/// Empty string if missing or unreadable.
-fn read_voice_transcript(voice_ref: &str) -> String {
-    if voice_ref.is_empty() {
-        return String::new();
-    }
-    let path = format!("voices/{}.txt", voice_ref);
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Read the current style's effective themes (user override + baseline)
@@ -111,7 +85,7 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
     }
 
     // ── Snapshot ─────────────────────────────────────────────────────────────
-    let (voice_ref, temperature, top_k, top_p, pitch_snap, volume, enabled, tts_state) = {
+    let (voice_ref, pitch_snap, volume, enabled, tts_state) = {
         let s = app.state.read();
         let t = s.tts_modules.iter().find(|t| t.id == module_id).unwrap();
         let mod_enabled = s
@@ -123,9 +97,6 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
             .unwrap_or(false);
         (
             t.voice_ref.clone(),
-            t.temperature,
-            t.top_k,
-            t.top_p,
             t.pitch_snap,
             t.volume,
             mod_enabled,
@@ -145,54 +116,32 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
     }
 
     ui.add_space(3.0);
-    widgets::section_header(ui, "Qwen3-TTS");
+    widgets::section_header(ui, "SPEECH");
 
-    // ── Server status + START button ────────────────────────────────────────
-    // Poll the TTS /health endpoint at most once per second (keyed by
-    // ctx.input().time — shared across all TTS panels drawn this frame).
-    // When offline, SAY / ASK and runtime mc_line synthesis all fail
-    // silently at the HTTP POST, which is a confusing failure mode
-    // ("LLM emitted the line, nothing plays").  Surfacing status +
-    // offering a one-click START fixes that.
-    let now = ui.ctx().input(|i| i.time);
-    let last_check: f64 = ui
-        .ctx()
-        .data(|d| d.get_temp::<f64>(egui::Id::unique("tts_health_check_at")))
-        .unwrap_or(-10.0);
-    if now - last_check > 1.0 {
-        app.tts_online = check_tts_alive();
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::unique("tts_health_check_at"), now));
-    }
-    ui.horizontal(|ui| {
-        let (label, color) = if app.tts_online {
-            ("TTS: ONLINE", theme::CHALK)
-        } else {
-            ("TTS: OFFLINE", theme::PIT)
-        };
-        ui.label(
-            egui::RichText::new(label)
-                .monospace()
-                .size(7.0)
-                .color(color),
-        );
-        if !app.tts_online
-            && ui
-                .small_button(egui::RichText::new("START").monospace().size(7.0))
-                .on_hover_text(format!(
-                    "Spawn scripts/tts-server.py on port {TTS_PORT}.\n\
-                     Uses the installed .tts-venv environment.\n\
-                     First start takes a few seconds to load the model.",
-                ))
-                .clicked()
-        {
-            spawn_tts_server();
-            // Reset the cache so the next frame re-polls immediately
-            // once the server comes up.
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::unique("tts_health_check_at"), -10.0_f64));
-        }
-    });
+    // ── Status: speech is opt-in per module and needs the provider key ──────
+    let cfg = crate::config::get();
+    let voice = crate::state::tts_types::tts_voice(&cfg.tts_voices, &voice_ref);
+    let (status, color) = if !app.tts_ready {
+        ("SPEECH: NO API KEY".to_string(), theme::PIT)
+    } else if let Some(voice) = voice {
+        (format!("SPEECH: {}", voice.to_uppercase()), theme::CHALK)
+    } else if voice_ref.is_empty() {
+        ("SPEECH: OFF — pick a voice".to_string(), theme::PIT)
+    } else {
+        (
+            format!("SPEECH: OFF — '{voice_ref}' is not a configured voice"),
+            theme::PIT,
+        )
+    };
+    ui.label(
+        egui::RichText::new(status)
+            .monospace()
+            .size(7.0)
+            .color(color),
+    )
+    .on_hover_text(
+        "Each spoken line is a billed call to the speech model (tts_model in config.json).",
+    );
 
     let small_label = |text: &str| {
         egui::RichText::new(text)
@@ -232,83 +181,36 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
         }
     });
 
-    // ── Voice selector ──────────────────────────────────────────────────────
-    let voices: Vec<String> = std::fs::read_dir("voices")
-        .ok()
-        .map(|entries| {
-            let mut v: Vec<String> = entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    n.strip_suffix(".wav").map(|s| s.to_string())
-                })
-                .collect();
-            v.sort();
-            v
-        })
-        .unwrap_or_default();
-    ui.horizontal(|ui| {
+    // ── Voice selector: OFF + the configured voices ─────────────────────────
+    ui.horizontal_wrapped(|ui| {
         ui.label(small_label("VOICE"));
-        for name in &voices {
-            let active = *name == voice_ref;
+        let options = std::iter::once("").chain(cfg.tts_voices.iter().map(String::as_str));
+        for name in options {
+            let active = name == voice_ref;
             let col = if active { theme::CHALK } else { theme::IRON };
             let fill = if active {
                 egui::Color32::from_gray(50)
             } else {
                 egui::Color32::TRANSPARENT
             };
+            let label = if name.is_empty() {
+                "OFF".to_string()
+            } else {
+                name.to_uppercase()
+            };
             if ui
                 .add(
-                    egui::Button::new(
-                        egui::RichText::new(name.to_uppercase())
-                            .monospace()
-                            .size(7.5)
-                            .color(col),
-                    )
-                    .fill(fill)
-                    .min_size(egui::vec2(0.0, 14.0)),
+                    egui::Button::new(egui::RichText::new(label).monospace().size(7.5).color(col))
+                        .fill(fill)
+                        .min_size(egui::vec2(0.0, 14.0)),
                 )
                 .clicked()
             {
-                let val = name.clone();
+                let val = name.to_string();
                 with_tts(app, module_id, |t| t.voice_ref = val);
             }
         }
-        if voices.is_empty() {
-            ui.label(
-                egui::RichText::new("No voices in voices/")
-                    .monospace()
-                    .size(7.0)
-                    .color(theme::PIT),
-            );
-            if ui
-                .small_button(egui::RichText::new("GET").monospace().size(7.0))
-                .on_hover_text(
-                    "Open archive.org/details/librivoxaudio\n\
-                     Download a short clean WAV (3–15s of one speaker, no music)\n\
-                     and drop it into voices/ alongside a .txt transcript.",
-                )
-                .clicked()
-            {
-                let _ =
-                    crate::ui::util::webbrowser_open("https://archive.org/details/librivoxaudio");
-            }
-        }
     });
-
-    // ── Conditioning preview — transcript of the selected voice ─────────────
-    let transcript = read_voice_transcript(&voice_ref);
-    if !transcript.is_empty() {
-        let preview: String = transcript.chars().take(110).collect();
-        let trailing = if transcript.len() > 110 { "…" } else { "" };
-        ui.label(
-            egui::RichText::new(format!("“{}{}”", preview, trailing))
-                .italics()
-                .monospace()
-                .size(7.0)
-                .color(theme::ASH),
-        );
-    }
 
     ui.add_space(2.0);
     widgets::section_header(ui, "Speak");
@@ -337,7 +239,7 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
         let clicked = ui
             .small_button(egui::RichText::new("SAY").monospace().size(7.5))
             .on_hover_text(
-                "With text: synthesise it immediately through Qwen3-TTS.\n\
+                "With text: speak it immediately through this module's voice.\n\
                  Empty: ask the controlling agent to improvise something\n\
                  that fits its persona (rhyme, shout, sung hook, bleep…).",
             )
@@ -483,40 +385,6 @@ pub fn draw_tts(app: &mut ImpulseApp, ui: &mut egui::Ui, module_id: u32) {
             body(ui);
         });
     };
-
-    // ── Temperature ─────────────────────────────────────────────────────────
-    labelled_row(ui, "TEMPERATURE", &mut |ui| {
-        let mut v = temperature;
-        if ui
-            .add(egui::DragValue::new(&mut v).range(0.1..=2.0).speed(0.01))
-            .changed()
-        {
-            with_tts(app, module_id, |t| t.temperature = v);
-        }
-    });
-
-    // ── Top-K ───────────────────────────────────────────────────────────────
-    labelled_row(ui, "TOP-K", &mut |ui| {
-        let mut v = top_k as i32;
-        if ui
-            .add(egui::DragValue::new(&mut v).range(1..=200).speed(1))
-            .changed()
-        {
-            let val = v as u16;
-            with_tts(app, module_id, |t| t.top_k = val);
-        }
-    });
-
-    // ── Top-P ───────────────────────────────────────────────────────────────
-    labelled_row(ui, "TOP-P", &mut |ui| {
-        let mut v = top_p;
-        if ui
-            .add(egui::DragValue::new(&mut v).range(0.1..=1.0).speed(0.01))
-            .changed()
-        {
-            with_tts(app, module_id, |t| t.top_p = v);
-        }
-    });
 
     // ── Volume — modulatable via the TtsVolume LFO target ──────────────
     labelled_row(ui, "VOLUME", &mut |ui| {

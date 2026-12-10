@@ -55,9 +55,18 @@ pub struct Config {
     /// Offered models, in order of preference (first usable one is the default).
     #[serde(default)]
     pub models: Vec<ModelCfg>,
-    /// Session token budget for cloud calls; 0 = unlimited.
+    /// Session token budget for cloud calls (inference and speech); 0 = unlimited.
     #[serde(default)]
     pub token_budget: u64,
+    /// Speech model, `<provider>:<model>` on a provider with a Realtime endpoint.
+    #[serde(default)]
+    pub tts_model: String,
+    /// Voices a TTS module may pick.  A module speaks only once it names one.
+    #[serde(default)]
+    pub tts_voices: Vec<String>,
+    /// Session instructions for the speech model (how to read a line).
+    #[serde(default)]
+    pub tts_instructions: String,
 }
 
 pub fn get() -> &'static Config {

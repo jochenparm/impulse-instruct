@@ -63,7 +63,7 @@ pub enum ModuleKind {
     GranularTexture,
     /// Dedicated hardcore-style kick voice — distinct from the 808/909 kicks.
     GabberKick,
-    // ── TTS voice module (Qwen3-TTS) ───────────────────────────────────────
+    // ── TTS voice module (cloud speech) ───────────────────────────────────────
     // Aliases keep sessions/projects saved under earlier TTS engines loading.
     #[serde(alias = "EspeakNgTts", alias = "CoquiTts", alias = "NeuTts")]
     Tts,
