@@ -302,13 +302,8 @@ impl Routing {
     /// Follow changed routes or ports: end the notes of routes that moved
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
-    fn update(
-        &mut self,
-        client: &Client,
-        handle: &Handle,
-        project: &Project,
-        origin: (Instant, Duration),
-    ) {
+    fn update(&mut self, output: &Output, handle: &Handle, project: &Project, ports_changed: bool) {
+        let client = &output.out;
         let shared = handle.shared();
         let whole = project;
         let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
@@ -319,7 +314,7 @@ impl Routing {
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &studio));
         let rebind = self.bindings != whole.bindings;
-        if !self.rescan
+        if !ports_changed
             && !rebind
             && same_studio
             && self.project == project
@@ -327,16 +322,16 @@ impl Routing {
         {
             return;
         }
-        if std::mem::take(&mut self.rescan) {
-            match scan_ports(Some(client.client())) {
-                Ok(ports) => self.ports = ports,
-                Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
-            }
-        }
         let next = Table::compile(&studio.routes, project, &self.ports, &tracks);
         let mut ends = Vec::new();
         self.table.retire(&next, &mut self.held, &mut ends);
         for (to, msg) in ends {
+            // A departed destination may already have a different owner.
+            if let End::Port(addr) = &to
+                && !self.ports.iter().any(|p| p.addr() == *addr)
+            {
+                continue;
+            }
             self.send(client, &to, msg);
         }
         for name in &next.virtuals {
@@ -390,10 +385,12 @@ impl Routing {
             self.clock_in = clock_in;
         }
         if self.clock_out != clock_out {
-            if let Some(old) = self.clock_out {
-                let mut sender = std::mem::take(&mut self.clock_sender);
+            let mut sender = std::mem::take(&mut self.clock_sender);
+            if let Some(old) = self.clock_out
+                && self.ports.iter().any(|p| p.addr() == old)
+            {
                 sender.stop(Instant::now(), |at, msg| {
-                    self.queue_clock(client, old, origin, at, msg)
+                    self.queue_clock(client, old, output.origin, at, msg)
                 });
                 let _ = client.drain();
             }
@@ -925,6 +922,23 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 while let Some(input) = output.out.read() {
                     match input {
                         Input::Changed => routing.rescan = true,
+                        Input::Removed { client, port } => {
+                            // A replacement may already have the same ALSA address by
+                            // the next scan. Retire the old notes and subscriptions first.
+                            routing.rescan = true;
+                            let before = routing.ports.len();
+                            routing.ports.retain(|p| {
+                                p.client != client || port.is_some_and(|removed| removed != p.port)
+                            });
+                            if routing.ports.len() != before {
+                                routing.update(
+                                    &output,
+                                    &handle,
+                                    &handle.view().session.project,
+                                    true,
+                                );
+                            }
+                        }
                         Input::Midi {
                             at,
                             from,
@@ -940,14 +954,19 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         }
                     }
                 }
-                if routing.rescan {
+                let rescan = std::mem::take(&mut routing.rescan);
+                if rescan {
+                    match scan_ports(Some(output.out.client())) {
+                        Ok(ports) => routing.ports = ports,
+                        Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
+                    }
                     controllers.reset();
                     // Track outputs look their ports up again as well.
                     output.ports.clear();
                     output.scanned = None;
                 }
                 let view = handle.view();
-                routing.update(&output.out, &handle, &view.session.project, output.origin);
+                routing.update(&output, &handle, &view.session.project, rescan);
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
                     routing.request(&output.out, &handle, request, &mut output.sounding);
                 }

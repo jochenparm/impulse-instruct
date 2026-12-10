@@ -88,8 +88,10 @@ pub struct Client {
 /// What arrived at the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// A client or port came, went or changed.
+    /// A client or port appeared or changed.
     Changed,
+    /// The kernel dropped a port, or all ports of a client.
+    Removed { client: i32, port: Option<i32> },
     /// MIDI from `from`, arrived at our port `at`, at queue time `time`
     /// when the kernel stamped it.
     Midi {
@@ -377,13 +379,25 @@ impl Client {
                     port: i32::from(ev.source.port),
                 };
                 let ty = u32::from(ev.type_);
-                if (sys::SND_SEQ_EVENT_CLIENT_START..=sys::SND_SEQ_EVENT_PORT_CHANGE).contains(&ty)
+                if from == ANNOUNCE
+                    && (sys::SND_SEQ_EVENT_CLIENT_START..=sys::SND_SEQ_EVENT_PORT_CHANGE)
+                        .contains(&ty)
                 {
                     let about = ev.data.addr;
                     if i32::from(about.client) == self.client {
                         continue;
                     }
-                    return Some(Input::Changed);
+                    return Some(match ty {
+                        sys::SND_SEQ_EVENT_CLIENT_EXIT => Input::Removed {
+                            client: i32::from(about.client),
+                            port: None,
+                        },
+                        sys::SND_SEQ_EVENT_PORT_EXIT => Input::Removed {
+                            client: i32::from(about.client),
+                            port: Some(i32::from(about.port)),
+                        },
+                        _ => Input::Changed,
+                    });
                 }
                 if let Some(msg) = decode(ev) {
                     let at = i32::from(ev.dest.port);
