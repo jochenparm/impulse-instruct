@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use km_ipc::handover::Block;
-use km_ipc::wire::{Format, Notice, ParamInfo, PluginDesc};
+use km_ipc::wire::{Format, Notice, ParamInfo, PluginDesc, Preset};
 
 /// What a plugin reports when it is activated.
 pub struct Activated {
@@ -57,6 +57,18 @@ pub trait Backend {
     fn params(&mut self) -> Vec<ParamInfo>;
     fn state(&mut self) -> Result<Vec<u8>, String>;
     fn set_state(&mut self, state: &[u8]) -> Result<(), String>;
+
+    /// The presets the plugin exposes: its factory sounds, with ids that
+    /// stay the same from run to run.
+    fn presets(&mut self) -> Result<Vec<Preset>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Load a preset from [`presets`](Self::presets): afterwards the plugin
+    /// sounds like it, and its state and parameters are the preset's.
+    fn load_preset(&mut self, id: &str) -> Result<(), String> {
+        Err(format!("the plugin has no preset {id}"))
+    }
 
     /// Embed the plugin's editor into the X11 window `parent` and return the
     /// size the editor wants.
