@@ -264,3 +264,51 @@ fn repeated_export_names_preserve_both_folders() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "needs Surge XT installed"]
+fn surge_xt_bounces_through_fresh_helpers() {
+    let (helper, _) = fixtures().expect("the helper is built");
+    let data = std::env::temp_dir().join(format!("km-bounce-surge-{}", std::process::id()));
+    let entries = registry::refresh(&helper, &data).expect("the helper lists its formats");
+    let _ = std::fs::remove_dir_all(&data);
+    let surge: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| e.desc.name == "Surge XT")
+        .collect();
+    assert!(!surge.is_empty(), "Surge XT is scanned");
+    for entry in surge {
+        let key = entry.key.clone();
+        let mut session = song(1, a4_all_bar(), None);
+        let lead = std::sync::Arc::make_mut(&mut session.project.tracks[0]);
+        lead.instrument = Some(crate::model::Instrument {
+            plugin: key.clone(),
+            params: Default::default(),
+        });
+        let job = job(session, 0, 3_840, 1.0);
+        let registry = Registry::with(vec![entry]);
+        // Surge XT starts its oscillators on random phases and drifts
+        // them, so its bounces differ in their samples, not in time.
+        let first = render(&job, &helper, &registry, &|_| {}).unwrap();
+        let second = render(&job, &helper, &registry, &|_| {}).unwrap();
+        let (a, b) = (left(&first.master), left(&second.master));
+        let (peak_a, peak_b) = (peak(&a), peak(&b));
+        eprintln!("{key}: peaks {peak_a:.3} and {peak_b:.3}");
+        assert_eq!(a.len(), 3_840 * SAMPLES_PER_TICK + 48_000, "{key}");
+        assert!(
+            peak_a > 0.05 && (peak_a - peak_b).abs() < 0.1 * peak_a,
+            "{key}"
+        );
+        // Settled from the start, as live: no overshoot in the attack.
+        let attack = peak(&a[..12_000]);
+        assert!(
+            attack < 1.1 * peak(&a[12_000..24_000]),
+            "{key}: attack {attack}"
+        );
+        let end = 3_840 * SAMPLES_PER_TICK;
+        assert!(
+            peak(&a[end - 4_800..end]) > 0.05,
+            "{key}: sounds up to the end"
+        );
+    }
+}
