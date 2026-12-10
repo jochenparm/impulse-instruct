@@ -5,11 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::engine::supervisor::{ListenPoint, Listened, Supervisor};
+use crate::engine::supervisor::{ListenPoint, Listened, Preset, SlotKey, Supervisor};
 use crate::model::TrackId;
 
 /// How agents hear the mix: the last `seconds` that sounded at a point.
 pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send + Sync>;
+
+/// What the engine answers about the instrument on a track.
+pub type Asks<T> = Arc<dyn Fn(TrackId) -> Result<T, String> + Send + Sync>;
+/// What the engine is given for the instrument on a track.
+pub type Gives<T> = Arc<dyn Fn(TrackId, T) -> Result<(), String> + Send + Sync>;
 
 const NO_ENGINE: &str = "the app runs without an audio device";
 
@@ -17,9 +22,13 @@ const NO_ENGINE: &str = "the app runs without an audio device";
 pub struct Outside {
     pub ears: Ears,
     /// An instrument's complete sound, as its plugin saves it.
-    pub state: Arc<dyn Fn(TrackId) -> Result<Vec<u8>, String> + Send + Sync>,
+    pub state: Asks<Vec<u8>>,
     /// Put such a sound into the instrument on a track.
-    pub set_state: Arc<dyn Fn(TrackId, Vec<u8>) -> Result<(), String> + Send + Sync>,
+    pub set_state: Gives<Vec<u8>>,
+    /// The presets the instrument on a track ships with.
+    pub presets: Asks<Vec<Preset>>,
+    /// Load one of them, by its id.
+    pub load_preset: Gives<String>,
     /// `~/.kapellmeister`: plugin profiles and the sound library are in it.
     pub home: PathBuf,
 }
@@ -29,6 +38,8 @@ impl Outside {
     /// audio device.
     pub fn new(supervisor: Option<Supervisor>, home: PathBuf) -> Outside {
         let (reads, writes) = (supervisor.clone(), supervisor.clone());
+        let (lists, loads) = (supervisor.clone(), supervisor.clone());
+        let slot = |track| SlotKey::Instrument { track };
         Outside {
             ears: ears(supervisor),
             state: Arc::new(move |track| match &reads {
@@ -37,6 +48,14 @@ impl Outside {
             }),
             set_state: Arc::new(move |track, state| match &writes {
                 Some(supervisor) => supervisor.set_state(track, state),
+                None => Err(format!("{NO_ENGINE}, so no plugin runs")),
+            }),
+            presets: Arc::new(move |track| match &lists {
+                Some(supervisor) => supervisor.slot_presets(slot(track)),
+                None => Ok(Vec::new()),
+            }),
+            load_preset: Arc::new(move |track, id| match &loads {
+                Some(supervisor) => supervisor.slot_load_preset(slot(track), &id),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
             home,
