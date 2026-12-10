@@ -58,6 +58,7 @@ pub struct Shell {
     engine: crate::api::EngineApi,
     projects: projects::Projects,
     epoch: u64,
+    previous_input_held: bool,
     instrument: instrument::Panel,
     /// Console lines seen at the last repaint.
     console_seen: u64,
@@ -93,6 +94,7 @@ impl Shell {
             engine,
             projects: Default::default(),
             epoch,
+            previous_input_held: false,
             instrument: Default::default(),
             console_seen: 0,
             tempo_drag: None,
@@ -122,6 +124,7 @@ impl Shell {
         self.roll = Default::default();
         self.automation = Default::default();
         self.steps = Default::default();
+        widgets::step::cancel_paint(ctx);
         self.scenes = Default::default();
         self.timeline = Default::default();
         self.mixer = Default::default();
@@ -274,9 +277,11 @@ impl Shell {
 impl eframe::App for Shell {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let view = self.handle.view();
-        if view.epoch() != self.epoch {
+        let changed = view.epoch() != self.epoch;
+        if changed {
             self.project_changed(root.ctx(), &view);
         }
+        discard_previous_input(root, changed, &mut self.previous_input_held);
         let epoch = self.epoch;
         let projects = self.engine.projects.as_ref().map(|p| p.in_epoch(epoch));
         let seen = console::pushed();
@@ -426,5 +431,61 @@ impl eframe::App for Shell {
         if let Some(projects) = &projects {
             self.projects.show_dialog(root.ctx(), projects, epoch);
         }
+    }
+}
+
+/// Input queued while the old song was on screen belongs to that song,
+/// including auto-repeat and pointer drags until the controls are released.
+fn discard_previous_input(ui: &mut egui::Ui, changed: bool, held: &mut bool) {
+    if changed || *held {
+        *held = ui.input_mut(|input| {
+            input.events.clear();
+            !input.keys_down.is_empty() || input.pointer.any_down()
+        });
+        if *held {
+            ui.disable();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_queued_save_and_its_repeats_end_with_the_displayed_song() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let ctx = Context::default();
+        let mut held = false;
+        let mut frame = |changed, presses: &[bool], saves| {
+            let events = presses
+                .iter()
+                .map(|pressed| Event::Key {
+                    key: Key::S,
+                    physical_key: None,
+                    pressed: *pressed,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                })
+                .collect();
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::discard_previous_input(ui, changed, &mut held);
+                    assert_eq!(
+                        ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S)),
+                        saves
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(true, &[true, false], false);
+        frame(false, &[true, false], true);
+        frame(true, &[true], false);
+        frame(false, &[true], false);
+        frame(false, &[false], false);
+        frame(false, &[true, false], true);
     }
 }

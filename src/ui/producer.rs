@@ -159,7 +159,8 @@ fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
             panel.agent.set_voice(pick.as_deref());
         }
         let talk = ui.button("Hold to talk (F9)");
-        let held = talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9));
+        let held = ui.is_enabled()
+            && (talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9)));
         match (held, panel.take.take()) {
             // Pressed: open the microphone, once.
             (true, None) if !panel.held => match capture::start(None) {
