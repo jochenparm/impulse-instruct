@@ -30,7 +30,7 @@ use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
-use crate::model::{InsertId, LockTarget, PPQ, Project, TrackId};
+use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, TrackId};
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -969,6 +969,52 @@ impl Conductor {
         }
     }
 
+    /// A running insert's parameters, while it is the plugin `project` has
+    /// there: an insert of a project opened before may have had its id.
+    fn insert_bank(&self, project: &Project, insert: InsertId) -> Option<Arc<Parameters>> {
+        let (_, _, i) = project.insert(insert)?;
+        let bank = self.shared.insert_controls(insert)?;
+        (bank.plugin == i.plugin).then_some(bank)
+    }
+
+    /// A parameter a modulator moves keeps its knob in the project, so a
+    /// project saved while the modulator plays opens on the knob, not on
+    /// the modulator's value of that moment.
+    fn keep_knobs(&self, tx: &Transaction, project: &mut Project) {
+        for cmd in &tx.cmds {
+            let Command::SetModulator {
+                track,
+                target: ModTarget::Param { insert, id },
+                modulator: Some(_),
+            } = cmd
+            else {
+                continue;
+            };
+            match insert {
+                Some(insert) => {
+                    let knob = self
+                        .insert_bank(project, *insert)
+                        .and_then(|bank| bank.current(*id));
+                    if let (Some(knob), Some(i)) = (knob, project.insert_mut(*insert)) {
+                        i.params.entry(*id).or_insert(knob);
+                    }
+                }
+                None => {
+                    let Some(t) = project.tracks.iter_mut().find(|t| t.id == *track) else {
+                        continue;
+                    };
+                    let Some(instrument) = Arc::make_mut(t).instrument.as_mut() else {
+                        continue;
+                    };
+                    let bank = self.shared.controls(*track, &instrument.plugin);
+                    if let Some(knob) = bank.and_then(|bank| bank.current(*id)) {
+                        instrument.params.entry(*id).or_insert(knob);
+                    }
+                }
+            }
+        }
+    }
+
     /// Validate live plugin IDs and ranges. On a first edit, remember what
     /// the instrument actually played so undo also restores a loaded preset.
     fn check_plugins(
@@ -1120,6 +1166,9 @@ impl Conductor {
             });
         let outcome = outcome.map(|applied| {
             let mut session = applied.session;
+            // Undo, too, leaves the knob where it is.
+            self.keep_knobs(&tx, &mut before.project);
+            self.keep_knobs(&tx, &mut session.project);
             if from_tick.is_none()
                 && tx.cmds.iter().any(|cmd| {
                     matches!(
