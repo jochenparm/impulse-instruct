@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 km-ipc = { path = "../km-ipc" }
 clack-host = "0.2"
-clack-extensions = { version = "0.2", features = ["clack-host"] }
+clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "gui", "latency", "log", "params", "posix-fd", "state", "tail", "thread-check", "timer"] }
 audio_thread_priority = "0.38"
 rustix = { version = "1", features = ["thread", "event", "process", "time"] }
 x11rb = "0.13"
