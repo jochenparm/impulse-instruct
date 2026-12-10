@@ -429,21 +429,6 @@ pub fn render_phrase(
     render(&job, helper, registry, &|_| {}).map(|r| r.master)
 }
 
-/// The states of the live plugins that run, to start a bounce's with.
-pub fn live_seeds(live: &Supervisor) -> Vec<Seed> {
-    let status = live.status();
-    let running = status.iter().filter(|s| s.state == SlotState::Running);
-    running
-        .filter_map(|s| match live.slot_state(s.slot) {
-            Ok(state) => Some((s.slot, s.plugin.clone(), state)),
-            Err(why) => {
-                log::warn!("bounce: {} starts from its default state: {why}", s.name);
-                None
-            }
-        })
-        .collect()
-}
-
 /// Where the timeline's last placement ends, if anything is arranged.
 pub fn arranged_end(project: &Project) -> Option<u64> {
     let placements = project.tracks.iter().flat_map(|t| &t.timeline);
@@ -671,7 +656,11 @@ fn bounce_into(
     studio: &Studio,
     status: &Mutex<Status>,
 ) -> Result<(Vec<PathBuf>, f64, f32), String> {
-    job.seeds = studio.live.as_ref().map(live_seeds).unwrap_or_default();
+    // The plugins start from the states of the project as it was copied,
+    // unless another project has been opened since.
+    if let Some(live) = &studio.live {
+        job.seeds = live.states_for(&job.session.project)?;
+    }
     let progress = |share: f32| {
         if let Status::Running { progress, .. } = &mut *lock(status) {
             *progress = share;
