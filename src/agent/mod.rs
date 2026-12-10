@@ -790,14 +790,24 @@ impl Leader {
     }
 
     /// Another project was opened: the jam, the sound jobs waiting, the
-    /// Producer's conversation and what was learned of the tracks were the
-    /// one before's.  Prompts the user typed stay.
+    /// Producer's conversation, spoken requests and what was learned of the
+    /// tracks were the one before's.  Prompts the user typed stay.
     fn follow_epoch(&mut self) {
         let view = self.conductor.view();
         if view.epoch() == self.epoch {
             return;
         }
         self.epoch = view.epoch();
+        // A spoken request was for the project it was said in; a typed one
+        // stays.
+        let before = self.prompts.len();
+        self.prompts
+            .retain(|prompt| !prompt.ends_with(voice::SPOKEN));
+        if self.prompts.len() < before {
+            self.say(vec![note(
+                "What you said was for the project before; say it again.",
+            )]);
+        }
         if self.jam.take().is_some() {
             self.say(vec![note("The jam stopped: another project is open.")]);
         }

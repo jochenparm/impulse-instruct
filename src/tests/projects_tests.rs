@@ -241,6 +241,8 @@ mod producer {
         assert!(ok);
         let (ok, said) = tool(&mut stage, &projects, "save_project", json!({"name": null}));
         assert!(!ok && said.contains("already replaces"), "{said}");
+        let (ok, said) = tool(&mut stage, &projects, "add_track", json!({"name": "Late"}));
+        assert!(!ok && said.contains("already replaces"), "{said}");
         assert_eq!(
             stage.effects,
             [
