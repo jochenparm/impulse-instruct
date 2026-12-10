@@ -310,6 +310,60 @@ fn stopping_ends_every_sounding_note_at_once() {
 }
 
 #[test]
+fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
+    use crate::model::modulation::{ModTarget, Modulation, Modulator, Shape};
+
+    // A note held over the end, one on it and one after it.
+    let notes = vec![n(1, 0, 3000, 60), n(2, 960, 240, 62), n(3, 1200, 240, 64)];
+    let mut cur = snap(120.0, 0.0, BAR, notes);
+    cur.modulators.push(Modulation {
+        track: TrackId(0),
+        target: ModTarget::Param {
+            insert: None,
+            id: 7,
+        },
+        modulator: Modulator {
+            shape: Shape::Sine,
+            period_ticks: 960,
+            min: 0.0,
+            max: 1.0,
+        },
+    });
+    for block in [64, 77, 128, 1000] {
+        let mut state = RenderState::default();
+        state.play_from(0.0);
+        state.end_at(Some(960.0));
+        let mut out = Events::with_capacity(64);
+        let mut events = Vec::new();
+        let mut releases = Vec::new();
+        for at in (0..40_000).step_by(block as usize) {
+            render_block(&cur, None, &mut state, block, RATE, &mut out);
+            for e in out.as_slice() {
+                let sample = at + u64::from(e.frame);
+                let (on, pitch) = match e.kind {
+                    EventKind::NoteOn { pitch, .. } => (true, pitch),
+                    EventKind::NoteOff { pitch } => (false, pitch),
+                    EventKind::ModParam { value, .. } => {
+                        if value.is_none() {
+                            releases.push(sample);
+                        } else {
+                            assert!(sample < 960 * SPT);
+                        }
+                        continue;
+                    }
+                    EventKind::Param { .. } => panic!("no automation here"),
+                };
+                events.push((sample, on, pitch));
+            }
+        }
+        assert_eq!(events, [on(0, 60), off(960, 60)], "block size {block}");
+        assert_eq!(releases, [960 * SPT], "block size {block}");
+        assert!(!state.playing);
+        assert_eq!((state.sample(), state.tick()), (960 * SPT, 960.0));
+    }
+}
+
+#[test]
 fn a_clip_launched_on_a_later_bar_starts_its_first_pass_there() {
     let mut cur = snap(120.0, 0.0, BAR, vec![n(1, 0, 240, 36)]);
     cur.tracks[0].launch = u64::from(BAR);
