@@ -14,6 +14,14 @@ use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
 /// The sequencer client name of `rtpmidid`: its ports are network sessions.
 pub const RTPMIDID: &str = "rtpmidid";
 
+/// Whether sequencer client `client` is an `rtpmidid` session: the
+/// daemon's own client, or one it names "rtpmidi" and an instance (a peer
+/// or this host).
+pub fn is_network(client: &str) -> bool {
+    let instance = client.strip_prefix("rtpmidi ");
+    client == RTPMIDID || instance.is_some_and(|name| !name.trim().is_empty())
+}
+
 /// Another program's sequencer port.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PortInfo {
@@ -37,7 +45,7 @@ impl PortInfo {
             port: addr.port,
             input,
             output,
-            network: client == RTPMIDID,
+            network: is_network(client),
         }
     }
 
