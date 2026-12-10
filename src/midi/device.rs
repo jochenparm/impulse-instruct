@@ -16,30 +16,31 @@ pub struct DeviceDefinition {
     pub parameters: BTreeMap<String, Parameter>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
     pub min: u16,
     pub max: u16,
+    /// Device files store SysEx payloads without the leading F0 or trailing F7.
     pub message: Message,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
     Cc {
+        #[schemars(range(max = 127))]
         controller: u8,
     },
     Nrpn {
+        #[schemars(range(max = 16383))]
         number: u16,
     },
-    /// The payload between F0 and F7, including the manufacturer ID.
-    Sysex {
-        template: Vec<TemplateByte>,
-    },
+    /// A manufacturer-specific message with literal data and parameter placeholders.
+    Sysex { template: Vec<TemplateByte> },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TemplateByte {
     Literal(u8),
@@ -135,12 +136,16 @@ pub fn profile_dir() -> PathBuf {
     crate::paths::data_dir().join("devices")
 }
 
-/// Load the user's file for a device ID (a filename stem).
-pub fn load_profile(dir: &Path, id: &str) -> Result<DeviceProfile, String> {
+pub(crate) fn profile_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
     if id.is_empty() || Path::new(id).file_name() != Some(id.as_ref()) {
         return Err("invalid device profile ID".into());
     }
-    let file = dir.join(format!("{id}.json"));
+    Ok(dir.join(format!("{id}.json")))
+}
+
+/// Load the user's file for a device ID (a filename stem).
+pub fn load_profile(dir: &Path, id: &str) -> Result<DeviceProfile, String> {
+    let file = profile_path(dir, id)?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Stored {

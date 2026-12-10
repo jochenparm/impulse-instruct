@@ -1,8 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::Handle;
@@ -81,34 +79,12 @@ impl Files {
                     })
             } else {
                 crate::midi::file::export(&handle.view().session.project).and_then(|bytes| {
-                    save(Path::new(&path), &bytes, replace).map_err(|e| e.to_string())?;
+                    crate::paths::write_file(Path::new(&path), &bytes, replace)
+                        .map_err(|e| e.to_string())?;
                     Ok(format!("Exported {path}"))
                 })
             };
             let _ = tx.send(result);
         });
     }
-}
-
-fn save(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let temp = path.with_file_name(format!(
-        ".kapellmeister-{}-{}.mid.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::File::create_new(&temp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        if replace {
-            std::fs::rename(&temp, path)
-        } else {
-            std::fs::hard_link(&temp, path)
-        }
-    })();
-    if !replace || result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-    result
 }
