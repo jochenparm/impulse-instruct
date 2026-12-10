@@ -263,3 +263,55 @@ fn without_a_model_the_mock_understands_tempo_play_and_stop() {
     );
     assert!(notes(&lines).is_empty(), "nothing to apply");
 }
+
+#[test]
+fn the_panel_shows_what_was_spent_against_the_limit_if_there_is_one() {
+    use crate::ui::producer::spend_line;
+    assert_eq!(spend_line(0.0123, 2.0), "$0.012 of $2.00");
+    assert_eq!(spend_line(0.5, 0.0), "$0.500");
+}
+
+/// One real Producer turn on the configured model.  Billed: a few cents at
+/// most (the assertion at the end holds it under 5).  Needs OPENAI_API_KEY.
+#[test]
+#[ignore = "bills one real Producer turn (OPENAI_API_KEY from env or .env)"]
+fn live_producer_turn_builds_a_beat() {
+    use crate::config;
+    use crate::llm::backend::{HttpBackend, session_spent_usd};
+
+    let cfg = config::get();
+    let id = config::role_model(cfg, &cfg.roles.producer, &config::selectable_models());
+    let mut backend = HttpBackend::for_model(&id, cfg).expect("a usable Producer model");
+    let handle = conductor();
+    let before = session_spent_usd();
+    let lines = ask(
+        &mut backend,
+        &handle,
+        &mut Memory::default(),
+        "Add a drum track with a one-bar four-on-the-floor kick clip and start it playing.",
+    );
+    let spent = session_spent_usd() - before;
+    for line in &lines {
+        println!("{:?}: {}", line.who, line.text);
+    }
+    println!(
+        "model {id}: {} input + {} output tokens, ${spent:.4}",
+        backend.usage.input, backend.usage.output
+    );
+    assert!(
+        notes(&lines).iter().any(|n| n.starts_with("Applied")),
+        "{lines:?}"
+    );
+    let view = handle.view();
+    let project = &view.session.project;
+    let kicks = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.notes.len())
+        .max()
+        .unwrap_or(0);
+    assert!(kicks >= 4, "expected four kicks, found {kicks}");
+    assert!(view.session.perf.playing, "it was asked to start it");
+    assert!(spent < 0.05, "one turn cost ${spent:.4}");
+}
