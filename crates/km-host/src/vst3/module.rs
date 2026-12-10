@@ -110,6 +110,29 @@ impl Module {
         }
     }
 
+    /// The ids (32 hex digits) of every audio-effect class in the module.
+    pub fn class_ids(&self) -> Vec<String> {
+        let factory = self.factory();
+        let mut ids = Vec::new();
+        // SAFETY: as in `class`.
+        unsafe {
+            for index in 0..factory.countClasses() {
+                let mut info: PClassInfo = std::mem::zeroed();
+                if factory.getClassInfo(index, &mut info) == kResultOk
+                    && chars(&info.category) == AUDIO_CLASS
+                {
+                    ids.push(
+                        info.cid
+                            .iter()
+                            .map(|&b| format!("{:02X}", b as u8))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        ids
+    }
+
     /// The audio-effect class whose id is `plugin_id` (32 hex digits), or
     /// the first one if `plugin_id` is empty.
     pub fn class(&self, plugin_id: &str) -> Result<ClassInfo, String> {
