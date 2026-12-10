@@ -376,14 +376,17 @@ pub fn keep(
 
 /// Put the sound `id` into the instrument on `track`.
 pub fn put(outside: &Outside, track: TrackId, id: &str) -> Result<(), String> {
-    put_for(outside, track, id, None)
+    put_for(outside, track, id, None, None)
 }
 
+/// [`put`] into the plugin `expected`, for the project of `epoch`: nothing
+/// once another project is open.
 pub(super) fn put_for(
     outside: &Outside,
     track: TrackId,
     id: &str,
     expected: Option<&str>,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
     let (plugin, source) = Sounds::at(&outside.home).resolve(id)?;
     if let Some(expected) = expected
@@ -394,7 +397,7 @@ pub(super) fn put_for(
         ));
     }
     match source {
-        Source::State(state) => (outside.set_state)(track, &plugin, state),
-        Source::Preset(preset) => (outside.load_preset)(track, &plugin, preset),
+        Source::State(state) => (outside.set_state)(track, &plugin, state, epoch),
+        Source::Preset(preset) => (outside.load_preset)(track, &plugin, preset, epoch),
     }
 }

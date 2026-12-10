@@ -61,6 +61,10 @@ struct Document {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unsaved: bool,
+    /// The autosave's: a fingerprint of the named file as it was when the
+    /// session last read or wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<u64>,
     project: Project,
     #[serde(default)]
     performance: Performance,
@@ -82,16 +86,38 @@ pub struct Read {
     pub content: Content,
     pub name: Option<String>,
     pub unsaved: bool,
+    /// The named file's fingerprint when the session last read or wrote it.
+    pub baseline: Option<u64>,
+}
+
+/// What an autosave says besides its content: the project it is of, whether
+/// it holds more than that project's file, and that file's fingerprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Of<'a> {
+    pub name: Option<&'a str>,
+    pub unsaved: bool,
+    pub baseline: Option<u64>,
 }
 
 /// The bytes of a project file.  They are read back before they are
 /// returned, so that nothing is ever written that would not open again.
 pub fn encode(content: &Content, name: Option<&str>, unsaved: bool) -> Result<Vec<u8>, String> {
+    let of = Of {
+        name,
+        unsaved,
+        baseline: None,
+    };
+    encode_of(content, of)
+}
+
+/// [`encode`] for an autosave that also keeps its named file's fingerprint.
+pub fn encode_of(content: &Content, of: Of<'_>) -> Result<Vec<u8>, String> {
     let document = Document {
         format: FORMAT,
         app: env!("CARGO_PKG_VERSION").into(),
-        name: name.map(str::to_owned),
-        unsaved,
+        name: of.name.map(str::to_owned),
+        unsaved: of.unsaved,
+        baseline: of.baseline,
         project: content.project.clone(),
         performance: content.perf.clone(),
         states: content
@@ -148,6 +174,7 @@ pub fn decode(bytes: &[u8]) -> Result<Read, String> {
         content: Content::of(&document.project, &document.performance, states),
         name: document.name.filter(|name| valid_name(name).is_ok()),
         unsaved: document.unsaved,
+        baseline: document.baseline,
     })
 }
 

@@ -38,7 +38,7 @@ use super::{
     BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
 };
 use crate::command::Command;
-use crate::conductor::{Handle, View};
+use crate::conductor::{self, Handle, View};
 use crate::model::{BusId, Insert, InsertId, Project, StripRef, TrackId};
 
 /// A chain late for this long has its helper killed.
@@ -120,6 +120,11 @@ pub struct Listened {
 
 /// The points being kept, and their rings.
 pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
+
+/// Called on the supervisor's thread before it starts a plugin, with the
+/// session and the plugin states it holds: the autosave, so that a plugin
+/// that brings the app down loses nothing.
+pub type BeforeLoad = Arc<dyn Fn(&crate::command::Session, Vec<Seed>) + Send + Sync>;
 
 /// Tracks fed sound from outside the plugins, and their rings.
 pub type Feeds = BTreeMap<TrackId, Arc<PcmRing>>;
@@ -294,9 +299,22 @@ enum Ask {
     Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
     /// The plugin key the asker means (`None`: whatever the slot holds).
     State(SlotKey, Option<String>, Sender<Result<Vec<u8>, String>>),
-    SetState(SlotKey, Option<String>, Vec<u8>, Sender<Result<(), String>>),
+    /// The project the asker meant ([`View::epoch`]), if it named one.
+    SetState(
+        SlotKey,
+        Option<String>,
+        Option<u64>,
+        Vec<u8>,
+        Sender<Result<(), String>>,
+    ),
     Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
-    LoadPreset(SlotKey, Option<String>, String, Sender<Result<(), String>>),
+    LoadPreset(
+        SlotKey,
+        Option<String>,
+        Option<u64>,
+        String,
+        Sender<Result<(), String>>,
+    ),
     ProjectStates(u64, Sender<Result<Vec<Seed>, String>>),
     /// A copy of the project at a revision, and the slots it names.
     StatesFor(
@@ -311,6 +329,7 @@ enum Ask {
 #[derive(Clone)]
 pub struct Supervisor {
     asks: Sender<Ask>,
+    before_load: Arc<Mutex<Option<BeforeLoad>>>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
     fed: Arc<Mutex<Feeds>>,
@@ -350,6 +369,11 @@ impl Supervisor {
         let mut stems = self.stems.lock().unwrap_or_else(|e| e.into_inner());
         let new = || Arc::new(ListenRing::new(self.sample_rate));
         Ok(stems.entry(at).or_insert_with(new).clone())
+    }
+
+    /// Have `hook` called before each plugin starts (see [`BeforeLoad`]).
+    pub fn before_load(&self, hook: BeforeLoad) {
+        *self.before_load.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// The last `seconds` of a point of the mix, off the audio thread.
@@ -393,7 +417,7 @@ impl Supervisor {
 
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
     pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
-        self.ask(|reply| Ask::SetState(slot, None, state, reply))
+        self.ask(|reply| Ask::SetState(slot, None, None, state, reply))
     }
 
     /// The sounds a plugin ships (its factory presets or programs), with
@@ -408,7 +432,7 @@ impl Supervisor {
     /// those change again.
     pub fn slot_load_preset(&self, slot: SlotKey, id: &str) -> Result<(), String> {
         let id = id.to_string();
-        self.ask(|reply| Ask::LoadPreset(slot, None, id, reply))
+        self.ask(|reply| Ask::LoadPreset(slot, None, None, id, reply))
     }
 
     /// [`state`](Self::state), only while the track's instrument is the
@@ -418,15 +442,17 @@ impl Supervisor {
         self.ask(|reply| Ask::State(slot, expected, reply))
     }
 
-    /// [`set_state`](Self::set_state), only into the plugin `expected`.
+    /// [`set_state`](Self::set_state), only into the plugin `expected`,
+    /// and with `epoch` only while that project is open.
     pub fn set_state_for(
         &self,
         track: TrackId,
         expected: &str,
         state: Vec<u8>,
+        epoch: Option<u64>,
     ) -> Result<(), String> {
         let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
-        self.ask(|reply| Ask::SetState(slot, expected, state, reply))
+        self.ask(|reply| Ask::SetState(slot, expected, epoch, state, reply))
     }
 
     /// [`slot_presets`](Self::slot_presets) of the track's instrument,
@@ -437,11 +463,18 @@ impl Supervisor {
     }
 
     /// [`slot_load_preset`](Self::slot_load_preset) into the track's
-    /// instrument, only while it is the plugin `expected`.
-    pub fn load_preset_for(&self, track: TrackId, expected: &str, id: &str) -> Result<(), String> {
+    /// instrument, only while it is the plugin `expected`, and with `epoch`
+    /// only while that project is open.
+    pub fn load_preset_for(
+        &self,
+        track: TrackId,
+        expected: &str,
+        id: &str,
+        epoch: Option<u64>,
+    ) -> Result<(), String> {
         let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
         let id = id.to_string();
-        self.ask(|reply| Ask::LoadPreset(slot, expected, id, reply))
+        self.ask(|reply| Ask::LoadPreset(slot, expected, epoch, id, reply))
     }
 
     /// The plugin states of the project at revision `rev`, for saving it:
@@ -531,7 +564,9 @@ pub fn spawn_seeded(
     let listening = Arc::new(Mutex::new(Listening::from([(ListenPoint::Master, master)])));
     let fed = Arc::new(Mutex::new(Feeds::new()));
     let stems = Arc::new(Mutex::new(Listening::new()));
+    let before_load = Arc::new(Mutex::new(None));
     let state = State {
+        before_load: before_load.clone(),
         config,
         conductor,
         registry,
@@ -553,6 +588,7 @@ pub fn spawn_seeded(
         .expect("failed to spawn the supervisor thread");
     let supervisor = Supervisor {
         asks,
+        before_load,
         status,
         listening,
         fed,
@@ -702,6 +738,26 @@ impl Slot {
     }
 }
 
+/// Every slot the project names and its plugin's key, whether it runs or
+/// not (an insert on a track without an instrument does not): what a
+/// project file keeps a state for.
+pub(super) fn named(project: &Project) -> BTreeMap<SlotKey, &str> {
+    let instruments = project.tracks.iter().filter_map(|t| {
+        let plugin = t.instrument.as_ref()?.plugin.as_str();
+        Some((SlotKey::Instrument { track: t.id }, plugin))
+    });
+    let lists = project
+        .tracks
+        .iter()
+        .map(|t| &t.inserts)
+        .chain(project.buses.iter().map(|b| &b.inserts))
+        .chain([&project.master.inserts]);
+    let inserts = lists
+        .flatten()
+        .map(|i| (SlotKey::Insert { insert: i.id }, i.plugin.as_str()));
+    instruments.chain(inserts).collect()
+}
+
 /// Every plugin the project names: by slot, its strip and plugin key.
 /// Inserts on a track without an instrument have nothing to process and do
 /// not run, unless `fed` feeds the track.
@@ -737,6 +793,8 @@ pub(super) fn wanted<'p>(
 }
 
 struct State {
+    /// What to call before a plugin starts.
+    before_load: Arc<Mutex<Option<BeforeLoad>>>,
     config: Config,
     conductor: Handle,
     registry: Registry,
@@ -767,10 +825,10 @@ impl State {
             }
             let view = self.conductor.view();
             let project = &view.session.project;
-            let fed = self.feeds();
-            self.sync(&view, &fed);
+            self.sync(&view, &self.feeds());
             self.watch();
-            self.send_plan(project, &fed);
+            // Read again: an opening retires the feeds.
+            self.send_plan(project, &self.feeds());
             self.publish();
             while self.plans.retired.pop().is_ok() {}
             self.leaving.retain(|(since, _)| since.elapsed() < GRACE);
@@ -789,11 +847,44 @@ impl State {
     /// a project it opened (once), then start and stop helpers.
     fn sync(&mut self, view: &View, fed: &Feeds) {
         let project = &view.session.project;
+        let mut fed = std::borrow::Cow::Borrowed(fed);
         if let Some(opened) = view.opened.as_ref().filter(|o| Some(o.rev) != self.opened) {
             self.opened = Some(opened.rev);
-            self.open(project, fed, &opened.states);
+            self.open(project, &fed, &opened.states);
+            // The feeds went with the project before.
+            fed = std::borrow::Cow::Owned(self.feeds());
         }
-        self.reconcile(project, fed);
+        let starts = wanted(project, &fed)
+            .into_iter()
+            .any(|(key, (strip, plugin))| {
+                self.slots
+                    .get(&key)
+                    .is_none_or(|slot| (slot.strip, slot.plugin.as_str()) != (strip, plugin))
+            });
+        if starts {
+            self.checkpoint(&view.session);
+        }
+        self.reconcile(project, &fed);
+    }
+
+    /// Before a plugin starts: hand the session and the states of every
+    /// plugin it names, as they are now, to the [`BeforeLoad`] hook.
+    fn checkpoint(&mut self, session: &crate::command::Session) {
+        let hook = self
+            .before_load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(hook) = hook else {
+            return;
+        };
+        let slots: Vec<(SlotKey, String)> = named(&session.project)
+            .into_iter()
+            .map(|(key, plugin)| (key, plugin.to_string()))
+            .collect();
+        if let Ok(states) = self.states_of(&slots, false) {
+            hook(session, states);
+        }
     }
 
     /// Make the plugins sound like a project that was just opened: none
@@ -865,6 +956,11 @@ impl State {
                 self.shelf.push_back((*key, plugin.clone(), state.clone()));
             }
         }
+        // Sound fed from outside was for its tracks, not this project's.
+        let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
+        fed.values().for_each(|ring| ring.retire());
+        fed.clear();
+        drop(fed);
         // Nor is anything heard of it left to listen to.
         let master = Arc::new(ListenRing::new(self.config.sample_rate));
         *self.listening.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1305,6 +1401,10 @@ impl State {
     }
 
     fn answer(&mut self, ask: Ask) {
+        // A request made for a project that is no longer open: once the
+        // conductor has opened another, the slot it names is that one's.
+        let open = self.conductor.view().epoch();
+        let replaced = |epoch: Option<u64>| epoch.is_some_and(|e| e != open);
         let not_found = |key: SlotKey| match key {
             SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
             SlotKey::Insert { insert } => format!("{insert} is not running"),
@@ -1365,8 +1465,9 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::SetState(key, expected, state, reply) => {
+            Ask::SetState(key, expected, epoch, state, reply) => {
                 let result = match self.slots.get_mut(&key) {
+                    _ if replaced(epoch) => Err(conductor::REPLACED.into()),
                     None => Err(not_found(key)),
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => slot.request(Request::SetState, &state).map(|_| {
@@ -1389,8 +1490,9 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::LoadPreset(key, expected, id, reply) => {
+            Ask::LoadPreset(key, expected, epoch, id, reply) => {
                 let result = match self.slots.get_mut(&key) {
+                    _ if replaced(epoch) => Err(conductor::REPLACED.into()),
                     None => Err(not_found(key)),
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => slot
@@ -1432,13 +1534,13 @@ impl State {
                 project.rev
             ));
         }
-        let fed = self.feeds();
-        self.sync(&view, &fed);
-        let slots: Vec<(SlotKey, String)> = wanted(project, &fed)
+        self.sync(&view, &self.feeds());
+        // Every slot the project names, a dormant insert's too.
+        let slots: Vec<(SlotKey, String)> = named(project)
             .into_iter()
-            .map(|(key, (_, plugin))| (key, plugin.to_string()))
+            .map(|(key, plugin)| (key, plugin.to_string()))
             .collect();
-        Ok(self.states_of(&slots))
+        self.states_of(&slots, true)
     }
 
     /// See [`Supervisor::states_for`].
@@ -1450,19 +1552,35 @@ impl State {
             Some(opened) if opened > rev => Err(format!(
                 "another project was opened (revision {opened}) after revision {rev}"
             )),
-            _ => Ok(self.states_of(slots)),
+            _ => self.states_of(slots, false),
         }
     }
 
     /// The state of each plugin `slots` names: a running one's captured
     /// now, another's last one, a removed one's from the shelf.  A plugin
-    /// with no state yet is left out: it starts with its defaults.
-    fn states_of(&mut self, slots: &[(SlotKey, String)]) -> Vec<Seed> {
+    /// with no state yet is left out: it starts with its defaults.  A
+    /// running plugin that does not give its state fails the lot when
+    /// `strict` (a save must not keep older bytes as if they were now),
+    /// else its last state stands in.
+    fn states_of(
+        &mut self,
+        slots: &[(SlotKey, String)],
+        strict: bool,
+    ) -> Result<Vec<Seed>, String> {
         let mut states = Vec::new();
         for (key, plugin) in slots {
             let state = match self.slots.get_mut(key) {
                 Some(slot) if slot.plugin == *plugin => match slot.state {
-                    SlotState::Running => slot.capture().ok().or_else(|| slot.saved.clone()),
+                    SlotState::Running => match slot.capture() {
+                        Ok(state) => Some(state),
+                        Err(why) if strict => {
+                            return Err(format!("{} did not give its state: {why}", slot.name));
+                        }
+                        Err(why) => {
+                            log::warn!("engine: {} gives its last state: {why}", slot.name);
+                            slot.saved.clone()
+                        }
+                    },
                     _ => slot.saved.clone(),
                 },
                 _ => self
@@ -1476,7 +1594,7 @@ impl State {
                 states.push((*key, plugin.clone(), state));
             }
         }
-        states
+        Ok(states)
     }
 
     /// A plugin window's title: its strip and the plugin.
@@ -1574,10 +1692,15 @@ fn start_helper(
         Ok((other, _)) => return Err(format!("unexpected reply to Load: {other:?}")),
         Err(e) => return Err(format!("{name} did not load: {e}")),
     }
+    // A plugin that refuses its saved state does not run with its
+    // defaults: a save would put those in place of the state it was given.
     if let Some(state) = state
         && let Err(e) = helper.request(Request::SetState, state)
     {
-        log::warn!("engine: {name} did not take its last state: {e}");
+        return Err(format!(
+            "{name} did not take its saved state ({e}); its state is kept: reload it to try \
+             again, or remove it to start it afresh"
+        ));
     }
     let (rate, cpu) = (config.sample_rate, config.cpu);
     match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
