@@ -586,6 +586,22 @@ impl Handle {
 
     /// A native or generic knob may already have changed the live sound.
     pub(crate) fn user_edit(&self, label: &str, cmd: Command, gesture_start: Option<f64>) {
+        self.edit(None, label, cmd, gesture_start);
+    }
+
+    /// [`user_edit`](Self::user_edit) of a knob turned in the project of
+    /// `epoch`: refused with [`REPLACED`] once another project is open.
+    pub(crate) fn user_edit_in(
+        &self,
+        epoch: u64,
+        label: &str,
+        cmd: Command,
+        gesture_start: Option<f64>,
+    ) {
+        self.edit(Some(epoch), label, cmd, gesture_start);
+    }
+
+    fn edit(&self, epoch: Option<u64>, label: &str, cmd: Command, gesture_start: Option<f64>) {
         let tx = Transaction {
             author: Author::User,
             label: label.into(),
@@ -594,7 +610,7 @@ impl Handle {
         };
         let _ = self
             .requests
-            .send(Request::Tx(tx, None, gesture_start, None));
+            .send(Request::Tx(tx, None, gesture_start, epoch));
     }
 
     pub fn undo(&self) -> Receiver<Option<String>> {
@@ -868,6 +884,10 @@ impl Conductor {
             rev: self.last_rev,
             states,
         }));
+        // The plugins' controls are the project before's until the
+        // supervisor runs this one's.
+        self.shared.publish_controls(std::iter::empty());
+        self.shared.publish_insert_controls(std::iter::empty());
         self.send_snapshot(None);
         if was_playing {
             self.unsent.push_back(ClockMsg::Stop);
@@ -1042,7 +1062,7 @@ impl Conductor {
                     modulator: Some(m),
                 } => {
                     let bank = match insert {
-                        Some(i) => self.shared.insert_controls(*i),
+                        Some(i) => self.insert_bank(before, *i),
                         None => {
                             // A transaction may replace the instrument before configuring the lane.
                             let current = before
@@ -1076,8 +1096,7 @@ impl Conductor {
                 }
                 Command::SetInsertParam { insert, id, value } => {
                     let bank = self
-                        .shared
-                        .insert_controls(*insert)
+                        .insert_bank(before, *insert)
                         .ok_or_else(|| Refusal::Invalid(format!("{insert} is not running")))?;
                     let p = bank.get(*id).ok_or_else(|| {
                         Refusal::Invalid(format!("{insert} has no parameter {id}"))
