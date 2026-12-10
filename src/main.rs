@@ -266,6 +266,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let (handle, clock_ports, _conductor) = conductor::spawn(Session::default(), known);
+    // The session as it last was is back before anything else looks at it:
+    // the engine then finds its plugins' states with it.
+    let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone());
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
     midi::io::spawn(from_clock, handle.clone());
@@ -276,6 +279,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         registry: registry.clone(),
         helper: helper.clone(),
         data_dir: data_dir.clone(),
+        projects: Some(projects.clone()),
         ..Default::default()
     };
     let settings = device::load_settings(&data_dir);
@@ -311,6 +315,8 @@ fn run(args: Args) -> anyhow::Result<()> {
                 supervisor::spawn(config, handle.clone(), registry.clone(), plans);
             match device::start(prepared, engine, cpu) {
                 Ok(output) => {
+                    let states = supervisor.clone();
+                    projects.engine(std::sync::Arc::new(move |rev| states.project_states(rev)));
                     engine_api.supervisor = Some(supervisor);
                     engine_api.audio = Some(output.info.clone());
                     Some(output)
@@ -358,6 +364,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         handle.clone(),
         registry.clone(),
         engine_api.supervisor.clone(),
+        Some(projects.clone()),
         args.mock,
     );
 
@@ -371,7 +378,7 @@ fn run(args: Args) -> anyhow::Result<()> {
             .with_min_inner_size([800.0, 500.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "Kapellmeister",
         native_options,
         Box::new(move |cc| {
@@ -379,8 +386,11 @@ fn run(args: Args) -> anyhow::Result<()> {
                 cc, api_addr, handle, engine_api, agent,
             )))
         }),
-    )
-    .map_err(|e| anyhow::anyhow!("UI error: {e}"))?;
+    );
     log::info!("window closed");
-    Ok(())
+    // The plugins still run: what they hold now goes into the autosave.
+    if let Err(why) = projects.autosave() {
+        log::warn!("projects: no autosave at exit: {why}");
+    }
+    ran.map_err(|e| anyhow::anyhow!("UI error: {e}"))
 }

@@ -42,6 +42,8 @@ pub struct Outside {
     pub hear: Hears,
     /// `~/.kapellmeister`: plugin profiles and the sound library are in it.
     pub home: PathBuf,
+    /// Saving and opening projects by name; `None` where there are none.
+    pub projects: Option<crate::projects::Handle>,
 }
 
 impl Outside {
@@ -73,6 +75,7 @@ impl Outside {
             speak: voice::player(speaks),
             hear: Arc::new(voice::transcribe),
             home,
+            projects: None,
         }
     }
 
