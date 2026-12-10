@@ -117,8 +117,26 @@ fn midi_thru_runs_routes_with_the_song_stopped_and_follows_new_ports() {
 
     send_note(&seq, source, None, 60, 100);
     assert_eq!(next_note(&seq), (0, 72, 100));
-    send_note(&seq, source, None, 60, 0);
+    // Replace the source immediately, reusing its address before waiting for
+    // any notification. The old note must end and the new port must be wired.
+    seq.delete_port(source).unwrap();
+    let replacement = seq
+        .create_simple_port(c"source", PortCap::READ | PortCap::SUBS_READ, kind)
+        .unwrap();
+    assert_eq!(source, replacement);
     assert_eq!(next_note(&seq), (0, 72, 0));
+    let source_addr = Addr {
+        client: seq.client_id().unwrap(),
+        port: replacement,
+    };
+    wait_for(&shared, "replacement source subscription", |s| {
+        alsa::seq::PortSubscribeIter::new(&seq, source_addr, alsa::seq::QuerySubsType::READ)
+            .any(|sub| Some(sub.get_dest().client) == s.client)
+    });
+    send_note(&seq, replacement, None, 62, 90);
+    assert_eq!(next_note(&seq), (0, 74, 90));
+    send_note(&seq, replacement, None, 62, 0);
+    assert_eq!(next_note(&seq), (0, 74, 0));
 
     let add = Command::AddRoute {
         from: Endpoint::Virtual {
