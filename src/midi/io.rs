@@ -304,12 +304,31 @@ impl Routing {
         });
     }
 
+    /// Rebuild before dispatching input or a queued request prepared after an Open.
+    fn current_project(&mut self, output: &Output, handle: &Handle) -> Arc<View> {
+        let view = handle.view();
+        if self.epoch != view.epoch() {
+            self.update(output, handle, &view, false);
+            self.follow_recording(&view);
+        }
+        view
+    }
+
     /// Follow changed routes or ports: end the notes of routes that moved
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
-    fn update(&mut self, output: &Output, handle: &Handle, project: &Project, ports_changed: bool) {
+    fn update(&mut self, output: &Output, handle: &Handle, view: &View, ports_changed: bool) {
         let client = &output.out;
         let shared = handle.shared();
+        let project_changed = self.epoch != view.epoch();
+        if project_changed {
+            self.epoch = view.epoch();
+            self.take = None;
+            self.takes = 0;
+            self.take_end = 0.0;
+            self.learning = self.learning.filter(|(epoch, _, _)| *epoch == self.epoch);
+        }
+        let project = &view.session.project;
         let whole = project;
         let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
         let (project, tracks) = (&project.routes[..], tracks);
@@ -320,6 +339,7 @@ impl Routing {
             .is_some_and(|s| Arc::ptr_eq(s, &studio));
         let rebind = self.bindings != whole.bindings;
         if !ports_changed
+            && !project_changed
             && !rebind
             && same_studio
             && self.project == project
@@ -329,7 +349,8 @@ impl Routing {
         }
         let next = Table::compile(&studio.routes, project, &self.ports, &tracks);
         let mut ends = Vec::new();
-        self.table.retire(&next, &mut self.held, &mut ends);
+        self.table
+            .retire(&next, project_changed, &mut self.held, &mut ends);
         for (to, msg) in ends {
             // A departed destination may already have a different owner.
             if let End::Port(addr) = &to
@@ -634,7 +655,7 @@ impl Routing {
     fn panic(&mut self, client: &Client, sounding: &mut Sounding) {
         let mut ends = Vec::new();
         self.table
-            .retire(&Table::default(), &mut self.held, &mut ends);
+            .retire(&Table::default(), false, &mut self.held, &mut ends);
         for (to, msg) in ends {
             self.send(client, &to, msg);
         }
@@ -925,18 +946,8 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             };
             loop {
                 output.out.wait(Duration::from_millis(1));
-                let view = handle.view();
-                if routing.epoch != view.epoch() {
-                    // Track IDs can be reused. Opening a project cannot finish the old take in it.
-                    routing.epoch = view.epoch();
-                    routing.take = None;
-                    routing.takes = 0;
-                    routing.take_end = 0.0;
-                    routing.learning = routing
-                        .learning
-                        .filter(|(epoch, _, _)| *epoch == routing.epoch);
-                    routing.rescan = true;
-                }
+                let previous_epoch = routing.epoch;
+                let mut view = routing.current_project(&output, &handle);
                 routing.follow_recording(&view);
                 while let Some(input) = output.out.read() {
                     match input {
@@ -950,7 +961,9 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                                 p.client != client || port.is_some_and(|removed| removed != p.port)
                             });
                             if routing.ports.len() != before {
-                                routing.update(&output, &handle, &view.session.project, true);
+                                view = handle.view();
+                                routing.update(&output, &handle, &view, true);
+                                routing.follow_recording(&view);
                             }
                         }
                         Input::Midi {
@@ -959,6 +972,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                             msg,
                             time,
                         } => {
+                            view = routing.current_project(&output, &handle);
                             let when =
                                 time.map_or_else(Instant::now, |t| arrival(output.origin, t));
                             if at == output.out.input_port() {
@@ -974,14 +988,17 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         Ok(ports) => routing.ports = ports,
                         Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
                     }
-                    controllers.reset();
                     // Track outputs look their ports up again as well.
                     output.ports.clear();
                     output.scanned = None;
                 }
-                routing.update(&output, &handle, &view.session.project, rescan);
+                routing.update(&output, &handle, &view, rescan);
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
+                    view = routing.current_project(&output, &handle);
                     routing.request(&output.out, &handle, request, &mut output.sounding);
+                }
+                if rescan || previous_epoch != routing.epoch {
+                    controllers.reset();
                 }
                 let now = Instant::now();
                 let tick = shared

@@ -89,7 +89,7 @@ fn a_route_follows_its_port_by_name_through_a_replug() {
     // Unplugged and back as another client: the held note ends first.
     let replugged = Table::compile(&up, &[], &[keystation(32), synth()], &[]);
     out.clear();
-    table.retire(&replugged, &mut held, &mut out);
+    table.retire(&replugged, false, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(72))]);
     assert_eq!(
         replugged.sources().into_iter().collect::<Vec<_>>(),
@@ -170,7 +170,7 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     }];
     let next = Table::compile(&[], &transposed, &ports, &[]);
     out.clear();
-    table.retire(&next, &mut held, &mut out);
+    table.retire(&next, false, &mut held, &mut out);
     assert!(out.is_empty(), "the same ends keep their notes");
     // Its note-off still ends the note as it was played.
     next.deliver(&mut held, &keys, off(48), &mut out);
@@ -181,9 +181,49 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     stopped[0].enabled = false;
     let last = Table::compile(&[], &stopped, &ports, &[]);
     out.clear();
-    next.retire(&last, &mut held, &mut out);
+    next.retire(&last, false, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(57))]);
     assert!(held.is_empty());
+}
+
+#[test]
+fn opening_a_project_releases_project_notes_and_preserves_studio_thru() {
+    use crate::model::TrackId;
+
+    let track = TrackId(0);
+    let studio = [
+        route(0, port("Keystation"), port("Synth"), vec![]),
+        route(1, port("Keystation"), Endpoint::Track { track }, vec![]),
+    ];
+    let project = [route(
+        0,
+        port("Keystation"),
+        virtual_port("monitor"),
+        vec![],
+    )];
+    let ports = [keystation(24), synth()];
+    let table = Table::compile(&studio, &project, &ports, &[track]);
+    let from = End::Port(addr(24, 0));
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    table.deliver(&mut held, &from, on(60), &mut out);
+    assert_eq!(out.len(), 3);
+
+    // Every route key and endpoint is identical in the newly opened project.
+    out.clear();
+    table.retire(&table, true, &mut held, &mut out);
+    assert_eq!(
+        out,
+        [
+            (End::Track(track), off(60)),
+            (End::Virtual("monitor".into()), off(60))
+        ]
+    );
+
+    // The original studio-to-synth note is still held until its route stops.
+    out.clear();
+    table.retire(&Table::default(), false, &mut held, &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), off(60))]);
 }
 
 #[test]
