@@ -1,0 +1,97 @@
+//! The Producer's panel: the conversation, a line to ask on, and what the
+//! session has spent so far.
+
+use std::time::Duration;
+
+use egui::{Key, RichText, ScrollArea, TextEdit, Ui};
+
+use crate::agent::{self, Who};
+use crate::conductor;
+use crate::config;
+use crate::llm::backend::session_spent_usd;
+use crate::ui::{theme, widgets};
+
+/// How often the panel looks for the Producer's answer while it works.
+const WORKING_POLL: Duration = Duration::from_millis(200);
+/// How tall the conversation may grow before it scrolls.
+const TALK_HEIGHT: f32 = 220.0;
+
+pub struct ProducerPanel {
+    agent: agent::Handle,
+    input: String,
+}
+
+impl ProducerPanel {
+    pub fn new(agent: agent::Handle) -> Self {
+        Self {
+            agent,
+            input: String::new(),
+        }
+    }
+}
+
+/// What the session has spent, and its limit if it has one.
+pub fn spend_line(spent_usd: f64, budget_usd: f64) -> String {
+    if budget_usd > 0.0 {
+        format!("${spent_usd:.3} of ${budget_usd:.2}")
+    } else {
+        format!("${spent_usd:.3}")
+    }
+}
+
+pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Handle) {
+    widgets::section_header(ui, "PRODUCER");
+    let (busy, model) = panel.agent.status(|s| (s.busy, s.model.clone()));
+    let spend = spend_line(session_spent_usd(), config::get().budget_usd);
+    let state = match (busy, model.is_empty()) {
+        (true, _) => format!("{model} is working ... {spend}"),
+        (false, true) => spend,
+        (false, false) => format!("{model}, {spend}"),
+    };
+    ui.label(RichText::new(state).small().color(theme::ASH));
+
+    ScrollArea::vertical()
+        .id_salt("producer-talk")
+        .max_height(TALK_HEIGHT)
+        .auto_shrink([false, true])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            panel.agent.status(|status| {
+                if status.lines.is_empty() {
+                    ui.label(
+                        RichText::new("Ask for a beat, a sound or a change.").color(theme::ASH),
+                    );
+                }
+                for line in &status.lines {
+                    let text = match line.who {
+                        Who::You => RichText::new(format!("> {}", line.text)).color(theme::SMOKE),
+                        Who::Producer => RichText::new(&line.text).color(theme::HAZE),
+                        Who::Note => RichText::new(&line.text).small().color(theme::ASH),
+                    };
+                    ui.label(text);
+                }
+            });
+        });
+
+    ui.horizontal(|ui| {
+        let action = if busy { "Cancel" } else { "Send" };
+        let field = ui.add(
+            TextEdit::singleline(&mut panel.input)
+                .hint_text("Ask the Producer")
+                .desired_width(ui.available_width() - 64.0),
+        );
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let clicked = ui.button(action).clicked();
+        if busy && clicked {
+            panel.agent.cancel();
+        } else if !busy && (entered || clicked) && !panel.input.trim().is_empty() {
+            panel.agent.prompt(&panel.input);
+            panel.input.clear();
+            field.request_focus();
+        }
+    });
+    ui.add_space(8.0);
+    if busy {
+        ui.ctx().request_repaint_after(WORKING_POLL);
+    }
+}

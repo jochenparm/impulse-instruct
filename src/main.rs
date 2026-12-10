@@ -17,7 +17,7 @@
 use kapellmeister::command::Session;
 use kapellmeister::engine::registry::{self, Registry};
 use kapellmeister::engine::{self, device, supervisor};
-use kapellmeister::{api, banner, clock, conductor, console, midi, paths, ui};
+use kapellmeister::{agent, api, banner, clock, conductor, console, midi, paths, ui};
 
 /// Default HTTP API port.  Override with `--port <N>`.
 const DEFAULT_API_PORT: u16 = 8765;
@@ -29,6 +29,7 @@ struct Args {
     api_host: Option<String>,
     log_level: log::LevelFilter,
     no_audio: bool,
+    mock: bool,
     audio_device: Option<String>,
     frames: Option<u32>,
 }
@@ -50,6 +51,8 @@ OPTIONS:
                       /api/audio/devices lists them)
   --frames <N>        Frames per audio callback: 64, 128 or 256 (default: 128)
   --no-audio          No sound and no plugins, MIDI out only
+  --mock              The Producer never calls a model provider: a keyword
+                      stand-in answers (also used when no API key is set)
   -h, --help          Print this help
 
 Audio settings can also live in ~/.kapellmeister/settings.json
@@ -64,6 +67,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         no_audio: false,
         audio_device: None,
         frames: None,
+        mock: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -80,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.log_level = v.parse().map_err(|_| format!("bad log level {v}"))?;
             }
             "--no-audio" => parsed.no_audio = true,
+            "--mock" => parsed.mock = true,
             "--audio-device" => parsed.audio_device = Some(value("--audio-device")?.clone()),
             "--frames" => {
                 let v = value("--frames")?;
@@ -284,6 +289,8 @@ fn run(args: Args) -> anyhow::Result<()> {
         std::net::SocketAddr::new(api_host, port).to_string()
     });
 
+    let agent = agent::spawn(handle.clone(), registry.clone(), args.mock);
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kapellmeister")
@@ -297,7 +304,11 @@ fn run(args: Args) -> anyhow::Result<()> {
     eframe::run_native(
         "Kapellmeister",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, api_addr, handle, engine_api)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::Shell::new(
+                cc, api_addr, handle, engine_api, agent,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("UI error: {e}"))?;
     log::info!("window closed");

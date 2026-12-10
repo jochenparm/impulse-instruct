@@ -7,6 +7,7 @@ pub mod icon;
 pub(crate) mod instrument;
 mod mixer;
 pub(crate) mod piano_roll;
+pub mod producer;
 pub mod theme;
 mod tracks;
 pub mod widgets;
@@ -37,6 +38,7 @@ pub struct Shell {
     tracks: tracks::Tracks,
     mixer: mixer::Mixer,
     roll: piano_roll::PianoRoll,
+    producer: producer::ProducerPanel,
 }
 
 impl Shell {
@@ -45,6 +47,7 @@ impl Shell {
         api: Option<String>,
         handle: Handle,
         engine: crate::api::EngineApi,
+        agent: crate::agent::Handle,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
         Self {
@@ -57,6 +60,7 @@ impl Shell {
             tracks: Default::default(),
             mixer: Default::default(),
             roll: Default::default(),
+            producer: producer::ProducerPanel::new(agent),
         }
     }
 
@@ -133,9 +137,7 @@ impl Shell {
             ui.separator();
         }
         self.instrument.finish_drag(ui, &self.handle);
-        widgets::section_header(ui, "AGENTS");
-        ui.label(RichText::new("No agents.").color(theme::ASH));
-        ui.add_space(8.0);
+        producer::show(ui, &mut self.producer, &self.handle);
         widgets::section_header(ui, "CONSOLE");
         let lines = console::lines();
         ScrollArea::vertical()
