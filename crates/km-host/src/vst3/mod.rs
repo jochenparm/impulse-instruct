@@ -324,16 +324,31 @@ impl Backend for Vst3Backend {
 
     fn load_preset(&mut self, id: &str) -> Result<(), String> {
         let (param, value) = presets::switch(&self.controller, id)?;
+        // A processor of its own holds its own state and switches with a
+        // block: only while blocks run.
+        let split = !self.single;
+        if split && !self.active {
+            return Err("the plugin is not running, so it cannot switch presets".into());
+        }
         // SAFETY: the controller is live and used on the main thread.
+        let before = unsafe { self.controller.getParamNormalized(param) };
         let set = unsafe { self.controller.setParamNormalized(param, value) };
         if set != kResultOk {
             return Err(format!("the plugin did not switch to preset {id}"));
         }
-        // The processor switches with its next block.
         self.handler.to_audio(param, value);
-        // A processor of its own holds its own state: wait for the block
-        // that switches it, so a state read next is the preset's.
-        if self.active && !self.single && self.handler.wait_taken(PRESET_WAIT) {
+        if split {
+            if !self.handler.wait_taken(PRESET_WAIT) {
+                // No block came: switch both halves back, so they agree.
+                // SAFETY: as above.
+                unsafe { self.controller.setParamNormalized(param, before) };
+                self.handler.to_audio(param, before);
+                return Err(
+                    "the plugin's audio is not running, so it cannot switch presets".into(),
+                );
+            }
+            // The block that took it has switched the processor when the
+            // next one starts: a state read then is the preset's.
             std::thread::sleep(self.block);
         }
         Ok(())
