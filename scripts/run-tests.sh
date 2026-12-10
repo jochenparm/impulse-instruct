@@ -8,13 +8,13 @@
 #   ./run-tests.sh --watch      # re-run on file changes (needs cargo-watch)
 #   ./run-tests.sh -- sequencer # run only tests matching "sequencer"
 #
-# For LLM response tests (not CI-safe):
-#   ./run-llm-tests.sh
+# Billed live checks are #[ignore]d; run them explicitly with
+#   cargo test live_ -- --ignored
 #
 # Coverage tool: cargo-tarpaulin (Linux only)
 #   Install: cargo install cargo-tarpaulin
 #
-# Alternative (cross-platform): cargo-llvm-cov
+# Alternative: cargo-llvm-cov
 #   Install: cargo install cargo-llvm-cov
 #            rustup component add llvm-tools-preview
 # ──────────────────────────────────────────────────────────────────────────────

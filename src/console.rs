@@ -1,0 +1,92 @@
+//! Logging: records go to stderr (coloured on a terminal) and, when they
+//! are this program's own or a warning, into a bounded list the console
+//! pane shows.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Lines the console keeps; older ones drop off.
+const KEEP: usize = 2000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub level: log::Level,
+    pub text: String,
+}
+
+static LINES: Mutex<VecDeque<Line>> = Mutex::new(VecDeque::new());
+/// Lines ever pushed, so a viewer can tell when to repaint.
+static PUSHED: AtomicU64 = AtomicU64::new(0);
+
+/// Add a line to the console.
+pub fn push(level: log::Level, text: impl Into<String>) {
+    let mut lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    if lines.len() >= KEEP {
+        lines.pop_front();
+    }
+    lines.push_back(Line {
+        level,
+        text: text.into(),
+    });
+    PUSHED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Lines ever pushed.
+pub fn pushed() -> u64 {
+    PUSHED.load(Ordering::Relaxed)
+}
+
+/// A copy of the lines the console keeps, oldest first.
+pub fn lines() -> Vec<Line> {
+    let lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    lines.iter().cloned().collect()
+}
+
+/// Whether a record belongs in the console: this program's own records, and
+/// warnings or errors from anything.
+pub fn shows(target: &str, level: log::Level) -> bool {
+    target.starts_with("kapellmeister") || level <= log::Level::Warn
+}
+
+struct Tee(env_logger::Logger);
+
+impl log::Log for Tee {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.0.matches(record) {
+            return;
+        }
+        self.0.log(record);
+        if shows(record.target(), record.level()) {
+            push(record.level(), record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// Install the logger.  `RUST_LOG` can narrow what is recorded; `level` is
+/// the global gate.
+pub fn init(level: log::LevelFilter) {
+    let logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("trace"))
+            .format(|buf, record| {
+                use std::io::Write;
+                let ts = format!("{}", buf.timestamp_millis())
+                    .replace('T', " ")
+                    .trim_end_matches('Z')
+                    .to_string();
+                let msg = crate::log_fmt::colorize(&record.args().to_string());
+                writeln!(buf, "{ts} {:5} {msg}", record.level())
+            })
+            .build();
+    if log::set_boxed_logger(Box::new(Tee(logger))).is_ok() {
+        log::set_max_level(level);
+    }
+}

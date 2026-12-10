@@ -1,10 +1,7 @@
 // ─── tests/midi_export_tests.rs ──────────────────────────────────────────────
-// Covers the Standard MIDI File variable-length-quantity encoder.  VLQ is
-// the foundation of every delta-time in an SMF track — getting it wrong
-// silently corrupts every exported .mid file for downstream DAWs.
-// Canonical test vectors are taken from the MIDI spec.
+// SMF variable-length quantities against the values in the MIDI 1.0 spec.
 
-use crate::midi::export::write_vlq;
+use crate::midi::smf::write_vlq;
 
 fn vlq(v: u32) -> Vec<u8> {
     let mut out = Vec::new();

@@ -108,7 +108,7 @@ pub fn spectrum_temperature(magnitudes: &[f32], bin_hz: f32, semi_temps: &[f32; 
             continue;
         }
         let hz = i as f32 * bin_hz;
-        let semi = crate::audio::dsp::hz_to_midi(hz).round() as i32;
+        let semi = crate::audio::hz_to_midi(hz).round() as i32;
         let pc = semi.rem_euclid(12) as usize;
         weighted_sum += w * semi_temps[pc];
         total_weight += w;
@@ -131,7 +131,7 @@ fn to_db(linear: f32) -> f32 {
     if linear <= 0.0 {
         -96.0
     } else {
-        crate::audio::dsp::lin_to_db(linear).max(-96.0)
+        crate::audio::lin_to_db(linear).max(-96.0)
     }
 }
 

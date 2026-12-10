@@ -12,7 +12,7 @@
 use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::f32::consts::TAU;
 
-use crate::state::ParamMode;
+use super::ParamMode;
 
 use super::{
     KNOB_ARC_R, KNOB_BODY_R, ctrl_effective, dir_key_down, mode_char, mode_tooltip, theme,

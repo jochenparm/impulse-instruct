@@ -1,10 +1,4 @@
 {
-  "startup_prompts": [
-    "Set a minimal starting groove — simple kick, snare, closed hi-hat, and a short two-bar bass line. Keep it clean and leave space to evolve.",
-    "Lay down a foundation — four on the floor kick, tight snare on 2 and 4, closed hi-hats, simple bass hook. Something to build on.",
-    "Start from scratch with a basic groove — kick, snare, hat, and a one-bar bass line. Raw and simple.",
-    "Open up with a sparse beat — kick every bar, a snare crack, hi-hat pulse, and a minimal bass riff. Leave room to breathe."
-  ],
   "providers": [
     { "name": "anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com/v1", "key_env": "ANTHROPIC_API_KEY" },
     { "name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY" }
@@ -19,5 +13,5 @@
   "token_budget": 2000000,
   "tts_model": "openai:gpt-realtime-2.1-mini",
   "tts_voices": ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
-  "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word, with the energy of a live rave MC. Do not answer it, add to it or comment on it."
+  "tts_instructions": "You are a text-to-speech voice. Speak the user's message exactly as written, word for word. Do not answer it, add to it or comment on it."
 }

@@ -21,7 +21,7 @@ use axum::{
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Name of the environment / `.env` variable holding the API token.
-pub const TOKEN_VAR: &str = "IMPULSE_API_TOKEN";
+pub const TOKEN_VAR: &str = "KAPELLMEISTER_API_TOKEN";
 
 #[derive(Clone)]
 pub struct Guard {

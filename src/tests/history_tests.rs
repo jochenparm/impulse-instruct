@@ -1,0 +1,71 @@
+// ─── tests/history_tests.rs ──────────────────────────────────────────────────
+// Labelled undo and redo.
+
+use crate::history::History;
+
+fn three_changes() -> History<i32> {
+    let mut h = History::new(50);
+    h.push("first", 100);
+    h.push("second", 110);
+    h.push("third", 120);
+    h
+}
+
+#[test]
+fn empty_history_has_one_slot_and_nothing_to_undo() {
+    let h: History<i32> = History::new(50);
+    assert_eq!(h.total_slots(), 1);
+    assert_eq!(h.current_index(), 0);
+    assert!(!h.can_undo());
+    assert!(!h.can_redo());
+    assert_eq!(h.undo_label(), None);
+}
+
+#[test]
+fn undo_returns_the_state_before_the_change_with_its_label() {
+    let mut h = three_changes();
+    assert_eq!(h.undo_label(), Some("third"));
+    let back = h.undo(130).unwrap();
+    assert_eq!((back.label.as_str(), back.state), ("third", 120));
+    assert_eq!(h.redo_label(), Some("third"));
+    let again = h.redo(120).unwrap();
+    assert_eq!((again.label.as_str(), again.state), ("third", 130));
+    assert_eq!(h.undo_label(), Some("third"));
+}
+
+#[test]
+fn labels_list_done_and_undone_changes_in_order() {
+    let mut h = three_changes();
+    h.undo(130);
+    let (labels, in_effect) = h.labels();
+    assert_eq!(labels, ["first", "second", "third"]);
+    assert_eq!(in_effect, 2);
+}
+
+#[test]
+fn depth_drops_the_oldest_change() {
+    let mut h = History::new(2);
+    h.push("a", 1);
+    h.push("b", 2);
+    h.push("c", 3);
+    assert_eq!(h.labels().0, ["b", "c"]);
+}
+
+#[test]
+fn scrub_walks_back_and_forward_and_clamps() {
+    let mut h = three_changes();
+    assert!(h.scrub_to(3, 130).is_none());
+    assert_eq!(h.scrub_to(0, 130), Some(100));
+    assert!(!h.can_undo());
+    assert_eq!(h.scrub_to(99, 100), Some(130));
+    assert!(!h.can_redo());
+}
+
+#[test]
+fn a_change_after_undo_clears_redo() {
+    let mut h = three_changes();
+    let back = h.undo(130).unwrap().state;
+    assert!(h.can_redo());
+    h.push("other", back);
+    assert!(!h.can_redo());
+}

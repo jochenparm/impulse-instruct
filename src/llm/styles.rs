@@ -169,7 +169,7 @@ impl StyleCatalog {
             let json =
                 std::fs::read_to_string("styles.json").unwrap_or_else(|_| DEFAULT_JSON.to_string());
             let styles: Vec<Style> = serde_json::from_str(&json).unwrap_or_else(|e| {
-                log::warn!("styles.json parse error: {e} — using embedded defaults");
+                log::warn!("styles.json parse error: {e} - using embedded defaults");
                 serde_json::from_str(DEFAULT_JSON).unwrap_or_default()
             });
             log::debug!("Style catalog loaded: {} styles", styles.len());

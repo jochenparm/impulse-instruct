@@ -15,11 +15,15 @@ fn is_empty_when_all_vecs_are_empty() {
 
 #[test]
 fn is_empty_false_when_any_voice_present() {
-    let mut sp = SeedPatterns::default();
-    sp.kick = vec![1, 0, 0, 0];
+    let sp = SeedPatterns {
+        kick: vec![1, 0, 0, 0],
+        ..SeedPatterns::default()
+    };
     assert!(!sp.is_empty());
-    let mut sp = SeedPatterns::default();
-    sp.bass_steps = vec![1];
+    let sp = SeedPatterns {
+        bass_steps: vec![1],
+        ..SeedPatterns::default()
+    };
     assert!(!sp.is_empty());
 }
 
