@@ -1,0 +1,229 @@
+// ─── tests/midi_router_tests.rs ──────────────────────────────────────────────
+// Routes resolved against the ports there are: by name, through a replug,
+// waiting for missing ports, and letting go of their notes when they change.
+
+use std::collections::BTreeMap;
+
+use crate::midi::router::{End, PortInfo, Table};
+use crate::midi::seq::Addr;
+use crate::model::routing::{Action, Endpoint, Match, Msg, Route, RouteId, Rule};
+
+fn addr(client: i32, port: i32) -> Addr {
+    Addr { client, port }
+}
+
+fn keystation(client: i32) -> PortInfo {
+    PortInfo::new(
+        "Keystation",
+        "Keystation MIDI 1",
+        addr(client, 0),
+        true,
+        true,
+    )
+}
+
+fn synth() -> PortInfo {
+    PortInfo::new("Synth", "Synth In", addr(28, 0), false, true)
+}
+
+fn port(name: &str) -> Endpoint {
+    Endpoint::Port { name: name.into() }
+}
+
+fn virtual_port(name: &str) -> Endpoint {
+    Endpoint::Virtual { name: name.into() }
+}
+
+fn route(id: u32, from: Endpoint, to: Endpoint, then: Vec<Action>) -> Route {
+    let rules = match then.is_empty() {
+        true => Vec::new(),
+        false => vec![Rule {
+            when: Match::default(),
+            then,
+        }],
+    };
+    Route {
+        id: RouteId(id),
+        from,
+        to,
+        rules,
+        enabled: true,
+    }
+}
+
+fn on(key: u8) -> Msg {
+    Msg::NoteOn {
+        channel: 0,
+        key,
+        velocity: 100,
+    }
+}
+
+fn off(key: u8) -> Msg {
+    Msg::NoteOff {
+        channel: 0,
+        key,
+        velocity: 0,
+    }
+}
+
+#[test]
+fn a_route_follows_its_port_by_name_through_a_replug() {
+    let up = vec![route(
+        0,
+        port("Keystation"),
+        port("Synth:Synth In"),
+        vec![Action::Transpose { semitones: 12 }],
+    )];
+    let table = Table::compile(&up, &[], &[keystation(24), synth()]);
+    assert!(table.routes[0].live, "{:?}", table.routes);
+    assert_eq!(
+        table.sources().into_iter().collect::<Vec<_>>(),
+        [addr(24, 0)]
+    );
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    table.deliver(&mut held, &End::Port(addr(24, 0)), on(60), &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), on(72))]);
+
+    // Unplugged and back as another client: the held note ends first.
+    let replugged = Table::compile(&up, &[], &[keystation(32), synth()]);
+    out.clear();
+    table.retire(&replugged, &mut held, &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), off(72))]);
+    assert_eq!(
+        replugged.sources().into_iter().collect::<Vec<_>>(),
+        [addr(32, 0)]
+    );
+    out.clear();
+    replugged.deliver(&mut held, &End::Port(addr(24, 0)), on(60), &mut out);
+    assert!(out.is_empty(), "the old address carries nothing");
+}
+
+#[test]
+fn a_route_waits_for_missing_ports_while_its_virtual_port_stays() {
+    let routes = [
+        route(0, virtual_port("Lower"), port("Missing Synth"), vec![]),
+        // An output-only port cannot be a source.
+        route(1, port("Synth"), port("Keystation"), vec![]),
+        route(2, port("24:0"), port("28:0"), vec![]),
+        route(3, port("99:0"), port("28:0"), vec![]),
+    ];
+    let mut off_route = route(4, virtual_port("Spare"), port("Synth"), vec![]);
+    off_route.enabled = false;
+    let mut project = routes.to_vec();
+    project.push(off_route);
+    let table = Table::compile(&[], &project, &[keystation(24), synth()]);
+    let state = |id: u32| {
+        let r = table.routes.iter().find(|r| r.id == RouteId(id)).unwrap();
+        (r.live, r.missing.clone())
+    };
+    assert_eq!(state(0), (false, vec![port("Missing Synth")]));
+    assert_eq!(state(1), (false, vec![port("Synth")]));
+    assert_eq!(state(2), (true, vec![]));
+    assert_eq!(state(3), (false, vec![port("99:0")]));
+    assert_eq!(state(4), (false, vec![]), "off, not missing anything");
+    let virtuals: Vec<&str> = table.virtuals.iter().map(String::as_str).collect();
+    assert_eq!(virtuals, ["Lower", "Spare"]);
+}
+
+#[test]
+fn one_source_feeds_the_studio_routes_first_then_the_project_s() {
+    let studio = [route(
+        0,
+        port("Keystation"),
+        port("Synth"),
+        vec![Action::Channel { channel: 1 }],
+    )];
+    let project = [route(0, port("Keystation"), virtual_port("Copy"), vec![])];
+    let table = Table::compile(&studio, &project, &[keystation(24), synth()]);
+    let mut out = Vec::new();
+    let from = End::Port(addr(24, 0));
+    table.deliver(&mut BTreeMap::new(), &from, on(64), &mut out);
+    let to_synth = Msg::NoteOn {
+        channel: 1,
+        key: 64,
+        velocity: 100,
+    };
+    assert_eq!(
+        out,
+        [
+            (End::Port(addr(28, 0)), to_synth),
+            (End::Virtual("Copy".into()), on(64)),
+        ]
+    );
+}
+
+#[test]
+fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
+    let up = vec![route(0, virtual_port("Keys"), port("Synth"), vec![])];
+    let ports = [synth()];
+    let table = Table::compile(&[], &up, &ports);
+    let (mut held, mut out) = (BTreeMap::new(), Vec::new());
+    let keys = End::Virtual("Keys".into());
+    table.deliver(&mut held, &keys, on(48), &mut out);
+
+    let mut transposed = up.clone();
+    transposed[0].rules = vec![Rule {
+        when: Match::default(),
+        then: vec![Action::Transpose { semitones: 7 }],
+    }];
+    let next = Table::compile(&[], &transposed, &ports);
+    out.clear();
+    table.retire(&next, &mut held, &mut out);
+    assert!(out.is_empty(), "the same ends keep their notes");
+    // Its note-off still ends the note as it was played.
+    next.deliver(&mut held, &keys, off(48), &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), off(48))]);
+
+    next.deliver(&mut held, &keys, on(50), &mut out);
+    let mut stopped = transposed.clone();
+    stopped[0].enabled = false;
+    let last = Table::compile(&[], &stopped, &ports);
+    out.clear();
+    next.retire(&last, &mut held, &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), off(57))]);
+    assert!(held.is_empty());
+}
+
+#[test]
+fn rtpmidid_ports_are_network_sessions() {
+    let session = PortInfo::new("rtpmidid", "studio-mac", addr(130, 1), true, true);
+    assert!(session.network);
+    assert_eq!(session.name, "rtpmidid:studio-mac");
+    assert!(!keystation(24).network);
+}
+
+#[test]
+fn the_studio_file_round_trips_renumbered_and_refuses_bad_routes() {
+    use crate::midi::studio::{self, Studio};
+    let dir = std::env::temp_dir().join(format!("km-studio-test-{}", std::process::id()));
+    let file = dir.join("studio.json");
+    assert_eq!(studio::load(&file), Ok(Studio::default()), "no file yet");
+
+    let routes = vec![
+        route(7, port("Keystation"), virtual_port("Lower"), vec![]),
+        route(7, virtual_port("Upper"), port("Synth"), vec![]),
+    ];
+    let saved = Studio { routes }.checked().unwrap();
+    let ids: Vec<u32> = saved.routes.iter().map(|r| r.id.0).collect();
+    assert_eq!(ids, [0, 1]);
+    studio::save(&file, &saved).unwrap();
+    assert_eq!(studio::load(&file), Ok(saved));
+    assert!(!file.with_extension("json.partial").exists());
+
+    std::fs::write(
+        &file,
+        r#"{"routes": [{"id": 0, "from": {"kind": "port", "name": "A"},
+        "to": {"kind": "port", "name": "A"}, "rules": [], "enabled": true}]}"#,
+    )
+    .unwrap();
+    let why = studio::load(&file).unwrap_err();
+    assert!(
+        why.contains("studio route 0") && why.contains("to itself"),
+        "{why}"
+    );
+    std::fs::write(&file, "not json").unwrap();
+    assert!(studio::load(&file).unwrap_err().contains("is not a studio"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
