@@ -314,3 +314,82 @@ async fn a_bounce_writes_the_master_and_stems_with_the_live_sound() {
     }
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meters_show_every_strip_and_the_engine_line() {
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let addr = serve(handle.clone(), EngineApi::default()).await;
+    let (status, body) = call(addr, "GET", "/api/meters", "").await;
+    assert_eq!(
+        (status, &body["error"]),
+        (503, &Value::from("no audio device plays"))
+    );
+
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    let (plans, _plan_ports) = crate::engine::plan_rings();
+    let config = Config {
+        helper,
+        sample_rate: 48_000,
+        cpu: None,
+    };
+    let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry.clone(), plans);
+    let tx = Transaction {
+        author: Author::User,
+        label: "test".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some(SINE.into()),
+            },
+        ],
+    };
+    handle
+        .submit(tx)
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while supervisor.levels().len() < 2 {
+        assert!(Instant::now() < until, "{:?}", supervisor.levels());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let engine = EngineApi {
+        registry,
+        supervisor: Some(supervisor),
+        stats: Some(Default::default()),
+        ..EngineApi::default()
+    };
+    let addr = serve(handle, engine).await;
+    for (method, path) in [("GET", "/api/meters"), ("POST", "/api/meters/reset")] {
+        let (status, body) = call(addr, method, path, "").await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let strips: Vec<&Value> = body["strips"].as_array().unwrap().iter().collect();
+        assert_eq!(strips[0]["strip"], json!({ "kind": "track", "track": 0 }));
+        assert_eq!(strips[1]["strip"], json!({ "kind": "master" }));
+        assert_eq!(strips[0]["level"], json!([0.0, 0.0]));
+        assert_eq!(strips[1]["held"], json!([0.0, 0.0]));
+        let line = &body["engine"];
+        for field in [
+            "load",
+            "peak",
+            "blocks",
+            "late_blocks",
+            "limiter_db",
+            "realtime",
+        ] {
+            assert!(!line[field].is_null(), "{path}: no {field} in {line}");
+        }
+        assert!(
+            line["helpers_without_realtime"].as_u64().unwrap() <= 1,
+            "{line}"
+        );
+    }
+}

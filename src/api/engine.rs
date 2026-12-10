@@ -14,9 +14,10 @@ use serde_json::json;
 use crate::conductor::Handle;
 use crate::engine::bounce::{self, Bouncer, Order, Studio};
 use crate::engine::device::{self, AudioInfo};
+use crate::engine::meter::{EngineLine, EngineStats};
 use crate::engine::registry::{self, Registry};
-use crate::engine::supervisor::{ListenPoint, SlotKey, StripInfo, Supervisor};
-use crate::model::{BusId, InsertId, TrackId};
+use crate::engine::supervisor::{ListenPoint, SlotKey, SlotState, StripInfo, Supervisor};
+use crate::model::{BusId, InsertId, StripRef, TrackId};
 
 /// What the engine routes reach.  The default has no plugins and no sound.
 #[derive(Clone, Default)]
@@ -31,6 +32,8 @@ pub struct EngineApi {
     pub bouncer: Bouncer,
     /// Saving and opening projects by name; `None` in tests without them.
     pub projects: Option<crate::projects::Handle>,
+    /// The callback's load and errors, while a device plays.
+    pub stats: Option<std::sync::Arc<EngineStats>>,
 }
 
 impl EngineApi {
@@ -275,6 +278,60 @@ async fn get_bounce(Extension(engine): Extension<EngineApi>) -> Response {
     Json(engine.bouncer.status()).into_response()
 }
 
+#[derive(Serialize)]
+struct LevelRow {
+    strip: StripRef,
+    level: [f32; 2],
+    held: [f32; 2],
+}
+
+#[derive(Serialize)]
+struct EngineRow {
+    #[serde(flatten)]
+    line: EngineLine,
+    /// Plugins that run without real-time priority.
+    helpers_without_realtime: usize,
+}
+
+/// Every strip's level and the master's, and the engine line.
+fn meters(engine: &EngineApi) -> Response {
+    let (Some(supervisor), Some(stats)) = (&engine.supervisor, &engine.stats) else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, "no audio device plays");
+    };
+    let strips: Vec<LevelRow> = supervisor
+        .levels()
+        .into_iter()
+        .map(|l| LevelRow {
+            strip: match l.point {
+                ListenPoint::Track(track) => StripRef::Track { track },
+                ListenPoint::Bus(bus) => StripRef::Bus { bus },
+                ListenPoint::Master => StripRef::Master,
+            },
+            level: l.level,
+            held: l.held,
+        })
+        .collect();
+    let status = supervisor.status();
+    let running = status.iter().filter(|s| s.state == SlotState::Running);
+    let engine = EngineRow {
+        line: stats.line(),
+        helpers_without_realtime: running.filter(|s| !s.realtime).count(),
+    };
+    Json(json!({ "strips": strips, "engine": engine })).into_response()
+}
+
+async fn get_meters(Extension(engine): Extension<EngineApi>) -> Response {
+    meters(&engine)
+}
+
+/// Forget the strips' highest samples; answers with the meters.
+async fn post_meters_reset(Extension(engine): Extension<EngineApi>) -> Response {
+    if let Some(supervisor) = &engine.supervisor {
+        supervisor.reset_levels();
+    }
+    meters(&engine)
+}
+
 /// The engine routes, for the guarded router.
 pub fn routes(engine: EngineApi) -> Router<Handle> {
     Router::new()
@@ -286,5 +343,7 @@ pub fn routes(engine: EngineApi) -> Router<Handle> {
         .route("/api/engine/params", get(get_params))
         .route("/api/audio/devices", get(get_devices))
         .route("/api/bounce", get(get_bounce).post(post_bounce))
+        .route("/api/meters", get(get_meters))
+        .route("/api/meters/reset", post(post_meters_reset))
         .layer(Extension(engine))
 }
