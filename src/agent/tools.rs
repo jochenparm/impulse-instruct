@@ -184,7 +184,7 @@ fn sound_tools() -> [ToolDef; 2] {
             "load_sound",
             "Put a sound of the library on a track: the track gets the sound's plugin and its \
              whole sound, once this turn is over. What the instrument sounded like before is \
-             replaced. To keep it, use save_sound in a previous turn and wait for confirmation.",
+             replaced. To keep it, use save_sound in one turn and load the replacement in a later turn.",
             json!({ "track": track, "sound": text("A sound's id from find_sounds.") }),
             &["track", "sound"],
         ),
@@ -209,7 +209,7 @@ fn sound(
         _ => false,
     }) {
         return Err(format!(
-            "save_sound and load_sound on {track} need separate turns. Wait for the first sound operation to finish."
+            "save_sound and load_sound on {track} need separate turns. Request the second operation in a later turn."
         ));
     }
     if saving {
