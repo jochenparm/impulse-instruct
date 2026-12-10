@@ -33,8 +33,12 @@ fi
 
 echo "→ Building (${BUILD_MODE})…"
 # The app and its plugin helper are built together; the app looks for
-# km-host next to its own binary.
-cargo build $CARGO_BUILD_FLAG --bin kapellmeister --bin km-host 2>&1
+# km-host next to its own binary.  LV2 hosting needs the system's lilv.
+HELPER_FEATURES=()
+if pkg-config --exists lilv-0 2>/dev/null; then
+  HELPER_FEATURES=(--features km-host/lv2)
+fi
+cargo build $CARGO_BUILD_FLAG -p kapellmeister -p km-host "${HELPER_FEATURES[@]}" 2>&1
 
 echo "→ Starting Kapellmeister…"
 exec "./target/${BUILD_MODE}/kapellmeister" --log "${LOG_LEVEL}" "${EXTRA_ARGS[@]}"
