@@ -2,6 +2,7 @@
 //! start of the chain. An empty cell carries the previous launch forward.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::render::TrackPlay;
 use crate::model::{Project, SongTransport, TrackId};
@@ -48,6 +49,7 @@ impl SongPlay {
                             notes: c.notes.clone(),
                             launch: length,
                             duration: None,
+                            automation: Arc::new(c.automation.clone()),
                         });
                     }
                 }
@@ -84,6 +86,7 @@ impl SongPlay {
                         launch: u64::from(p.start),
                         duration: Some(p.len),
                         notes: clip.notes.clone(),
+                        automation: Arc::new(clip.automation.clone()),
                     });
                 }
             }

@@ -24,7 +24,7 @@ pub const LOOKAHEAD: Duration = Duration::from_millis(20);
 const EVENTS: usize = 1024;
 
 /// A note event and the moment it should sound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timed {
     pub due: Instant,
     pub track: TrackId,

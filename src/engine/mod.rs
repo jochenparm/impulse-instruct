@@ -317,6 +317,7 @@ impl Engine {
                 let (kind, key, value) = match e.kind {
                     EventKind::NoteOn { pitch, vel } => (EV_NOTE_ON, pitch, f64::from(vel) / 127.0),
                     EventKind::NoteOff { pitch } => (EV_NOTE_OFF, pitch, 0.0),
+                    EventKind::Param { .. } => continue,
                 };
                 if self.scratch.len() < self.scratch.capacity() {
                     self.scratch.push(Event {
