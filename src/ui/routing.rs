@@ -23,6 +23,7 @@ use crate::ui::{theme, widgets};
 enum Spot {
     Port(Addr),
     Virtual(String),
+    Track(crate::model::TrackId),
     /// A port a route names that is not there now.
     Missing(String),
 }
@@ -37,9 +38,13 @@ struct Line {
 
 /// The line a route's end lands on: the port it resolves to (whichever
 /// way it is named), our virtual port, or the missing name.
-fn spot(status: &RouterStatus, end: &Endpoint, sending: bool) -> Spot {
+fn spot(status: &RouterStatus, project: &Project, end: &Endpoint, sending: bool) -> Spot {
     match end {
         Endpoint::Virtual { name } => Spot::Virtual(name.clone()),
+        Endpoint::Track { track } if !sending && project.track(*track).is_some() => {
+            Spot::Track(*track)
+        }
+        Endpoint::Track { .. } => Spot::Missing(end.label()),
         Endpoint::Port { name } => {
             let usable = status
                 .ports
@@ -143,10 +148,18 @@ impl Routing {
         rows.extend(virtual_lines());
         let mut columns = port_lines(&status, false);
         columns.extend(virtual_lines());
+        columns.extend(project.tracks.iter().map(|t| Line {
+            spot: Spot::Track(t.id),
+            end: Endpoint::Track { track: t.id },
+            label: format!("{} (track)", t.name),
+        }));
         // Where each route sits: (from, to).
         let spots: Vec<(Spot, Spot)> = routes
             .iter()
-            .map(|r| (spot(&status, &r.from, true), spot(&status, &r.to, false)))
+            .map(|r| {
+                let from = spot(&status, project, &r.from, true);
+                (from, spot(&status, project, &r.to, false))
+            })
             .collect();
         for (r, (from, to)) in routes.iter().zip(&spots) {
             for (lines, at, end) in [(&mut rows, from, &r.from), (&mut columns, to, &r.to)] {
@@ -154,7 +167,7 @@ impl Routing {
                     lines.push(Line {
                         spot: at.clone(),
                         end: end.clone(),
-                        label: format!("{} (missing)", end.name()),
+                        label: format!("{} (missing)", end.label()),
                     });
                 }
             }
@@ -197,7 +210,7 @@ impl Routing {
             let missing = |l: &Line| matches!(l.spot, Spot::Missing(_));
             for c in columns {
                 let color = if missing(c) { theme::ASH } else { theme::FOG };
-                let short: String = c.end.name().chars().take(14).collect();
+                let short: String = c.label.chars().take(14).collect();
                 ui.label(RichText::new(short).small().color(color))
                     .on_hover_text(&c.label);
             }
@@ -283,14 +296,14 @@ impl Routing {
             Some(s) if s.live => "running".to_string(),
             Some(s) if !s.enabled => "off".to_string(),
             Some(s) => {
-                let names: Vec<&str> = s.missing.iter().map(Endpoint::name).collect();
+                let names: Vec<String> = s.missing.iter().map(Endpoint::label).collect();
                 format!("waiting for {}", names.join(" and "))
             }
             None => "starting".to_string(),
         };
         ui.horizontal(|ui| {
             widgets::led(ui, state.is_some_and(|s| s.live));
-            ui.label(format!("{} → {}", route.from.name(), route.to.name()));
+            ui.label(format!("{} → {}", route.from.label(), route.to.label()));
             ui.label(RichText::new(how).small().color(theme::SMOKE));
             let switch = if route.enabled { "Off" } else { "On" };
             if ui.small_button(switch).clicked() {
