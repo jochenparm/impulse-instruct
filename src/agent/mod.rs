@@ -274,6 +274,8 @@ pub struct Outcome {
     pub effects: Vec<Effect>,
     /// Its transaction landed, or it ended well with nothing to change.
     pub applied: bool,
+    /// The project it was for ([`conductor::View::epoch`]).
+    pub epoch: u64,
 }
 
 /// Run one turn and send what it staged to the conductor.
@@ -334,6 +336,7 @@ pub fn take_turn(
         listen: &listen,
         insert_params: &insert_params,
         sounds: &library,
+        projects: outside.projects.as_ref(),
     };
     let stage_on = |session: Session| match job.scope {
         Scope::Producer => Stage::new(session, author.clone()),
@@ -348,6 +351,9 @@ pub fn take_turn(
     };
     if job.say && job.scope == Scope::Producer {
         tools.push(tools::say_tool());
+    }
+    if job.scope == Scope::Producer && outside.projects.is_some() {
+        tools.extend(tools::project_tools());
     }
     let stage = stage_on(base);
     let mut opening = opening;
@@ -403,6 +409,7 @@ pub fn take_turn(
             lines,
             effects: Vec::new(),
             applied: false,
+            epoch,
         };
     }
     if turn.cmds.is_empty() && !has_device {
@@ -410,6 +417,7 @@ pub fn take_turn(
             lines,
             effects: turn.effects,
             applied: ended_well,
+            epoch,
         };
     }
     // Other turns may have landed since this one was prepared, and ids with
@@ -443,7 +451,10 @@ pub fn take_turn(
                 | Effect::LoadSound { track, .. }
                 | Effect::Say { track, .. } => &mut track.0,
                 Effect::Device(control) => &mut control.change.track.0,
-                Effect::Dismiss { .. } => continue,
+                Effect::Dismiss { .. }
+                | Effect::SaveProject { .. }
+                | Effect::OpenProject { .. }
+                | Effect::NewProject => continue,
             };
             if let Some(&new) = ids.get(&u64::from(*id)) {
                 *id = new as u32;
@@ -504,6 +515,7 @@ pub fn take_turn(
         lines,
         effects: if applied { effects } else { Vec::new() },
         applied,
+        epoch,
     }
 }
 
@@ -550,6 +562,41 @@ pub fn prompt_turn(
         memory.recent.pop_front();
     }
     outcome
+}
+
+/// Carry out a turn's project tools in order; the first that fails ends
+/// them, and once another project is open nothing more is done.
+pub(crate) fn project_files(projects: &crate::projects::Handle, files: Vec<Effect>) -> Vec<Line> {
+    let author = Author::Agent(PRODUCER.into());
+    let mut lines = Vec::new();
+    for effect in files {
+        let (what, done) = match effect {
+            Effect::SaveProject { name: Some(name) } => (
+                format!("save the project as \"{name}\""),
+                projects.save_as(&name, false).map(|_| ()),
+            ),
+            Effect::SaveProject { name: None } => {
+                ("save the project".into(), projects.save().map(|_| ()))
+            }
+            Effect::OpenProject { name } => (
+                format!("open \"{name}\""),
+                projects.open(&name, false, author.clone()).map(|_| ()),
+            ),
+            Effect::NewProject => (
+                "start a new project".into(),
+                projects.new_project(false, author.clone()).map(|_| ()),
+            ),
+            _ => continue,
+        };
+        match done {
+            Ok(()) => lines.push(note(format!("Did {what}."))),
+            Err(why) => {
+                lines.push(note(format!("Could not {what}: {why}.")));
+                break;
+            }
+        }
+    }
+    lines
 }
 
 fn check_instrument(
@@ -605,8 +652,8 @@ enum Finished {
     PresetsUnavailable(String, Option<Line>),
     /// Work beside the turns that only has something to say.
     Note(Vec<Line>),
-    /// What the user said, in words.
-    Heard(Result<String, String>),
+    /// What the user said, in words, while the project of the epoch was open.
+    Heard(u64, Result<String, String>),
     Sound(TrackId, Line),
 }
 
@@ -648,7 +695,9 @@ pub fn spawn_with(
         cancel: Arc::default(),
     };
     let (done, finished) = unbounded();
+    let epoch = conductor.view().epoch();
     let mut leader = Leader {
+        epoch,
         conductor,
         registry,
         models,
@@ -679,6 +728,8 @@ pub fn spawn_with(
 }
 
 struct Leader {
+    /// The project whose band this is ([`conductor::View::epoch`]).
+    epoch: u64,
     conductor: conductor::Handle,
     registry: Registry,
     models: Models,
@@ -730,11 +781,34 @@ impl Leader {
                 },
                 recv(ticks) -> _ => {}
             }
+            self.follow_epoch();
             self.next_prompt();
             self.play();
             self.learn();
             self.publish();
         }
+    }
+
+    /// Another project was opened: the jam, the sound jobs waiting, the
+    /// Producer's conversation and what was learned of the tracks were the
+    /// one before's.  Prompts the user typed stay.
+    fn follow_epoch(&mut self) {
+        let view = self.conductor.view();
+        if view.epoch() == self.epoch {
+            return;
+        }
+        self.epoch = view.epoch();
+        if self.jam.take().is_some() {
+            self.say(vec![note("The jam stopped: another project is open.")]);
+        }
+        // A job under way finds the project changed and leaves it alone.
+        self.sound_jobs.values_mut().for_each(VecDeque::clear);
+        if self.memory.is_some() {
+            self.memory = Some(Memory::default());
+        }
+        self.seen.clear();
+        self.tried_banks.clear();
+        self.moved_rev = view.session.project.rev;
     }
 
     fn update(&self, change: impl FnOnce(&mut Status)) {
@@ -908,9 +982,9 @@ impl Leader {
         if seconds < voice::SHORTEST_CLIP {
             return;
         }
-        let hear = self.outside.hear.clone();
+        let (hear, epoch) = (self.outside.hear.clone(), self.epoch);
         self.update(|s| s.hearing = true);
-        self.start(move || Finished::Heard(hear(&clip)));
+        self.start(move || Finished::Heard(epoch, hear(&clip)));
     }
 
     /// What the user changed since `agent` began its last jam turn, for the
@@ -1207,10 +1281,18 @@ impl Leader {
         }
     }
 
-    /// Apply the effects of a completed turn.
-    fn band_changes(&mut self, effects: &[Effect]) {
+    /// Apply the effects of a completed turn, which was for the project of
+    /// `epoch`: none for a project that is no longer open.
+    fn band_changes(&mut self, effects: &[Effect], epoch: u64) {
+        if self.conductor.view().epoch() != epoch {
+            return;
+        }
+        let mut files = Vec::new();
         for effect in effects {
             match effect {
+                Effect::SaveProject { .. } | Effect::OpenProject { .. } | Effect::NewProject => {
+                    files.push(effect.clone());
+                }
                 Effect::Dismiss { name } => {
                     let view = self.conductor.view();
                     if let Some(release) = jam::release(&view.session.project, name) {
@@ -1226,6 +1308,12 @@ impl Leader {
                         // What the turn changed reaches the plugin a moment after it lands.
                         std::thread::sleep(SETTLE);
                         let name = sound.name.clone();
+                        if conductor.view().epoch() != epoch {
+                            return note(format!(
+                                "Did not keep \"{name}\": {}.",
+                                conductor::REPLACED
+                            ));
+                        }
                         let kept =
                             check_instrument(&conductor, track, &sound.plugin).and_then(|()| {
                                 sounds::keep(&outside, &registry, conductor.clock().0, track, sound)
@@ -1241,15 +1329,20 @@ impl Leader {
                     let Some(voice) = self.voice.clone() else {
                         continue;
                     };
-                    let outside = self.outside.clone();
+                    let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
                     let (track, text) = (*track, text.clone());
                     self.say(vec![Line {
                         who: Who::Producer,
                         text: format!("(aloud) {text}"),
                     }]);
                     self.start(move || {
-                        let said = (outside.synth)(&text, &voice)
-                            .and_then(|speech| (outside.speak)(track, speech));
+                        let said =
+                            (outside.synth)(&text, &voice).and_then(|speech| {
+                                match conductor.view().epoch() == epoch {
+                                    true => (outside.speak)(track, speech),
+                                    false => Err(conductor::REPLACED.into()),
+                                }
+                            });
                         Finished::Note(match said {
                             Ok(()) => Vec::new(),
                             Err(why) => vec![note(format!("Could not say it: {why}."))],
@@ -1261,7 +1354,10 @@ impl Leader {
                     let (track, plugin, id) = (*track, plugin.clone(), id.clone());
                     self.sound_job(track, move || {
                         let loaded = wait_for_instrument(&conductor, track, &plugin, PLUGIN_START)
-                            .and_then(|()| sounds::put_for(&outside, track, &id, Some(&plugin)));
+                            .and_then(|()| match conductor.view().epoch() == epoch {
+                                true => sounds::put_for(&outside, track, &id, Some(&plugin)),
+                                false => Err(conductor::REPLACED.into()),
+                            });
                         note(match loaded {
                             Ok(()) => format!("Loaded the sound {id} on {track}."),
                             Err(why) => format!("Could not load the sound {id} on {track}: {why}."),
@@ -1277,6 +1373,11 @@ impl Leader {
                     }
                 }
             }
+        }
+        if let (false, Some(projects)) = (files.is_empty(), &self.outside.projects) {
+            // In order, and only while the project they were asked for is open.
+            let projects = projects.in_epoch(epoch);
+            self.start(move || Finished::Note(project_files(&projects, files)));
         }
     }
 
@@ -1296,13 +1397,17 @@ impl Leader {
     fn finish(&mut self, turn: Finished) {
         match turn {
             Finished::Prompt(outcome, memory) => {
-                self.memory = Some(memory);
-                self.band_changes(&outcome.effects);
+                // A conversation about the project before is not kept.
+                self.memory = Some(match outcome.epoch == self.epoch {
+                    true => memory,
+                    false => Memory::default(),
+                });
+                self.band_changes(&outcome.effects, outcome.epoch);
                 self.update(|s| s.busy = false);
                 self.say(outcome.lines);
             }
             Finished::Plan(outcome) => {
-                self.band_changes(&outcome.effects);
+                self.band_changes(&outcome.effects, outcome.epoch);
                 let plan = outcome.effects.iter().find_map(|e| match e {
                     Effect::Plan { scene, briefs } => Some((*scene, briefs.clone())),
                     _ => None,
@@ -1325,7 +1430,7 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Compose(player, outcome) => {
-                self.band_changes(&outcome.effects);
+                self.band_changes(&outcome.effects, outcome.epoch);
                 let view = self.conductor.view();
                 let scene = self.jam.as_ref().and_then(|jam| jam.next_scene);
                 if scene.is_some_and(|s| jam::composed(&view.session.project, s, &player)) {
@@ -1338,7 +1443,7 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Touch(player, outcome) => {
-                self.band_changes(&outcome.effects);
+                self.band_changes(&outcome.effects, outcome.epoch);
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
             }
@@ -1349,9 +1454,12 @@ impl Leader {
                 }
             }
             Finished::Note(lines) => self.say(lines),
-            Finished::Heard(words) => {
+            Finished::Heard(epoch, words) => {
                 self.update(|s| s.hearing = false);
                 match words {
+                    Ok(_) if epoch != self.epoch => self.say(vec![note(
+                        "What you said was for the project before; say it again.",
+                    )]),
                     Ok(words) if words.is_empty() => self.say(vec![note("Heard no words.")]),
                     Ok(words) => self.prompts.push_back(words + voice::SPOKEN),
                     Err(why) => self.say(vec![note(format!("Could not hear you: {why}."))]),
