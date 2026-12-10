@@ -73,7 +73,11 @@ impl Follower {
         }
         let (playing, next) = handle.clock();
         if supported.is_some() && playing {
-            handle.external_play_from(ClockSource::Link, seek_tick(next, error, quantum));
+            handle.external_transport_in(
+                view.epoch(),
+                ClockSource::Link,
+                Some(seek_tick(next, error, quantum)),
+            );
         }
         None
     }

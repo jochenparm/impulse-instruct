@@ -35,6 +35,13 @@ pub struct Follower {
 }
 
 impl Follower {
+    /// Open stops the transport, but the selected MIDI clock still supplies tempo.
+    pub fn project_opened(&mut self) {
+        self.next = 0;
+        self.running = false;
+        self.start_pending = false;
+    }
+
     pub fn receive(&mut self, at: Instant, msg: Msg, anchor: Option<Anchor>) -> Change {
         let mut change = Change::default();
         match msg {
