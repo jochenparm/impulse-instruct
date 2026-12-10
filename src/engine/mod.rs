@@ -1,35 +1,37 @@
 //! The audio engine: the sound card's callback.
 //!
-//! Each callback renders the block's note events, hands them to each
-//! track's plugin chain in its helper process through shared memory (one
-//! chain after another, all against one deadline), mixes their outputs
-//! through the safety limiter and writes the device buffer.  It locks nothing,
+//! Each callback renders the block's note and automation events and runs
+//! every plugin chain in its helpers through shared memory, one chain after
+//! another against one deadline: each track's instrument and inserts, then
+//! each bus's inserts on what the tracks sent it, then the master's
+//! inserts.  Faders, pans and sends apply between them, and delay lines
+//! keep every path as late as the latest, so nothing smears.  The master
+//! goes through the safety limiter to the device.  It locks nothing,
 //! allocates nothing and frees nothing: snapshots and mix plans arrive
 //! through rings and leave through others.  A chain that misses the
 //! deadline plays silence and is not restarted until it is idle again; the
 //! supervisor kills a helper that stays late.
 
 pub mod device;
+pub mod mix;
 pub mod params;
 pub mod registry;
 pub mod supervisor;
+
+pub use mix::{BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, Stage, Strip};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use km_ipc::handover::{
-    chain_idle, finish_cycle, now_ns, start_cycle, write_events, write_transport,
-};
-use km_ipc::shm::{
-    Chain, EV_NOTE_OFF, EV_NOTE_ON, Event, MAX_EVENTS, MAX_FRAMES, TRANSPORT_PLAYING, Transport,
-};
+use km_ipc::handover::now_ns;
+use km_ipc::shm::{Event, MAX_EVENTS, MAX_FRAMES, TRANSPORT_PLAYING, Transport};
 use rtrb::{Consumer, Producer};
 
 use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{ClockMsg, ClockPorts, Shared};
-use crate::model::{PPQ, TrackId, bar_ticks};
+use crate::model::{PPQ, bar_ticks};
 use crate::sequencer::render::{EventKind, Events, PlaybackSnapshot, RenderState, render_block};
 
 /// Share of a block's period the engine waits for the chains.
@@ -53,24 +55,6 @@ impl StripStatus {
             self.late_since.store(now_ns().max(1), Ordering::Relaxed);
         }
     }
-}
-
-/// One track's plugin chain.
-pub struct Strip {
-    pub track: TrackId,
-    pub chain: Arc<Chain>,
-    /// Plugins in the chain; its output is stereo buffer `stages % 2`.
-    pub stages: usize,
-    /// Left and right linear gains into the master.
-    pub gains: [f32; 2],
-    pub parameters: Arc<params::Parameters>,
-    pub status: Arc<StripStatus>,
-}
-
-/// The chains the engine mixes; replaced whole by the supervisor.
-#[derive(Default)]
-pub struct MixPlan {
-    pub strips: Vec<Strip>,
 }
 
 /// The engine's ends of the supervisor's rings.
@@ -109,8 +93,12 @@ pub struct Engine {
     next: Option<Box<PlaybackSnapshot>>,
     state: RenderState,
     events: Events,
-    /// One strip's events in the helpers' format.
+    /// One stage's events in the helpers' format.
     scratch: Vec<Event>,
+    /// A strip after its fader, and its delay line's two outputs.
+    post: [Vec<f32>; 2],
+    near: [Vec<f32>; 2],
+    far: [Vec<f32>; 2],
     master: [Vec<f32>; 2],
     limiter: StereoLimiter,
     /// Share of a block's period the chains get.
@@ -138,6 +126,9 @@ impl Engine {
             state: RenderState::default(),
             events: Events::with_capacity(EVENTS),
             scratch: Vec::with_capacity(MAX_EVENTS),
+            post: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+            near: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+            far: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             master: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             limiter: StereoLimiter::new(SAFETY, sample_rate as f32),
             deadline: DEADLINE,
@@ -195,7 +186,8 @@ impl Engine {
             let Ok(plan) = self.plans.plans.pop() else {
                 break;
             };
-            let old = std::mem::replace(&mut self.plan, plan);
+            let mut old = std::mem::replace(&mut self.plan, plan);
+            self.plan.adopt(&mut old);
             let _ = self.plans.retire.push(old);
         }
     }
@@ -264,12 +256,16 @@ impl Engine {
                 .song_finished
                 .store(true, Ordering::Release);
         }
+        // MIDI leaves as late as the plugins' sound does.
+        let heard = heard + Duration::from_secs_f64(self.plan.latency as f64 / sr);
         for e in self.events.as_slice() {
-            let _ = self.midi.push(Timed {
-                due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
-                track: e.track,
-                kind: e.kind,
-            });
+            if !matches!(e.kind, EventKind::Param { .. }) {
+                let _ = self.midi.push(Timed {
+                    due: heard + Duration::from_secs_f64(f64::from(e.frame) / sr),
+                    track: e.track,
+                    kind: e.kind,
+                });
+            }
         }
 
         let bar = f64::from(bar_ticks(tempo.num, tempo.den));
@@ -289,69 +285,119 @@ impl Engine {
             sig_num: u16::from(tempo.num),
             sig_den: u16::from(tempo.den),
         };
-
+        self.cycle = self.cycle.wrapping_add(1).max(1);
         // The chains run one after another on this thread's core (see
         // docs/p0-probe-results.md), against one deadline for all.
-        let deadline = block_start + Duration::from_secs_f64(frames as f64 / sr * self.deadline);
-        self.cycle = self.cycle.wrapping_add(1).max(1);
-        let cycle = self.cycle;
+        let cycle = mix::Cycle {
+            number: self.cycle,
+            transport,
+            deadline: block_start + Duration::from_secs_f64(frames as f64 / sr * self.deadline),
+            frames,
+            events: self.events.as_slice(),
+        };
+
+        let MixPlan {
+            strips,
+            buses,
+            master,
+            ..
+        } = &mut *self.plan;
+        let (post, near, far) = (&mut self.post, &mut self.near, &mut self.far);
         let [left, right] = &mut self.master;
-        for strip in &self.plan.strips {
-            let last = strip.status.started.load(Ordering::Relaxed);
-            if !chain_idle(&strip.chain, last) {
-                // Still busy with an earlier block: it stays silent.
-                strip.status.late();
-                continue;
-            }
-            if Instant::now() >= deadline {
-                // Out of time because of other chains: skipped, not late.
-                break;
-            }
-            self.scratch.clear();
-            for e in self
-                .events
-                .as_slice()
-                .iter()
-                .filter(|e| e.track == strip.track)
-            {
-                let (kind, key, value) = match e.kind {
-                    EventKind::NoteOn { pitch, vel } => (EV_NOTE_ON, pitch, f64::from(vel) / 127.0),
-                    EventKind::NoteOff { pitch } => (EV_NOTE_OFF, pitch, 0.0),
-                    EventKind::Param { .. } => continue,
-                };
-                if self.scratch.len() < self.scratch.capacity() {
-                    self.scratch.push(Event {
-                        offset: e.frame,
-                        kind,
-                        key,
-                        value,
-                        ..Event::default()
-                    });
+        for bus in buses.iter_mut() {
+            bus.input[0][..frames].fill(0.0);
+            bus.input[1][..frames].fill(0.0);
+        }
+        for strip in strips.iter_mut() {
+            let out = strip
+                .chain
+                .run(Some(strip.track), None, &cycle, &mut self.scratch);
+            for c in 0..2 {
+                match out {
+                    // SAFETY: the chain just finished and is idle.
+                    Some(index) => {
+                        let output = unsafe { strip.chain.output(index) };
+                        for (p, o) in post[c][..frames].iter_mut().zip(&output[c][..frames]) {
+                            *p = o * strip.gains[c];
+                        }
+                    }
+                    None => post[c][..frames].fill(0.0),
                 }
             }
-            strip.parameters.drain(&mut self.scratch);
-            // SAFETY: the chain is idle (checked above), so the app owns its
-            // transport and event buffers.
-            unsafe {
-                write_transport(&strip.chain, transport);
-                write_events(&strip.chain, 0, &self.scratch);
+            let [near_l, near_r] = near;
+            let [far_l, far_r] = far;
+            strip.delay.run(
+                [&post[0][..frames], &post[1][..frames]],
+                [&mut near_l[..frames], &mut near_r[..frames]],
+                [&mut far_l[..frames], &mut far_r[..frames]],
+            );
+            for &(at, level) in &strip.sends {
+                if let Some(bus) = buses.get_mut(at) {
+                    for (input, near) in bus.input.iter_mut().zip(near.iter()) {
+                        for (b, n) in input[..frames].iter_mut().zip(&near[..frames]) {
+                            *b += n * level;
+                        }
+                    }
+                }
             }
-            strip.status.started.store(cycle, Ordering::Relaxed);
-            start_cycle(&strip.chain, cycle, 0);
-            if !finish_cycle(&strip.chain, cycle, Duration::ZERO, Some(deadline)) {
-                strip.status.late();
-                continue;
+            for (m, f) in left[..frames].iter_mut().zip(&far[0][..frames]) {
+                *m += f;
             }
-            strip.status.late_since.store(0, Ordering::Relaxed);
-            // SAFETY: the chain finished this cycle and is idle, so the app
-            // owns its buffers.
-            let output = unsafe { &*strip.chain.buffer_ptr(strip.stages % 2) };
-            for (mix, out) in left[..frames].iter_mut().zip(&output[0][..frames]) {
-                *mix += out * strip.gains[0];
+            for (m, f) in right[..frames].iter_mut().zip(&far[1][..frames]) {
+                *m += f;
             }
-            for (mix, out) in right[..frames].iter_mut().zip(&output[1][..frames]) {
-                *mix += out * strip.gains[1];
+        }
+        for bus in buses.iter_mut() {
+            let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
+            let ran = bus.chain.as_ref().map(|chain| {
+                (
+                    chain,
+                    chain.run(None, Some(input), &cycle, &mut self.scratch),
+                )
+            });
+            for c in 0..2 {
+                let source: &[f32] = match ran {
+                    // SAFETY: the chain just finished and is idle.
+                    Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
+                    Some((_, None)) => &[],
+                    None => input[c],
+                };
+                post[c][..frames].fill(0.0);
+                for (p, s) in post[c][..frames].iter_mut().zip(source) {
+                    *p = s * bus.gains[c];
+                }
             }
+            let [near_l, near_r] = near;
+            let [far_l, far_r] = far;
+            bus.delay.run(
+                [&post[0][..frames], &post[1][..frames]],
+                [&mut near_l[..frames], &mut near_r[..frames]],
+                [&mut far_l[..frames], &mut far_r[..frames]],
+            );
+            for (m, n) in left[..frames].iter_mut().zip(&near[0][..frames]) {
+                *m += n;
+            }
+            for (m, n) in right[..frames].iter_mut().zip(&near[1][..frames]) {
+                *m += n;
+            }
+        }
+        if let Some(chain) = &master.chain {
+            let input = [&left[..frames], &right[..frames]];
+            match chain.run(None, Some(input), &cycle, &mut self.scratch) {
+                Some(index) => {
+                    // SAFETY: the chain just finished and is idle.
+                    let output = unsafe { chain.output(index) };
+                    left[..frames].copy_from_slice(&output[0][..frames]);
+                    right[..frames].copy_from_slice(&output[1][..frames]);
+                }
+                None => {
+                    left[..frames].fill(0.0);
+                    right[..frames].fill(0.0);
+                }
+            }
+        }
+        for sample in left[..frames].iter_mut().chain(&mut right[..frames]) {
+            *sample *= master.gain;
         }
 
         if switched.is_some()
