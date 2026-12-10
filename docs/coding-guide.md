@@ -70,6 +70,12 @@ Everything the callback needs arrives prepared through lock-free rings
 (`rtrb`): compiled plans and snapshots go in, retired ones come back out to be
 freed elsewhere. Buffers are sized once, before audio starts.
 
+The engine's callback (`src/engine/mod.rs`) has two deliberate exceptions.
+It waits for each plugin chain on a futex, against one deadline per block
+(0.85 of the period); a chain that misses it plays silence. And its first
+call, once, takes the engine out of a mutex, pins the thread and asks for
+real-time priority (`engine::device`).
+
 The same rules hold for the helper's audio thread (`crates/km-host`): the
 plugin's `process` gets a block from shared memory and must not block.
 
