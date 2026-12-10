@@ -1,0 +1,529 @@
+// ─── tests/engine_tests.rs ───────────────────────────────────────────────────
+// The plugin engine against real helper processes hosting the in-repository
+// test plugin, whose note is a cosine from phase 0 on the note-on's frame.
+// The engine is driven block by block, as the sound card would.  These
+// tests need the helper binary: `cargo build -p km-host`.  Without it they
+// are skipped with a note, except in CI, where they fail.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use km_ipc::shm::Chain;
+use km_ipc::wire::{Format, PluginDesc};
+
+use crate::command::{At, Author, Command, NoteSpec, Session, Transaction};
+use crate::conductor::{self, Handle};
+use crate::engine::device::{parse_cpu_list, pick_cpu};
+use crate::engine::registry::{self, Blocked, Cache, Entry, Found, Registry, Scanned};
+use crate::engine::supervisor::{self, Config, Running, SlotState, StripInfo, Supervisor};
+use crate::engine::{Engine, StripStatus, plan_rings};
+use crate::model::TrackId;
+
+const SINE: &str = "clap:kapellmeister.test.sine";
+const RATE: u32 = 48_000;
+/// The safety limiter's delay at 48 kHz (0.5 ms).
+const LIMITER_DELAY: usize = 24;
+/// Samples per tick at 120 BPM and 48 kHz.
+const SAMPLES_PER_TICK: usize = 25;
+const TRACK: TrackId = TrackId(0);
+
+/// The helper and the test plugin as cargo built them, or `None` when the
+/// helper is missing.
+fn fixtures() -> Option<(PathBuf, PathBuf)> {
+    let helper = crate::paths::km_host();
+    if !helper.exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{} is missing; CI builds it before the tests",
+            helper.display()
+        );
+        eprintln!(
+            "skipped: {} is missing; run `cargo build -p km-host`",
+            helper.display()
+        );
+        return None;
+    }
+    let exe = std::env::current_exe().expect("test executable path");
+    let plugin = exe.with_file_name("libkm_test_plugin.so");
+    assert!(plugin.exists(), "{} is missing", plugin.display());
+    Some((helper, plugin))
+}
+
+fn sine_entry(path: PathBuf) -> Entry {
+    Entry {
+        key: SINE.into(),
+        format: Format::Clap,
+        path,
+        desc: PluginDesc {
+            id: "kapellmeister.test.sine".into(),
+            name: "KM Test Sine".into(),
+            is_instrument: true,
+            ..PluginDesc::default()
+        },
+    }
+}
+
+/// The test plugin's state: gain, then octave, as little-endian `f64`s.
+fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
+    [gain.to_le_bytes(), octave.to_le_bytes()].concat()
+}
+
+/// A conductor, a supervisor and an engine, with the test plugin on
+/// track 0 playing `notes` in a one-bar loop.
+struct Rig {
+    handle: Handle,
+    engine: Engine,
+    supervisor: Supervisor,
+    frames: usize,
+    _midi: rtrb::Consumer<crate::clock::Timed>,
+}
+
+impl Rig {
+    fn start(frames: usize, deadline: f64, notes: Vec<NoteSpec>) -> Option<Rig> {
+        let (helper, plugin) = fixtures()?;
+        let registry = Registry::with(vec![sine_entry(plugin)]);
+        let known: conductor::Known = {
+            let registry = registry.clone();
+            Box::new(move |key: &str| registry.get(key).is_some())
+        };
+        let (handle, ports, _) = conductor::spawn(Session::default(), known);
+        let (plans, plan_ports) = plan_rings();
+        let (midi, midi_rx) = rtrb::RingBuffer::new(4096);
+        let engine = Engine::new(
+            f64::from(RATE),
+            ports,
+            handle.shared().clone(),
+            plan_ports,
+            midi,
+        )
+        .with_deadline(deadline);
+        let config = Config {
+            helper,
+            sample_rate: RATE,
+            cpu: None,
+        };
+        let (supervisor, _) = supervisor::spawn(config, handle.clone(), registry, plans);
+        let mut rig = Rig {
+            handle,
+            engine,
+            supervisor,
+            frames,
+            _midi: midi_rx,
+        };
+        rig.submit(vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TRACK,
+                plugin: Some(SINE.into()),
+            },
+            Command::AddClip {
+                track: TRACK,
+                name: None,
+                bars: Some(1),
+                notes: Some(notes),
+                launch: Some(true),
+            },
+        ]);
+        rig.wait_for("the instrument to run", |s| {
+            s.first().is_some_and(|i| i.state == SlotState::Running)
+        });
+        // One block more, so the engine holds the plan with the chain.
+        rig.run(1);
+        Some(rig)
+    }
+
+    fn submit(&self, cmds: Vec<Command>) {
+        let tx = Transaction {
+            author: Author::User,
+            label: "test".into(),
+            at: At::Now,
+            cmds,
+        };
+        let done = self.handle.submit(tx).recv_timeout(Duration::from_secs(5));
+        done.expect("the conductor answers")
+            .expect("the commands apply");
+    }
+
+    /// Run `blocks` blocks and return the left channel.
+    fn run(&mut self, blocks: usize) -> Vec<f32> {
+        let mut out = vec![0.0; self.frames * 2];
+        let mut left = Vec::with_capacity(blocks * self.frames);
+        for _ in 0..blocks {
+            self.engine.process(&mut out, 2, Duration::ZERO);
+            left.extend(out.as_chunks::<2>().0.iter().map(|[l, _]| *l));
+        }
+        left
+    }
+
+    /// Start playing; returns the left channel from the song's first frame.
+    fn play(&mut self, blocks: usize) -> Vec<f32> {
+        self.submit(vec![Command::Play]);
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            // The block that took the Play message starts the song.
+            let first = self.run(1);
+            if self.handle.clock().0 {
+                let mut left = first;
+                left.extend(self.run(blocks - 1));
+                return left;
+            }
+            assert!(Instant::now() < until, "the engine never started playing");
+        }
+    }
+
+    /// Keep the engine running until the supervisor's status satisfies
+    /// `ok`.
+    fn wait_for(&mut self, what: &str, ok: impl Fn(&[StripInfo]) -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !ok(&self.supervisor.status()) {
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for {what}: {:?}",
+                self.supervisor.status()
+            );
+            self.run(1);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn strip(&self) -> StripInfo {
+        self.supervisor.status()[0].clone()
+    }
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+fn signal(pid: u32, signal: rustix::process::Signal) {
+    let pid = rustix::process::Pid::from_raw(pid as i32).expect("a helper pid");
+    rustix::process::kill_process(pid, signal).expect("the helper takes the signal");
+}
+
+/// An A4 a sixteenth into the bar, at full velocity.
+fn a4_on_the_second_sixteenth() -> Vec<NoteSpec> {
+    vec![NoteSpec {
+        start: 240,
+        len: 960,
+        pitch: 69,
+        vel: Some(127),
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }]
+}
+
+/// A4 held through the whole bar, so the loop retriggers it every bar.
+fn a4_all_bar() -> Vec<NoteSpec> {
+    vec![NoteSpec {
+        start: 0,
+        len: 3_840,
+        pitch: 69,
+        vel: Some(127),
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }]
+}
+
+#[test]
+fn a_note_starts_on_its_exact_frame_at_64_128_and_256_frames() {
+    for frames in [64, 128, 256] {
+        let Some(mut rig) = Rig::start(frames, 50.0, a4_on_the_second_sixteenth()) else {
+            return;
+        };
+        let blocks = (240 * SAMPLES_PER_TICK + 4_000).div_ceil(frames);
+        let left = rig.play(blocks);
+        let first = left
+            .iter()
+            .position(|s| *s != 0.0)
+            .expect("the note sounds");
+        let expected = 240 * SAMPLES_PER_TICK + LIMITER_DELAY;
+        assert_eq!(first, expected, "{frames} frames");
+        // Gain 0.5 at full velocity, 440 Hz from phase 0.
+        for (n, sample) in left[first..first + 400].iter().enumerate() {
+            let want = 0.5 * (std::f64::consts::TAU * 440.0 * n as f64 / f64::from(RATE)).cos();
+            assert!(
+                (f64::from(*sample) - want).abs() < 1e-4,
+                "{frames} frames, sample {n}: {sample} against {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_state_survives_a_crash_and_a_reload() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let state = sine_state(0.25, 0.0);
+    rig.supervisor.set_state(TRACK, state.clone()).unwrap();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), state);
+    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    let before = rig.play(bar / 128 + 1);
+    assert!(
+        (peak(&before) - 0.25).abs() < 1e-3,
+        "peak {}",
+        peak(&before)
+    );
+
+    signal(rig.strip().pid.unwrap(), rustix::process::Signal::KILL);
+    rig.wait_for("the crash to be seen", |s| s[0].state == SlotState::Crashed);
+    assert_eq!(rig.strip().message.as_deref(), Some("crashed"));
+    rig.run(4);
+    assert_eq!(peak(&rig.run(bar / 128)), 0.0, "a crashed track is silent");
+
+    rig.supervisor.reload(TRACK).unwrap();
+    assert_eq!(rig.strip().state, SlotState::Running);
+    rig.run(4);
+    // The loop's next bar retriggers the note, at the restored gain.
+    let after = rig.run(bar / 128 + 1);
+    assert!((peak(&after) - 0.25).abs() < 1e-3, "peak {}", peak(&after));
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), state);
+}
+
+#[test]
+fn a_stuck_helper_is_stopped_and_its_track_goes_silent() {
+    let Some(mut rig) = Rig::start(128, crate::engine::DEADLINE, a4_all_bar()) else {
+        return;
+    };
+    let bar = 4 * 960 * SAMPLES_PER_TICK;
+    assert!(peak(&rig.play(bar / 128)) > 0.4);
+    let pid = rig.strip().pid.unwrap();
+    signal(pid, rustix::process::Signal::STOP);
+    let stopped = Instant::now();
+    rig.wait_for("the stuck helper to be stopped", |s| {
+        s[0].state == SlotState::Crashed
+    });
+    assert!(stopped.elapsed() >= supervisor::STUCK);
+    assert_eq!(
+        rig.strip().message.as_deref(),
+        Some("stopped responding and was stopped")
+    );
+    rig.run(4);
+    assert_eq!(peak(&rig.run(bar / 128)), 0.0);
+    // The process is gone, not just stopped.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+}
+
+#[test]
+fn removing_and_restoring_an_instrument_keeps_its_sound() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let state = sine_state(0.75, -1.0);
+    rig.supervisor.set_state(TRACK, state.clone()).unwrap();
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: None,
+    }]);
+    rig.wait_for("the instrument to go", |s| s.is_empty());
+    let undone = rig.handle.undo().recv_timeout(Duration::from_secs(2));
+    assert!(matches!(undone, Ok(Some(_))), "{undone:?}");
+    rig.wait_for("the instrument to return", |s| {
+        s.first().is_some_and(|i| i.state == SlotState::Running)
+    });
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), state);
+}
+
+#[test]
+fn the_conductor_refuses_plugins_the_registry_lacks() {
+    let (handle, _ports, _) = conductor::spawn(Session::default(), Box::new(|key| key == SINE));
+    let tx = |plugin: &str| Transaction {
+        author: Author::User,
+        label: "test".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TRACK,
+                plugin: Some(plugin.into()),
+            },
+        ],
+    };
+    let wait = Duration::from_secs(2);
+    let refused = handle
+        .submit(tx("clap:not.here"))
+        .recv_timeout(wait)
+        .unwrap();
+    assert!(
+        matches!(&refused, Err(crate::command::Refusal::Invalid(m)) if m.contains("clap:not.here")),
+        "{refused:?}"
+    );
+    assert!(
+        handle.view().session.project.tracks.is_empty(),
+        "nothing applied"
+    );
+    handle.submit(tx(SINE)).recv_timeout(wait).unwrap().unwrap();
+}
+
+#[test]
+fn the_mix_plan_follows_the_project_track_order() {
+    let mut project = crate::model::Project::default();
+    for (id, name) in [(2, "Bass"), (0, "Lead")] {
+        project
+            .tracks
+            .push(std::sync::Arc::new(crate::model::Track {
+                id: TrackId(id),
+                name: name.into(),
+                role: crate::model::Role::default(),
+                owner: None,
+                instrument: None,
+                midi_out: None,
+                clips: Vec::new(),
+            }));
+    }
+    let running = |id: u32| Running {
+        track: TrackId(id),
+        chain: std::sync::Arc::new(Chain::create().unwrap().0),
+        stages: 1,
+        status: std::sync::Arc::new(StripStatus::default()),
+    };
+    // Track 7 left the project; its chain is not mixed.
+    let plan = supervisor::mix_plan(&project, &[running(0), running(7), running(2)]);
+    let order: Vec<TrackId> = plan.iter().map(|s| s.track).collect();
+    assert_eq!(order, [TrackId(2), TrackId(0)]);
+    assert!(plan.iter().all(|s| s.gain == 1.0 && s.stages == 1));
+}
+
+fn found(path: &str, mtime: u64) -> Found {
+    Found {
+        format: Format::Clap,
+        path: path.into(),
+        mtime,
+    }
+}
+
+#[test]
+fn a_scan_covers_only_new_and_changed_files_and_blocks_until_a_change() {
+    let desc = PluginDesc {
+        id: "a".into(),
+        name: "A".into(),
+        ..PluginDesc::default()
+    };
+    let cache = Cache {
+        files: vec![
+            Scanned {
+                file: found("/p/a.clap", 1),
+                plugins: vec![desc.clone()],
+            },
+            Scanned {
+                file: found("/p/b.clap", 1),
+                plugins: vec![],
+            },
+        ],
+        blocked: vec![
+            Blocked {
+                file: found("/p/bad.clap", 1),
+                reason: "crashed".into(),
+            },
+            Blocked {
+                file: found("/p/fixed.clap", 1),
+                reason: "crashed".into(),
+            },
+        ],
+    };
+    // b.clap changed, c.clap is new, fixed.clap changed, gone.clap vanished.
+    let now = [
+        found("/p/a.clap", 1),
+        found("/p/b.clap", 2),
+        found("/p/bad.clap", 1),
+        found("/p/c.clap", 5),
+        found("/p/fixed.clap", 3),
+    ];
+    let (keep, scan) = registry::plan(&cache, &now);
+    assert_eq!(keep.files.len(), 1);
+    assert_eq!(keep.files[0].file, found("/p/a.clap", 1));
+    assert_eq!(keep.blocked.len(), 1);
+    assert_eq!(keep.blocked[0].file, found("/p/bad.clap", 1));
+    assert_eq!(
+        scan,
+        [
+            found("/p/b.clap", 2),
+            found("/p/c.clap", 5),
+            found("/p/fixed.clap", 3)
+        ]
+    );
+}
+
+#[test]
+fn registry_entries_are_keyed_by_format_and_id_and_sorted_by_name() {
+    let plugin = |id: &str, name: &str| PluginDesc {
+        id: id.into(),
+        name: name.into(),
+        ..PluginDesc::default()
+    };
+    let cache = Cache {
+        files: vec![
+            Scanned {
+                file: found("/p/two.clap", 1),
+                plugins: vec![plugin("z.synth", "Zeta"), plugin("a.synth", "Alpha")],
+            },
+            Scanned {
+                file: Found {
+                    format: Format::Vst3,
+                    path: "/p/a.vst3".into(),
+                    mtime: 1,
+                },
+                plugins: vec![plugin("0123ABCD", "Alpha")],
+            },
+            // The same CLAP id found twice: listed once.
+            Scanned {
+                file: found("/q/two.clap", 1),
+                plugins: vec![plugin("z.synth", "Zeta")],
+            },
+        ],
+        blocked: Vec::new(),
+    };
+    let keys: Vec<String> = registry::entries(&cache)
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    assert_eq!(keys, ["clap:a.synth", "vst3:0123ABCD", "clap:z.synth"]);
+}
+
+#[test]
+fn plugins_are_looked_for_in_the_home_system_and_listed_folders() {
+    let dirs = registry::search_dirs(std::path::Path::new("/home/u"), |var| {
+        (var == "LV2_PATH").then(|| "/opt/lv2::/more/lv2".to_string())
+    });
+    let lv2: Vec<&std::path::Path> = dirs
+        .iter()
+        .filter(|(f, _)| *f == Format::Lv2)
+        .map(|(_, p)| p.as_path())
+        .collect();
+    assert_eq!(
+        lv2,
+        [
+            "/home/u/.lv2",
+            "/usr/lib/lv2",
+            "/usr/local/lib/lv2",
+            "/opt/lv2",
+            "/more/lv2"
+        ]
+        .map(std::path::Path::new)
+    );
+    assert!(dirs.contains(&(Format::Clap, "/home/u/.clap".into())));
+    assert!(dirs.contains(&(Format::Vst3, "/usr/lib/vst3".into())));
+}
+
+#[test]
+fn the_audio_core_is_a_performance_core_past_the_first_two() {
+    assert_eq!(parse_cpu_list("0-3,8,10-11\n"), [0, 1, 2, 3, 8, 10, 11]);
+    assert_eq!(parse_cpu_list(""), Vec::<usize>::new());
+    let all: Vec<usize> = (0..28).collect();
+    let performance: Vec<usize> = (0..16).collect();
+    assert_eq!(pick_cpu(&all, Some(&performance)), Some(2));
+    assert_eq!(pick_cpu(&all, None), Some(2));
+    // Only efficiency cores allowed: one of them.
+    assert_eq!(pick_cpu(&[20, 21], Some(&performance)), Some(20));
+    assert_eq!(pick_cpu(&[0, 1], None), Some(0));
+    assert_eq!(pick_cpu(&[], None), None);
+}

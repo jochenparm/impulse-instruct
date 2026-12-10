@@ -60,7 +60,7 @@ fn listen() -> (Seq, Addr, Addr) {
 #[ignore = "needs the ALSA sequencer and its Midi Through port"]
 fn midi_loopback_notes_keep_time_within_a_millisecond() {
     let (seq, through, me) = listen();
-    let (handle, ports, _) = crate::conductor::spawn(Session::default());
+    let (handle, ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     crate::clock::spawn(ports, handle.shared().clone(), to_midi);
     crate::midi::io::spawn(from_clock, handle.clone());

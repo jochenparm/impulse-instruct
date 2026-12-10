@@ -1,0 +1,304 @@
+//! The plugins this machine has: found in the usual folders, described by
+//! `km-host scan` (one process per file, so a crashing plugin takes down
+//! only its scan), cached between runs, and blocked when a scan fails until
+//! the file changes.
+//!
+//! A plugin is named by its key, `<format>:<id>`; commands refer to plugins
+//! only by keys the registry holds.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use km_ipc::wire::{Format, PluginDesc};
+use serde::{Deserialize, Serialize};
+
+/// How long one file's scan may take.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const CACHE_FILE: &str = "plugins.json";
+
+/// One plugin the registry knows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub key: String,
+    pub format: Format,
+    pub path: PathBuf,
+    pub desc: PluginDesc,
+}
+
+/// The shared list of plugins; replaced whole when a scan finishes.
+#[derive(Clone, Default)]
+pub struct Registry {
+    list: Arc<RwLock<Arc<Vec<Entry>>>>,
+}
+
+impl Registry {
+    pub fn with(entries: Vec<Entry>) -> Registry {
+        let registry = Registry::default();
+        registry.set(entries);
+        registry
+    }
+
+    pub fn list(&self) -> Arc<Vec<Entry>> {
+        self.list.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn get(&self, key: &str) -> Option<Entry> {
+        self.list().iter().find(|e| e.key == key).cloned()
+    }
+
+    pub fn set(&self, entries: Vec<Entry>) {
+        *self.list.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(entries);
+    }
+}
+
+pub fn format_name(format: Format) -> &'static str {
+    match format {
+        Format::Clap => "clap",
+        Format::Vst3 => "vst3",
+        Format::Lv2 => "lv2",
+    }
+}
+
+/// The key of plugin `id` in `format`.
+pub fn key(format: Format, id: &str) -> String {
+    format!("{}:{id}", format_name(format))
+}
+
+/// The folders plugins of each format are looked for in: the user's own,
+/// then the system's, then any listed in `CLAP_PATH` / `VST3_PATH` /
+/// `LV2_PATH`.
+pub fn search_dirs(home: &Path, env: impl Fn(&str) -> Option<String>) -> Vec<(Format, PathBuf)> {
+    let mut dirs = Vec::new();
+    for (format, name, var) in [
+        (Format::Clap, "clap", "CLAP_PATH"),
+        (Format::Vst3, "vst3", "VST3_PATH"),
+        (Format::Lv2, "lv2", "LV2_PATH"),
+    ] {
+        dirs.push((format, home.join(format!(".{name}"))));
+        for root in ["/usr/lib", "/usr/local/lib"] {
+            dirs.push((format, Path::new(root).join(name)));
+        }
+        for extra in env(var).iter().flat_map(|v| v.split(':')) {
+            if !extra.is_empty() {
+                dirs.push((format, PathBuf::from(extra)));
+            }
+        }
+    }
+    dirs.dedup();
+    dirs
+}
+
+/// A plugin file or bundle found on disk and its modification time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub format: Format,
+    pub path: PathBuf,
+    /// Seconds since the epoch.
+    pub mtime: u64,
+}
+
+/// The plugin files and bundles directly inside `dirs`.
+pub fn find(dirs: &[(Format, PathBuf)]) -> Vec<Found> {
+    let mut found = Vec::new();
+    for (format, dir) in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(format_name(*format)) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            found.push(Found {
+                format: *format,
+                path,
+                mtime,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// What the last scans found, kept in the data folder.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cache {
+    pub files: Vec<Scanned>,
+    pub blocked: Vec<Blocked>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scanned {
+    pub file: Found,
+    pub plugins: Vec<PluginDesc>,
+}
+
+/// A file whose scan crashed, hung or failed: skipped until it changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Blocked {
+    pub file: Found,
+    pub reason: String,
+}
+
+/// Split `found` into what the cache already knows (still unchanged) and
+/// what needs a scan.  Blocked files stay blocked until they change.
+pub fn plan(cache: &Cache, found: &[Found]) -> (Cache, Vec<Found>) {
+    let mut keep = Cache::default();
+    let mut scan = Vec::new();
+    for file in found {
+        if let Some(known) = cache.files.iter().find(|s| s.file == *file) {
+            keep.files.push(known.clone());
+        } else if let Some(blocked) = cache.blocked.iter().find(|b| b.file == *file) {
+            keep.blocked.push(blocked.clone());
+        } else {
+            scan.push(file.clone());
+        }
+    }
+    (keep, scan)
+}
+
+/// Every plugin of the scanned files, as registry entries.
+pub fn entries(cache: &Cache) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = cache
+        .files
+        .iter()
+        .flat_map(|s| {
+            s.plugins.iter().map(|desc| Entry {
+                key: key(s.file.format, &desc.id),
+                format: s.file.format,
+                path: s.file.path.clone(),
+                desc: desc.clone(),
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.desc.name.cmp(&b.desc.name).then(a.key.cmp(&b.key)));
+    entries.dedup_by(|a, b| a.key == b.key);
+    entries
+}
+
+/// Describe the plugins in one file with `helper scan`, killing it after
+/// `timeout`.  Its output is read while it runs: a plugin that logs a lot
+/// must not fill the pipe and stall.
+pub fn scan_file(
+    helper: &Path,
+    file: &Found,
+    timeout: Duration,
+) -> Result<Vec<PluginDesc>, String> {
+    use std::io::Read;
+    let mut child = Command::new(helper)
+        .arg("scan")
+        .arg(format_name(file.format))
+        .arg(&file.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", helper.display()))?;
+    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.as_mut().map(|s| s.read_to_end(&mut bytes));
+        bytes
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.as_mut().map(|s| s.read_to_string(&mut text));
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if started.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("the scan took longer than {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let (stdout, stderr) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    let status = status?;
+    if !status.success() {
+        let why = stderr.lines().last().unwrap_or("").trim();
+        return Err(format!("the scan failed ({status}): {why}"));
+    }
+    serde_json::from_slice(&stdout).map_err(|e| format!("unreadable scan result: {e}"))
+}
+
+/// The formats `helper` was built with (LV2 is a cargo feature).
+pub fn helper_formats(helper: &Path) -> Result<Vec<Format>, String> {
+    let out = Command::new(helper)
+        .arg("formats")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot start {}: {e}", helper.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} formats failed ({})",
+            helper.display(),
+            out.status
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("unreadable formats: {e}"))
+}
+
+/// The cached registry in `data_dir`, without scanning anything.
+pub fn cached(data_dir: &Path) -> Vec<Entry> {
+    entries(&read_cache(data_dir))
+}
+
+fn read_cache(data_dir: &Path) -> Cache {
+    std::fs::read(data_dir.join(CACHE_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Scan what changed since the cache in `data_dir` was written, keep the
+/// rest, write the cache back, and return the registry entries.  Formats
+/// the helper was not built with are left out, not blocked.
+pub fn refresh(helper: &Path, data_dir: &Path) -> Result<Vec<Entry>, String> {
+    let formats = helper_formats(helper)?;
+    let path = data_dir.join(CACHE_FILE);
+    let cache = read_cache(data_dir);
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut found = find(&search_dirs(&home, |var| std::env::var(var).ok()));
+    found.retain(|f| formats.contains(&f.format));
+    let (mut cache, to_scan) = plan(&cache, &found);
+    for file in to_scan {
+        match scan_file(helper, &file, SCAN_TIMEOUT) {
+            Ok(plugins) => {
+                log::info!(
+                    "plugins: {} has {} plugin(s)",
+                    file.path.display(),
+                    plugins.len()
+                );
+                cache.files.push(Scanned { file, plugins });
+            }
+            Err(reason) => {
+                log::warn!("plugins: blocked {}: {reason}", file.path.display());
+                cache.blocked.push(Blocked { file, reason });
+            }
+        }
+    }
+    if std::fs::create_dir_all(data_dir).is_ok()
+        && let Ok(json) = serde_json::to_vec_pretty(&cache)
+        && let Err(e) = std::fs::write(&path, json)
+    {
+        log::warn!("plugins: cannot write {}: {e}", path.display());
+    }
+    Ok(entries(&cache))
+}

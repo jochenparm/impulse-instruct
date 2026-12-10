@@ -22,7 +22,7 @@ fn tx(author: Author, at: At, cmds: Vec<Command>) -> Transaction {
 
 /// A conductor with track 0 and its playing one-bar clip 1.
 fn started() -> (Handle, ClockPorts) {
-    let (handle, ports, _) = spawn(Session::default());
+    let (handle, ports, _) = spawn(Session::default(), Box::new(|_| true));
     let setup = tx(
         Author::User,
         At::Now,

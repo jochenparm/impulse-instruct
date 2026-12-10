@@ -4,14 +4,20 @@
 // Usage: kapellmeister [OPTIONS]  (see `--help`)
 //
 // Threads:
-//   main       eframe: the window
-//   conductor  owns the session; applies every author's transactions
-//   clock      renders note events ahead of real time
-//   midi-out   schedules them on the ALSA sequencer
-//   http       tokio runtime for the HTTP API (off with --no-api)
+//   main         eframe: the window
+//   conductor    owns the session; applies every author's transactions
+//   audio        the sound card's callback: renders note events and runs
+//                the tracks' plugin chains (`engine`)
+//   clock        renders note events instead when no audio device plays
+//   supervisor   one plugin helper process per track instrument
+//   plugin-scan  updates the plugin registry at start
+//   midi-out     schedules note events on the ALSA sequencer
+//   http         tokio runtime for the HTTP API (off with --no-api)
 
 use kapellmeister::command::Session;
-use kapellmeister::{api, banner, clock, conductor, console, midi, ui};
+use kapellmeister::engine::registry::{self, Registry};
+use kapellmeister::engine::{self, device, supervisor};
+use kapellmeister::{api, banner, clock, conductor, console, midi, paths, ui};
 
 /// Default HTTP API port.  Override with `--port <N>`.
 const DEFAULT_API_PORT: u16 = 8765;
@@ -22,6 +28,9 @@ struct Args {
     /// `None` = loopback.
     api_host: Option<String>,
     log_level: log::LevelFilter,
+    no_audio: bool,
+    audio_device: Option<String>,
+    frames: Option<u32>,
 }
 
 const USAGE: &str = "\
@@ -36,7 +45,15 @@ OPTIONS:
                       A non-loopback address requires KAPELLMEISTER_API_TOKEN
                       (environment or .env)
   --log <level>       error, warn, info, debug or trace (default: info)
-  -h, --help          Print this help";
+  --audio-device <name>
+                      Output device (default: the system's; GET
+                      /api/audio/devices lists them)
+  --frames <N>        Frames per audio callback: 64, 128 or 256 (default: 128)
+  --no-audio          No sound and no plugins, MIDI out only
+  -h, --help          Print this help
+
+Audio settings can also live in ~/.kapellmeister/settings.json
+(audio_device, frames, audio_cpu); options override them.";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
@@ -44,6 +61,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         port: DEFAULT_API_PORT,
         api_host: None,
         log_level: log::LevelFilter::Info,
+        no_audio: false,
+        audio_device: None,
+        frames: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -58,6 +78,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--log" => {
                 let v = value("--log")?;
                 parsed.log_level = v.parse().map_err(|_| format!("bad log level {v}"))?;
+            }
+            "--no-audio" => parsed.no_audio = true,
+            "--audio-device" => parsed.audio_device = Some(value("--audio-device")?.clone()),
+            "--frames" => {
+                let v = value("--frames")?;
+                let frames: u32 = v.parse().map_err(|_| format!("bad frame count {v}"))?;
+                if !(16..=2048).contains(&frames) {
+                    return Err(format!("--frames {frames} is outside 16..=2048"));
+                }
+                parsed.frames = Some(frames);
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -150,14 +180,91 @@ fn run(args: Args) -> anyhow::Result<()> {
     banner::print_banner();
     log::info!("Kapellmeister {}", env!("CARGO_PKG_VERSION"));
 
-    let (handle, clock_ports, _conductor) = conductor::spawn(Session::default());
+    // Plugins: what the last scan found at once, then a scan of what
+    // changed since in the background.
+    let data_dir = paths::data_dir();
+    let helper = paths::km_host();
+    let registry = Registry::with(registry::cached(&data_dir));
+    {
+        let (registry, helper, data_dir) = (registry.clone(), helper.clone(), data_dir.clone());
+        std::thread::Builder::new()
+            .name("plugin-scan".into())
+            .spawn(move || match registry::refresh(&helper, &data_dir) {
+                Ok(entries) => {
+                    log::info!("plugins: {} available", entries.len());
+                    registry.set(entries);
+                }
+                Err(e) => log::warn!("plugins: no scan: {e}"),
+            })
+            .expect("failed to spawn the plugin scan thread");
+    }
+    let known: conductor::Known = {
+        let registry = registry.clone();
+        Box::new(move |key: &str| registry.get(key).is_some())
+    };
+
+    let (handle, clock_ports, _conductor) = conductor::spawn(Session::default(), known);
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
-    clock::spawn(clock_ports, handle.shared().clone(), to_midi);
     midi::io::spawn(from_clock, handle.clone());
+    let mut engine_api = api::EngineApi {
+        registry: registry.clone(),
+        helper: helper.clone(),
+        data_dir: data_dir.clone(),
+        ..Default::default()
+    };
+    let settings = device::load_settings(&data_dir);
+    let prepared = if args.no_audio {
+        Err("--no-audio".to_string())
+    } else {
+        let name = args.audio_device.clone().or(settings.audio_device.clone());
+        device::prepare(name.as_deref(), args.frames.unwrap_or(settings.frames))
+    };
+    let _audio = match prepared {
+        Err(why) => {
+            log::warn!("audio: {why}; running without sound (MIDI out only)");
+            clock::spawn(clock_ports, handle.shared().clone(), to_midi);
+            None
+        }
+        Ok(prepared) => {
+            let cpu = settings.audio_cpu.or_else(device::default_cpu);
+            let sample_rate = prepared.sample_rate();
+            let (plans, plan_ports) = engine::plan_rings();
+            let engine = engine::Engine::new(
+                f64::from(sample_rate),
+                clock_ports,
+                handle.shared().clone(),
+                plan_ports,
+                to_midi,
+            );
+            let config = supervisor::Config {
+                helper: helper.clone(),
+                sample_rate,
+                cpu,
+            };
+            let (supervisor, _) =
+                supervisor::spawn(config, handle.clone(), registry.clone(), plans);
+            match device::start(prepared, engine, cpu) {
+                Ok(output) => {
+                    engine_api.supervisor = Some(supervisor);
+                    engine_api.audio = Some(output.info.clone());
+                    Some(output)
+                }
+                Err((why, engine)) => {
+                    log::error!("audio: {why}; running without sound (MIDI out only)");
+                    if let Some(engine) = engine {
+                        let (clock_ports, to_midi) = engine.into_clock();
+                        clock::spawn(clock_ports, handle.shared().clone(), to_midi);
+                    }
+                    None
+                }
+            }
+        }
+    };
 
     let api_addr = api_guard.map(|guard| {
         let port = args.port;
         let handle = handle.clone();
+        let engine_api = engine_api.clone();
         std::thread::Builder::new()
             .name("http".into())
             .spawn(move || {
@@ -167,7 +274,8 @@ fn run(args: Args) -> anyhow::Result<()> {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(async move {
-                    if let Err(e) = api::run_server(api_host, port, guard, handle).await {
+                    if let Err(e) = api::run_server(api_host, port, guard, handle, engine_api).await
+                    {
                         log::error!("HTTP server error: {e}");
                     }
                 });

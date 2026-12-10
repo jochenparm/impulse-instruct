@@ -70,8 +70,10 @@ jobs:
       - name: Tests
         # Tests marked #[ignore] need an API key (billed), a display or real
         # plugins; they never run here.  Helper-process tests use the
-        # in-repository test plugin and need neither sound nor a display.
+        # in-repository test plugin and need neither sound nor a display;
+        # the app's engine tests need the helper binary built first.
         run: |
+          cargo build -p km-host
           cargo test --workspace
           cargo test -p km-host --features lv2
 

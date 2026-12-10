@@ -58,6 +58,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetRole { track, role } => {
             format!("set the role of {} to {role:?}", track_name(*track))
         }
+        Command::SetInstrument { track, plugin } => match plugin {
+            Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
+            None => format!("removed the instrument of {}", track_name(*track)),
+        },
         Command::SetMidiOut { track, port, .. } => match port {
             Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),
             None => format!("stopped the MIDI output of {}", track_name(*track)),
@@ -174,7 +178,7 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             }
         };
         out += &format!(
-            "{} \"{}\" ({:?}){}{}{}\n",
+            "{} \"{}\" ({:?}){}{}{}{}\n",
             track.id,
             track.name,
             track.role,
@@ -183,6 +187,11 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
                 .owner
                 .as_ref()
                 .map(|o| format!(", written by {o}"))
+                .unwrap_or_default(),
+            track
+                .instrument
+                .as_ref()
+                .map(|i| format!(", plays {}", i.plugin))
                 .unwrap_or_default(),
             track
                 .midi_out

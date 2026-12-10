@@ -10,6 +10,7 @@ mod command_tests;
 mod conditional_trigger_tests;
 mod conductor_tests;
 mod digest_tests;
+mod engine_tests;
 mod history_tests;
 mod json_repair_tests;
 mod limiter_tests;
