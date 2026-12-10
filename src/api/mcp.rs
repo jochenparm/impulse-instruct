@@ -174,6 +174,7 @@ pub(super) fn routes(handle: Handle) -> Router<Handle> {
     // The outer HTTP guard checks the actual bind address, Host, Origin and token for every method.
     let config = StreamableHttpServerConfig::default()
         .disable_allowed_hosts()
+        .with_legacy_session_mode(false)
         .with_json_response(true);
     let svc = StreamableHttpService::new(
         move || Ok(Server(handle.clone())),
