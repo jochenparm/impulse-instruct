@@ -16,7 +16,7 @@ cargo run -- --mock                  # the Producer never calls a provider (a ke
 cargo run -- device-profile "Name" chart.txt   # a hardware profile from MIDI documentation (billed, no window)
 cargo test live_ -- --ignored        # billed live checks, need a key (one Producer turn: a few cents)
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
-cargo test midi_thru -- --ignored       # routes end to end through the ALSA sequencer
+cargo test midi_thru -- --ignored       # routes, live notes, recording, learn, panic through ALSA
 ./scripts/run-tests.sh --coverage    # HTML coverage report
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
 ```
@@ -36,7 +36,7 @@ Linux only.
 | `src/model/mod.rs` | The project: tracks, clips, notes (960 ticks per quarter; probability, ratchet, A:B condition), tempo, locks, the brief (what was decided; every agent reads it); `Performance` = what plays (not saved, not undone). Shared pointers inside, so snapshots are cheap. |
 | `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
 | `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
-| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. |
+| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. `ClockStatus::anchor()`: where the song is in time, published every block by the clock that runs (`Anchor::tick_at`). |
 | `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table; clip automation as `Param` events, one per parameter and frame. |
 | `src/model/mixer.rs`, `src/command/mixer.rs` | Inserts (at most 7 per strip), buses, post-fader sends, the master, clip automation (straight lines between points), and their commands. |
 | `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then every chain in its helpers through shared memory, one after another on the callback's core against one deadline: each track (instrument, inserts, fader, sends), each bus, the master's inserts and gain, then the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
@@ -50,8 +50,11 @@ Linux only.
 | `src/midi/seq.rs`, `src/midi/io.rs` | The MIDI thread and its one ALSA sequencer client. Track notes: queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. Routes: an input port subscribed to the routes' sources, virtual ports, the kernel's announcements of ports coming and going; routed MIDI leaves at once. |
 | `src/model/routing.rs`, `src/command/routing.rs` | Routes: `Endpoint` (port by name, or virtual), `Rule { when: Match, then: Vec<Action> }`, `Msg` and its bytes; `AddRoute`/`RemoveRoute`/`SetRoute` (never by agents). |
 | `src/midi/rules.rs`, `src/midi/router.rs` | Pure: `process` runs a message through rules (`Held` keeps what each note-on became, so its note-off follows); `Table::compile` resolves routes against the ports there are, `deliver` and `retire` (ends the notes of a route that moved or stopped). |
+| `src/midi/monitor.rs` | Taps from the MIDI thread through a ring into a bounded log (`Shared::monitor`); `Filter` is a route's `Match` plus direction and port; pure statistics: counts, `clock_stats` (tempo, jitter), hanging notes; capture as JSON lines. |
+| `src/midi/record.rs` | `Take`: notes routed to the armed track, at `Anchor::tick_at` of their kernel timestamp; `finish` makes the clip (from the bar of the first note). The MIDI thread adds it as "Take N" when the song stops. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
 | `src/ui/mod.rs` | The window (`Shell`) connects transport, tracks, piano roll, step grid, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. Not mounted in the window yet. |
 | `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
@@ -138,6 +141,12 @@ POST /api/undo, /api/redo
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
 GET  /api/midi/studio            the studio's routes; PUT {"routes": [...]} replaces them (checked whole)
+GET  /api/midi/monitor?since=N   records after N; POST {"since", "limit", "filter"} filters
+GET  /api/midi/stats             per port and way: counts, clock tempo and jitter, hanging notes
+POST /api/midi/capture           {"on": bool}
+POST /api/midi/inject            {"to" | "from": endpoint, "messages": [...]}   (MidiRequest::Send / Arrive)
+POST /api/midi/panic
+POST /api/midi/learn             {"track", "target": {"insert", "id"}} binds the next controller; {} stops
 GET  /api/plugins                plugins on this machine: key, name, format, instrument
 POST /api/plugins/rescan
 GET  /api/engine                 audio device; every plugin: slot, strip, state, late, editor, latency
