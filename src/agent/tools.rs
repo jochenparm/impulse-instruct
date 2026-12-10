@@ -19,6 +19,8 @@ use crate::engine::supervisor::{ListenPoint, Listened};
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
 use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
 
+use super::sounds::{self, Sound};
+
 /// Commands an agent is never offered: only the user may lock and unlock.
 const USER_ONLY: [&str; 2] = ["lock", "unlock"];
 /// The commands a player is offered: its own clips and notes, its cell in a
@@ -94,6 +96,89 @@ fn listen(stage: &Stage, world: &World<'_>, args: &Map<String, Value>) -> Result
 
 /// A player's one-call tool for its part of the next section.
 const WRITE_PART: &str = "write_part";
+/// The tools that keep a track's sound in the library and bring one back.
+const SOUND_TOOLS: [&str; 2] = ["save_sound", "load_sound"];
+
+fn sound_tools() -> [ToolDef; 2] {
+    let track = json!({ "type": "integer", "minimum": 0, "description": "Track id." });
+    let text = |what: &str| json!({ "type": "string", "description": what });
+    [
+        read_tool(
+            "save_sound",
+            "Keep the sound of a track's instrument in the library, to be found and loaded again \
+             in any project. It is saved once this turn is over, with this turn's changes; \
+             what the track sounds like is added to the tags while the song plays.",
+            json!({
+                "track": track,
+                "name": text("A short name, e.g. Rubber bass."),
+                "role": text("What it is for: bass, lead, pad, keys, kick, snare, hats, fx ..."),
+                "tags": { "type": "array", "items": { "type": "string" },
+                          "description": "A few words to find it by: character, genre, use." },
+            }),
+            &["track", "name", "role", "tags"],
+        ),
+        read_tool(
+            "load_sound",
+            "Put a sound of the library on a track: the track gets the sound's plugin and its \
+             whole sound, once this turn is over. What the instrument sounded like before is \
+             gone unless it was kept with save_sound.",
+            json!({ "track": track, "sound": text("A sound's id from find_sounds.") }),
+            &["track", "sound"],
+        ),
+    ]
+}
+
+/// Stage what a sound tool asks for: the library itself is touched once
+/// the turn has landed.
+fn sound(
+    stage: &mut Stage,
+    world: &World<'_>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let track = track_arg(args)?;
+    let found = stage.session.project.track(track);
+    let on_track = found.ok_or_else(|| format!("there is no {track}"))?;
+    if name == "save_sound" {
+        let instrument = on_track.instrument.as_ref();
+        let plugin = instrument.ok_or_else(|| format!("{track} has no instrument"))?;
+        let tags = args.get("tags").and_then(Value::as_array);
+        let sound = Sound {
+            name: text_arg(args, "name")?,
+            plugin: plugin.plugin.clone(),
+            role: text_arg(args, "role")?,
+            tags: tags
+                .into_iter()
+                .flatten()
+                .filter_map(|tag| Some(tag.as_str()?.trim().to_string()))
+                .filter(|tag| !tag.is_empty())
+                .collect(),
+        };
+        stage.effects.push(Effect::SaveSound { track, sound });
+        return Ok(json!({ "ok": true, "saved": "once this turn is over" }));
+    }
+    let id = text_arg(args, "sound")?;
+    let known = world.sounds.iter().find(|(known, _)| *known == id);
+    let (_, sound) =
+        known.ok_or_else(|| format!("there is no sound {id}; find_sounds lists them"))?;
+    let plugin = Some(sound.plugin.clone());
+    // Off and on again: the instrument starts without the values set by
+    // hand, which would otherwise be put on top of the loaded sound.
+    let swap = vec![
+        Command::SetInstrument {
+            track,
+            plugin: None,
+        },
+        Command::SetInstrument { track, plugin },
+    ];
+    stage_all(stage, world, swap)?;
+    stage.effects.push(Effect::LoadSound {
+        track,
+        plugin: sound.plugin.clone(),
+        id,
+    });
+    Ok(json!({ "ok": true, "loads": "once this turn is over" }))
+}
 /// How a player's copy of the project marks the tracks it may not write.
 const SOMEONE_ELSE: &str = "someone else";
 /// Most rows a list tool returns; the model narrows its query instead.
@@ -119,6 +204,8 @@ pub struct World<'a> {
     pub listen: &'a dyn Fn(ListenPoint, f32) -> Result<Listened, String>,
     /// The parameters of an insert, if its plugin runs.
     pub insert_params: &'a dyn Fn(InsertId) -> Option<Arc<Parameters>>,
+    /// The sound library, by id.
+    pub sounds: &'a [(String, Sound)],
 }
 
 /// Whose turn a stage belongs to: it decides which tools exist and which
@@ -145,6 +232,17 @@ pub enum Effect {
     Plan {
         scene: SceneId,
         briefs: Vec<(String, String)>,
+    },
+    /// Keep the sound of a track's instrument in the library.
+    SaveSound {
+        track: TrackId,
+        sound: Sound,
+    },
+    /// Put a sound of the library into `plugin` on a track, once it runs.
+    LoadSound {
+        track: TrackId,
+        plugin: String,
+        id: String,
     },
 }
 
@@ -250,6 +348,13 @@ fn read_tools() -> Vec<ToolDef> {
             &["track", "bus", "seconds"],
         ),
         read_tool(
+            "find_sounds",
+            "Sounds kept in the library on this machine: id, name, plugin, role and tags. \
+             load_sound takes the id.",
+            json!({ "query": query }),
+            &["query"],
+        ),
+        read_tool(
             "list_plugins",
             "Plugins installed on this machine. A row's key is what set_instrument takes.",
             json!({ "query": query }),
@@ -287,6 +392,7 @@ fn command_tools(offered: impl Fn(&str) -> bool) -> impl Iterator<Item = ToolDef
 pub fn producer_tools() -> Vec<ToolDef> {
     let text = |what: &str| json!({ "type": "string", "description": what });
     let mut tools = read_tools();
+    tools.extend(sound_tools());
     tools.extend([
         read_tool(
             "hire_player",
@@ -332,6 +438,7 @@ pub fn producer_tools() -> Vec<ToolDef> {
 /// A player's tools: it reads everything and writes its own part.
 pub fn player_tools() -> Vec<ToolDef> {
     let mut tools = read_tools();
+    tools.extend(sound_tools());
     let add_clip = &COMMAND_TOOLS["add_clip"].parameters["properties"];
     tools.push(read_tool(
         WRITE_PART,
@@ -394,6 +501,10 @@ fn read(
             None => Err(format!("there is no {id}")),
         }),
         "listen" => listen(stage, world, args),
+        "find_sounds" => Ok(listing(
+            sounds::rows(world.sounds, world.plugins, query),
+            "sounds",
+        )),
         "list_plugins" => Ok(listing(
             world
                 .plugins
@@ -698,6 +809,7 @@ fn write(
     match stage.scope {
         Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),
         Scope::Player if name == WRITE_PART => return write_part(stage, world, args),
+        _ if SOUND_TOOLS.contains(&name) => return sound(stage, world, name, &args),
         Scope::Player if !PLAYER_COMMANDS.contains(&name) => {
             return Err(format!(
                 "{name} is not a player's tool: you write your own clips, notes and sound"

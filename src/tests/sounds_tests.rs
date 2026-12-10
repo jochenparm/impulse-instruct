@@ -1,0 +1,536 @@
+// ─── tests/sounds_tests.rs ────────────────────────────────────────────────────
+// The sound library: what a sound is tagged with from listening, how sounds
+// are kept and found, and the tools that save one and put one on a track.
+// No network, no engine.
+
+use std::f32::consts::TAU;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use km_ipc::wire::{Format, PluginDesc};
+use serde_json::{Value, json};
+
+use crate::agent::listen::tags;
+use crate::agent::sounds::{Sound, Sounds, keep, put, rows};
+use crate::agent::tools::{
+    Effect, PluginInfo, Stage, World, player_tools, producer_tools, run_tool,
+};
+use crate::agent::{self, Memory, Model, Models, Outside, PRODUCER, prompt_turn};
+use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
+use crate::conductor::spawn;
+use crate::engine::params::Parameters;
+use crate::engine::registry::{Entry, Registry};
+use crate::engine::supervisor::{ListenPoint, Listened};
+use crate::llm::chat::ToolCall;
+use crate::llm::mock::{MockBackend, calls, says};
+use crate::model::{LockTarget, TrackId};
+
+const SYNTH: &str = "clap:test.synth";
+const RATE: u32 = 48_000;
+
+fn heard(seconds: f32, frame: impl Fn(f32) -> [f32; 2]) -> Listened {
+    let frames = (seconds * RATE as f32) as usize;
+    Listened {
+        sample_rate: RATE,
+        frames: (0..frames).map(|i| frame(i as f32 / RATE as f32)).collect(),
+    }
+}
+
+fn sine(hz: f32, level: f32, t: f32) -> f32 {
+    level * (TAU * hz * t).sin()
+}
+
+/// A folder of its own for one test's files.
+fn home(test: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "km-sounds-test-{}-{test}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn sound(name: &str, role: &str, tags: &[&str]) -> Sound {
+    Sound {
+        name: name.into(),
+        plugin: SYNTH.into(),
+        role: role.into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+    }
+}
+
+// ─── tags from listening ──────────────────────────────────────────────────────
+
+#[test]
+fn a_sound_is_tagged_by_register_brightness_shape_and_width() {
+    // A held low sine, the same on both sides.
+    let sub = heard(2.0, |t| [sine(45.0, 0.3, t); 2]);
+    assert_eq!(tags(&sub), ["sub", "dark", "sustained", "mono"]);
+    // A bass note with a few overtones.
+    let bass = heard(2.0, |t| {
+        [(1..=3)
+            .map(|n| sine(110.0 * n as f32, 0.2 / n as f32, t))
+            .sum(); 2]
+    });
+    assert_eq!(tags(&bass), ["low", "dark", "sustained", "mono"]);
+    // A short bright blip twice a second, different on each side.
+    let blip = |t: f32, hz: f32| {
+        let since = t % 0.5;
+        (-since * 60.0).exp() * (sine(hz, 0.4, t) + sine(hz * 9.0, 0.3, t))
+    };
+    let pluck = heard(2.0, |t| [blip(t, 660.0), blip(t, 990.0)]);
+    assert_eq!(tags(&pluck), ["mid", "bright", "short", "wide"]);
+    // High and on one side only: nothing is said about width.
+    let whistle = heard(2.0, |t| [sine(2500.0, 0.2, t) + sine(5000.0, 0.2, t), 0.0]);
+    assert_eq!(tags(&whistle), ["bright", "sustained"]);
+    assert!(tags(&heard(2.0, |_| [0.0, 0.0])).is_empty());
+}
+
+// ─── on disk ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn sounds_are_kept_by_name_and_never_written_over() {
+    let dir = home("keep");
+    let sounds = Sounds::at(&dir);
+    assert!(sounds.list().is_empty());
+    let first = sounds
+        .save(&sound("Rubber Bass!", "bass", &["round"]), b"one")
+        .unwrap();
+    let second = sounds
+        .save(&sound("rubber bass", "bass", &[]), b"two")
+        .unwrap();
+    let third = sounds.save(&sound("  ", "fx", &[]), b"three").unwrap();
+    assert_eq!(
+        (first.as_str(), second.as_str(), third.as_str()),
+        ("rubber-bass", "rubber-bass-2", "sound")
+    );
+    assert_eq!(sounds.state("rubber-bass").unwrap(), b"one");
+    assert_eq!(sounds.state("rubber-bass-2").unwrap(), b"two");
+    let listed = sounds.list();
+    let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["rubber-bass", "rubber-bass-2", "sound"]);
+    assert_eq!(listed[0].1, sound("Rubber Bass!", "bass", &["round"]));
+    assert!(dir.join("sounds/rubber-bass.json").exists());
+
+    // An id is never a path, and an unknown one is said to be unknown.
+    for id in [
+        "../rubber-bass",
+        "/etc/passwd",
+        "Rubber-Bass",
+        "",
+        "nothing",
+    ] {
+        let why = sounds.state(id).unwrap_err();
+        assert!(why.starts_with("there is no sound"), "{id}: {why}");
+    }
+    // A description the user broke while editing it is left out, not deleted.
+    std::fs::write(dir.join("sounds/sound.json"), "{").unwrap();
+    assert_eq!(sounds.list().len(), 2);
+    // One edited by hand with no tags still reads.
+    let by_hand = r#"{"name":"Mine","plugin":"clap:test.synth","role":"lead"}"#;
+    std::fs::write(dir.join("sounds/mine.json"), by_hand).unwrap();
+    assert!(
+        sounds
+            .list()
+            .iter()
+            .any(|(id, s)| id == "mine" && s.tags.is_empty())
+    );
+}
+
+#[test]
+fn sounds_are_found_by_words_and_say_when_their_plugin_is_missing() {
+    let library = [
+        (
+            "rubber-bass".to_string(),
+            sound("Rubber Bass", "bass", &["round", "dub"]),
+        ),
+        (
+            "glass-pad".to_string(),
+            sound("Glass Pad", "pad", &["bright", "wide"]),
+        ),
+        (
+            "tin-lead".to_string(),
+            Sound {
+                plugin: "vst3:gone".into(),
+                ..sound("Tin Lead", "lead", &["thin"])
+            },
+        ),
+    ];
+    let installed = [PluginInfo {
+        key: SYNTH.into(),
+        name: "Test Synth".into(),
+        vendor: "Kapellmeister".into(),
+        instrument: true,
+    }];
+    assert_eq!(
+        rows(&library, &installed, None),
+        [
+            "rubber-bass  \"Rubber Bass\" (Test Synth): bass; round, dub",
+            "glass-pad  \"Glass Pad\" (Test Synth): pad; bright, wide",
+            "tin-lead  \"Tin Lead\" (vst3:gone, not installed here): lead; thin",
+        ]
+    );
+    let found = |query| rows(&library, &installed, Some(query)).len();
+    assert_eq!(
+        (
+            found("BASS dub"),
+            found("bright"),
+            found("test synth"),
+            found("bass pad")
+        ),
+        (1, 1, 2, 0)
+    );
+}
+
+// ─── keeping and loading through the engine ───────────────────────────────────
+
+/// What was put into which track's instrument.
+type Loaded = Arc<Mutex<Vec<(TrackId, Vec<u8>)>>>;
+
+/// An engine that hands out `state`, sounds like a held low note, and
+/// records what is loaded.
+fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
+    Outside {
+        ears: Arc::new(|at, seconds| {
+            assert_eq!(at, ListenPoint::Track(TrackId(0)));
+            Ok(heard(seconds, |t| [sine(110.0, 0.3, t); 2]))
+        }),
+        state: Arc::new(|track| match track {
+            TrackId(0) => Ok(b"patch".to_vec()),
+            other => Err(format!("{other} runs no plugin")),
+        }),
+        set_state: Arc::new(move |track, state| {
+            loaded.lock().unwrap().push((track, state));
+            Ok(())
+        }),
+        home: dir,
+    }
+}
+
+#[test]
+fn a_kept_sound_holds_the_plugin_state_and_what_was_heard() {
+    let dir = home("engine");
+    let loaded = Arc::new(Mutex::new(Vec::new()));
+    let outside = engine(dir.clone(), loaded.clone());
+    // While the song plays, the tags from listening join the given ones.
+    let id = keep(
+        &outside,
+        true,
+        TrackId(0),
+        sound("Rubber", "bass", &["round", "Dark"]),
+    )
+    .unwrap();
+    let sounds = Sounds::at(&dir);
+    assert_eq!(sounds.state(&id).unwrap(), b"patch");
+    assert_eq!(
+        sounds.list()[0].1.tags,
+        ["round", "Dark", "low", "sustained", "mono"]
+    );
+    // Stopped: nothing is heard, so only the given tags.
+    let quiet = keep(
+        &outside,
+        false,
+        TrackId(0),
+        sound("Quiet", "bass", &["round"]),
+    )
+    .unwrap();
+    let kept = sounds.list();
+    assert_eq!(
+        kept.iter().find(|(id, _)| *id == quiet).unwrap().1.tags,
+        ["round"]
+    );
+    // No plugin, no sound.
+    let why = keep(&outside, true, TrackId(7), sound("None", "bass", &[])).unwrap_err();
+    assert_eq!(why, "track 7 runs no plugin");
+    assert_eq!(sounds.list().len(), 2);
+
+    put(&outside, TrackId(3), &id).unwrap();
+    assert_eq!(*loaded.lock().unwrap(), [(TrackId(3), b"patch".to_vec())]);
+    assert!(put(&outside, TrackId(3), "nothing").is_err());
+    assert_eq!(loaded.lock().unwrap().len(), 1);
+}
+
+// ─── the tools ────────────────────────────────────────────────────────────────
+
+fn cmds(list: Value) -> Vec<Command> {
+    serde_json::from_value(list).unwrap()
+}
+
+/// The Bassist's track 0 with a synth, the Drummer's track 1 with another
+/// plugin and a parameter of it locked, and track 2 without an instrument.
+fn rig() -> Session {
+    let tx = Transaction {
+        author: Author::User,
+        label: "rig".into(),
+        at: At::Now,
+        cmds: cmds(json!([
+            { "cmd": "add_track", "name": "Bass", "role": "bass" },
+            { "cmd": "set_instrument", "track": 0, "plugin": SYNTH },
+            { "cmd": "set_param", "track": 0, "plugin": SYNTH, "id": 7, "value": 0.3 },
+            { "cmd": "add_track", "name": "Drums", "role": "drums" },
+            { "cmd": "set_instrument", "track": 1, "plugin": "clap:drums" },
+            { "cmd": "lock", "target": { "kind": "param", "id": { "track": 1, "id": 4 } } },
+            { "cmd": "add_track", "name": "Empty", "role": "other" },
+            { "cmd": "set_owner", "track": 0, "owner": "Bassist" },
+            { "cmd": "set_owner", "track": 1, "owner": "Drummer" },
+        ])),
+    };
+    apply_tx(Session::default(), &tx, 0).unwrap().session
+}
+
+fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
+    let library = [
+        (
+            "rubber-bass".to_string(),
+            sound("Rubber Bass", "bass", &["round"]),
+        ),
+        (
+            "tin-lead".to_string(),
+            Sound {
+                plugin: "vst3:gone".into(),
+                ..sound("Tin Lead", "lead", &[])
+            },
+        ),
+    ];
+    let plugins = [SYNTH, "clap:drums"].map(|key| PluginInfo {
+        key: key.into(),
+        name: "Test Synth".into(),
+        vendor: "Kapellmeister".into(),
+        instrument: true,
+    });
+    let world = World {
+        plugins: &plugins,
+        params: &|_, _| None,
+        players: &[],
+        listen: &|_, _| Err("no engine".into()),
+        insert_params: &|_| None,
+        sounds: &library,
+    };
+    let call = ToolCall {
+        id: "c".into(),
+        name: name.into(),
+        args,
+    };
+    let result = run_tool(stage, &world, &call);
+    (result.ok, result.content)
+}
+
+#[test]
+fn both_roles_have_the_sound_tools() {
+    for tools in [producer_tools(), player_tools()] {
+        for name in ["find_sounds", "save_sound", "load_sound"] {
+            assert!(tools.iter().any(|t| t.name == name), "{name} is missing");
+        }
+    }
+}
+
+#[test]
+fn saving_a_sound_is_staged_for_after_the_turn() {
+    let mut stage = Stage::for_player(rig(), "Drummer");
+    // Any track's sound may be kept: it is only read.
+    let args =
+        json!({ "track": 0, "name": "Rubber", "role": "bass", "tags": ["round", " ", "dub"] });
+    let (ok, text) = tool(&mut stage, "save_sound", args);
+    assert!(ok && text.contains("once this turn is over"), "{text}");
+    assert!(stage.cmds.is_empty());
+    assert_eq!(
+        stage.effects,
+        [Effect::SaveSound {
+            track: TrackId(0),
+            sound: sound("Rubber", "bass", &["round", "dub"]),
+        }]
+    );
+    for (track, why) in [(2, "track 2 has no instrument"), (9, "there is no track 9")] {
+        let args = json!({ "track": track, "name": "X", "role": "bass", "tags": [] });
+        let (ok, text) = tool(&mut stage, "save_sound", args);
+        assert!(!ok && text.contains(why), "{text}");
+    }
+    assert_eq!(stage.effects.len(), 1);
+    let (ok, found) = tool(&mut stage, "find_sounds", json!({ "query": "round" }));
+    assert!(
+        ok && found.contains("rubber-bass  \"Rubber Bass\" (Test Synth): bass; round"),
+        "{found}"
+    );
+}
+
+#[test]
+fn loading_a_sound_resets_the_instrument_and_waits_for_the_turn() {
+    let mut stage = Stage::new(rig(), Author::Agent(PRODUCER.into()));
+    // Track 2 has no instrument yet: it gets the sound's plugin.
+    let (ok, text) = tool(
+        &mut stage,
+        "load_sound",
+        json!({ "track": 2, "sound": "rubber-bass" }),
+    );
+    assert!(ok, "{text}");
+    let on = |stage: &Stage, track: usize| stage.session.project.tracks[track].instrument.clone();
+    assert_eq!(on(&stage, 2).unwrap().plugin, SYNTH);
+    assert_eq!(
+        stage.effects,
+        [Effect::LoadSound {
+            track: TrackId(2),
+            plugin: SYNTH.into(),
+            id: "rubber-bass".into(),
+        }]
+    );
+    for (args, why) in [
+        (
+            json!({ "track": 2, "sound": "nothing" }),
+            "there is no sound nothing",
+        ),
+        (
+            json!({ "track": 9, "sound": "rubber-bass" }),
+            "there is no track 9",
+        ),
+        (json!({ "track": 2, "sound": "tin-lead" }), "vst3:gone"),
+    ] {
+        let (ok, text) = tool(&mut stage, "load_sound", args);
+        assert!(!ok && text.contains(why), "{text}");
+    }
+    assert_eq!(stage.effects.len(), 1);
+
+    // On its own track a player may; the values set by hand go, so that the
+    // loaded sound is not painted over.
+    let mut bassist = Stage::for_player(rig(), "Bassist");
+    assert!(!on(&bassist, 0).unwrap().params.is_empty());
+    let (ok, text) = tool(
+        &mut bassist,
+        "load_sound",
+        json!({ "track": 0, "sound": "rubber-bass" }),
+    );
+    assert!(ok, "{text}");
+    assert_eq!(on(&bassist, 0).unwrap().plugin, SYNTH);
+    assert!(on(&bassist, 0).unwrap().params.is_empty());
+    assert_eq!(bassist.cmds.len(), 2);
+    // Not on another player's track, and nothing is left half done.
+    let (ok, text) = tool(
+        &mut bassist,
+        "load_sound",
+        json!({ "track": 1, "sound": "rubber-bass" }),
+    );
+    assert!(!ok && text.contains("not yours"), "{text}");
+    assert_eq!((bassist.cmds.len(), bassist.effects.len()), (2, 1));
+    // A locked parameter keeps its instrument, whoever asks.
+    let mut drummer = Stage::for_player(rig(), "Drummer");
+    assert!(drummer.session.project.is_locked(LockTarget::Param {
+        track: TrackId(1),
+        id: 4
+    }));
+    let (ok, text) = tool(
+        &mut drummer,
+        "load_sound",
+        json!({ "track": 1, "sound": "rubber-bass" }),
+    );
+    assert!(!ok && text.contains("locked"), "{text}");
+    assert_eq!(on(&drummer, 1).unwrap().plugin, "clap:drums");
+    assert!(drummer.cmds.is_empty() && drummer.effects.is_empty());
+}
+
+// ─── a whole turn ─────────────────────────────────────────────────────────────
+
+#[test]
+fn a_turn_that_only_keeps_a_sound_still_carries_it_out() {
+    let conductor = spawn(rig(), Box::new(|_| true)).0;
+    let args = json!({ "track": 0, "name": "Rubber", "role": "bass", "tags": [] });
+    let mut backend =
+        MockBackend::scripted([Ok(calls(&[("save_sound", args)])), Ok(says("Kept it."))]);
+    let outcome = prompt_turn(
+        &mut backend,
+        &conductor,
+        &[],
+        &Outside::new(None, "/nonexistent".into()),
+        &mut Memory::default(),
+        "keep this bass",
+        &AtomicBool::new(false),
+    );
+    assert!(outcome.applied);
+    assert!(matches!(
+        outcome.effects.as_slice(),
+        [Effect::SaveSound { .. }]
+    ));
+}
+
+#[test]
+fn the_band_leader_keeps_and_loads_sounds_once_a_turn_has_landed() {
+    let dir = home("leader");
+    let loaded = Arc::new(Mutex::new(Vec::new()));
+    let outside = engine(dir.clone(), loaded.clone());
+    let conductor = spawn(rig(), Box::new(|_| true)).0;
+    // A model is made for each turn: the first keeps the sound, the next
+    // loads it.
+    let turn = Arc::new(AtomicU32::new(0));
+    let models: Models = Arc::new(move |_, _| {
+        let keeps = [
+            Ok(calls(&[(
+                "save_sound",
+                json!({ "track": 0, "name": "Rubber", "role": "bass", "tags": ["round"] }),
+            )])),
+            Ok(says("Kept it.")),
+        ];
+        let loads = [
+            Ok(calls(&[(
+                "load_sound",
+                json!({ "track": 2, "sound": "rubber" }),
+            )])),
+            Ok(says("Loaded it.")),
+        ];
+        let script = match turn.fetch_add(1, Ordering::Relaxed) {
+            0 => keeps,
+            _ => loads,
+        };
+        Model {
+            backend: Box::new(MockBackend::scripted(script)),
+            name: "scripted".into(),
+            note: None,
+            mock: false,
+        }
+    });
+    // The sound's plugin is installed here.
+    let installed = Registry::with(vec![Entry {
+        key: SYNTH.into(),
+        format: Format::Clap,
+        path: "/nonexistent/test.clap".into(),
+        desc: PluginDesc {
+            name: "Test Synth".into(),
+            is_instrument: true,
+            ..PluginDesc::default()
+        },
+    }]);
+    let agents = agent::spawn_with(conductor.clone(), installed, models, outside);
+    let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            let lines = agents.status(|s| s.lines.clone());
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no {what}: {lines:#?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    agents.prompt("keep the bass sound");
+    until("kept sound", &|| {
+        said("Kept the sound of track 0 as \"Rubber\" (rubber).")
+    });
+    assert_eq!(Sounds::at(&dir).state("rubber").unwrap(), b"patch");
+
+    // The library is read when a turn begins, so the next one finds it.  No
+    // engine runs here: the test says that the plugin has started.
+    let started = Arc::new(Parameters::new(SYNTH.into(), Vec::new()));
+    conductor
+        .shared()
+        .publish_controls([(TrackId(2), started)].into_iter());
+    agents.prompt("put it on the empty track");
+    until("loaded sound", &|| {
+        said("Loaded the sound rubber on track 2.")
+    });
+    assert_eq!(*loaded.lock().unwrap(), [(TrackId(2), b"patch".to_vec())]);
+    let view = conductor.view();
+    let instrument = view.session.project.tracks[2].instrument.as_ref();
+    assert_eq!(instrument.unwrap().plugin, SYNTH);
+}
