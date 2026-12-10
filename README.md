@@ -12,7 +12,9 @@ Kapellmeister is becoming an **AI-first MIDI sequencer and plugin host** for Lin
 
 The built-in synthesizer, its effects and the old agent pipeline are gone. What is here today:
 
-- **The window**: transport bar, track list, arrangement, mixer and console panes. The panes are still empty and nothing sounds yet.
+- **The project and its command set**: tracks, clips and notes (with probability, ratchets and A:B conditions), tempo, swing and locks. Every change, whoever makes it, is a command in a transaction: applied now or on the next bar line, one undo step each, logged with its author.
+- **The clock and MIDI out**: clips loop sample-accurately and each track can send its notes to any ALSA MIDI port, scheduled on the kernel's high-resolution queue.
+- **The window**: transport bar (play, stop, tempo, position), track list, arrangement, mixer and console panes. The editors are still to come.
 - **The plugin engine**, as separate crates: the helper process with CLAP, VST3 and LV2 backends (`crates/km-host`), the shared-memory hand-over between app and helpers (`crates/km-ipc`), a test plugin for CI, and measurement programs. See [docs/p0-probe-results.md](docs/p0-probe-results.md) for what they measured.
 - **The HTTP API** skeleton behind its access guard.
 
@@ -44,8 +46,26 @@ Providers and models are data in `config.json` (a model id is `<provider>:<model
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
 ```
-GET /api/status    name and version
+GET  /api/status            name and version
+GET  /api/project           the project and what is playing
+POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
+GET  /api/log?since=<rev>   what changed after a revision
+POST /api/undo, /api/redo
+GET  /api/midi/ports        MIDI ports a track can send to
 ```
+
+For example, a bass line on a hardware synth:
+
+```bash
+curl -s localhost:8765/api/cmd -H 'Content-Type: application/json' -d '{"cmds": [
+  {"cmd": "add_track", "name": "Bass", "role": "bass"},
+  {"cmd": "set_midi_out", "track": 0, "port": "MY SYNTH", "channel": 0},
+  {"cmd": "add_clip", "track": 0, "bars": 1, "launch": true,
+   "notes": [{"start": 0, "len": 480, "pitch": 36}, {"start": 1440, "len": 240, "pitch": 48}]},
+  {"cmd": "play"}]}'
+```
+
+Positions are ticks, 960 to a quarter note.
 
 ## Tests
 
