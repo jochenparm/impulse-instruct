@@ -578,11 +578,7 @@ fn render_span(
     while from < span.to {
         let tick = from.floor().max(0.0) as u64;
         if !song.timeline && !song.looped && tick >= song.start + song.length {
-            let frame = span.frame_of(from);
-            while !state.sounding.is_empty() {
-                note_off(state, state.sounding.len() - 1, frame, out);
-            }
-            return Some((frame, song.start + song.length));
+            return Some((span.frame_of(from), song.start + song.length));
         }
         modulate(snap, Some(from), None, span.frame_of(from), out);
         let to = song
@@ -704,21 +700,18 @@ pub fn render_block(
             end: to_frame.max(frame + 1).min(frames),
             tps: state.tps,
         };
-        if let Some((stop_frame, tick)) = render_span(snap, &span, state, out) {
+        let stop = render_span(snap, &span, state, out)
+            .map(|(frame, tick)| (frame, tick as f64))
+            .or(ending.then_some((to_frame, to)));
+        if let Some((stop_frame, tick)) = stop {
+            while !state.sounding.is_empty() {
+                note_off(state, state.sounding.len() - 1, stop_frame, out);
+            }
             state.sample = block_start + u64::from(stop_frame);
-            state.anchor(state.sample, tick as f64, state.tps);
+            state.anchor(state.sample, tick, state.tps);
             state.stop();
             state.release_modulators = false;
             modulate(snap, None, None, stop_frame, out);
-            break;
-        }
-        if ending {
-            while !state.sounding.is_empty() {
-                note_off(state, state.sounding.len() - 1, to_frame, out);
-            }
-            state.sample = block_start + u64::from(to_frame);
-            state.anchor(state.sample, to, state.tps);
-            state.stop();
             break;
         }
         frame = to_frame;
