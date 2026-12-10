@@ -326,6 +326,15 @@ fn presets(helper: &mut HelperClient) -> Vec<Preset> {
 }
 
 #[test]
+fn clap_preset_discovery_distinguishes_foreign_targets_from_untagged_presets() {
+    let (mut helper, _) = Plugin::Clap.load();
+    let names: Vec<_> = presets(&mut helper).into_iter().map(|p| p.name).collect();
+    assert!(names.iter().any(|name| name == "Quiet"));
+    assert!(names.iter().any(|name| name == "Untagged"));
+    assert!(names.iter().all(|name| name != "VST3 Only"), "{names:?}");
+}
+
+#[test]
 fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
     for &plugin in ALL {
         let (mut helper, _) = plugin.load();
