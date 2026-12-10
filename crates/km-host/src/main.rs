@@ -7,6 +7,7 @@
 mod audio_thread;
 mod backend;
 mod clap;
+mod clap_presets;
 #[cfg(feature = "lv2")]
 mod lv2;
 mod run;
