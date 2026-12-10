@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::command::digest::summarize;
+use crate::command::digest::{LogEntry, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::model::{Project, SceneId, TrackId};
 
@@ -104,6 +104,24 @@ fn how_far(heat: f32) -> &'static str {
         h if h < 0.67 => "Develop it: a clear change in one or two parts.",
         _ => "Take it somewhere else: a contrast, a drop, a new idea.",
     }
+}
+
+/// What the user (anyone but an agent) changed after revision `since`, as
+/// the closing paragraph of an opening; empty when nothing was.
+pub fn user_edits(log: &[LogEntry], since: u64) -> String {
+    let lines: Vec<String> = log
+        .iter()
+        .filter(|e| e.rev > since && !matches!(e.author, Author::Agent(_)))
+        .map(|e| format!("- {}: {}", e.label, e.lines.join("; ")))
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nThe user changed this since your last turn. It is deliberate: do not undo it, \
+         and do not put back what was removed.\n{}",
+        lines.join("\n")
+    )
 }
 
 /// What the Producer is told when it plans the next section.

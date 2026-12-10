@@ -11,6 +11,7 @@
 
 pub mod context;
 pub mod jam;
+pub mod listen;
 pub mod schedule;
 pub mod tools;
 pub mod turn;
@@ -27,6 +28,7 @@ use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor;
 use crate::config;
 use crate::engine::registry::Registry;
+use crate::engine::supervisor::{ListenPoint, Listened, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
 use crate::llm::chat::ChatBackend;
 use crate::llm::mock::MockBackend;
@@ -236,11 +238,35 @@ pub struct Outcome {
     pub applied: bool,
 }
 
+/// How agents hear the mix: the last `seconds` that sounded at a point.
+pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send + Sync>;
+
+/// Ears on the engine, or none when the app runs without an audio device.
+pub fn ears(supervisor: Option<Supervisor>) -> Ears {
+    let Some(supervisor) = supervisor else {
+        return Arc::new(|_, _| {
+            Err("the app runs without an audio device, so nothing can be heard".into())
+        });
+    };
+    Arc::new(move |at, seconds| {
+        let heard = supervisor.listen(at, seconds)?;
+        let wanted = (seconds * heard.sample_rate as f32) as usize;
+        if heard.frames.len() >= wanted {
+            return Ok(heard);
+        }
+        // A track or bus is kept from its first listen: wait for the rest.
+        let missing = (wanted - heard.frames.len()) as f32 / heard.sample_rate as f32;
+        std::thread::sleep(Duration::from_secs_f32(missing));
+        supervisor.listen(at, seconds)
+    })
+}
+
 /// Run one turn and send what it staged to the conductor.
 pub fn take_turn(
     backend: &mut dyn ChatBackend,
     conductor: &conductor::Handle,
     plugins: &[PluginInfo],
+    ears: &Ears,
     job: &Job<'_>,
     opening: String,
     cancel: &AtomicBool,
@@ -249,10 +275,33 @@ pub fn take_turn(
     let base = conductor.view().session.clone();
     let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
+    // An agent hears the live project, which is not the copy it writes on.
+    let listen = |at: ListenPoint, seconds: f32| {
+        let live = conductor.view();
+        let Session { project, perf } = &live.session;
+        let sounds = match at {
+            ListenPoint::Track(id) => project.track(id).is_some(),
+            ListenPoint::Bus(id) => project.bus(id).is_some(),
+            ListenPoint::Master => true,
+        };
+        match (perf.playing, sounds) {
+            (false, _) => Err(
+                "the song is stopped, so there is nothing to hear; start it and listen on \
+                 your next turn"
+                    .into(),
+            ),
+            (true, false) => Err(
+                "that was made in this turn and does not sound yet; listen on your next turn"
+                    .into(),
+            ),
+            (true, true) => ears(at, seconds),
+        }
+    };
     let world = World {
         plugins,
         params: &params,
         players: &players,
+        listen: &listen,
     };
     let stage_on = |session: Session| match job.scope {
         Scope::Producer => Stage::new(session, author.clone()),
@@ -373,6 +422,7 @@ pub fn prompt_turn(
     backend: &mut dyn ChatBackend,
     conductor: &conductor::Handle,
     plugins: &[PluginInfo],
+    ears: &Ears,
     memory: &mut Memory,
     prompt: &str,
     cancel: &AtomicBool,
@@ -394,7 +444,7 @@ pub fn prompt_turn(
         label: label(prompt),
         scene: None,
     };
-    let outcome = take_turn(backend, conductor, plugins, &job, opening, cancel);
+    let outcome = take_turn(backend, conductor, plugins, ears, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
     memory.recent.push_back(Exchange {
         user: prompt.to_string(),
@@ -419,13 +469,25 @@ enum Finished {
     Touch(String, Outcome),
 }
 
-/// Start the agents.  With `mock` they never call a provider.
-pub fn spawn(conductor: conductor::Handle, registry: Registry, mock: bool) -> Handle {
-    spawn_with(conductor, registry, models(mock))
+/// Start the agents.  With `mock` they never call a provider; without a
+/// `supervisor` (no audio device) they cannot listen.
+pub fn spawn(
+    conductor: conductor::Handle,
+    registry: Registry,
+    supervisor: Option<Supervisor>,
+    mock: bool,
+) -> Handle {
+    spawn_with(conductor, registry, models(mock), ears(supervisor))
 }
 
-/// Start the agents on models of the caller's choosing (tests script them).
-pub fn spawn_with(conductor: conductor::Handle, registry: Registry, models: Models) -> Handle {
+/// Start the agents on models and ears of the caller's choosing (tests
+/// script them).
+pub fn spawn_with(
+    conductor: conductor::Handle,
+    registry: Registry,
+    models: Models,
+    ears: Ears,
+) -> Handle {
     let (inputs, inbox) = unbounded();
     let handle = Handle {
         inputs,
@@ -440,6 +502,8 @@ pub fn spawn_with(conductor: conductor::Handle, registry: Registry, models: Mode
         conductor,
         registry,
         models,
+        ears,
+        seen: BTreeMap::new(),
         status: handle.status.clone(),
         cancel: handle.cancel.clone(),
         done,
@@ -462,6 +526,9 @@ struct Leader {
     conductor: conductor::Handle,
     registry: Registry,
     models: Models,
+    ears: Ears,
+    /// The project revision each agent saw when its last jam turn began.
+    seen: BTreeMap<String, u64>,
     status: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
     done: Sender<Finished>,
@@ -550,6 +617,15 @@ impl Leader {
             .expect("failed to spawn an agent turn");
     }
 
+    /// What the user changed since `agent` began its last jam turn, for the
+    /// end of its next opening.
+    fn edits(&mut self, agent: &str) -> String {
+        let view = self.conductor.view();
+        let now = view.session.project.rev;
+        let since = self.seen.insert(agent.to_string(), now).unwrap_or(now);
+        jam::user_edits(&view.log, since)
+    }
+
     fn producer_busy(&self) -> bool {
         self.memory.is_none()
             || self
@@ -581,12 +657,13 @@ impl Leader {
             s.lines.extend(lines);
         });
         let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
-        let plugins = plugins(&self.registry);
+        let (plugins, ears) = (plugins(&self.registry), self.ears.clone());
         self.start(move || {
             let outcome = prompt_turn(
                 model.backend.as_mut(),
                 &conductor,
                 &plugins,
+                &ears,
                 &mut memory,
                 &prompt,
                 &cancel,
@@ -689,13 +766,13 @@ impl Leader {
         }
         let conductor = self.conductor.clone();
         let cancel = AtomicBool::new(false);
-        let plugins = plugins(&self.registry);
+        let (plugins, ears) = (plugins(&self.registry), self.ears.clone());
         let session = session.clone();
         match directive {
             Directive::Plan => {
                 let mut model = (self.models)(Role::Producer, PRODUCER);
                 let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
-                let opening = jam::plan_opening(&session, self.heat, bars);
+                let opening = jam::plan_opening(&session, self.heat, bars) + &self.edits(PRODUCER);
                 self.event(Event::Started {
                     agent: PRODUCER.into(),
                     work: Work::Plan,
@@ -711,7 +788,7 @@ impl Leader {
                     };
                     let backend = model.backend.as_mut();
                     Finished::Plan(take_turn(
-                        backend, &conductor, &plugins, &job, opening, &cancel,
+                        backend, &conductor, &plugins, &ears, &job, opening, &cancel,
                     ))
                 });
             }
@@ -721,7 +798,8 @@ impl Leader {
                     return;
                 };
                 let style = self.styles.get(&player).cloned().unwrap_or_default();
-                let opening = jam::compose_opening(&session, &player, &style, scene, brief);
+                let opening = jam::compose_opening(&session, &player, &style, scene, brief)
+                    + &self.edits(&player);
                 let mut model = (self.models)(Role::Player, &player);
                 self.event(Event::Started {
                     agent: player.clone(),
@@ -737,13 +815,14 @@ impl Leader {
                         scene: Some(scene),
                     };
                     let backend = model.backend.as_mut();
-                    let outcome = take_turn(backend, &conductor, &plugins, &job, opening, &cancel);
+                    let outcome =
+                        take_turn(backend, &conductor, &plugins, &ears, &job, opening, &cancel);
                     Finished::Compose(player, outcome)
                 });
             }
             Directive::Touch { player } => {
                 let style = self.styles.get(&player).cloned().unwrap_or_default();
-                let opening = jam::touch_opening(&session, &player, &style);
+                let opening = jam::touch_opening(&session, &player, &style) + &self.edits(&player);
                 let mut model = (self.models)(Role::Player, &player);
                 self.event(Event::Started {
                     agent: player.clone(),
@@ -759,7 +838,8 @@ impl Leader {
                         scene: None,
                     };
                     let backend = model.backend.as_mut();
-                    let outcome = take_turn(backend, &conductor, &plugins, &job, opening, &cancel);
+                    let outcome =
+                        take_turn(backend, &conductor, &plugins, &ears, &job, opening, &cancel);
                     Finished::Touch(player, outcome)
                 });
             }

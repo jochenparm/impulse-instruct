@@ -6,6 +6,7 @@ use std::time::Duration;
 use egui::{Key, RichText, ScrollArea, TextEdit, Ui};
 
 use crate::agent::{self, Who};
+use crate::command::Command;
 use crate::conductor;
 use crate::config;
 use crate::llm::backend::session_spent_usd;
@@ -19,6 +20,8 @@ const TALK_HEIGHT: f32 = 220.0;
 pub struct ProducerPanel {
     agent: agent::Handle,
     input: String,
+    /// The brief as it stands in the text field.
+    brief: String,
 }
 
 impl ProducerPanel {
@@ -26,6 +29,7 @@ impl ProducerPanel {
         Self {
             agent,
             input: String::new(),
+            brief: String::new(),
         }
     }
 }
@@ -39,7 +43,7 @@ pub fn spend_line(spent_usd: f64, budget_usd: f64) -> String {
     }
 }
 
-pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Handle) {
+pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
     widgets::section_header(ui, "PRODUCER");
     let (busy, model) = panel.agent.status(|s| (s.busy, s.model.clone()));
     let spend = spend_line(session_spent_usd(), config::get().budget_usd);
@@ -92,6 +96,7 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Hand
         }
     });
     band(ui, panel);
+    brief(ui, panel, conductor);
     ui.add_space(8.0);
     if busy || panel.agent.status(|s| s.jam) {
         ui.ctx().request_repaint_after(WORKING_POLL);
@@ -99,6 +104,23 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Hand
 }
 
 /// The band line, the jam switch and its heat.
+/// The project's brief: saved as one undo step when the field is left.
+fn brief(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
+    let saved = conductor.view().session.project.brief.clone();
+    let field = ui.add(
+        TextEdit::multiline(&mut panel.brief)
+            .hint_text("Brief: genre, references, do and don't. Every agent reads it.")
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+    if field.lost_focus() && panel.brief.trim() != saved {
+        let text = panel.brief.clone();
+        conductor.user("Edit the brief", Command::SetBrief { text });
+    } else if !field.has_focus() && panel.brief != saved {
+        panel.brief = saved;
+    }
+}
+
 fn band(ui: &mut Ui, panel: &mut ProducerPanel) {
     let (jam, heat, players, section) = panel
         .agent
