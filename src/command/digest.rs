@@ -233,6 +233,8 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
         Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
         Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),
+        Command::SetBrief { text } if text.trim().is_empty() => "cleared the brief".into(),
+        Command::SetBrief { .. } => "rewrote the brief".into(),
         Command::Lock { target } => format!("locked {}", lock_name(*target)),
         Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
         Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),
@@ -326,6 +328,9 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
         if perf.playing { "playing" } else { "stopped" },
         project.rev
     );
+    if !project.brief.is_empty() {
+        out += &format!("Brief: {}\n", project.brief);
+    }
     if project.tracks.is_empty() {
         out += "No tracks.\n";
     }

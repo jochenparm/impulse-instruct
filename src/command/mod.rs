@@ -78,6 +78,9 @@ pub struct NoteSpec {
     pub cond: Option<Cond>,
 }
 
+/// Characters a project brief may have: it is sent with every agent turn.
+pub const BRIEF_MAX: usize = 2000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
@@ -248,6 +251,12 @@ pub enum Command {
     /// 0 = straight; 1 puts the off-beat sixteenth at 75 % of its pair.
     SetSwing {
         swing: f32,
+    },
+    /// Replace the project's brief: what was decided about this piece (genre, references,
+    /// do and don't). Every agent reads it at the start of a turn. The text replaces the
+    /// old one, so keep what still holds.
+    SetBrief {
+        text: String,
     },
     Lock {
         target: LockTarget,
@@ -892,6 +901,12 @@ pub fn apply(
                 swing: *swing,
                 ..project.tempo
             };
+        }
+        Command::SetBrief { text } => {
+            if text.chars().count() > BRIEF_MAX {
+                return invalid(format!("the brief is limited to {BRIEF_MAX} characters"));
+            }
+            project.brief = text.trim().to_string();
         }
         Command::Lock { target } | Command::Unlock { target } => {
             if *author != Author::User {

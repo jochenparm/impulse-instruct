@@ -306,6 +306,10 @@ pub struct Project {
     pub buses: Vec<Arc<Bus>>,
     #[serde(default)]
     pub master: Master,
+    /// What was decided about this piece: genre, references, do and don't.
+    /// Every agent reads it at the start of a turn.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brief: String,
     /// The id the next track, clip, scene, insert or bus gets.
     pub next_id: u32,
     /// Bumped once by every change.
