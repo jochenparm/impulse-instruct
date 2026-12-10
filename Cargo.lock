@@ -2018,6 +2018,7 @@ dependencies = [
  "km-test-plugin",
  "libloading 0.8.9",
  "livi",
+ "lv2-sys",
  "rtrb",
  "rustix 1.1.6",
  "vst3",
