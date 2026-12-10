@@ -167,3 +167,31 @@ fn the_log_keeps_the_newest_numbers_them_and_captures_to_a_file() {
         ]
     );
 }
+
+#[test]
+fn the_monitor_shows_notes_by_name_and_channels_from_one() {
+    use crate::ui::monitor::describe;
+    let lines = [
+        describe(&on(60)),
+        describe(&Msg::NoteOff {
+            channel: 9,
+            key: 61,
+            velocity: 0,
+        }),
+        describe(&Msg::Control {
+            channel: 15,
+            controller: 74,
+            value: 127,
+        }),
+        describe(&Msg::Clock),
+    ];
+    assert_eq!(
+        lines,
+        [
+            "ch1  note on   C4   100",
+            "ch10 note off  C#4",
+            "ch16 cc 74     127",
+            "clock"
+        ]
+    );
+}

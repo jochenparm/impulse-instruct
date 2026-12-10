@@ -133,7 +133,11 @@ impl Routing {
             true => studio.routes.clone(),
             false => project.routes.clone(),
         };
-        let mut virtuals: Vec<String> = status.virtual_ports.clone();
+        let mut virtuals: Vec<String> = status
+            .virtual_ports
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
         virtuals.extend(self.new_ports.iter().cloned());
         virtuals.sort();
         virtuals.dedup();
