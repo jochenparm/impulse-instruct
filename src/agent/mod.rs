@@ -443,7 +443,7 @@ pub fn take_turn(
                 | Effect::LoadSound { track, .. }
                 | Effect::Say { track, .. } => &mut track.0,
                 Effect::Device(control) => &mut control.change.track.0,
-                Effect::Hire { .. } | Effect::Dismiss { .. } => continue,
+                Effect::Dismiss { .. } => continue,
             };
             if let Some(&new) = ids.get(&u64::from(*id)) {
                 *id = new as u32;
@@ -661,7 +661,6 @@ pub fn spawn_with(
         memory: Some(Memory::default()),
         prompts: VecDeque::new(),
         sound_jobs: BTreeMap::new(),
-        styles: BTreeMap::new(),
         heat: 0.5,
         jam: None,
         last_failure: None,
@@ -699,8 +698,6 @@ struct Leader {
     prompts: VecDeque<String>,
     /// A track appears while a sound job runs; later jobs on that track wait their turn.
     sound_jobs: BTreeMap<TrackId, VecDeque<SoundJob>>,
-    /// How each player plays, as the Producer described it when hiring.
-    styles: BTreeMap<String, String>,
     heat: f32,
     jam: Option<Jam>,
     last_failure: Option<Instant>,
@@ -1095,7 +1092,12 @@ impl Leader {
                 let (Some(scene), Some(brief)) = (jam.next_scene, jam.briefs.get(&player)) else {
                     return;
                 };
-                let style = self.styles.get(&player).cloned().unwrap_or_default();
+                let style = session
+                    .project
+                    .styles
+                    .get(&player)
+                    .cloned()
+                    .unwrap_or_default();
                 let opening = jam::compose_opening(&session, &player, &style, scene, brief)
                     + &self.edits(&player);
                 let mut model = (self.models)(Role::Player, &player);
@@ -1121,7 +1123,12 @@ impl Leader {
                 });
             }
             Directive::Touch { player } => {
-                let style = self.styles.get(&player).cloned().unwrap_or_default();
+                let style = session
+                    .project
+                    .styles
+                    .get(&player)
+                    .cloned()
+                    .unwrap_or_default();
                 let opening = jam::touch_opening(&session, &player, &style) + &self.edits(&player);
                 let mut model = (self.models)(Role::Player, &player);
                 self.event(Event::Started {
@@ -1200,11 +1207,7 @@ impl Leader {
     fn band_changes(&mut self, effects: &[Effect]) {
         for effect in effects {
             match effect {
-                Effect::Hire { name, style } => {
-                    self.styles.insert(name.clone(), style.clone());
-                }
                 Effect::Dismiss { name } => {
-                    self.styles.remove(name);
                     let view = self.conductor.view();
                     if let Some(release) = jam::release(&view.session.project, name) {
                         self.conductor.send(release);
