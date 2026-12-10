@@ -1,7 +1,9 @@
 //! Where Kapellmeister keeps its files: one folder, `~/.kapellmeister/`
 //! (or `$KAPELLMEISTER_HOME`).
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The data folder; created on first use by whoever writes into it.
 pub fn data_dir() -> PathBuf {
@@ -28,4 +30,28 @@ pub fn km_host() -> PathBuf {
         .map(|up| up.join("km-host"))
         .filter(|p| p.exists())
         .unwrap_or(beside)
+}
+
+/// Publish the complete file atomically. An existing destination is preserved unless replacement is requested.
+pub(crate) fn write_file(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".kapellmeister-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if replace {
+            std::fs::rename(&temp, path)
+        } else {
+            std::fs::hard_link(&temp, path)
+        }
+    })();
+    if !replace || result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
