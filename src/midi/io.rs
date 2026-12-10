@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rtrb::Consumer;
+use rtrb::{Consumer, Producer};
 
+use super::monitor::{Dir, Tap};
 use super::router::{End, Key, PortInfo, RouterStatus, Table};
 use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
@@ -163,9 +164,13 @@ impl Output {
     }
 }
 
+/// Taps the MIDI thread can hand the monitor before it drains them.
+const TAPS: usize = 8192;
+
 /// The routes as the MIDI thread runs them.
-#[derive(Default)]
 struct Routing {
+    /// Everything that comes in or goes out, for the monitor.
+    taps: Producer<Tap>,
     table: Table,
     held: BTreeMap<Key, Held>,
     /// The ports our input port takes MIDI from.
@@ -182,6 +187,32 @@ struct Routing {
 }
 
 impl Routing {
+    fn new(taps: Producer<Tap>) -> Routing {
+        Routing {
+            taps,
+            table: Table::default(),
+            held: BTreeMap::new(),
+            subscribed: BTreeSet::new(),
+            virtuals: BTreeMap::new(),
+            ports: Vec::new(),
+            studio: None,
+            project: Vec::new(),
+            rescan: true,
+        }
+    }
+
+    /// Show the monitor `msg`; when its ring is full, it misses it.
+    fn tap(&mut self, at: Instant, dir: Dir, addr: Addr, msg: Msg) {
+        let (client, port) = (addr.client, addr.port);
+        let _ = self.taps.push(Tap {
+            at,
+            dir,
+            client,
+            port,
+            msg,
+        });
+    }
+
     /// Follow changed routes or ports: end the notes of routes that moved
     /// or stopped, then create and remove virtual ports and subscribe to
     /// the sources the running routes need.
@@ -257,6 +288,7 @@ impl Routing {
 
     /// Send what arrived at our port `at` from `from` through the routes.
     fn arrived(&mut self, client: &Client, at: i32, from: Addr, msg: Msg) {
+        self.tap(Instant::now(), Dir::In, from, msg);
         let origin = if at == client.input_port() {
             End::Port(from)
         } else {
@@ -272,18 +304,50 @@ impl Routing {
         }
     }
 
-    fn send(&self, client: &Client, to: &End, msg: Msg) {
-        let sent = match to {
-            End::Port(addr) => client.send_now(client.addr().port, Some(*addr), msg),
+    fn send(&mut self, client: &Client, to: &End, msg: Msg) {
+        let (sent, shown) = match to {
+            End::Port(addr) => {
+                let sent = client.send_now(client.addr().port, Some(*addr), msg);
+                (sent, *addr)
+            }
             End::Virtual(name) => match self.virtuals.get(name) {
-                Some(&port) => client.send_now(port, None, msg),
+                Some(&port) => {
+                    let ours = Addr {
+                        client: client.client(),
+                        port,
+                    };
+                    (client.send_now(port, None, msg), ours)
+                }
                 None => return,
             },
         };
+        self.tap(Instant::now(), Dir::Out, shown, msg);
         if let Err(e) = sent {
             // A port that just went: the next scan takes its routes down.
             log::debug!("MIDI route: {e}");
         }
+    }
+}
+
+/// Drain the MIDI thread's taps into the monitor until the thread ends.
+fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
+    let drain = move || {
+        let mut batch = Vec::new();
+        while !drained.is_abandoned() || !drained.is_empty() {
+            while let Ok(tap) = drained.pop() {
+                batch.push(tap);
+            }
+            if !batch.is_empty() {
+                shared.monitor.push(batch.drain(..));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("midi-monitor".into())
+        .spawn(drain);
+    if let Err(e) = spawned {
+        log::warn!("MIDI monitor unavailable: {e}");
     }
 }
 
@@ -321,10 +385,9 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 out.addr().port,
                 out.input_port()
             );
-            let mut routing = Routing {
-                rescan: true,
-                ..Routing::default()
-            };
+            let (taps, drained) = rtrb::RingBuffer::new(TAPS);
+            spawn_monitor(drained, shared.clone());
+            let mut routing = Routing::new(taps);
             let mut output = Output {
                 out,
                 origin,
@@ -364,6 +427,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         if let Err(e) = output.out.send(addr, at, message) {
                             log::warn!("MIDI: {e}");
                         }
+                        routing.tap(ev.due, Dir::Out, addr, message.into());
                         sent = true;
                     }
                 }
