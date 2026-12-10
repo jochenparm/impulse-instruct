@@ -265,10 +265,11 @@ enum Ask {
     Editor(SlotKey, bool, Sender<Result<(), String>>),
     Reload(SlotKey, Sender<Result<(), String>>),
     Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
-    State(SlotKey, Sender<Result<Vec<u8>, String>>),
-    SetState(SlotKey, Vec<u8>, Sender<Result<(), String>>),
-    Presets(SlotKey, Sender<Result<Vec<Preset>, String>>),
-    LoadPreset(SlotKey, String, Sender<Result<(), String>>),
+    /// The plugin key the asker means (`None`: whatever the slot holds).
+    State(SlotKey, Option<String>, Sender<Result<Vec<u8>, String>>),
+    SetState(SlotKey, Option<String>, Vec<u8>, Sender<Result<(), String>>),
+    Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
+    LoadPreset(SlotKey, Option<String>, String, Sender<Result<(), String>>),
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -326,18 +327,18 @@ impl Supervisor {
 
     /// A plugin's state as it saves it.
     pub fn slot_state(&self, slot: SlotKey) -> Result<Vec<u8>, String> {
-        self.ask(|reply| Ask::State(slot, reply))
+        self.ask(|reply| Ask::State(slot, None, reply))
     }
 
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
     pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
-        self.ask(|reply| Ask::SetState(slot, state, reply))
+        self.ask(|reply| Ask::SetState(slot, None, state, reply))
     }
 
     /// The sounds a plugin ships (its factory presets or programs), with
     /// ids that stay the same from run to run.  Empty when it has none.
     pub fn slot_presets(&self, slot: SlotKey) -> Result<Vec<Preset>, String> {
-        self.ask(|reply| Ask::Presets(slot, reply))
+        self.ask(|reply| Ask::Presets(slot, None, reply))
     }
 
     /// Load a preset from [`slot_presets`](Self::slot_presets): the plugin
@@ -346,7 +347,40 @@ impl Supervisor {
     /// those change again.
     pub fn slot_load_preset(&self, slot: SlotKey, id: &str) -> Result<(), String> {
         let id = id.to_string();
-        self.ask(|reply| Ask::LoadPreset(slot, id, reply))
+        self.ask(|reply| Ask::LoadPreset(slot, None, id, reply))
+    }
+
+    /// [`state`](Self::state), only while the track's instrument is the
+    /// plugin `expected` (a key): asked later, it may have changed.
+    pub fn state_for(&self, track: TrackId, expected: &str) -> Result<Vec<u8>, String> {
+        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
+        self.ask(|reply| Ask::State(slot, expected, reply))
+    }
+
+    /// [`set_state`](Self::set_state), only into the plugin `expected`.
+    pub fn set_state_for(
+        &self,
+        track: TrackId,
+        expected: &str,
+        state: Vec<u8>,
+    ) -> Result<(), String> {
+        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
+        self.ask(|reply| Ask::SetState(slot, expected, state, reply))
+    }
+
+    /// [`slot_presets`](Self::slot_presets) of the track's instrument,
+    /// only while it is the plugin `expected`.
+    pub fn presets_for(&self, track: TrackId, expected: &str) -> Result<Vec<Preset>, String> {
+        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
+        self.ask(|reply| Ask::Presets(slot, expected, reply))
+    }
+
+    /// [`slot_load_preset`](Self::slot_load_preset) into the track's
+    /// instrument, only while it is the plugin `expected`.
+    pub fn load_preset_for(&self, track: TrackId, expected: &str, id: &str) -> Result<(), String> {
+        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
+        let id = id.to_string();
+        self.ask(|reply| Ask::LoadPreset(slot, expected, id, reply))
     }
 
     /// Open or close the instrument's own window.
@@ -541,6 +575,18 @@ impl Slot {
             }
         }
         self.applied.clone_from(desired);
+    }
+
+    /// Whether it is the plugin `expected` names, if it names one.
+    fn holds(&self, expected: &Option<String>) -> bool {
+        expected
+            .as_ref()
+            .is_none_or(|plugin| *plugin == self.plugin)
+    }
+
+    fn not(&self, expected: &Option<String>) -> String {
+        let expected = expected.as_deref().unwrap_or_default();
+        format!("{} runs here now, not {expected}", self.plugin)
     }
 
     fn capture(&mut self) -> Result<Vec<u8>, String> {
@@ -1070,9 +1116,10 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::State(key, reply) => {
+            Ask::State(key, expected, reply) => {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
+                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) if slot.state == SlotState::Running => slot.capture(),
                     Some(slot) => slot
                         .saved
@@ -1081,9 +1128,10 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::SetState(key, state, reply) => {
+            Ask::SetState(key, expected, state, reply) => {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
+                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => slot.request(Request::SetState, &state).map(|_| {
                         slot.saved = Some(state);
                         slot.dirty_since = None;
@@ -1092,9 +1140,10 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::Presets(key, reply) => {
+            Ask::Presets(key, expected, reply) => {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
+                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => match slot.request(Request::Presets, &[]) {
                         Ok((Reply::Presets { presets }, _)) => Ok(presets),
                         Ok((other, _)) => Err(format!("unexpected reply: {other:?}")),
@@ -1103,9 +1152,10 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::LoadPreset(key, id, reply) => {
+            Ask::LoadPreset(key, expected, id, reply) => {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
+                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => slot
                         .request(Request::LoadPreset { id }, &[])
                         .and_then(|_| slot.capture())
