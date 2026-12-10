@@ -1,0 +1,215 @@
+//! The project: tracks, clips and notes, tempo and locks.  Plain data with
+//! shared pointers inside, so a new version shares everything it did not
+//! change and a snapshot is cheap.  Positions are in ticks, [`PPQ`] per
+//! quarter note.
+//!
+//! What is playing right now ([`Performance`]) is kept apart: it is not saved
+//! and not undone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Ticks per quarter note.
+pub const PPQ: u32 = 960;
+/// Ticks in a sixteenth note.
+pub const SIXTEENTH: u32 = PPQ / 4;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct TrackId(pub u32);
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct ClipId(pub u32);
+
+impl std::fmt::Display for TrackId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "track {}", self.0)
+    }
+}
+
+impl std::fmt::Display for ClipId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "clip {}", self.0)
+    }
+}
+
+/// Plays on the `a`-th of every `b` passes of its clip, counted from 1
+/// (Elektron's A:B trig condition); 1:1 plays every pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Cond {
+    pub a: u8,
+    pub b: u8,
+}
+
+impl Cond {
+    pub const ALWAYS: Cond = Cond { a: 1, b: 1 };
+
+    /// Whether a note with this condition plays on pass `pass` (from 0).
+    pub fn plays(self, pass: u64) -> bool {
+        let b = u64::from(self.b.max(1));
+        pass % b == u64::from(self.a.max(1) - 1) % b
+    }
+}
+
+impl Default for Cond {
+    fn default() -> Self {
+        Cond::ALWAYS
+    }
+}
+
+/// A note in a clip.  `start` and `len` are ticks from the clip's start.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Note {
+    /// Unique within its clip.
+    pub id: u32,
+    pub start: u32,
+    pub len: u32,
+    /// MIDI note number, 0..=127.
+    pub pitch: u8,
+    /// MIDI velocity, 1..=127.
+    pub vel: u8,
+    /// Chance of playing on each pass, 0..=1.
+    pub prob: f32,
+    /// Repeats spread evenly over the note's length, 1..=8.
+    pub ratchet: u8,
+    pub cond: Cond,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: ClipId,
+    pub name: String,
+    /// Loop length in ticks.
+    pub len: u32,
+    /// Sorted by start, then pitch.
+    pub notes: Arc<Vec<Note>>,
+    /// The id the next added note gets.
+    pub next_note: u32,
+}
+
+/// What a track is for: helps agents and the layout, changes no sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Drums,
+    Bass,
+    Chords,
+    Lead,
+    Pad,
+    Percussion,
+    Fx,
+    #[default]
+    Other,
+}
+
+/// Where a track's notes go when they leave as MIDI: an ALSA sequencer port
+/// named "client:port", and a channel 0..=15.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MidiOut {
+    pub port: String,
+    pub channel: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub name: String,
+    pub role: Role,
+    /// The player agent that writes this track; `None` = anyone.
+    pub owner: Option<String>,
+    pub midi_out: Option<MidiOut>,
+    pub clips: Vec<Arc<Clip>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tempo {
+    pub bpm: f64,
+    /// Time signature, e.g. 4/4.
+    pub num: u8,
+    pub den: u8,
+    /// 0 = straight; 1 puts the off-beat sixteenth at 75 % of its pair.
+    pub swing: f32,
+}
+
+impl Default for Tempo {
+    fn default() -> Self {
+        Tempo {
+            bpm: 120.0,
+            num: 4,
+            den: 4,
+            swing: 0.0,
+        }
+    }
+}
+
+impl Tempo {
+    /// Ticks in one bar of this signature.
+    pub fn bar_ticks(&self) -> u32 {
+        bar_ticks(self.num, self.den)
+    }
+}
+
+/// Ticks in one bar of `num`/`den`.
+pub fn bar_ticks(num: u8, den: u8) -> u32 {
+    PPQ * 4 * u32::from(num.max(1)) / u32::from(den.max(1))
+}
+
+/// What only the user may change.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum LockTarget {
+    Track(TrackId),
+    Clip(ClipId),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub tempo: Tempo,
+    pub tracks: Vec<Arc<Track>>,
+    pub locks: BTreeSet<LockTarget>,
+    /// The id the next track or clip gets.
+    pub next_id: u32,
+    /// Bumped once by every change.
+    pub rev: u64,
+}
+
+impl Project {
+    pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    /// The track holding clip `id`, and the clip.
+    pub fn clip(&self, id: ClipId) -> Option<(&Arc<Track>, &Arc<Clip>)> {
+        self.tracks
+            .iter()
+            .find_map(|t| t.clips.iter().find(|c| c.id == id).map(|c| (t, c)))
+    }
+
+    pub fn is_locked(&self, target: LockTarget) -> bool {
+        self.locks.contains(&target)
+    }
+}
+
+/// The clip a track loops and the song tick at which its first pass began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Active {
+    pub clip: ClipId,
+    pub launch: u64,
+}
+
+/// What is playing: not part of the project, not saved, not undone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Performance {
+    pub playing: bool,
+    pub active: BTreeMap<TrackId, Active>,
+}

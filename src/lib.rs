@@ -3,12 +3,14 @@
 pub mod api;
 pub mod audio;
 pub mod banner;
+pub mod command;
 pub mod config;
 pub mod console;
 pub mod history;
 pub mod llm;
 pub mod log_fmt;
 pub mod midi;
+pub mod model;
 pub mod music;
 pub mod secrets;
 pub mod sequencer;
