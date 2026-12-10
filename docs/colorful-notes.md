@@ -116,43 +116,30 @@ horizontal bands (one per note) across five octaves.
 
 ---
 
-## Integration in Impulse Instruct
+## Integration in Kapellmeister
 
 The Huth palette is defined in `src/ui/theme.rs` as `NOTE_COLORS: [Color32; 12]`
-and the helper `note_color(midi_note: u8) -> Color32`.
+with the helper `note_color(midi_note: u8) -> Color32`.  It is the only
+exception to the grayscale rule (see [ui-design.md](ui-design.md)).
 
-### Sequencer step cells
+### Step cells
 
-Active bass, hoover, and AN1X step buttons show the note name (e.g. "C4") in
-its Huth color above the velocity dot.  The color gives instant visual feedback
-about the melody shape before you listen — an interval of a fifth apart produces
-complementary colors (tritone = exact opposite on the wheel).  Implemented in
-`huth_note_cell()` in `src/ui/widgets/step.rs`; only shown when pad size >= 26px.
+A step button can show its note name (e.g. "C4") in the note's Huth colour
+(`note_label` of `step_button`); notes a tritone apart get complementary
+colours.
 
-### Piano display
+### Log output
 
-The piano keyboard at the bottom of the UI uses Huth colors for both white and
-black key labels.  Each key's label is rendered in its chromatic color rather than
-flat gray.  Modes: Off / Piano / Full (Full shows Huth-colored U-cup notation on
-melodic sequencer rows).
+Note names (C4, A#3), frequencies (440 Hz) and MIDI numbers (note 60) in the
+terminal log are highlighted in their Huth colour with ANSI 24-bit escape
+codes (`src/log_fmt.rs`).  Word-boundary guards prevent false positives on
+strings like "D&B" or "E-flat"; quality words extend a span, so "A minor"
+and "G major" colour as one.
 
-### Log output (UI and terminal)
+### Planned
 
-Note names (C4, A#3), frequencies (440 Hz), and MIDI numbers (note 60) in the
-LLM response log are highlighted with their Huth color.  This applies both to
-the in-UI log (`colorize_log()` in `src/ui/llm_strip.rs`) and to the terminal
-via ANSI 24-bit color escape codes (`ansi_colorize_notes()` in
-`src/ui/note.rs`).  Word-boundary guards prevent false positives on strings like
-"D&B" or "E-flat"; quality-word extensions color "A minor" and "G major" as
-single spans.
-
-### Future possibilities
-
-- **Piano roll note editor** — tint each semitone row with its Huth color
-- **Waveform display** — map dominant pitch to Huth color via pitch detection
-- **Chord grid (TAFEL IV style)** — visualise harmonic color triads
-- **MIDI CC output** — send Huth color data as CC values for downstream
-  color-coding in Ableton, Max/MSP, etc.
+- **Piano roll** - each semitone row tinted with its colour.
+- **Chord display (TAFEL IV style)** - harmonic colour triads.
 
 ---
 
