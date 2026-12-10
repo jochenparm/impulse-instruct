@@ -20,7 +20,7 @@ use crate::command::{
 use crate::conductor::Handle;
 use crate::projects::Handle as Projects;
 
-use super::projects::{blocking, listing};
+use super::projects::{blocking, listing, scoped};
 
 struct Server(Handle, Option<Projects>);
 
@@ -134,7 +134,7 @@ impl Server {
             "save_project" => {
                 let body: SaveName =
                     serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return blocking(self.1.clone(), move |p| {
+                return blocking(scoped(&self.1, &self.0), move |p| {
                     let name = match body.name {
                         Some(name) => p.save_as(&name, false)?,
                         None => p.save()?,
@@ -146,7 +146,7 @@ impl Server {
             "open_project" => {
                 let body: OpenName =
                     serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return blocking(self.1.clone(), move |p| {
+                return blocking(scoped(&self.1, &self.0), move |p| {
                     let rev = p.open(&body.name, false, Author::Mcp)?;
                     Ok(json!({ "name": body.name, "rev": rev }))
                 })
@@ -156,7 +156,7 @@ impl Server {
                 if !args.is_empty() {
                     return Err("new_project takes no arguments".into());
                 }
-                return blocking(self.1.clone(), |p| {
+                return blocking(scoped(&self.1, &self.0), |p| {
                     Ok(json!({ "rev": p.new_project(false, Author::Mcp)? }))
                 })
                 .await;
