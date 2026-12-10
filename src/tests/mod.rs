@@ -32,6 +32,7 @@ mod seq_aux_tests;
 mod spectrum_onset_tests;
 mod style_resolve_tests;
 mod theme_color_tests;
+mod timeline_tests;
 mod tool_schema_tests;
 mod transport_helpers_tests;
 mod tts_tests;

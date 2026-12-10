@@ -45,6 +45,7 @@ fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
             clip: ClipId(1),
             len,
             launch: 0,
+            duration: None,
             notes: Arc::new(notes),
         }],
         switch_at: None,
