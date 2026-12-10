@@ -115,7 +115,7 @@ pub struct UiPrefs {
     /// available via Preferences and set to on if both are enabled
     /// (oscilloscope draws on top).  The existing renderer lives in
     /// `scope_footer::draw_scope_colored` and will graduate to a
-    /// rackable viz module — see PLAN.md.
+    /// rackable viz module.
     #[serde(default)]
     pub show_bar_oscilloscope: bool,
     /// Show the spectrum analyser (log-band FFT bars) in the header.

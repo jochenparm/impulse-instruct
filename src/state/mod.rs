@@ -115,7 +115,7 @@ pub const MAX_BASS_VOICES: usize = 4;
 /// pieces (Bach Italian Concerto III at a 32nd-note grid needs ~48
 /// banks) write banks beyond the 8 rendered by the UI bank-selector
 /// strip — the chain traverses them invisibly until the bank-selector
-/// gets pagination (see PLAN.md `Sequencer → Paginated bank selector`).
+/// gets pagination.
 pub const MAX_BANKS: usize = 64;
 /// Number of bank slots pre-allocated by `default_pattern_bank` — matches
 /// the visible A–H card strip.  Anything higher grows on demand when

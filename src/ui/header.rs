@@ -100,7 +100,7 @@ impl ImpulseApp {
                 // Center column shows ONE of { spectrum, bar oscilloscope }
                 // stacked above the event stream.  Spectrum wins when both
                 // are enabled — the bar oscilloscope is kept in Prefs
-                // mainly for the future rackable-viz wiring (see PLAN.md).
+                // mainly for the future rackable-viz wiring.
                 let show_center_top = show_spectrum || show_bar;
 
                 // Detect once if ANY scope wants a Huth tint.  The detection
@@ -211,7 +211,7 @@ impl ImpulseApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
                         // Spectrum wins when both toggles are on — the bar
                         // oscilloscope is reachable via Prefs for the
-                        // rackable-viz path (see PLAN.md).
+                        // rackable-viz path.
                         if show_spectrum {
                             super::spectrum_header::draw_spectrum_bars(
                                 ui,

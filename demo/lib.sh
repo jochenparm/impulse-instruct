@@ -1161,7 +1161,7 @@ start_opposing_pan_lfo() {
     #
     # Cleanest fix long-term: add `BassLfoTarget::Pan` + a per-voice
     # phase offset so the audio thread runs the anti-phase LFO
-    # natively with zero HTTP traffic — see PLAN.md.
+    # natively with zero HTTP traffic.
     # Usage: start_opposing_pan_lfo [rate_hz=0.15] [depth_0_to_1=0.65]
     local rate="${1:-0.15}"
     local depth="${2:-0.65}"

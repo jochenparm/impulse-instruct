@@ -4,7 +4,7 @@
 // the file's text plus the `.sfz`'s parent directory (used to resolve
 // relative `sample=` paths) and returns a `Vec<SfzRegion>`.
 //
-// Subset (per PLAN.md): `<region>` / `<group>` / `<global>` headers, with
+// Subset: `<region>` / `<group>` / `<global>` headers, with
 // the opcodes:
 //   sample, lokey/hikey/pitch_keycenter, lovel/hivel,
 //   loop_mode, loop_start, loop_end,

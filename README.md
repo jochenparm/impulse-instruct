@@ -278,6 +278,8 @@ The LLM understands musical intent well. When a style doesn't land, the cause is
 
 **What doesn't yet:** the hoover lead exists but doesn't sound like a hoover. Some genre textures are partially wired but not finished.
 
+**Claude models are untested against the live service.** The Anthropic adapter is written from the API documentation and covered by unit tests, but it has never made a real call; only the OpenAI path (inference and speech) has. Expect to adjust the per-model `extra` fields in `config.json` on first use.
+
 ---
 
 ## Test Suites
@@ -332,7 +334,6 @@ Original project: [Tok/impulse-instruct](https://github.com/Tok/impulse-instruct
 |---|---|
 | [docs/multi-agent.md](docs/multi-agent.md) | Multi-agent jamming: setup, presets, control cables, round-robin scheduling |
 | [docs/dev-setup.md](docs/dev-setup.md) | Build from source, architecture, HTTP API reference, Windows cross-compile |
-| [docs/features.md](docs/features.md) | Detailed list of all implemented features |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute styles, tests, model benchmarks, and voice tuning |
 | [docs/colorful-notes.md](docs/colorful-notes.md) | Huth *Farbige Noten* color theory |
 | [docs/ui-design.md](docs/ui-design.md) | UI design principles, grayscale palette, widget system |
