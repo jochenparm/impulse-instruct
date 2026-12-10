@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::midi::alsa_out::{Addr, Message};
 use crate::midi::io::{Port, find_port, queue_time, route};
+use crate::midi::seq::{Addr, Message};
 use crate::model::TrackId;
 use crate::sequencer::render::EventKind;
 
