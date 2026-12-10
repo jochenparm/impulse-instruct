@@ -125,6 +125,44 @@ pub struct Instrument {
     pub plugin: String,
 }
 
+/// Post-instrument stereo balance and fader. Gain is linear; one is unity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StripMix {
+    pub gain: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+impl Default for StripMix {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+
+impl StripMix {
+    pub fn audible(self, any_solo: bool) -> bool {
+        !self.mute && (!any_solo || self.solo)
+    }
+
+    pub fn channel_gains(self, any_solo: bool) -> [f32; 2] {
+        if self.audible(any_solo) {
+            [
+                self.gain * (1.0 - self.pan.max(0.0)),
+                self.gain * (1.0 + self.pan.min(0.0)),
+            ]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
@@ -134,6 +172,8 @@ pub struct Track {
     pub owner: Option<String>,
     pub instrument: Option<Instrument>,
     pub midi_out: Option<MidiOut>,
+    #[serde(default)]
+    pub mix: StripMix,
     pub clips: Vec<Arc<Clip>>,
 }
 
