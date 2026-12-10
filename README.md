@@ -64,6 +64,20 @@ Choose the profile, output port, MIDI channel and parameter in **Devices**. For 
 
 The Producer and players can look up hardware controls by name with `list_device_parameters`. Their `device_param_set` tool uses the output and channel configured on a writable track and sends the named value when the turn takes effect.
 
+## Not yet built
+
+Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
+
+- Saving and reopening a project. The app starts empty. What survives a session is exported audio and MIDI, the sound library, plugin profiles and the studio's MIDI routes.
+- Plugin chains on more than one core. Every chain runs on the audio core, so a project is limited to what one core computes per block.
+- In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
+- Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
+- Level meters, and the engine's state in the window: load, late blocks, helpers without real-time priority.
+- Modulators other than the four LFO shapes, device profiles in the MIDI monitor, program names in a profile. Network MIDI through `rtpmidid` is labelled in the routing matrix but has not been tested.
+- A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
+
+No person has yet checked this build by ear, in a plugin's own window, with MIDI hardware or with a microphone: it is verified by tests, by measuring audio and by a few live model calls. Claude models have not been exercised against the live service.
+
 ## Build and run
 
 Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain.toml`) and the system packages in [docs/dev-setup.md](docs/dev-setup.md), then:
