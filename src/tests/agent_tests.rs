@@ -116,23 +116,16 @@ fn the_label_is_one_short_line() {
     );
 }
 
-/// A model whose last answer arrives only after the user has locked the clip
-/// the turn wrote into.
-struct LockedMeanwhile<'a> {
+/// A model whose last answer arrives only after something else happened.
+struct Meanwhile<F: FnMut()> {
     inner: MockBackend,
-    handle: &'a Handle,
+    happens: F,
 }
 
-impl ChatBackend for LockedMeanwhile<'_> {
+impl<F: FnMut()> ChatBackend for Meanwhile<F> {
     fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
         if self.inner.script.len() == 1 {
-            user(
-                self.handle,
-                "lock",
-                Command::Lock {
-                    target: LockTarget::Clip(ClipId(1)),
-                },
-            );
+            (self.happens)();
         }
         self.inner.round(request)
     }
@@ -155,9 +148,13 @@ fn a_turn_the_conductor_refuses_is_reported_and_changes_nothing() {
         ])),
         Ok(says("Slower, and the clip is empty now.")),
     ];
-    let mut backend = LockedMeanwhile {
+    // The user locks the clip the turn wrote into.
+    let lock = Command::Lock {
+        target: LockTarget::Clip(ClipId(1)),
+    };
+    let mut backend = Meanwhile {
         inner: MockBackend::scripted(script),
-        handle: &handle,
+        happens: || user(&handle, "lock", lock.clone()),
     };
     let lines = ask(
         &mut backend,
@@ -180,6 +177,55 @@ fn a_turn_the_conductor_refuses_is_reported_and_changes_nothing() {
         rev + 1,
         "only the user's lock happened"
     );
+}
+
+#[test]
+fn a_turn_overtaken_by_another_project_lands_nowhere() {
+    let handle = conductor();
+    ask(
+        &mut MockBackend::scripted(beat()),
+        &handle,
+        &mut Memory::default(),
+        "make a beat",
+    );
+    // The other project has the same ids (they start at 0 in each one), so
+    // the turn's commands would apply to it.
+    let other = handle.view().session.clone();
+    let open = || {
+        let opened = handle.open(other.clone(), Vec::new(), Author::User, "Open");
+        opened.recv_timeout(WAIT).unwrap();
+    };
+    let overtaken = |script: Vec<Result<Reply, BackendError>>| {
+        let mut backend = Meanwhile {
+            inner: MockBackend::scripted(script),
+            happens: open,
+        };
+        let outcome = prompt_turn(
+            &mut backend,
+            &handle,
+            &[],
+            &Outside::new(None, "/nonexistent".into()),
+            &mut Memory::default(),
+            "slower",
+            &AtomicBool::new(false),
+        );
+        let note = notes(&outcome.lines).join(" ");
+        assert!(note.contains("another project was opened"), "{note}");
+        assert!(!outcome.applied && outcome.effects.is_empty());
+        let view = handle.view();
+        assert_eq!(view.session.project.tempo.bpm, 120.0);
+        assert_eq!(
+            view.session.project.rev,
+            view.epoch(),
+            "only the open happened"
+        );
+    };
+    // A turn with changes, and one that only talks.
+    overtaken(vec![
+        Ok(calls(&[("set_tempo", json!({ "bpm": 90 }))])),
+        Ok(says("Slower.")),
+    ]);
+    overtaken(vec![Ok(says("Nothing to change."))]);
 }
 
 #[test]

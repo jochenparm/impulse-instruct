@@ -349,7 +349,7 @@ fn a_prepared_turn_is_refused_whole_when_its_ids_moved_and_the_users_edit_stays(
     let (handle, _ports) = started();
     handle.shared().clock.set(true, 1000.0);
     let (turn, expect) = staged_turn();
-    let agent = handle.submit_expecting(turn, expect);
+    let agent = handle.submit_expecting(turn, expect, 0);
     // While the turn waits for its bar, the user adds a clip: it takes id 2,
     // the id the turn's second command writes into.
     assert_eq!(user_adds_a_clip(&handle), ClipId(2));
@@ -378,7 +378,7 @@ fn a_prepared_turn_lands_when_what_happened_meanwhile_created_nothing() {
     let (handle, _ports) = started();
     handle.shared().clock.set(true, 1000.0);
     let (turn, expect) = staged_turn();
-    let agent = handle.submit_expecting(turn, expect.clone());
+    let agent = handle.submit_expecting(turn, expect.clone(), 0);
     handle
         .submit(tx(
             Author::User,
@@ -400,7 +400,7 @@ fn stopping_the_transport_lands_a_waiting_turn_with_its_guard_intact() {
     let (handle, _ports) = started();
     handle.shared().clock.set(true, 1000.0);
     let (turn, expect) = staged_turn();
-    let agent = handle.submit_expecting(turn, expect);
+    let agent = handle.submit_expecting(turn, expect, 0);
     user_adds_a_clip(&handle);
     // The clock stops before the bar line arrives: waiting work is applied
     // at once, and still must not write into the user's clip.
@@ -416,14 +416,14 @@ fn a_prepared_turn_applies_at_once_while_stopped_if_it_creates_what_it_expected(
     let wrong = vec![Created::Clip(ClipId(9))];
     assert!(
         handle
-            .submit_expecting(turn.clone(), wrong)
+            .submit_expecting(turn.clone(), wrong, 0)
             .recv_timeout(WAIT)
             .unwrap()
             .is_err()
     );
     assert_eq!(notes_in(&handle, ClipId(2)), None);
     let done = handle
-        .submit_expecting(turn, expect)
+        .submit_expecting(turn, expect, 0)
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();
@@ -440,6 +440,7 @@ fn empty_agent_turn_gets_a_landing_bar_without_undo_or_a_revision() {
         .submit_expecting(
             tx(Author::Agent("Producer".into()), At::NextBar, vec![]),
             vec![],
+            0,
         )
         .recv_timeout(WAIT)
         .unwrap()
@@ -454,6 +455,7 @@ fn empty_agent_turn_gets_a_landing_bar_without_undo_or_a_revision() {
         .submit_expecting(
             tx(Author::Agent("Producer".into()), At::NextBar, vec![]),
             vec![],
+            0,
         )
         .recv_timeout(WAIT)
         .unwrap()
@@ -655,4 +657,43 @@ fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
     handle.shared().clock.set(false, 0.0);
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+}
+
+#[test]
+fn what_was_prepared_for_a_project_that_went_is_refused() {
+    let (handle, _ports) = started();
+    let tempo = |bpm| {
+        tx(
+            Author::Agent("Producer".into()),
+            At::Now,
+            vec![Command::SetTempo { bpm }],
+        )
+    };
+    let before = handle.view().epoch();
+    // Prepared for the open project: applied.
+    let outcome = handle.submit_in(before, tempo(100.0));
+    outcome.recv_timeout(WAIT).unwrap().unwrap();
+    let opened = handle
+        .open(another_session(), Vec::new(), Author::User, "Open")
+        .recv_timeout(WAIT)
+        .unwrap();
+    // Prepared before the open, arriving after it: refused, with or
+    // without ids it expected to create.
+    let late = handle.submit_in(before, tempo(140.0));
+    let refused = late.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(refused, Refusal::Invalid(crate::conductor::REPLACED.into()));
+    let late = handle.submit_expecting(tempo(140.0), Vec::new(), before);
+    let refused = late.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(refused, Refusal::Invalid(crate::conductor::REPLACED.into()));
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+    // Prepared for the project that is open now: applied.
+    let outcome = handle.submit_expecting(tempo(90.0), Vec::new(), opened);
+    outcome.recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
+    // A sender that names no project is not held to one.
+    handle
+        .submit(tempo(95.0))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
 }

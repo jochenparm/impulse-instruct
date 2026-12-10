@@ -106,10 +106,13 @@ pub enum Request {
     ExternalPlay(ClockSource, u64),
     ExternalStop(ClockSource),
     ClockLost(ClockSource),
-    Tx(Transaction, Option<Reply>, Option<f64>),
+    /// The last field: the project ([`View::epoch`]) the transaction was
+    /// prepared for, if it says.  It is refused once another one is open.
+    Tx(Transaction, Option<Reply>, Option<f64>, Option<u64>),
     /// A transaction prepared on a copy of the project, with what it created
-    /// there.  It is refused whole if it would create anything else here.
-    TxExpecting(Transaction, Reply, Vec<Created>),
+    /// there and that project's epoch.  It is refused whole if it would
+    /// create anything else here, or if another project is open by now.
+    TxExpecting(Transaction, Reply, Vec<Created>, u64),
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>),
     Redo(Option<Sender<Option<String>>>),
@@ -533,7 +536,19 @@ impl Handle {
     /// (for a bar-line transaction, on the bar line).
     pub fn submit(&self, tx: Transaction) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::Tx(tx, Some(reply), None));
+        let _ = self.requests.send(Request::Tx(tx, Some(reply), None, None));
+        outcome
+    }
+
+    /// [`Handle::submit`] for a transaction that was prepared for the
+    /// project of `epoch` ([`View::epoch`]): once another project has been
+    /// opened it is refused with [`REPLACED`], because the ids it names
+    /// mean other things there.  For everything that decides what to send
+    /// some time before it sends it: a turn, a take, a learned controller.
+    pub fn submit_in(&self, epoch: u64, tx: Transaction) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let tx = Request::Tx(tx, Some(reply), None, Some(epoch));
+        let _ = self.requests.send(tx);
         outcome
     }
 
@@ -545,20 +560,23 @@ impl Handle {
     /// a clip in between, this transaction's own ids have moved and its
     /// later commands would name the wrong things.  The conductor therefore
     /// compares what it creates on the live project with `expect` and, if
-    /// they differ, refuses all of it and changes nothing.
+    /// they differ, refuses all of it and changes nothing.  `epoch` is the
+    /// project it was prepared for, as in [`Handle::submit_in`].
     pub fn submit_expecting(
         &self,
         tx: Transaction,
         expect: Vec<Created>,
+        epoch: u64,
     ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::TxExpecting(tx, reply, expect));
+        let tx = Request::TxExpecting(tx, reply, expect, epoch);
+        let _ = self.requests.send(tx);
         outcome
     }
 
     /// Send a transaction without waiting for its outcome.
     pub fn send(&self, tx: Transaction) {
-        let _ = self.requests.send(Request::Tx(tx, None, None));
+        let _ = self.requests.send(Request::Tx(tx, None, None, None));
     }
 
     /// A one-command transaction by the user, applied now.
@@ -574,7 +592,9 @@ impl Handle {
             at: At::Now,
             cmds: vec![cmd],
         };
-        let _ = self.requests.send(Request::Tx(tx, None, gesture_start));
+        let _ = self
+            .requests
+            .send(Request::Tx(tx, None, gesture_start, None));
     }
 
     pub fn undo(&self) -> Receiver<Option<String>> {
@@ -751,11 +771,15 @@ impl Conductor {
                 self.external_transport(Command::Stop, None);
             }
             Request::ExternalPlay(..) | Request::ExternalStop(_) => {}
-            Request::Tx(tx, reply, gesture_start) => {
-                self.schedule(tx, reply, gesture_start, None);
+            Request::Tx(tx, reply, gesture_start, epoch) => {
+                if self.still_open(epoch, &tx, reply.as_ref()) {
+                    self.schedule(tx, reply, gesture_start, None);
+                }
             }
-            Request::TxExpecting(tx, reply, expect) => {
-                self.schedule(tx, Some(reply), None, Some(expect));
+            Request::TxExpecting(tx, reply, expect, epoch) => {
+                if self.still_open(Some(epoch), &tx, Some(&reply)) {
+                    self.schedule(tx, Some(reply), None, Some(expect));
+                }
             }
             Request::Undo(reply) => {
                 let current = self.session.project.clone();
@@ -781,6 +805,22 @@ impl Conductor {
                 let _ = reply.send(self.open(*session, states, author, label));
             }
         }
+    }
+
+    /// Whether the project a transaction was prepared for (`epoch`, if it
+    /// says) is still the open one.  If not, the transaction is refused
+    /// here: requests arrive in order, so nothing prepared for a project
+    /// that went can land on the one that came.
+    fn still_open(&self, epoch: Option<u64>, tx: &Transaction, reply: Option<&Reply>) -> bool {
+        let current = self.opened.as_ref().map_or(0, |opened| opened.rev);
+        if epoch.is_none_or(|epoch| epoch == current) {
+            return true;
+        }
+        log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
+        }
+        false
     }
 
     /// Make another project the session.  Nothing of the one that goes
