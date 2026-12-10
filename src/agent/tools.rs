@@ -6,19 +6,43 @@
 //! session (the [`Stage`]); a command the copy refuses comes back to the
 //! model as a readable reason and stages nothing.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::digest::summarize;
-use crate::command::{Author, Command, Created, Session, apply};
+use crate::command::{Author, Command, Created, Refusal, Session, apply};
 use crate::engine::params::Parameters;
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
-use crate::model::TrackId;
+use crate::model::{SceneId, Track, TrackId};
 
 /// Commands an agent is never offered: only the user may lock and unlock.
 const USER_ONLY: [&str; 2] = ["lock", "unlock"];
+/// The commands a player is offered: its own clips and notes, its cell in a
+/// scene, and its own sound.  Everything else is the Producer's or the user's.
+const PLAYER_COMMANDS: [&str; 12] = [
+    "add_clip",
+    "add_notes",
+    "move_notes",
+    "remove_clip",
+    "remove_notes",
+    "rename_clip",
+    "set_automation",
+    "set_clip_length",
+    "set_mix",
+    "set_param",
+    "set_scene_clip",
+    "write_notes",
+];
+/// The tools only the Producer has, which change who plays rather than the
+/// project.
+const BAND_TOOLS: [&str; 3] = ["hire_player", "dismiss_player", "plan_section"];
+/// A player's one-call tool for its part of the next section.
+const WRITE_PART: &str = "write_part";
+/// How a player's copy of the project marks the tracks it may not write.
+const SOMEONE_ELSE: &str = "someone else";
 /// Most rows a list tool returns; the model narrows its query instead.
 const LIST_ROWS: usize = 40;
 
@@ -36,6 +60,35 @@ pub struct World<'a> {
     pub plugins: &'a [PluginInfo],
     /// The parameters of `plugin` running on a track, if it runs there.
     pub params: &'a dyn Fn(TrackId, &str) -> Option<Arc<Parameters>>,
+    /// The players in the band right now, by name.
+    pub players: &'a [String],
+}
+
+/// Whose turn a stage belongs to: it decides which tools exist and which
+/// tracks may be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Producer,
+    Player,
+}
+
+/// Something a Producer turn decided about the band.  It takes effect when
+/// the turn's transaction has been applied.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// A new player; its tracks are given to it by the turn's transaction.
+    Hire {
+        name: String,
+        style: String,
+    },
+    Dismiss {
+        name: String,
+    },
+    /// The next section: its scene, and what each player should write.
+    Plan {
+        scene: SceneId,
+        briefs: Vec<(String, String)>,
+    },
 }
 
 /// A turn's private copy of the session and what the turn did to it.
@@ -48,9 +101,15 @@ pub struct Stage {
     pub created: Vec<Created>,
     /// Calls that were refused or malformed.
     pub refused: usize,
+    pub scope: Scope,
+    /// What the turn decided about the band.
+    pub effects: Vec<Effect>,
+    /// The scene a player is writing its part for, if this is such a turn.
+    pub scene: Option<SceneId>,
 }
 
 impl Stage {
+    /// A stage for the Producer.
     pub fn new(session: Session, author: Author) -> Stage {
         Stage {
             session,
@@ -58,6 +117,28 @@ impl Stage {
             cmds: Vec::new(),
             created: Vec::new(),
             refused: 0,
+            scope: Scope::Producer,
+            effects: Vec::new(),
+            scene: None,
+        }
+    }
+
+    /// A stage for the player `name`.  On its copy every track that is not
+    /// its own belongs to "someone else", so the ordinary ownership check
+    /// refuses any write outside its tracks; what it stages can therefore
+    /// only ever touch its own.
+    pub fn for_player(mut session: Session, name: &str) -> Stage {
+        for track in &mut session.project.tracks {
+            if track.owner.as_deref() != Some(name) {
+                *track = Arc::new(Track {
+                    owner: Some(SOMEONE_ELSE.into()),
+                    ..Track::clone(track)
+                });
+            }
+        }
+        Stage {
+            scope: Scope::Player,
+            ..Stage::new(session, Author::Agent(name.into()))
         }
     }
 }
@@ -75,16 +156,14 @@ fn read_tool(name: &str, description: &str, properties: Value, required: &[&str]
     }
 }
 
-/// The Producer's tools: the read tools, then every command but the
-/// user-only ones, in the catalog's (alphabetical) order so the list is the
-/// same bytes on every call and the provider can cache it.
-pub fn producer_tools() -> Vec<ToolDef> {
+/// The read tools every agent has.
+fn read_tools() -> Vec<ToolDef> {
     let track = json!({ "type": "integer", "minimum": 0, "description": "Track id." });
     let query = json!({
         "type": ["string", "null"],
         "description": "Words that must all occur in a row, or null for everything."
     });
-    let mut tools = vec![
+    vec![
         read_tool(
             "get_project",
             "The project as it stands in this turn, your own changes included: tempo, tracks, \
@@ -111,17 +190,86 @@ pub fn producer_tools() -> Vec<ToolDef> {
             json!({ "track": track, "query": query }),
             &["track", "query"],
         ),
-    ];
-    tools.extend(
-        COMMAND_TOOLS
-            .iter()
-            .filter(|(name, _)| !USER_ONLY.contains(&name.as_str()))
-            .map(|(name, tool)| ToolDef {
-                name: name.clone(),
-                description: tool.description.clone(),
-                parameters: Value::Object(tool.parameters.clone()),
+    ]
+}
+
+fn command_tools(offered: impl Fn(&str) -> bool) -> impl Iterator<Item = ToolDef> {
+    COMMAND_TOOLS
+        .iter()
+        .filter(move |(name, _)| offered(name))
+        .map(|(name, tool)| ToolDef {
+            name: name.clone(),
+            description: tool.description.clone(),
+            parameters: Value::Object(tool.parameters.clone()),
+        })
+}
+
+/// The Producer's tools: the read tools, the band tools, then every command
+/// but the user-only ones, in the catalog's (alphabetical) order so the list
+/// is the same bytes on every call and the provider can cache it.
+pub fn producer_tools() -> Vec<ToolDef> {
+    let text = |what: &str| json!({ "type": "string", "description": what });
+    let mut tools = read_tools();
+    tools.extend([
+        read_tool(
+            "hire_player",
+            "Add a player to the band and give it tracks. From then on only that player \
+             writes those tracks' clips, notes and sound; you still plan, launch and arrange.",
+            json!({
+                "name": text("A short unique name, e.g. Drummer."),
+                "tracks": { "type": "array", "items": { "type": "integer", "minimum": 0 },
+                            "description": "Ids of tracks that have no owner yet." },
+                "style": text("How this player plays, in a sentence."),
             }),
-    );
+            &["name", "tracks", "style"],
+        ),
+        read_tool(
+            "dismiss_player",
+            "Remove a player from the band. Its tracks keep their clips and have no owner again.",
+            json!({ "name": text("The player's name.") }),
+            &["name"],
+        ),
+        read_tool(
+            "plan_section",
+            "Say what the next section of the jam is: the scene it will play (make it with \
+             add_scene first) and what each player should write for it. Call it once.",
+            json!({
+                "scene": { "type": "integer", "minimum": 0, "description": "The next scene's id." },
+                "briefs": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "player": text("A player's name."),
+                        "task": text("What to write for this section, in a sentence or two."),
+                    },
+                    "required": ["player", "task"],
+                    "additionalProperties": false,
+                }},
+            }),
+            &["scene", "briefs"],
+        ),
+    ]);
+    tools.extend(command_tools(|name| !USER_ONLY.contains(&name)));
+    tools
+}
+
+/// A player's tools: it reads everything and writes its own part.
+pub fn player_tools() -> Vec<ToolDef> {
+    let mut tools = read_tools();
+    let add_clip = &COMMAND_TOOLS["add_clip"].parameters["properties"];
+    tools.push(read_tool(
+        WRITE_PART,
+        "Write your part for the next section in one call: a new clip on your track with \
+         these notes, put into the section's scene. Returns the clip's id.",
+        json!({
+            "track": add_clip["track"],
+            "name": { "type": "string", "description": "A short name for the clip." },
+            "bars": { "type": "integer", "minimum": 1, "maximum": 8,
+                      "description": "Length of the loop in bars; short loops are fine." },
+            "notes": add_clip["notes"],
+        }),
+        &["track", "name", "bars", "notes"],
+    ));
+    tools.extend(command_tools(|name| PLAYER_COMMANDS.contains(&name)));
     tools
 }
 
@@ -248,6 +396,213 @@ fn check_world(stage: &Stage, world: &World<'_>, cmd: &Command) -> Result<(), St
     Ok(())
 }
 
+/// Stage `cmds` together: all of them, or none and the reason.
+fn stage_all(
+    stage: &mut Stage,
+    world: &World<'_>,
+    cmds: Vec<Command>,
+) -> Result<Vec<Created>, String> {
+    let mut session = stage.session.clone();
+    let mut created = Vec::new();
+    for cmd in &cmds {
+        check_world(stage, world, cmd)?;
+        // `apply` consumes the session; the clone shares the project's data.
+        let (next, made) =
+            apply(session, cmd, &stage.author, 0).map_err(|refusal| match refusal {
+                Refusal::NotYours { track, owner } if owner == SOMEONE_ELSE => {
+                    format!("{track} is not yours: you write only your own tracks")
+                }
+                other => other.to_string(),
+            })?;
+        session = next;
+        created.extend(made);
+    }
+    stage.session = session;
+    stage.cmds.extend(cmds);
+    stage.created.extend(created.iter().copied());
+    Ok(created)
+}
+
+/// Fields of a command that hold the id of a track, clip, scene, insert or
+/// bus.  All of them come from one counter, so an id names one thing only.
+const ID_FIELDS: [&str; 5] = ["bus", "clip", "insert", "scene", "track"];
+
+fn id_of(created: &Created) -> Option<u64> {
+    let value = serde_json::to_value(created).ok()?;
+    value.as_object()?.values().next()?.as_u64()
+}
+
+fn remap(value: &mut Value, ids: &BTreeMap<u64, u64>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                match field.as_u64().and_then(|old| ids.get(&old)) {
+                    Some(new) if ID_FIELDS.contains(&name.as_str()) => *field = json!(new),
+                    _ => remap(field, ids),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| remap(item, ids)),
+        _ => {}
+    }
+}
+
+/// Stage a finished turn again on `fresh`, a newer copy of the session.
+///
+/// Ids come from a counter, so turns prepared at the same time hand out the
+/// same ones, and whoever lands second would name the wrong things.  Here
+/// every command is applied again in order; whenever one creates something,
+/// its old id (from `created`, in order) is mapped to the new one, and later
+/// commands are rewritten through that map.  Returns the stage holding the
+/// rewritten turn, and the map for anything else that kept an old id.
+pub fn replay(
+    mut fresh: Stage,
+    world: &World<'_>,
+    cmds: &[Command],
+    created: &[Created],
+) -> Result<(Stage, BTreeMap<u64, u64>), String> {
+    let mut ids = BTreeMap::new();
+    let mut old = created.iter();
+    for cmd in cmds {
+        let mut value = serde_json::to_value(cmd).map_err(|e| e.to_string())?;
+        remap(&mut value, &ids);
+        let cmd: Command = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        for new in stage_all(&mut fresh, world, vec![cmd])? {
+            if let (Some(old), Some(new)) = (old.next().and_then(id_of), id_of(&new)) {
+                ids.insert(old, new);
+            }
+        }
+    }
+    Ok((fresh, ids))
+}
+
+fn text_arg(args: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match args.get(key).and_then(Value::as_str).map(str::trim) {
+        Some(text) if !text.is_empty() => Ok(text.to_string()),
+        _ => Err(format!("{key} must be a non-empty string")),
+    }
+}
+
+/// The Producer's band tools.
+fn band(
+    stage: &mut Stage,
+    world: &World<'_>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    match name {
+        "hire_player" => {
+            let player = text_arg(args, "name")?;
+            let hired = |e: &Effect| matches!(e, Effect::Hire { name, .. } if *name == player);
+            if player == crate::agent::PRODUCER
+                || world.players.contains(&player)
+                || stage.effects.iter().any(hired)
+            {
+                return Err(format!("the name {player} is taken"));
+            }
+            let tracks: Vec<TrackId> = args
+                .get("tracks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    id.as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                        .map(TrackId)
+                })
+                .collect();
+            if tracks.is_empty() {
+                return Err("a player needs at least one track".into());
+            }
+            let give = tracks
+                .iter()
+                .map(|&track| Command::SetOwner {
+                    track,
+                    owner: Some(player.clone()),
+                })
+                .collect();
+            stage_all(stage, world, give)?;
+            let style = text_arg(args, "style").unwrap_or_default();
+            stage.effects.push(Effect::Hire {
+                name: player,
+                style,
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "dismiss_player" => {
+            let player = text_arg(args, "name")?;
+            if !world.players.contains(&player) {
+                return Err(format!("there is no player {player}"));
+            }
+            stage.effects.push(Effect::Dismiss { name: player });
+            Ok(json!({ "ok": true }))
+        }
+        "plan_section" => {
+            let scene = args
+                .get("scene")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .map(SceneId)
+                .filter(|id| stage.session.project.scene(*id).is_some())
+                .ok_or("scene must be the id of a scene; make one with add_scene first")?;
+            let mut briefs = Vec::new();
+            for brief in args
+                .get("briefs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let brief = brief.as_object().ok_or("each brief is an object")?;
+                let player = text_arg(brief, "player")?;
+                if !world.players.contains(&player) {
+                    return Err(format!(
+                        "there is no player {player}; the band is: {}",
+                        world.players.join(", ")
+                    ));
+                }
+                briefs.push((player, text_arg(brief, "task")?));
+            }
+            stage.effects.retain(|e| !matches!(e, Effect::Plan { .. }));
+            stage.effects.push(Effect::Plan { scene, briefs });
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+/// A player's part for the section being written: a clip and its cell in
+/// the scene, both or neither.
+fn write_part(
+    stage: &mut Stage,
+    world: &World<'_>,
+    mut args: Map<String, Value>,
+) -> Result<Value, String> {
+    let scene = stage
+        .scene
+        .ok_or("no section is being written right now; edit your playing clip instead")?;
+    let track = track_arg(&args)?;
+    args.insert("launch".into(), Value::Null);
+    let add = from_named("add_clip", args)?;
+    let before = (stage.session.clone(), stage.cmds.len(), stage.created.len());
+    let created = stage_all(stage, world, vec![add])?;
+    let Some(&Created::Clip(clip)) = created.first() else {
+        return Err("the clip was not created".into());
+    };
+    let cell = Command::SetSceneClip {
+        scene,
+        track,
+        clip: Some(clip),
+    };
+    if let Err(reason) = stage_all(stage, world, vec![cell]) {
+        // The clip without its cell would never be heard: take it back.
+        stage.session = before.0;
+        stage.cmds.truncate(before.1);
+        stage.created.truncate(before.2);
+        return Err(reason);
+    }
+    Ok(json!({ "ok": true, "created": Created::Clip(clip) }))
+}
+
 fn write(
     stage: &mut Stage,
     world: &World<'_>,
@@ -257,15 +612,18 @@ fn write(
     if USER_ONLY.contains(&name) {
         return Err("only the user may lock and unlock".into());
     }
-    let cmd = from_named(name, args)?;
-    check_world(stage, world, &cmd)?;
-    // `apply` consumes the session; the clone shares the project's data.
-    let (session, created) = apply(stage.session.clone(), &cmd, &stage.author, 0)
-        .map_err(|refusal| refusal.to_string())?;
-    stage.session = session;
-    stage.cmds.push(cmd);
-    stage.created.extend(created);
-    Ok(match created {
+    match stage.scope {
+        Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),
+        Scope::Player if name == WRITE_PART => return write_part(stage, world, args),
+        Scope::Player if !PLAYER_COMMANDS.contains(&name) => {
+            return Err(format!(
+                "{name} is not a player's tool: you write your own clips, notes and sound"
+            ));
+        }
+        _ => {}
+    }
+    let created = stage_all(stage, world, vec![from_named(name, args)?])?;
+    Ok(match created.first() {
         Some(created) => json!({ "ok": true, "created": created }),
         None => json!({ "ok": true }),
     })

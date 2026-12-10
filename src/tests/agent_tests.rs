@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::agent::{Line, Memory, Who, label, take_turn};
+use crate::agent::{Line, Memory, Who, label, prompt_turn};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor::{Handle, spawn};
 use crate::llm::backend::BackendError;
@@ -27,7 +27,7 @@ fn ask(
     memory: &mut Memory,
     prompt: &str,
 ) -> Vec<Line> {
-    take_turn(
+    prompt_turn(
         backend,
         handle,
         &[],
@@ -35,6 +35,7 @@ fn ask(
         prompt,
         &AtomicBool::new(false),
     )
+    .lines
 }
 
 fn user(handle: &Handle, label: &str, cmd: Command) {

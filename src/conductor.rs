@@ -37,6 +37,10 @@ const POLL: Duration = Duration::from_millis(5);
 /// Slots in the rings to and from the clock.
 const RING: usize = 64;
 
+/// Why a transaction sent with [`Handle::submit_expecting`] is refused when
+/// it would not create what it was prepared to create.
+pub const IDS_MOVED: &str = "the project changed while this was prepared, so nothing was applied";
+
 /// What an applied transaction produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Done {
@@ -578,9 +582,9 @@ impl Conductor {
             .check_plugins(&tx, &mut before.project, gesture_start)
             .and_then(|()| apply_tx(session, &tx, at_tick))
             .and_then(|applied| match &expect {
-                Some(expect) if *expect != applied.created => Err(Refusal::Invalid(
-                    "the project changed while this was prepared, so nothing was applied".into(),
-                )),
+                Some(expect) if *expect != applied.created => {
+                    Err(Refusal::Invalid(IDS_MOVED.into()))
+                }
                 _ => Ok(applied),
             });
         let outcome = outcome.map(|applied| {
