@@ -103,8 +103,11 @@ pub enum ClockSource {
 
 pub enum Request {
     ExternalTempo(ClockSource, Option<f64>),
-    ExternalPlay(ClockSource, u64),
-    ExternalStop(ClockSource),
+    ExternalTransport {
+        source: ClockSource,
+        from_tick: Option<u64>,
+        epoch: u64,
+    },
     ClockLost(ClockSource),
     /// The last field: the project ([`View::epoch`]) the transaction was
     /// prepared for, if it says.  It is refused once another one is open.
@@ -454,7 +457,7 @@ impl Handle {
     }
 
     pub fn external_play_from(&self, source: ClockSource, tick: u64) {
-        let _ = self.requests.send(Request::ExternalPlay(source, tick));
+        self.external_transport_in(self.view().epoch(), source, Some(tick));
     }
 
     /// Release the vanished clock and stop only playback it started.
@@ -463,7 +466,21 @@ impl Handle {
     }
 
     pub fn external_stop(&self, source: ClockSource) {
-        let _ = self.requests.send(Request::ExternalStop(source));
+        self.external_transport_in(self.view().epoch(), source, None);
+    }
+
+    /// A locate/play or stop observed on this project. A clock's tempo outlives it.
+    pub(crate) fn external_transport_in(
+        &self,
+        epoch: u64,
+        source: ClockSource,
+        from_tick: Option<u64>,
+    ) {
+        let _ = self.requests.send(Request::ExternalTransport {
+            source,
+            from_tick,
+            epoch,
+        });
     }
 
     pub fn view(&self) -> Arc<View> {
@@ -772,21 +789,27 @@ impl Conductor {
                 }
                 self.set_clock_tempo(source, None);
             }
-            Request::ExternalPlay(source, from_tick)
-                if self.follows(source)
-                    && (source == ClockSource::Midi || self.session.perf.playing) =>
-            {
-                // A locate changes the meaning of the previously queued bar.
-                self.before_bar = None;
-                self.external_transport(Command::Play, Some(from_tick));
-                if source == ClockSource::Midi {
-                    self.transport_source = Some(source);
+            Request::ExternalTransport {
+                source,
+                from_tick,
+                epoch,
+            } => {
+                if epoch != self.epoch() || !self.follows(source) {
+                    return;
+                }
+                match from_tick {
+                    Some(tick) if source == ClockSource::Midi || self.session.perf.playing => {
+                        // A locate changes the meaning of the previously queued bar.
+                        self.before_bar = None;
+                        self.external_transport(Command::Play, Some(tick));
+                        if source == ClockSource::Midi {
+                            self.transport_source = Some(source);
+                        }
+                    }
+                    None => self.external_transport(Command::Stop, None),
+                    Some(_) => {}
                 }
             }
-            Request::ExternalStop(source) if self.follows(source) => {
-                self.external_transport(Command::Stop, None);
-            }
-            Request::ExternalPlay(..) | Request::ExternalStop(_) => {}
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
                     self.schedule(tx, reply, gesture_start, None);
@@ -823,13 +846,16 @@ impl Conductor {
         }
     }
 
+    fn epoch(&self) -> u64 {
+        self.opened.as_ref().map_or(0, |opened| opened.rev)
+    }
+
     /// Whether the project a transaction was prepared for (`epoch`, if it
     /// says) is still the open one.  If not, the transaction is refused
     /// here: requests arrive in order, so nothing prepared for a project
     /// that went can land on the one that came.
     fn still_open(&self, epoch: Option<u64>, tx: &Transaction, reply: Option<&Reply>) -> bool {
-        let current = self.opened.as_ref().map_or(0, |opened| opened.rev);
-        if epoch.is_none_or(|epoch| epoch == current) {
+        if epoch.is_none_or(|epoch| epoch == self.epoch()) {
             return true;
         }
         log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
