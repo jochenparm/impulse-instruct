@@ -80,6 +80,55 @@ fn placements_trim_notes_leave_gaps_and_loop_from_a_nonzero_tick_on_the_sample()
 }
 
 #[test]
+fn placements_carry_their_clip_automation_through_the_loop() {
+    let mut s = edit(
+        placed(),
+        json!({"cmd":"set_automation","clip":1,"target":{"insert":null,"id":7},
+               "points":[{"tick":0,"value":0.0},{"tick":50,"value":1.0}]}),
+    );
+    s = edit(s, json!({"cmd":"play"}));
+    s = edit(
+        s,
+        json!({"cmd":"set_loop_region","region":{"start":100,"end":550}}),
+    );
+    // One tick per frame: clip 1 plays at 100..300, and at 550..750 after
+    // the loop; clip 2 (500..550) has no automation.
+    for block in [64, 127, 256, 1024] {
+        let params: Vec<(u32, f64)> = rendered(&s, block, 800)
+            .into_iter()
+            .filter_map(|(at, kind)| match kind {
+                EventKind::Param {
+                    insert: None,
+                    id: 7,
+                    value,
+                } => Some((at, value)),
+                EventKind::Param { .. } => panic!("{kind:?}"),
+                _ => None,
+            })
+            .collect();
+        for start in [100, 550] {
+            assert!(params.contains(&(start, 0.0)), "block {block}: {params:?}");
+            assert!(
+                params.contains(&(start + 50, 1.0)),
+                "block {block}: {params:?}"
+            );
+        }
+        for (at, value) in params {
+            let local = match at {
+                100..300 => at - 100,
+                550..750 => at - 550,
+                _ => panic!("block {block}: automation at {at}"),
+            };
+            let want = f64::from(local.min(50)) / 50.0;
+            assert!(
+                (value - want).abs() < 1e-9,
+                "block {block}: {value} at {at}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_live_scene_takes_over_only_its_lane_and_can_return_to_timeline() {
     let mut s = edit(placed(), json!({"cmd":"play_timeline"}));
     s = apply(

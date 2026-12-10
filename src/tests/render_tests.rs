@@ -47,6 +47,7 @@ fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
             launch: 0,
             duration: None,
             notes: Arc::new(notes),
+            automation: Arc::default(),
         }],
         switch_at: None,
     }
@@ -84,6 +85,7 @@ fn play(
             let (on, pitch) = match e.kind {
                 EventKind::NoteOn { pitch, .. } => (true, pitch),
                 EventKind::NoteOff { pitch } => (false, pitch),
+                EventKind::Param { .. } => panic!("no automation here"),
             };
             events.push((at + u64::from(e.frame), on, pitch));
         }
@@ -322,4 +324,84 @@ fn mute_cuts_a_held_midi_note_at_the_switch_sample() {
     let (events, switched) = play(a, Some((128, b)), 128, 512);
     assert_eq!(switched, Some(250));
     assert_eq!(events, vec![(0, true, 60), (250, false, 60)]);
+}
+
+/// A one-lane automation of insert 5's parameter 1 in a 960-tick clip.
+fn automated(bpm: f64, points: &[(u32, f64)]) -> PlaybackSnapshot {
+    use crate::model::{AutoPoint, Automation, InsertId, ParamTarget};
+    let mut s = snap(bpm, 0.0, 960, Vec::new());
+    s.tracks[0].automation = Arc::new(vec![Automation {
+        target: ParamTarget {
+            insert: Some(InsertId(5)),
+            id: 1,
+        },
+        points: points
+            .iter()
+            .map(|&(tick, value)| AutoPoint { tick, value })
+            .collect(),
+    }]);
+    s
+}
+
+/// The parameter events of `samples` samples in blocks of `block`:
+/// (sample, value).
+fn param_events(cur: &PlaybackSnapshot, block: u32, samples: u64) -> Vec<(u64, f64)> {
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    let mut out = Events::with_capacity(256);
+    let mut events = Vec::new();
+    for start in (0..samples).step_by(block as usize) {
+        render_block(cur, None, &mut state, block, RATE, &mut out);
+        for e in out.as_slice() {
+            let EventKind::Param { insert, id, value } = e.kind else {
+                panic!("only automation here: {e:?}");
+            };
+            let five = Some(crate::model::InsertId(5));
+            assert_eq!((e.track, insert, id), (TrackId(0), five, 1));
+            events.push((start + u64::from(e.frame), value));
+        }
+    }
+    events
+}
+
+#[test]
+fn automation_sets_its_value_where_each_block_starts_and_on_each_point() {
+    let cur = automated(120.0, &[(2, 0.5), (500, 1.0)]);
+    let lane = cur.tracks[0].automation[0].clone();
+    // Two passes of the clip, in blocks of 4 ticks and of 3.08 ticks.
+    for block in [100u32, 77] {
+        let events = param_events(&cur, block, 2 * 960 * SPT);
+        let mut expected: Vec<(u64, f64)> = (0..2 * 960 * SPT)
+            .step_by(block as usize)
+            .map(|b| (b, lane.value_at(b as f64 / SPT as f64 % 960.0).unwrap()))
+            .collect();
+        for pass in [0, 960] {
+            for (tick, value) in [(2, 0.5), (500, 1.0)] {
+                let at = (pass + tick) * SPT;
+                if !at.is_multiple_of(u64::from(block)) {
+                    expected.push((at, value));
+                }
+            }
+        }
+        expected.sort_by_key(|e| e.0);
+        let same = |(a, x): &(u64, f64), (b, y): &(u64, f64)| a == b && (x - y).abs() < 1e-9;
+        assert!(
+            events.len() == expected.len() && events.iter().zip(&expected).all(|(e, x)| same(e, x)),
+            "block size {block}: {events:?} against {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn a_point_on_the_frame_a_block_starts_leaves_one_value_there() {
+    // At 123 BPM a tick is 24.39 samples: the block from sample 1024
+    // starts at tick 41.984, and the point at tick 42 falls on that frame.
+    let cur = automated(123.0, &[(0, 0.0), (42, 1.0)]);
+    let events = param_events(&cur, 64, 1088);
+    let at_1024: Vec<f64> = events
+        .iter()
+        .filter(|(at, _)| *at == 1024)
+        .map(|(_, v)| *v)
+        .collect();
+    assert_eq!(at_1024, [1.0]);
 }
