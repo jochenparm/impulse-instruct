@@ -22,8 +22,16 @@ use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
 use super::sounds::{self, Sound};
 
 /// Commands an agent is never offered: only the user may lock and unlock,
-/// and route MIDI.
-const USER_ONLY: [&str; 5] = ["lock", "unlock", "add_route", "set_route", "remove_route"];
+/// route MIDI and bind controllers.
+const USER_ONLY: [&str; 7] = [
+    "lock",
+    "unlock",
+    "add_route",
+    "set_route",
+    "remove_route",
+    "bind",
+    "unbind",
+];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
 const PLAYER_COMMANDS: [&str; 12] = [
@@ -815,7 +823,7 @@ fn write(
     args: Map<String, Value>,
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
-        return Err("only the user may lock, unlock and route MIDI".into());
+        return Err("only the user may lock, unlock, route MIDI and bind controllers".into());
     }
     match stage.scope {
         Scope::Producer if BAND_TOOLS.contains(&name) => return band(stage, world, name, &args),
