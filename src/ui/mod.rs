@@ -39,6 +39,7 @@ enum Editor {
     Scenes,
     Timeline,
     MixerRouting,
+    MidiRouting,
 }
 
 pub struct Shell {
@@ -53,6 +54,7 @@ pub struct Shell {
     tracks: tracks::Tracks,
     mixer: mixer::Mixer,
     mixer_routing: mixer_routing::MixerRouting,
+    midi_routing: routing::Routing,
     roll: piano_roll::PianoRoll,
     producer: producer::ProducerPanel,
     editor: Editor,
@@ -80,6 +82,7 @@ impl Shell {
             tracks: Default::default(),
             mixer: Default::default(),
             mixer_routing: Default::default(),
+            midi_routing: Default::default(),
             roll: Default::default(),
             producer: producer::ProducerPanel::new(agent),
             editor: Editor::Piano,
@@ -267,7 +270,16 @@ impl eframe::App for Shell {
                     ui.selectable_value(&mut self.editor, Editor::Scenes, "Scenes & song");
                     ui.selectable_value(&mut self.editor, Editor::Timeline, "Timeline");
                     ui.selectable_value(&mut self.editor, Editor::MixerRouting, "Mixer routing");
+                    ui.selectable_value(&mut self.editor, Editor::MidiRouting, "MIDI routing");
                 });
+                if self.editor == Editor::MidiRouting {
+                    ScrollArea::vertical()
+                        .id_salt("midi_routing")
+                        .show(ui, |ui| {
+                            self.midi_routing.show(ui, &session.project, &self.handle);
+                        });
+                    return;
+                }
                 if self.editor == Editor::MixerRouting {
                     ScrollArea::vertical()
                         .id_salt("mixer_routing")
