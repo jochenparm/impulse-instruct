@@ -12,6 +12,7 @@ cargo test --workspace               # unit tests, no network/audio/display
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
 ./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
 cargo test live_ -- --ignored        # billed live checks, need a key
+cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
 ./scripts/run-tests.sh --coverage    # HTML coverage report
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
 ```
@@ -27,11 +28,18 @@ Linux only.
 
 | Path | Purpose |
 |------|---------|
-| `src/main.rs` | Command line, logging, HTTP API thread, the window. |
-| `src/ui/mod.rs` | The window (`Shell`): transport bar, track list, arrangement, mixer, agents and console panes. |
+| `src/main.rs` | Command line, logging; starts the conductor, clock, MIDI output, HTTP API and window. |
+| `src/model/mod.rs` | The project: tracks, clips, notes (960 ticks per quarter; probability, ratchet, A:B condition), tempo, locks; `Performance` = what plays (not saved, not undone). Shared pointers inside, so snapshots are cheap. |
+| `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
+| `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
+| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. |
+| `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table. |
+| `src/clock.rs` | Renders blocks 20 ms ahead of real time and stamps note events with when they should sound (until the sound card drives `render_block`). |
+| `src/midi/alsa_out.rs`, `src/midi/io.rs` | MIDI out per track: one ALSA sequencer client, queue on the high-resolution timer at 4000 ticks/s, events scheduled at their real time; a note-off follows its note-on's port. |
+| `src/ui/mod.rs` | The window (`Shell`): transport bar (play/stop, tempo, position), track list, arrangement, mixer, agents and console panes. Ctrl+Z / Ctrl+Shift+Z undo and redo. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
-| `src/api/mod.rs` | axum HTTP API (on by default, 127.0.0.1:8765). |
+| `src/api/mod.rs`, `src/api/cmd.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions. |
 | `src/api/guard.rs` | Who may call the API: `Origin`/`Host` check always, Bearer token for non-loopback binds. |
 | `src/llm/backend.rs` | Cloud backend: OpenAI chat-completions and Anthropic messages wire formats, error taxonomy, session token counter. Everything but `post` is pure. |
 | `src/llm/tool_schema.rs` | Strict tool schemas derived from Rust types (schemars) for the Responses API. |
@@ -40,7 +48,7 @@ Linux only.
 | `src/config.rs` | `config.json`: providers, models (with per-model `extra` request fields), speech model and voices, session token budget. |
 | `src/secrets.rs` | API keys and the API token: environment first, then `.env`. |
 | `src/console.rs` | Logger: stderr plus the console pane. |
-| `src/history.rs` | Labelled undo/redo over snapshots. |
+| `src/history.rs` | Labelled undo/redo over snapshots (the conductor keeps the project's). |
 | `src/music/`, `src/sequencer/`, `src/midi/` | Scales, chords, runs; cycle conditions, probability, Euclidean, swing; SMF and MIDI clock helpers. |
 | `src/audio/` | Audio analysis (`analysis`, `spectrum`, `onset`) and the master's safety `limiter`. |
 | `crates/km-ipc` | Helper control protocol and shared-memory hand-over; the only engine crate the app links. |
@@ -69,6 +77,9 @@ significant code. Key rules:
 1. **Audio threads never allocate, lock or wait.**
 2. **The app never loads plugin code.** Plugins run in `km-host` processes; CI fails if a hosting crate enters the app's dependency tree.
 3. **Core logic is pure.** Side effects stay at the edges (UI, API, network, threads).
+   **Every change to the project is a `Command` in a `Transaction` sent to the conductor**;
+   nothing else writes the session. A new command is one enum variant; the exhaustive
+   matches show every place that must handle it.
 4. **API keys never enter shared or saved state.** Look them up through `secrets::get` at call time.
 5. **Every cloud call is billed.** Count its tokens (`backend::add_session_tokens`) and respect the session budget.
 6. **The HTTP API stays behind `api::guard`.** Don't add routes outside the guarded router, and don't open CORS.
@@ -82,8 +93,24 @@ significant code. Key rules:
 - clack-host / clack-extensions 0.2 (CLAP), vst3 0.3 (VST3), livi 0.9 (LV2), x11rb 0.13 - in `km-host` only
 - rustix 1, rtrb 0.4 - shared memory, futexes, lock-free rings
 
+## HTTP API (port 8765, loopback only by default)
+
+Requests with a non-loopback `Origin` or `Host` are refused. `--api-host <addr>` binds
+another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
+
+```
+GET  /api/status                 name and version
+GET  /api/project                project, performance, undo/redo labels
+POST /api/cmd                    {"cmd": "add_track", "name": "Bass", "role": "bass"}
+POST /api/cmd                    {"label": "...", "at": "next_bar", "cmds": [ ... ]}   one transaction
+GET  /api/log?since=<rev>        log entries after a revision
+POST /api/undo, /api/redo
+GET  /api/midi/ports             ALSA sequencer ports a track can send to
+```
+
+`POST /api/cmd` answers `{"rev", "created"}`, or 409 with the refusal.
+
 ## Not yet built
 
-- The project model, command set, clock and MIDI I/O.
-- Plugins playing inside the app (the helper and its backends exist).
+- Plugins playing inside the app (the helper and its backends exist); audio output.
 - Editors (piano roll, step grid, scenes, timeline), the mixer, the agents, MCP.
