@@ -2,7 +2,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use super::{CHUNK_BYTES, save_new_profile_in, write_device_profile};
+use super::{CHUNK_BYTES, from_file, save_new_profile_in, write_device_profile};
 use crate::llm::chat::{Item, Reply, Stop};
 use crate::llm::mock::{MockBackend, calls, says};
 use crate::midi::device::{DeviceProfile, encode_param, load_profile};
@@ -182,4 +182,38 @@ fn saves_a_new_unreviewed_file_and_preserves_every_byte_on_collision() {
     assert!(save_new_profile_in(&dir, "../escaped", &profile).is_err());
     assert!(!root.join("escaped.json").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_profile_is_made_from_a_documentation_file_once() {
+    let dir = std::env::temp_dir().join(format!("km-device-file-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let chart = dir.join("chart.txt");
+    fs::write(&chart, "CC 74: filter cutoff, 0 to 127").unwrap();
+    let mut backend = MockBackend::scripted([Ok(describes(&[cutoff()]))]);
+    let path = from_file(&mut backend, "Tabletop Synth!", &chart, &dir).unwrap();
+    assert!(path.ends_with("tabletop-synth.json"), "{}", path.display());
+    let profile = load_profile(&dir, "tabletop-synth").unwrap();
+    assert!(!profile.reviewed());
+    assert_eq!(profile.definition().name, "Tabletop Synth!");
+    // The device and its documentation are what the model was given.
+    let Item::User(asked) = &backend.seen[0][0] else {
+        panic!("no request")
+    };
+    assert_eq!(
+        asked,
+        "Device: Tabletop Synth!\n\nCC 74: filter cutoff, 0 to 127"
+    );
+
+    // It is there now: asking again fails before a model is called.
+    let mut unused = MockBackend::scripted([]);
+    let why = from_file(&mut unused, "tabletop synth", &chart, &dir).unwrap_err();
+    assert!(why.contains("is there already"), "{why}");
+    assert!(unused.seen.is_empty());
+    // So does a file that cannot be read.
+    let why = from_file(&mut unused, "Other", &dir.join("missing.txt"), &dir).unwrap_err();
+    assert!(why.contains("missing.txt"), "{why}");
+    assert!(unused.seen.is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }

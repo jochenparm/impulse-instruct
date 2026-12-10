@@ -38,6 +38,10 @@ const USAGE: &str = "\
 Kapellmeister - an AI-first MIDI sequencer and plugin host
 
 USAGE: kapellmeister [OPTIONS]
+       kapellmeister device-profile <name> <file>
+           Have the Producer's model write a profile of a hardware device
+           from its MIDI documentation (a text file) into
+           ~/.kapellmeister/devices/. One billed job; no window opens.
 
 OPTIONS:
   --no-api            Do not start the HTTP API (default: on)
@@ -104,8 +108,39 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(parsed)
 }
 
+/// `kapellmeister device-profile <name> <file>`: one billed job, no window.
+fn device_profile(name: &str, file: &str) -> Result<String, String> {
+    use kapellmeister::llm::backend::{HttpBackend, session_spent_usd};
+    use kapellmeister::{config, midi::device::profile_dir};
+
+    let cfg = config::get();
+    let model = config::role_model(cfg, &cfg.roles.producer, &config::selectable_models());
+    let mut backend = HttpBackend::for_model(&model, cfg).map_err(|e| e.to_string())?;
+    let chart = std::path::Path::new(file);
+    let path = agent::device_profile::from_file(&mut backend, name, chart, &profile_dir())?;
+    Ok(format!(
+        "Wrote {} with {model} (${:.3}).\n\
+         It is a draft. Check every message against the device's documentation, then set\n\
+         \"reviewed\" to true in the file: until then nothing of it is sent to the device.",
+        path.display(),
+        session_spent_usd()
+    ))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, name, file] = args.as_slice()
+        && command == "device-profile"
+    {
+        match device_profile(name, file) {
+            Ok(done) => println!("{done}"),
+            Err(why) => {
+                eprintln!("kapellmeister: {why}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let args = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
