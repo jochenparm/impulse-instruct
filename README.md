@@ -17,8 +17,9 @@ The built-in synthesizer, its effects and the old agent pipeline are gone. What 
 - **The window** lets you add tracks and clips, draw or move notes on a sixteenth-note grid, and launch a clip from the track list. The mixer has gain, pan, mute and solo for each track.
 - **Plugins that play**: each track can have an instrument, a CLAP, VST3 or LV2 plugin running in a helper process of its own. The sound card's callback hands it the track's notes through shared memory, to the sample, and mixes the tracks through a safety limiter. A plugin that crashes or hangs goes silent instead of taking the program down, and a reload brings it back with its last sound. Plugin windows open from the API. [docs/p0-probe-results.md](docs/p0-probe-results.md) has what the hand-over costs.
 - **The HTTP API** behind its access guard: commands, plugins, the engine and audio devices.
+- **The Producer**, an agent you talk to in the side panel. It looks at the project, then changes it with the same commands you use: tracks, instruments, clips, notes, parameters, the mix. Everything one request changes lands together on the next bar line and is one undo step, labelled with what you asked. It cannot touch what you locked, and it can only load plugins that are installed. What you type, and the project's contents, go to the model's provider; each request costs money.
 
-Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes. The Producer agent comes next.
+Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
 ## Build and run
 
@@ -41,7 +42,7 @@ OPENAI_API_KEY=sk-...        # agents on OpenAI models, and speech
 ANTHROPIC_API_KEY=sk-ant-... # agents on Claude models
 ```
 
-Providers and models are data in `config.json` (a model id is `<provider>:<model>`); per-model request fields go in the model's `extra` object. Claude models are untested against the live service: the Anthropic adapter is unit-tested but has never made a real call.
+Providers and models are data in `config.json` (a model id is `<provider>:<model>`); per-model request fields go in the model's `extra` object, and its `price` in dollars per million tokens. `roles` says which model the Producer uses, and `budget_usd` is what one session may spend before cloud calls stop (0 = no limit); the panel shows what has been spent. Without a key, or with `--mock`, a keyword stand-in answers instead of a model and nothing is sent or billed. Claude models are untested against the live service: the Anthropic adapter is unit-tested but has never made a real call.
 
 ## HTTP API
 
