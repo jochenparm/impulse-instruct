@@ -32,6 +32,7 @@ fn n(id: u32, start: u32, len: u32, pitch: u8) -> Note {
 
 fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
     PlaybackSnapshot {
+        song: None,
         rev: 0,
         tempo: Tempo {
             bpm,

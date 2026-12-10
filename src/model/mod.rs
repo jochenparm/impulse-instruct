@@ -6,6 +6,8 @@
 //! What is playing right now ([`Performance`]) is kept apart: it is not saved
 //! and not undone.
 
+pub mod song;
+pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -229,13 +231,27 @@ pub struct Project {
     pub tempo: Tempo,
     pub tracks: Vec<Arc<Track>>,
     pub locks: BTreeSet<LockTarget>,
-    /// The id the next track or clip gets.
+    #[serde(default)]
+    pub scenes: Vec<Arc<Scene>>,
+    #[serde(default)]
+    pub song: Arc<Song>,
+    /// The id the next track, clip or scene gets.
     pub next_id: u32,
     /// Bumped once by every change.
     pub rev: u64,
 }
 
 impl Project {
+    pub fn scene(&self, id: SceneId) -> Option<&Scene> {
+        self.scenes.iter().find(|s| s.id == id).map(Arc::as_ref)
+    }
+
+    pub fn scene_mut(&mut self, id: SceneId) -> Option<&mut Scene> {
+        self.scenes
+            .iter_mut()
+            .find(|s| s.id == id)
+            .map(Arc::make_mut)
+    }
     pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
         self.tracks.iter().find(|t| t.id == id)
     }
@@ -264,4 +280,14 @@ pub struct Active {
 pub struct Performance {
     pub playing: bool,
     pub active: BTreeMap<TrackId, Active>,
+    #[serde(default)]
+    pub song: Option<SongTransport>,
+}
+
+impl Performance {
+    pub fn take_over(&mut self, track: TrackId) {
+        if let Some(song) = &mut self.song {
+            song.overrides.insert(track);
+        }
+    }
 }
