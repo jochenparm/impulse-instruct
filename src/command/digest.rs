@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Author, Command, Transaction};
-use crate::model::{LockTarget, PPQ, Performance, Project, TrackId};
+use crate::model::{BusId, InsertId, LockTarget, PPQ, Performance, Project, StripRef, TrackId};
 
 /// One applied transaction, as the log keeps it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +48,21 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             .track(id)
             .map(|t| format!("{id} \"{}\"", t.name))
             .unwrap_or_else(|| id.to_string())
+    };
+    let bus_name = |id: BusId| {
+        project
+            .bus(id)
+            .map(|b| format!("{id} \"{}\"", b.name))
+            .unwrap_or_else(|| id.to_string())
+    };
+    let strip_name = |strip: StripRef| match strip {
+        StripRef::Track { track } => track_name(track),
+        StripRef::Bus { bus } => bus_name(bus),
+        StripRef::Master => "the master".to_string(),
+    };
+    let insert_name = |id: InsertId| match project.insert(id) {
+        Some((strip, _, insert)) => format!("the {} on {}", insert.plugin, strip_name(strip)),
+        None => id.to_string(),
     };
     match cmd {
         Command::AddTrack { name, .. } => format!("added track \"{name}\""),
@@ -94,6 +109,77 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 line += if *v { ", solo on" } else { ", solo off" };
             }
             line
+        }
+        Command::AddInsert { strip, plugin, at } => match at {
+            Some(at) => format!("added {plugin} to {} at {at}", strip_name(*strip)),
+            None => format!("added {plugin} to {}", strip_name(*strip)),
+        },
+        Command::RemoveInsert { insert } => format!("removed {}", insert_name(*insert)),
+        Command::MoveInsert { insert, to } => {
+            format!("moved {} to place {to}", insert_name(*insert))
+        }
+        Command::BypassInsert { insert, bypass } => match bypass {
+            true => format!("bypassed {}", insert_name(*insert)),
+            false => format!("put {} back in", insert_name(*insert)),
+        },
+        Command::SetInsertParam { insert, id, value } => {
+            format!("set parameter {id} of {} to {value}", insert_name(*insert))
+        }
+        Command::AddBus { name } => format!("added bus \"{name}\""),
+        Command::RemoveBus { bus } => format!("removed {}", bus_name(*bus)),
+        Command::RenameBus { bus, name } => format!("renamed {} to \"{name}\"", bus_name(*bus)),
+        Command::SetBusMix {
+            bus,
+            gain,
+            pan,
+            mute,
+        } => {
+            let mut line = format!("mixed {}", bus_name(*bus));
+            if let Some(v) = gain {
+                line += &format!(", gain {v:.2}");
+            }
+            if let Some(v) = pan {
+                line += &format!(", pan {v:.2}");
+            }
+            if let Some(v) = mute {
+                line += if *v { ", muted" } else { ", unmuted" };
+            }
+            line
+        }
+        Command::SetSend { track, bus, level } => match level {
+            Some(level) => format!(
+                "sent {} to {} at {level:.2}",
+                track_name(*track),
+                bus_name(*bus)
+            ),
+            None => format!(
+                "stopped sending {} to {}",
+                track_name(*track),
+                bus_name(*bus)
+            ),
+        },
+        Command::SetMasterGain { gain } => format!("set the master gain to {gain:.2}"),
+        Command::SetAutomation {
+            clip,
+            target,
+            points,
+        } => {
+            let of = match target.insert {
+                Some(insert) => insert_name(insert),
+                None => "the instrument".to_string(),
+            };
+            match points.len() {
+                0 => format!(
+                    "removed the automation of parameter {} of {of} in {}",
+                    target.id,
+                    clip_name(*clip)
+                ),
+                n => format!(
+                    "automated parameter {} of {of} in {} with {n} points",
+                    target.id,
+                    clip_name(*clip)
+                ),
+            }
         }
         Command::SetMidiOut { track, port, .. } => match port {
             Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),

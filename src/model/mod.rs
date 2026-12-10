@@ -6,10 +6,17 @@
 //! What is playing right now ([`Performance`]) is kept apart: it is not saved
 //! and not undone.
 
+pub mod mixer;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+pub use mixer::{
+    AutoPoint, Automation, Bus, BusId, Insert, InsertId, MAX_INSERTS, Master, ParamTarget, Send,
+    StripRef,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,6 +102,9 @@ pub struct Clip {
     pub notes: Arc<Vec<Note>>,
     /// The id the next added note gets.
     pub next_note: u32,
+    /// Plugin parameters the clip moves while it plays, one per target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Automation>,
 }
 
 /// What a track is for: helps agents and the layout, changes no sound.
@@ -179,6 +189,12 @@ pub struct Track {
     pub midi_out: Option<MidiOut>,
     #[serde(default)]
     pub mix: StripMix,
+    /// Effects after the instrument, in order.
+    #[serde(default)]
+    pub inserts: Vec<Insert>,
+    /// To buses, after the fader.
+    #[serde(default)]
+    pub sends: Vec<Send>,
     pub clips: Vec<Arc<Clip>>,
     #[serde(default)]
     pub timeline: Vec<Placement>,
@@ -194,6 +210,8 @@ impl Track {
             instrument: None,
             midi_out: None,
             mix: Default::default(),
+            inserts: Vec::new(),
+            sends: Vec::new(),
             clips: Vec::new(),
             timeline: Vec::new(),
         }
@@ -284,7 +302,11 @@ pub struct Project {
     pub loop_region: Option<LoopRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_files: Vec<Arc<MidiFile>>,
-    /// The id the next track, clip or scene gets.
+    #[serde(default)]
+    pub buses: Vec<Arc<Bus>>,
+    #[serde(default)]
+    pub master: Master,
+    /// The id the next track, clip, scene, insert or bus gets.
     pub next_id: u32,
     /// Bumped once by every change.
     pub rev: u64,
@@ -312,6 +334,34 @@ impl Project {
     }
     pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn bus(&self, id: BusId) -> Option<&Arc<Bus>> {
+        self.buses.iter().find(|b| b.id == id)
+    }
+
+    /// The inserts of a strip; `None` if it does not exist.
+    pub fn inserts(&self, strip: StripRef) -> Option<&[Insert]> {
+        match strip {
+            StripRef::Track { track } => self.track(track).map(|t| &t.inserts[..]),
+            StripRef::Bus { bus } => self.bus(bus).map(|b| &b.inserts[..]),
+            StripRef::Master => Some(&self.master.inserts),
+        }
+    }
+
+    /// The strip holding insert `id`, its place there, and the insert.
+    pub fn insert(&self, id: InsertId) -> Option<(StripRef, usize, &Insert)> {
+        let strips = self
+            .tracks
+            .iter()
+            .map(|t| StripRef::Track { track: t.id })
+            .chain(self.buses.iter().map(|b| StripRef::Bus { bus: b.id }))
+            .chain([StripRef::Master]);
+        strips.into_iter().find_map(|strip| {
+            let inserts = self.inserts(strip)?;
+            let at = inserts.iter().position(|i| i.id == id)?;
+            Some((strip, at, &inserts[at]))
+        })
     }
 
     /// The track holding clip `id`, and the clip.
