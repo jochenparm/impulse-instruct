@@ -18,6 +18,7 @@ pub mod model;
 pub mod music;
 pub mod osc;
 pub mod paths;
+pub mod projects;
 pub mod secrets;
 pub mod sequencer;
 pub mod sync;

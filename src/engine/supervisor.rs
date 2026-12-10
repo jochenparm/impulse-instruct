@@ -28,7 +28,7 @@ use km_ipc::handover::now_ns;
 use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
 pub use km_ipc::wire::Preset;
 use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::listen::ListenRing;
 use super::params::{Gestures, Parameters};
@@ -58,7 +58,7 @@ const GRACE: Duration = Duration::from_millis(200);
 const SHELF: usize = 32;
 
 /// One plugin the supervisor runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SlotKey {
     Instrument { track: TrackId },

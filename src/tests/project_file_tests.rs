@@ -141,7 +141,7 @@ fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
         (note("id"), json!(2), "note id 2"),
         (format!("{clip}/next_note"), json!(2), "note id 2"),
         // What playback divides by or indexes.
-        (format!("{clip}/len"), json!(0), "its length 0"),
+        (format!("{clip}/len"), json!(0), "it has no length"),
         (note("ratchet"), json!(0), "note 1 is outside"),
         (note("cond"), json!({ "a": 1, "b": 0 }), "note 1 is outside"),
         (note("cond"), json!({ "a": 3, "b": 2 }), "note 1 is outside"),
@@ -199,11 +199,6 @@ fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
             json!(0),
             "must rise",
         ),
-        (
-            format!("{clip}/automation/0/points/1/tick"),
-            json!(crate::command::MAX_CLIP_TICKS),
-            "must rise",
-        ),
         // Ranges of the mixer and of MIDI.
         (
             "/tracks/0/mix/gain".into(),
@@ -258,4 +253,221 @@ fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
     let crowded: Project = serde_json::from_value(project).unwrap();
     let why = check(&crowded).unwrap_err();
     assert!(why.contains("at most 7 inserts"), "{why}");
+}
+
+#[test]
+fn an_imported_midi_file_longer_than_any_written_clip_is_held_too() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    // One track at 960 ticks per quarter: a note held for 70 bars of 4/4.
+    let track = [
+        0x00, 0x90, 0x3C, 0x64, // note on
+        0x90, 0xB4, 0x00, 0x80, 0x3C, 0x00, // 268800 ticks later: note off
+        0x00, 0xFF, 0x2F, 0x00, // end of track
+    ];
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x03\xC0MTrk\0\0\0\x0E".to_vec();
+    file.extend(track);
+    let import = Command::ImportMidi {
+        data: STANDARD.encode(file),
+    };
+    // apply_tx holds every result to `check`.
+    let user = |session: Session, cmd: Command| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "long".into(),
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        apply_tx(session, &tx, 0).unwrap().session
+    };
+    let session = user(Session::default(), import);
+    let clip = &session.project.tracks[0].clips[0];
+    let late = crate::command::MAX_CLIP_TICKS + 960;
+    assert!(clip.len > late, "{}", clip.len);
+    // Such a clip is automated along its whole length.
+    let ride = json!({ "cmd": "set_automation", "clip": clip.id, "target": { "id": 1 },
+                       "points": [{ "tick": late, "value": 0.5 }] });
+    user(session, serde_json::from_value(ride).unwrap());
+}
+
+// ─── the file itself (src/projects/file.rs) ─────────────────────────────────
+
+use crate::engine::supervisor::{Seed, SlotKey};
+use crate::model::{InsertId, TrackId};
+use crate::projects::file::{Content, FORMAT, decode, encode, kept, slots, valid_name};
+
+fn states() -> Vec<Seed> {
+    let synth = SlotKey::Instrument { track: TrackId(0) };
+    let fx = SlotKey::Insert {
+        insert: InsertId(5),
+    };
+    vec![
+        (synth, "clap:test.synth".into(), vec![0, 255, 7, 0]),
+        (fx, "clap:fx".into(), Vec::new()),
+    ]
+}
+
+fn content() -> Content {
+    let session = full();
+    Content::of(&session.project, &session.perf, states())
+}
+
+#[test]
+fn a_project_file_reads_back_exactly_what_was_saved() {
+    let content = content();
+    // A file keeps the launched clips but not the revision or the transport.
+    assert_eq!(content.project.rev, 0);
+    assert_eq!(content.perf.active.len(), 1);
+    let bytes = encode(&content, None, false).unwrap();
+    let read = decode(&bytes).unwrap();
+    assert_eq!(read.content, content);
+    assert_eq!((read.name, read.unsaved), (None, false));
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["format"], FORMAT);
+    assert_eq!(json["app"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        json["states"][0]["slot"],
+        json!({ "kind": "instrument", "track": 0 })
+    );
+    assert_eq!(json["states"][0]["state"], "AP8HAA==");
+    assert!(json.get("name").is_none() && json.get("unsaved").is_none());
+    // The autosave also says which project it is and whether it holds more.
+    let bytes = encode(&content, Some("My Song"), true).unwrap();
+    let read = decode(&bytes).unwrap();
+    assert_eq!(
+        (read.name.as_deref(), read.unsaved),
+        (Some("My Song"), true)
+    );
+    assert_eq!(read.content, content);
+    // An empty project is a file too.
+    let empty = Content::default();
+    assert_eq!(
+        decode(&encode(&empty, None, false).unwrap())
+            .unwrap()
+            .content,
+        empty
+    );
+}
+
+#[test]
+fn a_file_that_is_newer_damaged_or_breaks_a_rule_is_refused_with_the_reason() {
+    let good: Value = serde_json::from_slice(&encode(&content(), None, false).unwrap()).unwrap();
+    let with = |pointer: &str, value: Value| {
+        let mut file = good.clone();
+        *file.pointer_mut(pointer).unwrap() = value;
+        decode(&serde_json::to_vec(&file).unwrap()).unwrap_err()
+    };
+    let newer = with("/format", json!(FORMAT + 1));
+    assert!(newer.contains("newer Kapellmeister"), "{newer}");
+    let state = with("/states/0/state", json!("not base64!"));
+    assert!(
+        state.contains("the state of clap:test.synth is damaged"),
+        "{state}"
+    );
+    let rule = with("/project/tracks/0/clips/0/len", json!(0));
+    assert!(rule.contains("it has no length"), "{rule}");
+    for junk in [&b"MThd"[..], b"{}", b"[1, 2]", b""] {
+        let why = decode(junk).unwrap_err();
+        assert!(why.contains("this is not a project file"), "{why}");
+    }
+}
+
+#[test]
+fn an_autosave_with_a_name_no_file_could_have_is_read_without_it() {
+    let mut file: Value =
+        serde_json::from_slice(&encode(&content(), Some("Song"), false).unwrap()).unwrap();
+    file["name"] = json!("../../etc/passwd");
+    file["app"] = json!("99.0.0");
+    let read = decode(&serde_json::to_vec(&file).unwrap()).unwrap();
+    assert_eq!(read.name, None);
+    assert_eq!(read.content, content());
+}
+
+#[test]
+fn a_projects_name_is_a_plain_file_name() {
+    let long = "x".repeat(64);
+    for good in [
+        "My Song",
+        "a",
+        "Take 2 (live)",
+        "Für Elise",
+        "v1.2_final-mix",
+        "It's on",
+        &long,
+    ] {
+        assert_eq!(valid_name(good), Ok(()), "{good}");
+    }
+    let longer = "x".repeat(65);
+    for bad in [
+        "",
+        " ",
+        ".",
+        "..",
+        ".hidden",
+        "end.",
+        " lead",
+        "trail ",
+        "a/b",
+        "a\\b",
+        "../up",
+        "~home",
+        "nul\0l",
+        "line\nbreak",
+        "tab\there",
+        "star*",
+        "what?",
+        "a:b",
+        "quote\"d",
+        &longer,
+    ] {
+        let why = valid_name(bad).unwrap_err();
+        assert!(
+            why.contains("a project's name has 1 to 64"),
+            "{bad:?}: {why}"
+        );
+    }
+}
+
+#[test]
+fn a_state_is_kept_only_for_the_plugin_its_slot_still_names() {
+    let project = full().project;
+    let named: Vec<(SlotKey, &str)> = slots(&project).into_iter().collect();
+    let insert = |id| SlotKey::Insert {
+        insert: InsertId(id),
+    };
+    assert_eq!(
+        named,
+        [
+            (SlotKey::Instrument { track: TrackId(0) }, "clap:test.synth"),
+            (insert(3), "clap:fx"),
+            (insert(4), "clap:fx"),
+            (insert(5), "clap:fx"),
+        ]
+    );
+    let mut all = states();
+    all.push((insert(4), "clap:other".into(), vec![1]));
+    all.push((insert(9), "clap:fx".into(), vec![2]));
+    assert_eq!(kept(&project, &all), states());
+}
+
+#[test]
+fn every_number_a_project_holds_reads_back_bit_for_bit() {
+    // Gains, pans, chances and swing are f32; tempo and parameters f64.
+    let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..200_000 {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        let single = f32::from_bits(bits as u32);
+        let double = f64::from_bits(bits);
+        if single.is_finite() {
+            let text = serde_json::to_string(&single).unwrap();
+            let back: f32 = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.to_bits(), single.to_bits(), "{text}");
+        }
+        if double.is_finite() {
+            let text = serde_json::to_string(&double).unwrap();
+            let back: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.to_bits(), double.to_bits(), "{text}");
+        }
+    }
 }
