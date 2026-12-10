@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod digest;
 mod mixer;
+mod routing;
 mod timeline;
 
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::model::routing::{Endpoint, RouteId, Rule};
 use crate::model::{
     Active, AutoPoint, BusId, Clip, ClipId, Cond, InsertId, Instrument, LockTarget, LoopRegion,
     MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId, Song,
@@ -193,6 +195,25 @@ pub enum Command {
         target: ParamTarget,
         points: Vec<AutoPoint>,
     },
+    /// Carry MIDI from one endpoint to another, through `rules` in order
+    /// (none: every message as it comes).  A port is named "client:port",
+    /// by its client alone, or by numbers like "20:0"; a virtual port is one
+    /// of Kapellmeister's own that other programs connect to.  Routes run
+    /// whether or not the song plays.
+    AddRoute {
+        from: Endpoint,
+        to: Endpoint,
+        rules: Option<Vec<Rule>>,
+    },
+    RemoveRoute {
+        route: RouteId,
+    },
+    /// Replace a route's rules, or switch it off and on.
+    SetRoute {
+        route: RouteId,
+        rules: Option<Vec<Rule>>,
+        enabled: Option<bool>,
+    },
     /// Send the track's notes to an ALSA sequencer port ("client:port") as
     /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
     SetMidiOut {
@@ -363,6 +384,7 @@ pub enum Created {
     Clip(ClipId),
     Insert(InsertId),
     Bus(BusId),
+    Route(RouteId),
 }
 
 /// Why a command was not applied.  Readable: agents get it back as text.
@@ -1122,6 +1144,9 @@ pub fn apply(
         | Command::SetMasterGain { .. }
         | Command::SetAutomation { .. } => {
             (project, created) = mixer::apply(project, cmd, author)?;
+        }
+        Command::AddRoute { .. } | Command::RemoveRoute { .. } | Command::SetRoute { .. } => {
+            (project, created) = routing::apply(project, cmd, author)?;
         }
     }
     Ok((Session { project, perf }, created))
