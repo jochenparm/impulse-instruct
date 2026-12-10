@@ -1,0 +1,234 @@
+//! Text for agents: what others changed since they last looked
+//! ([`digest_since`]) and what the project holds ([`summarize`]).  Pure.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Author, Command, Transaction};
+use crate::model::{LockTarget, PPQ, Performance, Project, TrackId};
+
+/// One applied transaction, as the log keeps it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// The project revision the transaction produced.
+    pub rev: u64,
+    pub author: Author,
+    pub label: String,
+    /// One line per command.
+    pub lines: Vec<String>,
+}
+
+const NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// MIDI note number as a name, 60 = C4.
+pub fn note_name(pitch: u8) -> String {
+    let octave = i32::from(pitch) / 12 - 1;
+    format!("{}{octave}", NAMES[usize::from(pitch % 12)])
+}
+
+/// A tick position as bar.beat.tick, counted from 1.1.0.
+pub fn position(tick: u64, bar_ticks: u32) -> String {
+    let bar = tick / u64::from(bar_ticks) + 1;
+    let in_bar = tick % u64::from(bar_ticks);
+    let beat = in_bar / u64::from(PPQ) + 1;
+    format!("{bar}.{beat}.{:03}", in_bar % u64::from(PPQ))
+}
+
+/// One line saying what `cmd` did, given the project it was applied to.
+pub fn describe(cmd: &Command, project: &Project) -> String {
+    let clip_name = |id| {
+        project
+            .clip(id)
+            .map(|(_, c)| format!("{id} \"{}\"", c.name))
+            .unwrap_or_else(|| id.to_string())
+    };
+    let track_name = |id: TrackId| {
+        project
+            .track(id)
+            .map(|t| format!("{id} \"{}\"", t.name))
+            .unwrap_or_else(|| id.to_string())
+    };
+    match cmd {
+        Command::AddTrack { name, .. } => format!("added track \"{name}\""),
+        Command::RemoveTrack { track } => format!("removed {}", track_name(*track)),
+        Command::RenameTrack { track, name } => {
+            format!("renamed {} to \"{name}\"", track_name(*track))
+        }
+        Command::SetRole { track, role } => {
+            format!("set the role of {} to {role:?}", track_name(*track))
+        }
+        Command::SetMidiOut { track, port, .. } => match port {
+            Some(port) => format!("sent {} to MIDI port {port}", track_name(*track)),
+            None => format!("stopped the MIDI output of {}", track_name(*track)),
+        },
+        Command::AddClip {
+            track,
+            name,
+            bars,
+            notes,
+            ..
+        } => format!(
+            "added a {}-bar clip{} with {} notes to {}",
+            bars.unwrap_or(1),
+            name.as_ref()
+                .map(|n| format!(" \"{n}\""))
+                .unwrap_or_default(),
+            notes.as_ref().map_or(0, Vec::len),
+            track_name(*track)
+        ),
+        Command::RemoveClip { clip } => format!("removed {}", clip_name(*clip)),
+        Command::RenameClip { clip, name } => {
+            format!("renamed {} to \"{name}\"", clip_name(*clip))
+        }
+        Command::SetClipLength { clip, len } => {
+            format!("set the length of {} to {len} ticks", clip_name(*clip))
+        }
+        Command::WriteNotes { clip, notes } => {
+            format!("wrote {} notes into {}", notes.len(), clip_name(*clip))
+        }
+        Command::AddNotes { clip, notes } => {
+            format!("added {} notes to {}", notes.len(), clip_name(*clip))
+        }
+        Command::RemoveNotes { clip, ids } => {
+            format!("removed {} notes from {}", ids.len(), clip_name(*clip))
+        }
+        Command::MoveNotes {
+            clip,
+            ids,
+            ticks,
+            semitones,
+        } => format!(
+            "moved {} notes in {} by {ticks} ticks and {semitones} semitones",
+            ids.len(),
+            clip_name(*clip)
+        ),
+        Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
+        Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
+        Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),
+        Command::Lock { target } => format!("locked {}", lock_name(*target)),
+        Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
+        Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),
+        Command::StopClip { track } => format!("stopped {}", track_name(*track)),
+        Command::Play => "started playback".into(),
+        Command::Stop => "stopped playback".into(),
+    }
+}
+
+fn lock_name(target: LockTarget) -> String {
+    match target {
+        LockTarget::Track(id) => id.to_string(),
+        LockTarget::Clip(id) => id.to_string(),
+    }
+}
+
+/// The log entry for `tx`, applied to `before` and producing revision `rev`.
+pub fn log_entry(tx: &Transaction, before: &Project, rev: u64) -> LogEntry {
+    LogEntry {
+        rev,
+        author: tx.author.clone(),
+        label: tx.label.clone(),
+        lines: tx.cmds.iter().map(|c| describe(c, before)).collect(),
+    }
+}
+
+/// What others than `viewer` changed after revision `since`, oldest first;
+/// empty when nothing changed.
+pub fn digest_since(log: &[LogEntry], since: u64, viewer: &Author) -> String {
+    let mut out = String::new();
+    for entry in log.iter().filter(|e| e.rev > since && e.author != *viewer) {
+        out += &format!(
+            "rev {} by {}: {} ({})\n",
+            entry.rev,
+            entry.author,
+            entry.label,
+            entry.lines.join("; ")
+        );
+    }
+    out
+}
+
+/// The project as text: tempo, tracks and clips, what plays, and locks.
+/// `focus` adds every note of that track's clips.
+pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) -> String {
+    let t = &project.tempo;
+    let bar = t.bar_ticks();
+    let mut out = format!(
+        "Tempo {} BPM, {}/{}, swing {:.2}, {}. Revision {}.\n",
+        t.bpm,
+        t.num,
+        t.den,
+        t.swing,
+        if perf.playing { "playing" } else { "stopped" },
+        project.rev
+    );
+    if project.tracks.is_empty() {
+        out += "No tracks.\n";
+    }
+    for track in &project.tracks {
+        let locked = |target| {
+            if project.is_locked(target) {
+                " [locked]"
+            } else {
+                ""
+            }
+        };
+        out += &format!(
+            "{} \"{}\" ({:?}){}{}{}\n",
+            track.id,
+            track.name,
+            track.role,
+            locked(LockTarget::Track(track.id)),
+            track
+                .owner
+                .as_ref()
+                .map(|o| format!(", written by {o}"))
+                .unwrap_or_default(),
+            track
+                .midi_out
+                .as_ref()
+                .map(|m| format!(", MIDI to {} channel {}", m.port, m.channel))
+                .unwrap_or_default(),
+        );
+        let active = perf.active.get(&track.id).map(|a| a.clip);
+        for clip in &track.clips {
+            out += &format!(
+                "  {} \"{}\": {} ticks ({:.2} bars), {} notes{}{}\n",
+                clip.id,
+                clip.name,
+                clip.len,
+                f64::from(clip.len) / f64::from(bar),
+                clip.notes.len(),
+                if active == Some(clip.id) {
+                    " [playing]"
+                } else {
+                    ""
+                },
+                locked(LockTarget::Clip(clip.id)),
+            );
+            if focus == Some(track.id) {
+                for n in clip.notes.iter() {
+                    let mut extras = String::new();
+                    if n.prob < 1.0 {
+                        extras += &format!(" prob {:.2}", n.prob);
+                    }
+                    if n.ratchet > 1 {
+                        extras += &format!(" ratchet {}", n.ratchet);
+                    }
+                    if n.cond.b > 1 {
+                        extras += &format!(" cond {}:{}", n.cond.a, n.cond.b);
+                    }
+                    out += &format!(
+                        "    note {} at {} {} len {} vel {}{extras}\n",
+                        n.id,
+                        position(u64::from(n.start), bar),
+                        note_name(n.pitch),
+                        n.len,
+                        n.vel
+                    );
+                }
+            }
+        }
+    }
+    out
+}
