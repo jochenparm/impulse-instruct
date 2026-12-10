@@ -1,48 +1,62 @@
-//! The agents.  For now there is one: the Producer.
+//! The agents: the Producer and, in a jam, its players.
 //!
-//! The Producer runs on its own thread.  A prompt starts a turn
-//! ([`turn::run_turn`]): the model looks at the project and calls tools on a
-//! private copy; what the copy accepted is then sent to the conductor as one
-//! transaction for the next bar line, labelled with the Producer's name.  So
-//! an agent changes the project exactly the way the UI and the API do, with
-//! the same locks, the same undo and the same log.
+//! One thread, the band leader, owns everything about the agents.  A prompt
+//! from the user starts a Producer turn; a running jam starts turns for the
+//! Producer and the players when [`schedule`] says so.  Every turn runs on
+//! its own thread ([`turn::run_turn`]): the model looks at the project and
+//! calls tools on a private copy, and what the copy accepted is sent to the
+//! conductor as one transaction labelled with the agent's name.  So agents
+//! change the project exactly the way the UI and the API do, with the same
+//! locks, the same undo and the same log.
 
 pub mod context;
+pub mod jam;
 pub mod schedule;
 pub mod tools;
 pub mod turn;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, select, tick, unbounded};
 
 use crate::command::digest::{digest_since, summarize};
-use crate::command::{At, Author, Transaction};
+use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor;
 use crate::config;
 use crate::engine::registry::Registry;
-use crate::llm::backend::HttpBackend;
+use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
 use crate::llm::chat::ChatBackend;
 use crate::llm::mock::MockBackend;
+use crate::model::SceneId;
 
 use context::Exchange;
-use tools::{PluginInfo, World, producer_tools};
-use turn::{Limits, Turn, TurnEnd, run_turn};
+use jam::Jam;
+use schedule::{Directive, Event, Guards, JamClock, JamState, Next, Work, schedule, section_bars};
+use tools::{Effect, PluginInfo, Scope, Stage, World, player_tools, producer_tools};
+use turn::{Limits, TurnEnd, run_turn};
 
 pub const PRODUCER: &str = "Producer";
 /// Longest wait for a turn's transaction to land: a bar at the slowest
 /// tempo, and then some.
 const COMMIT_WAIT: Duration = Duration::from_secs(30);
-/// Earlier exchanges a turn is reminded of.
+/// How often a turn is staged again when ids moved under it.
+const COMMIT_ATTEMPTS: usize = 3;
+/// Earlier exchanges a Producer turn is reminded of.
 const REMEMBERED: usize = 4;
+/// How often the band leader looks at the clock during a jam.
+const TICK: Duration = Duration::from_millis(40);
+/// Turns that may run at the same time.
+const MAX_TURNS: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
     You,
     Producer,
+    /// A player; the line names it.
+    Player,
     /// What happened to a turn: applied, refused, failed.
     Note,
 }
@@ -53,19 +67,39 @@ pub struct Line {
     pub text: String,
 }
 
+fn note(text: impl Into<String>) -> Line {
+    Line {
+        who: Who::Note,
+        text: text.into(),
+    }
+}
+
 /// What the panel shows.
 #[derive(Default)]
 pub struct Status {
+    /// The Producer is answering a prompt.
     pub busy: bool,
     pub lines: Vec<Line>,
-    /// The model the last turn ran on.
+    /// The model the Producer's last turn ran on.
     pub model: String,
+    pub jam: bool,
+    /// 0..=1: how often and how far a jam changes the music.
+    pub heat: f32,
+    pub players: Vec<String>,
+    /// Where the jam is, in a few words.
+    pub section: String,
 }
 
-/// How everyone else reaches the Producer.
+enum Input {
+    Prompt(String),
+    Jam(bool),
+    Heat(f32),
+}
+
+/// How everyone else reaches the agents.
 #[derive(Clone)]
 pub struct Handle {
-    prompts: Sender<String>,
+    inputs: Sender<Input>,
     status: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
 }
@@ -74,13 +108,23 @@ impl Handle {
     /// Ask the Producer for something.  Prompts are served one at a time.
     pub fn prompt(&self, text: &str) {
         if !text.trim().is_empty() {
-            let _ = self.prompts.send(text.trim().to_string());
+            let _ = self.inputs.send(Input::Prompt(text.trim().to_string()));
         }
     }
 
-    /// Stop the running turn after its current round; nothing of it is applied.
+    /// Stop the Producer's running prompt turn after its current round;
+    /// nothing of it is applied.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Start or stop the jam.
+    pub fn jam(&self, on: bool) {
+        let _ = self.inputs.send(Input::Jam(on));
+    }
+
+    pub fn set_heat(&self, heat: f32) {
+        let _ = self.inputs.send(Input::Heat(heat.clamp(0.0, 1.0)));
     }
 
     pub fn status<R>(&self, read: impl FnOnce(&Status) -> R) -> R {
@@ -88,7 +132,7 @@ impl Handle {
     }
 }
 
-/// What a turn carries over to the next.
+/// What a Producer prompt turn carries over to the next.
 #[derive(Default)]
 pub struct Memory {
     /// The project revision the Producer last saw.
@@ -96,79 +140,57 @@ pub struct Memory {
     pub recent: VecDeque<Exchange>,
 }
 
-/// Start the Producer.  With `mock` it never calls a provider.
-pub fn spawn(conductor: conductor::Handle, registry: Registry, mock: bool) -> Handle {
-    let (prompts, inbox) = unbounded::<String>();
-    let handle = Handle {
-        prompts,
-        status: Arc::default(),
-        cancel: Arc::default(),
-    };
-    let (status, cancel) = (handle.status.clone(), handle.cancel.clone());
-    let update = move |change: &dyn Fn(&mut Status)| {
-        change(&mut status.lock().unwrap_or_else(|e| e.into_inner()));
-    };
-    std::thread::Builder::new()
-        .name("producer".into())
-        .spawn(move || {
-            let mut memory = Memory::default();
-            for prompt in inbox {
-                cancel.store(false, Ordering::Relaxed);
-                let (mut backend, model, note) = backend(mock);
-                update(&|s| {
-                    s.busy = true;
-                    s.model = model.clone();
-                    s.lines.push(Line {
-                        who: Who::You,
-                        text: prompt.clone(),
-                    });
-                    s.lines.extend(note.clone());
-                });
-                let plugins = plugins(&registry);
-                let lines = take_turn(
-                    backend.as_mut(),
-                    &conductor,
-                    &plugins,
-                    &mut memory,
-                    &prompt,
-                    &cancel,
-                );
-                for line in &lines {
-                    log::info!("{PRODUCER}: {}", line.text);
-                }
-                update(&|s| {
-                    s.busy = false;
-                    s.lines.extend(lines.iter().cloned());
-                });
-            }
-        })
-        .expect("failed to spawn the producer thread");
-    handle
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Producer,
+    Player,
 }
 
-/// The model for this turn, its display name, and a note if it is the mock
-/// because no model could be used.
-fn backend(mock: bool) -> (Box<dyn ChatBackend>, String, Option<Line>) {
-    let mock_backend = || Box::new(MockBackend::default()) as Box<dyn ChatBackend>;
-    if mock {
-        return (mock_backend(), "mock".into(), None);
-    }
-    let cfg = config::get();
-    let id = config::role_model(cfg, &cfg.roles.producer, &config::selectable_models());
-    match HttpBackend::for_model(&id, cfg) {
-        Ok(backend) => (
-            Box::new(backend),
-            config::model_short(&id).to_string(),
-            None,
-        ),
-        Err(err) => {
-            let note = Line {
-                who: Who::Note,
-                text: format!("No model: {err}. The mock answers instead."),
-            };
-            (mock_backend(), "mock".into(), Some(note))
+/// A model for one turn.
+pub struct Model {
+    pub backend: Box<dyn ChatBackend + Send>,
+    /// Its display name.
+    pub name: String,
+    /// Set when it is the mock because no model could be used.
+    pub note: Option<Line>,
+    /// A stand-in that cannot plan or play: the jam does not start on it.
+    pub mock: bool,
+}
+
+/// Makes the model for a turn of the named agent in its role.
+pub type Models = Arc<dyn Fn(Role, &str) -> Model + Send + Sync>;
+
+/// The real thing: each role's configured model, or the mock when asked for
+/// or when no model can be used.
+pub fn models(mock: bool) -> Models {
+    Arc::new(move |role, _agent| {
+        let stand_in = |note| Model {
+            backend: Box::new(MockBackend::default()),
+            name: "mock".into(),
+            note,
+            mock: true,
+        };
+        if mock {
+            return stand_in(None);
         }
-    }
+        let cfg = config::get();
+        let wanted = match role {
+            Role::Producer => &cfg.roles.producer,
+            Role::Player => &cfg.roles.player,
+        };
+        let id = config::role_model(cfg, wanted, &config::selectable_models());
+        match HttpBackend::for_model(&id, cfg) {
+            Ok(backend) => Model {
+                backend: Box::new(backend),
+                name: config::model_short(&id).to_string(),
+                note: None,
+                mock: false,
+            },
+            Err(err) => stand_in(Some(note(format!(
+                "No model: {err}. The mock answers instead."
+            )))),
+        }
+    })
 }
 
 fn plugins(registry: &Registry) -> Vec<PluginInfo> {
@@ -184,7 +206,7 @@ fn plugins(registry: &Registry) -> Vec<PluginInfo> {
         .collect()
 }
 
-/// The undo label of a turn: who, and what was asked, on one short line.
+/// The undo label of a Producer turn: who, and what was asked, on one short line.
 pub fn label(prompt: &str) -> String {
     let asked: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = asked.chars().take(60).collect();
@@ -192,74 +214,192 @@ pub fn label(prompt: &str) -> String {
     format!("{PRODUCER}: {short}{dots}")
 }
 
-/// Run one Producer turn for `prompt` and send what it staged to the
-/// conductor.  Returns what to show the user.
+/// One turn to run: whose, with which tools and limits, and how its
+/// transaction lands.
+pub struct Job<'a> {
+    pub agent: &'a str,
+    pub scope: Scope,
+    pub limits: Limits,
+    pub at: At,
+    pub label: String,
+    /// The scene a player writes its part for, in a compose turn.
+    pub scene: Option<SceneId>,
+}
+
+/// What a turn came to.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub lines: Vec<Line>,
+    /// What the turn decided about the band; empty unless it was applied.
+    pub effects: Vec<Effect>,
+    /// Its transaction landed, or it ended well with nothing to change.
+    pub applied: bool,
+}
+
+/// Run one turn and send what it staged to the conductor.
 pub fn take_turn(
     backend: &mut dyn ChatBackend,
     conductor: &conductor::Handle,
     plugins: &[PluginInfo],
-    memory: &mut Memory,
-    prompt: &str,
+    job: &Job<'_>,
+    opening: String,
     cancel: &AtomicBool,
-) -> Vec<Line> {
-    let author = Author::Agent(PRODUCER.into());
-    let view = conductor.view();
-    let base = view.session.clone();
-    let recent: Vec<Exchange> = memory.recent.drain(..).collect();
-    let opening = context::opening(
-        &summarize(&base.project, &base.perf, None),
-        &digest_since(&view.log, memory.seen_rev, &author),
-        &recent,
-        prompt,
-    );
-    memory.recent.extend(recent);
+) -> Outcome {
+    let author = Author::Agent(job.agent.into());
+    let base = conductor.view().session.clone();
+    let players = jam::band(&base.project);
     let params = |track, plugin: &str| conductor.shared().controls(track, plugin);
     let world = World {
         plugins,
         params: &params,
+        players: &players,
     };
+    let stage_on = |session: Session| match job.scope {
+        Scope::Producer => Stage::new(session, author.clone()),
+        Scope::Player => Stage {
+            scene: job.scene,
+            ..Stage::for_player(session, job.agent)
+        },
+    };
+    let (system, tools) = match job.scope {
+        Scope::Producer => (context::PRODUCER, producer_tools()),
+        Scope::Player => (context::PLAYER, player_tools()),
+    };
+    let stage = stage_on(base);
     let turn = run_turn(
-        backend,
-        context::PRODUCER,
-        &producer_tools(),
-        &world,
-        base,
-        author.clone(),
-        opening,
-        Limits::PRODUCER,
-        cancel,
+        backend, system, &tools, &world, stage, opening, job.limits, cancel,
     );
 
-    let mut lines = Vec::new();
-    if !turn.text.is_empty() {
-        lines.push(Line {
+    let said = match job.scope {
+        Scope::Producer => Line {
             who: Who::Producer,
             text: turn.text.clone(),
-        });
-    }
-    let note = |text: String| Line {
-        who: Who::Note,
-        text,
+        },
+        Scope::Player => Line {
+            who: Who::Player,
+            text: format!("{}: {}", job.agent, turn.text),
+        },
     };
+    let mut lines: Vec<Line> = (!turn.text.is_empty())
+        .then_some(said)
+        .into_iter()
+        .collect();
+    let ended_well = matches!(turn.end, TurnEnd::Done | TurnEnd::OutOfRounds);
     match &turn.end {
         TurnEnd::Done => {}
         TurnEnd::OutOfRounds => lines.push(note(format!(
             "Stopped after {} rounds; what was done until then is applied.",
             turn.rounds
         ))),
-        TurnEnd::CutOff => lines.push(note("The answer was cut off; nothing was changed.".into())),
-        TurnEnd::Declined => lines.push(note("The model declined; nothing was changed.".into())),
-        TurnEnd::Cancelled => lines.push(note("Cancelled; nothing was changed.".into())),
+        TurnEnd::CutOff => lines.push(note("The answer was cut off; nothing was changed.")),
+        TurnEnd::Declined => lines.push(note("The model declined; nothing was changed.")),
+        TurnEnd::Cancelled => lines.push(note("Cancelled; nothing was changed.")),
         TurnEnd::Failed(err) => lines.push(note(format!(
             "The turn failed: {err}. Nothing was changed."
         ))),
     }
-    lines.extend(commit(conductor, &turn, author, prompt).map(note));
+    if turn.cmds.is_empty() {
+        return Outcome {
+            lines,
+            effects: turn.effects,
+            applied: ended_well,
+        };
+    }
+    // Other turns may have landed since this one was prepared, and ids with
+    // them: stage it again on the project as it is now, and again if the
+    // conductor refuses it when it lands.
+    let (mut cmds, mut created, mut effects) = (turn.cmds, turn.created, turn.effects);
+    let changes = cmds.len();
+    let mut landed = Err("the project kept changing".to_string());
+    for _ in 0..COMMIT_ATTEMPTS {
+        let fresh = stage_on(conductor.view().session.clone());
+        let ids = match tools::replay(fresh, &world, &cmds, &created) {
+            Ok((stage, ids)) => {
+                (cmds, created) = (stage.cmds, stage.created);
+                ids
+            }
+            Err(reason) => {
+                landed = Err(reason);
+                break;
+            }
+        };
+        for effect in &mut effects {
+            if let Effect::Plan { scene, .. } = effect
+                && let Some(&new) = ids.get(&u64::from(scene.0))
+            {
+                scene.0 = new as u32;
+            }
+        }
+        let tx = Transaction {
+            author: author.clone(),
+            label: job.label.clone(),
+            at: job.at,
+            cmds: cmds.clone(),
+        };
+        match conductor
+            .submit_expecting(tx, created.clone())
+            .recv_timeout(COMMIT_WAIT)
+        {
+            Ok(Ok(_)) => landed = Ok(()),
+            // Whatever the reason, another turn may have landed in between
+            // and moved the ids this one names: staging it again on the
+            // project as it is now either rewrites them or finds the real
+            // obstacle, which the replay above then reports.
+            Ok(Err(refusal)) => {
+                landed = Err(refusal.to_string());
+                continue;
+            }
+            Err(_) => landed = Err("the conductor did not answer".into()),
+        }
+        break;
+    }
+    let applied = landed.is_ok();
+    lines.push(note(match landed {
+        Ok(()) => format!(
+            "Applied as one step ({changes} change{}).",
+            if changes == 1 { "" } else { "s" }
+        ),
+        Err(reason) => format!("Not applied: {reason}."),
+    }));
+    Outcome {
+        lines,
+        effects: if applied { effects } else { Vec::new() },
+        applied,
+    }
+}
 
+/// A Producer turn for a prompt of the user's.
+pub fn prompt_turn(
+    backend: &mut dyn ChatBackend,
+    conductor: &conductor::Handle,
+    plugins: &[PluginInfo],
+    memory: &mut Memory,
+    prompt: &str,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let view = conductor.view();
+    let recent: Vec<Exchange> = memory.recent.drain(..).collect();
+    let opening = context::opening(
+        &summarize(&view.session.project, &view.session.perf, None),
+        &digest_since(&view.log, memory.seen_rev, &Author::Agent(PRODUCER.into())),
+        &recent,
+        prompt,
+    );
+    memory.recent.extend(recent);
+    let job = Job {
+        agent: PRODUCER,
+        scope: Scope::Producer,
+        limits: Limits::PRODUCER,
+        at: At::NextBar,
+        label: label(prompt),
+        scene: None,
+    };
+    let outcome = take_turn(backend, conductor, plugins, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
     memory.recent.push_back(Exchange {
         user: prompt.to_string(),
-        producer: lines
+        producer: outcome
+            .lines
             .iter()
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
@@ -268,38 +408,482 @@ pub fn take_turn(
     while memory.recent.len() > REMEMBERED {
         memory.recent.pop_front();
     }
-    lines
+    outcome
 }
 
-/// Send the turn's commands as one transaction for the next bar line and
-/// wait for it to land.  `None` when there was nothing to send.
-fn commit(
-    conductor: &conductor::Handle,
-    turn: &Turn,
-    author: Author,
-    prompt: &str,
-) -> Option<String> {
-    if turn.cmds.is_empty() {
-        return None;
-    }
-    let tx = Transaction {
-        author,
-        label: label(prompt),
-        at: At::NextBar,
-        cmds: turn.cmds.clone(),
+/// A turn that finished on its own thread.
+enum Finished {
+    Prompt(Outcome, Memory),
+    Plan(Outcome),
+    Compose(String, Outcome),
+    Touch(String, Outcome),
+}
+
+/// Start the agents.  With `mock` they never call a provider.
+pub fn spawn(conductor: conductor::Handle, registry: Registry, mock: bool) -> Handle {
+    spawn_with(conductor, registry, models(mock))
+}
+
+/// Start the agents on models of the caller's choosing (tests script them).
+pub fn spawn_with(conductor: conductor::Handle, registry: Registry, models: Models) -> Handle {
+    let (inputs, inbox) = unbounded();
+    let handle = Handle {
+        inputs,
+        status: Arc::new(Mutex::new(Status {
+            heat: 0.5,
+            ..Status::default()
+        })),
+        cancel: Arc::default(),
     };
-    let changes = turn.cmds.len();
-    Some(
-        match conductor
-            .submit_expecting(tx, turn.created.clone())
-            .recv_timeout(COMMIT_WAIT)
-        {
-            Ok(Ok(_)) => format!(
-                "Applied as one step ({changes} change{}).",
-                if changes == 1 { "" } else { "s" }
+    let (done, finished) = unbounded();
+    let mut leader = Leader {
+        conductor,
+        registry,
+        models,
+        status: handle.status.clone(),
+        cancel: handle.cancel.clone(),
+        done,
+        memory: Some(Memory::default()),
+        prompts: VecDeque::new(),
+        styles: BTreeMap::new(),
+        heat: 0.5,
+        jam: None,
+        last_failure: None,
+        turns: 0,
+    };
+    std::thread::Builder::new()
+        .name("band-leader".into())
+        .spawn(move || leader.run(inbox, finished))
+        .expect("failed to spawn the band leader thread");
+    handle
+}
+
+struct Leader {
+    conductor: conductor::Handle,
+    registry: Registry,
+    models: Models,
+    status: Arc<Mutex<Status>>,
+    cancel: Arc<AtomicBool>,
+    done: Sender<Finished>,
+    /// The Producer's memory; away while its prompt turn runs.
+    memory: Option<Memory>,
+    prompts: VecDeque<String>,
+    /// How each player plays, as the Producer described it when hiring.
+    styles: BTreeMap<String, String>,
+    heat: f32,
+    jam: Option<Jam>,
+    last_failure: Option<Instant>,
+    /// Turns running right now.
+    turns: usize,
+}
+
+impl Leader {
+    fn run(&mut self, inbox: Receiver<Input>, finished: Receiver<Finished>) {
+        let ticks = tick(TICK);
+        loop {
+            select! {
+                recv(inbox) -> input => match input {
+                    Ok(Input::Prompt(prompt)) => self.prompts.push_back(prompt),
+                    Ok(Input::Jam(on)) => self.set_jam(on),
+                    Ok(Input::Heat(heat)) => self.heat = heat,
+                    Err(_) => return,
+                },
+                recv(finished) -> turn => if let Ok(turn) = turn {
+                    self.turns -= 1;
+                    self.finish(turn);
+                },
+                recv(ticks) -> _ => {}
+            }
+            self.next_prompt();
+            self.play();
+            self.publish();
+        }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Status)) {
+        change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn say(&self, lines: Vec<Line>) {
+        for line in &lines {
+            log::info!("agents: {}", line.text);
+        }
+        self.update(|s| s.lines.extend(lines));
+    }
+
+    fn publish(&self) {
+        let view = self.conductor.view();
+        let project = &view.session.project;
+        let players = jam::band(project);
+        let section = self.jam.as_ref().map_or(String::new(), |jam| {
+            let (_, tick) = self.conductor.clock();
+            let bar = (tick / f64::from(project.tempo.bar_ticks())) as u32;
+            let state = &jam.state;
+            let next = match &state.next {
+                Next::Unplanned => "planning",
+                Next::Planned { .. } => "writing",
+                Next::Ready => "ready",
+            };
+            format!(
+                "bar {} of {}, next section {next}",
+                bar.saturating_sub(state.section_start) + 1,
+                state.section_bars
+            )
+        });
+        self.update(|s| {
+            s.jam = self.jam.is_some();
+            s.heat = self.heat;
+            s.players = players;
+            s.section = section;
+        });
+    }
+
+    /// Run `work` on a thread of its own.
+    fn start(&mut self, work: impl FnOnce() -> Finished + Send + 'static) {
+        self.turns += 1;
+        let done = self.done.clone();
+        std::thread::Builder::new()
+            .name("agent-turn".into())
+            .spawn(move || {
+                let _ = done.send(work());
+            })
+            .expect("failed to spawn an agent turn");
+    }
+
+    fn producer_busy(&self) -> bool {
+        self.memory.is_none()
+            || self
+                .jam
+                .as_ref()
+                .is_some_and(|jam| jam.state.in_flight.iter().any(|(name, _)| name == PRODUCER))
+    }
+
+    /// Start the next waiting prompt if the Producer is free.
+    fn next_prompt(&mut self) {
+        if self.prompts.is_empty() || self.producer_busy() || self.turns >= MAX_TURNS {
+            return;
+        }
+        let (Some(prompt), Some(mut memory)) = (self.prompts.pop_front(), self.memory.take())
+        else {
+            return;
+        };
+        let mut model = (self.models)(Role::Producer, PRODUCER);
+        self.cancel.store(false, Ordering::Relaxed);
+        let name = model.name.clone();
+        let mut lines = vec![Line {
+            who: Who::You,
+            text: prompt.clone(),
+        }];
+        lines.extend(model.note.take());
+        self.update(|s| {
+            s.busy = true;
+            s.model = name;
+            s.lines.extend(lines);
+        });
+        let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
+        let plugins = plugins(&self.registry);
+        self.start(move || {
+            let outcome = prompt_turn(
+                model.backend.as_mut(),
+                &conductor,
+                &plugins,
+                &mut memory,
+                &prompt,
+                &cancel,
+            );
+            Finished::Prompt(outcome, memory)
+        });
+    }
+
+    fn set_jam(&mut self, on: bool) {
+        if !on {
+            if self.jam.take().is_some() {
+                self.say(vec![note("The jam stopped.")]);
+            }
+            return;
+        }
+        if self.jam.is_some() {
+            return;
+        }
+        if (self.models)(Role::Producer, PRODUCER).mock {
+            self.say(vec![note(
+                "The jam needs a real model: the mock cannot plan or play.",
+            )]);
+            return;
+        }
+        let view = self.conductor.view();
+        let tempo = view.session.project.tempo;
+        let (playing, tick) = self.conductor.clock();
+        if !playing {
+            self.conductor.send(Transaction {
+                author: Author::Agent(PRODUCER.into()),
+                label: format!("{PRODUCER}: start the jam"),
+                at: At::Now,
+                cmds: vec![Command::Play],
+            });
+        }
+        let bar = if playing {
+            (tick / f64::from(tempo.bar_ticks())) as u32
+        } else {
+            0
+        };
+        self.jam = Some(Jam {
+            state: JamState {
+                section_start: bar,
+                section_bars: section_bars(self.heat, tempo.bpm, tempo.num),
+                ..JamState::default()
+            },
+            ..Jam::default()
+        });
+        self.last_failure = None;
+        self.say(vec![note("The jam started.")]);
+    }
+
+    /// One step of the jam: ask the schedule what should start now, and do it.
+    fn play(&mut self) {
+        let Some(jam) = self.jam.as_ref() else { return };
+        let (playing, tick) = self.conductor.clock();
+        if !playing {
+            return;
+        }
+        let view = self.conductor.view();
+        let project = &view.session.project;
+        let tempo = project.tempo;
+        let clock = JamClock {
+            bar: (tick / f64::from(tempo.bar_ticks())) as u32,
+            bpm: tempo.bpm,
+            beats_per_bar: tempo.num,
+        };
+        let guards = Guards {
+            affordable: within_budget(
+                config::get().budget_usd,
+                session_spent_usd() + jam::SECTION_RESERVE_USD,
             ),
-            Ok(Err(refusal)) => format!("Not applied: {refusal}."),
-            Err(_) => "Not applied: the conductor did not answer.".into(),
-        },
-    )
+            failures: jam.failures,
+            since_failure: self.last_failure.map_or(Duration::MAX, |at| at.elapsed()),
+        };
+        let players = jam::band(project);
+        // A prompt turn keeps the Producer from planning at the same time.
+        let mut state = jam.state.clone();
+        if self.memory.is_none() {
+            state.in_flight.push((PRODUCER.into(), Work::Plan));
+        }
+        for directive in schedule(&clock, &state, self.heat, &players, &guards) {
+            self.carry_out(directive, &clock, &view.session);
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        if let Some(jam) = self.jam.as_mut() {
+            jam.state = schedule::after(std::mem::take(&mut jam.state), event);
+        }
+    }
+
+    fn carry_out(&mut self, directive: Directive, clock: &JamClock, session: &Session) {
+        let is_turn = matches!(
+            directive,
+            Directive::Plan | Directive::Compose { .. } | Directive::Touch { .. }
+        );
+        if is_turn && self.turns >= MAX_TURNS {
+            return;
+        }
+        let conductor = self.conductor.clone();
+        let cancel = AtomicBool::new(false);
+        let plugins = plugins(&self.registry);
+        let session = session.clone();
+        match directive {
+            Directive::Plan => {
+                let mut model = (self.models)(Role::Producer, PRODUCER);
+                let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
+                let opening = jam::plan_opening(&session, self.heat, bars);
+                self.event(Event::Started {
+                    agent: PRODUCER.into(),
+                    work: Work::Plan,
+                });
+                self.start(move || {
+                    let job = Job {
+                        agent: PRODUCER,
+                        scope: Scope::Producer,
+                        limits: Limits::PRODUCER,
+                        at: At::Now,
+                        label: format!("{PRODUCER}: plan the next section"),
+                        scene: None,
+                    };
+                    let backend = model.backend.as_mut();
+                    Finished::Plan(take_turn(
+                        backend, &conductor, &plugins, &job, opening, &cancel,
+                    ))
+                });
+            }
+            Directive::Compose { player } => {
+                let Some(jam) = self.jam.as_ref() else { return };
+                let (Some(scene), Some(brief)) = (jam.next_scene, jam.briefs.get(&player)) else {
+                    return;
+                };
+                let style = self.styles.get(&player).cloned().unwrap_or_default();
+                let opening = jam::compose_opening(&session, &player, &style, scene, brief);
+                let mut model = (self.models)(Role::Player, &player);
+                self.event(Event::Started {
+                    agent: player.clone(),
+                    work: Work::Compose,
+                });
+                self.start(move || {
+                    let job = Job {
+                        agent: &player,
+                        scope: Scope::Player,
+                        limits: Limits::PLAYER,
+                        at: At::Now,
+                        label: format!("{player}: a part for the next section"),
+                        scene: Some(scene),
+                    };
+                    let backend = model.backend.as_mut();
+                    let outcome = take_turn(backend, &conductor, &plugins, &job, opening, &cancel);
+                    Finished::Compose(player, outcome)
+                });
+            }
+            Directive::Touch { player } => {
+                let style = self.styles.get(&player).cloned().unwrap_or_default();
+                let opening = jam::touch_opening(&session, &player, &style);
+                let mut model = (self.models)(Role::Player, &player);
+                self.event(Event::Started {
+                    agent: player.clone(),
+                    work: Work::Touch,
+                });
+                self.start(move || {
+                    let job = Job {
+                        agent: &player,
+                        scope: Scope::Player,
+                        limits: Limits::TOUCH,
+                        at: At::NextBar,
+                        label: format!("{player}: a touch"),
+                        scene: None,
+                    };
+                    let backend = model.backend.as_mut();
+                    let outcome = take_turn(backend, &conductor, &plugins, &job, opening, &cancel);
+                    Finished::Touch(player, outcome)
+                });
+            }
+            Directive::Launch { at_bar } => {
+                let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
+                let scene = self
+                    .jam
+                    .as_ref()
+                    .and_then(|jam| jam.next_scene)
+                    .and_then(|id| session.project.scene(id))
+                    .filter(|scene| !scene.clips.is_empty());
+                // Planned, but nobody wrote anything: the section just goes on.
+                if let Some(scene) = scene {
+                    let landed = self
+                        .conductor
+                        .submit(jam::launch(scene.id, &scene.name, bars));
+                    let status = self.status.clone();
+                    // The switch lands up to a bar from now; say so if it is refused.
+                    std::thread::spawn(move || {
+                        if let Ok(Err(refusal)) = landed.recv_timeout(COMMIT_WAIT) {
+                            let line = note(format!("The next section did not start: {refusal}."));
+                            status
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .lines
+                                .push(line);
+                        }
+                    });
+                }
+                if let Some(jam) = self.jam.as_mut() {
+                    jam.next_scene = None;
+                    jam.briefs.clear();
+                }
+                self.event(Event::Launched { at_bar, bars });
+            }
+            Directive::Extend { bars } => self.event(Event::Extended { bars }),
+            Directive::Stop => {
+                self.jam = None;
+                self.say(vec![note(
+                    "The jam stopped: the session's spending limit is reached.",
+                )]);
+            }
+        }
+    }
+
+    /// Hire and dismiss as a Producer turn decided.
+    fn band_changes(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Hire { name, style } => {
+                    self.styles.insert(name.clone(), style.clone());
+                }
+                Effect::Dismiss { name } => {
+                    self.styles.remove(name);
+                    let view = self.conductor.view();
+                    if let Some(release) = jam::release(&view.session.project, name) {
+                        self.conductor.send(release);
+                    }
+                }
+                Effect::Plan { .. } => {}
+            }
+        }
+    }
+
+    fn failed(&mut self) {
+        if let Some(jam) = self.jam.as_mut() {
+            jam.failures += 1;
+        }
+        self.last_failure = Some(Instant::now());
+    }
+
+    fn succeeded(&mut self) {
+        if let Some(jam) = self.jam.as_mut() {
+            jam.failures = 0;
+        }
+    }
+
+    fn finish(&mut self, turn: Finished) {
+        match turn {
+            Finished::Prompt(outcome, memory) => {
+                self.memory = Some(memory);
+                self.band_changes(&outcome.effects);
+                self.update(|s| s.busy = false);
+                self.say(outcome.lines);
+            }
+            Finished::Plan(outcome) => {
+                self.band_changes(&outcome.effects);
+                let plan = outcome.effects.iter().find_map(|e| match e {
+                    Effect::Plan { scene, briefs } => Some((*scene, briefs.clone())),
+                    _ => None,
+                });
+                match plan {
+                    Some((scene, briefs)) if outcome.applied => {
+                        let players = briefs.iter().map(|(p, _)| p.clone()).collect();
+                        if let Some(jam) = self.jam.as_mut() {
+                            jam.next_scene = Some(scene);
+                            jam.briefs = briefs.into_iter().collect();
+                        }
+                        self.succeeded();
+                        self.event(Event::Planned { players });
+                    }
+                    _ => {
+                        self.failed();
+                        self.event(Event::PlanFailed);
+                    }
+                }
+                self.say(outcome.lines);
+            }
+            Finished::Compose(player, outcome) => {
+                let view = self.conductor.view();
+                let scene = self.jam.as_ref().and_then(|jam| jam.next_scene);
+                if scene.is_some_and(|s| jam::composed(&view.session.project, s, &player)) {
+                    self.succeeded();
+                    self.event(Event::Composed { player });
+                } else {
+                    self.failed();
+                    self.event(Event::ComposeFailed { player });
+                }
+                self.say(outcome.lines);
+            }
+            Finished::Touch(player, outcome) => {
+                self.event(Event::Touched { player });
+                self.say(outcome.lines);
+            }
+        }
+    }
 }

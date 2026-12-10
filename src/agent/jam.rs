@@ -1,0 +1,206 @@
+//! The jam: what each kind of turn is told, and what the band is.
+//!
+//! The band is not kept anywhere but in the project: a player is a name
+//! that owns tracks.  [`schedule`](super::schedule) decides when each agent
+//! works; this module says what it is asked and judges the result.
+
+use std::collections::BTreeMap;
+
+use crate::command::digest::summarize;
+use crate::command::{At, Author, Command, Session, Transaction};
+use crate::model::{Project, SceneId, TrackId};
+
+use super::PRODUCER;
+use super::schedule::JamState;
+
+/// What a section is assumed to cost before one has been paid for, in
+/// dollars: the jam stops while this much is still left of the budget.
+pub const SECTION_RESERVE_USD: f64 = 0.02;
+
+/// A running jam.
+#[derive(Debug, Default)]
+pub struct Jam {
+    pub state: JamState,
+    /// The scene the next section will play, once planned.
+    pub next_scene: Option<SceneId>,
+    /// What each player was asked to write for it.
+    pub briefs: BTreeMap<String, String>,
+    /// Turns that failed in a row.
+    pub failures: u32,
+}
+
+/// The players: every name that owns a track, in track order.
+pub fn band(project: &Project) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for owner in project.tracks.iter().filter_map(|t| t.owner.as_ref()) {
+        if !names.contains(owner) {
+            names.push(owner.clone());
+        }
+    }
+    names
+}
+
+/// The tracks `player` owns.
+pub fn tracks_of(project: &Project, player: &str) -> Vec<TrackId> {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.owner.as_deref() == Some(player))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Whether `player` has put a clip of its own into `scene`.
+pub fn composed(project: &Project, scene: SceneId, player: &str) -> bool {
+    project.scene(scene).is_some_and(|scene| {
+        tracks_of(project, player)
+            .iter()
+            .any(|track| scene.clips.contains_key(track))
+    })
+}
+
+/// The scenes as text: which clip each holds per track.
+pub fn scenes(project: &Project) -> String {
+    if project.scenes.is_empty() {
+        return "No scenes yet.\n".into();
+    }
+    let mut out = String::new();
+    for scene in &project.scenes {
+        let cells: Vec<String> = scene
+            .clips
+            .iter()
+            .map(|(track, clip)| format!("{track} plays {clip}"))
+            .collect();
+        let cells = if cells.is_empty() {
+            "empty".to_string()
+        } else {
+            cells.join(", ")
+        };
+        out += &format!("scene {} \"{}\": {cells}\n", scene.id.0, scene.name);
+    }
+    out
+}
+
+fn band_text(project: &Project) -> String {
+    let names = band(project);
+    if names.is_empty() {
+        return "The band has no players yet.\n".into();
+    }
+    names
+        .iter()
+        .map(|name| {
+            let tracks: Vec<String> = tracks_of(project, name)
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            format!("{name} plays {}\n", tracks.join(" and "))
+        })
+        .collect()
+}
+
+fn how_far(heat: f32) -> &'static str {
+    match heat {
+        h if h < 0.34 => "Stay close to what plays now: a small variation.",
+        h if h < 0.67 => "Develop it: a clear change in one or two parts.",
+        _ => "Take it somewhere else: a contrast, a drop, a new idea.",
+    }
+}
+
+/// What the Producer is told when it plans the next section.
+pub fn plan_opening(session: &Session, heat: f32, bars: u32) -> String {
+    let Session { project, perf } = session;
+    format!(
+        "The project now:\n{}\n{}\n{}\nThe jam is running and the next section is yours to plan. \
+         It will last about {bars} bars. {}\n\
+         Make the next scene with add_scene, then call plan_section once with that scene and a \
+         brief for every player who should write something new for it. A player without a \
+         brief keeps playing its current clip. Hire or dismiss players only if the music needs \
+         it. Do not write notes on a player's track yourself.",
+        summarize(project, perf, None).trim_end(),
+        scenes(project).trim_end(),
+        band_text(project).trim_end(),
+        how_far(heat),
+    )
+}
+
+/// What a player is told when it writes its part for the next section.
+pub fn compose_opening(
+    session: &Session,
+    player: &str,
+    style: &str,
+    scene: SceneId,
+    brief: &str,
+) -> String {
+    let Session { project, perf } = session;
+    let mine = tracks_of(project, player);
+    let mut out = format!("You are {player}.");
+    if !style.is_empty() {
+        out += &format!(" {style}");
+    }
+    out += &format!(
+        "\n\nThe project now:\n{}\n",
+        summarize(project, perf, mine.first().copied()).trim_end()
+    );
+    out += &format!("{}\n", scenes(project).trim_end());
+    let scene_name = project.scene(scene).map_or("", |s| s.name.as_str());
+    out += &format!(
+        "\nYour tracks: {}. Write your part for the next section, scene {} \"{scene_name}\": {}\n\
+         Write it with write_part (it goes into scene {}).",
+        mine.iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        scene.0,
+        brief.trim(),
+        scene.0,
+    );
+    out
+}
+
+/// What a player is told when it may touch the playing section.
+pub fn touch_opening(session: &Session, player: &str, style: &str) -> String {
+    let Session { project, perf } = session;
+    let mine = tracks_of(project, player);
+    let mut out = format!("You are {player}.");
+    if !style.is_empty() {
+        out += &format!(" {style}");
+    }
+    out += &format!(
+        "\n\nThe project now:\n{}\n\nMake one small change to your clip that is playing now: a \
+         fill, a ghost note, a note moved or removed. One or two calls, then stop. It lands on \
+         the next bar line.",
+        summarize(project, perf, mine.first().copied()).trim_end()
+    );
+    out
+}
+
+/// The switch to the next section: launch its scene on the next bar line
+/// and write it into the song for `bars`.
+pub fn launch(scene: SceneId, scene_name: &str, bars: u32) -> Transaction {
+    Transaction {
+        author: Author::Agent(PRODUCER.into()),
+        label: format!("{PRODUCER}: next section \"{scene_name}\""),
+        at: At::NextBar,
+        cmds: vec![
+            Command::LaunchScene { scene },
+            Command::AppendSection {
+                scene,
+                bars: bars.min(u32::from(u16::MAX)) as u16,
+            },
+        ],
+    }
+}
+
+/// A dismissed player gives its tracks back: only an owner can.
+pub fn release(project: &Project, player: &str) -> Option<Transaction> {
+    let cmds: Vec<Command> = tracks_of(project, player)
+        .into_iter()
+        .map(|track| Command::SetOwner { track, owner: None })
+        .collect();
+    (!cmds.is_empty()).then(|| Transaction {
+        author: Author::Agent(player.into()),
+        label: format!("{player} leaves the band"),
+        at: At::Now,
+        cmds,
+    })
+}

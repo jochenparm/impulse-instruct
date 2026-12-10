@@ -66,6 +66,7 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Hand
                     let text = match line.who {
                         Who::You => RichText::new(format!("> {}", line.text)).color(theme::SMOKE),
                         Who::Producer => RichText::new(&line.text).color(theme::HAZE),
+                        Who::Player => RichText::new(&line.text).color(theme::FOG),
                         Who::Note => RichText::new(&line.text).small().color(theme::ASH),
                     };
                     ui.label(text);
@@ -90,8 +91,38 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, _conductor: &conductor::Hand
             field.request_focus();
         }
     });
+    band(ui, panel);
     ui.add_space(8.0);
-    if busy {
+    if busy || panel.agent.status(|s| s.jam) {
         ui.ctx().request_repaint_after(WORKING_POLL);
+    }
+}
+
+/// The band line, the jam switch and its heat.
+fn band(ui: &mut Ui, panel: &mut ProducerPanel) {
+    let (jam, heat, players, section) = panel
+        .agent
+        .status(|s| (s.jam, s.heat, s.players.join(", "), s.section.clone()));
+    ui.horizontal(|ui| {
+        let mut on = jam;
+        if widgets::button_emboss(ui, "JAM", &mut on) {
+            panel.agent.jam(on);
+        }
+        let mut percent = (heat * 100.0).round();
+        let slider = egui::Slider::new(&mut percent, 0.0..=100.0)
+            .suffix("%")
+            .text("heat");
+        if ui.add(slider).changed() {
+            panel.agent.set_heat(percent / 100.0);
+        }
+    });
+    let band = if players.is_empty() {
+        "No players: ask the Producer to hire some.".to_string()
+    } else {
+        format!("Band: {players}")
+    };
+    ui.label(RichText::new(band).small().color(theme::ASH));
+    if jam {
+        ui.label(RichText::new(section).small().color(theme::ASH));
     }
 }
