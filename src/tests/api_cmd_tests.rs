@@ -161,3 +161,28 @@ async fn studio_routes_are_replaced_whole_and_checked_and_routes_report_their_st
     let (_, stored) = call(addr, "GET", "/api/midi/studio", "").await;
     assert_eq!(stored["routes"].as_array().unwrap().len(), 2, "unchanged");
 }
+
+#[tokio::test]
+async fn inject_and_panic_need_the_midi_thread_and_checked_messages() {
+    let addr = serve().await;
+    let note = r#"{"type": "note_on", "channel": 0, "key": 60, "velocity": 100}"#;
+    let to = r#"{"kind": "port", "name": "Synth"}"#;
+    let body = format!(r#"{{"to": {to}, "messages": [{note}]}}"#);
+    let (status, answer) = call(addr, "POST", "/api/midi/inject", &body).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "MIDI is not running: no ALSA sequencer");
+    let (status, _) = call(addr, "POST", "/api/midi/panic", "").await;
+    assert_eq!(status, 503);
+
+    let both = format!(r#"{{"to": {to}, "from": {to}, "messages": [{note}]}}"#);
+    let (status, answer) = call(addr, "POST", "/api/midi/inject", &both).await;
+    assert_eq!(status, 400, "{answer}");
+    let channel_16 = r#"{"type": "note_on", "channel": 16, "key": 60, "velocity": 100}"#;
+    let bad = format!(r#"{{"to": {to}, "messages": [{channel_16}]}}"#);
+    let (status, answer) = call(addr, "POST", "/api/midi/inject", &bad).await;
+    assert_eq!(status, 400);
+    assert!(
+        answer["error"].as_str().unwrap().contains("channel 16"),
+        "{answer}"
+    );
+}
