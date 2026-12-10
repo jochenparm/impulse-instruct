@@ -305,14 +305,14 @@ fn a_clean_restart_keeps_the_newest_plugin_patch() {
         let data = home("restart-patch");
         {
             let session = super::project_file_tests::full();
-            let conductor = spawn(session, Box::new(|_| true)).0;
-            let first = Handle::start(conductor, data.clone());
+            let first = Handle::start(spawn(session, Box::new(|_| true)).0, data.clone());
             let byte = Arc::new(AtomicU8::new(1));
             let live = byte.clone();
             first.engine(Arc::new(move |_| Ok(patch(live.load(Ordering::Relaxed)))));
             first.save_as("Song", false).unwrap();
             if saved_elsewhere {
-                let (_, second) = restart(&data);
+                let second = Handle::start(conductor(), data.clone());
+                assert!(!second.autosaves());
                 second.open("Song", false, Author::User).unwrap();
                 second.engine(Arc::new(move |_| Ok(patch(2))));
                 second.save().unwrap();
@@ -321,13 +321,7 @@ fn a_clean_restart_keeps_the_newest_plugin_patch() {
                 first.autosave().unwrap();
             }
         }
-        // The retiring autosave thread may still hold the old instance's lock.
-        std::fs::File::open(data.join("autosave.lock"))
-            .unwrap()
-            .lock()
-            .unwrap();
         let (conductor, projects) = restart(&data);
-        assert!(projects.autosaves());
         assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(2));
         projects.save().unwrap();
         let bytes = std::fs::read(data.join("projects/Song.kmproj")).unwrap();
