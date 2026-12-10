@@ -205,7 +205,12 @@ fn the_studio_file_round_trips_renumbered_and_refuses_bad_routes() {
         route(7, port("Keystation"), virtual_port("Lower"), vec![]),
         route(7, virtual_port("Upper"), port("Synth"), vec![]),
     ];
-    let saved = Studio { routes }.checked().unwrap();
+    let saved = Studio {
+        routes,
+        ..Studio::default()
+    }
+    .checked()
+    .unwrap();
     let ids: Vec<u32> = saved.routes.iter().map(|r| r.id.0).collect();
     assert_eq!(ids, [0, 1]);
     studio::save(&file, &saved).unwrap();

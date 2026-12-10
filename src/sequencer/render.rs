@@ -12,7 +12,8 @@
 use std::sync::Arc;
 
 use crate::model::{
-    Automation, ClipId, InsertId, Note, PPQ, Performance, Project, SIXTEENTH, Tempo, TrackId,
+    Automation, ClipId, InsertId, ModTarget, Modulation, Note, PPQ, Performance, Project,
+    SIXTEENTH, Tempo, TrackId,
 };
 use crate::sequencer::prob_hit;
 
@@ -40,6 +41,7 @@ pub struct PlaybackSnapshot {
     pub rev: u64,
     pub tempo: Tempo,
     pub tracks: Vec<TrackPlay>,
+    pub modulators: Vec<Modulation>,
     pub song: Option<Arc<super::song::SongPlay>>,
     /// Suppress new MIDI notes and release held notes at the mix change.
     pub muted: std::collections::BTreeSet<TrackId>,
@@ -55,7 +57,7 @@ pub fn compile_playback(
     switch_at: Option<u64>,
 ) -> PlaybackSnapshot {
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
-    let muted = project
+    let muted: std::collections::BTreeSet<_> = project
         .tracks
         .iter()
         .filter(|t| !t.mix.audible(any_solo))
@@ -86,6 +88,16 @@ pub fn compile_playback(
         rev: project.rev,
         tempo: project.tempo,
         tracks,
+        modulators: project
+            .modulators
+            .iter()
+            .copied()
+            .filter(|m| {
+                matches!(m.target, ModTarget::Param { .. })
+                    && m.modulator.check(m.target).is_ok()
+                    && !muted.contains(&m.track)
+            })
+            .collect(),
         song: perf
             .song
             .as_ref()
@@ -104,6 +116,12 @@ pub enum EventKind {
     },
     NoteOff {
         pitch: u8,
+    },
+    /// A transport-synced parameter. None restores the underlying knob value.
+    ModParam {
+        insert: Option<InsertId>,
+        id: u32,
+        value: Option<f64>,
     },
     /// An automated parameter of the track's instrument (`insert` none) or
     /// of one of its inserts, in plugin units.
@@ -156,8 +174,10 @@ impl Events {
     pub fn sort(&mut self) {
         let rank = |e: &OutEvent| match e.kind {
             EventKind::NoteOff { .. } => 0,
-            EventKind::Param { .. } => 1,
-            EventKind::NoteOn { .. } => 2,
+            EventKind::ModParam { value: None, .. } => 1,
+            EventKind::Param { .. } => 2,
+            EventKind::ModParam { value: Some(_), .. } => 3,
+            EventKind::NoteOn { .. } => 4,
         };
         self.list
             .sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
@@ -190,6 +210,8 @@ struct Sounding {
 /// tempo, re-anchored when a snapshot with another tempo takes over.
 pub struct RenderState {
     pub(crate) recheck_mutes: bool,
+    release_modulators: bool,
+    release_on_seek: bool,
     pub playing: bool,
     /// Samples rendered since playback started.
     sample: u64,
@@ -204,6 +226,8 @@ impl Default for RenderState {
     fn default() -> Self {
         RenderState {
             recheck_mutes: false,
+            release_modulators: false,
+            release_on_seek: false,
             playing: false,
             sample: 0,
             anchor_sample: 0,
@@ -217,6 +241,7 @@ impl Default for RenderState {
 impl RenderState {
     /// Start playing from song tick `tick`.
     pub fn play_from(&mut self, tick: f64) {
+        self.release_on_seek = !self.sounding.is_empty();
         self.playing = true;
         self.sample = 0;
         self.anchor_sample = 0;
@@ -224,6 +249,7 @@ impl RenderState {
     }
 
     pub fn stop(&mut self) {
+        self.release_modulators |= self.playing;
         self.playing = false;
     }
 
@@ -491,6 +517,35 @@ fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
     }
 }
 
+/// Sample each oscillator at the start of this span, or restore its knob
+/// when it stops. A target that continues in the next snapshot stays live.
+fn modulate(
+    snap: &PlaybackSnapshot,
+    tick: Option<f64>,
+    next: Option<&PlaybackSnapshot>,
+    frame: u32,
+    out: &mut Events,
+) {
+    for lane in &snap.modulators {
+        let ModTarget::Param { insert, id } = lane.target else {
+            continue;
+        };
+        if next.is_some_and(|s| {
+            s.modulators
+                .iter()
+                .any(|m| m.track == lane.track && m.target == lane.target)
+        }) {
+            continue;
+        }
+        let value = tick.map(|t| lane.modulator.value_at(t));
+        out.push(OutEvent {
+            frame,
+            track: lane.track,
+            kind: EventKind::ModParam { insert, id, value },
+        });
+    }
+}
+
 fn render_span(
     snap: &PlaybackSnapshot,
     span: &Span,
@@ -498,7 +553,11 @@ fn render_span(
     out: &mut Events,
 ) -> Option<(u32, u64)> {
     let swing = snap.tempo.swing;
+    if span.from >= span.to {
+        return None;
+    }
     let Some(song) = &snap.song else {
+        modulate(snap, Some(span.from), None, span.frame, out);
         for track in &snap.tracks {
             automate(track, track.launch, span, out);
             start_notes(track, track.launch, swing, span, state, out);
@@ -516,6 +575,7 @@ fn render_span(
             }
             return Some((frame, song.start + song.length));
         }
+        modulate(snap, Some(from), None, span.frame_of(from), out);
         let to = song
             .next_boundary(tick)
             .map_or(span.to, |b| span.to.min(b as f64));
@@ -576,14 +636,19 @@ pub fn render_block(
     out: &mut Events,
 ) -> Option<u32> {
     out.clear();
+    if std::mem::take(&mut state.release_modulators) {
+        modulate(cur, None, None, 0, out);
+    }
     if std::mem::take(&mut state.recheck_mutes) {
         release_changed(cur, state, state.tick().max(0.0) as u64, 0, out);
     }
-    if !state.playing {
+    if !state.playing || std::mem::take(&mut state.release_on_seek) {
         while !state.sounding.is_empty() {
             note_off(state, state.sounding.len() - 1, 0, out);
         }
-        return next.map(|_| 0);
+        if !state.playing {
+            return next.map(|_| 0);
+        }
     }
     let tps = ticks_per_sample(cur.tempo.bpm, sample_rate);
     if state.tps != tps {
@@ -625,10 +690,13 @@ pub fn render_block(
             state.sample = block_start + u64::from(stop_frame);
             state.anchor(state.sample, tick as f64, state.tps);
             state.stop();
+            state.release_modulators = false;
+            modulate(snap, None, None, stop_frame, out);
             break;
         }
         frame = to_frame;
         if let Some((n, at)) = switch {
+            modulate(snap, None, Some(n), frame.min(frames - 1), out);
             snap = n;
             release_changed(n, state, at as u64, frame.min(frames - 1), out);
             switched = Some(frame.min(frames - 1));
@@ -646,6 +714,6 @@ pub fn render_block(
 fn pitch_of(e: &OutEvent) -> u8 {
     match e.kind {
         EventKind::NoteOn { pitch, .. } | EventKind::NoteOff { pitch } => pitch,
-        EventKind::Param { .. } => 0,
+        EventKind::Param { .. } | EventKind::ModParam { .. } => 0,
     }
 }

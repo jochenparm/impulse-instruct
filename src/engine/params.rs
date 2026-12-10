@@ -126,6 +126,27 @@ impl Parameters {
             .map(|i| self.value(i))
     }
 
+    /// Convert a transient oscillator value to this plugin's legal range and steps.
+    /// On release, use the knob's latest value (including manual rides).
+    pub(crate) fn modulated(&self, id: u32, value: Option<f64>) -> Option<f64> {
+        let p = self.get(id)?;
+        if !p.automatable {
+            return None;
+        }
+        let Some(v) = value else {
+            return self.current(id);
+        };
+        if !v.is_finite() || !(p.min..=p.max).contains(&v) {
+            return None;
+        }
+        if p.steps == 0 || p.min == p.max {
+            return Some(v);
+        }
+        let steps = f64::from(p.steps);
+        let step = ((v - p.min) / (p.max - p.min) * steps).round();
+        Some((p.min + (p.max - p.min) * (step / steps)).clamp(p.min, p.max))
+    }
+
     /// Queue a value in plugin units for the next block its helper can run.
     pub fn preview(&self, id: u32, value: f64) -> bool {
         let Ok(i) = self.info.binary_search_by_key(&id, |p| p.id) else {

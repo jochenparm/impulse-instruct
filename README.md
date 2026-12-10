@@ -42,6 +42,20 @@ In **Timeline**, select a clip, set its start and length in ticks, and choose **
 
 Open **MIDI file** in the timeline to import or export a `.mid` file. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
 
+## MIDI sync and hardware devices
+
+In **Devices**, choose an input to follow MIDI clock or an output to send it. Clock uses 24 pulses per quarter note. Start, stop, continue and song position travel with it. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
+
+The **Modulators** controls assign a periodic shape to a track's MIDI controller, instrument parameter or insert parameter. The period is in song ticks (960 per quarter). Parameter ranges use plugin units.
+
+Put hardware profiles in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
+
+```json
+{"reviewed":false,"device":{"name":"Synth","parameters":{"cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}}}}
+```
+
+Choose the profile, output port, MIDI channel and parameter in **Devices**. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Named sends appear in the monitor.
+
 ## Build and run
 
 Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain.toml`) and the system packages in [docs/dev-setup.md](docs/dev-setup.md), then:
@@ -76,8 +90,9 @@ POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
 GET  /api/log?since=<rev>   what changed after a revision
 POST /api/undo, /api/redo
 GET  /api/midi/ports        MIDI ports a track can send to
+POST /api/midi/devices/{id}/parameter   {port,name,channel,value}; channels are 0..15
 GET  /api/midi/routes       every route: running, off or waiting for a port; the ports
-GET  /api/midi/studio       the studio's own routes; PUT {"routes": [...]} replaces them
+GET  /api/midi/studio       studio settings; PUT with routes or clock updates those fields
 GET  /api/midi/monitor?since=0   messages in and out; POST with {"since", "limit", "filter"}
 GET  /api/midi/stats        per port: counts, an incoming clock's tempo and jitter, hanging notes
 POST /api/midi/capture      {"on": true} starts a capture file, {"on": false} stops it

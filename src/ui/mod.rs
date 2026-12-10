@@ -3,11 +3,13 @@
 //! the agents and the console.  Changes go to the conductor as the user's
 //! transactions; what is shown comes from its published view.
 
+pub mod devices;
 pub mod icon;
 pub(crate) mod instrument;
 mod midi_file;
 mod mixer;
 pub mod mixer_routing;
+mod modulators;
 pub mod monitor;
 pub(crate) mod piano_roll;
 pub mod producer;
