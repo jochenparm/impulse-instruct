@@ -27,6 +27,7 @@ mod piano_roll_tests;
 mod render_tests;
 mod rhythm_tests;
 mod scene_tests;
+mod schedule_tests;
 mod secrets_tests;
 mod seed_patterns_tests;
 mod seq_aux_tests;
