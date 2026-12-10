@@ -6,6 +6,7 @@
 pub mod cmd;
 pub mod engine;
 pub mod guard;
+pub mod midi;
 
 pub use engine::EngineApi;
 
@@ -35,6 +36,7 @@ pub fn build_router(
         .route("/api/status", get(get_status))
         .merge(cmd::routes())
         .merge(engine::routes(engine))
+        .merge(midi::routes())
         .layer(axum::middleware::from_fn_with_state(guard, guard::guard_mw))
         .with_state(handle)
 }
