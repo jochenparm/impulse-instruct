@@ -1,7 +1,7 @@
-//! The LV2 backend against real plugins, through real helper processes.
-//!
-//! The repository has no LV2 test plugin, so these need Surge XT installed
-//! in `~/.lv2` and are ignored by default:
+//! The LV2 backend against Surge XT, through real helper processes.  The
+//! tests every format shares, on the in-repository test plugin, are in
+//! `formats.rs`.  These need Surge XT installed in `~/.lv2` and are
+//! ignored by default:
 //! `cargo test -p km-host --features lv2 --test lv2 -- --ignored --test-threads=1`
 #![cfg(feature = "lv2")]
 
