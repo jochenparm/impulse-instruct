@@ -1,6 +1,8 @@
 //! Rhythm helpers for the clock: cycle conditions, deterministic probability,
 //! Euclidean patterns and swing.  Pure functions only.
 
+pub mod render;
+
 /// Conditional-trigger gate — Monome-style "fire only every Nth voice
 /// cycle".  `cond` is the 2-bit value stored on the step (0 = always,
 /// 1 = every 2nd cycle, 2 = every 3rd, 3 = every 4th).  `voice_cycle`
@@ -88,8 +90,9 @@ pub fn euclidean_rhythm(pulses: usize, steps: usize) -> Vec<bool> {
 }
 
 /// Length of step `step` when the beat is swung: `swing` 0 keeps steps
-/// equal, 0.5 gives a 75 % / 25 % shuffle.  Even steps (on the beat) grow,
-/// odd steps shrink by the same amount, so each pair keeps its length.
+/// equal; 0.5 puts the off-beat at 62.5 % of the pair, 1.0 at 75 % (a
+/// triplet feel is 2/3).  Even steps (on the beat) grow, odd steps shrink by
+/// the same amount, so each pair keeps its length.
 pub fn swung_step_len(step_len: f64, step: usize, swing: f32) -> f64 {
     let offset = f64::from(swing.clamp(0.0, 1.0)) * 0.5;
     if step.is_multiple_of(2) {

@@ -1,0 +1,670 @@
+//! The one command set.  The window, the HTTP API, MCP and the agents all
+//! change the session through these commands, grouped into transactions.
+//! [`apply`] and [`apply_tx`] are pure: a session and a command in, a new
+//! session or a [`Refusal`] out.
+
+pub mod digest;
+
+use std::sync::Arc;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    Active, Clip, ClipId, Cond, LockTarget, MidiOut, Note, Performance, Project, Role, Tempo,
+    Track, TrackId,
+};
+
+/// Longest clip: 64 bars of 4/4.
+pub const MAX_CLIP_TICKS: u32 = 64 * 4 * crate::model::PPQ;
+
+/// The project and what is playing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub project: Project,
+    pub perf: Performance,
+}
+
+/// Who asked for a change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum Author {
+    User,
+    Agent(String),
+    Api,
+    Mcp,
+}
+
+impl std::fmt::Display for Author {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Author::User => write!(f, "you"),
+            Author::Agent(name) => write!(f, "{name}"),
+            Author::Api => write!(f, "API"),
+            Author::Mcp => write!(f, "MCP"),
+        }
+    }
+}
+
+/// When a transaction takes effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum At {
+    #[default]
+    Now,
+    /// On the next bar line while playing; at once when stopped.
+    NextBar,
+}
+
+/// A note as a command writes it; the clip gives it its id.  Positions are
+/// ticks (960 per quarter note) from the clip's start.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NoteSpec {
+    pub start: u32,
+    pub len: u32,
+    /// MIDI note number, 0..=127 (60 = C4).
+    pub pitch: u8,
+    /// MIDI velocity 1..=127; default 100.
+    pub vel: Option<u8>,
+    /// Chance of playing on each pass, 0..=1; default 1.
+    pub prob: Option<f32>,
+    /// Repeats within the note, 1..=8; default 1.
+    pub ratchet: Option<u8>,
+    /// Plays on the a-th of every b passes; default 1:1 (every pass).
+    pub cond: Option<Cond>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// Add an empty track.
+    AddTrack {
+        name: String,
+        role: Option<Role>,
+    },
+    RemoveTrack {
+        track: TrackId,
+    },
+    RenameTrack {
+        track: TrackId,
+        name: String,
+    },
+    SetRole {
+        track: TrackId,
+        role: Role,
+    },
+    /// Send the track's notes to an ALSA sequencer port ("client:port") as
+    /// MIDI on `channel` 0..=15 (default 0); no port stops the output.
+    SetMidiOut {
+        track: TrackId,
+        port: Option<String>,
+        channel: Option<u8>,
+    },
+    /// Add a clip of `bars` bars (default 1), optionally with notes, and
+    /// optionally loop it on its track at once.
+    AddClip {
+        track: TrackId,
+        name: Option<String>,
+        bars: Option<u32>,
+        notes: Option<Vec<NoteSpec>>,
+        launch: Option<bool>,
+    },
+    RemoveClip {
+        clip: ClipId,
+    },
+    RenameClip {
+        clip: ClipId,
+        name: String,
+    },
+    /// Loop length in ticks; notes starting at or after it are removed.
+    SetClipLength {
+        clip: ClipId,
+        len: u32,
+    },
+    /// Replace every note of the clip.
+    WriteNotes {
+        clip: ClipId,
+        notes: Vec<NoteSpec>,
+    },
+    AddNotes {
+        clip: ClipId,
+        notes: Vec<NoteSpec>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<u32>,
+    },
+    /// Shift notes in time (ticks) and pitch (semitones).
+    MoveNotes {
+        clip: ClipId,
+        ids: Vec<u32>,
+        ticks: i64,
+        semitones: i32,
+    },
+    SetTempo {
+        bpm: f64,
+    },
+    SetMeter {
+        num: u8,
+        den: u8,
+    },
+    /// 0 = straight; 1 puts the off-beat sixteenth at 75 % of its pair.
+    SetSwing {
+        swing: f32,
+    },
+    Lock {
+        target: LockTarget,
+    },
+    Unlock {
+        target: LockTarget,
+    },
+    /// Loop this clip on its track from the transaction's bar line.
+    LaunchClip {
+        clip: ClipId,
+    },
+    StopClip {
+        track: TrackId,
+    },
+    Play,
+    Stop,
+}
+
+impl Command {
+    /// Whether the command changes the project (and so the undo history),
+    /// rather than only what is playing.
+    pub fn edits_project(&self) -> bool {
+        !matches!(
+            self,
+            Command::LaunchClip { .. } | Command::StopClip { .. } | Command::Play | Command::Stop
+        )
+    }
+}
+
+/// Commands grouped into one step: all apply or none, one revision, one
+/// undo entry, one log entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transaction {
+    pub author: Author,
+    pub label: String,
+    pub at: At,
+    pub cmds: Vec<Command>,
+}
+
+/// Something a transaction created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Created {
+    Track(TrackId),
+    Clip(ClipId),
+}
+
+/// Why a command was not applied.  Readable: agents get it back as text.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Refusal {
+    NoTrack(TrackId),
+    NoClip(ClipId),
+    Locked(LockTarget),
+    NotYours { track: TrackId, owner: String },
+    UserOnly,
+    Invalid(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NoTrack(id) => write!(f, "there is no {id}"),
+            Refusal::NoClip(id) => write!(f, "there is no {id}"),
+            Refusal::Locked(LockTarget::Track(id)) => {
+                write!(f, "{id} is locked: only the user may change it")
+            }
+            Refusal::Locked(LockTarget::Clip(id)) => {
+                write!(f, "{id} is locked: only the user may change it")
+            }
+            Refusal::NotYours { track, owner } => {
+                write!(f, "{track} belongs to {owner}; only {owner} may write it")
+            }
+            Refusal::UserOnly => write!(f, "only the user may lock and unlock"),
+            Refusal::Invalid(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn invalid<T>(why: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal::Invalid(why.into()))
+}
+
+/// Check that `author` may change `track` (and `clip` on it).
+fn writable(
+    project: &Project,
+    author: &Author,
+    track: &Track,
+    clip: Option<ClipId>,
+) -> Result<(), Refusal> {
+    if *author == Author::User {
+        return Ok(());
+    }
+    let lock = LockTarget::Track(track.id);
+    if project.is_locked(lock) {
+        return Err(Refusal::Locked(lock));
+    }
+    if let Some(clip) = clip.map(LockTarget::Clip)
+        && project.is_locked(clip)
+    {
+        return Err(Refusal::Locked(clip));
+    }
+    if let (Author::Agent(name), Some(owner)) = (author, &track.owner)
+        && name != owner
+    {
+        return Err(Refusal::NotYours {
+            track: track.id,
+            owner: owner.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// A note spec checked against its clip and given an id.
+fn make_note(spec: &NoteSpec, id: u32, clip_len: u32) -> Result<Note, Refusal> {
+    let vel = spec.vel.unwrap_or(100);
+    let prob = spec.prob.unwrap_or(1.0);
+    let ratchet = spec.ratchet.unwrap_or(1);
+    let cond = spec.cond.unwrap_or_default();
+    if spec.pitch > 127 {
+        return invalid(format!("pitch {} is above 127", spec.pitch));
+    }
+    if !(1..=127).contains(&vel) {
+        return invalid(format!("velocity {vel} is outside 1..=127"));
+    }
+    if !(0.0..=1.0).contains(&prob) {
+        return invalid(format!("probability {prob} is outside 0..=1"));
+    }
+    if !(1..=8).contains(&ratchet) {
+        return invalid(format!("ratchet {ratchet} is outside 1..=8"));
+    }
+    if !(1..=16).contains(&cond.b) || !(1..=cond.b).contains(&cond.a) {
+        return invalid(format!(
+            "condition {}:{} needs 1 <= a <= b <= 16",
+            cond.a, cond.b
+        ));
+    }
+    if spec.len == 0 {
+        return invalid("a note needs a length of at least one tick");
+    }
+    if spec.start >= clip_len {
+        return invalid(format!(
+            "a note starts at tick {}, past the clip's length of {clip_len}",
+            spec.start
+        ));
+    }
+    Ok(Note {
+        id,
+        start: spec.start,
+        len: spec.len,
+        pitch: spec.pitch,
+        vel,
+        prob,
+        ratchet,
+        cond,
+    })
+}
+
+fn sort_notes(notes: &mut [Note]) {
+    notes.sort_by_key(|n| (n.start, n.pitch, n.id));
+}
+
+/// `clip` with `specs` added to `keep`.
+fn with_notes(clip: &Clip, keep: Vec<Note>, specs: &[NoteSpec]) -> Result<Clip, Refusal> {
+    let mut next = clip.next_note;
+    let mut notes = keep;
+    for spec in specs {
+        notes.push(make_note(spec, next, clip.len)?);
+        next += 1;
+    }
+    sort_notes(&mut notes);
+    Ok(Clip {
+        notes: Arc::new(notes),
+        next_note: next,
+        ..clip.clone()
+    })
+}
+
+/// Replace track `id` with `f` of it.
+fn edit_track(
+    mut project: Project,
+    id: TrackId,
+    f: impl FnOnce(Track) -> Result<Track, Refusal>,
+) -> Result<Project, Refusal> {
+    let at = project
+        .tracks
+        .iter()
+        .position(|t| t.id == id)
+        .ok_or(Refusal::NoTrack(id))?;
+    let track = Track::clone(&project.tracks[at]);
+    project.tracks[at] = Arc::new(f(track)?);
+    Ok(project)
+}
+
+/// Replace clip `id` with `f` of it, after checking `author` may.
+fn edit_clip(
+    project: Project,
+    author: &Author,
+    id: ClipId,
+    f: impl FnOnce(&Clip) -> Result<Clip, Refusal>,
+) -> Result<Project, Refusal> {
+    let (track, _) = project.clip(id).ok_or(Refusal::NoClip(id))?;
+    writable(&project, author, track, Some(id))?;
+    let track = track.id;
+    edit_track(project, track, |mut t| {
+        let at = t
+            .clips
+            .iter()
+            .position(|c| c.id == id)
+            .expect("found above");
+        t.clips[at] = Arc::new(f(&t.clips[at])?);
+        Ok(t)
+    })
+}
+
+/// The track `id`, after checking `author` may change it.
+fn writable_track<'p>(
+    project: &'p Project,
+    author: &Author,
+    id: TrackId,
+) -> Result<&'p Arc<Track>, Refusal> {
+    let track = project.track(id).ok_or(Refusal::NoTrack(id))?;
+    writable(project, author, track, None)?;
+    Ok(track)
+}
+
+/// Apply one command.  `at_tick` is the song tick the change takes effect
+/// at; a launched clip starts its first pass there.
+pub fn apply(
+    session: Session,
+    cmd: &Command,
+    author: &Author,
+    at_tick: u64,
+) -> Result<(Session, Option<Created>), Refusal> {
+    let Session {
+        mut project,
+        mut perf,
+    } = session;
+    let mut created = None;
+    match cmd {
+        Command::AddTrack { name, role } => {
+            let id = TrackId(project.next_id);
+            project.next_id += 1;
+            project.tracks.push(Arc::new(Track {
+                id,
+                name: name.clone(),
+                role: role.unwrap_or_default(),
+                owner: None,
+                midi_out: None,
+                clips: Vec::new(),
+            }));
+            created = Some(Created::Track(id));
+        }
+        Command::RemoveTrack { track } => {
+            let t = writable_track(&project, author, *track)?;
+            for clip in &t.clips {
+                writable(&project, author, t, Some(clip.id))?;
+            }
+            let clips: Vec<ClipId> = t.clips.iter().map(|c| c.id).collect();
+            project.tracks.retain(|t| t.id != *track);
+            project.locks.retain(|l| match l {
+                LockTarget::Track(id) => id != track,
+                LockTarget::Clip(id) => !clips.contains(id),
+            });
+            perf.active.remove(track);
+        }
+        Command::RenameTrack { track, name } => {
+            writable_track(&project, author, *track)?;
+            project = edit_track(project, *track, |t| {
+                Ok(Track {
+                    name: name.clone(),
+                    ..t
+                })
+            })?;
+        }
+        Command::SetRole { track, role } => {
+            writable_track(&project, author, *track)?;
+            project = edit_track(project, *track, |t| Ok(Track { role: *role, ..t }))?;
+        }
+        Command::SetMidiOut {
+            track,
+            port,
+            channel,
+        } => {
+            writable_track(&project, author, *track)?;
+            let channel = channel.unwrap_or(0);
+            if channel > 15 {
+                return invalid(format!("MIDI channel {channel} is outside 0..=15"));
+            }
+            let midi_out = port.as_ref().map(|port| MidiOut {
+                port: port.clone(),
+                channel,
+            });
+            project = edit_track(project, *track, |t| Ok(Track { midi_out, ..t }))?;
+        }
+        Command::AddClip {
+            track,
+            name,
+            bars,
+            notes,
+            launch,
+        } => {
+            writable_track(&project, author, *track)?;
+            let bars = bars.unwrap_or(1);
+            let len = u64::from(bars) * u64::from(project.tempo.bar_ticks());
+            if bars == 0 || len > u64::from(MAX_CLIP_TICKS) {
+                return invalid(format!("a clip of {bars} bars is too short or too long"));
+            }
+            let id = ClipId(project.next_id);
+            project.next_id += 1;
+            let empty = Clip {
+                id,
+                name: name.clone().unwrap_or_else(|| format!("Clip {}", id.0)),
+                len: len as u32,
+                notes: Arc::new(Vec::new()),
+                next_note: 1,
+            };
+            let clip = with_notes(&empty, Vec::new(), notes.as_deref().unwrap_or(&[]))?;
+            project = edit_track(project, *track, |mut t| {
+                t.clips.push(Arc::new(clip));
+                Ok(t)
+            })?;
+            if launch.unwrap_or(false) {
+                perf.active.insert(
+                    *track,
+                    Active {
+                        clip: id,
+                        launch: at_tick,
+                    },
+                );
+            }
+            created = Some(Created::Clip(id));
+        }
+        Command::RemoveClip { clip } => {
+            let (track, _) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
+            writable(&project, author, track, Some(*clip))?;
+            let track = track.id;
+            project = edit_track(project, track, |mut t| {
+                t.clips.retain(|c| c.id != *clip);
+                Ok(t)
+            })?;
+            project.locks.remove(&LockTarget::Clip(*clip));
+            if perf.active.get(&track).is_some_and(|a| a.clip == *clip) {
+                perf.active.remove(&track);
+            }
+        }
+        Command::RenameClip { clip, name } => {
+            project = edit_clip(project, author, *clip, |c| {
+                Ok(Clip {
+                    name: name.clone(),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::SetClipLength { clip, len } => {
+            if *len == 0 || *len > MAX_CLIP_TICKS {
+                return invalid(format!("clip length {len} is outside 1..={MAX_CLIP_TICKS}"));
+            }
+            project = edit_clip(project, author, *clip, |c| {
+                let notes: Vec<Note> = c.notes.iter().filter(|n| n.start < *len).copied().collect();
+                Ok(Clip {
+                    len: *len,
+                    notes: Arc::new(notes),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::WriteNotes { clip, notes } => {
+            project = edit_clip(project, author, *clip, |c| with_notes(c, Vec::new(), notes))?;
+        }
+        Command::AddNotes { clip, notes } => {
+            project = edit_clip(project, author, *clip, |c| {
+                with_notes(c, c.notes.to_vec(), notes)
+            })?;
+        }
+        Command::RemoveNotes { clip, ids } => {
+            project = edit_clip(project, author, *clip, |c| {
+                if let Some(missing) = ids.iter().find(|id| !c.notes.iter().any(|n| n.id == **id)) {
+                    return invalid(format!("{} has no note {missing}", c.id));
+                }
+                let notes = c.notes.iter().filter(|n| !ids.contains(&n.id)).copied();
+                Ok(Clip {
+                    notes: Arc::new(notes.collect()),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::MoveNotes {
+            clip,
+            ids,
+            ticks,
+            semitones,
+        } => {
+            project = edit_clip(project, author, *clip, |c| {
+                let mut notes = c.notes.to_vec();
+                for id in ids {
+                    let Some(note) = notes.iter_mut().find(|n| n.id == *id) else {
+                        return invalid(format!("{} has no note {id}", c.id));
+                    };
+                    let start = i64::from(note.start) + ticks;
+                    let pitch = i32::from(note.pitch) + semitones;
+                    if !(0..i64::from(c.len)).contains(&start) {
+                        return invalid(format!("note {id} would start outside the clip"));
+                    }
+                    if !(0..=127).contains(&pitch) {
+                        return invalid(format!("note {id} would leave the MIDI range"));
+                    }
+                    note.start = start as u32;
+                    note.pitch = pitch as u8;
+                }
+                sort_notes(&mut notes);
+                Ok(Clip {
+                    notes: Arc::new(notes),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::SetTempo { bpm } => {
+            if !(20.0..=400.0).contains(bpm) {
+                return invalid(format!("tempo {bpm} is outside 20..=400 BPM"));
+            }
+            project.tempo = Tempo {
+                bpm: *bpm,
+                ..project.tempo
+            };
+        }
+        Command::SetMeter { num, den } => {
+            if !(1..=32).contains(num) || ![1, 2, 4, 8, 16].contains(den) {
+                return invalid(format!("{num}/{den} is not a time signature"));
+            }
+            project.tempo = Tempo {
+                num: *num,
+                den: *den,
+                ..project.tempo
+            };
+        }
+        Command::SetSwing { swing } => {
+            if !(0.0..=1.0).contains(swing) {
+                return invalid(format!("swing {swing} is outside 0..=1"));
+            }
+            project.tempo = Tempo {
+                swing: *swing,
+                ..project.tempo
+            };
+        }
+        Command::Lock { target } | Command::Unlock { target } => {
+            if *author != Author::User {
+                return Err(Refusal::UserOnly);
+            }
+            match target {
+                LockTarget::Track(id) if project.track(*id).is_none() => {
+                    return Err(Refusal::NoTrack(*id));
+                }
+                LockTarget::Clip(id) if project.clip(*id).is_none() => {
+                    return Err(Refusal::NoClip(*id));
+                }
+                _ => {}
+            }
+            if matches!(cmd, Command::Lock { .. }) {
+                project.locks.insert(*target);
+            } else {
+                project.locks.remove(target);
+            }
+        }
+        Command::LaunchClip { clip } => {
+            let (track, _) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
+            writable(&project, author, track, None)?;
+            perf.active.insert(
+                track.id,
+                Active {
+                    clip: *clip,
+                    launch: at_tick,
+                },
+            );
+        }
+        Command::StopClip { track } => {
+            writable_track(&project, author, *track)?;
+            perf.active.remove(track);
+        }
+        Command::Play => perf.playing = true,
+        Command::Stop => perf.playing = false,
+    }
+    Ok((Session { project, perf }, created))
+}
+
+/// What a transaction did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Applied {
+    pub session: Session,
+    pub created: Vec<Created>,
+    /// Whether the project changed (and the revision went up).
+    pub edited: bool,
+}
+
+/// Apply every command of `tx` or none.  The revision goes up once if the
+/// project changed.
+pub fn apply_tx(session: Session, tx: &Transaction, at_tick: u64) -> Result<Applied, Refusal> {
+    let rev = session.project.rev;
+    let mut session = session;
+    let mut created = Vec::new();
+    let mut edited = false;
+    for cmd in &tx.cmds {
+        let (next, made) = apply(session, cmd, &tx.author, at_tick)?;
+        session = next;
+        created.extend(made);
+        edited |= cmd.edits_project();
+    }
+    if edited {
+        session.project.rev = rev + 1;
+    }
+    Ok(Applied {
+        session,
+        created,
+        edited,
+    })
+}
