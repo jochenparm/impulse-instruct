@@ -40,7 +40,7 @@ fn label(target: ParamTarget, info: Option<&ParamInfo>) -> String {
     }
 }
 
-fn edit_points(
+pub(crate) fn edit_points(
     points: &[AutoPoint],
     selected: Option<u32>,
     new: Option<AutoPoint>,
@@ -302,35 +302,5 @@ impl Lane {
             5.0,
             Stroke::new(1.5, theme::CHALK),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn moving_onto_another_point_keeps_one_value_per_tick() {
-        let a = AutoPoint {
-            tick: 0,
-            value: -12.0,
-        };
-        let b = AutoPoint {
-            tick: 60,
-            value: 3.0,
-        };
-        let c = AutoPoint {
-            tick: 120,
-            value: -6.0,
-        };
-        let moved = AutoPoint {
-            tick: c.tick,
-            value: 2.5,
-        };
-        assert_eq!(
-            edit_points(&[a, b, c], Some(b.tick), Some(moved)),
-            [a, moved]
-        );
-        assert_eq!(edit_points(&[a], Some(a.tick), None), []);
     }
 }
