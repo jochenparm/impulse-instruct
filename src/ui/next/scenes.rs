@@ -364,21 +364,21 @@ pub(super) fn show(
             vec2(label_width - t::SPACE_XS, t::CLIP_HEIGHT),
         );
         let mut part = child(ui, ("row", scene.id), rect, labels);
-        if let Some(at) = frame
+        let up_next = frame
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.next == Some(scene.id));
+        let outlined = if let Some(at) = frame
             .queued_at
             .as_ref()
             .filter(|_| ri >= project.scenes.len())
         {
             cells::upcoming_scene(&mut part, rect, scene, at, !state.cache.authors.is_empty());
+            true
         } else {
-            cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename);
-        }
-        let proposed = ri >= project.scenes.len();
-        let up_next = frame
-            .sections
-            .as_ref()
-            .is_some_and(|s| s.next == Some(scene.id));
-        if proposed || up_next {
+            cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename, up_next)
+        };
+        if outlined {
             let full = rect.with_max_x(
                 (origin.x + pitch * n as f32 - t::SPACE_XS).clamp(rect.right(), avail.right()),
             );
