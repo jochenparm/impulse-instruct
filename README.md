@@ -99,6 +99,7 @@ To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/networ
 
 Kapellmeister is at 0.9. What it does not do:
 
+- It runs on Linux only.
 - Tracks hold MIDI: there are no audio tracks and no audio recording.
 - There is no CV output, no MPE or per-note expression output and no MIDI 2.0.
 - Plugins that only process MIDI are not hosted, and sends are after the fader only.
@@ -106,6 +107,9 @@ Kapellmeister is at 0.9. What it does not do:
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
 - A second instance on the same data folder neither reopens the last session nor autosaves.
+- A change inside a plugin that the plugin does not report to the host does not by itself make the project unsaved.
+- Plugin chains run on more than one core only with a udev rule that you install once (see Build and run).
+- Over network MIDI, `rtpmidid` drops Song Position Pointer.
 - Agents remember nothing from one project to the next.
 - Projects, sessions and API routes of version 0.8 and earlier are not read.
 - Claude (Anthropic) models: their adapter is written from the API documentation and has not been used against the live service.

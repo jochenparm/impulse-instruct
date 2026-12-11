@@ -91,6 +91,7 @@ Linux only.
 | `src/config.rs` | `config.json`: providers, models (each with its price and its `extra` request fields), the model per agent role, the session's spending limit in dollars, speech model, voices and what speech and transcription cost. |
 | `src/secrets.rs` | API keys and the API token: environment first, then `.env`. |
 | `src/console.rs` | Logger: stderr plus the console pane. |
+| `src/banner.rs`, `src/log_fmt.rs` | The terminal's startup banner, and colours for log lines on a terminal (plain text elsewhere). |
 | `src/history.rs` | Labelled undo/redo over snapshots (the conductor keeps the project's). |
 | `src/music/`, `src/sequencer/`, `src/midi/` | Scales, chords, runs; cycle conditions, probability, Euclidean, swing; SMF and MIDI clock helpers. |
 | `src/audio/` | Audio analysis (`analysis`, `spectrum`, `onset`) and the master's safety `limiter`. |
@@ -152,7 +153,9 @@ GET  /api/status                 name and version
 GET  /api/project                project, performance, undo/redo labels
 POST /api/cmd                    {"cmd": "add_track", "name": "Bass", "role": "bass"}
 POST /api/cmd                    {"label": "...", "at": "next_bar", "epoch": 0, "cmds": [ ... ]}   one transaction
+POST /api/cmd/{name}             one command by its name, its fields as the body (?label=..., ?at=next_bar)
 GET  /api/log?since=<rev>        log entries after a revision
+POST /mcp                        streamable HTTP MCP: every command as a tool, get_project, get_log, apply_transaction, the project tools
 GET  /api/projects               {"current": {"name", "dirty", "busy"}, "projects": [{"name", "modified"}]}
 POST /api/projects/save          {"name"?, "replace"?}; /open {"name", "discard"?}; /new {"discard"?}: 409 with the reason
 POST /api/undo, /api/redo
@@ -164,6 +167,9 @@ GET  /api/midi/stats             per port and way: counts, clock tempo and jitte
 POST /api/midi/capture           {"on": bool}
 POST /api/midi/inject            {"to" | "from": endpoint, "messages": [...]}   (MidiRequest::Send / Arrive)
 POST /api/midi/panic
+POST /api/midi/import            a Standard MIDI File as the body: its tracks become tracks and clips
+GET  /api/midi/export            the project as a Standard MIDI File
+POST /api/midi/devices/{id}/parameter   {"port", "name", "channel", "value"} sends a profile's named parameter
 POST /api/midi/learn             {"track", "target": {"insert", "id"}} binds the next controller; {} stops
 GET  /api/plugins                plugins on this machine: key, name, format, instrument
 POST /api/plugins/rescan
