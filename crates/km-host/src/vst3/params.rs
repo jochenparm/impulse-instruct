@@ -42,6 +42,7 @@ pub fn list(controller: &ComPtr<IEditController>) -> Vec<ParamInfo> {
                 unit: wide(&info.units),
                 steps: info.stepCount.max(0) as u32,
                 automatable: info.flags & kCanAutomate != 0,
+                assumed: false,
             });
         }
     }

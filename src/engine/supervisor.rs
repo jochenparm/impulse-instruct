@@ -830,7 +830,9 @@ impl Slot {
             }
         }
         for id in self.applied.keys().filter(|id| !desired.contains_key(id)) {
-            if let Some(p) = self.parameters.get(*id) {
+            // Back to what the plugin had, unless the host only assumed
+            // that: then it keeps what it has.
+            if let Some(p) = self.parameters.get(*id).filter(|p| !p.assumed) {
                 self.parameters.preview(*id, p.value);
             }
         }
@@ -1425,10 +1427,13 @@ impl State {
                     }
                     Notice::ParamEdit { id, edit } => {
                         slot.dirty_since = Some(now);
-                        if let Some(before) = slot.parameters.current(id)
-                            && let Some(done) = slot.gestures.edit(id, edit, before, now)
-                        {
-                            completed.push(done);
+                        if let Some(before) = slot.parameters.current(id) {
+                            // A value the host only assumed is no start to
+                            // go back to.
+                            let before = (!slot.parameters.assumed(id)).then_some(before);
+                            if let Some(done) = slot.gestures.edit(id, edit, before, now) {
+                                completed.push(done);
+                            }
                         }
                     }
                     Notice::LatencyChanged { samples } => slot.latency = samples,
@@ -1440,7 +1445,7 @@ impl State {
                 let Some(p) = slot.parameters.get(id) else {
                     continue;
                 };
-                if !(p.min..=p.max).contains(&value) || before == value {
+                if !(p.min..=p.max).contains(&value) || before == Some(value) {
                     continue;
                 }
                 let cmd = match *key {
@@ -1453,8 +1458,7 @@ impl State {
                     SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
                 };
                 let label = format!("Set {}", p.name);
-                self.conductor
-                    .user_edit_in(epoch, &label, cmd, Some(before));
+                self.conductor.user_edit_in(epoch, &label, cmd, before);
             }
             if refresh {
                 slot.refresh_parameters();

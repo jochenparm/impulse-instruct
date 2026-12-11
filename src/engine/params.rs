@@ -11,15 +11,19 @@ use km_ipc::wire::{Edit, ParamInfo};
 struct Value {
     bits: AtomicU64,
     pending: AtomicBool,
+    /// The host has sent a value since the plugin listed its parameters.
+    sent: AtomicBool,
 }
 
 /// Native editors may send explicit gestures or only a stream of values.
 #[derive(Default)]
 pub(crate) struct Gestures(BTreeMap<u32, Gesture>);
 
+/// A gesture's start (unknown when the host only assumed it), and where it
+/// is now.
 #[derive(Default)]
 struct Gesture {
-    before: f64,
+    before: Option<f64>,
     value: Option<f64>,
     last_unbracketed: Option<Instant>,
 }
@@ -29,9 +33,9 @@ impl Gestures {
         &mut self,
         id: u32,
         edit: Edit,
-        before: f64,
+        before: Option<f64>,
         now: Instant,
-    ) -> Option<(u32, f64, f64)> {
+    ) -> Option<(u32, Option<f64>, f64)> {
         match edit {
             Edit::Begin => {
                 self.0.insert(
@@ -61,7 +65,7 @@ impl Gestures {
         None
     }
 
-    pub fn finish(&mut self, now: Instant, closed: bool, out: &mut Vec<(u32, f64, f64)>) {
+    pub fn finish(&mut self, now: Instant, closed: bool, out: &mut Vec<(u32, Option<f64>, f64)>) {
         self.0.retain(|&id, g| {
             let done = closed
                 || g.last_unbracketed
@@ -97,6 +101,7 @@ impl Parameters {
             .map(|p| Value {
                 bits: AtomicU64::new(p.value.to_bits()),
                 pending: AtomicBool::new(false),
+                sent: AtomicBool::new(false),
             })
             .collect();
         Self {
@@ -124,6 +129,14 @@ impl Parameters {
             .binary_search_by_key(&id, |p| p.id)
             .ok()
             .map(|i| self.value(i))
+    }
+
+    /// Whether parameter `id`'s current value is only what the plugin
+    /// declares, not one it reported or the host sent since.
+    pub fn assumed(&self, id: u32) -> bool {
+        self.info
+            .binary_search_by_key(&id, |p| p.id)
+            .is_ok_and(|i| self.info[i].assumed && !self.values[i].sent.load(Ordering::Acquire))
     }
 
     /// Convert a transient oscillator value to this plugin's legal range and steps.
@@ -158,6 +171,7 @@ impl Parameters {
         self.values[i]
             .bits
             .store(value.to_bits(), Ordering::Release);
+        self.values[i].sent.store(true, Ordering::Release);
         self.values[i].pending.store(true, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
         true

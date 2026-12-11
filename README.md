@@ -104,6 +104,7 @@ Kapellmeister is at 0.9. What it does not do:
 - There is no CV output, no MPE or per-note expression output and no MIDI 2.0.
 - Plugins that only process MIDI are not hosted, and sends are after the fader only.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
+- In an LV2 plugin that does not report its parameters (Surge XT's LV2 build), undoing the first change made in its own window cannot restore the old value; the CLAP and VST3 builds can.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
 - A second instance on the same data folder neither reopens the last session nor autosaves.

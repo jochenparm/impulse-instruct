@@ -77,20 +77,37 @@ fn editor_gestures_finish_once_on_end_quiet_or_window_close() {
     let now = Instant::now();
     let mut g = Gestures::default();
     let mut out = Vec::new();
-    assert_eq!(g.edit(1, Edit::Begin, 0.1, now), None);
-    assert_eq!(g.edit(1, Edit::Value(0.2), 0.1, now), None);
-    assert_eq!(g.edit(1, Edit::Value(0.5), 0.2, now), None);
-    assert_eq!(g.edit(2, Edit::Value(0.9), 0.1, now), None);
+    assert_eq!(g.edit(1, Edit::Begin, Some(0.1), now), None);
+    assert_eq!(g.edit(1, Edit::Value(0.2), Some(0.1), now), None);
+    assert_eq!(g.edit(1, Edit::Value(0.5), Some(0.2), now), None);
+    assert_eq!(g.edit(2, Edit::Value(0.9), Some(0.1), now), None);
     g.finish(now, false, &mut out);
     assert!(out.is_empty());
     g.finish(now + Duration::from_secs(1), false, &mut out);
-    assert_eq!(out, [(2, 0.1, 0.9)]);
-    assert_eq!(g.edit(1, Edit::End, 0.1, now), Some((1, 0.1, 0.5)));
-    assert_eq!(g.edit(1, Edit::End, 0.1, now), None);
-    g.edit(3, Edit::Begin, 0.1, now);
-    g.edit(3, Edit::Value(1.0), 0.1, now);
+    assert_eq!(out, [(2, Some(0.1), 0.9)]);
+    assert_eq!(
+        g.edit(1, Edit::End, Some(0.1), now),
+        Some((1, Some(0.1), 0.5))
+    );
+    assert_eq!(g.edit(1, Edit::End, Some(0.1), now), None);
+    g.edit(3, Edit::Begin, Some(0.1), now);
+    g.edit(3, Edit::Value(1.0), Some(0.1), now);
     g.finish(now, true, &mut out);
-    assert_eq!(out, [(2, 0.1, 0.9), (3, 0.1, 1.0)]);
+    assert_eq!(out, [(2, Some(0.1), 0.9), (3, Some(0.1), 1.0)]);
+}
+
+#[test]
+fn a_value_is_only_assumed_until_the_host_sends_one() {
+    let assumed = ParamInfo {
+        assumed: true,
+        ..param(1)
+    };
+    let bank = Parameters::new(SINE.into(), vec![assumed, param(2)]);
+    assert!(bank.assumed(1));
+    assert!(!bank.assumed(2));
+    assert!(!bank.assumed(3));
+    assert!(bank.preview(1, 0.5));
+    assert!(!bank.assumed(1));
 }
 
 fn set_param(id: u32, value: f64) -> Command {
