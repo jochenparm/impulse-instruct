@@ -185,7 +185,16 @@ fn ci_next_stage_room() {
     });
     app.shot("stage-warm");
     app.click(&app.by_id("view.scenes"));
-    app.click(&app.by_id("band.jam.hold"));
+    // The bottom panel remeasures the expanded Jam card when the band rail
+    // returns. Its first frame can place Hold below the visible rail.
+    let hold = app.until("Hold is visible in the restored band rail", 5.0, |a| {
+        let t = a.tree();
+        let rail = t.by_id("panel.band.resize")?.bounds?;
+        let hold = t.by_id("band.jam.hold")?;
+        let bounds = hold.bounds?;
+        (!hold.disabled && rail[1] <= bounds[1] && bounds[3] <= rail[3]).then(|| hold.clone())
+    });
+    app.click(&hold);
     app.until("the band holds the section", 5.0, |a| {
         (a.tree().by_id("band.jam.hold")?.toggled == Some(true)).then_some(())
     });
