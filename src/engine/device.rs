@@ -35,6 +35,8 @@ pub const DEFAULT_FRAMES: u32 = 128;
 /// otherwise: its callbacks come no closer than about 5 ms whatever is asked
 /// (docs/p0-probe-results.md), and a smaller buffer only underruns more.
 pub const BRIDGE_FRAMES: u32 = 256;
+/// Frames per callback the app asks a device for.
+pub const FRAMES: std::ops::RangeInclusive<u32> = 16..=2048;
 /// Repeats of one stream error closer together than this are one burst.
 const BURST: Duration = Duration::from_secs(1);
 /// How long the audio system may take to describe a device (PipeWire can
@@ -720,6 +722,10 @@ impl Audio {
         frames: Option<u32>,
         data_dir: &Path,
     ) -> Result<Switched, String> {
+        if let Some(frames) = frames.filter(|f| !FRAMES.contains(f)) {
+            let (min, max) = (FRAMES.start(), FRAMES.end());
+            return Err(format!("frames must be {min} to {max}, not {frames}"));
+        }
         let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(old) = output.as_mut() else {
             save_device(data_dir, wanted, frames)?;

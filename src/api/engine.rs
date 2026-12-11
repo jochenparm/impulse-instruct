@@ -231,19 +231,13 @@ struct DeviceBody {
     frames: Option<u32>,
 }
 
-/// Frames per callback a device may be asked for.
-const FRAMES: std::ops::RangeInclusive<u32> = 16..=8192;
-
 async fn post_device(
     Extension(engine): Extension<EngineApi>,
     Json(body): Json<DeviceBody>,
 ) -> Response {
-    if let Some(frames) = body.frames.filter(|f| !FRAMES.contains(f)) {
-        let why = format!(
-            "frames must be {} to {}, not {frames}",
-            FRAMES.start(),
-            FRAMES.end()
-        );
+    if let Some(frames) = body.frames.filter(|f| !device::FRAMES.contains(f)) {
+        let (min, max) = (device::FRAMES.start(), device::FRAMES.end());
+        let why = format!("frames must be {min} to {max}, not {frames}");
         return refused(StatusCode::BAD_REQUEST, why);
     }
     let switch = move || {

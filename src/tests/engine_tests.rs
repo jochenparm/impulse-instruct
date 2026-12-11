@@ -1063,3 +1063,15 @@ fn keeping_an_audio_device_leaves_the_other_settings_and_a_foreign_file_alone() 
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1, 2]");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_frame_count_the_app_would_refuse_at_start_is_not_kept() {
+    use crate::engine::device::{Audio, FRAMES};
+    let dir = std::env::temp_dir().join(format!("km-frames-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let too_many = FRAMES.end() + 1;
+    let refused = Audio::default().switch(None, Some(too_many), &dir);
+    let why = format!("frames must be 16 to 2048, not {too_many}");
+    assert_eq!(refused, Err(why));
+    assert!(!dir.join("settings.json").exists());
+}
