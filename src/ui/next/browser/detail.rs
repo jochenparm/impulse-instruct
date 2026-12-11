@@ -30,7 +30,7 @@ pub(super) struct Details<'a> {
 }
 
 impl Details<'_> {
-    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser) {
+    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser, open_midi: impl FnOnce()) {
         let catalog = browser.catalog.clone();
         let item = catalog.items.iter().find(|row| {
             browser
@@ -61,8 +61,14 @@ impl Details<'_> {
                 });
             }
             match item.group {
+                Group::Files if item.key == "midi" => {
+                    if kit::button(ui, "browser.file.open", "Open in Timeline").clicked() {
+                        open_midi();
+                    }
+                    return;
+                }
                 Group::Projects | Group::Files => {
-                    self.file(ui, browser, item);
+                    self.file(ui, item);
                     return;
                 }
                 Group::Sounds | Group::Presets => self.audition(ui, browser, item),
@@ -330,11 +336,7 @@ impl Details<'_> {
         });
     }
 
-    fn file(&mut self, ui: &mut Ui, browser: &mut Browser, item: &Item) {
-        if item.group == Group::Files && item.key == "midi" {
-            browser.midi.show(ui, self.handle, self.view);
-            return;
-        }
+    fn file(&mut self, ui: &mut Ui, item: &Item) {
         let Some(projects) = self
             .engine
             .projects

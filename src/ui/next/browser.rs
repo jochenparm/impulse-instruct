@@ -36,7 +36,6 @@ pub(super) struct Browser {
     operation: Option<Job<String>>,
     loading: Option<Job>,
     rendering: Render,
-    midi: crate::ui::midi_file::Files,
     waveform: Vec<f32>,
     playing_until: Option<Instant>,
     message: String,
@@ -58,7 +57,6 @@ impl Default for Browser {
             operation: None,
             rendering: Render::Idle,
             loading: None,
-            midi: Default::default(),
             waveform: Vec::new(),
             playing_until: None,
             message: String::new(),
@@ -401,6 +399,7 @@ pub(super) fn show(
         selection,
         browser,
         studio,
+        timeline,
         ..
     } = workspace;
     browser.read_if_due(engine);
@@ -465,7 +464,10 @@ pub(super) fn show(
                         projects,
                         view,
                     }
-                    .show(ui, browser);
+                    .show(ui, browser, || {
+                        state.view = View::Timeline;
+                        timeline.open_midi_files();
+                    });
                     if !browser.message.is_empty() {
                         ui.label(&browser.message);
                     }
