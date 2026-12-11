@@ -543,7 +543,10 @@ impl Backend for ClapBackend {
     }
 
     fn state(&mut self) -> Result<Vec<u8>, String> {
-        let state = self.state.ok_or("the plugin has no state")?;
+        // Without the state extension there is nothing to keep.
+        let Some(state) = self.state else {
+            return Ok(Vec::new());
+        };
         let mut bytes = Vec::new();
         state
             .save(&self.instance.plugin_handle(), &mut bytes)

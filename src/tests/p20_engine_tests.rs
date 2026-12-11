@@ -88,6 +88,36 @@ fn every_strip_and_the_master_show_their_level_and_the_engine_its_load() {
 }
 
 #[test]
+fn a_strip_that_leaves_the_mix_shows_silence() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    rig.play(BAR / 128);
+    let track = |rig: &Rig| {
+        let levels = rig.supervisor.levels();
+        levels
+            .into_iter()
+            .find(|l| l.point == ListenPoint::Track(TRACK))
+    };
+    assert!(track(&rig).is_some_and(|l| l.level[0] > 0.1));
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: None,
+    }]);
+    // Once the supervisor sends the mix without it and the engine takes it.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !track(&rig).is_some_and(|l| l.level == [0.0, 0.0]) {
+        assert!(std::time::Instant::now() < until, "{:?}", track(&rig));
+        rig.play(4);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        track(&rig).is_some_and(|l| l.held[0] > 0.4),
+        "the peak stays"
+    );
+}
+
+#[test]
 fn an_opened_project_starts_with_empty_meters() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

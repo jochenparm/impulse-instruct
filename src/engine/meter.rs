@@ -46,6 +46,13 @@ impl Meter {
         store(&self.held[1], 0.0);
     }
 
+    /// Show silence on a strip the callback no longer mixes; its highest
+    /// sample stays until a reset.
+    pub fn silence(&self) {
+        store(&self.level[0], 0.0);
+        store(&self.level[1], 0.0);
+    }
+
     /// Take a block (on the audio thread: no allocation, no lock); `fall`
     /// is what a level falls by over it.
     pub fn write(&self, left: &[f32], right: &[f32], fall: f32) {

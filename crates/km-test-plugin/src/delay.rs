@@ -65,6 +65,32 @@ impl Plugin for Delay {
     }
 }
 
+/// KM Test Plain: the same effect without the state extension, like a
+/// plugin that keeps nothing between sessions.
+pub struct Plain;
+
+impl Plugin for Plain {
+    type AudioProcessor<'a> = Processor<'a>;
+    type Shared<'a> = Shared;
+    type MainThread<'a> = MainThread<'a>;
+
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&Shared>) {
+        builder
+            .register::<PluginAudioPorts>()
+            .register::<PluginLatency>()
+            .register::<PluginParams>();
+    }
+}
+
+impl Plain {
+    pub fn descriptor() -> PluginDescriptor {
+        PluginDescriptor::new("kapellmeister.test.plain", "KM Test Plain")
+            .with_vendor("Kapellmeister")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_features([AUDIO_EFFECT, STEREO])
+    }
+}
+
 impl Delay {
     pub fn descriptor() -> PluginDescriptor {
         PluginDescriptor::new("kapellmeister.test.delay", "KM Test Delay")
