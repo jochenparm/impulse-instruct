@@ -32,7 +32,16 @@ fn ci_next_timeline_drag() {
     });
     let bar = 3840;
     app.click(&app.by_id("view.timeline"));
-    app.click(&app.by_id("track.add"));
+    // Both Scenes and Timeline expose track.add, at different positions.
+    let add_track = app.until("the Timeline add-track button", 5.0, |app| {
+        let tree = app.tree();
+        let button = tree.by_id("track.add")?;
+        (tree.by_id("view.timeline")?.toggled == Some(true)
+            && button.name() == Some("+ Track")
+            && button.bounds.is_some())
+        .then(|| button.clone())
+    });
+    app.click(&add_track);
     let bass = app.until(
         "the timeline creates Track 1 in an empty project",
         10.0,
