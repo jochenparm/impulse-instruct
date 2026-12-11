@@ -14,11 +14,11 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,85 @@ pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
 /// session and the plugin states it holds: the autosave, so that a plugin
 /// that brings the app down loses nothing.
 pub type BeforeLoad = Arc<dyn Fn(&crate::command::Session, Vec<Seed>) + Send + Sync>;
+
+/// A plugin edit observed by the supervisor serving this project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledState {
+    pub engine_instance: u64,
+    pub sequence: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub slot: SlotKey,
+    /// The helper incarnation within this engine; changes on relaunch.
+    pub slot_instance: u64,
+    pub plugin: String,
+    /// None means defer these bytes until a forced boundary. Some(empty)
+    /// is an observed empty state, which supersedes any previous bytes.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Called on the supervisor thread. Enqueue the event and return without
+/// waiting for storage or for another supervisor request.
+pub type OnSettled = Arc<dyn Fn(SettledState) + Send + Sync>;
+
+#[derive(Default)]
+struct SettledObserver(Mutex<Option<OnSettled>>);
+
+impl SettledObserver {
+    fn changed(
+        &self,
+        engine: u64,
+        changes: &AtomicU64,
+        view: &View,
+        key: SlotKey,
+        slot: &Slot,
+        state: &[u8],
+    ) {
+        let sequence = changes.fetch_add(1, Ordering::AcqRel) + 1;
+        let hook = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(SettledState {
+                engine_instance: engine,
+                sequence,
+                epoch: view.epoch(),
+                revision: view.session.project.rev,
+                slot: key,
+                slot_instance: slot.helper_instance,
+                plugin: slot.plugin.clone(),
+                bytes: ordinary_payload(state),
+            });
+        }
+    }
+}
+
+fn ordinary_payload(state: &[u8]) -> Option<Vec<u8>> {
+    (state.len() <= 1024 * 1024).then(|| state.to_vec())
+}
+
+fn next_instance() -> u64 {
+    // All supervisors and helper launches are distinct within the process.
+    // Start the sequence at a random nonce so restarted processes do not
+    // reuse the same initial identifiers in an existing journal.
+    static NEXT: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(RandomState::new().build_hasher().finish()));
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn same_snapshot(left: &View, right: &View) -> bool {
+    left.epoch() == right.epoch() && left.session.project.rev == right.session.project.rev
+}
+
+enum PluginChange {
+    State(Vec<u8>),
+    Preset(String),
+}
+
+fn not_found(key: SlotKey) -> String {
+    match key {
+        SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
+        SlotKey::Insert { insert } => format!("{insert} is not running"),
+    }
+}
 
 /// Every strip's level meter, the master's included.
 pub type Meters = BTreeMap<ListenPoint, Arc<Meter>>;
@@ -372,6 +451,12 @@ enum Ask {
         String,
         Sender<Result<(), String>>,
     ),
+    Boundary {
+        epoch: u64,
+        revision: u64,
+        at: CaptureAt,
+        reply: Sender<Result<CapturedStates, String>>,
+    },
     /// The revision, and whether a plugin that does not answer fails the lot.
     ProjectStates(u64, bool, Sender<Result<Vec<Seed>, String>>),
     /// The revision: its states as last known, no plugin asked.
@@ -380,6 +465,41 @@ enum Ask {
     StatesFor(u64, Vec<SlotOwner>, Sender<Result<Vec<Seed>, String>>),
     /// The project the states are of ([`View::epoch`]), and the states.
     Restore(u64, Vec<Seed>, Sender<Result<Restored, String>>),
+}
+
+/// The storage operations that require every plugin's current bytes, regardless of size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureAt {
+    Checkpoint,
+    CursorMove,
+    Switch,
+    Close,
+}
+
+/// Keep the entire value alive through the durable Switch/Close handoff.
+/// Dropping it releases the source if the conductor still has that project open.
+#[derive(Debug)]
+pub struct CapturedStates {
+    pub epoch: u64,
+    pub revision: u64,
+    pub engine_instance: u64,
+    pub sequence: u64,
+    pub states: Vec<Seed>,
+    _hold: Option<Arc<()>>,
+}
+
+struct SealedSource {
+    epoch: u64,
+    hold: std::sync::Weak<()>,
+    /// Native windows to reopen if the handoff is abandoned.
+    editors: Vec<(SlotKey, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Save,
+    BestEffort,
+    Boundary,
 }
 
 /// How [`Supervisor::restore_states`] went: the slots it set, and those it
@@ -396,7 +516,9 @@ pub struct Restored {
 pub struct Supervisor {
     asks: Sender<Ask>,
     epoch: Arc<std::sync::atomic::AtomicU64>,
-    changes: Arc<std::sync::atomic::AtomicU64>,
+    changes: Arc<AtomicU64>,
+    engine_instance: u64,
+    settled: Arc<SettledObserver>,
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
@@ -460,6 +582,15 @@ impl Supervisor {
     /// saved state), nor what a plugin reports while it settles after that.
     pub fn state_changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
+    }
+
+    pub fn engine_instance(&self) -> u64 {
+        self.engine_instance
+    }
+
+    /// Register the recipient for subsequent settled plugin edits.
+    pub fn on_settled(&self, hook: OnSettled) {
+        *self.settled.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// Every plugin: instruments and inserts, by strip.
@@ -637,6 +768,26 @@ impl Supervisor {
         self.ask(|reply| Ask::LoadPreset(slot, expected, epoch, id, reply))
     }
 
+    /// Enqueue a strict capture. The storage worker waits on the receiver
+    /// with its own deadline; neither the conductor nor audio waits on a helper.
+    pub fn capture_boundary(
+        &self,
+        epoch: u64,
+        revision: u64,
+        at: CaptureAt,
+    ) -> Result<Receiver<Result<CapturedStates, String>>, String> {
+        let (reply, result) = bounded(1);
+        self.asks
+            .send(Ask::Boundary {
+                epoch,
+                revision,
+                at,
+                reply,
+            })
+            .map_err(|_| "the engine has stopped".to_string())?;
+        Ok(result)
+    }
+
     /// The plugin states of the project at revision `rev`, for saving it:
     /// every slot it names (instruments and inserts on tracks, buses and
     /// the master), a running plugin's state captured now, another's last
@@ -739,13 +890,17 @@ pub fn spawn_seeded(
     let stems = Arc::new(Mutex::new(Listening::new()));
     let before_load = Arc::new(Mutex::new(None));
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let changes = Arc::new(AtomicU64::new(0));
+    let engine_instance = next_instance();
+    let settled = Arc::new(SettledObserver::default());
     let meters = Arc::new(Mutex::new(Meters::new()));
     let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
         catalog: registry.list(),
         epoch: epoch.clone(),
         changes: changes.clone(),
+        engine_instance,
+        settled: settled.clone(),
         before_load: before_load.clone(),
         config,
         conductor,
@@ -762,6 +917,7 @@ pub fn spawn_seeded(
         fed: fed.clone(),
         stems: stems.clone(),
         meters: meters.clone(),
+        sealed: None,
         opened: None,
     };
     let thread = std::thread::Builder::new()
@@ -772,6 +928,8 @@ pub fn spawn_seeded(
         asks,
         epoch,
         changes,
+        engine_instance,
+        settled,
         before_load,
         status,
         listening,
@@ -805,6 +963,7 @@ impl StripChain {
 }
 
 struct Slot {
+    helper_instance: u64,
     strip: StripRef,
     instance: Option<InsertInstance>,
     plugin: String,
@@ -833,6 +992,7 @@ struct Slot {
 impl Slot {
     fn new(strip: StripRef, plugin: &str, name: &str, instance: Option<InsertInstance>) -> Slot {
         Slot {
+            helper_instance: 0,
             strip,
             instance,
             plugin: plugin.into(),
@@ -892,6 +1052,19 @@ impl Slot {
         })
     }
 
+    fn set_editor(&mut self, open: bool, title: String) -> Result<(), String> {
+        if open {
+            match self.request(Request::OpenEditor { title }, &[])?.0 {
+                Reply::EditorOpened { .. } => {}
+                other => return Err(format!("unexpected reply: {other:?}")),
+            }
+        } else {
+            self.request(Request::CloseEditor, &[])?;
+        }
+        self.editor = open;
+        Ok(())
+    }
+
     fn refresh_parameters(&mut self) {
         match self.request(Request::GetParams, &[]) {
             Ok((Reply::Params { params }, _)) => {
@@ -920,6 +1093,19 @@ impl Slot {
         self.applied.clone_from(desired);
     }
 
+    fn belongs_to(&self, project: &Project, key: SlotKey) -> bool {
+        let target = match key {
+            SlotKey::Instrument { track } => project
+                .track(track)
+                .and_then(|t| t.parameter_plugin(None))
+                .map(|plugin| (StripRef::Track { track }, plugin, None)),
+            SlotKey::Insert { insert } => project
+                .insert(insert)
+                .map(|(strip, _, i)| (strip, i.plugin.as_str(), Some(i.instance()))),
+        };
+        target.is_some_and(|spec| self.matches(&spec))
+    }
+
     /// Whether it is the plugin `expected` names, if it names one.
     fn holds(&self, expected: &Option<String>) -> bool {
         expected
@@ -934,11 +1120,17 @@ impl Slot {
 
     /// The plugin's state now; empty for one that keeps none, which is then
     /// not kept as its last state either.  See [`after_capture`] for
-    /// `settles`.
-    fn capture(&mut self, settles: bool) -> Result<Vec<u8>, String> {
+    /// when a capture settles a pending report. A boundary only reads.
+    fn capture(&mut self, mode: CaptureMode) -> Result<Vec<u8>, String> {
         let (_, state) = self.request(Request::GetState, &[])?;
-        (self.saved, self.dirty_since) =
-            after_capture(self.saved.take(), self.dirty_since, &state, settles);
+        if mode != CaptureMode::Boundary {
+            (self.saved, self.dirty_since) = after_capture(
+                self.saved.take(),
+                self.dirty_since,
+                &state,
+                mode == CaptureMode::Save,
+            );
+        }
         Ok(state)
     }
 
@@ -947,6 +1139,14 @@ impl Slot {
     /// knob turned in its window before, are no edit of the project.
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         self.request(Request::SetState, state)?;
+        // The reply follows any queued edits from before this restore. The next
+        // watch must not replay them into a project that reused the same helper.
+        self.helper()?.notices.retain(|notice| {
+            !matches!(
+                notice,
+                Notice::ParamEdit { .. } | Notice::ParamsChanged | Notice::StateDirty
+            )
+        });
         self.saved = Some(state.to_vec());
         self.dirty_since = None;
         self.loaded_at = Some(Instant::now());
@@ -1061,7 +1261,9 @@ struct State {
     /// The epoch of the project opened last, for the handles.
     epoch: Arc<std::sync::atomic::AtomicU64>,
     /// See [`Supervisor::state_changes`].
-    changes: Arc<std::sync::atomic::AtomicU64>,
+    changes: Arc<AtomicU64>,
+    engine_instance: u64,
+    settled: Arc<SettledObserver>,
     /// What to call before a plugin starts.
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     config: Config,
@@ -1083,6 +1285,7 @@ struct State {
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
     meters: Arc<Mutex<Meters>>,
+    sealed: Option<SealedSource>,
     /// The revision of the last project opened whose states are applied.
     opened: Option<u64>,
 }
@@ -1098,8 +1301,10 @@ impl State {
             let view = self.conductor.view();
             let project = &view.session.project;
             self.sync(&view, &self.feeds());
-            self.discovered(&view);
-            self.watch();
+            if !self.source_sealed(&view) {
+                self.discovered(&view);
+                self.watch(&view);
+            }
             // Read again: an opening retires the feeds.
             self.send_plan(project, &self.feeds());
             self.publish();
@@ -1172,7 +1377,7 @@ impl State {
             return;
         };
         let slots = owned_slots(project_slots(&session.project, None));
-        if let Ok(states) = self.states_of(&slots, false) {
+        if let Ok(states) = self.states_of(&slots, CaptureMode::BestEffort) {
             hook(session, states);
         }
     }
@@ -1472,6 +1677,7 @@ impl State {
                 slot.state = SlotState::Running;
                 slot.message = None;
                 slot.unknown = false;
+                slot.helper_instance = next_instance();
                 slot.helper = Some(helper);
                 slot.stage = Some(stage);
                 slot.latency = latency;
@@ -1520,7 +1726,7 @@ impl State {
 
     /// Notice helpers that died or hang, take their notices and capture
     /// states that settled.
-    fn watch(&mut self) {
+    fn watch(&mut self, view: &View) {
         // What a plugin's window edits belongs to the project it is in.
         let epoch = self.opened.unwrap_or(0);
         let mut broken = BTreeSet::new();
@@ -1632,14 +1838,26 @@ impl State {
             if refresh {
                 slot.refresh_parameters();
             }
-            if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET) {
-                let before = slot.saved.clone();
+            if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
+                && epoch == view.epoch()
+                && slot.belongs_to(&view.session.project, *key)
+                && same_snapshot(view, &self.conductor.view())
+                && let Ok((_, bytes)) = slot.request(Request::GetState, &[])
+                && same_snapshot(view, &self.conductor.view())
+            {
                 let since_load = slot.loaded_at.map(|at| since.saturating_duration_since(at));
-                if let Ok(state) = slot.capture(true)
-                    && reported_change_counts(since_load, before.as_deref(), &state)
-                {
-                    self.changes.fetch_add(1, Ordering::AcqRel);
+                if reported_change_counts(since_load, slot.saved.as_deref(), &bytes) {
+                    self.settled.changed(
+                        self.engine_instance,
+                        &self.changes,
+                        view,
+                        *key,
+                        slot,
+                        &bytes,
+                    );
                 }
+                slot.saved = (!bytes.is_empty()).then_some(bytes);
+                slot.dirty_since = None;
             }
         }
         for strip in rebuild {
@@ -1829,10 +2047,74 @@ impl State {
         Ok(())
     }
 
+    fn change_state(
+        &mut self,
+        view: &View,
+        key: SlotKey,
+        expected: Option<String>,
+        epoch: Option<u64>,
+        change: PluginChange,
+    ) -> Result<(), String> {
+        if self.opened.unwrap_or(0) != view.epoch()
+            || epoch.is_some_and(|epoch| epoch != view.epoch())
+            || !same_snapshot(view, &self.conductor.view())
+        {
+            return Err(conductor::REPLACED.into());
+        }
+        let slot = self.slots.get_mut(&key).ok_or_else(|| not_found(key))?;
+        if !slot.holds(&expected) {
+            return Err(slot.not(&expected));
+        }
+        if !slot.belongs_to(&view.session.project, key) {
+            return Err(conductor::REPLACED.into());
+        }
+        match change {
+            PluginChange::State(bytes) => slot.request(Request::SetState, &bytes)?,
+            PluginChange::Preset(id) => slot.request(Request::LoadPreset { id }, &[])?,
+        };
+        // A plugin can normalize a supplied patch; an empty SetState is a helper no-op.
+        slot.dirty_since = Some(Instant::now());
+        let (_, state) = slot.request(Request::GetState, &[])?;
+        slot.refresh_parameters();
+        if !same_snapshot(view, &self.conductor.view()) {
+            // The helper has changed, but these bytes cannot be attached to a
+            // different snapshot. Re-read if this helper survives the next sync.
+            slot.dirty_since = Some(Instant::now());
+            slot.loaded_at = None;
+            return Err(conductor::REPLACED.into());
+        }
+        self.settled
+            .changed(self.engine_instance, &self.changes, view, key, slot, &state);
+        slot.saved = (!state.is_empty()).then_some(state);
+        slot.dirty_since = None;
+        Ok(())
+    }
+
     fn answer(&mut self, ask: Ask) {
         // A request made for a project that is no longer open: once the
         // conductor has opened another, the slot it names is that one's.
         let view = self.conductor.view();
+        if self.opened.unwrap_or(0) != view.epoch() {
+            self.sync(&view, &self.feeds());
+        }
+        let sealed = self.source_sealed(&view);
+        if sealed {
+            const HELD: &str = "plugin state is held for project switch or close";
+            match &ask {
+                Ask::Editor(_, _, _, reply)
+                | Ask::Reload(_, _, reply)
+                | Ask::SetState(_, _, _, _, reply)
+                | Ask::LoadPreset(_, _, _, _, reply) => {
+                    let _ = reply.send(Err(HELD.into()));
+                    return;
+                }
+                Ask::Restore(_, _, reply) => {
+                    let _ = reply.send(Err(HELD.into()));
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Ask::Editor(key, Some(intent), _, reply) | Ask::Reload(key, Some(intent), reply) =
             &ask
             && let Err(why) = self.check_slot_intent(*key, intent, &view)
@@ -1842,27 +2124,15 @@ impl State {
         }
         let open = view.epoch();
         let replaced = |epoch: Option<u64>| epoch.is_some_and(|e| e != open);
-        let not_found = |key: SlotKey| match key {
-            SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
-            SlotKey::Insert { insert } => format!("{insert} is not running"),
-        };
+
         let send: Box<dyn FnOnce()> = match ask {
             Ask::Editor(key, _, open, reply) => {
                 let title = self.title(key);
-                let result = match self.slots.get_mut(&key) {
-                    None => Err(not_found(key)),
-                    Some(slot) if !open => slot
-                        .request(Request::CloseEditor, &[])
-                        .map(|_| slot.editor = false),
-                    Some(slot) => match slot.request(Request::OpenEditor { title }, &[]) {
-                        Ok((Reply::EditorOpened { .. }, _)) => {
-                            slot.editor = true;
-                            Ok(())
-                        }
-                        Ok((other, _)) => Err(format!("unexpected reply: {other:?}")),
-                        Err(e) => Err(e),
-                    },
-                };
+                let result = self
+                    .slots
+                    .get_mut(&key)
+                    .ok_or_else(|| not_found(key))
+                    .and_then(|slot| slot.set_editor(open, title));
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Reload(key, _, reply) => {
@@ -1894,7 +2164,11 @@ impl State {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
-                    Some(slot) if slot.state == SlotState::Running => slot.capture(false),
+                    Some(slot) if slot.state == SlotState::Running => slot.capture(if sealed {
+                        CaptureMode::Boundary
+                    } else {
+                        CaptureMode::BestEffort
+                    }),
                     Some(slot) => slot
                         .saved
                         .clone()
@@ -1903,17 +2177,8 @@ impl State {
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::SetState(key, expected, epoch, state, reply) => {
-                let result = match self.slots.get_mut(&key) {
-                    _ if replaced(epoch) => Err(conductor::REPLACED.into()),
-                    None => Err(not_found(key)),
-                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
-                    Some(slot) => slot.request(Request::SetState, &state).map(|_| {
-                        slot.saved = Some(state);
-                        slot.dirty_since = None;
-                        slot.refresh_parameters();
-                        self.changes.fetch_add(1, Ordering::AcqRel);
-                    }),
-                };
+                let result =
+                    self.change_state(&view, key, expected, epoch, PluginChange::State(state));
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Presets(key, expected, reply) => {
@@ -1929,17 +2194,20 @@ impl State {
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::LoadPreset(key, expected, epoch, id, reply) => {
-                let result = match self.slots.get_mut(&key) {
-                    _ if replaced(epoch) => Err(conductor::REPLACED.into()),
-                    None => Err(not_found(key)),
-                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
-                    Some(slot) => slot
-                        .request(Request::LoadPreset { id }, &[])
-                        .and_then(|_| slot.capture(true))
-                        .map(|_| {
-                            slot.refresh_parameters();
-                            self.changes.fetch_add(1, Ordering::AcqRel);
-                        }),
+                let result =
+                    self.change_state(&view, key, expected, epoch, PluginChange::Preset(id));
+                Box::new(move || drop(reply.send(result)))
+            }
+            Ask::Boundary {
+                epoch,
+                revision,
+                at,
+                reply,
+            } => {
+                let result = if sealed {
+                    Err("another project handoff is in progress".to_string())
+                } else {
+                    self.capture_boundary(&view, epoch, revision, at)
                 };
                 Box::new(move || drop(reply.send(result)))
             }
@@ -1975,6 +2243,74 @@ impl State {
         send();
     }
 
+    /// A delayed guard from an older epoch cannot release the current handoff.
+    fn source_sealed(&mut self, view: &View) -> bool {
+        let Some(seal) = &self.sealed else {
+            return false;
+        };
+        if seal.epoch == view.epoch() && seal.hold.strong_count() != 0 {
+            return true;
+        }
+        let seal = self.sealed.take().expect("checked above");
+        if seal.epoch == view.epoch() {
+            for (key, instance) in seal.editors {
+                let title = self.title(key);
+                if let Some(slot) = self.slots.get_mut(&key)
+                    && slot.helper_instance == instance
+                    && slot.belongs_to(&view.session.project, key)
+                    && let Err(why) = slot.set_editor(true, title)
+                {
+                    log::warn!("engine: could not reopen {}: {why}", slot.name);
+                }
+            }
+        }
+        false
+    }
+
+    fn capture_boundary(
+        &mut self,
+        view: &View,
+        epoch: u64,
+        revision: u64,
+        at: CaptureAt,
+    ) -> Result<CapturedStates, String> {
+        if view.epoch() != epoch || view.session.project.rev != revision {
+            return Err("the project changed before plugin capture".into());
+        }
+        self.sync(view, &self.feeds());
+        let mut hold = None;
+        if matches!(at, CaptureAt::Switch | CaptureAt::Close) {
+            let guard = Arc::new(());
+            let seal = self.sealed.insert(SealedSource {
+                epoch,
+                hold: Arc::downgrade(&guard),
+                editors: Vec::new(),
+            });
+            for (key, slot) in &mut self.slots {
+                if slot.editor {
+                    slot.set_editor(false, String::new())?;
+                    seal.editors.push((*key, slot.helper_instance));
+                }
+            }
+            hold = Some(guard);
+        }
+        // Capture without consuming a pending dirty report. A failed disk write must
+        // leave the quiet observer able to publish the same edit to the source.
+        let slots = owned_slots(project_slots(&view.session.project, None));
+        let states = self.states_of(&slots, CaptureMode::Boundary)?;
+        if !same_snapshot(view, &self.conductor.view()) {
+            return Err("the project changed during plugin capture".into());
+        }
+        Ok(CapturedStates {
+            epoch,
+            revision,
+            engine_instance: self.engine_instance,
+            sequence: self.changes.load(Ordering::Acquire),
+            states,
+            _hold: hold,
+        })
+    }
+
     /// Every plugin state of the project at revision `rev`: see
     /// [`Supervisor::project_states`], and [`State::states_of`] for `strict`.
     fn project_states(&mut self, rev: u64, strict: bool) -> Result<Vec<Seed>, String> {
@@ -1989,7 +2325,14 @@ impl State {
         self.sync(&view, &self.feeds());
         // Every slot the project names, a dormant insert's too.
         let slots = owned_slots(project_slots(project, None));
-        self.states_of(&slots, strict)
+        self.states_of(
+            &slots,
+            if strict {
+                CaptureMode::Save
+            } else {
+                CaptureMode::BestEffort
+            },
+        )
     }
 
     /// See [`Supervisor::last_known_states`].
@@ -2041,7 +2384,7 @@ impl State {
             Some(opened) if opened > rev => Err(format!(
                 "another project was opened (revision {opened}) after revision {rev}"
             )),
-            _ => self.states_of(slots, false),
+            _ => self.states_of(slots, CaptureMode::BestEffort),
         }
     }
 
@@ -2049,9 +2392,8 @@ impl State {
     /// now, another's last one, a removed one's from the shelf.  A plugin
     /// with no state yet, or one that keeps none, is left out: it starts
     /// with its defaults.  A running plugin that does not give its state
-    /// fails the lot when `strict` (a save must not keep older bytes as if
-    /// they were now), else its last state stands in.
-    fn states_of(&mut self, slots: &[SlotOwner], strict: bool) -> Result<Vec<Seed>, String> {
+    /// fails a save or a boundary; a best-effort capture uses its last state.
+    fn states_of(&mut self, slots: &[SlotOwner], mode: CaptureMode) -> Result<Vec<Seed>, String> {
         let mut states = Vec::new();
         for owner @ (key, strip, plugin, instance) in slots {
             let state = match self.slots.get_mut(key) {
@@ -2063,9 +2405,13 @@ impl State {
                     match slot.state {
                         // A save settles what a plugin reported; the autosave, a
                         // checkpoint or a bounce leaves it to the quiet check.
-                        SlotState::Running => match slot.capture(strict) {
+                        SlotState::Running => match slot.capture(if self.sealed.is_some() {
+                            CaptureMode::Boundary
+                        } else {
+                            mode
+                        }) {
                             Ok(state) => (!state.is_empty()).then_some(state),
-                            Err(why) if strict => {
+                            Err(why) if mode != CaptureMode::BestEffort => {
                                 return Err(format!("{} did not give its state: {why}", slot.name));
                             }
                             Err(why) => {
@@ -2200,5 +2546,69 @@ fn start_helper(
         }) => Ok((helper, realtime, latency)),
         Ok(other) => Err(format!("unexpected reply to Activate: {other:?}")),
         Err(e) => Err(format!("{name} did not start: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::*;
+    use km_ipc::wire::{Edit, Format};
+
+    #[test]
+    fn reusing_a_helper_after_open_discards_queued_edits_to_the_old_sound() {
+        let exe = crate::paths::km_host();
+        if !exe.exists() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "missing {}",
+                exe.display()
+            );
+            return;
+        }
+        let mut helper = HelperClient::spawn(&exe).unwrap();
+        let plugin = std::env::current_exe()
+            .unwrap()
+            .with_file_name("libkm_test_plugin.so");
+        helper
+            .request(
+                Request::Load {
+                    format: Format::Clap,
+                    path: plugin,
+                    plugin_id: "kapellmeister.test.sine".into(),
+                },
+                &[],
+            )
+            .unwrap();
+        // These preceded the SetState reply on the same socket.
+        helper.notices.extend([
+            Notice::ParamEdit {
+                id: 1,
+                edit: Edit::Value(0.25),
+            },
+            Notice::StateDirty,
+            Notice::EditorClosed,
+        ]);
+        let mut slot = Slot::new(StripRef::Master, "sine", "Sine");
+        slot.helper = Some(helper);
+        slot.state = SlotState::Running;
+        let seed = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+        slot.load_state(&seed).unwrap();
+        assert_eq!(slot.capture(CaptureMode::Boundary).unwrap(), seed);
+        let pending = &slot.helper.as_ref().unwrap().notices;
+        assert!(pending.contains(&Notice::EditorClosed));
+        assert!(
+            !pending
+                .iter()
+                .any(|n| matches!(n, Notice::ParamEdit { .. }))
+        );
+    }
+
+    #[test]
+    fn ordinary_events_include_one_mib_and_defer_larger_states() {
+        let mut bytes = vec![0x5a; 1024 * 1024];
+        assert_eq!(ordinary_payload(&bytes).as_deref(), Some(bytes.as_slice()));
+        bytes.push(0x5b);
+        assert!(ordinary_payload(&bytes).is_none());
+        assert_eq!(ordinary_payload(&[]), Some(Vec::new()));
     }
 }

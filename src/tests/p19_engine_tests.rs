@@ -979,3 +979,321 @@ fn the_journals_read_of_the_states_captures_nothing() {
     assert_eq!(rig.supervisor.last_known_states(rev).unwrap(), saved);
     assert!(rig.supervisor.last_known_states(rev + 1).is_err());
 }
+
+fn settled_events(engine: &Supervisor) -> crossbeam_channel::Receiver<supervisor::SettledState> {
+    let (events, rx) = crossbeam_channel::unbounded();
+    engine.on_settled(Arc::new(move |event| {
+        let _ = events.send(event);
+    }));
+    rx
+}
+
+#[test]
+fn two_sound_edits_at_one_revision_deliver_both_states_to_a_late_reader() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let events = settled_events(&rig.supervisor);
+    let view = rig.handle.view();
+    let states = [sine_state(0.25, 1.0), sine_state(0.75, 0.0)];
+    // The consumer gets no chance to read until both edits have completed.
+    for state in &states {
+        rig.supervisor.set_state(TRACK, state.clone()).unwrap();
+    }
+    let [first, second] = states.map(|bytes| {
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event.bytes, Some(bytes));
+        assert_eq!(event.epoch, view.epoch());
+        assert_eq!(event.revision, view.session.project.rev);
+        assert_eq!(event.engine_instance, rig.supervisor.engine_instance());
+        assert_eq!(event.slot, SlotKey::Instrument { track: TRACK });
+        assert_eq!(event.plugin, SINE);
+        event
+    });
+    assert!(first.sequence < second.sequence);
+    assert_eq!(first.slot_instance, second.slot_instance);
+    assert_eq!(rig.rev(), view.session.project.rev);
+}
+
+#[test]
+fn an_empty_load_publishes_the_sound_the_helper_actually_kept() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let sound = sine_state(0.375, 0.0);
+    rig.supervisor.set_state(TRACK, sound.clone()).unwrap();
+    let events = settled_events(&rig.supervisor);
+    rig.supervisor.set_state(TRACK, Vec::new()).unwrap();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), sound);
+    let settled = events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(settled.bytes, Some(sound));
+}
+
+#[test]
+fn settled_sounds_follow_the_project_and_the_running_plugin_instance() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let session = rig.handle.view().session.clone();
+    let first_epoch = rig.handle.view().epoch();
+    let events = settled_events(&rig.supervisor);
+    let edit = |gain| {
+        let state = sine_state(gain, 0.0);
+        rig.supervisor.set_state(TRACK, state.clone()).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event.bytes, Some(state));
+        assert_eq!(event.slot, slot);
+        assert_eq!(event.plugin, SINE);
+        event
+    };
+    let first = edit(0.25);
+    assert_eq!(first.epoch, first_epoch);
+
+    let seed = (slot, SINE.to_string(), sine_state(0.6, 1.0));
+    let second_epoch = rig.open(session.clone(), vec![seed.clone()]);
+    assert_eq!(rig.supervisor.project_states(second_epoch).unwrap(), [seed]);
+    let second = edit(0.75);
+    assert_eq!(second.epoch, second_epoch);
+    assert_ne!(second.epoch, first.epoch);
+    assert_eq!(second.slot_instance, first.slot_instance);
+
+    // Reusing the same track id with a seed for a different plugin must
+    // start a fresh sine: neither the supplied gain nor the old one survives.
+    let wrong = (slot, DELAY.to_string(), sine_state(0.125, 1.0));
+    let third_epoch = rig.open(session, vec![wrong]);
+    assert_eq!(
+        rig.supervisor.project_states(third_epoch).unwrap(),
+        [(slot, SINE.to_string(), sine_state(0.5, 0.0))]
+    );
+    let third = edit(0.875);
+    assert_eq!(third.epoch, third_epoch);
+    assert_ne!(third.slot_instance, second.slot_instance);
+    assert_eq!(third.engine_instance, first.engine_instance);
+    assert!(first.sequence < second.sequence && second.sequence < third.sequence);
+}
+
+impl Rig {
+    fn boundary(&self, at: supervisor::CaptureAt) -> supervisor::CapturedStates {
+        let view = self.handle.view();
+        self.supervisor
+            .capture_boundary(view.epoch(), view.session.project.rev, at)
+            .expect("submit boundary")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("supervisor answered the boundary")
+            .expect("captured the current project")
+    }
+}
+
+#[test]
+fn a_checkpoint_captures_the_live_knob_without_publishing_a_settled_edit() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let events = settled_events(&rig.supervisor);
+    let known = (slot, SINE.to_string(), sine_state(0.25, 0.0));
+    rig.supervisor.set_state(TRACK, known.2.clone()).unwrap();
+    let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // A real, running plugin already sounds different while its opaque
+    // state is still the previously observed one.
+    rig.handle
+        .shared()
+        .controls(TRACK, SINE)
+        .unwrap()
+        .preview(1, 0.75);
+    super::p4::wait_gain(&mut rig, 0.75);
+    assert_eq!(
+        rig.supervisor.last_known_states(rig.rev()).unwrap(),
+        [known]
+    );
+    let checkpoint = rig.boundary(supervisor::CaptureAt::Checkpoint);
+    assert_eq!(checkpoint.epoch, event.epoch);
+    assert_eq!(checkpoint.revision, event.revision);
+    assert_eq!(checkpoint.engine_instance, event.engine_instance);
+    assert!(checkpoint.sequence >= event.sequence);
+    assert_eq!(
+        checkpoint.states,
+        [(slot, SINE.to_string(), sine_state(0.75, 0.0))]
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "a boundary read emitted an edit"
+    );
+}
+
+#[test]
+fn held_switch_and_close_snapshots_cannot_cross_their_projects() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let seed = |gain| (slot, SINE.to_string(), sine_state(gain, 0.0));
+    let before = seed(0.6);
+    rig.supervisor.set_state(TRACK, before.2.clone()).unwrap();
+    let session = rig.handle.view().session.clone();
+    let presets = rig.supervisor.slot_presets(slot).unwrap();
+    let quiet = presets.iter().find(|p| p.name == "Quiet").unwrap();
+    let source = rig.boundary(supervisor::CaptureAt::Switch);
+    assert_eq!(source.states.as_slice(), std::slice::from_ref(&before));
+    assert!(
+        rig.supervisor
+            .set_state(TRACK, sine_state(0.4, 0.0))
+            .is_err()
+    );
+    assert!(rig.supervisor.slot_load_preset(slot, &quiet.id).is_err());
+    assert!(rig.supervisor.slot_editor(slot, true).is_err());
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), before.2);
+
+    let opened = seed(0.7);
+    let revision = rig.open(session, vec![opened.clone()]);
+    assert_eq!(rig.supervisor.project_states(revision).unwrap(), [opened]);
+    let stale = rig
+        .supervisor
+        .capture_boundary(source.epoch, revision, supervisor::CaptureAt::Checkpoint)
+        .and_then(|rx| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("stale capture answered")
+        });
+    assert!(
+        stale.is_err(),
+        "old epoch cannot capture the new project's bytes"
+    );
+    let next = seed(0.8);
+    rig.supervisor.set_state(TRACK, next.2.clone()).unwrap();
+    let destination = rig.boundary(supervisor::CaptureAt::Close);
+    assert_ne!(destination.epoch, source.epoch);
+    assert_eq!(destination.states, [next]);
+    assert_eq!(
+        source.states,
+        [before],
+        "source retained its own captured bytes"
+    );
+    drop(source);
+    assert!(
+        rig.supervisor
+            .set_state(TRACK, sine_state(0.45, 0.0))
+            .is_err(),
+        "dropping an older project's guard must not unseal the current project"
+    );
+    drop(destination);
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.9, 0.0))
+        .unwrap();
+
+    // The disk operation can refuse the switch before the conductor opens
+    // anything. Releasing that snapshot makes the source editable again.
+    let abandoned = rig.boundary(supervisor::CaptureAt::Switch);
+    assert!(
+        rig.supervisor
+            .set_state(TRACK, sine_state(0.4, 0.0))
+            .is_err()
+    );
+    drop(abandoned);
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.4, 0.0))
+        .unwrap();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), sine_state(0.4, 0.0));
+}
+
+#[test]
+fn cursor_boundaries_keep_seeded_states_including_ones_above_one_mib() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    const MISSING: &str = "clap:missing.synth";
+    let slot = SlotKey::Instrument { track: TRACK };
+    let mut session = rig.handle.view().session.clone();
+    Arc::make_mut(&mut session.project.tracks[0])
+        .instrument
+        .as_mut()
+        .unwrap()
+        .plugin = MISSING.into();
+    // A project made on another machine brings a seed even when its plugin
+    // cannot run here. A full boundary must preserve the entire state.
+    for len in [1024 * 1024, 1024 * 1024 + 1] {
+        let seed = (slot, MISSING.to_string(), vec![0xA5; len]);
+        let rev = rig.open(session.clone(), vec![seed.clone()]);
+        let snapshot = rig.boundary(supervisor::CaptureAt::CursorMove);
+        assert_eq!(snapshot.revision, rev);
+        assert_eq!(snapshot.states.len(), 1);
+        assert!(
+            snapshot.states[0] == seed,
+            "cursor boundary lost a {len}-byte seed"
+        );
+    }
+}
+
+#[test]
+fn abandoning_a_switch_reopens_the_native_editor_on_its_original_helper() {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let pid = rig.strip().pid.expect("running sine helper");
+    let track_name = format!("Source {pid}");
+    let title = format!("{track_name}: KM Test Sine");
+    rig.submit(vec![Command::RenameTrack {
+        track: TRACK,
+        name: track_name,
+    }]);
+
+    // Query the actual X11 client as well as the supervisor's editor flag.
+    // The test-specific title isolates this helper from other test windows.
+    let window_exists = || {
+        std::process::Command::new("xprop")
+            .args(["-name", &title, "WM_NAME"])
+            .output()
+            .expect("xprop from scripts/with-xvfb.sh")
+            .status
+            .success()
+    };
+    let editor_is = |status: &[StripInfo], open| {
+        status.iter().any(|slot| {
+            slot.pid == Some(pid) && slot.state == SlotState::Running && slot.editor == open
+        }) && window_exists() == open
+    };
+    rig.supervisor.editor(TRACK, true).unwrap();
+    rig.wait_for("the sine helper's native window", |s| editor_is(s, true));
+    let source = rig.boundary(supervisor::CaptureAt::Switch);
+    rig.wait_for("the sealed source window to close", |s| editor_is(s, false));
+    drop(source);
+    rig.wait_for("the same helper's native window to reopen", |s| {
+        editor_is(s, true)
+    });
+}
+
+#[test]
+fn concurrent_reads_of_a_sealed_source_leave_the_last_known_bytes_untouched() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let known = (slot, SINE.to_string(), sine_state(0.25, 0.0));
+    rig.supervisor.set_state(TRACK, known.2.clone()).unwrap();
+    let rev = rig.rev();
+    rig.handle
+        .shared()
+        .controls(TRACK, SINE)
+        .unwrap()
+        .preview(1, 0.75);
+    super::p4::wait_gain(&mut rig, 0.75);
+
+    let source = rig.boundary(supervisor::CaptureAt::Switch);
+    let supervisor = &rig.supervisor;
+    let live = (slot, SINE.to_string(), sine_state(0.75, 0.0));
+    std::thread::scope(|scope| {
+        let single = scope.spawn(|| supervisor.state(TRACK).unwrap());
+        let project = supervisor.project_states(rev).unwrap();
+        assert_eq!(single.join().unwrap(), live.2);
+        assert_eq!(project.as_slice(), std::slice::from_ref(&live));
+    });
+    assert_eq!(
+        supervisor.last_known_states(rev).unwrap().as_slice(),
+        std::slice::from_ref(&known)
+    );
+    assert_eq!(source.states, [live]);
+}
