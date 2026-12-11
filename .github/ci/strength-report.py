@@ -124,12 +124,13 @@ def compare(current, previous):
         "| Measure | Current | Previous | Result |",
         "| --- | ---: | ---: | --- |",
     ]
-    regressed = False
+    regressions = []
     for name in METRICS:
         now = current["metrics"][name]
         old = previous["metrics"][name] if previous is not None else None
         lower = old is not None and now[0] * old[1] < old[0] * now[1]
-        regressed |= lower
+        if lower:
+            regressions.append(name)
         result = (
             "Regression"
             if lower
@@ -159,7 +160,7 @@ def compare(current, previous):
                     + ". See the artifact for versions.",
                 ]
             )
-    return "\n".join(lines) + "\n", regressed
+    return "\n".join(lines) + "\n", regressions
 
 
 def main():
@@ -178,12 +179,15 @@ def main():
     previous = json.loads(args.previous.read_text()) if args.previous else None
     if args.previous and previous is None:
         raise ValueError("previous baseline is empty")
-    summary, regression = compare(current, previous)
+    summary, regressions = compare(current, previous)
     print(summary, end="")
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as stream:
             stream.write(summary)
-    return int(regression)
+    if regressions and (path := os.getenv("GITHUB_OUTPUT")):
+        with open(path, "a") as stream:
+            print("declines=" + json.dumps(regressions), file=stream)
+    return int(bool(regressions))
 
 
 if __name__ == "__main__":

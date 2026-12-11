@@ -48,7 +48,7 @@ class StrengthTest(unittest.TestCase):
                 current, previous = (copy.deepcopy(self.baseline) for _ in range(2))
                 current["metrics"][name] = [499999, 1000000]
                 previous["metrics"][name] = [1, 2]
-                self.assertTrue(report["compare"](current, previous)[1])
+                self.assertEqual(report["compare"](current, previous)[1], [name])
 
     def test_increasing_timeout_rate_is_visible(self):
         previous = copy.deepcopy(self.baseline)
