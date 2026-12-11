@@ -13,6 +13,9 @@ use crate::app::{App, Opts, PluginWindow};
 /// three formats, and the Global Volume slider's handle in it.
 const SURGE_SIZE: (u16, u16) = (1141, 711);
 const GLOBAL_VOLUME: (i32, i32) = (1104, 50);
+/// A point of Surge XT's panel left of that slider, and its colour there:
+/// a tinted grey, which the app's own greys never are.
+const SURGE_PANEL: ((i32, i32), [u8; 3]) = ((1000, 62), [205, 206, 212]);
 
 /// The log's newest revision.
 pub fn newest(app: &App) -> u64 {
@@ -189,6 +192,17 @@ fn surge(bundle: &str) -> PathBuf {
     path
 }
 
+/// Waits until Surge XT has drawn its window `win`, in front. A new window
+/// can show what was under it before the plugin draws, and a press there
+/// reaches nothing.
+fn surge_drawn(app: &App, win: &PluginWindow) {
+    let (at, colour) = SURGE_PANEL;
+    app.raise(win);
+    app.until("Surge XT to draw its window", 30.0, |a| {
+        (a.pixel_of(win, at) == colour).then_some(())
+    });
+}
+
 /// Surge XT in one format: its Global Volume slider dragged 60 pixels left.
 fn surge_window(bundle: &str, shot: &str) {
     let app = App::start(Opts {
@@ -203,8 +217,7 @@ fn surge_window(bundle: &str, shot: &str) {
         win.size, SURGE_SIZE,
         "Surge XT's editor is not the size GLOBAL_VOLUME was calibrated at"
     );
-    let (x, y) = GLOBAL_VOLUME;
-    app.until_painted(&win, (x - 40, y - 10), (80, 20));
+    surge_drawn(&app, &win);
     app.shot_of(&win, shot);
     let (before, after) = one_undo_step(&app, &win, GLOBAL_VOLUME, (-60, 0), "Global Volume");
     if let Some(before) = before {
