@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use super::engine_tests::{SINE, sine_entry, sine_rig, sine_state};
 use crate::agent::sounds::{Sound, Sounds};
-use crate::command::Command;
+use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
+use crate::conductor::REPLACED;
 use crate::engine::registry::{Registry, Rescan, Scanning};
 use crate::engine::supervisor::{Preset, SlotKey};
 use crate::library;
@@ -85,7 +86,8 @@ fn a_sound_goes_onto_its_track_afresh_in_one_step_the_user_can_undo() {
     let quiet = sine_state(0.25, 0.0);
     let id = Sounds::at(&home).save(&quiet_sine("you"), &quiet).unwrap();
 
-    let job = library::load(&rig.handle, Some(&rig.supervisor), &home, track, &id);
+    let shown = rig.handle.view().epoch();
+    let job = library::load(&rig.handle, Some(&rig.supervisor), &home, shown, track, &id);
     // The engine keeps taking plans, as the audio device would.
     let deadline = Instant::now() + Duration::from_secs(30);
     let outcome = loop {
@@ -120,12 +122,56 @@ fn a_sound_that_is_not_in_the_library_is_refused() {
         &rig.handle,
         Some(&rig.supervisor),
         &home("unknown"),
+        rig.handle.view().epoch(),
         TrackId(0),
         "no-such-sound",
     );
     let outcome = job.wait(Duration::from_secs(10)).expect("the load ends");
     assert_eq!(outcome, Err("there is no sound no-such-sound".into()));
     assert_eq!(rig.handle.view().undo.as_deref(), Some("test"));
+}
+
+/// The user chose a sound for track 0, and another project, whose track 0
+/// has no instrument, opened before the load was carried out.
+#[test]
+fn a_sound_chosen_in_a_project_that_was_replaced_goes_nowhere() {
+    let Some(rig) = sine_rig() else { return };
+    let home = home("replaced");
+    let id = Sounds::at(&home)
+        .save(&quiet_sine("you"), &sine_state(0.25, 0.0))
+        .unwrap();
+    let shown = rig.handle.view().epoch();
+    let empty_track = Transaction {
+        author: Author::User,
+        label: "Add track".into(),
+        at: At::Now,
+        cmds: vec![Command::AddTrack {
+            name: "Other".into(),
+            role: None,
+        }],
+    };
+    let other = apply_tx(Session::default(), &empty_track, 0)
+        .unwrap()
+        .session;
+    let opened = rig
+        .handle
+        .open(other, Vec::new(), Author::User, "Open other");
+    opened.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let track = TrackId(0);
+    let job = library::load(&rig.handle, Some(&rig.supervisor), &home, shown, track, &id);
+    let outcome = job.wait(Duration::from_secs(10)).expect("the load ends");
+    assert_eq!(outcome, Err(REPLACED.into()));
+    let view = rig.handle.view();
+    let other_track = view.session.project.track(track).unwrap();
+    assert_eq!(other_track.name, "Other");
+    assert!(
+        other_track.instrument.is_none(),
+        "{:?}",
+        other_track.instrument
+    );
+    assert_eq!(view.undo.as_deref(), None);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

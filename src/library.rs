@@ -89,15 +89,17 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Put the sound `id` into the instrument on `track`, as the user.  The
-/// sound's plugin goes onto the track afresh first, one step the user can
-/// undo, as an agent's load does: values set by hand on the old instrument
-/// would otherwise land on top of the sound.  Nothing happens once another
-/// project is open.
+/// Put the sound `id` into the instrument on `track` of the project of
+/// `epoch` (the one the window showed when the user chose the sound), as
+/// the user.  The sound's plugin goes onto the track afresh first, one step
+/// the user can undo, as an agent's load does: values set by hand on the
+/// old instrument would otherwise land on top of the sound.  Nothing
+/// happens once another project is open.
 pub fn load(
     conductor: &conductor::Handle,
     supervisor: Option<&Supervisor>,
     home: &Path,
+    epoch: u64,
     track: TrackId,
     id: &str,
 ) -> Job {
@@ -105,7 +107,7 @@ pub fn load(
     let (home, id): (PathBuf, String) = (home.into(), id.into());
     Job::spawn("load sound", move || {
         let supervisor = supervisor.ok_or("the app runs without an audio device")?;
-        load_now(&conductor, &supervisor, &home, track, &id)
+        load_now(&conductor, &supervisor, &home, epoch, track, &id)
     })
 }
 
@@ -113,12 +115,12 @@ fn load_now(
     conductor: &conductor::Handle,
     supervisor: &Supervisor,
     home: &Path,
+    epoch: u64,
     track: TrackId,
     id: &str,
 ) -> Result<(), String> {
     let (sound, source) = Sounds::at(home).find(id)?;
     let plugin = sound.plugin;
-    let epoch = conductor.view().epoch();
     let afresh = Transaction {
         author: Author::User,
         label: format!("Load {}", sound.name),

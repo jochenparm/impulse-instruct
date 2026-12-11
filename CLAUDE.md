@@ -96,7 +96,7 @@ Linux only.
 | `src/console.rs` | Logger: stderr plus the console pane. |
 | `src/banner.rs`, `src/log_fmt.rs` | The terminal's startup banner, and colours for log lines on a terminal (plain text elsewhere). |
 | `src/history.rs` | Labelled undo/redo over snapshots (the conductor keeps the project's). |
-| `src/library.rs` | The window's way into the sound library: `sounds` (with when each was kept) and `load` (the sound's plugin afresh on the track as one user step, then its state or preset), run as a `Job` the window polls. |
+| `src/library.rs` | The window's way into the sound library: `sounds` (with when each was kept) and `load` (the sound's plugin afresh on the track as one user step, then its state or preset, all in the project of the epoch the window showed), run as a `Job` the window polls. |
 | `src/music/`, `src/sequencer/`, `src/midi/` | Scales, chords, runs; cycle conditions, probability, Euclidean, swing; SMF and MIDI clock helpers. |
 | `src/audio/` | Audio analysis (`analysis`, `spectrum`, `onset`) and the master's safety `limiter`. |
 | `crates/km-ipc` | Helper control protocol and shared-memory hand-over; the only engine crate the app links. |
