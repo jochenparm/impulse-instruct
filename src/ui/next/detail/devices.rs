@@ -146,7 +146,7 @@ impl Devices {
         };
         let devices = devices::chain(project, strip, &engine.registry);
         ui.horizontal(|ui| {
-            super::tabs(ui, selection, view, track);
+            super::tabs(ui, selection, view, track, handle.clock().1);
             ui.label(RichText::new(&track.name).strong());
             let count = match devices.len() {
                 0 => "no devices".to_owned(),

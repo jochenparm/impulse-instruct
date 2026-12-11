@@ -188,7 +188,7 @@ pub(super) fn show(
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
         ui.horizontal_wrapped(|ui| {
-            super::tabs(ui, selection, view, track);
+            super::tabs(ui, selection, view, track, tick);
             ui.strong(&clip.name);
             super::note(ui, &track.name);
             for (mode, label, suffix) in [
