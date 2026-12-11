@@ -145,6 +145,8 @@ pub struct SettledState {
     /// None means defer these bytes until a forced boundary. Some(empty)
     /// is an observed empty state, which supersedes any previous bytes.
     pub bytes: Option<Vec<u8>>,
+    /// A confirmed large sound retained in memory until a storage boundary.
+    pub deferred: Option<Arc<[u8]>>,
 }
 
 /// Called on the supervisor thread. Enqueue the event and return without
@@ -167,6 +169,7 @@ impl SettledObserver {
         let sequence = changes.fetch_add(1, Ordering::AcqRel) + 1;
         let hook = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(hook) = hook {
+            let ordinary = ordinary_payload(state);
             hook(SettledState {
                 engine_instance: engine,
                 sequence,
@@ -175,7 +178,8 @@ impl SettledObserver {
                 slot: key,
                 slot_instance: slot.helper_instance,
                 plugin: slot.plugin.clone(),
-                bytes: ordinary_payload(state).map(<[u8]>::to_vec),
+                bytes: ordinary.map(<[u8]>::to_vec),
+                deferred: ordinary.is_none().then(|| Arc::from(state)),
             });
         }
     }
@@ -591,9 +595,8 @@ impl Supervisor {
     /// How often a plugin's state changed without a command: a state or
     /// preset loaded on request, at once; a change the plugin reported (a
     /// patch picked in its own window) once it has been quiet for [`QUIET`],
-    /// if its state then differs from the one known before the report (a
-    /// bounce, a sound kept or the autosave taking it meanwhile does not
-    /// change which, see [`after_capture`]).  Not what the
+    /// if its state differs from the last settled sound. Project boundaries
+    /// and bounces leave a pending report for the quiet check. Excludes what the
     /// supervisor loads itself (a project opened, a plugin started from its
     /// saved state), nor what a plugin reports while it settles after that.
     pub fn state_changes(&self) -> u64 {
@@ -829,12 +832,8 @@ impl Supervisor {
         self.ask(|reply| Ask::ProjectStates(rev, false, reply))
     }
 
-    /// The plugin states of the project at revision `rev` as the supervisor
-    /// last captured them (a save, the autosave, a counted change), without
-    /// asking a plugin: unlike [`project_states`](Self::project_states) it
-    /// captures nothing, so a change still waiting to be counted as unsaved
-    /// stays waiting.  For the journal.  Refused when the project has moved
-    /// on from `rev`.
+    /// Return the last known plugin states for `rev` from the supervisor's
+    /// cache. Pending edits still reach the quiet check. Refuses a stale revision.
     pub fn last_known_states(&self, rev: u64) -> Result<Vec<Seed>, String> {
         self.ask(|reply| Ask::KnownStates(rev, reply))
     }
@@ -1303,7 +1302,7 @@ pub(crate) fn needs_state(saved: Option<&[u8]>, reported: Option<Instant>, wante
 /// The last known state and the change reported since it, after `state`
 /// was captured.  A capture that `settles` (the quiet check, a save, a
 /// preset loaded) takes the state and closes the report.  Any other (a
-/// bounce, a sound kept, the autosave) leaves both while a report waits, so
+/// bounce or a project boundary) leaves both while a report waits, so
 /// the quiet check still compares with the state from before the report.
 pub(crate) fn after_capture(
     saved: Option<Vec<u8>>,
@@ -3020,10 +3019,31 @@ mod settled_tests {
 
     #[test]
     fn ordinary_events_include_one_mib_and_defer_larger_states() {
-        let mut bytes = vec![0x5a; 1024 * 1024];
-        assert_eq!(ordinary_payload(bytes.as_slice()), Some(bytes.as_slice()));
+        let observer = SettledObserver::default();
+        let (tx, rx) = unbounded();
+        *observer.0.lock().unwrap() = Some(Arc::new(move |event| tx.send(event).unwrap()));
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let view = handle.view();
+        let track = TrackId(0);
+        let key = SlotKey::Instrument { track };
+        let slot = Slot::new(StripRef::Track { track }, "test", "Test", None);
+        let changes = AtomicU64::new(0);
+        let send = |bytes: &[u8]| {
+            observer.changed(7, &changes, &view, key, &slot, bytes);
+            rx.recv().unwrap()
+        };
+        let mut bytes = vec![0x5a; crate::projects::journal::LARGE_STATE_BYTES];
+        let ordinary = send(&bytes);
+        assert_eq!(ordinary.bytes.as_deref(), Some(bytes.as_slice()));
+        assert!(ordinary.deferred.is_none());
+
         bytes.push(0x5b);
-        assert!(ordinary_payload(&bytes).is_none());
-        assert_eq!(ordinary_payload(Vec::new()), Some(Vec::new()));
+        let large = send(&bytes);
+        assert!(large.bytes.is_none());
+        assert_eq!(large.deferred.as_deref(), Some(bytes.as_slice()));
+        let empty = send(&[]);
+        assert_eq!(empty.bytes.as_deref(), Some([].as_slice()));
+        assert!(empty.deferred.is_none());
+        assert_eq!(large.sequence + 1, empty.sequence);
     }
 }
