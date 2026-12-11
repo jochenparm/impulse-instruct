@@ -66,6 +66,23 @@ fn ci_next_device_chain() {
     let edits = log_since(&app, before);
     assert_eq!(edits.len(), 1, "one drag is a single undo step");
     assert_eq!(edits[0]["label"], "Set gain");
+    let before = rev(&app);
+    let lock = json!({"kind":"param","id":{"track":0,"id":1}});
+    app.click_with(&app.by_id("device.0.param.1"), "ctrl");
+    app.until("the gain knob is locked", 5.0, |a| {
+        project(a)["locks"]
+            .as_array()?
+            .contains(&lock)
+            .then_some(())
+    });
+    let edits = log_since(&app, before);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["label"], "Change parameter lock");
+    app.right_click(&app.by_id("device.0.param.1"));
+    click("device.0.param.1.lock");
+    app.until("the gain knob is unlocked", 5.0, |a| {
+        project(a)["locks"].as_array()?.is_empty().then_some(())
+    });
     app.right_click(&app.by_id("device.0.param.1"));
     click("device.0.param.1.modulate");
     app.shot("parameter-modulator");
@@ -84,5 +101,23 @@ fn ci_next_device_chain() {
         let inserts = p["tracks"][0]["inserts"].as_array()?;
         (inserts.len() == 1 && inserts[0]["id"] == delay && inserts[0]["bypass"] == true)
             .then_some(())
+    });
+
+    let title = app.by_id("device.0.title");
+    let remove_label = format!("Remove {}", title.name().unwrap());
+    let before = rev(&app);
+    click("device.0.options");
+    click("device.0.remove");
+    app.until("the instrument is removed", 5.0, |a| {
+        project(a)["tracks"][0]["instrument"]
+            .is_null()
+            .then_some(())
+    });
+    let edits = log_since(&app, before);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["label"], remove_label);
+    app.key("ctrl+z");
+    app.until("undo restores the instrument", 5.0, |a| {
+        (project(a)["tracks"][0]["instrument"]["plugin"] == SINE).then_some(())
     });
 }

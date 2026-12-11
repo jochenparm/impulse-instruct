@@ -220,7 +220,13 @@ impl Panel {
             } else {
                 Command::Lock { target: lock }
             };
-            chain.handle.user("Change parameter lock", cmd);
+            chain.edit_device(
+                device,
+                super::Gesture {
+                    label: "Change parameter lock".into(),
+                    cmds: vec![cmd],
+                },
+            );
         };
         if target.insert.is_none() && response.clicked() && ui.input(|i| i.modifiers.command) {
             toggle_lock();
