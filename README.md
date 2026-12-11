@@ -60,7 +60,7 @@ Cloud requests include your prompt and project context, and a spoken request inc
 
 Open **Devices** for sync, modulation and named hardware parameters. When MIDI clock or Link supplies the tempo, the transport shows that source's audible BPM beside the editable project tempo.
 
-In **Devices**, choose an input to follow MIDI clock or an output to send it. Clock uses 24 pulses per quarter note. Start, stop, continue and song position travel with it. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
+In **Devices**, choose an input to follow MIDI clock or an output to send it. Clock uses 24 pulses per quarter note. Kapellmeister also sends Start, Stop, Continue and Song Position Pointer. The rtpmidid v21.11 network path drops Song Position Pointer. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
 
 In **Devices → Modulators**, choose a track, its instrument or insert parameter, or a MIDI controller on its output. Set the minimum and maximum in plugin units or controller values (0–127). Times are in song ticks, with 960 ticks per quarter note.
 
@@ -69,7 +69,7 @@ In **Devices → Modulators**, choose a track, its instrument or insert paramete
 | Sine, triangle, square, saw | One LFO cycle per period. |
 | Random (sample and hold) | A new level each period. The same seed gives the same levels at the same song positions. |
 | Step | Each step holds its level for one period. The sequence repeats. A level of 0 selects the minimum and 1 selects the maximum. |
-| Note envelope | Each note the track plays restarts the attack. Decay leads to the sustain level. The last note-off starts release from the current level. |
+| Note envelope | Each note the track plays restarts the attack. Decay leads to the sustain level. The last note-off releases from the current level to the minimum. Playing live with the transport stopped leaves the destination at that minimum after release. |
 
 The same settings are available to HTTP and MCP clients through `set_modulator`. For example, post the following to `/api/cmd` to alternate between CC 74 values 32 and 96 every eighth note on track 0.
 
