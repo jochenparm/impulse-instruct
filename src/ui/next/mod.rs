@@ -207,12 +207,14 @@ impl eframe::App for Shell {
             self.workspace.gallery.show(root);
         } else {
             self.shortcuts(root.ctx(), playing);
+            let frame = style::panel().inner_margin(egui::Margin::symmetric(
+                tokens::SPACE_LG as i8,
+                tokens::SPACE_XS as i8,
+            ));
+            // The panel's size includes its frame, the rows do not.
             Panel::top("next.header")
-                .exact_size(tokens::TOP_HEIGHT)
-                .frame(style::panel().inner_margin(egui::Margin::symmetric(
-                    tokens::SPACE_LG as i8,
-                    tokens::SPACE_XS as i8,
-                )))
+                .exact_size(tokens::TOP_HEIGHT + frame.total_margin().sum().y)
+                .frame(frame)
                 .show(root, |ui| self.header(ui, &view, projects.as_ref()));
             layout::show(
                 root,
