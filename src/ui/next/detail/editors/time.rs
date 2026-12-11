@@ -60,9 +60,12 @@ impl Viewport {
         if canvas.hovered()
             && let Some(p) = canvas.hover_pos()
         {
-            let (factor, delta) = canvas
+            let (factor, mut delta) = canvas
                 .ctx
                 .input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+            if ctx.crowded {
+                delta.y = 0.0;
+            }
             if factor != 1.0 {
                 *zoom = (*zoom * factor).clamp(*ZOOM.start(), *ZOOM.end());
                 let anchor = f64::from(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
