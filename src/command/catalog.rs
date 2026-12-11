@@ -69,6 +69,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn set_track_color_exposes_the_palette_bounds_to_named_clients() {
+        let color = crate::model::TRACK_COLORS - 1;
+        let args = json!({ "track": 0, "color": color })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            from_named("set_track_color", args).unwrap(),
+            Command::SetTrackColor {
+                track: crate::model::TrackId(0),
+                color
+            }
+        );
+        let schema = &COMMAND_TOOLS["set_track_color"].parameters["properties"]["color"];
+        assert_eq!(schema["maximum"].as_f64(), Some(f64::from(color)));
+    }
+
+    #[test]
     fn named_tools_follow_the_enum_and_keep_their_nested_arguments_self_contained() {
         let r = schemars::schema_for!(Command).to_value();
         assert_eq!(COMMAND_TOOLS.len(), r["oneOf"].as_array().unwrap().len());

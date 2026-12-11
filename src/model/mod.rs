@@ -6,6 +6,9 @@
 //! What is playing right now ([`Performance`]) is kept apart: it is not saved
 //! and not undone.
 
+mod track_color;
+pub use track_color::TRACK_COLORS;
+pub(crate) use track_color::TrackColors;
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};
@@ -189,6 +192,12 @@ impl StripMix {
 pub struct Track {
     pub id: TrackId,
     pub name: String,
+    /// Index into the track palette.
+    #[serde(
+        default = "track_color::missing",
+        deserialize_with = "track_color::read"
+    )]
+    pub color: u8,
     pub role: Role,
     /// The player agent that writes this track; `None` = anyone.
     pub owner: Option<String>,
@@ -226,6 +235,7 @@ impl Track {
         Self {
             id,
             name,
+            color: 0,
             role,
             owner: None,
             instrument: None,
@@ -338,6 +348,7 @@ pub enum LockTarget {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub tempo: Tempo,
+    #[serde(deserialize_with = "track_color::read_tracks")]
     pub tracks: Vec<Arc<Track>>,
     pub locks: BTreeSet<LockTarget>,
     #[serde(default)]

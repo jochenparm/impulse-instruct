@@ -217,6 +217,10 @@ fn a_locked_track_also_refuses_launching_and_removing() {
             track: TrackId(0),
             name: "x".into(),
         },
+        Command::SetTrackColor {
+            track: TrackId(0),
+            color: 3,
+        },
     ] {
         assert!(
             matches!(
@@ -774,4 +778,55 @@ fn the_step_grid_names_one_pitch_at_a_time_and_offers_the_general_midi_names() {
     assert_eq!(track.drum_name(36), Some("Bass Drum 1"));
     assert_eq!(track.drum_name(42), Some("Closed Hi-Hat"));
     assert_eq!(track.drum_name(81), Some("Open Triangle"));
+}
+
+#[test]
+fn track_colors_fill_gaps_then_share_the_least_used_color() {
+    use crate::model::TRACK_COLORS;
+
+    let add = Command::AddTrack {
+        name: "Part".into(),
+        role: None,
+    };
+    let palette = run(
+        Session::default(),
+        Author::User,
+        vec![add.clone(); usize::from(TRACK_COLORS)],
+    )
+    .unwrap()
+    .session;
+    let tracks = &palette.project.tracks;
+    assert!(tracks.iter().map(|t| t.color).eq(0..TRACK_COLORS));
+
+    let repeat = Command::SetTrackColor {
+        track: TrackId(1),
+        color: 0,
+    };
+    let shared = run(palette, Author::User, vec![repeat, add.clone(), add])
+        .unwrap()
+        .session;
+    let tracks = &shared.project.tracks;
+    assert_eq!(tracks[1].color, 0);
+    // First fill the freed slot 1. Now every colour is used once except 0, used twice.
+    assert_eq!(tracks[usize::from(TRACK_COLORS)].color, 1);
+    assert_eq!(tracks[usize::from(TRACK_COLORS) + 1].color, 1);
+}
+
+#[test]
+fn a_color_outside_the_palette_is_refused_by_command_and_project_check() {
+    use crate::model::TRACK_COLORS;
+
+    let mut session = bass();
+    let outside = Command::SetTrackColor {
+        track: TrackId(0),
+        color: TRACK_COLORS,
+    };
+    let why = run(session.clone(), Author::User, vec![outside]).unwrap_err();
+    std::sync::Arc::make_mut(&mut session.project.tracks[0]).color = TRACK_COLORS;
+    let broken = crate::command::check::check(&session.project).unwrap_err();
+    let Refusal::Invalid(reason) = why else {
+        panic!("expected an invalid colour");
+    };
+    assert!(reason.contains("colour"));
+    assert!(broken.contains(&reason));
 }

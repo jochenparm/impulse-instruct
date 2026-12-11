@@ -105,24 +105,37 @@ fn undo_and_redo_move_to_new_revisions() {
     let (handle, _ports) = started();
     handle
         .submit(tx(
-            Author::User,
+            Author::Mcp,
             At::Now,
             vec![Command::SetTempo { bpm: 90.0 }],
         ))
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();
+    let committed = handle.view();
+    assert_eq!(committed.history_cursor, 2);
+    let [first, second] = committed.history.as_slice() else {
+        panic!("one history step per committed edit");
+    };
+    assert_eq!(first.parent, None);
+    assert_eq!(second.parent, Some(first.id));
+    assert_eq!(second.author, Author::Mcp);
+    assert_eq!(second.label, "test");
     assert_eq!(
         handle.undo().recv_timeout(WAIT).unwrap().as_deref(),
         Some("test")
     );
     let view = handle.view();
+    assert_eq!(view.history, committed.history);
+    assert_eq!(view.history_cursor, 1);
     assert_eq!(view.session.project.tempo.bpm, 120.0);
     assert_eq!(view.session.project.rev, 3, "undo is a new revision");
     assert_eq!(
         handle.redo().recv_timeout(WAIT).unwrap().as_deref(),
         Some("test")
     );
+    assert_eq!(handle.view().history, committed.history);
+    assert_eq!(handle.view().history_cursor, 2);
     assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
     assert_eq!(handle.view().session.project.rev, 4);
     // The next edit continues from there.
@@ -178,6 +191,84 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
     let view = handle.view();
     assert_eq!(view.project_at(3839.9).tempo.bpm, 120.0);
     assert_eq!(view.project_at(3840.0).tempo.bpm, 128.0);
+}
+
+/// Poll the conductor without moving its clock or submitting another request.
+fn wait_for_view(handle: &Handle, ready: impl Fn(&crate::conductor::View) -> bool) {
+    let start = std::time::Instant::now();
+    while !ready(&handle.view()) {
+        assert!(
+            start.elapsed() < WAIT,
+            "the expected view was not published"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn upcoming_combines_the_queue_and_stays_visible_until_the_audible_bar() {
+    let (handle, _ports) = started();
+    let clock = &handle.shared().clock;
+    clock.set(true, 1000.0);
+    let agent = Author::Agent("Producer".into());
+    let tempo = handle.submit(tx(
+        agent.clone(),
+        At::NextBar,
+        vec![Command::SetTempo { bpm: 97.0 }],
+    ));
+    let swing = handle.submit(tx(
+        Author::Api,
+        At::NextBar,
+        vec![Command::SetSwing { swing: 0.25 }],
+    ));
+    wait_for_view(&handle, |v| {
+        v.upcoming.as_ref().is_some_and(|p| p.authors.len() == 2)
+    });
+    let view = handle.view();
+    let preview = view.upcoming.as_ref().unwrap();
+    assert_eq!(preview.landing_bar, 3840);
+    assert_eq!(preview.authors, [agent, Author::Api]);
+    assert_eq!(
+        (preview.project.tempo.bpm, preview.project.tempo.swing),
+        (97.0, 0.25)
+    );
+    assert_eq!(view.session.project.tempo.bpm, 120.0);
+    assert_eq!(view.log.len(), 1);
+    clock.set(true, 3648.0);
+    assert_eq!(
+        tempo.recv_timeout(WAIT).unwrap().unwrap().landing_bar,
+        Some(3840)
+    );
+    swing.recv_timeout(WAIT).unwrap().unwrap();
+    let before_bar = handle.view();
+    assert_eq!(
+        before_bar.upcoming.as_ref().unwrap().authors,
+        preview.authors
+    );
+    assert_eq!(before_bar.session.project, preview.project);
+    assert_eq!(before_bar.project_at(3648.0).tempo.bpm, 120.0);
+    clock.set(true, 3840.0);
+    wait_for_view(&handle, |v| v.upcoming.is_none());
+    assert_eq!(handle.view().project_at(3840.0), &preview.project);
+}
+
+#[test]
+fn a_change_queued_too_late_previews_the_following_bar() {
+    let (handle, _ports) = started();
+    let clock = &handle.shared().clock;
+    clock.set(true, 3839.0);
+    let result = handle.submit(tx(
+        Author::Api,
+        At::NextBar,
+        vec![Command::SetTempo { bpm: 100.0 }],
+    ));
+    wait_for_view(&handle, |v| v.upcoming.is_some());
+    assert_eq!(handle.view().upcoming.as_ref().unwrap().landing_bar, 7680);
+    clock.set(true, 7500.0);
+    assert_eq!(
+        result.recv_timeout(WAIT).unwrap().unwrap().landing_bar,
+        Some(7680)
+    );
 }
 
 #[test]
@@ -248,6 +339,7 @@ fn locks_are_checked_when_a_bar_line_transaction_lands() {
             notes: vec![],
         }],
     ));
+    wait_for_view(&handle, |v| v.upcoming.is_some());
     // The user locks the clip while the agent's change waits.
     handle
         .submit(tx(
@@ -260,6 +352,10 @@ fn locks_are_checked_when_a_bar_line_transaction_lands() {
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();
+    assert!(
+        handle.view().upcoming.is_none(),
+        "the lock invalidated the preview"
+    );
     handle.shared().clock.set(true, 3840.0 - 192.0);
     let outcome = agent.recv_timeout(WAIT).unwrap();
     assert_eq!(
@@ -588,6 +684,8 @@ fn opening_a_project_replaces_the_session_and_goes_on_counting() {
     assert_eq!(launched, [(&TrackId(0), &first)]);
     // Undo starts afresh, the log says what happened, and the plugins'
     // states travel with the view.
+    assert!(view.history.is_empty());
+    assert_eq!(view.history_cursor, 0);
     assert_eq!((view.undo.as_deref(), view.redo.as_deref()), (None, None));
     assert_eq!(handle.undo().recv_timeout(WAIT).unwrap(), None);
     let last = view.log.last().unwrap();
@@ -606,6 +704,7 @@ fn opening_a_project_replaces_the_session_and_goes_on_counting() {
     let change = tx(Author::User, At::Now, vec![Command::SetTempo { bpm: 90.0 }]);
     let done = handle.submit(change).recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!(done.rev, 3);
+    assert_eq!(handle.view().history[0].parent, None);
     assert_eq!(handle.view().epoch(), 2, "an edit is not another project");
 
     // A new project is the same request without states.
@@ -642,6 +741,7 @@ fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
     assert_eq!(view.session.project.tempo.bpm, 120.0);
     assert!(!view.session.perf.playing);
     assert_eq!(view.log.last().unwrap().author, Author::Api);
+    assert!(view.upcoming.is_none());
     // The clock is told to stop after it got the new project.
     let deadline = std::time::Instant::now() + WAIT;
     let mut stopped = false;

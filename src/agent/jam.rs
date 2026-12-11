@@ -5,26 +5,48 @@
 //! works; this module says what it is asked and judges the result.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, OnceLock};
 
 use crate::command::digest::{LogEntry, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
-use crate::conductor::Shared;
+use crate::conductor::{Shared, View};
 use crate::engine::params::Parameters;
 use crate::model::{Project, SceneId, Track, TrackId};
 
 use super::PRODUCER;
-use super::schedule::JamState;
+use super::schedule::{JamState, Next};
 
 /// What a section is assumed to cost before one has been paid for, in
 /// dollars: the jam stops while this much is still left of the budget.
 pub const SECTION_RESERVE_USD: f64 = 0.02;
 
+/// The current section and the one that will follow, if a scene is known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sections {
+    pub current: Option<SceneId>,
+    pub next: Option<SceneId>,
+    /// Absolute bar, counted from zero, where the next section starts.
+    pub switch_bar: u32,
+    pub owed: Vec<String>,
+}
+
+/// A switch that the scheduler has requested ahead of the actual bar line.
+#[derive(Debug)]
+pub(super) struct Launch {
+    pub scene: SceneId,
+    pub bar: u32,
+    pub owed: Vec<String>,
+    /// Filled when the conductor answers: the actual tick, or None on refusal.
+    pub landing: Arc<OnceLock<Option<u64>>>,
+}
+
 /// A running jam.
 #[derive(Debug, Default)]
 pub struct Jam {
     pub state: JamState,
+    pub(super) current_scene: Option<SceneId>,
+    pub(super) launching: Option<Launch>,
     /// The bar line the playing section ends on, read by the turns that
     /// work towards it. An extension moves it; a launch gives the next
     /// section a new one, so a turn for a section that has started finds
@@ -36,6 +58,72 @@ pub struct Jam {
     pub briefs: BTreeMap<String, String>,
     /// Turns that failed in a row.
     pub failures: u32,
+}
+
+impl Jam {
+    pub(super) fn owed(&self) -> &[String] {
+        match &self.state.next {
+            Next::Planned { owed } => owed,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn sections(&mut self, project: &Project, playing: bool, tick: f64) -> Sections {
+        if let Some(launch) = &self.launching {
+            match launch.landing.get() {
+                Some(Some(at)) if !playing || tick >= *at as f64 => {
+                    self.current_scene = Some(launch.scene);
+                }
+                Some(None) => {}
+                landing => {
+                    let switch_bar = match landing {
+                        Some(Some(at)) => (at / u64::from(project.tempo.bar_ticks()))
+                            .min(u64::from(u32::MAX))
+                            as u32,
+                        _ => launch.bar,
+                    };
+                    return Sections {
+                        current: self.current_scene,
+                        next: Some(launch.scene),
+                        switch_bar,
+                        owed: launch
+                            .owed
+                            .iter()
+                            .filter(|name| !composed(project, launch.scene, name))
+                            .cloned()
+                            .collect(),
+                    };
+                }
+            }
+            self.launching = None;
+        }
+        Sections {
+            current: self.current_scene,
+            next: self.next_scene,
+            switch_bar: self.state.switch_bar(),
+            owed: self.owed().to_vec(),
+        }
+    }
+}
+
+/// A jam can start on arbitrary live clips. Name a scene only if exactly one
+/// matches all playing tracks.
+pub(crate) fn starting_scene(view: &View, tick: f64) -> Option<SceneId> {
+    let project = view.project_at(tick);
+    let clips: BTreeMap<_, _> = project
+        .tracks
+        .iter()
+        .filter_map(|track| {
+            let active = view.active_at(track.id, tick as u64)?;
+            Some((track.id, active.clip))
+        })
+        .collect();
+    if clips.is_empty() {
+        return None;
+    }
+    let mut matching = project.scenes.iter().filter(|scene| scene.clips == clips);
+    let id = matching.next()?.id;
+    matching.next().is_none().then_some(id)
 }
 
 /// The players: every name that owns a track, in track order.
@@ -305,3 +393,7 @@ pub fn release(project: &Project, player: &str) -> Option<Transaction> {
         cmds,
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/jam_status_tests.rs"]
+mod status_tests;

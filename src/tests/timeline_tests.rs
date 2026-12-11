@@ -231,6 +231,7 @@ fn untouched_midi_is_byte_exact_and_overlapping_pitches_and_channels_are_editabl
     file::import(&mut project, &STANDARD.encode(&bytes)).unwrap();
     assert_eq!(file::export(&project).unwrap(), bytes);
     assert_eq!(project.tracks.len(), 2);
+    assert_eq!((project.tracks[0].color, project.tracks[1].color), (0, 1));
     let notes = &project.tracks[0].clips[0].notes;
     assert_eq!(
         notes
