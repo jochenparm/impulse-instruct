@@ -11,6 +11,7 @@ mod lifecycle;
 pub mod recovery;
 pub(crate) mod sound;
 mod transaction;
+mod working_file;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
