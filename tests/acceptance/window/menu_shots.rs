@@ -43,8 +43,9 @@ fn common(app: &App, track: u64, clip: u64, scene: u64, instrument: &str) {
     app.key("Escape");
     gone(app, "project.dialog.dismiss");
     click(app, "project.menu");
-    click(app, "project.save_as");
-    shot(app, "project.dialog.name", "panel-save-project-as");
+    click(app, "project.duplicate");
+    app.find("Duplicate project as");
+    shot(app, "project.dialog.name", "panel-duplicate-project");
     app.key("Escape");
     gone(app, "project.dialog.dismiss");
     let track_id = format!("track.{track}.select");
