@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# ─── acceptance.sh ────────────────────────────────────────────────────────────
+# The acceptance suite: the real app and its window on a virtual display, with
+# a private sound server. Runs the ci_ and local_ scenarios, and the billed_
+# ones with --billed. The report and every scenario's evidence go to
+# target/acceptance/<UTC stamp>/.
+# ──────────────────────────────────────────────────────────────────────────────
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+usage="Usage: $0 [--billed]"
+tiers=(ci_ local_)
+case ${1:-} in
+  --billed) tiers+=(billed_) ;;
+  -h|--help) echo "$usage"; exit 0 ;;
+  '') ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+
+for tool in pulseaudio parec; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "Missing $tool. See the acceptance suite packages in docs/dev-setup.md." >&2
+    exit 127
+  fi
+done
+
+cargo build -p km-host
+cargo build --test acceptance
+
+# The local_ scenarios play Surge XT in all three formats.
+if cargo test --test acceptance -- --ignored --list local_ | grep -q '::local_'; then
+  for bundle in "$HOME/.clap/Surge XT.clap" "$HOME/.vst3/Surge XT.vst3" "$HOME/.lv2/Surge XT.lv2"; do
+    if [[ ! -e "$bundle" ]]; then
+      echo "Missing $bundle: the local_ scenarios need Surge XT." >&2
+      exit 1
+    fi
+  done
+fi
+
+status=0
+./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 "${tiers[@]}" ||
+  status=$?
+
+# UTC stamps sort by time: the last folder is this run's.
+shopt -s nullglob
+runs=(target/acceptance/*/)
+if (( ${#runs[@]} == 0 )); then
+  echo "No acceptance run folder was written." >&2
+  exit "$(( status == 0 ? 1 : status ))"
+fi
+run=${runs[-1]%/}
+echo "Report: $run/report.md"
+
+if command -v montage >/dev/null; then
+  sheet=()
+  for shot in "$run"/*/*.png; do
+    scenario=$(basename "$(dirname "$shot")")
+    sheet+=(-label "$scenario/$(basename "$shot" .png)" "$shot")
+  done
+  if (( ${#sheet[@]} )); then
+    montage "${sheet[@]}" -tile 4x -geometry 480x270+4+4 "$run/contact-sheet.png"
+    echo "Contact sheet: $run/contact-sheet.png"
+  fi
+fi
+exit "$status"

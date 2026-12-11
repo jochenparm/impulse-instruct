@@ -69,13 +69,36 @@ jobs:
 
       - name: Tests
         # Tests marked #[ignore] need an API key (billed), a display or real
-        # plugins; they never run here.  Helper-process tests use the
+        # plugins; they never run here (the acceptance suite's ci_ tier runs
+        # in the next step).  Helper-process tests use the
         # in-repository test plugin and need neither sound nor a display;
         # the app's engine tests need the helper binary built first.
         run: |
           cargo build -p km-host
           cargo test --workspace
           cargo test -p km-host --features lv2
+
+      - name: Acceptance suite (ci_ tier)
+        # The real app and its window on a virtual display, heard through a
+        # private PulseAudio server, with the test plugin and the stand-in
+        # model. Mesa renders in software (GLX first, EGL as the fallback).
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth openbox x11-utils \
+            pulseaudio pulseaudio-utils libasound2-plugins \
+            libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libegl-mesa0 \
+            libxkbcommon-x11-0
+          ./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_
+
+      - name: Upload the acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance
+          path: |
+            target/acceptance
+            !target/acceptance/*/km-test-plugin.clap
+            !target/acceptance/*/*/plugins
 
       - name: Build without Ableton Link
         run: cargo check -p kapellmeister --no-default-features
