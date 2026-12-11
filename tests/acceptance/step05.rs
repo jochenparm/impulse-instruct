@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
-use crate::producer::{BAR, ask, log_since, project, rev, submit, view};
+use crate::producer::{BAR, ask, assert_real_model, billed, log_since, project, rev, submit, view};
 
 fn script() -> Value {
     let kicks: Vec<Value> = (0..4)
@@ -89,4 +89,16 @@ fn ci_05_producer() {
         ..Opts::default()
     });
     producer_turn(&app, "add a drum track with a four-on-the-floor kick", 20.0);
+}
+
+#[test]
+#[ignore = "bills a real Producer turn: scripts/acceptance.sh --billed"]
+fn billed_05_producer() {
+    let app = App::start(billed(0.12));
+    producer_turn(
+        &app,
+        "Add a drum track with a four-on-the-floor kick and launch it.",
+        180.0,
+    );
+    assert_real_model(&app);
 }

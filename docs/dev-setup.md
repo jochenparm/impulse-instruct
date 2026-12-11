@@ -161,6 +161,14 @@ after a failure the UI tree, the project and the last recording.
 ImageMagick's `montage` is installed. The suite refuses to run outside
 `scripts/with-xvfb.sh`, so its synthetic input never reaches a real desktop.
 
+The `ci_` and `local_` agent scenarios run on a stand-in script
+(`--mock-script`) and cost nothing. The `billed_` scenarios (steps 5, 6 and 9)
+run the Producer's configured model for every agent, each in its own app with
+a spending limit of $0.12, $0.23 and $0.15, $0.50 together; the report's Spend
+column shows what each spent. The app finds its key in the environment, or in
+the checkout's `.env`, which the suite links into each scenario's working
+folder without reading it.
+
 Live model tests require an API key and incur charges. Run them explicitly
 with `cargo test live_ -- --ignored --nocapture`.
 

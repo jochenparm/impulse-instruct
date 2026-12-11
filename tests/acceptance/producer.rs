@@ -1,9 +1,12 @@
 //! The Producer's panel and the project as the agent scenarios use them:
-//! asking and what the panel shows.
+//! asking, what the panel shows, and the billed tier's model.
+
+use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::app::App;
+use crate::app::{App, Opts};
+use crate::report;
 use crate::tree::Node;
 
 /// Ticks in a bar of 4/4 (960 a quarter).
@@ -105,4 +108,36 @@ pub fn choose_voice(app: &App) {
     app.until("the chosen voice", 5.0, |a| {
         a.tree().find("Voice: marin").map(|_| ())
     });
+}
+
+/// A real model for every agent, the configured Producer's, with a
+/// spending limit of `budget` dollars.  The billed scenarios run in a
+/// process each; their limits add up to $0.50.
+pub fn billed(budget: f64) -> Opts {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo.join("config.json")).expect("config.json"),
+    )
+    .expect("config.json is JSON");
+    let model = config["roles"]["producer"]
+        .as_str()
+        .expect("a Producer model");
+    Opts {
+        model: Some(model.into()),
+        budget,
+        ..Opts::default()
+    }
+}
+
+/// The panel names a real model for the Producer's last turn, not a
+/// stand-in.
+pub fn assert_real_model(app: &App) {
+    let line = app.until("the model's name", 10.0, |a| {
+        a.spend_line().filter(|l| l.contains(", $"))
+    });
+    let model = line.split(", $").next().unwrap_or_default();
+    assert!(
+        !["mock", "script"].contains(&model) && report::spent_usd(&line).is_some(),
+        "the Producer ran on {line:?}"
+    );
 }

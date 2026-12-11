@@ -4,7 +4,9 @@
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
-use crate::producer::{choose_voice, shows, tempo, until_sounded_and_quiet};
+use crate::producer::{
+    ask, assert_real_model, billed, choose_voice, shows, tempo, until_sounded_and_quiet,
+};
 use crate::sound;
 
 fn script() -> Value {
@@ -63,4 +65,40 @@ fn ci_09_voice() {
     assert!(peak > 0.01, "the answer is silent (peak {peak})");
     let hz = sound::pitch_hz(answer, sound::RATE).expect("a pitch in the answer");
     assert!((hz - 880.0).abs() < 8.8, "the answer sounds at {hz} Hz");
+}
+
+#[test]
+#[ignore = "bills two Producer turns, a spoken line or two and a transcription: scripts/acceptance.sh --billed"]
+fn billed_09_voice() {
+    let app = App::start(billed(0.15));
+    choose_voice(&app);
+
+    // The app's own speech makes the spoken request.
+    reset_meters(&app);
+    let recording = app.start_recording();
+    ask(
+        &app,
+        "Say this sentence aloud, word for word, and change nothing: Set the tempo to ninety seven.",
+    );
+    until_sounded_and_quiet(&app, "the Producer's sentence", 180.0);
+    let sentence = app.stop_recording(recording);
+    assert_eq!(
+        tempo(&app),
+        Some(120.0),
+        "the Producer was to change nothing yet"
+    );
+    assert_real_model(&app);
+    let spoken = sound::sounding(&sentence);
+    assert!(spoken.len() > sound::RATE as usize / 2, "hardly a sentence");
+
+    reset_meters(&app);
+    let recording = app.start_recording();
+    say(&app, spoken);
+    app.until("the spoken tempo", 180.0, |a| {
+        (tempo(a) == Some(97.0)).then_some(())
+    });
+    until_sounded_and_quiet(&app, "the Producer's answer", 180.0);
+    let answer = app.stop_recording(recording);
+    let peak = sound::peak(&answer);
+    assert!(peak > 0.01, "the answer is silent (peak {peak})");
 }

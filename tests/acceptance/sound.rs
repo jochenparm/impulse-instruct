@@ -150,6 +150,20 @@ pub fn loudest(samples: &[f32], len: usize) -> &[f32] {
     &samples[at..at + len]
 }
 
+/// The part of `samples` from the first to the last sample louder than a
+/// twentieth of the loudest: a recording without the silence around it.
+pub fn sounding(samples: &[f32]) -> &[f32] {
+    let floor = peak(samples) / 20.0;
+    let loud = |s: &f32| s.abs() > floor;
+    match (
+        samples.iter().position(loud),
+        samples.iter().rposition(loud),
+    ) {
+        (Some(first), Some(last)) => &samples[first..=last],
+        _ => &[],
+    }
+}
+
 /// The highest absolute sample.
 pub fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0, |m, s| m.max(s.abs()))
@@ -181,6 +195,13 @@ mod tests {
         let tone = loudest(&samples, 2400);
         assert_eq!(tone.as_ptr(), samples[1000..].as_ptr());
         assert_eq!(loudest(&samples[..10], 2400).len(), 10);
+    }
+
+    #[test]
+    fn what_sounds_is_cut_from_the_silence_around_it() {
+        let samples = [0.0, 0.001, 0.5, 0.0, -0.4, 0.002, 0.0];
+        assert_eq!(sounding(&samples), &[0.5, 0.0, -0.4]);
+        assert!(sounding(&[0.0; 4]).is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
-use crate::producer::{BAR, log_since, submit, view};
+use crate::producer::{BAR, billed, log_since, submit, view};
 
 /// What the scenario makes: the drum track, its clip, and the scenes the
 /// sections play.
@@ -140,4 +140,15 @@ fn ci_06_jam() {
         ..Opts::default()
     });
     jam(&app, 90.0);
+}
+
+#[test]
+#[ignore = "bills a jam of two sections: scripts/acceptance.sh --billed"]
+fn billed_06_jam() {
+    let app = App::start(billed(0.23));
+    jam(&app, 300.0);
+    // A jam names no model in the panel; what it spent shows it was real.
+    let line = app.spend_line().unwrap_or_default();
+    let spent = crate::report::spent_usd(&line).unwrap_or_default();
+    assert!(spent > 0.0, "nothing was billed: {line:?}");
 }
