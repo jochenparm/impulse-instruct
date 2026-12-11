@@ -78,6 +78,30 @@ fn frames_round_trip_with_blob() {
 }
 
 #[test]
+fn open_editor_frames_default_missing_restored_to_false() {
+    let request = |restored| Message::Request {
+        seq: 7,
+        body: Request::OpenEditor {
+            title: "Synth".into(),
+            restored,
+        },
+    };
+    let legacy = br#"{"kind":"request","seq":7,"body":{"req":"open_editor","title":"Synth"}}"#;
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    frame.extend_from_slice(legacy);
+    assert_eq!(read_frame(&mut frame.as_slice()).unwrap().0, request(false));
+
+    for restored in [false, true] {
+        let message = request(restored);
+        frame.clear();
+        write_frame(&mut frame, &message, &[]).unwrap();
+        assert_eq!(read_frame(&mut frame.as_slice()).unwrap().0, message);
+    }
+}
+
+#[test]
 fn oversized_frame_header_is_refused_before_allocating() {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&u32::MAX.to_le_bytes());
