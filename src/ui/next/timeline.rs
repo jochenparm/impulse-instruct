@@ -2,6 +2,8 @@
 mod controls;
 mod geometry;
 mod lanes;
+#[cfg(test)]
+mod tests;
 
 use super::{
     Selection, Workspace, kit,
@@ -93,6 +95,7 @@ impl Grid {
 
 #[derive(Clone, Copy)]
 struct Drag {
+    widget: egui::Id,
     track: TrackId,
     original: Placement,
     edit: Edit,
@@ -111,6 +114,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
     let tick = handle.clock().1.max(0.0);
     // The conductor prepares the next session just before its audible bar.
     let project = view.project_at(tick);
+    timeline.retain_drag(project, ui.ctx());
     let playhead = view.timeline_position(tick as u64);
     timeline.changes.retain(|reply| match reply.try_recv() {
         Ok(Ok(done)) => {
@@ -506,6 +510,18 @@ impl Timeline {
         {
             self.cursor = t / bar * bar;
         }
+    }
+
+    /// Only the original gesture may move this placement. Its release frame still
+    /// needs the drag origin to commit the edit.
+    fn retain_drag(&mut self, project: &Project, ctx: &egui::Context) {
+        self.drag = self.drag.filter(|d| {
+            ctx.interaction_snapshot(|i| {
+                i.dragged == Some(d.widget) || i.drag_stopped == Some(d.widget)
+            }) && project
+                .track(d.track)
+                .is_some_and(|track| track.timeline.contains(&d.original))
+        });
     }
 
     fn select(&mut self, track: TrackId, p: Placement, selection: &mut Selection) {

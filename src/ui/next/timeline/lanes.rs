@@ -90,24 +90,32 @@ impl Timeline {
             let id = format!("timeline.placement.{}.{}", track.id.0, p.start);
             let body = ui.interact(rect, ui.scope_id().with(&id), Sense::click_and_drag());
             named(&body, &id, &clip.name);
-            let mut handle_rect = rect;
-            handle_rect.min.x = rect.right() - SPACE_MD.min(rect.width() / 3.0);
-            let resize = ui
-                .interact(handle_rect, body.id.with("resize"), Sense::drag())
-                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            named(&resize, &format!("{id}.resize"), "Resize placement");
-            if body.clicked() || body.drag_started() || resize.drag_started() {
+            let end = axis.x(f64::from(p.end()));
+            let visible = rect.intersect(ui.clip_rect());
+            let resize = resize_grip(visible, end).map(|grip| {
+                let resize = ui
+                    .interact(grip, body.id.with("resize"), Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                named(&resize, &format!("{id}.resize"), "Resize placement");
+                resize
+            });
+            let gesture = resize
+                .as_ref()
+                .filter(|r| r.dragged() || r.drag_stopped())
+                .unwrap_or(&body);
+            if body.clicked() || gesture.drag_started() {
                 self.select(track.id, p, selection);
                 open_detail = true;
             }
-            if body.drag_started() || resize.drag_started() {
+            if gesture.drag_started() {
                 self.drag = ui.input(|i| i.pointer.press_origin()).map(|pos| Drag {
+                    widget: gesture.id,
                     track: track.id,
                     original: p,
-                    edit: if resize.drag_started() {
-                        Edit::Resize
-                    } else {
+                    edit: if gesture.id == body.id {
                         Edit::Move
+                    } else {
+                        Edit::Resize
                     },
                     origin: pos.x,
                 });
@@ -137,7 +145,10 @@ impl Timeline {
                     clip,
                     TRACKS[usize::from(track.color)].1,
                 );
-                if self.selected == Some((track.id, p)) || body.has_focus() || resize.has_focus() {
+                if self.selected == Some((track.id, p))
+                    || body.has_focus()
+                    || resize.as_ref().is_some_and(Response::has_focus)
+                {
                     painter.rect_stroke(
                         r,
                         RADIUS_SMALL,
@@ -154,7 +165,7 @@ impl Timeline {
                     );
                 }
             }
-            if body.drag_stopped() || resize.drag_stopped() {
+            if gesture.drag_stopped() {
                 self.drag = None;
                 if let Some(moved) = candidate.filter(|m| *m != p) {
                     if view
@@ -175,6 +186,15 @@ impl Timeline {
         }
         open_detail
     }
+}
+
+fn resize_grip(visible: Rect, end: f32) -> Option<Rect> {
+    if !visible.is_positive() || !visible.x_range().contains(end) {
+        return None;
+    }
+    let mut grip = visible;
+    grip.min.x = end - SPACE_MD.min(visible.width() / 3.0);
+    Some(grip)
 }
 
 pub(super) fn preview(
@@ -274,5 +294,26 @@ fn clip_block(
             );
         }
         origin += loop_ticks;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_visible_placement_end_has_a_resize_grip() {
+        let viewport = Rect::from_min_max(pos2(40.0, 0.0), pos2(140.0, 30.0));
+        let axis = Axis {
+            first: 100.0,
+            span: 200.0,
+            rect: viewport,
+        };
+        // Both long blocks cover the entire viewport. Only one ends at its edge.
+        for (end, visible_end) in [(240.0, true), (300.0, true), (310.0, false)] {
+            let block = interval(axis, viewport, 0.0, end).unwrap();
+            let grip = resize_grip(block, axis.x(end));
+            assert_eq!(grip.map(|r| r.right()), visible_end.then(|| axis.x(end)));
+        }
     }
 }
