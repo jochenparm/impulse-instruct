@@ -144,8 +144,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--frames" => {
                 let v = value("--frames")?;
                 let frames: u32 = v.parse().map_err(|_| format!("bad frame count {v}"))?;
-                if !(16..=2048).contains(&frames) {
-                    return Err(format!("--frames {frames} is outside 16..=2048"));
+                if !device::FRAMES.contains(&frames) {
+                    let (min, max) = (device::FRAMES.start(), device::FRAMES.end());
+                    return Err(format!("--frames {frames} is outside {min}..={max}"));
                 }
                 parsed.frames = Some(frames);
             }
