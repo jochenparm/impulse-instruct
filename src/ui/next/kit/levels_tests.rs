@@ -5,6 +5,39 @@ use egui::{
 };
 
 #[test]
+fn channel_colours_follow_the_signal_in_dbfs() {
+    let ctx = Context::default();
+    font::install(&ctx);
+    for (db, hot, clipped) in [
+        (-12.0, false, false),
+        (-1.0, true, false),
+        (0.0, true, false),
+        (1.0, true, true),
+    ] {
+        let level = crate::audio::db_to_lin(db);
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            channel_level(
+                ui,
+                "strip",
+                "Master",
+                &mut 0.5,
+                tokens::TEXT,
+                Some(([level; 2], [0.0; 2])),
+            );
+        });
+        output.textures_delta.clear();
+        let lit = |color| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == color))
+        };
+        assert_eq!(lit(tokens::METER_CLIP), clipped, "clip band at {db} dBFS");
+        assert_eq!(lit(tokens::METER_HOT), hot, "warning band at {db} dBFS");
+    }
+}
+
+#[test]
 fn gain_scale_and_the_real_slider_cover_silence_unity_and_headroom() {
     for db in [-48.0, -24.0, -12.0, 0.0] {
         let gain = crate::audio::db_to_lin(db);
