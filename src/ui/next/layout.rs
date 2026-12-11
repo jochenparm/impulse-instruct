@@ -74,6 +74,19 @@ pub(super) fn show(
                 (View::Stage, "Stage", "view.stage"),
                 (View::Studio, "Studio", "view.studio"),
             ] {
+                // Each named pill draws in its own scope. Wrap in the parent row
+                // before entering that scope so the text and hit target stay whole.
+                let text = egui::WidgetText::from(label).into_galley(
+                    ui,
+                    None,
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                );
+                if text.size().x + 2.0 * ui.spacing().button_padding.x
+                    > ui.available_size_before_wrap().x
+                {
+                    ui.end_row();
+                }
                 if kit::pill(ui, id, label, active == view).clicked() {
                     state.view = view;
                 }
