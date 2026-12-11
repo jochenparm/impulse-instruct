@@ -73,6 +73,7 @@ impl Mcp<'_> {
 fn ci_13_outside_control() {
     let app = App::start(Opts {
         osc: true,
+        ui: "next",
         ..Opts::default()
     });
     assert_eq!(app.get("/api/status").1["name"], "Kapellmeister");
@@ -187,6 +188,11 @@ fn ci_13_outside_control() {
         let bpm = app.get("/api/project").1["project"]["tempo"]["bpm"].as_f64()?;
         let log = app.get(&format!("/api/log?since={rev}")).1;
         (bpm == 137.0 && log.as_array()?.iter().any(|e| e["author"]["kind"] == "osc")).then_some(())
+    });
+    app.until("the window shows the OSC tempo", 5.0, |app| {
+        let tree = app.tree();
+        let value = tree.by_id("transport.tempo")?.value.as_deref()?;
+        (value.strip_suffix(" BPM")?.parse::<f64>().ok()? == 137.0).then_some(())
     });
     app.shot("outside-control");
     assert_eq!(

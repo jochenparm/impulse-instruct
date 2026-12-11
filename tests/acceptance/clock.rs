@@ -34,17 +34,16 @@ fn set_clock(app: &App, input: Option<&str>, output: Option<&str>) {
 
 // Read the transport's bar.beat.tick as shown on the real window.
 fn tick(tree: &Tree) -> Option<u64> {
-    tree.nodes.iter().filter_map(|n| n.name()).find_map(|s| {
-        let (bar, rest) = s.split_once('.')?;
-        let (beat, ticks) = rest.split_once('.')?;
-        let bar = bar.parse::<u64>().ok()?.checked_sub(1)?;
-        let beat = beat.parse::<u64>().ok()?.checked_sub(1)?;
-        if ticks.len() != 3 {
-            return None;
-        }
-        let ticks = ticks.parse::<u64>().ok()?;
-        (beat < 4 && ticks < BEAT).then(|| bar * BAR + beat * BEAT + ticks)
-    })
+    let position = tree.by_id("transport.position")?.name()?;
+    let (bar, rest) = position.split_once('.')?;
+    let (beat, ticks) = rest.split_once('.')?;
+    let bar = bar.parse::<u64>().ok()?.checked_sub(1)?;
+    let beat = beat.parse::<u64>().ok()?.checked_sub(1)?;
+    if ticks.len() != 3 {
+        return None;
+    }
+    let ticks = ticks.parse::<u64>().ok()?;
+    (beat < 4 && ticks < BEAT).then(|| bar * BAR + beat * BEAT + ticks)
 }
 
 fn playing(app: &App, expected: bool) {
@@ -55,24 +54,21 @@ fn playing(app: &App, expected: bool) {
     };
     app.until(state, 5.0, |app| {
         (app.get("/api/project").1["performance"]["playing"] == expected
-            && app.tree().find("PLAY")?.toggled == Some(expected))
+            && app.tree().by_id("transport.play")?.toggled == Some(expected))
         .then_some(())
     });
 }
 
 fn midi_tempo(app: &App) {
     app.until("97 BPM from MIDI", 5.0, |app| {
-        let bpm = app
-            .tree()
-            .nodes
-            .iter()
-            .filter_map(|n| n.name())
-            .find_map(|name| {
-                name.strip_prefix("MIDI ")?
-                    .strip_suffix(" BPM")?
-                    .parse::<f64>()
-                    .ok()
-            })?;
+        let tree = app.tree();
+        let bpm = tree
+            .by_id("transport.tempo.source")?
+            .name()?
+            .strip_prefix("MIDI ")?
+            .strip_suffix(" BPM")?
+            .parse::<f64>()
+            .ok()?;
         // Allow the follower's 5% phase correction plus pulse timing and display rounding.
         ((bpm - 97.0).abs() <= 6.0).then_some(())
     });
@@ -81,8 +77,12 @@ fn midi_tempo(app: &App) {
 #[test]
 #[ignore = "requires two real windows, private sound servers and an ALSA sequencer"]
 fn ci_14_clock_sync() {
-    let leader = App::start(Opts::default());
-    let follower = leader.peer(Opts::default());
+    let options = || Opts {
+        ui: "next",
+        ..Opts::default()
+    };
+    let leader = App::start(options());
+    let follower = leader.peer(options());
     let client = |a: &App| {
         a.get("/api/midi/routes").1["client"]
             .as_i64()
@@ -102,9 +102,11 @@ fn ci_14_clock_sync() {
         &follower,
         json!({"cmd":"set_tempo_change","tick":240,"bpm":190}),
     );
-    follower.click(&follower.find("PLAY"));
-    follower.find("Song 190.0 BPM");
-    follower.click(&follower.find("STOP"));
+    follower.click(&follower.by_id("transport.play"));
+    follower.until("190 BPM from the song", 5.0, |app| {
+        (app.tree().by_id("transport.tempo.source")?.name() == Some("Song 190.0 BPM")).then_some(())
+    });
+    follower.click(&follower.by_id("transport.stop"));
     playing(&follower, false);
 
     set_clock(&follower, Some(&from), None);
@@ -118,16 +120,16 @@ fn ci_14_clock_sync() {
     });
     set_clock(&leader, None, Some(&to));
     leader.focus();
-    leader.click(&leader.find("PLAY"));
+    leader.click(&leader.by_id("transport.play"));
     playing(&follower, true);
     midi_tempo(&follower);
-    leader.click(&leader.find("STOP"));
+    leader.click(&leader.by_id("transport.stop"));
     playing(&follower, false);
 
     // Reconnect the sender to a stopped follower at a later bar. Starting at zero
     // would let both clocks look in sync even if Song Position/Continue were lost.
     set_clock(&leader, None, None);
-    leader.click(&leader.find("PLAY"));
+    leader.click(&leader.by_id("transport.play"));
     leader.until("leader past the first bar", 8.0, |app| {
         (tick(&app.tree())? >= BAR).then_some(())
     });
@@ -168,6 +170,6 @@ fn ci_14_clock_sync() {
         );
     }
     follower.shot("following-midi-clock");
-    leader.click(&leader.find("STOP"));
+    leader.click(&leader.by_id("transport.stop"));
     playing(&follower, false);
 }
