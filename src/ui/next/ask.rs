@@ -333,6 +333,7 @@ impl Line {
                 return None;
             }
             Ok(Ask::Action(action)) => Some(action),
+            // Only the newest submission's outcome is shown, never one it replaced.
             Ok(Ask::Command(cmd)) => {
                 self.sent = Some(space.handle.submit(Transaction {
                     author: Author::User,
@@ -340,9 +341,12 @@ impl Line {
                     at: At::Now,
                     cmds: vec![cmd],
                 }));
+                self.asked = None;
+                self.answer = None;
                 None
             }
             Ok(Ask::Producer(text)) => {
+                self.sent = None;
                 self.asked = Some(space.agent.ask(&text));
                 self.answer = None;
                 None
@@ -482,6 +486,116 @@ mod tests {
         );
         assert_eq!(outcome(&(false, vec![reply])), "Darker it is.");
         assert_eq!(outcome(&(true, vec![])), "The Producer said nothing");
+    }
+
+    /// A line on a real conductor and a Producer without replies. Each
+    /// submission runs through the line, then a held channel takes the place
+    /// of what it would hear, so the test decides when its completion arrives.
+    struct Held {
+        line: Line,
+        space: Workspace,
+        ctx: egui::Context,
+        _clock: crate::conductor::ClockPorts,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            use crate::{agent, api::EngineApi, command::Session, conductor};
+            let (handle, clock, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+            let engine = EngineApi::default();
+            let data = std::env::temp_dir().join(format!("km-ask-line-{}", std::process::id()));
+            let agent = agent::spawn_with(
+                handle.clone(),
+                engine.registry.clone(),
+                agent::scripted_models(vec![], vec![]),
+                agent::outside::Outside::new(None, data).without_provider(),
+            );
+            let space = Workspace {
+                handle,
+                engine,
+                agent,
+                selection: Selection::None,
+                gallery: Default::default(),
+                studio: Default::default(),
+                timeline: Default::default(),
+                browser: Default::default(),
+                editors: Default::default(),
+                devices: Default::default(),
+            };
+            Self {
+                line: Line::default(),
+                space,
+                ctx: egui::Context::default(),
+                _clock: clock,
+            }
+        }
+
+        fn command(&mut self, text: &str) -> crossbeam_channel::Sender<Result<Done, Refusal>> {
+            self.line.text = text.into();
+            self.line.run(parse(text, Selection::None), &self.space);
+            let (release, held) = crossbeam_channel::bounded(1);
+            self.line.sent = Some(held);
+            release
+        }
+
+        fn request(&mut self, text: &str) -> crossbeam_channel::Sender<Answer> {
+            self.line.text = text.into();
+            self.line.run(Ok(Ask::Producer(text.into())), &self.space);
+            let (release, held) = crossbeam_channel::bounded(1);
+            self.line.asked = Some(held);
+            release
+        }
+
+        /// What the line shows in a frame: its error or its status.
+        fn shown(&mut self) -> Option<String> {
+            let Self {
+                line, space, ctx, ..
+            } = self;
+            ctx.enable_accesskit();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                line.show(ui, space);
+            });
+            out.textures_delta.clear();
+            let tree = probe::snapshot(0, 1.0, &out.platform_output.accesskit_update.unwrap());
+            let mut shown = tree
+                .nodes
+                .into_iter()
+                .filter(|n| matches!(n.id.as_deref(), Some("ask.error" | "ask.status")));
+            let text = shown.next().and_then(|n| n.label);
+            assert!(shown.next().is_none(), "an error and a status at once");
+            text
+        }
+    }
+
+    fn said(text: &str) -> Answer {
+        let line = crate::agent::Line {
+            who: Who::Producer,
+            text: text.into(),
+        };
+        (true, vec![line])
+    }
+
+    #[test]
+    fn a_late_refusal_never_covers_a_later_request() {
+        let mut held = Held::new();
+        let refusal = held.command("/remove_track track=999");
+        let answer = held.request("make it darker");
+        let _ = refusal.send(Err(Refusal::NoTrack(crate::model::TrackId(999))));
+        assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+        answer.send(said("Darker it is.")).unwrap();
+        assert_eq!(held.shown().as_deref(), Some("Darker it is."));
+    }
+
+    #[test]
+    fn a_late_answer_never_covers_a_later_command() {
+        let mut held = Held::new();
+        let answer = held.request("make it darker");
+        let refusal = held.command("/remove_track track=999");
+        let _ = answer.send(said("Darker it is."));
+        assert_eq!(held.shown(), None);
+        let why = Refusal::NoTrack(crate::model::TrackId(999));
+        refusal.send(Err(why.clone())).unwrap();
+        assert_eq!(held.shown(), Some(why.to_string()));
     }
 
     #[test]
