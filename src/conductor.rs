@@ -807,11 +807,6 @@ pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
     ((tick / bar).floor() + 1.0) as u64 * u64::from(bar_ticks)
 }
 
-/// Seconds from `tick` to `target` at `bpm`.
-fn seconds_between(tick: f64, target: u64, bpm: f64) -> f64 {
-    (target as f64 - tick) / (bpm * f64::from(PPQ) / 60.0)
-}
-
 impl Conductor {
     fn run(&mut self) {
         loop {
@@ -1085,8 +1080,11 @@ impl Conductor {
         }
         let tempo = self.session.project.tempo;
         let bar = next_bar(tick, tempo.bar_ticks());
-        let ahead =
-            Duration::from_secs_f64(seconds_between(tick, bar, self.effective_bpm()).max(0.0));
+        // At the tempo heard now: a song's own change or an outside clock.
+        let rate = (self.shared.clock.anchor().map(|a| a.rate))
+            .filter(|&rate| rate > 0.0)
+            .unwrap_or(self.effective_bpm() * f64::from(PPQ) / 60.0);
+        let ahead = Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
         if !(MIN_LEAD..=LEAD).contains(&ahead) {
             self.pending = pending;
             return;

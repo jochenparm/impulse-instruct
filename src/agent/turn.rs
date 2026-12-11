@@ -18,13 +18,22 @@ use crate::llm::chat::{ChatBackend, Item, Request, Stop, ToolDef};
 /// How long before its bar line a turn stops, so that what it staged
 /// reaches the conductor in time for that bar.
 pub const MARGIN: Duration = Duration::from_millis(250);
+/// A round is not started with less than this (and [`MARGIN`]) before the
+/// bar line: a reply takes seconds, and one that comes after the line is
+/// paid for and thrown away.
+pub const LEAD: Duration = Duration::from_secs(5);
 
-/// Whether the line of `bar` is less than [`MARGIN`] after `now` (or has
-/// passed) by the clock that runs. Never while the transport is stopped.
-pub fn near_bar(anchor: Option<Anchor>, now: Instant, bar: u32, bar_ticks: u32) -> bool {
-    anchor
-        .filter(|a| a.rate > 0.0)
-        .is_some_and(|a| a.tick_at(now + MARGIN) >= f64::from(bar) * f64::from(bar_ticks))
+/// How long until the line of `bar` after `now` by the clock that runs:
+/// zero once it has passed, none while the transport is stopped.
+pub fn until_bar(
+    anchor: Option<Anchor>,
+    now: Instant,
+    bar: u32,
+    bar_ticks: u32,
+) -> Option<Duration> {
+    let a = anchor.filter(|a| a.rate > 0.0)?;
+    let ticks = f64::from(bar) * f64::from(bar_ticks) - a.tick_at(now);
+    Some(Duration::from_secs_f64((ticks / a.rate).max(0.0)))
 }
 
 /// How far one turn may go.
@@ -67,6 +76,9 @@ pub enum TurnEnd {
     /// The bar line it worked towards came near; what it staged until then
     /// stands, and a reply that arrived later was not acted on.
     Late,
+    /// The bar line passed while the model answered: what it staged would
+    /// land after it, so none of it stands.
+    Missed,
     /// The output limit cut an answer off.
     CutOff,
     /// The model declined.
@@ -91,8 +103,8 @@ pub struct Turn {
 }
 
 /// Run one turn on `stage`, the agent's private copy of the session,
-/// starting from `message`. `late` says when the bar line the turn works
-/// towards has come too near for another round.
+/// starting from `message`. `left` is the time until the bar line the turn
+/// works towards, if it has one.
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn(
     backend: &mut dyn ChatBackend,
@@ -103,7 +115,7 @@ pub fn run_turn(
     message: String,
     limits: Limits,
     cancel: &AtomicBool,
-    late: &dyn Fn() -> bool,
+    left: &dyn Fn() -> Option<Duration>,
 ) -> Turn {
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
@@ -111,7 +123,7 @@ pub fn run_turn(
         if cancel.load(Ordering::Relaxed) {
             break TurnEnd::Cancelled;
         }
-        if late() {
+        if left().is_some_and(|t| t < MARGIN + LEAD) {
             break TurnEnd::Late;
         }
         if rounds == limits.rounds {
@@ -128,9 +140,12 @@ pub fn run_turn(
             Ok(reply) => reply,
             Err(err) => break TurnEnd::Failed(err),
         };
-        // What it staged would now land after its bar line.
-        if late() {
-            break TurnEnd::Late;
+        // This reply comes too late to act on; what was staged before it
+        // still lands in time, unless the line has already passed.
+        match left() {
+            Some(t) if t.is_zero() => break TurnEnd::Missed,
+            Some(t) if t < MARGIN => break TurnEnd::Late,
+            _ => {}
         }
         if !reply.text.trim().is_empty() {
             if !text.is_empty() {

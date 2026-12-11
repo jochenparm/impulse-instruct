@@ -101,10 +101,8 @@ fn listen(stage: &Stage, world: &World<'_>, args: &Map<String, Value>) -> Result
         (None, None) => (ListenPoint::Master, "The master".to_string()),
     };
     let seconds = args.get("seconds").and_then(Value::as_f64).unwrap_or(4.0);
-    let heard = (world.listen)(at, seconds.clamp(1.0, 8.0) as f32)?;
-    let tempo = &project.tempo;
-    let bar_seconds = 60.0 / tempo.bpm * f64::from(tempo.num) * 4.0 / f64::from(tempo.den);
-    Ok(super::listen::report(&name, &heard, bar_seconds as f32))
+    let (heard, bar_seconds) = (world.listen)(at, seconds.clamp(1.0, 8.0) as f32)?;
+    Ok(super::listen::report(&name, &heard, bar_seconds))
 }
 
 /// A player's one-call tool for its part of the next section.
@@ -381,8 +379,9 @@ pub struct World<'a> {
     pub params: &'a dyn Fn(TrackId, &str) -> Option<Arc<Parameters>>,
     /// The players in the band right now, by name.
     pub players: &'a [String],
-    /// The last seconds that sounded at a point of the mix.
-    pub listen: &'a dyn Fn(ListenPoint, f32) -> Result<Listened, String>,
+    /// The last seconds that sounded at a point of the mix, and how long a
+    /// bar lasted at the tempo they played.
+    pub listen: &'a dyn Fn(ListenPoint, f32) -> Result<(Listened, f32), String>,
     /// The parameters of an insert, if its plugin runs.
     pub insert_params: &'a dyn Fn(InsertId) -> Option<Arc<Parameters>>,
     /// The sound library, by id.
