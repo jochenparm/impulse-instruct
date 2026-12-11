@@ -278,7 +278,16 @@ impl Handle {
             project: content.project.clone(),
             perf: content.perf.clone(),
         };
-        let new_rev = self
+        let previous_name = self
+            .0
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .name
+            .clone();
+        // The destination is locked and the outgoing write is durable before the selection moves.
+        self.0.directory.remember(&next.name)?;
+        let result = self
             .0
             .conductor
             .open_folder(
@@ -290,9 +299,22 @@ impl Handle {
                 next.journal.sender(),
             )
             .recv()
-            .map_err(|e| e.to_string())??;
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(str::to_owned));
+        let new_rev = match result {
+            Ok(rev) => rev,
+            Err(error) => {
+                if previous_name != next.name {
+                    self.0.directory.remember(&previous_name).map_err(|why| {
+                        format!(
+                            "{error}. Could not restore the selection of {previous_name}: {why}"
+                        )
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
-        self.0.directory.remember(&next.name)?;
         Ok(new_rev)
     }
 }

@@ -737,9 +737,17 @@ fn project_wakeup_observes_the_external_open_after_publication() {
         .unwrap()
         .unwrap()
         .rev;
+    let (journal, _events) = crossbeam_channel::unbounded();
     let open = |expected| {
         handle
-            .open_at_revision(expected, another_session(), Vec::new(), Author::Api, "Open")
+            .open_folder(
+                expected,
+                another_session(),
+                Vec::new(),
+                Author::Api,
+                "Open",
+                journal.clone(),
+            )
             .recv_timeout(WAIT)
             .unwrap()
     };
@@ -747,7 +755,7 @@ fn project_wakeup_observes_the_external_open_after_publication() {
     assert!(wakes.is_empty());
 
     let new_epoch = open(rev).unwrap();
-    // open_at_revision replies after the callback returns.
+    // The guarded Open replies after the callback returns.
     assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [new_epoch]);
 }
 
@@ -865,9 +873,17 @@ fn opening_waits_until_the_last_take_is_written() {
     use std::sync::atomic::Ordering;
     let (handle, _ports) = started();
     let rev = handle.view().session.project.rev;
+    let (journal, _events) = crossbeam_channel::unbounded();
     let open = || {
         let session = another_session();
-        let opened = handle.open_at_revision(rev, session, Vec::new(), Author::User, "Open");
+        let opened = handle.open_folder(
+            rev,
+            session,
+            Vec::new(),
+            Author::User,
+            "Open",
+            journal.clone(),
+        );
         opened.recv_timeout(WAIT).unwrap()
     };
     let pending = &handle.shared().take_pending;

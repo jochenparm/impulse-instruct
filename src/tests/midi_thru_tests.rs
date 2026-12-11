@@ -446,7 +446,15 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         at: At::Now,
         cmds: vec![Command::Stop],
     });
-    let open = handle.open_at_revision(rev, Session::default(), Vec::new(), Author::Api, "Open");
+    let (journal, _events) = crossbeam_channel::unbounded();
+    let open = handle.open_folder(
+        rev,
+        Session::default(),
+        Vec::new(),
+        Author::Api,
+        "Open",
+        journal,
+    );
     let refused = open.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(refused, Err(crate::conductor::TAKE_PENDING));
 

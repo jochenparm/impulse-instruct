@@ -13,7 +13,7 @@ mod transaction;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -144,23 +144,23 @@ impl Handle {
         if self.active().name == name {
             return Ok(self.0.conductor.view().session.project.rev);
         }
-        let next = self.0.directory.open(name)?;
-        self.switch(next, author)
+        self.switch(author, || self.0.directory.open(name))
     }
 
     pub fn new_project(&self, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
-        let next = self
-            .0
-            .directory
-            .create("Untitled", Content::default(), "New project")?;
-        self.switch(next, author)
+        self.switch(author, || {
+            self.0
+                .directory
+                .create("Untitled", Content::default(), "New project")
+        })
     }
 
     /// Duplicate the current folder and its history, then open the copy.
     pub fn duplicate(&self, name: &str, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
         valid_name(name)?;
+        self.wait_for_take()?;
         let current = self.active();
         let rev = self.persist(&current.journal, None)?;
         let next = self.0.directory.duplicate(&current, name)?;
@@ -197,11 +197,11 @@ impl Handle {
             .and_then(|n| n.to_str())
             .filter(|n| valid_name(n).is_ok())
             .unwrap_or("Imported");
-        let next = self
-            .0
-            .directory
-            .create(name, content, &format!("Import {name}"))?;
-        self.switch(next, Author::User)
+        self.switch(Author::User, || {
+            self.0
+                .directory
+                .create(name, content, &format!("Import {name}"))
+        })
     }
 
     pub fn close(&self, timeout: Duration) -> Result<(), String> {
@@ -235,7 +235,36 @@ impl Handle {
         })
     }
 
-    fn switch(&self, next: OpenFolder, author: Author) -> Result<u64, String> {
+    fn wait_for_take(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let view = self.0.conductor.view();
+            if view.session.perf.playing && view.session.perf.record.is_some() {
+                return Err(RECORDING.into());
+            }
+            if !self
+                .0
+                .conductor
+                .shared()
+                .take_pending
+                .load(Ordering::Acquire)
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(TAKE_PENDING.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn switch(
+        &self,
+        author: Author,
+        prepare: impl FnOnce() -> Result<OpenFolder, String>,
+    ) -> Result<u64, String> {
+        self.wait_for_take()?;
+        let next = prepare()?;
         let rev = self.persist(&self.active().journal, None)?;
         self.install(&next, author, Some(rev))
     }
