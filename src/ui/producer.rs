@@ -36,6 +36,8 @@ pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
     pub(super) error: String,
+    /// Whether the last clip handed over became a request, else why not.
+    pub(super) heard: Option<Receiver<Result<(), String>>>,
 }
 
 /// The window's hiring form. It needs no model: the band lives in the project.
@@ -224,7 +226,7 @@ impl Talk {
                 self.take = Some(take);
             }
             // Released: close it and hand over what was said.
-            (false, Some(take)) => agent.hear(take.stop()),
+            (false, Some(take)) => self.heard = Some(agent.hear(take.stop())),
             _ => {}
         }
         self.held = held;

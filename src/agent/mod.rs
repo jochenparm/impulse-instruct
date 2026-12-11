@@ -178,7 +178,7 @@ enum Input {
         action: jam::Adjustment,
     },
     Voice(Option<String>),
-    Heard(Recording),
+    Heard(Recording, Sender<Result<(), String>>),
 }
 
 /// How everyone else reaches the agents.
@@ -244,9 +244,13 @@ impl Handle {
     }
 
     /// What the user said while holding the talk key: it is transcribed and
-    /// becomes a prompt.
-    pub fn hear(&self, clip: Recording) {
-        let _ = self.inputs.send(Input::Heard(clip));
+    /// becomes a prompt. The receiver hears how that went: done once the
+    /// prompt is queued, else why not, as the note in the Producer's lines.
+    /// Nothing arrives for a clip too short to be meant.
+    pub fn hear(&self, clip: Recording) -> Receiver<Result<(), String>> {
+        let (heard, outcome) = crossbeam_channel::bounded(1);
+        let _ = self.inputs.send(Input::Heard(clip, heard));
+        outcome
     }
 
     pub fn status<R>(&self, read: impl FnOnce(&Status) -> R) -> R {
@@ -866,8 +870,9 @@ enum Finished {
     PresetsUnavailable(String, Option<Line>),
     /// Work beside the turns that only has something to say.
     Note(Vec<Line>),
-    /// What the user said, in words, while the project of the epoch was open.
-    Heard(u64, Result<String, String>),
+    /// What the user said, in words, while the project of the epoch was
+    /// open, and where to say whether it became a request.
+    Heard(u64, Result<String, String>, Sender<Result<(), String>>),
     Sound(TrackId, Line),
 }
 
@@ -997,7 +1002,7 @@ impl Leader {
                         }
                     }
                     Ok(Input::Voice(voice)) => self.voice = voice,
-                    Ok(Input::Heard(clip)) => self.heard(clip),
+                    Ok(Input::Heard(clip, heard)) => self.heard(clip, heard),
                     Err(_) => return,
                 },
                 recv(finished) -> turn => if let Ok(turn) = turn {
@@ -1219,14 +1224,14 @@ impl Leader {
 
     /// What the user said while holding the talk key is made into words on
     /// a thread of its own.
-    fn heard(&mut self, clip: Recording) {
+    fn heard(&mut self, clip: Recording, heard: Sender<Result<(), String>>) {
         let seconds = clip.samples.len() as f32 / clip.sample_rate.max(1) as f32;
         if seconds < voice::SHORTEST_CLIP {
             return;
         }
         let (hear, epoch) = (self.outside.hear.clone(), self.epoch);
         self.update(|s| s.hearing = true);
-        self.start(move || Finished::Heard(epoch, hear(&clip)));
+        self.start(move || Finished::Heard(epoch, hear(&clip), heard));
     }
 
     /// What the user changed since `agent` began its last jam turn, for the
@@ -1768,16 +1773,23 @@ impl Leader {
                 }
             }
             Finished::Note(lines) => self.say(lines),
-            Finished::Heard(epoch, words) => {
+            Finished::Heard(epoch, words, heard) => {
                 self.update(|s| s.hearing = false);
-                match words {
-                    Ok(_) if epoch != self.epoch => self.say(vec![note(
-                        "What you said was for the project before; say it again.",
-                    )]),
-                    Ok(words) if words.is_empty() => self.say(vec![note("Heard no words.")]),
-                    Ok(words) => self.prompts.push_back((words + voice::SPOKEN, None)),
-                    Err(why) => self.say(vec![note(format!("Could not hear you: {why}."))]),
+                let outcome = match words {
+                    Ok(_) if epoch != self.epoch => {
+                        Err("What you said was for the project before; say it again.".into())
+                    }
+                    Ok(words) if words.is_empty() => Err("Heard no words.".into()),
+                    Ok(words) => {
+                        self.prompts.push_back((words + voice::SPOKEN, None));
+                        Ok(())
+                    }
+                    Err(why) => Err(format!("Could not hear you: {why}.")),
+                };
+                if let Err(why) = &outcome {
+                    self.say(vec![note(why.as_str())]);
                 }
+                let _ = heard.send(outcome);
             }
             Finished::Sound(track, line) => {
                 self.say(vec![line]);
