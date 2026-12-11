@@ -219,6 +219,27 @@ pub fn avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
     })
 }
 
+/// A compact status light for routing rows with their own text labels.
+pub fn activity_light(ui: &mut Ui, id: &str, active: bool) -> Response {
+    let name = if active { "Active" } else { "Inactive" };
+    named(ui, id, name, |ui| {
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(tokens::SPACE_SM), Sense::hover());
+        let radius = (rect.width() - tokens::HAIRLINE) * 0.5;
+        if active {
+            ui.painter()
+                .circle_filled(rect.center(), radius, tokens::METER_SAFE);
+        } else {
+            ui.painter().circle_stroke(
+                rect.center(),
+                radius,
+                Stroke::new(tokens::HAIRLINE, tokens::TEXT_MUTED),
+            );
+        }
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, r.enabled(), name));
+        r
+    })
+}
+
 pub fn status_pill(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
     named(ui, id, name, |ui| {
         let text = ui.painter().layout_no_wrap(

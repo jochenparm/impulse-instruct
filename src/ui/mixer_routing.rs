@@ -64,36 +64,42 @@ impl Seen<'_> {
             MidiPanel::Studio => kit::slider(ui, slider, tokens::TEXT),
         }
     }
+}
 
-    fn pan_slider(&self, ui: &mut Ui, pan: &mut f32) -> Response {
-        match self.style {
-            MidiPanel::Classic => widgets::pan_slider(ui, pan, 104.0),
-            MidiPanel::Studio => {
-                ui.horizontal(|ui| {
-                    ui.label("Pan");
-                    ui.weak("L");
-                    let slider = Slider::new(pan, -1.0..=1.0).show_value(false);
-                    let mut rail = kit::slider(ui, slider, tokens::TEXT)
-                        .accessible_name("Pan")
-                        .on_hover_text("Double-click to center");
-                    ui.weak("R");
-                    // egui's slider senses drags. A double click on its rail recenters the bus.
-                    if *pan != 0.0
-                        && rail.hovered()
-                        && ui.input(|i| {
-                            i.pointer
-                                .button_double_clicked(egui::PointerButton::Primary)
-                        })
-                    {
-                        *pan = 0.0;
-                        rail.mark_changed();
-                    }
-                    rail
-                })
-                .inner
-            }
-        }
+fn bus_pan(ui: &mut Ui, style: MidiPanel, pan: &mut f32) -> Response {
+    if matches!(style, MidiPanel::Classic) {
+        return widgets::pan_slider(ui, pan, 104.0);
     }
+    ui.horizontal(|ui| {
+        ui.label("Pan");
+        ui.weak("L");
+        let slider = Slider::new(pan, -1.0..=1.0).show_value(false);
+        let mut rail = kit::slider(ui, slider, tokens::TEXT)
+            .accessible_name("Pan")
+            .on_hover_text("Double-click to center");
+        ui.weak("R");
+        // A move after a release can leave another rail hovered in the same frame.
+        if *pan != 0.0
+            && rail.hovered()
+            && ui.input(|input| {
+                use egui::{Event, PointerButton::Primary};
+                input.pointer.button_double_clicked(Primary)
+                    && input.raw.events.iter().all(|event| match event {
+                        Event::PointerButton {
+                            pos,
+                            button: Primary,
+                            ..
+                        } => rail.interact_rect.contains(*pos),
+                        _ => true,
+                    })
+            })
+        {
+            *pan = 0.0;
+            rail.mark_changed();
+        }
+        rail
+    })
+    .inner
 }
 
 #[derive(Default)]
@@ -297,7 +303,11 @@ impl MixerRouting {
         let id = insert.id;
         let control = |r, suffix| identified(r, &format!("mixer.insert.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
-            seen.style.activity_light(ui, running && !insert.bypass);
+            seen.style.activity_light(
+                ui,
+                &format!("mixer.insert.{}.activity", id.0),
+                running && !insert.bypass,
+            );
             if control(ui.selectable_label(open, name), "expand").clicked() {
                 self.open = (!open).then_some(id);
             }
@@ -521,7 +531,7 @@ impl MixerRouting {
         {
             self.drag = Some(Drag::BusGain { bus: id, gain });
         }
-        if control(seen.pan_slider(ui, &mut pan), "pan").changed() {
+        if control(bus_pan(ui, seen.style, &mut pan), "pan").changed() {
             self.drag = Some(Drag::BusPan { bus: id, pan });
         }
         self.chain(ui, seen, StripRef::Bus { bus: id }, &bus.inserts);
@@ -561,5 +571,50 @@ impl MixerRouting {
             }
             Drag::Param { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
+
+    #[test]
+    fn studio_bus_pan_resets_only_on_a_double_click_inside_its_rail() {
+        let ctx = Context::default();
+        let mut pan = 0.5;
+        let mut frame = |time, events| {
+            let mut rail = None;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| rail = Some(bus_pan(ui, MidiPanel::Studio, &mut pan)),
+            );
+            output.textures_delta.clear();
+            (rail.unwrap().rect, pan)
+        };
+        let (rail, _) = frame(0.0, vec![]);
+        let inside = rail.center() + vec2(rail.width() * 0.25, 0.0);
+        let outside = inside + vec2(0.0, rail.height() + 16.0);
+        let double_click = |at: Pos2| {
+            let mut events = vec![Event::PointerMoved(at)];
+            events.extend(
+                [true, false, true, false].map(|pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }),
+            );
+            events
+        };
+
+        let mut events = double_click(outside);
+        events.push(Event::PointerMoved(inside));
+        assert_eq!(frame(1.0, events).1, 0.5);
+        assert_eq!(frame(2.0, double_click(inside)).1, 0.0);
     }
 }

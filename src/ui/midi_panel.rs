@@ -1,8 +1,5 @@
 //! Presentation of routing and device controls shared by the two shells.
-use super::{
-    next::{kit, tokens},
-    probe, widgets,
-};
+use super::{next::kit, probe, widgets};
 use crate::midi::router::PortInfo;
 use egui::{Response, Ui};
 
@@ -22,17 +19,11 @@ impl MidiPanel {
         }
     }
 
-    pub fn activity_light(self, ui: &mut Ui, active: bool) {
+    pub fn activity_light(self, ui: &mut Ui, id: &str, active: bool) {
         match self {
             Self::Classic => widgets::led(ui, active),
             Self::Studio => {
-                let (mark, color, label) = if active {
-                    ("●", tokens::METER_SAFE, "Active")
-                } else {
-                    ("○", tokens::TEXT_MUTED, "Inactive")
-                };
-                ui.label(egui::RichText::new(mark).size(tokens::CAPTION).color(color))
-                    .accessible_name(label);
+                kit::activity_light(ui, id, active);
             }
         }
     }
