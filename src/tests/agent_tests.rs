@@ -369,7 +369,7 @@ fn an_asked_turn_answers_with_its_own_lines_whatever_is_asked_next() {
     let agents = crate::agent::spawn_with(
         conductor(),
         crate::engine::registry::Registry::default(),
-        crate::agent::scripted_models(vec![says("First."), says("Second.")], vec![]),
+        crate::agent::scripted_models(vec![says("First.").into(), says("Second.").into()], vec![]),
         Outside::new(None, "/nonexistent".into()).without_provider(),
     );
     let answer = agents.ask("one");

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,13 +69,30 @@ pub fn says(text: &str) -> Reply {
     }
 }
 
+/// A scripted reply and how long the stand-in takes to give it, as a model
+/// would take to answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scripted {
+    pub reply: Reply,
+    pub delay: Duration,
+}
+
+impl From<Reply> for Scripted {
+    fn from(reply: Reply) -> Self {
+        Scripted {
+            reply,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
 /// What every agent answers with `--mock-script <file>`, and what the user
 /// said aloud.  The file:
 ///
 /// ```json
 /// {
 ///   "producer": [
-///     { "calls": [["set_tempo", { "bpm": 97 }], ["say", { "text": "97 it is." }]] },
+///     { "calls": [["set_tempo", { "bpm": 97 }], ["say", { "text": "97 it is." }]], "delay_ms": 3000 },
 ///     { "text": "Done." }
 ///   ],
 ///   "player": [],
@@ -84,15 +102,17 @@ pub fn says(text: &str) -> Reply {
 ///
 /// A reply with `calls` (tool name and arguments) has them run and is
 /// followed by the next reply; one without ends the turn with its `text`.
-/// Every Producer turn (a prompt or a jam plan) takes the next `producer`
-/// replies, every player's turn the next `player` ones.  Once a list is used
-/// up, a turn ends at once, saying how many of its last calls were refused.
-/// Each clip the user speaks is heard as the next of `heard`, unless it is
-/// silent.  All fields are optional.
+/// A reply with `delay_ms` is given that many milliseconds after it is asked
+/// for, as a slow model would answer, so a running turn can be watched or
+/// cancelled; without it, at once.  Every Producer turn (a prompt or a jam
+/// plan) takes the next `producer` replies, every player's turn the next
+/// `player` ones.  Once a list is used up, a turn ends at once, saying how
+/// many of its last calls were refused.  Each clip the user speaks is heard
+/// as the next of `heard`, unless it is silent.  All fields are optional.
 #[derive(Debug, Default)]
 pub struct Script {
-    pub producer: Vec<Reply>,
-    pub player: Vec<Reply>,
+    pub producer: Vec<Scripted>,
+    pub player: Vec<Scripted>,
     pub heard: Vec<String>,
 }
 
@@ -106,6 +126,8 @@ impl Script {
             text: String,
             #[serde(default)]
             calls: Vec<(String, Value)>,
+            #[serde(default)]
+            delay_ms: u64,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -130,9 +152,12 @@ impl Script {
             } else {
                 calls(&named)
             };
-            Reply {
-                text: step.text,
-                ..reply
+            Scripted {
+                reply: Reply {
+                    text: step.text,
+                    ..reply
+                },
+                delay: Duration::from_millis(step.delay_ms),
             }
         };
         Ok(Script {
@@ -151,15 +176,21 @@ impl Script {
 
 /// A turn's model on a list of scripted replies it shares with the other
 /// turns of its role.
-pub struct ScriptBackend(pub Arc<Mutex<VecDeque<Reply>>>);
+pub struct ScriptBackend(pub Arc<Mutex<VecDeque<Scripted>>>);
 
 impl ChatBackend for ScriptBackend {
     fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
         let next = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        Ok(next.unwrap_or_else(|| match request.items.last() {
-            Some(Item::Results(_)) => keyword_reply(request.items),
-            _ => says("(script) The script has no reply left."),
-        }))
+        Ok(match next {
+            Some(Scripted { reply, delay }) => {
+                std::thread::sleep(delay);
+                reply
+            }
+            None => match request.items.last() {
+                Some(Item::Results(_)) => keyword_reply(request.items),
+                _ => says("(script) The script has no reply left."),
+            },
+        })
     }
 }
 
