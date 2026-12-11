@@ -16,13 +16,13 @@ use super::listen;
 use super::outside::Outside;
 use super::tools::PluginInfo;
 use crate::command::NoteSpec;
-use crate::engine::bounce::render_phrase;
+use crate::engine::bounce::{Patch, render_phrase};
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{ListenPoint, Listened, Preset};
 use crate::model::TrackId;
 
 /// Length of the audition and of the live fallback, in seconds.
-const HEARD: f32 = 2.0;
+pub(crate) const HEARD: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sound {
@@ -338,10 +338,9 @@ pub fn rows(
         .collect()
 }
 
-/// Play the saved patch in its own helper so the tags describe the instrument alone.
-fn audition(registry: &Registry, plugin: &str, state: &[u8]) -> Option<Listened> {
-    registry.get(plugin)?;
-    // Two held Cs one octave apart, each followed by a short release at 120 BPM.
+/// What an audition plays: two held Cs one octave apart, each followed by
+/// a short release, at 120 BPM, over [`HEARD`].
+pub(crate) fn audition_notes() -> Vec<NoteSpec> {
     let notes = [(0, 48), (1920, 60)].map(|(start, pitch)| NoteSpec {
         start,
         len: 1680,
@@ -351,11 +350,17 @@ fn audition(registry: &Registry, plugin: &str, state: &[u8]) -> Option<Listened>
         ratchet: None,
         cond: None,
     });
+    notes.into()
+}
+
+/// Play the saved patch in its own helper so the tags describe the instrument alone.
+fn audition(registry: &Registry, plugin: &str, state: &[u8]) -> Option<Listened> {
+    registry.get(plugin)?;
     let rate = 48_000;
     let frames = render_phrase(
         plugin,
-        Some(state),
-        notes.into(),
+        Patch::State(state),
+        audition_notes(),
         HEARD,
         rate,
         &crate::paths::km_host(),

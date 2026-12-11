@@ -6,7 +6,9 @@ use std::cell::Cell;
 use super::p9::{assert_cosine, first_sound};
 use super::*;
 use crate::command::apply_tx;
-use crate::engine::bounce::{Job, Rendered, file_name, render, render_phrase, stamp, write_wav};
+use crate::engine::bounce::{
+    Job, Patch, Rendered, file_name, render, render_phrase, stamp, write_wav,
+};
 use crate::engine::supervisor::{ListenPoint, SlotKey};
 
 /// `tracks` tracks of the test instrument, each playing `notes` from a
@@ -57,6 +59,7 @@ fn job(session: Session, from: u64, to: u64, tail: f32) -> Job {
         sample_rate: RATE,
         stems: Vec::new(),
         seeds: Vec::new(),
+        presets: Vec::new(),
     }
 }
 
@@ -200,7 +203,8 @@ fn a_phrase_renders_through_one_plugin_from_its_state() {
     let registry = Registry::with(vec![sine_entry(plugin)]);
     let state = sine_state(0.25, 0.0);
     let notes = vec![note(0, 480, 69)];
-    let phrase = render_phrase(SINE, Some(&state), notes, 0.5, RATE, &helper, &registry);
+    let patch = Patch::State(&state);
+    let phrase = render_phrase(SINE, patch, notes, 0.5, RATE, &helper, &registry);
     let sound = left(&phrase.unwrap());
     assert_eq!(sound.len(), 24_000);
     assert_cosine(&sound, 0, 0.25);
