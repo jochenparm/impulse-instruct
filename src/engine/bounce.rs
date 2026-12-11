@@ -30,7 +30,7 @@ use serde::Serialize;
 use super::listen::ListenRing;
 use super::mix::MixPlan;
 use super::registry::Registry;
-use super::supervisor::{self, Config, ListenPoint, Seed, SlotState, Supervisor};
+use super::supervisor::{self, Config, ListenPoint, Seed, SlotKey, SlotState, Supervisor};
 use super::{Engine, plan_rings};
 use crate::command::{At, Author, Command, NoteSpec, Session, Transaction, apply_tx};
 use crate::conductor::{self, Handle};
@@ -69,6 +69,20 @@ pub struct Job {
     pub stems: Vec<ListenPoint>,
     /// States to start the plugins with: how they sound live.
     pub seeds: Vec<Seed>,
+    /// Presets to load into plugins once they run, by the ids the plugins
+    /// gave them, before the song starts.
+    pub presets: Vec<(SlotKey, String)>,
+}
+
+/// What an instrument starts from in a phrase.
+#[derive(Clone, Copy, Debug)]
+pub enum Patch<'a> {
+    /// Its own default sound.
+    Default,
+    /// A state it saved.
+    State(&'a [u8]),
+    /// One of its presets, by the id it gave it.
+    Preset(&'a str),
 }
 
 /// A bounce: the master and the stems asked for, stereo, all as long.
@@ -202,6 +216,22 @@ impl Bounce<'_> {
         }
     }
 
+    /// Load the preset `id` into `slot`, running blocks meanwhile: a VST3
+    /// plugin takes a preset in its audio thread.
+    fn load_preset(&mut self, slot: SlotKey, id: &str) -> Result<(), String> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let loading = std::thread::spawn(move || supervisor.slot_load_preset(slot, &id));
+        let until = Instant::now() + START_TIMEOUT;
+        while !loading.is_finished() {
+            if Instant::now() > until {
+                return Err("the preset did not load in time".into());
+            }
+            self.idle()?;
+        }
+        let loaded = loading.join();
+        loaded.map_err(|_| "loading the preset failed".to_string())?
+    }
+
     /// Start every plugin and take the plan they make, without running a
     /// block.
     fn start(&mut self, wanted: usize) -> Result<(), String> {
@@ -297,6 +327,9 @@ fn play(
         master: Vec::new(),
     };
     bounce.start(wanted)?;
+    for (slot, id) in &job.presets {
+        bounce.load_preset(*slot, id)?;
+    }
     for _ in 0..PREROLL {
         bounce.idle()?;
     }
@@ -377,12 +410,11 @@ fn play(
     }
 }
 
-/// A short phrase through one instrument plugin, from `state` (or its
-/// default): `notes` in ticks at 120 BPM, `seconds` long, the notes
-/// stopped at the end.
+/// A short phrase through one instrument plugin, from `patch`: `notes` in
+/// ticks at 120 BPM, `seconds` long, the notes stopped at the end.
 pub fn render_phrase(
     plugin: &str,
-    state: Option<&[u8]>,
+    patch: Patch<'_>,
     notes: Vec<NoteSpec>,
     seconds: f32,
     sample_rate: u32,
@@ -420,7 +452,7 @@ pub fn render_phrase(
         .session;
     // 960 ticks a beat, two beats a second.
     let to = (f64::from(seconds) * 2.0 * f64::from(PPQ)).round() as u64;
-    let slot = supervisor::SlotKey::Instrument { track };
+    let slot = SlotKey::Instrument { track };
     let job = Job {
         session,
         from: 0,
@@ -428,9 +460,14 @@ pub fn render_phrase(
         tail: 0.0,
         sample_rate,
         stems: Vec::new(),
-        seeds: state
-            .map(|s| vec![(slot, plugin.to_string(), s.to_vec())])
-            .unwrap_or_default(),
+        seeds: match patch {
+            Patch::State(state) => vec![(slot, plugin.to_string(), state.to_vec())],
+            Patch::Default | Patch::Preset(_) => Vec::new(),
+        },
+        presets: match patch {
+            Patch::Preset(id) => vec![(slot, id.to_string())],
+            Patch::Default | Patch::State(_) => Vec::new(),
+        },
     };
     render(&job, helper, registry, &|_| {}).map(|r| r.master)
 }
@@ -588,6 +625,7 @@ impl Bouncer {
             sample_rate: order.sample_rate,
             stems,
             seeds: Vec::new(),
+            presets: Vec::new(),
         };
         check(&job)?;
         let mut status = lock(&self.status);
