@@ -1,6 +1,8 @@
 name: Test strength
 
 on:
+  # During repository inactivity, dispatch a run before the previous artifacts expire
+  # if the schedule has paused. Each complete run still needs the last accepted baseline.
   schedule:
     - cron: '17 2 * * 0'
   workflow_dispatch:
@@ -31,7 +33,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the baseline comparison
-        run: python3 .github/ci/test-strength-report.py
+        run: |
+          python3 .github/ci/test-strength-report.py
+          python3 .github/ci/test-strength-losses.py
       - name: Install the mutation tool
         run: cargo install --locked --version 27.1.0 --root "$RUNNER_TEMP/mutation-tool" cargo-mutants
       - name: List mutants and size the shards
@@ -84,6 +88,7 @@ jobs:
           name: product-branches
           path: ${{ runner.temp }}/product-branches.json
           if-no-files-found: error
+          retention-days: 90
 
   mutations:
     name: Mutations ${{ matrix.config }} ${{ matrix.shard }}
@@ -132,7 +137,10 @@ jobs:
     needs: [inventory, coverage, mutations]
     runs-on: ubuntu-24.04
     steps:
-      - *checkout
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - *inputs
       - uses: actions/download-artifact@v4
         with:
@@ -157,11 +165,24 @@ jobs:
             gh run download "$previous" --name strength-baseline --dir "$RUNNER_TEMP/previous"
             test -s "$RUNNER_TEMP/previous/baseline.json"
             echo "PREVIOUS_BASELINE=$RUNNER_TEMP/previous/baseline.json" >> "$GITHUB_ENV"
+            echo "PREVIOUS_STRENGTH_RUN=$previous" >> "$GITHUB_ENV"
           fi
       - name: Compare measured branch and mutation coverage
+        id: compare
         run: |
           python3 .github/ci/strength-report.py "$RUNNER_TEMP/coverage/product-branches.json" \
             "$RUNNER_TEMP/measurement/mutations.json" "$RUNNER_TEMP/measurement/baseline.json" ${PREVIOUS_BASELINE:+"$PREVIOUS_BASELINE"}
+      - name: Locate lost branch outcomes and mutant kills
+        if: ${{ !cancelled() && steps.compare.outputs.declines != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECLINES: ${{ steps.compare.outputs.declines }}
+        run: |
+          if jq -e 'index("Product branches") != null' <<< "$DECLINES" >/dev/null; then
+            gh run download "$PREVIOUS_STRENGTH_RUN" --name product-branches --dir "$RUNNER_TEMP/previous"
+          fi
+          python3 .github/ci/strength_losses.py "$DECLINES" "$RUNNER_TEMP/previous" \
+            "$RUNNER_TEMP/coverage/product-branches.json" "$RUNNER_TEMP/measurement"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -169,5 +190,6 @@ jobs:
           path: |
             ${{ runner.temp }}/measurement/baseline.json
             ${{ runner.temp }}/measurement/mutations.json
+            ${{ runner.temp }}/measurement/strength-losses.json
           if-no-files-found: error
           retention-days: 90
