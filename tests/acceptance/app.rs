@@ -728,6 +728,17 @@ impl App {
         Held { app: self, keysym }
     }
 
+    /// Wait for the app's client area to cover the private screen, including its title-bar space.
+    pub fn fullscreen(&self) -> (u16, u16) {
+        let window = self.window();
+        let size = self.display.fullscreen(window);
+        self.until("the client to fill the screen", 5.0, |app| {
+            (app.display.origin(window) == (0, 0) && app.display.size(window) == size).then_some(())
+        });
+        self.wait_frames(self.frame());
+        size
+    }
+
     /// The window as `<name>.png` in the scenario's folder.
     pub fn shot(&self, name: &str) -> PathBuf {
         // The frame the tree showed last is on the screen once the next one is.

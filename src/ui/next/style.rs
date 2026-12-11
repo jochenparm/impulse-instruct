@@ -53,8 +53,18 @@ pub(super) fn install(ctx: &Context) {
 pub(super) fn panel() -> Frame {
     Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(HAIRLINE, LINE))
-        .corner_radius(RADIUS_LARGE)
+        .stroke(Stroke::new(HAIRLINE, PANEL_HIGHLIGHT))
+        .corner_radius(RADIUS_PANEL)
+        .outer_margin(PANEL_MARGIN)
         .inner_margin(PANEL_INSET as i8)
         .shadow(PANEL_SHADOW)
+}
+
+/// An inset group on a panel card.
+pub(super) fn inner_card() -> Frame {
+    Frame::new()
+        .fill(RAISED)
+        .corner_radius(RADIUS_INNER)
+        .inner_margin(SPACE_SM as i8)
+        .stroke(Stroke::new(HAIRLINE, PANEL_HIGHLIGHT))
 }

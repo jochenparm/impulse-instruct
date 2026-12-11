@@ -1,0 +1,85 @@
+use super::*;
+use egui::{
+    Context, Event, Modifiers, PointerButton, RawInput,
+    accesskit::{ActionRequest, TreeId},
+};
+
+#[test]
+fn gain_scale_and_the_real_slider_cover_silence_unity_and_headroom() {
+    for db in [-48.0, -24.0, -12.0, 0.0] {
+        let gain = crate::audio::db_to_lin(db);
+        assert!((gain_at(position(gain)) - gain).abs() < 0.00001);
+    }
+    assert_eq!(gain_at(0.0), 0.0);
+    assert!((gain_at(1.0) - MAX_GAIN).abs() < 0.00001);
+
+    let ctx = Context::default();
+    font::install(&ctx);
+    ctx.enable_accesskit();
+    let mut gain = 0.5;
+    let mut frame = |events: Vec<Event>| {
+        let mut response = None;
+        let mut output = ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                response = Some(channel_level(
+                    ui,
+                    "test",
+                    "Lead",
+                    &mut gain,
+                    tokens::TEXT,
+                    Some(([1.0, 0.5], [1.0, 0.75])),
+                ));
+            },
+        );
+        output.textures_delta.clear();
+        (
+            response.unwrap(),
+            gain,
+            output.platform_output.accesskit_update.take().unwrap(),
+        )
+    };
+    let (fader, _, tree) = frame(vec![]);
+    let get = |id: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(id))
+            .unwrap()
+    };
+    let node = get("test.gain");
+    assert_eq!(node.1.role(), Role::Slider);
+    assert_eq!(node.1.numeric_value(), Some(0.5));
+    assert_eq!(
+        get("test.level").1.value(),
+        Some("L 0.0 dBFS, held 0.0 dBFS · R -6.0 dBFS, held -2.5 dBFS")
+    );
+    for id in ["test.level.L", "test.level.R"] {
+        assert_eq!(get(id).1.role(), Role::Meter);
+    }
+    assert_eq!(get("test.gain.db").1.value(), Some("0.0 dB"));
+    let pos = pos2(fader.rect.center().x, travel(fader.rect).bottom());
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (start, value, _) = frame(vec![Event::PointerMoved(pos), press(true)]);
+    assert!(
+        start.changed() && start.dragged(),
+        "the initial press belongs to the drag"
+    );
+    assert_eq!(value, 0.0);
+    let (end, _, _) = frame(vec![press(false)]);
+    assert!(end.drag_stopped());
+    let (_, value, _) = frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::SetValue,
+        target_tree: TreeId::ROOT,
+        target_node: node.0,
+        data: Some(ActionData::NumericValue(0.8)),
+    })]);
+    assert!((value - 0.8).abs() < f32::EPSILON);
+}

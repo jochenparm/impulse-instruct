@@ -166,6 +166,7 @@ fn ci_next_component_gallery() {
         ..Opts::default()
     });
     app.click(&app.by_id("view.studio"));
+    assert_eq!(app.fullscreen(), (1920, 1080));
     app.click(&app.by_id("studio.gallery"));
     let play = app.by_id("gallery.play");
     assert_eq!(play.name(), Some("Play"));
@@ -181,6 +182,45 @@ fn ci_next_component_gallery() {
         let tree = app.tree();
         (tree.by_id("gallery.track.0")?.toggled == Some(false)
             && tree.by_id("gallery.track.8")?.toggled == Some(true))
+        .then_some(())
+    });
+    let board = app.tree();
+    for (id, name) in [
+        ("gallery.avatar", "Drummer"),
+        ("gallery.status", "Writing"),
+        ("gallery.format", "LV2"),
+        ("gallery.mute", "Mute"),
+        ("gallery.solo", "Solo"),
+        ("gallery.arm", "Record arm"),
+        ("gallery.power", "Power"),
+        ("gallery.editor", "Open editor"),
+    ] {
+        let control = board.by_id(id).unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(control.name(), Some(name));
+    }
+    let icon = board.by_id("gallery.mute").unwrap();
+    let [l, t, r, b] = icon.bounds.unwrap();
+    assert!(((r - l) - (b - t)).abs() <= 1.0, "round icon control");
+    let [_, top, _, bottom] = board.by_id("gallery.gain").unwrap().bounds.unwrap();
+    assert!(
+        bottom - top >= 110.0,
+        "the sample shows the full fader rail"
+    );
+    for id in ["gallery.level", "gallery.gain.db", "gallery.caption.level"] {
+        assert!(board.by_id(id).is_some(), "missing {id}");
+    }
+    app.click(icon);
+    app.until("muted gallery sample", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("gallery.mute")?.toggled == Some(true)
+            && tree.by_id("gallery.level")?.value.as_ref()?.contains("∞"))
+        .then_some(())
+    });
+    app.click(&app.by_id("gallery.mute"));
+    app.until("sample meter resumes", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("gallery.mute")?.toggled == Some(false)
+            && !tree.by_id("gallery.level")?.value.as_ref()?.contains("∞"))
         .then_some(())
     });
     app.shot("soft-machine-gallery");
