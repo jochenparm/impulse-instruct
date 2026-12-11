@@ -222,6 +222,53 @@ fn show_startup_error(msg: &str) {
     }
 }
 
+/// On SIGINT or SIGTERM, writes the autosave (plugin states included) and ends
+/// the process with 128 plus the signal; a second signal ends it at once.
+fn save_on_quit(projects: kapellmeister::projects::Handle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let spawned = std::thread::Builder::new()
+        .name("quit-signal".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(why) => return log::warn!("no autosave on a signal: {why}"),
+            };
+            rt.block_on(async move {
+                let (mut int, mut term) = match (
+                    signal(SignalKind::interrupt()),
+                    signal(SignalKind::terminate()),
+                ) {
+                    (Ok(int), Ok(term)) => (int, term),
+                    (Err(why), _) | (_, Err(why)) => {
+                        return log::warn!("no autosave on a signal: {why}");
+                    }
+                };
+                let code = tokio::select! {
+                    _ = int.recv() => 130,
+                    _ = term.recv() => 143,
+                };
+                log::info!("signal received: writing the autosave, then exiting");
+                let save = tokio::task::spawn_blocking(move || {
+                    if let Err(why) = projects.autosave() {
+                        log::warn!("projects: no autosave at signal: {why}");
+                    }
+                });
+                tokio::select! {
+                    _ = save => {}
+                    _ = int.recv() => {}
+                    _ = term.recv() => {}
+                }
+                std::process::exit(code);
+            });
+        });
+    if let Err(why) = spawned {
+        log::warn!("no autosave on a signal: {why}");
+    }
+}
+
 fn run(args: Args) -> anyhow::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
@@ -359,6 +406,10 @@ fn run(args: Args) -> anyhow::Result<()> {
             }
         }
     };
+
+    if projects.autosaves() {
+        save_on_quit(projects.clone());
+    }
 
     if let (Some(port), Some(guard)) = (args.osc_port, &api_guard) {
         let addr = kapellmeister::osc::start(api_host, port, guard.clone(), handle.clone())?;
