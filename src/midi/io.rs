@@ -1025,16 +1025,19 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                                 routing.follow_recording(&view);
                             }
                         }
-                        Input::SysEx { from, bytes, time } => {
+                        Input::SysEx {
+                            from,
+                            bytes,
+                            len,
+                            time,
+                        } => {
                             let at = time.map_or_else(Instant::now, |t| arrival(output.origin, t));
                             let _ = routing.taps.push(Tap {
                                 at,
                                 dir: Dir::In,
                                 client: from.client,
                                 port: from.port,
-                                msg: super::monitor::Observed::SysEx {
-                                    sysex_bytes: bytes.len(),
-                                },
+                                msg: super::monitor::Observed::SysEx { sysex_bytes: len },
                                 parameter: None,
                                 profile: routing.profiles.get(&from).cloned(),
                                 sysex: bytes,

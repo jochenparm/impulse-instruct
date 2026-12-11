@@ -73,6 +73,13 @@ fn generated_sysex_needs_review_of_the_device_file() {
 
 #[test]
 fn bad_addresses_ranges_names_and_incomplete_templates_are_rejected() {
+    // A template of `len` payload bytes; the frame adds F0 and F7.
+    let long = |len: usize| {
+        let mut template = vec![json!(125), json!("channel"), json!(1), json!("value_msb")];
+        template.resize(len - 1, json!(0));
+        template.push(json!("value_lsb"));
+        Value::Array(template)
+    };
     for (field, bad) in [
         ("/name", json!(" ")),
         ("/parameters/cutoff/max", json!(128)),
@@ -81,6 +88,7 @@ fn bad_addresses_ranges_names_and_incomplete_templates_are_rejected() {
         ("/parameters/tone/message/number", json!(16384)),
         ("/parameters/tone/max", json!(16384)),
         ("/parameters/shape/message/template", json!([125, 4])),
+        ("/parameters/shape/message/template", long(255)),
         (
             "/parameters/shape/message/template",
             json!([0, "value_msb", "value_lsb"]),
@@ -98,6 +106,11 @@ fn bad_addresses_ranges_names_and_incomplete_templates_are_rejected() {
         *device.pointer_mut(field).unwrap() = bad.clone();
         assert!(unreviewed(device).is_err(), "{field} accepted {bad}");
     }
+    let mut longest = definition();
+    *longest
+        .pointer_mut("/parameters/shape/message/template")
+        .unwrap() = long(254);
+    unreviewed(longest).unwrap();
 }
 
 #[test]

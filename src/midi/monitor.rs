@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::routing::{Kind, Match, Msg};
 
+/// How many bytes of a SysEx packet the monitor keeps: any parameter's whole
+/// frame, and the start of a longer dump.
+pub(crate) const SYSEX_SHOWN: usize = super::device::SYSEX_FRAME_MAX;
+
 /// The client number records carry for a track's instrument (the port is
 /// the track's id): what routes played there.
 pub const TRACK_CLIENT: i32 = -1;
@@ -66,7 +70,7 @@ pub struct Record {
     pub parameter: Option<std::sync::Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoded: Option<super::device_monitor::Decoded>,
-    /// First 256 wire bytes. msg.sysex_bytes gives the full frame size.
+    /// First [`SYSEX_SHOWN`] wire bytes. msg.sysex_bytes gives the full frame size.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sysex: Vec<u8>,
 }
@@ -278,8 +282,8 @@ impl Monitor {
                 .as_ref()
                 .and_then(|p| p.decode(tap.dir, tap.msg, &tap.sysex));
             // Keep large patch dumps out of the ring of 20,000 historical records.
-            if tap.sysex.len() > 256 {
-                tap.sysex.truncate(256);
+            if tap.sysex.len() > SYSEX_SHOWN {
+                tap.sysex.truncate(SYSEX_SHOWN);
                 tap.sysex.shrink_to_fit();
             }
             let record = Record {
