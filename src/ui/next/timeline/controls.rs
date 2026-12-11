@@ -7,10 +7,10 @@ impl Timeline {
         ui: &mut Ui,
         state: &mut WindowState,
         handle: &Handle,
-        view: &View,
+        project: &Project,
+        playing_timeline: bool,
         selection: Selection,
     ) {
-        let project = &view.session.project;
         let bar = project.tempo.bar_ticks();
         ui.horizontal_wrapped(|ui| {
             if kit::icon_button(
@@ -18,8 +18,7 @@ impl Timeline {
                 "timeline.play",
                 "Play timeline",
                 kit::icon::Icon::Play,
-                view.session.perf.playing
-                    && view.session.perf.song.as_ref().is_some_and(|s| s.timeline),
+                playing_timeline,
             )
             .clicked()
             {
@@ -199,86 +198,94 @@ impl Timeline {
                 });
                 probe::identify(&loop_menu.response, "timeline.loop");
                 let placement = ui.menu_button("Placements", |ui| {
-                    field(
-                        ui,
-                        "timeline.placement.start",
-                        "Start tick",
-                        DragValue::new(&mut self.cursor),
-                    );
-                    field(
-                        ui,
-                        "timeline.placement.length",
-                        "Length",
-                        DragValue::new(&mut self.len).range(1..=u32::MAX),
-                    );
-                    if let Selection::Clip(_, clip) = selection
-                        && kit::button(ui, "timeline.placement.place", "Place selected clip")
-                            .clicked()
-                    {
-                        self.command(
-                            handle,
-                            "Place clip",
-                            vec![Command::PlaceClip {
-                                clip,
-                                start: self.cursor,
-                                len: self.len,
-                            }],
-                        );
-                        ui.close();
-                    }
-                    for track in &project.tracks {
-                        let menu = ui.menu_button(&track.name, |ui| {
-                            for clip in &track.clips {
-                                if kit::button(
-                                    ui,
-                                    &format!("timeline.place.{}", clip.id.0),
-                                    &clip.name,
-                                )
-                                .clicked()
-                                {
-                                    self.command(
-                                        handle,
-                                        "Place clip",
-                                        vec![Command::PlaceClip {
-                                            clip: clip.id,
-                                            start: self.cursor,
-                                            len: clip.len,
-                                        }],
-                                    );
-                                    ui.close();
-                                }
-                            }
-                        });
-                        probe::identify(&menu.response, &format!("timeline.clips.{}", track.id.0));
-                    }
-                    if let Some((track, p)) = self.selected {
-                        if kit::button(ui, "timeline.placement.edit", "Move / resize").clicked() {
-                            self.edit(
-                                handle,
-                                track,
-                                p,
-                                Placement {
-                                    start: self.cursor,
-                                    len: self.len,
-                                    ..p
-                                },
-                            );
-                            ui.close();
-                        }
-                        if kit::button(ui, "timeline.placement.remove", "Remove").clicked() {
-                            self.command(
-                                handle,
-                                "Remove placement",
-                                vec![Command::remove_observed_placement(track, p)],
-                            );
-                            ui.close();
-                        }
-                    }
+                    self.placements(ui, handle, project, selection)
                 });
                 probe::identify(&placement.response, "timeline.placement");
             });
             probe::identify(&menu.response, "timeline.arrange");
         });
+    }
+
+    pub(super) fn placements(
+        &mut self,
+        ui: &mut Ui,
+        handle: &Handle,
+        project: &Project,
+        selection: Selection,
+    ) {
+        field(
+            ui,
+            "timeline.placement.start",
+            "Start tick",
+            DragValue::new(&mut self.cursor),
+        );
+        field(
+            ui,
+            "timeline.placement.length",
+            "Length",
+            DragValue::new(&mut self.len).range(1..=u32::MAX),
+        );
+        if let Selection::Clip(track, clip) = selection
+            && project
+                .clip(clip)
+                .is_some_and(|(owner, _)| owner.id == track)
+            && kit::button(ui, "timeline.placement.place", "Place selected clip").clicked()
+        {
+            self.command(
+                handle,
+                "Place clip",
+                vec![Command::PlaceClip {
+                    clip,
+                    start: self.cursor,
+                    len: self.len,
+                }],
+            );
+            ui.close();
+        }
+        for track in &project.tracks {
+            let menu = ui.menu_button(&track.name, |ui| {
+                for clip in &track.clips {
+                    if kit::button(ui, &format!("timeline.place.{}", clip.id.0), &clip.name)
+                        .clicked()
+                    {
+                        self.command(
+                            handle,
+                            "Place clip",
+                            vec![Command::PlaceClip {
+                                clip: clip.id,
+                                start: self.cursor,
+                                len: clip.len,
+                            }],
+                        );
+                        ui.close();
+                    }
+                }
+            });
+            probe::identify(&menu.response, &format!("timeline.clips.{}", track.id.0));
+        }
+        if let Some((track, p)) = self.selected {
+            if kit::button(ui, "timeline.placement.edit", "Move / resize").clicked() {
+                self.edit(
+                    handle,
+                    track,
+                    p,
+                    Placement {
+                        start: self.cursor,
+                        len: self.len,
+                        ..p
+                    },
+                );
+                ui.close();
+            }
+            if kit::button(ui, "timeline.placement.remove", "Remove").clicked() {
+                self.command(
+                    handle,
+                    "Remove placement",
+                    vec![Command::remove_observed_placement(track, p)],
+                );
+                ui.close();
+            }
+        }
     }
 }
 fn field(ui: &mut Ui, id: &str, label: &str, value: DragValue<'_>) -> Response {

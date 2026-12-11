@@ -1,6 +1,7 @@
 //! The arrangement shares the conductor's clip ids with Scenes and the detail editor.
 mod controls;
 mod geometry;
+mod header;
 mod lanes;
 #[cfg(test)]
 mod tests;
@@ -14,7 +15,7 @@ use crate::{
     command::{At, Author, Command, Transaction},
     conductor::{Done, Handle, Upcoming, View},
     model::{Clip, LoopRegion, Placement, Project, Track, TrackId},
-    ui::{bounce::Export, midi_file::Files, probe},
+    ui::probe,
 };
 use egui::{
     Align2, FontId, Painter, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
@@ -35,8 +36,6 @@ pub(super) struct Timeline {
     section_bars: u16,
     tempo_bar: u32,
     bpm: f64,
-    files: Files,
-    export: Export,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
 }
@@ -58,8 +57,6 @@ impl Default for Timeline {
             section_bars: 1,
             tempo_bar: 2,
             bpm: 120.0,
-            files: Files::default(),
-            export: Export::default(),
             message: String::new(),
             changes: Vec::new(),
         }
@@ -110,15 +107,11 @@ pub(super) fn show(
 ) {
     let Workspace {
         handle,
-        engine,
         selection,
         timeline,
         ..
     } = workspace;
     let tick = handle.clock().1.max(0.0);
-    // The conductor prepares the next session just before its audible bar.
-    let project = view.project_at(tick);
-    timeline.retain_drag(project, ui.ctx());
     let playhead = view.timeline_position(tick as u64);
     timeline.changes.retain(|reply| match reply.try_recv() {
         Ok(Ok(done)) => {
@@ -135,22 +128,15 @@ pub(super) fn show(
         Err(crossbeam_channel::TryRecvError::Empty) => true,
         _ => false,
     });
-    if timeline.selected.is_some_and(|(t, p)| {
-        !matches!(*selection,Selection::Clip(track,id) if track==t && id==p.clip)
-            || (timeline.changes.is_empty()
-                && view
-                    .session
-                    .project
-                    .track(t)
-                    .is_none_or(|track| !track.timeline.contains(&p)))
-    }) {
-        timeline.selected = None;
-    }
+    let project = timeline.displayed_project(view, tick, *selection);
+    timeline.retain_drag(project, ui.ctx());
+    let playing_timeline =
+        view.session.perf.playing && view.session.perf.song.as_ref().is_some_and(|s| s.timeline);
 
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, view, *selection);
+            timeline.toolbar(ui, state, handle, project, playing_timeline, *selection);
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -180,49 +166,7 @@ pub(super) fn show(
                 axis = Axis::new(timeline.first, state.timeline_zoom, bar, lanes);
             }
             timeline.first = axis.first;
-            timeline.overview(ui, axis, project);
-            let (_, sections) = row(ui, labels, "Sections", ROW_HEIGHT);
-            let mut start = 0_u64;
-            for (index, slot) in project.song.slots.iter().enumerate() {
-                let end = start.saturating_add(u64::from(slot.bars) * u64::from(bar));
-                if let Some(scene) = project.scene(slot.scene)
-                    && let Some(r) = interval(axis, sections, start as f64, end as f64)
-                {
-                    ui.painter().rect_filled(r, RADIUS_SMALL, CONTROL);
-                    label(ui.painter(), r, &scene.name, TEXT);
-                    marker(
-                        ui,
-                        &format!("timeline.section.slot.{index}"),
-                        &scene.name,
-                        r,
-                    );
-                }
-                start = end;
-            }
-            let (_, ruler) = row(ui, labels, "Bars", BODY + SPACE_MD);
-            timeline.ruler(ui, axis, ruler, project, handle);
-            let (_, tempo) = row(ui, labels, "Tempo", ROW_HEIGHT);
-            let mut changes = std::iter::once((0, project.tempo.bpm))
-                .chain(project.tempo_changes.iter().map(|t| (t.tick, t.bpm)))
-                .peekable();
-            while let Some((tick, bpm)) = changes.next() {
-                let end = changes.peek().map_or(u32::MAX, |(t, _)| *t);
-                if let Some(r) = interval(axis, tempo, f64::from(tick), f64::from(end)) {
-                    let painter = ui.painter_at(r);
-                    let baseline = r.bottom() - SPACE_XS;
-                    painter.hline(r.x_range(), baseline, Stroke::new(HAIRLINE, TEXT_MUTED));
-                    if tick > 0 && axis.x(f64::from(tick)) >= tempo.left() {
-                        painter.vline(
-                            r.left() + HAIRLINE,
-                            r.y_range(),
-                            Stroke::new(HAIRLINE, TEXT_MUTED),
-                        );
-                    }
-                    let text = format!("{bpm:.1} BPM");
-                    number(&painter, r, &text, TEXT_MUTED);
-                    marker(ui, &format!("timeline.tempo.marker.{tick}"), &text, r);
-                }
-            }
+            timeline.header(ui, axis, project, handle, playhead);
             let upcoming = view
                 .upcoming
                 .as_ref()
@@ -271,18 +215,8 @@ pub(super) fn show(
                     *selection = Selection::Track(track.id);
                     timeline.selected = None;
                 }
-                let color = TRACKS[usize::from(track.color)].1;
-                let swatch = Rect::from_min_size(
-                    head.left_center() - (egui::Vec2::Y * SPACE_SM),
-                    vec2(SPACE_XS, SPACE_LG),
-                );
-                ui.painter().rect_filled(swatch, RADIUS_MARKER, color);
-                label(
-                    ui.painter(),
-                    head.shrink2(egui::Vec2::X * SPACE_SM),
-                    &track.name,
-                    TEXT,
-                );
+                let selected = matches!(*selection, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
+                lanes::track_header(ui, head, track, selected, &name);
                 state.detail |=
                     timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
                 let painter = ui.painter_at(lane);
@@ -334,8 +268,6 @@ pub(super) fn show(
                     );
                 }
             }
-            timeline.files.show(ui, handle, view);
-            timeline.export.show(ui, &view.session, engine);
         });
 }
 
@@ -402,13 +334,10 @@ fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
 }
 
 impl Timeline {
-    pub(super) fn open_midi_files(&mut self) {
-        self.files.reveal();
-    }
-
-    fn overview(&mut self, ui: &mut Ui, axis: Axis, project: &Project) {
-        let (r, response) = ui.allocate_exact_size(
-            vec2(ui.available_width(), ROW_HEIGHT),
+    fn overview(&mut self, ui: &mut Ui, axis: Axis, project: &Project, r: Rect) {
+        let response = ui.interact(
+            r,
+            ui.scope_id().with("timeline.overview"),
             Sense::click_and_drag(),
         );
         named(&response, "timeline.overview", "Arrangement overview");
@@ -443,10 +372,11 @@ impl Timeline {
             }
         }
         if let Some(visible) = interval(all, r, axis.first, axis.first + axis.span) {
+            paint.rect_filled(visible, RADIUS_SMALL, PANEL_HIGHLIGHT);
             paint.rect_stroke(
                 visible,
                 RADIUS_SMALL,
-                Stroke::new(STROKE_WIDTH, TEXT),
+                Stroke::new(HAIRLINE, TEXT_MUTED),
                 StrokeKind::Inside,
             );
         }
@@ -467,33 +397,45 @@ impl Timeline {
         named(&response, "timeline.ruler", "Bars · drag to loop");
         let bar = project.tempo.bar_ticks();
         let grid = self.grid.ticks(bar, project.tempo.num);
-        let current = || {
-            ui.ctx()
-                .pointer_latest_pos()
-                .map(|p| geometry::snap(axis.at(p.x), grid))
-        };
+        let pointer = response.interact_pointer_pos().map(|pos| pos.x);
         if response.drag_started() {
             self.loop_anchor = ui
                 .input(|i| i.pointer.press_origin())
                 .map(|p| geometry::snap(axis.at(p.x), grid));
         }
-        let proposed = self.loop_anchor.zip(current()).map(|(a, b)| LoopRegion {
-            start: a.min(b),
-            end: a.max(b),
+        let proposed = self.loop_anchor.zip(pointer).map(|(a, x)| {
+            let b = geometry::snap(axis.at(x), grid);
+            LoopRegion {
+                start: a.min(b),
+                end: a.max(b),
+            }
         });
         let painter = ui.painter_at(r);
         if let Some(region) = proposed.or(project.loop_region)
             && let Some(rect) = interval(axis, r, f64::from(region.start), f64::from(region.end))
         {
-            painter.rect_filled(rect, RADIUS_SMALL, CONTROL);
-            painter.hline(
-                rect.x_range(),
-                rect.bottom() - HAIRLINE,
-                Stroke::new(STROKE_WIDTH, TEXT),
-            );
+            let end = rect.right();
+            let strip = Rect::from_min_max(rect.min, pos2(end, rect.top() + SPACE_XS));
+            painter.rect_filled(strip, RADIUS_MARKER, TEXT_MUTED);
+        }
+        let beat = bar / u32::from(project.tempo.num);
+        let beat_width = axis.x(f64::from(beat)) - axis.x(0.0);
+        if beat_width >= SPACE_SM {
+            for (_, x) in grid_lines(axis, beat) {
+                painter.vline(
+                    x,
+                    (r.bottom() - SPACE_XS)..=r.bottom(),
+                    Stroke::new(HAIRLINE, LINE_STRONG),
+                );
+            }
         }
         let mut last_label = f32::NEG_INFINITY;
         for (b, x) in grid_lines(axis, bar) {
+            painter.vline(
+                x,
+                (r.bottom() - SPACE_SM)..=r.bottom(),
+                Stroke::new(HAIRLINE, TEXT_MUTED),
+            );
             if x >= r.left() && x - last_label >= ROW_HEIGHT {
                 number(
                     &painter,
@@ -516,10 +458,31 @@ impl Timeline {
                 );
             }
         } else if response.clicked()
-            && let Some(t) = current()
+            && let Some(x) = pointer
         {
-            self.cursor = t / bar * bar;
+            self.cursor = axis.containing_bar(x, bar);
         }
+    }
+
+    // A prepared edit can already be in the conductor's session while the window
+    // still shows the preceding bar. Keep its menu and selection on the same frame.
+    fn displayed_project<'v>(
+        &mut self,
+        view: &'v View,
+        tick: f64,
+        selection: Selection,
+    ) -> &'v Project {
+        let project = view.project_at(tick);
+        if self.selected.is_some_and(|(t, p)| {
+            selection != Selection::Clip(t, p.clip)
+                || (self.changes.is_empty()
+                    && project
+                        .track(t)
+                        .is_none_or(|track| !track.timeline.contains(&p)))
+        }) {
+            self.selected = None;
+        }
+        project
     }
 
     /// Only the original gesture may move this placement. Its release frame still
