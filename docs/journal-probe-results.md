@@ -6,16 +6,17 @@ all 28 cores open to git workers), Git 2.56.1, ZFS `rpool/USERDATA/jochen_4vpivp
 (`$HOME/.cache`). Real plugin: Surge XT 1.3.4 CLAP
 (`clap:org.surge-synth-team.surge-xt`, 12 distinct captured `.state` blobs of
 50,208 bytes each). Measurements were taken with `km-probe-journal` on a quiet
-host (`2026-12-11T10:10:26Z` to `10:12:43Z`).
+host (`2026-12-11T10:23:48Z` to `10:26:02Z`) on commit `667a6739` (with
+`Track.color` in every `track.json`).
 
 ## Gate: proposed decision
 
 | Question | Measurement | Gate | Outcome |
 |---|---|---|---|
-| Commit latency (2-hour jam, default `core.fsync`) | p50 = 9.92 ms, p99 = 18.26 ms, max = 44.22 ms (2,880 commits) | p99 < 50 ms | pass |
-| 128-frame Surge XT audio during 5 commits/s and `git gc` | 0 late slots of 34,120 scheduled slots (0 of 753 commit-overlapping, 0 of 371 GC-overlapping) | no added late blocks | pass |
-| Repo growth over 2 hours (3 Surge XT tracks) | worktree 247.3 KiB; `.git` 51.4 MiB on disk pre-GC (3,077.4 KiB logical), 2.49 MiB post-GC | bounded growth | pass |
-| Load times (`HEAD`, `HEAD~2000`, worktree) | worktree 0.95 ms; `HEAD` 6.87 / 6.02 ms; `HEAD~2000` 25.40 / 5.66 ms | fast enough for UI scrub/open | pass |
+| Commit latency (2-hour jam, default `core.fsync`) | p50 = 9.52 ms, p99 = 17.05 ms, max = 19.51 ms (2,880 commits) | p99 < 50 ms | pass |
+| 128-frame Surge XT audio during 5 commits/s and `git gc` | 0 late slots of 34,119 scheduled slots (0 of 758 commit-overlapping, 0 of 369 GC-overlapping) | no added late blocks | pass |
+| Repo growth over 2 hours (3 Surge XT tracks) | worktree 247.3 KiB; `.git` 52.6 MiB on disk pre-GC (3,081.2 KiB logical), 2.49 MiB post-GC | bounded growth | pass |
+| Load times (`HEAD`, `HEAD~2000`, worktree) | worktree 1.00 ms; `HEAD` 8.18 / 6.34 ms; `HEAD~2000` 37.57 / 6.87 ms | fast enough for UI scrub/open | pass |
 
 Decision: use system `git` plumbing with default Linux `core.fsync`
 (`committed,-loose-object` in Git 2.56.1) on one background journal thread and
