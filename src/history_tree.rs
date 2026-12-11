@@ -29,8 +29,39 @@ pub struct StepInfo {
     pub on_line: bool,
     /// Children besides the one redo would take: [`HistoryTree::branches_at`].
     pub branches: usize,
+    /// The child redo takes from here, for the journal to keep.
+    pub last_child: Option<u64>,
     /// False once evicted: going there needs its state from elsewhere.
     pub has_snapshot: bool,
+}
+
+/// A step as saved, to rebuild a tree with [`HistoryTree::from_records`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepRecord<T> {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub author: Author,
+    pub label: String,
+    pub rev: u64,
+    pub last_child: Option<u64>,
+    pub snapshot: Option<T>,
+}
+
+/// Why saved records do not make a tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    /// Not exactly one record without a parent: how many there are.
+    Roots(usize),
+    /// Two records with this id.
+    DuplicateId(u64),
+    /// This step's parent is not among the records.
+    UnknownParent(u64),
+    /// This step never reaches the root: it sits on a cycle or below one.
+    Cycle(u64),
+    /// The cursor is not among the records.
+    UnknownCursor(u64),
+    /// This step's `last_child` is not one of its children.
+    BadLastChild(u64),
 }
 
 /// Why a move did not happen. Nothing changed.
@@ -93,6 +124,84 @@ impl<T> HistoryTree<T> {
             next_id: 1,
             journaled,
         }
+    }
+
+    /// The tree saved records describe, with `cursor` as its cursor. Every
+    /// ancestor of the cursor is pointed at it, as a move would; a step with
+    /// children but no `last_child` takes its newest child. New ids start
+    /// above every given one.
+    pub fn from_records(
+        records: Vec<StepRecord<T>>,
+        cursor: u64,
+        journaled: bool,
+    ) -> Result<Self, RecordError> {
+        let mut nodes = BTreeMap::new();
+        for record in records {
+            let node = Node {
+                parent: record.parent,
+                children: Vec::new(),
+                last_child: record.last_child,
+                author: record.author,
+                label: record.label,
+                rev: record.rev,
+                state: record.snapshot,
+            };
+            if nodes.insert(record.id, node).is_some() {
+                return Err(RecordError::DuplicateId(record.id));
+            }
+        }
+        let roots: Vec<u64> = nodes
+            .iter()
+            .filter(|(_, node)| node.parent.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let [root] = roots[..] else {
+            return Err(RecordError::Roots(roots.len()));
+        };
+        let links: Vec<(u64, u64)> = nodes
+            .iter()
+            .filter_map(|(id, node)| node.parent.map(|parent| (parent, *id)))
+            .collect();
+        for (parent, child) in links {
+            let parent = nodes
+                .get_mut(&parent)
+                .ok_or(RecordError::UnknownParent(child))?;
+            parent.children.push(child);
+        }
+        let mut reached = HashSet::from([root]);
+        let mut open = vec![root];
+        while let Some(id) = open.pop() {
+            for child in &nodes[&id].children {
+                if reached.insert(*child) {
+                    open.push(*child);
+                }
+            }
+        }
+        if let Some(id) = nodes.keys().find(|id| !reached.contains(id)) {
+            return Err(RecordError::Cycle(*id));
+        }
+        if !nodes.contains_key(&cursor) {
+            return Err(RecordError::UnknownCursor(cursor));
+        }
+        for (id, node) in &mut nodes {
+            match node.last_child {
+                Some(child) if !node.children.contains(&child) => {
+                    return Err(RecordError::BadLastChild(*id));
+                }
+                Some(_) => {}
+                None => node.last_child = node.children.last().copied(),
+            }
+        }
+        let next_id = nodes.keys().last().map_or(0, |id| id + 1);
+        let mut tree = Self {
+            nodes,
+            root,
+            cursor,
+            next_id,
+            journaled,
+        };
+        tree.point_ancestors_at(cursor);
+        Ok(tree)
     }
 
     /// A landed change: a new child of the cursor, which moves to it. When
@@ -270,6 +379,7 @@ impl<T> HistoryTree<T> {
             rev: node.rev,
             on_line: line.contains(id),
             branches: node.children.len().saturating_sub(1),
+            last_child: node.last_child,
             has_snapshot: node.state.is_some(),
         });
         Arc::new(steps.collect())
