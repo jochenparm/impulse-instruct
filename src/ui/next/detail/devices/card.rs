@@ -340,7 +340,7 @@ pub(super) fn out(ui: &mut Ui, chain: &Chain<'_>, height: f32, extra: impl FnOnc
     identify(&card.response, "device.chain.out", "Track output");
 }
 
-/// Two cycles of the shape (one envelope), as unit levels.
+/// Two cycles of the shape (one envelope, every step), as unit levels.
 fn curve(m: &Modulator, points: usize) -> Vec<f64> {
     let unit = Modulator {
         min: 0.0,
@@ -348,15 +348,19 @@ fn curve(m: &Modulator, points: usize) -> Vec<f64> {
         ..m.clone()
     };
     let e = &m.envelope;
-    let held = f64::from(e.attack_ticks + e.decay_ticks).max(1.0);
-    let (span, gate) = if m.shape == Shape::Envelope {
-        let gate = NoteGate {
-            triggered_at: 0.0,
-            released_at: Some(held * 2.0),
-        };
-        (held * 2.0 + f64::from(e.release_ticks), Some(gate))
-    } else {
-        (f64::from(m.period_ticks.max(1)) * 2.0, None)
+    let held = (f64::from(e.attack_ticks) + f64::from(e.decay_ticks)).max(1.0);
+    let period = f64::from(m.period_ticks.max(1));
+    let (span, gate) = match m.shape {
+        Shape::Envelope => {
+            let gate = NoteGate {
+                triggered_at: 0.0,
+                released_at: Some(held * 2.0),
+            };
+            (held * 2.0 + f64::from(e.release_ticks), Some(gate))
+        }
+        // One period holds one step.
+        Shape::Step => (period * m.steps.len().max(1) as f64, None),
+        _ => (period * 2.0, None),
     };
     (0..points)
         .map(|i| unit.value_with_gate(span * i as f64 / (points - 1) as f64, gate))
@@ -479,6 +483,27 @@ mod tests {
             "the attack rises towards full"
         );
         assert!(envelope[15] < 0.01);
+    }
+
+    #[test]
+    fn a_step_curve_shows_its_whole_sequence() {
+        let steps = Modulator {
+            shape: Shape::Step,
+            steps: vec![0.0, 0.0, 0.0, 1.0],
+            ..Modulator::default()
+        };
+        assert!(curve(&steps, 48).iter().any(|v| *v > 0.99));
+    }
+
+    #[test]
+    fn long_envelope_stages_do_not_overflow() {
+        let mut long = Modulator {
+            shape: Shape::Envelope,
+            ..Modulator::default()
+        };
+        long.envelope.attack_ticks = u32::MAX;
+        long.envelope.decay_ticks = u32::MAX;
+        assert!(curve(&long, 8).iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     #[test]
