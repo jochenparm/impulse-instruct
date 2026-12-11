@@ -21,6 +21,7 @@ mod x11;
 
 mod browser;
 mod clock;
+mod editors;
 mod midi;
 mod next;
 mod scenes;
