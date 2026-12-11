@@ -58,24 +58,21 @@ impl Header {
     pub fn length(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
         let clip = ctx.clip;
         let bar = f64::from(ctx.bar);
-        let mut bars = self.length.unwrap_or(f64::from(clip.len) / bar);
-        // An unfocused readout is compact; its editable text must round-trip exact ticks.
-        let editing = ui.memory(|m| m.has_focus(ui.next_auto_id()));
+        // DragValue selects the displayed text on click and parses it on blur.
+        // Give it the same compact value in both modes; the clip keeps its exact ticks
+        // until the user actually changes that value.
+        let mut bars = self
+            .length
+            .unwrap_or_else(|| egui::emath::round_to_decimals(f64::from(clip.len) / bar, 2));
+        let range =
+            bars.min(f64::from(SIXTEENTH) / bar)..=bars.max(f64::from(MAX_CLIP_TICKS) / bar);
         let unit = if bars == 1.0 { " bar" } else { " bars" };
         let length = control(
             ui.add(
                 DragValue::new(&mut bars)
-                    .range(
-                        f64::from(clip.len.min(SIXTEENTH)) / bar..=f64::from(MAX_CLIP_TICKS) / bar,
-                    )
+                    .range(range)
                     .speed(0.05)
-                    .custom_formatter(|v, _| {
-                        if editing {
-                            v.to_string()
-                        } else {
-                            egui::emath::format_with_decimals_in_range(v, 0..=2)
-                        }
-                    })
+                    .custom_formatter(|v, _| egui::emath::format_with_decimals_in_range(v, 0..=2))
                     .prefix("Length ")
                     .suffix(unit)
                     .update_while_editing(false),

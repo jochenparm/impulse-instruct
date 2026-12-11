@@ -514,3 +514,47 @@ fn leaving_an_unedited_clip_header_length_preserves_off_grid_ticks() {
         1000
     );
 }
+
+#[test]
+fn typing_replaces_the_whole_off_grid_clip_header_length() {
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::SetClipLength {
+            clip: ClipId(1),
+            len: 1000,
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut header = header::Header::default();
+    let tree = header_frame(&ctx, &mut header, &h, vec![]);
+    let at = center(&tree, "clip.1.length");
+    header_frame(
+        &ctx,
+        &mut header,
+        &h,
+        vec![Event::PointerMoved(at), pointer(at, true)],
+    );
+    header_frame(&ctx, &mut header, &h, vec![pointer(at, false)]);
+    header_frame(&ctx, &mut header, &h, vec![]);
+    header_frame(&ctx, &mut header, &h, vec![Event::Text("2".into())]);
+    header_frame(
+        &ctx,
+        &mut header,
+        &h,
+        vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    header_frame(&ctx, &mut header, &h, vec![]);
+    transact(&h, vec![Command::Stop]);
+    assert_eq!(
+        h.view().session.project.clip(ClipId(1)).unwrap().1.len,
+        7680
+    );
+}
