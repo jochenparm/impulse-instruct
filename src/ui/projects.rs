@@ -192,6 +192,11 @@ impl Projects {
         self.queued = false;
     }
 
+    /// Save at the next chance, as Ctrl+S does.
+    pub fn save(&mut self) {
+        self.queued = true;
+    }
+
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
     }

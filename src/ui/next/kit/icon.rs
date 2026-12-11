@@ -3,9 +3,10 @@
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
     ICON_CHEVRON_RIGHT, ICON_DESCRIPTION, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_GRAPHIC_EQ,
-    ICON_HEADPHONES, ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_OPEN_IN_NEW, ICON_PIANO, ICON_PLAY_ARROW,
-    ICON_POWER_SETTINGS_NEW, ICON_PREVIEW, ICON_QUEUE_MUSIC, ICON_RADIO_BUTTON_CHECKED,
-    ICON_SEARCH, ICON_STOP, ICON_TUNE, ICON_VOLUME_OFF,
+    ICON_HEADPHONES, ICON_HISTORY, ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_OPEN_IN_NEW, ICON_PIANO,
+    ICON_PLAY_ARROW, ICON_POWER_SETTINGS_NEW, ICON_PREVIEW, ICON_QUEUE_MUSIC,
+    ICON_RADIO_BUTTON_CHECKED, ICON_REDO, ICON_SEARCH, ICON_STOP, ICON_TUNE, ICON_UNDO,
+    ICON_VOLUME_OFF,
 };
 
 use crate::ui::next::tokens::ICON_SIZE;
@@ -31,6 +32,9 @@ pub enum Icon {
     Folder,
     Expand,
     Collapse,
+    Undo,
+    Redo,
+    History,
 }
 
 impl Icon {
@@ -55,6 +59,9 @@ impl Icon {
             Self::Folder => ICON_FOLDER_OPEN,
             Self::Expand => ICON_CHEVRON_RIGHT,
             Self::Collapse => ICON_EXPAND_MORE,
+            Self::Undo => ICON_UNDO,
+            Self::Redo => ICON_REDO,
+            Self::History => ICON_HISTORY,
         };
         glyph.rich_text().size(ICON_SIZE)
     }

@@ -75,7 +75,7 @@ pub struct Shell {
     epoch: u64,
     previous_input_held: bool,
     transport: transport::Transport,
-    ask: ask::Ask,
+    ask: ask::Line,
     api: Option<String>,
 }
 
@@ -111,7 +111,7 @@ impl Shell {
             epoch,
             previous_input_held: false,
             transport: transport::Transport::default(),
-            ask: ask::Ask::default(),
+            ask: ask::Line::default(),
             api,
         }
     }
@@ -207,10 +207,18 @@ impl eframe::App for Shell {
                 ui.horizontal_wrapped(|ui| {
                     let project_activity = projects.as_ref().map(|p| self.projects.menu(ui, p));
                     self.transport.show(ui, &self.workspace.handle, &view);
-                    ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
-                        self.ask.show(ui, &self.workspace)
-                    });
-                    history::show(ui, &self.workspace.handle, &view);
+                    let action = ui
+                        .add_enabled_ui(!self.projects.has_dialog(), |ui| {
+                            self.ask.show(ui, &self.workspace)
+                        })
+                        .inner;
+                    match action {
+                        Some(ask::Action::Show(next)) => self.window.view = next,
+                        Some(ask::Action::Undo) => drop(self.workspace.handle.undo()),
+                        Some(ask::Action::Redo) => drop(self.workspace.handle.redo()),
+                        Some(ask::Action::Save) => self.projects.save(),
+                        None => {}
+                    }
                     let audio = self.workspace.engine.audio.info().map_or_else(
                         || "Audio off".into(),
                         |a| {
@@ -242,6 +250,8 @@ impl eframe::App for Shell {
                             *open = !*open;
                         }
                     }
+                    // After the panel toggles, so that a new step never moves them.
+                    history::show(ui, &self.workspace.handle, &view);
                 });
             });
             layout::show(
