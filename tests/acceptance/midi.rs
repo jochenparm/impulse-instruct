@@ -1,0 +1,208 @@
+use super::app::{App, Opts, SINE};
+use super::keyboard::Keyboard;
+use super::sound::{RATE, peak, pitch_hz};
+use kapellmeister::midi::monitor::TRACK_CLIENT;
+use serde_json::{Value, json};
+
+#[test]
+#[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
+fn ci_10_armed_keyboard() {
+    play_and_record(Opts::default(), SINE);
+}
+
+#[test]
+#[ignore = "requires the local Surge XT CLAP and the ALSA sequencer"]
+fn local_10_armed_keyboard() {
+    let surge = std::env::home_dir()
+        .expect("home")
+        .join(".clap/Surge XT.clap");
+    play_and_record(
+        Opts {
+            plugins: vec![surge],
+            ..Opts::default()
+        },
+        "clap:org.surge-synth-team.surge-xt",
+    );
+}
+
+fn cmd(app: &App, body: Value) -> Value {
+    let (status, reply) = app.post("/api/cmd", body);
+    assert_eq!(status, 200, "command refused: {reply}");
+    reply
+}
+
+fn get(app: &App, path: &str) -> Value {
+    let (status, reply) = app.get(path);
+    assert_eq!(status, 200, "{path}: {reply}");
+    reply
+}
+
+fn note_events(app: &App, client: i32, port: i32, direction: &str, pitch: u8) -> Vec<Value> {
+    get(app, "/api/midi/monitor?since=0")
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["client"] == client
+                && e["port"] == port
+                && e["dir"] == direction
+                && e["msg"]["key"] == pitch
+        })
+        .map(|e| e["msg"].clone())
+        .collect()
+}
+
+fn note_pair(pitch: u8, velocity: u8) -> [Value; 2] {
+    [
+        json!({"type":"note_on","key":pitch,"velocity":velocity,"channel":0}),
+        json!({"type":"note_off","key":pitch,"velocity":0,"channel":0}),
+    ]
+}
+
+fn wait_for_release(app: &App, kb: &Keyboard, pitch: u8, velocity: u8) {
+    app.until("note-on and release from the keyboard", 5.0, |app| {
+        (note_events(app, kb.addr.client, kb.addr.port, "in", pitch) == note_pair(pitch, velocity))
+            .then_some(())
+    });
+}
+
+fn take_notes(state: &Value, track: i64) -> Option<&Vec<Value>> {
+    let tracks = state["project"]["tracks"].as_array()?;
+    let clips = tracks.iter().find(|t| t["id"] == track)?["clips"].as_array()?;
+    clips.iter().find(|c| c["name"] == "Take 1")?["notes"].as_array()
+}
+
+fn play_and_record(opts: Opts, instrument: &str) {
+    let app = App::start(opts);
+    let armed = cmd(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
+        .as_i64()
+        .unwrap();
+    cmd(
+        &app,
+        json!({"cmd":"set_instrument","track":armed,"plugin":instrument}),
+    );
+    app.until("instrument running", 15.0, |app| {
+        get(app, "/api/engine")["strips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s["slot"]["track"] == armed && s["plugin"] == instrument && s["state"] == "running"
+            })
+            .then_some(())
+    });
+
+    app.click(&app.find("MIDI monitor"));
+    app.click(&app.find("Record: off"));
+    app.click(&app.near("Keys", "Off"));
+    app.until("track armed while stopped", 5.0, |app| {
+        let perf = &get(app, "/api/project")["performance"];
+        (perf["record"] == armed && perf["playing"] == false).then_some(())
+    });
+    let keyboard = Keyboard::open();
+    let routing = get(&app, "/api/midi/routes");
+    assert!(routing["routes"].as_array().unwrap().is_empty());
+    let receiver = i32::try_from(routing["client"].as_i64().unwrap()).unwrap();
+    app.until("app subscribed to the unrouted keyboard", 5.0, |_| {
+        keyboard.subscribed_by(receiver).then_some(())
+    });
+    let ports = get(&app, "/api/midi/routes");
+    let source = ports["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["client"] == keyboard.addr.client && p["port"] == keyboard.addr.port)
+        .expect("keyboard listed by its numeric address")["name"]
+        .as_str()
+        .unwrap();
+
+    assert!(
+        peak(&app.record_sink(0.25)) < 0.001,
+        "expected silence before playing"
+    );
+    keyboard.note_to(receiver, 69, 100, 1500);
+    let sound = app.record_sink(0.5);
+    assert!(peak(&sound) > 0.01, "armed instrument was silent");
+    let hz = pitch_hz(&sound, RATE).expect("pitch of the live A4");
+    assert!((hz - 440.0).abs() < 5.0, "live A4 was {hz} Hz");
+    wait_for_release(&app, &keyboard, 69, 100);
+
+    app.click(&app.find("PLAY"));
+    // The conductor can accept Play before the audio callback starts the clock.
+    app.until("PLAY lit and transport past the first tick", 5.0, |app| {
+        let tree = app.tree();
+        (tree.find("PLAY")?.toggled == Some(true) && tree.find("1.1.000").is_none()).then_some(())
+    });
+    for (pitch, velocity) in [(61, 87), (64, 101)] {
+        keyboard.note_to(receiver, pitch, velocity, 250);
+        wait_for_release(&app, &keyboard, pitch, velocity);
+    }
+    app.click(&app.find("STOP"));
+    let notes = app.until("recorded take", 5.0, |app| {
+        let state = get(app, "/api/project");
+        if state["performance"]["playing"] != false {
+            return None;
+        }
+        take_notes(&state, armed).cloned()
+    });
+    let played: Vec<_> = notes
+        .iter()
+        .map(|n| (n["pitch"].as_u64().unwrap(), n["vel"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(played, [(61, 87), (64, 101)]);
+    // At the project's 120 BPM each 250 ms note lasts 480 ticks.
+    for note in &notes {
+        let ticks = note["len"].as_u64().unwrap();
+        assert!(
+            (360..=600).contains(&ticks),
+            "250 ms note recorded as {ticks} ticks: {note}"
+        );
+    }
+    assert!(notes[0]["start"].as_u64().unwrap() < notes[1]["start"].as_u64().unwrap());
+
+    // Read the incoming rows in the real monitor. The outgoing rows name the track.
+    app.click(&app.find("In"));
+    app.until("incoming notes visible in the monitor", 5.0, |app| {
+        let tree = app.tree();
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.name())
+            .filter(|line| line.contains(source))
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        [
+            "note on C#4 87",
+            "note off C#4",
+            "note on E4 101",
+            "note off E4",
+        ]
+        .iter()
+        .all(|ending| labels.iter().any(|line| line.ends_with(ending)))
+        .then_some(())
+    });
+    app.shot("midi-monitor");
+
+    let other = cmd(&app, json!({"cmd":"add_track","name":"Routed"}))["created"][0]["track"]
+        .as_i64()
+        .unwrap();
+    cmd(
+        &app,
+        json!({"cmd":"add_route","from":{"kind":"port","name":source},"to":{"kind":"track","track":other}}),
+    );
+    app.until("explicit route live", 5.0, |app| {
+        get(app, "/api/midi/routes")["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["live"] == true && r["to"]["track"] == other)
+            .then_some(())
+    });
+    assert_eq!(get(&app, "/api/project")["performance"]["record"], armed);
+    keyboard.note_to(receiver, 72, 91, 250);
+    wait_for_release(&app, &keyboard, 72, 91);
+    app.until("release on explicit destination", 5.0, |app| {
+        (note_events(app, TRACK_CLIENT, other as i32, "out", 72) == note_pair(72, 91)).then_some(())
+    });
+    assert!(note_events(&app, TRACK_CLIENT, armed as i32, "out", 72).is_empty());
+}

@@ -11,10 +11,12 @@
 //! tree, the recorded sound and the project).
 
 mod app;
+mod keyboard;
 mod report;
 mod sound;
 mod tree;
 mod x11;
 
+mod midi;
 mod step00;
 mod step01;
