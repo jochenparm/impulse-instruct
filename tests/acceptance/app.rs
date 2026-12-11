@@ -609,6 +609,10 @@ impl App {
         self.press(node, 3);
     }
 
+    pub fn scroll_down(&self, node: &Node) {
+        self.press(node, 5);
+    }
+
     /// A click with `modifiers` held, such as `"ctrl"` or `"ctrl+shift"`.
     pub fn click_with(&self, node: &Node, modifiers: &str) {
         let _held: Vec<Held> = modifiers.split('+').map(|key| self.hold(key)).collect();

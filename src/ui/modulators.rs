@@ -105,15 +105,21 @@ impl Modulators {
             }
             for (slot, label, bank) in &banks {
                 ui.menu_button(label, |ui| {
-                    for p in bank.info.iter().filter(|p| p.automatable) {
-                        let dest = ModTarget::Param {
-                            insert: *slot,
-                            id: p.id,
-                        };
-                        if ui.selectable_value(target, dest, &p.name).clicked() {
-                            ui.close();
-                        }
-                    }
+                    let frame = egui::Frame::menu(ui.style());
+                    let height = ui.ctx().content_rect().height() - frame.total_margin().sum().y;
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            for p in bank.info.iter().filter(|p| p.automatable) {
+                                let dest = ModTarget::Param {
+                                    insert: *slot,
+                                    id: p.id,
+                                };
+                                if ui.selectable_value(target, dest, &p.name).clicked() {
+                                    ui.close();
+                                }
+                            }
+                        });
                 });
             }
         });
