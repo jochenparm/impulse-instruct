@@ -4,7 +4,7 @@ use crate::{
     command::{Author, Command},
     conductor::Handle,
     engine::{params::Parameters, supervisor::SlotKey},
-    midi::io::MidiRequest,
+    midi::router::LearnTarget,
     model::{LockTarget, ParamTarget, Project},
     ui::{instrument::plain_value, next::devices::first_params},
 };
@@ -178,6 +178,7 @@ impl Panel {
             .to_owned();
         let caption = kit::KnobFace {
             readout: Some(&value),
+            hover_keys: true,
             modulation: modulator.map(|m| (norm(p, m.min), norm(p, m.max))),
             upcoming: prepared.is_some(),
             step: (p.steps > 0).then(|| 1.0 / p.steps as f32),
@@ -187,29 +188,7 @@ impl Panel {
                 kit::parameter_knob(ui, &name, &p.name, &mut position, chain.color, caption)
             })
             .inner;
-        let mut changed = response.changed();
-        if response.enabled()
-            && response.hovered()
-            && !response.has_focus()
-            && !ui.ctx().text_edit_focused()
-        {
-            let step = if p.steps > 0 {
-                1.0 / p.steps as f32
-            } else {
-                0.01
-            };
-            let direction =
-                i32::from(crate::ui::widgets::dir_key_down(
-                    ui,
-                    Key::ArrowRight,
-                    Key::D,
-                )) - i32::from(crate::ui::widgets::dir_key_down(ui, Key::ArrowLeft, Key::A));
-            if direction != 0 {
-                position = (position + step * direction as f32).clamp(0.0, 1.0);
-                changed = true;
-            }
-        }
-        if changed {
+        if response.changed() && (self.drag.is_none() || held.is_some()) {
             let value = plain_value(p, position);
             if bank.preview(p.id, value) {
                 self.drag = Some(Drag {
@@ -273,10 +252,17 @@ impl Panel {
             ] {
                 if kit::button(ui, &format!("{name}.{id}"), label).clicked() {
                     actions.message = Some(
-                        match chain.handle.shared().midi(MidiRequest::Learn {
-                            epoch: chain.view.epoch(),
-                            target: on.then_some((chain.track.id, target)),
-                        }) {
+                        match if on {
+                            LearnTarget::capture(
+                                &chain.view.session.project,
+                                chain.track.id,
+                                target,
+                            )
+                            .ok_or_else(|| "The parameter device is unavailable".to_owned())
+                            .and_then(|target| chain.handle.learn_controller(Some(target)))
+                        } else {
+                            chain.handle.learn_controller(None)
+                        } {
                             Ok(()) if on => format!("MIDI learn armed for {}", p.name),
                             Ok(()) => "MIDI learn cancelled".into(),
                             Err(e) => e,

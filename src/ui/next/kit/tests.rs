@@ -154,3 +154,57 @@ fn knob_accepts_keyboard_adjustments_at_its_limits() {
     });
     assert_eq!(value, 0.0);
 }
+
+#[test]
+fn device_keyboard_gesture_has_one_owner_while_another_knob_is_hovered() {
+    let ctx = context();
+    let mut values = [0.25, 0.5];
+    let mut second = egui::Pos2::ZERO;
+    let mut draw = |input, focus, values: &mut [f32; 2]| {
+        frame(&ctx, input, |ui| {
+            ui.horizontal(|ui| {
+                for (i, value) in values.iter_mut().enumerate() {
+                    let name = ["first", "second"][i];
+                    let r = parameter_knob(
+                        ui,
+                        name,
+                        name,
+                        value,
+                        tokens::TRACKS[0].1,
+                        KnobFace {
+                            hover_keys: true,
+                            ..Default::default()
+                        },
+                    );
+                    if i == 0 && focus {
+                        r.request_focus();
+                    }
+                    if i == 1 {
+                        second = r.rect.center();
+                    }
+                }
+            });
+        });
+        second
+    };
+    let hover = draw(RawInput::default(), true, &mut values);
+    draw(
+        RawInput {
+            events: vec![
+                Event::PointerMoved(hover),
+                Event::Key {
+                    key: Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+            ..Default::default()
+        },
+        false,
+        &mut values,
+    );
+    assert!(values[0] > 0.25);
+    assert_eq!(values[1], 0.5);
+}

@@ -139,6 +139,15 @@ pub enum Request {
     /// there and that project's epoch.  It is refused whole if it would
     /// create anything else here, or if another project is open by now.
     TxExpecting(Transaction, Reply, Vec<Created>, u64),
+    /// An immediate parameter edit prepared for exactly this device (None means a missing device).
+    TxForDevice {
+        tx: Transaction,
+        track: TrackId,
+        insert: Option<InsertId>,
+        plugin: Option<String>,
+        epoch: u64,
+        reply: Reply,
+    },
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>, Option<u64>),
     Redo(Option<Sender<Option<String>>>, Option<u64>),
@@ -652,6 +661,26 @@ impl Handle {
         outcome
     }
 
+    pub(crate) fn submit_device_edit(
+        &self,
+        epoch: u64,
+        track: TrackId,
+        insert: Option<InsertId>,
+        plugin: Option<String>,
+        tx: Transaction,
+    ) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::TxForDevice {
+            epoch,
+            track,
+            insert,
+            plugin,
+            tx,
+            reply,
+        });
+        outcome
+    }
+
     /// Send a transaction that was prepared on a copy of the project, with
     /// what it created there (`expect`, in order).
     ///
@@ -960,6 +989,30 @@ impl Conductor {
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
                     self.schedule(tx, reply, gesture_start, None);
+                }
+            }
+            Request::TxForDevice {
+                epoch,
+                track,
+                insert,
+                plugin,
+                tx,
+                reply,
+            } => {
+                if self.still_open(Some(epoch), &tx, Some(&reply)) {
+                    if tx.at != At::Now
+                        || !self
+                            .session
+                            .project
+                            .track(track)
+                            .is_some_and(|t| t.parameter_plugin(insert) == plugin.as_deref())
+                    {
+                        let _ = reply.send(Err(Refusal::Invalid(
+                            "The device owning this parameter changed".into(),
+                        )));
+                    } else {
+                        self.schedule(tx, Some(reply), None, None);
+                    }
                 }
             }
             Request::TxExpecting(tx, reply, expect, epoch) => {

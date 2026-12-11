@@ -337,9 +337,21 @@ pub fn least_used_core(cores: &[u16], used: impl Iterator<Item = u16>) -> Option
         .map(|(c, _)| c)
 }
 
+/// The exact plugin and project whose native window or helper the caller saw.
+struct SlotIntent {
+    plugin: String,
+    pid: Option<u32>,
+    epoch: u64,
+}
+
 enum Ask {
-    Editor(SlotKey, bool, Sender<Result<(), String>>),
-    Reload(SlotKey, Sender<Result<(), String>>),
+    Editor(
+        SlotKey,
+        Option<SlotIntent>,
+        bool,
+        Sender<Result<(), String>>,
+    ),
+    Reload(SlotKey, Option<SlotIntent>, Sender<Result<(), String>>),
     Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
     /// The plugin key the asker means (`None`: whatever the slot holds).
     State(SlotKey, Option<String>, Sender<Result<Vec<u8>, String>>),
@@ -513,14 +525,47 @@ impl Supervisor {
 
     /// Open or close a plugin's own window.
     pub fn slot_editor(&self, slot: SlotKey, open: bool) -> Result<(), String> {
-        self.ask(|reply| Ask::Editor(slot, open, reply))
+        self.ask(|reply| Ask::Editor(slot, None, open, reply))
     }
 
     /// Restart a crashed or failed plugin with its last state.
     pub fn slot_reload(&self, slot: SlotKey) -> Result<(), String> {
-        self.ask(|reply| Ask::Reload(slot, reply))
+        self.ask(|reply| Ask::Reload(slot, None, reply))
     }
 
+    pub(crate) fn slot_editor_for(
+        &self,
+        device: StripInfo,
+        epoch: u64,
+        open: bool,
+    ) -> Result<(), String> {
+        self.ask(|reply| {
+            Ask::Editor(
+                device.slot,
+                Some(SlotIntent {
+                    plugin: device.plugin,
+                    pid: device.pid,
+                    epoch,
+                }),
+                open,
+                reply,
+            )
+        })
+    }
+
+    pub(crate) fn slot_reload_for(&self, device: StripInfo, epoch: u64) -> Result<(), String> {
+        self.ask(|reply| {
+            Ask::Reload(
+                device.slot,
+                Some(SlotIntent {
+                    plugin: device.plugin,
+                    pid: device.pid,
+                    epoch,
+                }),
+                reply,
+            )
+        })
+    }
     /// A plugin's parameters and their values.
     pub fn slot_params(&self, slot: SlotKey) -> Result<Vec<ParamInfo>, String> {
         self.ask(|reply| Ask::Params(slot, reply))
@@ -1727,17 +1772,52 @@ impl State {
         }
     }
 
+    fn check_slot_intent(
+        &self,
+        key: SlotKey,
+        intent: &SlotIntent,
+        view: &View,
+    ) -> Result<(), String> {
+        if intent.epoch != view.epoch() || intent.epoch != self.opened.unwrap_or(0) {
+            return Err(crate::conductor::REPLACED.into());
+        }
+        let project = &view.session.project;
+        let wanted = match key {
+            SlotKey::Instrument { track } => {
+                project.track(track).and_then(|t| t.parameter_plugin(None))
+            }
+            SlotKey::Insert { insert } => project.insert(insert).map(|(_, _, i)| i.plugin.as_str()),
+        };
+        let hosted = self.slots.get(&key);
+        if wanted != Some(intent.plugin.as_str())
+            || !hosted.is_some_and(|s| {
+                s.plugin == intent.plugin && s.helper.as_ref().map(HelperClient::pid) == intent.pid
+            })
+        {
+            return Err(format!("The slot no longer holds {}", intent.plugin));
+        }
+        Ok(())
+    }
+
     fn answer(&mut self, ask: Ask) {
         // A request made for a project that is no longer open: once the
         // conductor has opened another, the slot it names is that one's.
-        let open = self.conductor.view().epoch();
+        let view = self.conductor.view();
+        if let Ask::Editor(key, Some(intent), _, reply) | Ask::Reload(key, Some(intent), reply) =
+            &ask
+            && let Err(why) = self.check_slot_intent(*key, intent, &view)
+        {
+            let _ = reply.send(Err(why));
+            return;
+        }
+        let open = view.epoch();
         let replaced = |epoch: Option<u64>| epoch.is_some_and(|e| e != open);
         let not_found = |key: SlotKey| match key {
             SlotKey::Instrument { track } => format!("track {} has no instrument", track.0),
             SlotKey::Insert { insert } => format!("{insert} is not running"),
         };
         let send: Box<dyn FnOnce()> = match ask {
-            Ask::Editor(key, open, reply) => {
+            Ask::Editor(key, _, open, reply) => {
                 let title = self.title(key);
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
@@ -1755,7 +1835,7 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::Reload(key, reply) => {
+            Ask::Reload(key, _, reply) => {
                 let result = match self.slots.get(&key).map(|s| s.state) {
                     None => Err(not_found(key)),
                     Some(SlotState::Running | SlotState::Loading) => Ok(()),
