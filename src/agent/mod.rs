@@ -38,8 +38,8 @@ use crate::engine::params::Parameters;
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{ListenPoint, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
-use crate::llm::chat::ChatBackend;
-use crate::llm::mock::MockBackend;
+use crate::llm::chat::{ChatBackend, Reply};
+use crate::llm::mock::{MockBackend, Script, ScriptBackend};
 use crate::model::{SceneId, TrackId};
 use crate::paths;
 
@@ -280,6 +280,37 @@ pub fn models(mock: bool) -> Models {
             )))),
         }
     })
+}
+
+/// Models that answer from a script ([`Script`]): each turn of a role takes
+/// that role's next replies.  They may plan and play, so the jam starts on
+/// them.  Profiles are not scripted: their writer gets the keyword mock.
+pub fn scripted_models(producer: Vec<Reply>, player: Vec<Reply>) -> Models {
+    let shared = |replies: Vec<Reply>| Arc::new(Mutex::new(VecDeque::from(replies)));
+    let (producer, player, mock) = (shared(producer), shared(player), models(true));
+    Arc::new(move |role, agent| {
+        if agent == profile::WRITER {
+            return mock(role, agent);
+        }
+        let replies = match role {
+            Role::Producer => &producer,
+            Role::Player => &player,
+        };
+        Model {
+            backend: Box::new(ScriptBackend(replies.clone())),
+            name: "script".into(),
+            note: None,
+            mock: false,
+        }
+    })
+}
+
+/// What answers instead of a model provider.
+pub enum StandIn {
+    /// `--mock`: the keyword mock; nothing is heard or said, no jam.
+    Keywords,
+    /// `--mock-script`: replies and what was heard from a file.
+    Script(Script),
 }
 
 fn plugins(registry: &Registry) -> Vec<PluginInfo> {
@@ -805,24 +836,28 @@ enum Finished {
     Sound(TrackId, Line),
 }
 
-/// Start the agents.  With `mock` they never call a provider; without a
-/// `supervisor` (no audio device) they cannot listen.
+/// Start the agents.  With a `stand_in` they never call a provider; without
+/// a `supervisor` (no audio device) they cannot listen.
 pub fn spawn(
     conductor: conductor::Handle,
     registry: Registry,
     supervisor: Option<Supervisor>,
     projects: Option<crate::projects::Handle>,
-    mock: bool,
+    stand_in: Option<StandIn>,
 ) -> Handle {
     let outside = Outside {
         projects,
         ..Outside::new(supervisor, paths::data_dir())
     };
-    let outside = match mock {
-        true => outside.without_provider(),
-        false => outside,
+    let (models, outside) = match stand_in {
+        None => (models(false), outside),
+        Some(StandIn::Keywords) => (models(true), outside.without_provider()),
+        Some(StandIn::Script(script)) => (
+            scripted_models(script.producer, script.player),
+            outside.scripted(script.heard),
+        ),
     };
-    spawn_with(conductor, registry, models(mock), outside)
+    spawn_with(conductor, registry, models, outside)
 }
 
 /// Start the agents on models and surroundings of the caller's choosing
@@ -1059,7 +1094,7 @@ impl Leader {
         };
         // Asked once a session, whatever comes of it: it is a billed call.
         self.asked.insert(plugin.clone());
-        let mut model = (self.models)(Role::Producer, PRODUCER);
+        let mut model = (self.models)(Role::Producer, profile::WRITER);
         if model.mock || !within_budget(config::get().budget_usd, session_spent_usd()) {
             return;
         }

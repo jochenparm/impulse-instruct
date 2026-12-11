@@ -4,8 +4,8 @@
 //! track of its own (`Voice`, without an instrument), so that the track's
 //! effects, fader and sends treat it like any other sound.  What the user
 //! says while holding the talk key is transcribed and becomes a prompt.
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,37 @@ pub fn no_provider() -> (Synth, Hears) {
         Arc::new(|_, _| Err(WHY.into())),
         Arc::new(|_| Err(WHY.into())),
     )
+}
+
+/// The stand-in's voice (`--mock-script`): whatever the line, half a second
+/// of 880 Hz, so that a test hears that something was said.
+pub fn tone(_text: &str, _voice: &str) -> Result<Speech, String> {
+    const RATE: u32 = 24_000;
+    let at = |i: u32| std::f32::consts::TAU * 880.0 * i as f32 / RATE as f32;
+    Ok(Speech {
+        samples: (0..RATE / 2).map(|i| 0.5 * at(i).sin()).collect(),
+        rate: RATE,
+    })
+}
+
+/// A clip whose every sample stays below this is silence.
+pub const SILENT: f32 = 0.001;
+
+/// What the stand-in hears in `clip` (`--mock-script`): the next of
+/// `heard`, unless the clip is silent.
+pub fn hear_scripted(clip: &Recording, heard: &mut VecDeque<String>) -> Result<String, String> {
+    if clip.samples.iter().all(|s| s.abs() < SILENT) {
+        return Err("the clip is silent".into());
+    }
+    heard
+        .pop_front()
+        .ok_or_else(|| "the script has nothing more to hear".into())
+}
+
+/// The stand-in's ear on a script's list of what was said.
+pub fn scripted_ears(heard: Vec<String>) -> Hears {
+    let heard = Mutex::new(VecDeque::from(heard));
+    Arc::new(move |clip| hear_scripted(clip, &mut heard.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 /// Plays speech on a track through the engine.  A track's input is kept

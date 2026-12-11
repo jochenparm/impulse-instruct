@@ -31,6 +31,7 @@ struct Args {
     log_level: log::LevelFilter,
     no_audio: bool,
     mock: bool,
+    mock_script: Option<String>,
     link: bool,
     audio_device: Option<String>,
     frames: Option<u32>,
@@ -66,6 +67,9 @@ OPTIONS:
                       kept awake while the app runs (more power)
   --mock              The Producer never calls a model provider: a keyword
                       stand-in answers (also used when no API key is set)
+  --mock-script <f>   Every agent answers from the JSON file f, and spoken
+                      clips are heard as its lines; no provider is called
+                      (tests; the format is in src/llm/mock.rs)
   --link              Join Ableton Link for tempo and bar-phase sync
   --ui-test           Serve the window's controls on GET /api/ui/tree (tests)
   -V, --version       Print the version
@@ -86,6 +90,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         audio_device: None,
         frames: None,
         mock: false,
+        mock_script: None,
         parallel_chains: false,
         ui_test: false,
     };
@@ -114,6 +119,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--no-audio" => parsed.no_audio = true,
             "--parallel-chains" => parsed.parallel_chains = true,
             "--mock" => parsed.mock = true,
+            "--mock-script" => parsed.mock_script = Some(value("--mock-script")?.clone()),
             "--ui-test" => parsed.ui_test = true,
             "--link" if kapellmeister::sync::LinkSync::is_supported() => parsed.link = true,
             "--link" => return Err("--link requires a build with the link feature".into()),
@@ -291,6 +297,14 @@ fn run(args: Args) -> anyhow::Result<()> {
         Some(host) => api::guard::parse_api_host(host).map_err(|e| anyhow::anyhow!(e))?,
         None => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     };
+    // A broken script ends the start before anything runs.
+    let stand_in = match (&args.mock_script, args.mock) {
+        (Some(file), _) => Some(agent::StandIn::Script(
+            kapellmeister::llm::mock::Script::load(file).map_err(|e| anyhow::anyhow!(e))?,
+        )),
+        (None, true) => Some(agent::StandIn::Keywords),
+        (None, false) => None,
+    };
     let api_guard = if args.no_api && args.osc_port.is_none() {
         None
     } else {
@@ -456,7 +470,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         registry.clone(),
         engine_api.supervisor.clone(),
         Some(projects.clone()),
-        args.mock,
+        stand_in,
     );
 
     let native_options = eframe::NativeOptions {

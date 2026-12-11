@@ -88,6 +88,14 @@ impl Outside {
         (self.synth, self.hear) = voice::no_provider();
         self
     }
+
+    /// The same, for a stand-in script (`--mock-script`): every line is
+    /// said as a short tone, and each clip with sound in it said the next
+    /// of `heard`.
+    pub fn scripted(mut self, heard: Vec<String>) -> Outside {
+        (self.synth, self.hear) = (Arc::new(voice::tone), voice::scripted_ears(heard));
+        self
+    }
 }
 
 /// Ears on the engine, or none when the app runs without an audio device.
