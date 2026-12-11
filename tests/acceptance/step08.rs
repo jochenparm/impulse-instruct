@@ -1,6 +1,6 @@
-//! Step 8: projects through the window's shortcuts and Project menu. A
-//! project saved by name, left for a new one and opened again sounds as it
-//! did; a restart reopens it, and an edit survives an interrupted exit.
+//! Step 8: projects by name. An edited project, named and checkpointed, left
+//! for a new one and opened again sounds as it did, checkpoint and all; a
+//! restart reopens it, and an edit survives an interrupted exit.
 
 use serde_json::{Value, json};
 
@@ -9,6 +9,7 @@ use crate::producer::{submit, tempo, view};
 use crate::sound;
 
 const NAME: &str = "Song";
+const CHECKPOINT: &str = "Octave up";
 
 fn current(app: &App) -> Value {
     app.get("/api/projects").1["current"].clone()
@@ -88,30 +89,29 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
     submit(app, json!([raised]));
     let a5 = |hz: f32, when: &str| assert!((hz - 880.0).abs() < 8.8, "{when}: {hz} Hz, not A5");
 
-    app.key("ctrl+s");
-    app.find("Save project as");
-    app.type_text(&format!("{NAME}\n"));
-    app.until("the project saved by name", 10.0, |a| {
-        let now = current(a);
-        (now["name"] == NAME && now["dirty"] == false && window_shows(a, "Button", "Lead"))
-            .then_some(())
-    });
+    let (status, body) = app.post("/api/projects/rename", json!({ "name": NAME }));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = app.post("/api/projects/checkpoint", json!({ "name": CHECKPOINT }));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(current(app)["checkpoints"], json!([CHECKPOINT]));
 
-    app.key("ctrl+n");
+    let (status, body) = app.post("/api/projects/new", json!({}));
+    assert_eq!(status, 200, "{body}");
     app.until("a new project", 10.0, |a| {
         (tracks(a) == 0
-            && current(a)["name"].is_null()
+            && current(a)["name"] == body["name"]
+            && body["name"] != NAME
             && window_shows(a, "Label", "Add a track to start a clip."))
         .then_some(())
     });
 
-    app.key("ctrl+o");
-    app.find("Open project");
-    app.click(&app.find(NAME));
+    let (status, body) = app.post("/api/projects/open", json!({ "name": NAME }));
+    assert_eq!(status, 200, "{body}");
     app.until("the project opened", 10.0, |a| {
         (tracks(a) == 1 && current(a)["name"] == NAME && window_shows(a, "Button", "Lead"))
             .then_some(())
     });
+    assert_eq!(current(app)["checkpoints"], json!([CHECKPOINT]));
     runs(app, plugin);
     a5(pitch(app), "opened");
 
@@ -127,7 +127,7 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
     assert_eq!(status, 200, "{body}");
     assert_eq!(app.stop(Signal::INT).code(), Some(130));
     app.restart();
-    app.until("the edit kept by the autosave", 10.0, |a| {
+    app.until("the edit kept in the project", 10.0, |a| {
         (tempo(a) == Some(101.0) && window_shows(a, "Button", "Lead")).then_some(())
     });
     assert_eq!(current(app)["name"], NAME);
