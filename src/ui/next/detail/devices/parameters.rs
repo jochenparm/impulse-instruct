@@ -1,0 +1,354 @@
+use super::{Actions, Chain, Device, Place, identify, kit, modulation, prefix, tokens};
+use crate::{
+    agent::profile::Profile,
+    command::{Author, Command},
+    conductor::Handle,
+    engine::{params::Parameters, supervisor::SlotKey},
+    midi::io::MidiRequest,
+    model::{LockTarget, ParamTarget, Project},
+    ui::{instrument::plain_value, next::devices::first_params},
+};
+use egui::{Key, Ui};
+use km_ipc::wire::ParamInfo;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Default)]
+pub(super) struct Panel {
+    lists: BTreeMap<SlotKey, ParamList>,
+    drag: Option<Drag>,
+}
+
+#[derive(Default)]
+struct ParamList {
+    bank: std::sync::Weak<Parameters>,
+    filter: String,
+    all: bool,
+    visible: Arc<[u32]>,
+}
+
+struct Drag {
+    slot: SlotKey,
+    plugin: String,
+    bank: Arc<Parameters>,
+    id: u32,
+    name: String,
+    before: f64,
+    value: f64,
+    position: f32,
+}
+
+fn configured(project: &Project, place: Place, plugin: &str, id: u32) -> Option<f64> {
+    match place {
+        Place::Instrument(track) => {
+            let instr = project.track(track)?.instrument.as_ref()?;
+            (instr.plugin == plugin)
+                .then(|| instr.params.get(&id).copied())
+                .flatten()
+        }
+        Place::Insert(insert) => {
+            let (_, _, effect) = project.insert(insert)?;
+            (effect.plugin == plugin)
+                .then(|| effect.params.get(&id).copied())
+                .flatten()
+        }
+    }
+}
+
+fn norm(p: &ParamInfo, v: f64) -> f32 {
+    if p.max <= p.min {
+        0.0
+    } else {
+        ((v - p.min) / (p.max - p.min)).clamp(0.0, 1.0) as f32
+    }
+}
+
+impl Panel {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        chain: &Chain<'_>,
+        device: &Device,
+        bank: &Arc<Parameters>,
+        profile: Option<&Profile>,
+        actions: &mut Actions,
+    ) {
+        let slot = device.place.slot();
+        let base = prefix(device.place);
+        let list = self.lists.entry(slot).or_default();
+        if bank.info.is_empty() {
+            ui.label("No parameters");
+            return;
+        }
+        let mut changed = !std::sync::Weak::ptr_eq(&list.bank, &Arc::downgrade(bank));
+        if kit::pill(
+            ui,
+            &format!("{base}.parameters"),
+            "All parameters",
+            list.all,
+        )
+        .clicked()
+        {
+            list.all = !list.all;
+            changed = true;
+        }
+        if list.all {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut list.filter).hint_text("Find parameter or group"),
+            );
+            identify(&field, &format!("{base}.search"), "Find parameter or group");
+            changed |= field.changed();
+        }
+        if changed {
+            list.bank = Arc::downgrade(bank);
+            list.visible = if list.all {
+                let query = list.filter.trim().to_lowercase();
+                bank.info
+                    .iter()
+                    .filter(|p| {
+                        query.is_empty()
+                            || p.name.to_lowercase().contains(&query)
+                            || p.group.to_lowercase().contains(&query)
+                    })
+                    .map(|p| p.id)
+                    .collect()
+            } else {
+                first_params(profile, &bank.info).into()
+            };
+        }
+        let ids = list.visible.clone();
+        if ids.is_empty() {
+            ui.label("No matching parameters");
+        }
+        // Four knobs per row, with the full plugin list virtualized.
+        egui::ScrollArea::vertical()
+            .id_salt((&base, "params"))
+            .max_height(tokens::KNOB_SIZE * 4.0)
+            .show_rows(
+                ui,
+                tokens::PARAM_ROW_HEIGHT,
+                ids.len().div_ceil(4),
+                |ui, rows| {
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            for &id in ids.iter().skip(row * 4).take(4) {
+                                let p = bank.get(id).expect("reported parameter");
+                                self.parameter(ui, chain, device, bank, p, actions);
+                            }
+                        });
+                    }
+                },
+            );
+    }
+
+    fn parameter(
+        &mut self,
+        ui: &mut Ui,
+        chain: &Chain<'_>,
+        device: &Device,
+        bank: &Arc<Parameters>,
+        p: &ParamInfo,
+        actions: &mut Actions,
+    ) {
+        let name = format!("{}.param.{}", prefix(device.place), p.id);
+        let held = self.drag.as_ref().filter(|d| {
+            d.slot == device.place.slot() && d.id == p.id && Arc::ptr_eq(&d.bank, bank)
+        });
+        let current = bank.current(p.id).unwrap_or(p.value);
+        let mut position = held.map_or_else(|| norm(p, current), |d| d.position);
+        let before = held.map_or(current, |d| d.before);
+        let modulator = device
+            .modulators
+            .iter()
+            .find(|(id, _)| *id == p.id)
+            .map(|(_, m)| m);
+        let prepared = chain.view.upcoming.as_ref().filter(|up| {
+            up.authors.iter().any(|a| matches!(a, Author::Agent(_)))
+                && configured(&up.project, device.place, &device.plugin, p.id).is_some_and(|next| {
+                    Some(next)
+                        != configured(
+                            chain.view.project_at(chain.handle.clock().1),
+                            device.place,
+                            &device.plugin,
+                            p.id,
+                        )
+                })
+        });
+        let value = format!("{:.3} {}", plain_value(p, position), p.unit)
+            .trim_end()
+            .to_owned();
+        let caption = kit::KnobFace {
+            readout: Some(&value),
+            modulation: modulator.map(|m| (norm(p, m.min), norm(p, m.max))),
+            upcoming: prepared.is_some(),
+            step: (p.steps > 0).then(|| 1.0 / p.steps as f32),
+        };
+        let response = ui
+            .add_enabled_ui(p.max > p.min, |ui| {
+                kit::parameter_knob(ui, &name, &p.name, &mut position, chain.color, caption)
+            })
+            .inner;
+        let mut changed = response.changed();
+        if response.enabled()
+            && response.hovered()
+            && !response.has_focus()
+            && !ui.ctx().text_edit_focused()
+        {
+            let step = if p.steps > 0 {
+                1.0 / p.steps as f32
+            } else {
+                0.01
+            };
+            let direction =
+                i32::from(crate::ui::widgets::dir_key_down(
+                    ui,
+                    Key::ArrowRight,
+                    Key::D,
+                )) - i32::from(crate::ui::widgets::dir_key_down(ui, Key::ArrowLeft, Key::A));
+            if direction != 0 {
+                position = (position + step * direction as f32).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+        if changed {
+            let value = plain_value(p, position);
+            if bank.preview(p.id, value) {
+                self.drag = Some(Drag {
+                    slot: device.place.slot(),
+                    plugin: device.plugin.clone(),
+                    bank: bank.clone(),
+                    id: p.id,
+                    name: p.name.clone(),
+                    before,
+                    value,
+                    position,
+                });
+            }
+        }
+        let target = ParamTarget {
+            insert: match device.place {
+                Place::Instrument(_) => None,
+                Place::Insert(id) => Some(id),
+            },
+            id: p.id,
+        };
+        let lock = LockTarget::Param {
+            track: chain.track.id,
+            id: p.id,
+        };
+        let toggle_lock = || {
+            let cmd = if chain.view.session.project.is_locked(lock) {
+                Command::Unlock { target: lock }
+            } else {
+                Command::Lock { target: lock }
+            };
+            chain.handle.user("Change parameter lock", cmd);
+        };
+        if target.insert.is_none() && response.clicked() && ui.input(|i| i.modifiers.command) {
+            toggle_lock();
+        }
+        response.context_menu(|ui| {
+            if target.insert.is_none() {
+                let locked = chain.view.session.project.is_locked(lock);
+                if kit::pill(ui, &format!("{name}.lock"), "Lock for agents", locked).clicked() {
+                    toggle_lock();
+                    ui.close();
+                }
+            }
+            if p.automatable && kit::button(ui, &format!("{name}.modulate"), "Modulation").clicked()
+            {
+                actions.modulation = Some(modulation::Edit::parameter(
+                    chain.track.id,
+                    device,
+                    p.id,
+                    p.name.clone(),
+                    modulator
+                        .cloned()
+                        .unwrap_or_else(|| crate::ui::next::devices::parameter_range(p, current)),
+                ));
+                ui.close();
+            }
+            for (id, label, on) in [
+                ("learn", "Learn MIDI controller", true),
+                ("cancel", "Cancel MIDI learn", false),
+            ] {
+                if kit::button(ui, &format!("{name}.{id}"), label).clicked() {
+                    actions.message = Some(
+                        match chain.handle.shared().midi(MidiRequest::Learn {
+                            epoch: chain.view.epoch(),
+                            target: on.then_some((chain.track.id, target)),
+                        }) {
+                            Ok(()) if on => format!("MIDI learn armed for {}", p.name),
+                            Ok(()) => "MIDI learn cancelled".into(),
+                            Err(e) => e,
+                        },
+                    );
+                    ui.close();
+                }
+            }
+        });
+        let mut hint = format!("{} · {value}", p.name);
+        if !p.group.is_empty() {
+            hint.push_str(&format!(" · {}", p.group));
+        }
+        if let Some(m) = modulator {
+            hint.push_str(&format!(" · {:?} {:.3}–{:.3}", m.shape, m.min, m.max));
+        }
+        if let Some(up) = prepared {
+            let authors = up
+                .authors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            hint.push_str(&format!(
+                " · {authors}, bar {}",
+                up.landing_bar / u64::from(chain.view.session.project.tempo.bar_ticks()) + 1
+            ));
+        }
+        response.on_hover_text(hint);
+    }
+
+    pub(in crate::ui::next) fn finish(&mut self, ui: &Ui, handle: &Handle) {
+        let held = ui.input(|i| {
+            i.pointer.primary_down()
+                || [
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::A,
+                    Key::D,
+                ]
+                .into_iter()
+                .any(|key| i.key_down(key))
+        });
+        if held {
+            return;
+        }
+        let Some(d) = self.drag.take() else {
+            return;
+        };
+        let (live, cmd) = match d.slot {
+            SlotKey::Instrument { track } => (
+                handle.shared().controls(track, &d.plugin),
+                Command::SetParam {
+                    track,
+                    plugin: d.plugin.clone(),
+                    id: d.id,
+                    value: d.value,
+                },
+            ),
+            SlotKey::Insert { insert } => (
+                handle.shared().insert_controls(insert),
+                Command::SetInsertParam {
+                    insert,
+                    id: d.id,
+                    value: d.value,
+                },
+            ),
+        };
+        if d.value != d.before && live.is_some_and(|b| Arc::ptr_eq(&b, &d.bank)) {
+            handle.user_edit(&format!("Set {}", d.name), cmd, Some(d.before));
+        }
+    }
+}
