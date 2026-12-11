@@ -416,25 +416,11 @@ fn run(args: Args) -> anyhow::Result<()> {
             };
             let (supervisor, _) =
                 supervisor::spawn(config, handle.clone(), registry.clone(), plans);
-            // Persist the pre-load snapshot before a plugin can change its state.
-            let checkpoints = projects.clone();
-            supervisor.before_load(std::sync::Arc::new(move |session, states| {
-                checkpoints.before_plugin_load(session, states)
-            }));
             match device::start(prepared, engine, cpu) {
                 Ok(mut output) => {
                     output.info.chains = chains;
                     output.awake = awake;
-                    let states = supervisor.clone();
-                    let states_fn: kapellmeister::projects::States =
-                        std::sync::Arc::new(move |rev, strict| {
-                            if strict {
-                                states.project_states(rev)
-                            } else {
-                                states.project_states_last_known(rev)
-                            }
-                        });
-                    projects.engine(states_fn);
+                    projects.attach_engine(&supervisor);
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
                     engine_api.previews = Some(previews);

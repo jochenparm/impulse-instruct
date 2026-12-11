@@ -215,13 +215,17 @@ pub(super) fn try_lock_folder(dir: &Path) -> Result<std::fs::File, String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err(format!("{} is not a regular lock file", path.display()));
     }
+    lock_file(file, dir)
+}
+
+pub(super) fn lock_file(file: fs::File, dir: &Path) -> Result<fs::File, String> {
     // A process another thread starts holds a copy of every descriptor
     // until it runs its program: a lock just let go may seem held a moment.
     for _ in 0..20 {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
+            Err(e) => return Err(format!("cannot lock {}: {e}", dir.display())),
         }
     }
     Err(format!("{} is used by another instance", dir.display()))

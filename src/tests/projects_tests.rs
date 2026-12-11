@@ -22,6 +22,30 @@ fn start(home: &Path) -> (Conductor, Handle) {
     (conductor, projects)
 }
 
+const ENGINE: u64 = 9151;
+
+fn capture_with(
+    projects: &Handle,
+    read: impl Fn(u64, crate::engine::supervisor::CaptureAt) -> Result<Vec<Seed>, String>
+    + Send
+    + Sync
+    + 'static,
+) {
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, at, _timeout| {
+            Ok(crate::engine::supervisor::CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                states: read(revision, at)?,
+                _hold: None,
+            })
+        }),
+    );
+}
+
 fn edit(conductor: &Conductor, cmds: Vec<Command>) {
     conductor
         .submit(tx_by(Author::User, "Edit", cmds))
@@ -161,7 +185,7 @@ fn export_import_and_restart_keep_the_complete_project_and_sound() {
         decode(&std::fs::read(&copy).unwrap()).unwrap().content,
         content
     );
-    projects.engine(Arc::new(|_, _| Ok(patch(9))));
+    capture_with(&projects, |_, _| Ok(patch(9)));
     projects.export(&copy, true).unwrap();
     assert_eq!(
         decode(&std::fs::read(copy).unwrap())
@@ -250,10 +274,10 @@ fn an_edit_during_checkpoint_capture_leaves_the_newer_revision_untagged() {
     let (conductor, projects) = start(&home);
     let once = Arc::new(std::sync::Once::new());
     let editor = conductor.clone();
-    projects.engine(Arc::new(move |_, _| {
+    capture_with(&projects, move |_, _| {
         once.call_once(|| add(&editor, "Landed during capture"));
         Ok(Vec::new())
-    }));
+    });
     assert!(projects.checkpoint("Earlier", Author::User).is_err());
     assert!(projects.status().checkpoints.is_empty());
     let name = projects.status().name;
@@ -274,13 +298,13 @@ fn a_forced_capture_failure_preserves_the_source_and_selected_folder() {
     let epoch = conductor.view().epoch();
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let capture = failing.clone();
-    projects.engine(Arc::new(move |_, _| {
+    capture_with(&projects, move |_, _| {
         if capture.load(Ordering::Acquire) {
             Err("cannot read the sound".into())
         } else {
             Ok(Vec::new())
         }
-    }));
+    });
     assert_eq!(
         projects.open("Target", Author::User).unwrap_err(),
         "cannot read the sound"
@@ -327,7 +351,26 @@ fn closing_or_checkpointing_an_open_project_cannot_reuse_sound_from_a_previous_e
     projects.import(&file).unwrap();
     let old = conductor.view().session.clone();
     projects.new_project(Author::User).unwrap();
-    projects.before_plugin_load(&old, patch(9));
+    edit(
+        &conductor,
+        vec![
+            Command::AddTrack {
+                name: "Reused ID".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:test.synth".into()),
+            },
+        ],
+    );
+    assert!(
+        conductor
+            .persist_sounds(old.project.rev, None, Some(patch(9)), None)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .is_err()
+    );
     if have_git() {
         projects.checkpoint("Fresh", Author::User).unwrap();
     }
@@ -384,5 +427,247 @@ fn pending_midi_takes_and_active_recording_keep_the_outgoing_project_selected() 
         .unwrap()
         .unwrap();
     assert_eq!(old.content.project.tracks[1].name, "Final take");
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn startup_claims_the_project_selection_before_opening_a_writer() {
+    let home = test_dir("folder-startup-owner");
+    let (_, projects) = start(&home);
+    projects.rename("First").unwrap();
+    projects.duplicate("Second", Author::User).unwrap();
+    // Even a changed selection cannot give a second launcher authority over this home.
+    std::fs::write(home.join("current-project"), "First").unwrap();
+    let other = conductor::spawn(Session::default(), Box::new(|_| true)).0;
+    assert!(Handle::start(other.clone(), home.clone()).is_err());
+    assert_eq!(other.view().epoch(), 0);
+    projects.close(WAIT).unwrap();
+    let (_, reopened) = start(&home);
+    assert_eq!(reopened.status().name, "First");
+    reopened.close(WAIT).unwrap();
+}
+
+#[test]
+fn an_unusable_legacy_autosave_starts_a_fresh_epoch_and_preserves_the_original() {
+    let home = test_dir("folder-unreadable-autosave");
+    let old = home.join("autosave.kmproj");
+    std::fs::write(&old, b"unfinished legacy autosave").unwrap();
+    let (conductor, projects) = start(&home);
+    assert!(conductor.view().epoch() > 0);
+    assert!(conductor.view().opened.as_ref().unwrap().states.is_empty());
+    assert_eq!(projects.status().name, "Untitled");
+    assert_eq!(std::fs::read(old).unwrap(), b"unfinished legacy autosave");
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn undo_captures_the_live_source_sound_before_the_cursor_moves() {
+    use super::journal_tests::git_out;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("folder-cursor-sound");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let mut live = patch(7);
+    live[0]
+        .2
+        .resize(crate::projects::journal::LARGE_STATE_BYTES + 1, 7);
+    let source = live.clone();
+    capture_with(&projects, move |_, _| Ok(source.clone()));
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    projects.close(WAIT).unwrap();
+    let folder = home.join("projects/Pad");
+    let history = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
+    let parent = format!("{}^:states/instrument-0.state", history.trim());
+    let size = git_out(&folder, &["cat-file", "-s", &parent]);
+    assert_eq!(size.trim().parse::<usize>().unwrap(), live[0].2.len());
+}
+
+#[test]
+fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
+    use super::journal_tests::{git_out, wait_until};
+    use crate::engine::supervisor::{CapturedStates, SettledState};
+    use crate::projects::journal::LARGE_STATE_BYTES;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("folder-native-sound");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let folder = home.join("projects/Pad");
+    let sound = folder.join("states/instrument-0.state");
+    let current = Arc::new(std::sync::Mutex::new((0, patch(1))));
+    let read = current.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            let (sequence, states) = read.lock().unwrap().clone();
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence,
+                states,
+                _hold: None,
+            })
+        }),
+    );
+    let change = |bytes: Vec<u8>| {
+        let mut current = current.lock().unwrap();
+        current.0 += 1;
+        current.1[0].2.clone_from(&bytes);
+        let view = conductor.view();
+        conductor.settled_sound(SettledState {
+            engine_instance: ENGINE,
+            sequence: current.0,
+            epoch: view.epoch(),
+            revision: view.session.project.rev,
+            slot: current.1[0].0,
+            plugin: current.1[0].1.clone(),
+            slot_instance: 17,
+            bytes: (bytes.len() <= LARGE_STATE_BYTES).then_some(bytes),
+        });
+    };
+    change(vec![2]);
+    wait_until("a settled native edit on disk", WAIT, || {
+        std::fs::read(&sound).is_ok_and(|s| s == [2])
+    });
+    let big = vec![3; LARGE_STATE_BYTES + 1];
+    change(big.clone());
+    edit(&conductor, vec![Command::SetTempo { bpm: 141.0 }]);
+    assert_eq!(std::fs::read(&sound).unwrap(), [2]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(std::fs::read(&sound).unwrap(), big);
+    let checkpoint = vec![4; LARGE_STATE_BYTES + 2];
+    change(checkpoint.clone());
+    projects.checkpoint("Verse", Author::User).unwrap();
+    assert_eq!(std::fs::read(&sound).unwrap(), checkpoint);
+    let tagged = git_out(&folder, &["tag", "--list"]);
+    assert!(!tagged.trim().is_empty());
+    let last = vec![5; LARGE_STATE_BYTES + 3];
+    change(last.clone());
+    projects.close(WAIT).unwrap();
+    assert_eq!(std::fs::read(sound).unwrap(), last);
+}
+
+#[test]
+fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_tag() {
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    let home = test_dir("folder-same-revision");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let editor = conductor.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, at, _| {
+            let (slot, plugin, bytes) = patch(9).pop().unwrap();
+            if at == CaptureAt::Checkpoint {
+                editor.settled_sound(SettledState {
+                    engine_instance: ENGINE,
+                    sequence: 2,
+                    epoch,
+                    revision,
+                    slot,
+                    plugin,
+                    slot_instance: 17,
+                    bytes: Some(bytes),
+                });
+            }
+            let (sequence, states) = if at == CaptureAt::Checkpoint {
+                (1, patch(3))
+            } else {
+                (2, patch(9))
+            };
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence,
+                states,
+                _hold: None,
+            })
+        }),
+    );
+    let revision = conductor.view().session.project.rev;
+    assert!(
+        projects
+            .checkpoint("Stale", Author::User)
+            .unwrap_err()
+            .contains("changed")
+    );
+    assert_eq!(conductor.view().session.project.rev, revision);
+    assert!(projects.status().checkpoints.is_empty());
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        std::fs::read(home.join("projects/Pad/states/instrument-0.state")).unwrap(),
+        [9]
+    );
+}
+
+#[test]
+fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_replace_it() {
+    use crate::engine::supervisor::SettledState;
+    let home = test_dir("folder-delayed-slot");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let view = conductor.view();
+    let epoch = view.epoch();
+    let old = view.session.project.rev;
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(|epoch, revision, _, _| {
+            Ok(crate::engine::supervisor::CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 4,
+                states: Vec::new(),
+                _hold: None,
+            })
+        }),
+    );
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    let rev = conductor.view().session.project.rev;
+    let publish = |sequence, revision, slot_instance, bytes| {
+        let (slot, plugin, _) = patch(1).pop().unwrap();
+        conductor.settled_sound(SettledState {
+            engine_instance: ENGINE,
+            sequence,
+            epoch,
+            revision,
+            slot,
+            plugin,
+            slot_instance,
+            bytes: Some(bytes),
+        });
+    };
+    let flush = |sequence| {
+        conductor
+            .persist_sounds(rev, Some((ENGINE, sequence)), None, None)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    let sound = home.join("projects/Pad/states/instrument-0.state");
+    publish(1, old, 17, vec![4]);
+    flush(1);
+    assert_eq!(std::fs::read(&sound).unwrap(), [4]);
+    publish(2, rev, 25, vec![9]);
+    publish(3, rev, 17, vec![7]);
+    flush(2);
+    assert_eq!(std::fs::read(&sound).unwrap(), [9]);
+    publish(4, rev, 25, Vec::new());
+    flush(4);
+    assert!(!sound.exists());
     projects.close(WAIT).unwrap();
 }

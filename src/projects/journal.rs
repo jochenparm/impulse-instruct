@@ -18,10 +18,9 @@ use super::folder::{Files, is_local};
 use super::git::{Fail, Git, Owner, git_supported, loose_objects, owner, probe};
 use super::recovery::{Halt, recover, try_lock_folder, unix_now};
 pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
-use super::{Changes, States};
 use crate::command::digest::LogEntry;
 use crate::command::{Author, Session};
-use crate::engine::supervisor::Seed;
+use crate::engine::supervisor::{Seed, SettledState};
 
 /// Plugin states larger than 1 MiB commit only at checkpoints (a save, an
 /// open), before an undo or redo, and at close.
@@ -53,16 +52,11 @@ pub enum JournalEvent {
     Transport {
         playing: bool,
     },
-    /// Commit every plugin state, those over 1 MiB too: the states of
-    /// revision `rev` (a save's), used only while the journal is there.
-    Checkpoint {
-        rev: u64,
-        label: String,
-        states: Vec<Seed>,
-    },
+    Settled(SettledState),
+    StatesAt(u64, Sender<Result<Vec<Seed>, String>>),
     Persist {
         session: Box<Session>,
-        states: Vec<Seed>,
+        states: Option<Vec<Seed>>,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
     },
@@ -123,7 +117,6 @@ pub struct JournalHandle {
     tx: Sender<JournalEvent>,
     status: Arc<RwLock<JournalStatus>>,
     recovered: Arc<OnceLock<Option<Arc<Recovered>>>>,
-    engine: Arc<OnceLock<(States, Changes)>>,
     cancelled: Arc<AtomicBool>,
     /// Disconnected once the thread has ended.
     done: Receiver<()>,
@@ -160,7 +153,6 @@ impl Journal {
         let (tx, rx) = unbounded();
         let (done_tx, done) = bounded::<()>(0);
         let recovered = Arc::new(OnceLock::new());
-        let engine = Arc::new(OnceLock::new());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             git: Git {
@@ -172,14 +164,12 @@ impl Journal {
             opts,
             history_enabled: false,
             status: status.clone(),
-            engine: engine.clone(),
             recovered_cell: recovered.clone(),
             recovered: false,
             foreign: false,
             retry_at: Instant::now(),
             retry_wait: STATE_POLL,
             missed: Vec::new(),
-            last_changes: 0,
             prev_files: Files::new(),
             known_states: Vec::new(),
             committed_states: Vec::new(),
@@ -211,7 +201,6 @@ impl Journal {
             tx,
             status,
             recovered,
-            engine,
             cancelled,
             done,
             worker: Arc::new(Mutex::new(Some(worker))),
@@ -224,11 +213,14 @@ impl JournalHandle {
         self.tx.clone()
     }
 
-    /// Attach the plugin states the engine last knows (a read that changes
-    /// nothing of the engine's) and the count of their changes, polled on
-    /// the journal thread when it is idle.
-    pub fn engine(&self, states: States, changes: Changes) {
-        let _ = self.engine.set((states, changes));
+    pub(super) fn states_at(&self, revision: u64) -> Result<Vec<Seed>, String> {
+        let (reply, result) = bounded(1);
+        self.tx
+            .send(JournalEvent::StatesAt(revision, reply))
+            .map_err(|e| e.to_string())?;
+        result
+            .recv_timeout(DEFAULT_GIT_TIMEOUT)
+            .map_err(|e| e.to_string())?
     }
 
     pub(super) fn initialize(&self, content: &Content, label: &str) -> Result<(), String> {
@@ -297,19 +289,38 @@ impl JournalHandle {
     /// under way; a journal still busy then is left behind, so exit and
     /// signals never wait on git.
     pub fn close(&self, last: Option<(u64, Vec<Seed>)>, timeout: Duration) {
+        if let Err(why) = self.finish(last, timeout) {
+            log::warn!("project at close: {why}");
+        }
+    }
+
+    pub(super) fn finish(
+        &self,
+        last: Option<(u64, Vec<Seed>)>,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let (reply, answer) = bounded(1);
-        let answered = self.tx.send(JournalEvent::Close { last, reply }).is_ok()
-            && answer.recv_timeout(timeout).is_ok();
-        if !answered {
+        let result = self
+            .tx
+            .send(JournalEvent::Close { last, reply })
+            .map_err(|_| "The project writer stopped".to_owned())
+            .and_then(|_| {
+                answer
+                    .recv_timeout(timeout)
+                    .map_err(|e| format!("The project writer did not close: {e}"))
+            });
+        if result.is_err() {
             self.cancelled.store(true, Ordering::Release);
             if self.done.recv_timeout(CANCEL_GRACE) != Err(RecvTimeoutError::Disconnected) {
-                log::warn!("journal: still busy at close; left behind");
-                return;
+                return Err("The project writer is still closing".into());
             }
         }
         if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = worker.join();
+            worker
+                .join()
+                .map_err(|_| "The project writer stopped unexpectedly".to_owned())?;
         }
+        result?
     }
 }
 
@@ -326,7 +337,6 @@ fn dormant_handle(dir: PathBuf, reason: String) -> JournalHandle {
         tx,
         status,
         recovered: Arc::new(OnceLock::new()),
-        engine: Arc::new(OnceLock::new()),
         cancelled: Arc::new(AtomicBool::new(true)),
         done,
         worker: Arc::new(Mutex::new(None)),
@@ -338,7 +348,6 @@ struct Worker {
     opts: JournalOpts,
     history_enabled: bool,
     status: Arc<RwLock<JournalStatus>>,
-    engine: Arc<OnceLock<(States, Changes)>>,
     recovered_cell: Arc<OnceLock<Option<Arc<Recovered>>>>,
     /// The folder was read back; nothing is written before.
     recovered: bool,
@@ -348,7 +357,6 @@ struct Worker {
     retry_wait: Duration,
     /// Edits that landed before the folder was read back.
     missed: Vec<LogEntry>,
-    last_changes: u64,
     prev_files: Files,
     /// Every plugin's state as last known.
     known_states: Vec<Seed>,
@@ -394,6 +402,9 @@ impl Worker {
                         // History moves on: what was held back is kept first.
                         self.commit_all("Keep plugin sounds");
                     }
+                    if opened.is_none() {
+                        self.retain_sounds(&session.project);
+                    }
                     if let Some(states) = opened {
                         self.known_states = kept(&session.project, &states);
                         self.committed_states = self.known_states.clone();
@@ -410,9 +421,14 @@ impl Worker {
                     self.commit_landed(entries);
                 }
                 JournalEvent::Transport { playing } => self.playing = playing,
-                JournalEvent::Checkpoint { rev, label, states } => {
-                    self.take_states(rev, states);
-                    self.commit_all(&label);
+                JournalEvent::Settled(event) => self.settled(event),
+                JournalEvent::StatesAt(rev, reply) => {
+                    let result = if rev == self.last_rev {
+                        Ok(self.known_states.clone())
+                    } else {
+                        Err("The project changed during capture".into())
+                    };
+                    let _ = reply.send(result);
                 }
                 JournalEvent::Persist {
                     session,
@@ -570,6 +586,7 @@ impl Worker {
                     opened: None,
                     restored: false,
                 } => {
+                    self.retain_sounds(&session.project);
                     self.playing = session.perf.playing;
                     self.last_rev = entry.rev;
                     self.last_session = Some(*session);
@@ -630,35 +647,39 @@ impl Worker {
         if !self.recovered && !self.foreign && Instant::now() >= self.retry_at {
             self.try_recover();
         }
-        self.poll_settled_states();
         self.maybe_gc(rx);
     }
 
-    fn poll_settled_states(&mut self) {
-        let Some((states_fn, changes_fn)) = self.engine.get() else {
-            return;
-        };
-        let count = changes_fn();
-        if count == self.last_changes {
-            return;
+    fn retain_sounds(&mut self, project: &crate::model::Project) {
+        if let Some(previous) = &self.last_session {
+            let before = crate::engine::supervisor::all_slots(&previous.project);
+            let after = crate::engine::supervisor::all_slots(project);
+            let belongs = |(slot, plugin, _): &Seed| {
+                before
+                    .get(slot)
+                    .is_some_and(|owner| owner.1 == plugin && Some(owner) == after.get(slot))
+            };
+            self.known_states.retain(belongs);
+            self.committed_states.retain(belongs);
         }
+    }
+
+    fn settled(&mut self, event: SettledState) {
+        let Some(bytes) = event.bytes else { return };
         let Some(session) = self.last_session.clone() else {
-            self.last_changes = count;
             return;
         };
-        // Refused while the engine is at another revision: asked again later.
-        let Ok(captured) = states_fn(session.project.rev, false) else {
-            return;
-        };
-        self.last_changes = count;
-        self.known_states = kept(&session.project, &captured);
+        self.known_states.retain(|(slot, _, _)| *slot != event.slot);
+        if !bytes.is_empty() {
+            self.known_states.push((event.slot, event.plugin, bytes));
+            self.known_states.sort_by_key(|s| s.0);
+        }
         self.states_given = true;
         let next = pick_states(&self.committed_states, &self.known_states, false);
-        if next == self.committed_states {
-            return;
+        if next != self.committed_states {
+            self.committed_states = next;
+            self.commit(&session, &own_entry(self.last_rev, "Update plugin sounds"));
         }
-        self.committed_states = next;
-        self.commit(&session, &own_entry(self.last_rev, "Update plugin sounds"));
     }
 
     /// Pack the repository once enough loose objects gathered, only while
@@ -740,7 +761,7 @@ impl Worker {
     fn persist(
         &mut self,
         session: &Session,
-        states: Vec<Seed>,
+        states: Option<Vec<Seed>>,
         checkpoint: Option<(String, Author)>,
     ) -> Result<(), String> {
         if !self.writable() {
@@ -751,7 +772,9 @@ impl Worker {
         self.retry_pending()?;
         let rev = session.project.rev;
         self.last_rev = rev;
-        self.known_states = kept(&session.project, &states);
+        if let Some(states) = states {
+            self.known_states = kept(&session.project, &states);
+        }
         self.committed_states = self.known_states.clone();
         self.states_given = true;
         self.last_session = Some(session.clone());

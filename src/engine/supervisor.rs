@@ -485,7 +485,7 @@ pub struct CapturedStates {
     pub engine_instance: u64,
     pub sequence: u64,
     pub states: Vec<Seed>,
-    _hold: Option<Arc<()>>,
+    pub(crate) _hold: Option<Arc<()>>,
 }
 
 struct SealedSource {
@@ -615,6 +615,16 @@ impl Supervisor {
     /// Have `hook` called before each plugin starts (see [`BeforeLoad`]).
     pub fn before_load(&self, hook: BeforeLoad) {
         *self.before_load.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub(crate) fn before_load_with_sequence(
+        &self,
+        hook: impl Fn(&crate::command::Session, Vec<Seed>, u64) + Send + Sync + 'static,
+    ) {
+        let changes = self.changes.clone();
+        self.before_load(Arc::new(move |session, states| {
+            hook(session, states, changes.load(Ordering::Acquire))
+        }));
     }
 
     /// Every strip's level and the master's, as the callback left them.
@@ -1196,7 +1206,7 @@ pub(crate) fn reported_change_counts(
 /// The persisted slot id can be reused after Undo. Keep the actual insert
 /// allocation with transient states, including after its helper has gone.
 type SlotOwner = (SlotKey, StripRef, String, Option<InsertInstance>);
-type SlotSpec<'a> = (StripRef, &'a str, Option<InsertInstance>);
+pub(crate) type SlotSpec<'a> = (StripRef, &'a str, Option<InsertInstance>);
 
 fn owned_slots(slots: BTreeMap<SlotKey, SlotSpec<'_>>) -> Vec<SlotOwner> {
     slots
@@ -1209,7 +1219,7 @@ fn shelved_seeds(
     project: &Project,
     seeds: impl Iterator<Item = Seed>,
 ) -> VecDeque<(SlotOwner, Vec<u8>)> {
-    let slots = project_slots(project, None);
+    let slots = all_slots(project);
     seeds
         .filter_map(|(key, plugin, state)| {
             let (strip, expected, instance) = slots.get(&key)?;
@@ -1221,6 +1231,10 @@ fn shelved_seeds(
 /// Only inserts on a track with an instrument or an audio feed run.
 pub(super) fn wanted<'p>(project: &'p Project, fed: &Feeds) -> BTreeMap<SlotKey, SlotSpec<'p>> {
     project_slots(project, Some(fed))
+}
+
+pub(crate) fn all_slots(project: &Project) -> BTreeMap<SlotKey, SlotSpec<'_>> {
+    project_slots(project, None)
 }
 
 /// With no feed filter, include dormant inserts for project files and checkpoints.
@@ -1376,7 +1390,7 @@ impl State {
         let Some(hook) = hook else {
             return;
         };
-        let slots = owned_slots(project_slots(&session.project, None));
+        let slots = owned_slots(all_slots(&session.project));
         if let Ok(states) = self.states_of(&slots, CaptureMode::BestEffort) {
             hook(session, states);
         }
@@ -2279,7 +2293,10 @@ impl State {
         }
         self.sync(view, &self.feeds());
         let mut hold = None;
-        if matches!(at, CaptureAt::Switch | CaptureAt::Close) {
+        if matches!(
+            at,
+            CaptureAt::CursorMove | CaptureAt::Switch | CaptureAt::Close
+        ) {
             let guard = Arc::new(());
             let seal = self.sealed.insert(SealedSource {
                 epoch,
@@ -2296,7 +2313,7 @@ impl State {
         }
         // Capture without consuming a pending dirty report. A failed disk write must
         // leave the quiet observer able to publish the same edit to the source.
-        let slots = owned_slots(project_slots(&view.session.project, None));
+        let slots = owned_slots(all_slots(&view.session.project));
         let states = self.states_of(&slots, CaptureMode::Boundary)?;
         if !same_snapshot(view, &self.conductor.view()) {
             return Err("the project changed during plugin capture".into());
@@ -2324,7 +2341,7 @@ impl State {
         }
         self.sync(&view, &self.feeds());
         // Every slot the project names, a dormant insert's too.
-        let slots = owned_slots(project_slots(project, None));
+        let slots = owned_slots(all_slots(project));
         self.states_of(
             &slots,
             if strict {
@@ -2347,7 +2364,7 @@ impl State {
         }
         // The plugins become this project's, as before any question.
         self.sync(&view, &self.feeds());
-        let states = owned_slots(project_slots(project, None))
+        let states = owned_slots(all_slots(project))
             .into_iter()
             .filter_map(|owner| {
                 let (key, strip, plugin, instance) = &owner;

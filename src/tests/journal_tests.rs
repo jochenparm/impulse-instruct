@@ -8,8 +8,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::command::digest::LogEntry;
@@ -774,135 +773,6 @@ exec git \"$@\"
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The plugin states a fake engine knows, the count of their changes, and
-/// how often the journal asked.
-struct FakeEngine {
-    states: Arc<Mutex<Vec<Seed>>>,
-    changes: Arc<AtomicU64>,
-    asked: Arc<AtomicU64>,
-}
-
-impl FakeEngine {
-    fn attach(journal: &crate::projects::journal::JournalHandle) -> FakeEngine {
-        let engine = FakeEngine {
-            states: Arc::default(),
-            changes: Arc::default(),
-            asked: Arc::default(),
-        };
-        let (states, changes, asked) = (
-            engine.states.clone(),
-            engine.changes.clone(),
-            engine.asked.clone(),
-        );
-        journal.engine(
-            Arc::new(move |_, _| {
-                asked.fetch_add(1, Ordering::AcqRel);
-                Ok(states.lock().unwrap().clone())
-            }),
-            Arc::new(move || changes.load(Ordering::Acquire)),
-        );
-        engine
-    }
-
-    /// A plugin's state changes; returns once the journal has read it.
-    fn change(&self, states: Vec<Seed>) {
-        *self.states.lock().unwrap() = states;
-        let asked = self.asked.load(Ordering::Acquire);
-        self.changes.fetch_add(1, Ordering::AcqRel);
-        wait_until(
-            "the journal to read the states",
-            Duration::from_secs(10),
-            || self.asked.load(Ordering::Acquire) > asked,
-        );
-    }
-}
-
-#[test]
-fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
-    if !have_git() {
-        return;
-    }
-    let dir = test_dir("large-state");
-    let journal = Journal::start(dir.clone());
-    let known: Known = Box::new(|key| key == "clap:big.pad");
-    let (handle, _ports, _thread) = conductor::spawn(Session::default(), known);
-    handle.attach_journal(journal.sender());
-    let engine = FakeEngine::attach(&journal);
-    let submit = |label: &str, cmds| {
-        handle
-            .submit(tx_by(Author::User, label, cmds))
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-    };
-    submit(
-        "Add track",
-        vec![
-            Command::AddTrack {
-                name: "Big".into(),
-                role: Some(Role::Pad),
-            },
-            Command::SetInstrument {
-                track: TrackId(0),
-                plugin: Some("clap:big.pad".into()),
-            },
-        ],
-    );
-    let state_file = dir.join("states/instrument-0.state");
-    let state = |bytes: Vec<u8>| vec![seed(0, "clap:big.pad", bytes)];
-
-    // A small change commits when the plugin has settled.
-    engine.change(state(b"small".to_vec()));
-    journal.flush(Duration::from_secs(5)).unwrap();
-    assert_eq!(std::fs::read(&state_file).unwrap(), b"small");
-
-    // A large one waits, also through the next edit.
-    let big = vec![0xAB; LARGE_STATE_BYTES + 64];
-    engine.change(state(big.clone()));
-    submit("Tempo", vec![Command::SetTempo { bpm: 99.0 }]);
-    journal.flush(Duration::from_secs(5)).unwrap();
-    assert_eq!(std::fs::read(&state_file).unwrap(), b"small");
-
-    // An undo keeps it first.
-    handle.undo().recv_timeout(Duration::from_secs(5)).unwrap();
-    journal.flush(Duration::from_secs(5)).unwrap();
-    assert_eq!(std::fs::read(&state_file).unwrap(), big);
-    let log = git_out(&dir, &["log", "-2", "--format=%s"]);
-    assert_eq!(log, "undo Tempo\nKeep plugin sounds\n");
-
-    let bigger = vec![0xCD; LARGE_STATE_BYTES + 128];
-    engine.change(state(bigger.clone()));
-    journal.flush(Duration::from_secs(5)).unwrap();
-    assert_eq!(std::fs::read(&state_file).unwrap(), big);
-    let rev = handle.view().session.project.rev;
-    handle
-        .persist_journal(
-            rev,
-            state(bigger.clone()),
-            Some(("Song".into(), Author::User)),
-        )
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    journal.flush(Duration::from_secs(5)).unwrap();
-    assert_eq!(std::fs::read(&state_file).unwrap(), bigger);
-    assert_eq!(git_out(&dir, &["log", "-1", "--format=%s"]), "Song\n");
-
-    // Close takes the last states of the revision it is at.
-    let biggest = vec![0xEF; LARGE_STATE_BYTES + 256];
-    engine.change(state(biggest.clone()));
-    let rev = handle.view().session.project.rev;
-    journal.close(Some((rev, state(biggest.clone()))), Duration::from_secs(5));
-    assert_eq!(std::fs::read(&state_file).unwrap(), biggest);
-    assert_eq!(
-        git_out(&dir, &["log", "-1", "--format=%s"]),
-        "Close session\n"
-    );
-    let rec = reopen_repo(&dir).unwrap().unwrap();
-    assert_eq!(rec.content.states, state(biggest));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 #[test]
 fn close_keeps_plugin_states_of_another_project_out() {
     if !have_git() {
@@ -939,14 +809,18 @@ fn close_keeps_plugin_states_of_another_project_out() {
         .open(b, b_states.clone(), Author::User, "Open B")
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
-    journal
-        .sender()
-        .send(JournalEvent::Checkpoint {
-            rev: a.rev,
-            label: "Save A".into(),
-            states: a_states.clone(),
-        })
-        .unwrap();
+    assert!(
+        handle
+            .persist_sounds(
+                a.rev,
+                None,
+                Some(a_states.clone()),
+                Some(("Save A".into(), Author::User))
+            )
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err()
+    );
     journal.close(Some((a.rev, a_states)), Duration::from_secs(5));
     let state_file = dir.join("states/instrument-0.state");
     assert_eq!(std::fs::read(&state_file).unwrap(), b"sound of B");
