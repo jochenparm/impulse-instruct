@@ -23,7 +23,7 @@ pub mod turn;
 pub mod voice;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -268,6 +268,36 @@ pub struct Job<'a> {
     /// that was decided before the turn began: if another one is open by
     /// then, the turn does nothing.
     pub epoch: Option<u64>,
+    /// The bar line a jam turn works towards; none for a prompt or a plan.
+    pub due: Option<Due>,
+}
+
+/// Where a jam turn's work must have landed: `before` bars ahead of the
+/// playing section's bar line, which an extension moves.
+#[derive(Clone, Debug)]
+pub struct Due {
+    /// [`jam::Jam::due`] when the turn started.
+    pub switch: Arc<AtomicU32>,
+    pub before: u32,
+}
+
+impl Due {
+    fn bar(&self) -> u32 {
+        self.switch
+            .load(Ordering::Acquire)
+            .saturating_sub(self.before)
+    }
+
+    /// Whether that bar line is too near for another round.
+    fn near(&self, conductor: &conductor::Handle) -> bool {
+        let bar_ticks = conductor.view().session.project.tempo.bar_ticks();
+        turn::near_bar(
+            conductor.shared().clock.anchor(),
+            Instant::now(),
+            self.bar(),
+            bar_ticks,
+        )
+    }
 }
 
 /// What a turn came to.
@@ -381,8 +411,9 @@ pub fn take_turn(
             _ => {}
         }
     }
+    let late = || job.due.as_ref().is_some_and(|due| due.near(conductor));
     let turn = run_turn(
-        backend, system, &tools, &world, stage, opening, job.limits, cancel,
+        backend, system, &tools, &world, stage, opening, job.limits, cancel, &late,
     );
 
     let said = match job.scope {
@@ -399,13 +430,19 @@ pub fn take_turn(
         .then_some(said)
         .into_iter()
         .collect();
-    let ended_well = matches!(turn.end, TurnEnd::Done | TurnEnd::OutOfRounds);
+    let ended_well = matches!(
+        turn.end,
+        TurnEnd::Done | TurnEnd::OutOfRounds | TurnEnd::Late
+    );
     match &turn.end {
         TurnEnd::Done => {}
         TurnEnd::OutOfRounds => lines.push(note(format!(
             "Stopped after {} rounds; what was done until then is applied.",
             turn.rounds
         ))),
+        TurnEnd::Late => lines.push(note(
+            "Stopped in time for the bar line; what was done until then is applied.",
+        )),
         TurnEnd::CutOff => lines.push(note("The answer was cut off; nothing was changed.")),
         TurnEnd::Declined => lines.push(note("The model declined; nothing was changed.")),
         TurnEnd::Cancelled => lines.push(note("Cancelled; nothing was changed.")),
@@ -577,6 +614,7 @@ fn prompt_turn_in(
         scene: None,
         say: memory.speaks,
         epoch,
+        due: None,
     };
     let outcome = take_turn(backend, conductor, plugins, outside, &job, opening, cancel);
     memory.seen_rev = conductor.view().session.project.rev;
@@ -1117,12 +1155,14 @@ impl Leader {
         } else {
             0
         };
+        let state = JamState {
+            section_start: bar,
+            section_bars: section_bars(self.heat, tempo.bpm, tempo.num),
+            ..JamState::default()
+        };
         self.jam = Some(Jam {
-            state: JamState {
-                section_start: bar,
-                section_bars: section_bars(self.heat, tempo.bpm, tempo.num),
-                ..JamState::default()
-            },
+            due: Arc::new(AtomicU32::new(state.switch_bar())),
+            state,
             ..Jam::default()
         });
         self.last_failure = None;
@@ -1165,7 +1205,14 @@ impl Leader {
 
     fn event(&mut self, event: Event) {
         if let Some(jam) = self.jam.as_mut() {
+            let launched = matches!(event, Event::Launched { .. });
             jam.state = schedule::after(std::mem::take(&mut jam.state), event);
+            let switch = jam.state.switch_bar();
+            if launched {
+                jam.due = Arc::new(AtomicU32::new(switch));
+            } else {
+                jam.due.store(switch, Ordering::Release);
+            }
         }
     }
 
@@ -1201,6 +1248,7 @@ impl Leader {
                         scene: None,
                         say: false,
                         epoch,
+                        due: None,
                     };
                     let backend = model.backend.as_mut();
                     Finished::Plan(take_turn(
@@ -1213,6 +1261,14 @@ impl Leader {
                 let (Some(scene), Some(brief)) = (jam.next_scene, jam.briefs.get(&player)) else {
                     return;
                 };
+                let due = Due {
+                    switch: jam.due.clone(),
+                    before: 0,
+                };
+                // Too late for this section: an extension or the next plan asks again.
+                if due.near(&conductor) {
+                    return;
+                }
                 let style = session
                     .project
                     .styles
@@ -1236,6 +1292,7 @@ impl Leader {
                         scene: Some(scene),
                         say: false,
                         epoch,
+                        due: Some(due),
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
@@ -1245,6 +1302,14 @@ impl Leader {
                 });
             }
             Directive::Touch { player } => {
+                let Some(jam) = self.jam.as_ref() else { return };
+                let due = Due {
+                    switch: jam.due.clone(),
+                    before: schedule::TOUCH_CLEARANCE,
+                };
+                if due.near(&conductor) {
+                    return;
+                }
                 let style = session
                     .project
                     .styles
@@ -1267,6 +1332,7 @@ impl Leader {
                         scene: None,
                         say: false,
                         epoch,
+                        due: Some(due),
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(

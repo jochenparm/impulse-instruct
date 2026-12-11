@@ -71,6 +71,7 @@ fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: boo
         "The user asks:\nmake a beat".into(),
         limits,
         &AtomicBool::new(cancel),
+        &|| false,
     )
 }
 
@@ -397,4 +398,92 @@ fn nothing_a_model_sends_can_break_a_tool() {
     }
     assert!(stage.cmds.is_empty());
     assert_eq!(stage.refused, 7);
+}
+
+#[test]
+fn a_turn_near_its_bar_line_keeps_what_it_staged_and_ignores_a_late_reply() {
+    use std::cell::Cell;
+    let plugins = plugins();
+    let world = World {
+        device_dir: std::path::Path::new("unused-device-profiles"),
+        plugins: &plugins,
+        params: &|_, _| None,
+        players: &[],
+        listen: &|_, _| Err("no engine".into()),
+        insert_params: &|_| None,
+        sounds: &[],
+        projects: None,
+    };
+    let run = |backend: &mut MockBackend, on_time: u32| {
+        // Asked before each round and when each reply arrives.
+        let asked = Cell::new(0);
+        let late = || {
+            asked.set(asked.get() + 1);
+            asked.get() > on_time
+        };
+        run_turn(
+            backend,
+            context::PRODUCER,
+            &producer_tools(),
+            &world,
+            Stage::new(Session::default(), producer()),
+            "The user asks:\nmake a beat".into(),
+            Limits::PRODUCER,
+            &AtomicBool::new(false),
+            &late,
+        )
+    };
+    let script = || {
+        MockBackend::scripted([
+            Ok(calls(&[(
+                "add_track",
+                json!({ "name": "Drums", "role": "drums" }),
+            )])),
+            Ok(calls(&[(
+                "add_clip",
+                json!({ "track": 0, "name": null, "bars": 1, "notes": [kick()], "launch": true }),
+            )])),
+            Ok(says("A kick on the one.")),
+        ])
+    };
+    // The second reply arrives after the deadline: only the first round's track stands.
+    let mut backend = script();
+    let turn = run(&mut backend, 3);
+    assert_eq!(turn.end, TurnEnd::Late);
+    assert_eq!((turn.rounds, backend.seen.len()), (2, 2));
+    assert_eq!(turn.created, [Created::Track(TrackId(0))]);
+    assert_eq!(turn.cmds.len(), 1);
+    // Already too late: no model call at all.
+    let mut backend = script();
+    let turn = run(&mut backend, 0);
+    assert_eq!(
+        (turn.end, turn.rounds, backend.seen.len()),
+        (TurnEnd::Late, 0, 0)
+    );
+    assert!(turn.cmds.is_empty());
+}
+
+#[test]
+fn the_deadline_is_a_quarter_second_before_the_bar_line_and_only_while_playing() {
+    use crate::agent::turn::near_bar;
+    use crate::conductor::Anchor;
+    use std::time::{Duration, Instant};
+    let at = Instant::now();
+    // 120 BPM: 1920 ticks a second, so the line of bar 1 (3840 ticks) is 2 s in.
+    let playing = Anchor {
+        at,
+        tick: 0.0,
+        rate: 1920.0,
+    };
+    let after = |ms| at + Duration::from_millis(ms);
+    assert!(!near_bar(Some(playing), after(1700), 1, 3840));
+    assert!(near_bar(Some(playing), after(1760), 1, 3840));
+    assert!(near_bar(Some(playing), after(2500), 1, 3840));
+    assert!(!near_bar(Some(playing), after(1760), 2, 3840));
+    let stopped = Anchor {
+        rate: 0.0,
+        ..playing
+    };
+    assert!(!near_bar(Some(stopped), after(5000), 1, 3840));
+    assert!(!near_bar(None, after(5000), 1, 3840));
 }
