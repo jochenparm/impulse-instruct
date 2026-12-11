@@ -217,4 +217,32 @@ fn ci_next_device_chain() {
     app.until("undo restores the instrument", 5.0, |a| {
         (project(a)["tracks"][0]["instrument"]["plugin"] == SINE).then_some(())
     });
+
+    let summary = "played by Soloist, 2 devices";
+    submit(
+        &app,
+        json!([{"cmd":"set_owner","track":0,"owner":"Soloist"}]),
+    );
+    let wide = app.find(summary).bounds.unwrap();
+    let action = app.by_id("modulator.midi").bounds.unwrap();
+    assert!(wide[2] <= action[0] && wide[1] < action[3] && action[1] < wide[3]);
+
+    app.resize(960, 720);
+    let tree = app.tree();
+    let count = tree.find(summary).unwrap().bounds.unwrap();
+    let clip = tree.by_id("detail.clip").unwrap().bounds.unwrap();
+    for id in ["track.0.settings", "modulator.midi"] {
+        let button = tree.by_id(id).unwrap().bounds.unwrap();
+        assert_eq!(
+            button[3] - button[1],
+            action[3] - action[1],
+            "{id} wrapped inside its label"
+        );
+        for label in [count, clip] {
+            assert!(
+                label[2] <= button[0] || label[3] <= button[1],
+                "{id} covers the clip tab or track details"
+            );
+        }
+    }
 }

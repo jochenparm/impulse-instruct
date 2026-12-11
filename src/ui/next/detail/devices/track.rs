@@ -5,6 +5,8 @@ use crate::{
 };
 use egui::Ui;
 
+pub(super) const SETTINGS: &str = "Track settings";
+
 #[derive(Clone, PartialEq)]
 struct Fields {
     name: String,
@@ -95,7 +97,7 @@ impl Settings {
 pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settings>) {
     let track = chain.track;
     let base = format!("track.{}", track.id.0);
-    if kit::button(ui, &format!("{base}.settings"), "Track settings").clicked() {
+    if kit::button(ui, &format!("{base}.settings"), SETTINGS).clicked() {
         *state = Some(Settings::new(chain));
     }
     let Some(settings) = state else {
@@ -107,7 +109,7 @@ pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settin
     }
     let mut open = true;
     let mut saved = false;
-    egui::Window::new("Track settings")
+    egui::Window::new(SETTINGS)
         .id(egui::Id::unique("next.track-settings"))
         .open(&mut open)
         .show(ui.ctx(), |ui| {
