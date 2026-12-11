@@ -17,7 +17,7 @@ mod timeline;
 pub mod tokens;
 mod transport;
 
-use super::{CONSOLE_POLL, PLAYING_FRAME, probe, projects::Projects};
+use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};
 use crate::{
     agent,
     api::EngineApi,
@@ -42,6 +42,7 @@ struct Workspace {
     agent: agent::Handle,
     selection: Selection,
     gallery: gallery::Gallery,
+    studio: studio::Studio,
 }
 
 pub struct Shell {
@@ -76,6 +77,7 @@ impl Shell {
                 agent,
                 selection: Selection::None,
                 gallery: gallery::Gallery::default(),
+                studio: studio::Studio::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -142,6 +144,7 @@ impl eframe::App for Shell {
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection = Selection::None;
             self.projects.reset_project();
+            self.workspace.studio.reset_project();
             self.ask = Default::default();
             self.transport = Default::default();
             root.ctx().stop_dragging();
@@ -181,10 +184,16 @@ impl eframe::App for Shell {
                             format!("{} Hz · {} frames", a.sample_rate, frames)
                         },
                     );
-                    let status = ui
-                        .label(audio)
-                        .on_hover_text(self.api.as_deref().unwrap_or("API off"));
-                    probe::identify(&status, "engine.status");
+                    if kit::button(ui, "engine.status", &audio)
+                        .on_hover_text(format!(
+                            "Audio setup · {}",
+                            self.api.as_deref().unwrap_or("API off")
+                        ))
+                        .clicked()
+                    {
+                        self.workspace.studio.open_audio();
+                        self.window.view = View::Studio;
+                    }
                     if let Some(activity) = project_activity {
                         activity.show(ui);
                     }

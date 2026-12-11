@@ -119,6 +119,12 @@ pub fn identify(response: &egui::Response, id: &str) {
         .accesskit_node_builder(response.id, |node| node.set_author_id(id));
 }
 
+/// Attach the public test id to a shared control while keeping its response usable.
+pub(super) fn identified(response: egui::Response, id: &str) -> egui::Response {
+    identify(&response, id);
+    response
+}
+
 /// A named node for a painted item without a widget of its own (a note, a
 /// clip), at the part of `rect` that shows; `label` is formatted only while
 /// the tree is kept.

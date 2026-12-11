@@ -10,6 +10,7 @@ pub mod icon;
 pub(crate) mod instrument;
 mod meters;
 mod midi_file;
+mod midi_panel;
 mod mixer;
 pub mod mixer_routing;
 mod modulators;

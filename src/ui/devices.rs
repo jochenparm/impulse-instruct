@@ -4,7 +4,7 @@ use egui::{ComboBox, Ui};
 
 use crate::conductor::Handle;
 use crate::midi::{device, studio};
-use crate::ui::widgets;
+use crate::ui::{midi_panel::MidiPanel, probe};
 
 #[derive(Default)]
 pub struct Devices {
@@ -23,10 +23,11 @@ pub struct Devices {
 fn port_picker<'a>(
     ui: &mut Ui,
     label: &str,
+    id: &str,
     selected: &mut Option<String>,
     ports: impl Iterator<Item = &'a str>,
 ) {
-    ComboBox::from_label(label)
+    let pick = ComboBox::from_label(label)
         .selected_text(selected.as_deref().unwrap_or("Off"))
         .show_ui(ui, |ui| {
             ui.selectable_value(selected, None, "Off");
@@ -34,27 +35,47 @@ fn port_picker<'a>(
                 ui.selectable_value(selected, Some(name.to_string()), name);
             }
         });
+    probe::identify(&pick.response, id);
 }
 
 impl Devices {
     pub fn show(&mut self, ui: &mut Ui, handle: &Handle) {
+        self.show_midi(ui, handle, MidiPanel::Classic);
+        ui.separator();
+        self.modulators.show(ui, handle);
+    }
+
+    pub(super) fn show_midi(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
         let inputs = || ports.iter().filter(|p| p.input).map(|p| p.name.as_str());
         let outputs = || ports.iter().filter(|p| p.output).map(|p| p.name.as_str());
         let studio = shared.studio();
         let mut clock = studio.clock.clone();
-        widgets::section_header(ui, "MIDI CLOCK");
-        port_picker(ui, "Follow clock from", &mut clock.input, inputs());
-        port_picker(ui, "Send clock to", &mut clock.output, outputs());
+        style.heading(ui, "MIDI clock");
+        port_picker(
+            ui,
+            "Follow clock from",
+            "studio.clock.input",
+            &mut clock.input,
+            inputs(),
+        );
+        port_picker(
+            ui,
+            "Send clock to",
+            "studio.clock.output",
+            &mut clock.output,
+            outputs(),
+        );
         if clock != studio.clock {
             self.message = studio::update_settings(shared, None, Some(clock))
                 .err()
                 .unwrap_or_default();
         }
 
-        widgets::section_header(ui, "DEVICE PARAMETERS");
-        let refresh = ui.button("Reload profiles").clicked();
+        style.heading(ui, "Device parameters");
+        let refresh =
+            probe::identified(ui.button("Reload profiles"), "studio.profiles.reload").clicked();
         if self.profiles.is_none() || refresh {
             self.profiles = Some(
                 device::list_profiles(&device::profile_dir()).unwrap_or_else(|why| {
@@ -69,6 +90,7 @@ impl Devices {
         port_picker(
             ui,
             "Monitor port",
+            "studio.monitor.port",
             &mut self.monitor_port,
             ports.iter().map(|p| p.name.as_str()),
         );
@@ -78,6 +100,7 @@ impl Devices {
             port_picker(
                 ui,
                 "Monitor profile",
+                "studio.monitor.profile",
                 &mut selected,
                 self.profiles.iter().flatten().map(String::as_str),
             );
@@ -94,13 +117,14 @@ impl Devices {
             }
         }
         let previous = self.selected.clone();
-        ComboBox::from_label("Device profile")
+        let profile_picker = ComboBox::from_label("Device profile")
             .selected_text(self.selected.as_deref().unwrap_or("Select a profile"))
             .show_ui(ui, |ui| {
                 for id in self.profiles.iter().flatten() {
                     ui.selectable_value(&mut self.selected, Some(id.clone()), id);
                 }
             });
+        probe::identify(&profile_picker.response, "studio.parameter.profile");
         if (previous != self.selected || refresh)
             && let Some(id) = self.selected.as_ref()
         {
@@ -123,32 +147,49 @@ impl Devices {
             }
         }
         if let (Some(id), Some(profile)) = (&self.selected, &self.profile) {
-            port_picker(ui, "Send parameter to", &mut self.destination, outputs());
+            port_picker(
+                ui,
+                "Send parameter to",
+                "studio.parameter.destination",
+                &mut self.destination,
+                outputs(),
+            );
             let definition = profile.definition();
-            ComboBox::from_label("Parameter")
+            let parameter_picker = ComboBox::from_label("Parameter")
                 .selected_text(&self.parameter)
                 .show_ui(ui, |ui| {
                     for name in definition.parameters.keys() {
                         ui.selectable_value(&mut self.parameter, name.clone(), name);
                     }
                 });
+            probe::identify(&parameter_picker.response, "studio.parameter.select");
             if let Some(param) = definition.parameters.get(&self.parameter) {
                 let mut channel = self.channel + 1;
-                ui.add(egui::Slider::new(&mut channel, 1..=16).text("Channel"));
+                probe::identify(
+                    &ui.add(egui::Slider::new(&mut channel, 1..=16).text("Channel")),
+                    "studio.parameter.channel",
+                );
                 self.channel = channel - 1;
                 self.value = self.value.clamp(param.min, param.max);
-                ui.add(egui::Slider::new(&mut self.value, param.min..=param.max).text("Value"));
+                probe::identify(
+                    &ui.add(
+                        egui::Slider::new(&mut self.value, param.min..=param.max).text("Value"),
+                    ),
+                    "studio.parameter.value",
+                );
                 let needs_review =
                     matches!(param.message, device::Message::Sysex { .. }) && !profile.reviewed();
                 if needs_review {
                     ui.label("Review this device file to enable SysEx.");
                 }
-                if ui
-                    .add_enabled(
-                        self.destination.is_some() && !needs_review,
-                        egui::Button::new("Send"),
-                    )
-                    .clicked()
+                if self.destination.is_none() {
+                    ui.label("Choose a destination to send this parameter.");
+                }
+                let send = ui.add_enabled(
+                    self.destination.is_some() && !needs_review,
+                    egui::Button::new("Send"),
+                );
+                if probe::identified(send, "studio.parameter.send").clicked()
                     && let Some(port) = &self.destination
                 {
                     self.message = match device::send(
@@ -166,9 +207,7 @@ impl Devices {
             }
         }
         if !self.message.is_empty() {
-            ui.label(&self.message);
+            probe::identify(&ui.label(&self.message), "studio.parameter.status");
         }
-        ui.separator();
-        self.modulators.show(ui, handle);
     }
 }

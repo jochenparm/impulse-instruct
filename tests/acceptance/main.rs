@@ -33,5 +33,6 @@ mod step08;
 mod step08_surge;
 mod step09;
 mod step12;
+mod studio;
 
 mod window;

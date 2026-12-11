@@ -878,3 +878,32 @@ fn opening_waits_until_the_last_take_is_written() {
     assert_eq!(open(), Ok(rev + 1));
     assert_eq!(handle.view().session.project.tracks[0].name, "Lead");
 }
+
+#[test]
+fn studio_learn_keeps_the_epoch_of_the_view_that_sent_it() {
+    use crate::{
+        midi::{io::MidiRequest, router::RouterStatus},
+        model::ParamTarget,
+    };
+    let (handle, _ports) = started();
+    let inbox = handle.shared().take_midi_inbox().unwrap();
+    handle.shared().publish_routing(RouterStatus {
+        client: Some(1),
+        ..RouterStatus::default()
+    });
+    let target = Some((
+        TrackId(0),
+        ParamTarget {
+            insert: None,
+            id: 2,
+        },
+    ));
+    let previous = handle.in_epoch(42);
+    previous.learn_controller(target).unwrap();
+    previous.learn_controller(None).unwrap();
+    for expected in [target, None] {
+        assert!(
+            matches!(inbox.try_recv(), Ok(MidiRequest::Learn { epoch: 42, target }) if target == expected)
+        );
+    }
+}

@@ -16,7 +16,7 @@ use crate::midi::seq::Addr;
 use crate::midi::studio;
 use crate::model::Project;
 use crate::model::routing::{Endpoint, Route, RouteId, Rule};
-use crate::ui::{theme, widgets};
+use crate::ui::{midi_panel::MidiPanel, probe, theme, widgets};
 
 /// What a row or column stands for.
 #[derive(Clone, PartialEq)]
@@ -106,25 +106,48 @@ pub(crate) fn rules_text(rules: &[Rule]) -> String {
     serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
+/// Parse and validate a draft before sending it to the project or studio.
+fn rules_for(route: &Route, text: &str) -> Result<Vec<Rule>, String> {
+    let candidate = Route {
+        rules: serde_json::from_str(text).map_err(|why| why.to_string())?,
+        ..route.clone()
+    };
+    candidate.check()?;
+    Ok(candidate.rules)
+}
+
 impl Routing {
     pub fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
+        self.panel(ui, project, handle, MidiPanel::Classic);
+    }
+
+    pub(super) fn panel(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        handle: &Handle,
+        style: MidiPanel,
+    ) {
         let shared = handle.shared();
         let status = shared.routing();
         let studio = shared.studio();
-        widgets::section_header(ui, "MIDI ROUTING");
+        style.heading(ui, "MIDI routing");
         if status.client.is_none() {
             ui.label(RichText::new("No ALSA sequencer: routes wait.").color(theme::SMOKE));
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.studio, false, "Project routes");
-            ui.selectable_value(&mut self.studio, true, "Studio routes")
+        ui.horizontal_wrapped(|ui| {
+            probe::identify(
+                &ui.selectable_value(&mut self.studio, false, "Project routes"),
+                "studio.routing.scope.project",
+            );
+            probe::identified(ui.selectable_value(&mut self.studio, true, "Studio routes"), "studio.routing.scope.studio")
                 .on_hover_text("Studio routes run before project routes and outlive projects. A track destination follows the same track ID in the open project.");
             ui.add_space(12.0);
             let name = TextEdit::singleline(&mut self.new_port)
                 .hint_text("Virtual port")
                 .desired_width(110.0);
-            ui.add(name);
-            if ui.small_button("+ Port").clicked() && !self.new_port.trim().is_empty() {
+            probe::identify(&ui.add(name).accessible_name("Virtual port"), "studio.virtual-port.name");
+            if style.button(ui, "studio.virtual-port.add", "+ Port").clicked() && !self.new_port.trim().is_empty() {
                 self.new_ports.push(self.new_port.trim().to_string());
                 self.new_port.clear();
             }
@@ -195,7 +218,7 @@ impl Routing {
         for route in &routes {
             ui.push_id(("route", self.studio, route.id), |ui| {
                 let state = states.iter().find(|s| s.id == route.id);
-                self.route_row(ui, route, state.copied(), &routes, handle);
+                self.route_row(ui, route, state.copied(), &routes, handle, style);
             });
         }
     }
@@ -238,7 +261,13 @@ impl Routing {
                         Some(_) => "Remove this route",
                         None => "Route this row to this column",
                     };
-                    if ui.small_button(mark).on_hover_text(hint).clicked() {
+                    let name = format!("{hint}: {} to {}", r.label, c.label);
+                    let cell = ui
+                        .small_button(mark)
+                        .accessible_name(&name)
+                        .on_hover_text(name);
+                    probe::identify(&cell, &format!("route.{}.{}", r.end, c.end));
+                    if cell.clicked() {
                         match found {
                             Some(route) => self.remove(route.id, routes, handle),
                             None => self.add(r.end.clone(), c.end.clone(), routes, handle),
@@ -295,6 +324,7 @@ impl Routing {
         state: Option<&RouteState>,
         routes: &[Route],
         handle: &Handle,
+        style: MidiPanel,
     ) {
         let how = match state {
             Some(s) if s.live => "running".to_string(),
@@ -305,12 +335,18 @@ impl Routing {
             }
             None => "starting".to_string(),
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             widgets::led(ui, state.is_some_and(|s| s.live));
             ui.label(format!("{} → {}", route.from.label(), route.to.label()));
-            ui.label(RichText::new(how).small().color(theme::SMOKE));
+            probe::identify(
+                &ui.label(RichText::new(how).small().color(theme::SMOKE)),
+                &format!("route.{}.status", route.id.0),
+            );
             let switch = if route.enabled { "Off" } else { "On" };
-            if ui.small_button(switch).clicked() {
+            if style
+                .button(ui, &format!("route.{}.enabled", route.id.0), switch)
+                .clicked()
+            {
                 self.set(route.id, None, Some(!route.enabled), routes, handle);
             }
             let rules = format!("Rules ({})", route.rules.len());
@@ -318,14 +354,22 @@ impl Routing {
                 .editing
                 .as_ref()
                 .is_some_and(|(s, id, _)| *s == self.studio && *id == route.id);
-            if ui.selectable_label(open, rules).clicked() {
+            if probe::identified(
+                ui.selectable_label(open, rules),
+                &format!("route.{}.rules", route.id.0),
+            )
+            .clicked()
+            {
                 self.error = None;
                 self.editing = match open {
                     true => None,
                     false => Some((self.studio, route.id, rules_text(&route.rules))),
                 };
             }
-            if ui.small_button("Remove").clicked() {
+            if style
+                .button(ui, &format!("route.{}.remove", route.id.0), "Remove")
+                .clicked()
+            {
                 self.remove(route.id, routes, handle);
             }
         });
@@ -336,27 +380,38 @@ impl Routing {
         else {
             return;
         };
-        ui.add(
+        let editor = ui.add(
             TextEdit::multiline(text)
                 .code_editor()
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
-        let parsed = serde_json::from_str::<Vec<Rule>>(text);
-        ui.horizontal(|ui| {
-            if ui.small_button("Apply rules").clicked() {
-                match parsed {
-                    Ok(rules) => {
-                        self.error = None;
-                        self.set(route.id, Some(rules), None, routes, handle);
-                    }
-                    Err(e) => self.error = Some(e.to_string()),
+        probe::identify(
+            &editor.accessible_name("Route rules JSON"),
+            &format!("route.{}.rules.json", route.id.0),
+        );
+        if style
+            .button(
+                ui,
+                &format!("route.{}.rules.apply", route.id.0),
+                "Apply rules",
+            )
+            .clicked()
+        {
+            match rules_for(route, text) {
+                Ok(rules) => {
+                    self.error = None;
+                    self.set(route.id, Some(rules), None, routes, handle);
                 }
+                Err(why) => self.error = Some(why),
             }
-            if let Some(why) = &self.error {
-                ui.label(RichText::new(why).small().color(theme::CHALK));
-            }
-        });
+        }
+        if let Some(why) = &self.error {
+            probe::identify(
+                &ui.label(RichText::new(why).small().color(theme::CHALK)),
+                &format!("route.{}.rules.error", route.id.0),
+            );
+        }
     }
 
     fn set(
@@ -386,5 +441,29 @@ impl Routing {
             }
         }
         self.save_studio(next, handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_edits_report_semantic_errors_before_replacing_the_route() {
+        let route = Route {
+            id: RouteId(8),
+            from: Endpoint::Virtual {
+                name: "Keys".into(),
+            },
+            to: Endpoint::Track {
+                track: crate::model::TrackId(2),
+            },
+            rules: vec![],
+            enabled: true,
+        };
+        let invalid = r#"[{"when":{"channels":[16]},"then":[]}]"#;
+        assert!(rules_for(&route, invalid).unwrap_err().contains("channel"));
+        assert!(route.rules.is_empty());
+        assert_eq!(rules_for(&route, "[]").unwrap(), route.rules);
     }
 }

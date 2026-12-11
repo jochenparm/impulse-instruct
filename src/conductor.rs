@@ -32,7 +32,7 @@ use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
-use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, TrackId};
+use crate::model::{InsertId, LockTarget, ModTarget, PPQ, ParamTarget, Project, TrackId};
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -497,6 +497,12 @@ impl Handle {
             edit_epoch: Some(epoch),
             ..self.clone()
         }
+    }
+
+    /// Bind the next controller to the displayed project, or cancel that project's learn.
+    pub fn learn_controller(&self, target: Option<(TrackId, ParamTarget)>) -> Result<(), String> {
+        let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
+        self.shared.midi(MidiRequest::Learn { epoch, target })
     }
 
     /// Follow the source's measured tempo without editing the saved project.
