@@ -487,20 +487,25 @@ pub(super) fn scene_label(
     frame: &Frame,
     rename: &mut Option<(SceneId, String)>,
 ) {
-    let slot = frame.current_slot().map(|i| frame.project.song.slots[i]);
-    let playing = slot.is_some_and(|s| s.scene == scene.id)
-        || frame
-            .sections
-            .as_ref()
-            .is_some_and(|s| s.current == Some(scene.id))
-        || (!scene.clips.is_empty()
-            && frame.playing
-            && scene.clips.iter().all(|(track, clip)| {
-                frame
-                    .view
-                    .active_at(*track, frame.tick)
-                    .is_some_and(|a| a.clip == *clip && a.launch <= frame.tick)
-            }));
+    let slot = frame.current_slot();
+    let current_scene = frame
+        .sections
+        .as_ref()
+        .and_then(|s| s.current)
+        .or_else(|| slot.map(|i| frame.project.song.slots[i].scene));
+    let playing = frame.playing
+        && current_scene.map_or_else(
+            || {
+                !scene.clips.is_empty()
+                    && scene.clips.iter().all(|(track, clip)| {
+                        frame
+                            .view
+                            .active_at(*track, frame.tick)
+                            .is_some_and(|a| a.clip == *clip && a.launch <= frame.tick)
+                    })
+            },
+            |id| id == scene.id,
+        );
     let next = frame
         .sections
         .as_ref()
@@ -580,8 +585,7 @@ pub(super) fn scene_label(
                     .map(|a| a.launch)
             })
             .min();
-        let song_position = frame
-            .current_slot()
+        let song_position = slot
             .filter(|&i| frame.project.song.slots[i].scene == scene.id)
             .map(|i| {
                 let song = &frame.project.song;

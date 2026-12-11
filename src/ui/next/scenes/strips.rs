@@ -5,8 +5,17 @@ use crate::{
 };
 use egui::{Direction, RichText, Stroke};
 
+#[derive(Clone)]
+struct Drag {
+    control: String,
+    widget: egui::Id,
+    value: f32,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Edits(BTreeMap<String, f32>);
+pub(super) struct Edits {
+    drag: Option<Drag>,
+}
 
 impl Edits {
     /// A drag is a single undo step. Keyboard/accessibility changes commit
@@ -18,14 +27,30 @@ impl Edits {
         current: f32,
         draw: impl FnOnce(&mut Ui, &mut f32) -> Response,
     ) -> Option<f32> {
-        let mut v = self.0.get(id).copied().unwrap_or(current);
+        // A view change or a removed track may hide the widget on release.
+        // Keep its draft only while egui owns the gesture or reports its end.
+        let ctx = ui.ctx();
+        if self.drag.as_ref().is_some_and(|d| {
+            !ctx.is_being_dragged(d.widget) && ctx.drag_stopped_id() != Some(d.widget)
+        }) {
+            self.drag = None;
+        }
+        let mut v = self
+            .drag
+            .as_ref()
+            .filter(|d| d.control == id)
+            .map_or(current, |d| d.value);
         let r = draw(ui, &mut v);
         if r.dragged() {
-            self.0.insert(id.into(), v);
+            self.drag = Some(Drag {
+                control: id.to_owned(),
+                widget: r.id,
+                value: v,
+            });
             return None;
         }
         if r.drag_stopped() {
-            self.0.remove(id);
+            self.drag = None;
             return (v != current).then_some(v);
         }
         r.changed().then_some(v)
