@@ -237,7 +237,8 @@ pub(super) fn show(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let landing = upcoming.landing_bar;
-                let remaining = geometry::countdown(landing - tick as u64, bar, project.tempo.num);
+                let remaining =
+                    super::preview::countdown(landing - tick as u64, bar, project.tempo.num);
                 let label = format!(
                     "{who} · bar {} · in {remaining}",
                     landing / u64::from(bar) + 1

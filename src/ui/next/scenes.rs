@@ -40,10 +40,38 @@ struct Frame<'a> {
     tick: u64,
     playing: bool,
     sections: Option<Sections>,
+    queued_at: Option<Landing>,
+    section_at: Option<Landing>,
     owners: BTreeMap<String, String>,
     handle: &'a Handle,
     at: At,
     created: std::cell::RefCell<Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>>,
+}
+
+/// The same time is shown in the header, row and cells for a proposal.
+struct Landing {
+    bar: u64,
+    remaining: String,
+}
+
+impl Landing {
+    fn new(at: u64, now: u64, tempo: &crate::model::Tempo) -> Self {
+        let bar = tempo.bar_ticks();
+        Self {
+            bar: at / u64::from(bar) + 1,
+            remaining: if at > now {
+                format!("in {}", super::preview::countdown(at - now, bar, tempo.num))
+            } else {
+                "now".into()
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for Landing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "bar {} · {}", self.bar, self.remaining)
+    }
 }
 
 impl Frame<'_> {
@@ -184,6 +212,16 @@ pub(super) fn show(
             .collect();
         (s.sections.clone(), owners)
     });
+    let tick = tick as u64;
+    let pending = frame_view
+        .upcoming
+        .as_ref()
+        .filter(|u| u.landing_bar > tick);
+    let queued_at = pending.map(|u| Landing::new(u.landing_bar, tick, &project.tempo));
+    let section_at = sections.as_ref().filter(|s| s.next.is_some()).map(|s| {
+        let at = u64::from(s.switch_bar) * u64::from(project.tempo.bar_ticks());
+        Landing::new(at, tick, &project.tempo)
+    });
     let handle = &workspace.handle;
     ui.horizontal_wrapped(|ui| {
         let q = if state.immediate { "Now" } else { "Next bar" };
@@ -217,9 +255,20 @@ pub(super) fn show(
             );
         }
         let song = ui.menu_button("Song chain", |ui| {
-            song::menu(ui, project, frame_view, playing, tick as u64, handle)
+            song::menu(ui, project, frame_view, playing, tick, handle)
         });
         named(song.response, "song.chain");
+        if let Some(at) = &queued_at {
+            if state.cache.authors.is_empty() {
+                named(ui.label(format!("Queued · {at}")), "scenes.upcoming");
+            } else {
+                kit::agent_badge(
+                    ui,
+                    "scenes.upcoming",
+                    &format!("{} · {at}", state.cache.authors),
+                );
+            }
+        }
         if let Some(error) = state.error.as_deref() {
             ui.colored_label(t::METER_CLIP, error);
         }
@@ -228,8 +277,10 @@ pub(super) fn show(
         view: frame_view,
         project,
         playing,
-        tick: tick as u64,
+        tick,
         sections,
+        queued_at,
+        section_at,
         owners,
         handle,
         created: Default::default(),
@@ -254,10 +305,6 @@ pub(super) fn show(
     }
     // Append genuinely new objects from the published preview without moving
     // existing controls. They become editable only after the landing tick.
-    let pending = frame_view
-        .upcoming
-        .as_ref()
-        .filter(|u| u.landing_bar > frame.tick);
     let rows = with_previews(
         &project.scenes,
         pending.map(|_| state.cache.future_rows.as_slice()),
@@ -313,15 +360,12 @@ pub(super) fn show(
             vec2(label_width - t::SPACE_XS, t::CLIP_HEIGHT),
         );
         let mut part = child(ui, ("row", scene.id), rect, labels);
-        if let Some(up) = pending.filter(|_| ri >= project.scenes.len()) {
-            named(
-                part.label(format!(
-                    "{} · bar {}",
-                    scene.name,
-                    up.landing_bar / frame.bar() + 1
-                )),
-                &format!("scene.{}.preview", scene.id.0),
-            );
+        if let Some(at) = frame
+            .queued_at
+            .as_ref()
+            .filter(|_| ri >= project.scenes.len())
+        {
+            cells::upcoming_scene(&mut part, rect, scene, at, !state.cache.authors.is_empty());
         } else {
             cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename);
         }
@@ -349,13 +393,13 @@ pub(super) fn show(
         let x = origin.x + ti as f32 * pitch;
         let heading = Rect::from_min_max(pos2(x, avail.top()), pos2(x + pitch - t::SPACE_XS, top));
         let mut header = child(ui, ("header", track.id), heading, right);
-        if let Some(up) = pending.filter(|_| ti >= project.tracks.len()) {
+        if let Some(at) = frame
+            .queued_at
+            .as_ref()
+            .filter(|_| ti >= project.tracks.len())
+        {
             named(
-                header.label(format!(
-                    "{} · bar {}",
-                    track.name,
-                    up.landing_bar / frame.bar() + 1
-                )),
+                header.label(format!("{} · {at}", track.name)),
                 &format!("track.{}.preview", track.id.0),
             );
             continue;

@@ -25,6 +25,7 @@ mod editors;
 mod midi;
 mod next;
 mod next_devices;
+mod scene_previews;
 mod scenes;
 mod step00;
 mod step01;
