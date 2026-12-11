@@ -162,14 +162,6 @@ pub enum CursorAction {
     GoTo(u64),
 }
 
-pub struct CursorMove {
-    pub(crate) action: CursorAction,
-    pub(crate) epoch: u64,
-    pub(crate) revision: Option<u64>,
-    pub(crate) edit_revision: u64,
-    pub(crate) reply: Sender<Option<String>>,
-}
-
 pub enum Request {
     SetClosing(bool, Sender<()>),
     /// Install a window wakeup for whole-project changes.
@@ -228,13 +220,7 @@ pub enum Request {
         journal: Sender<JournalEvent>,
         reply: Sender<Result<u64, &'static str>>,
     },
-    CursorWriter(Sender<CursorMove>),
-    ApplyCursor(
-        CursorAction,
-        u64,
-        Option<(u64, u64)>,
-        Sender<Option<String>>,
-    ),
+    CursorWriter(Sender<crate::projects::sound::CursorCapture>),
     SoundEngine(u64),
     SettledSound(crate::engine::supervisor::SettledState),
     PersistJournal {
@@ -243,6 +229,13 @@ pub enum Request {
         states: crate::projects::sound::SoundUpdate,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
+    },
+    DuplicateProject {
+        path: std::path::PathBuf,
+        rev: u64,
+        stamp: Option<(u64, u64)>,
+        states: crate::projects::sound::SoundUpdate,
+        reply: Sender<Result<crate::projects::file::Content, String>>,
     },
     /// Attach the background project journal; never waited on by the conductor.
     AttachJournal(Sender<JournalEvent>),
@@ -288,8 +281,6 @@ pub struct View {
     pub history: Arc<Vec<Step>>,
     /// Number of retained changes currently in effect.
     pub history_cursor: usize,
-    /// Last model edit or open. A cursor movement leaves it in place.
-    pub(crate) edit_revision: u64,
     pub log: Arc<Vec<LogEntry>>,
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
@@ -966,21 +957,8 @@ impl Handle {
         result
     }
 
-    pub(crate) fn cursor_writer(&self, tx: Sender<CursorMove>) {
+    pub(crate) fn cursor_writer(&self, tx: Sender<crate::projects::sound::CursorCapture>) {
         let _ = self.requests.send(Request::CursorWriter(tx));
-    }
-
-    pub(crate) fn apply_cursor(
-        &self,
-        action: CursorAction,
-        rev: u64,
-        stamp: Option<(u64, u64)>,
-    ) -> Receiver<Option<String>> {
-        let (reply, result) = bounded(1);
-        let _ = self
-            .requests
-            .send(Request::ApplyCursor(action, rev, stamp, reply));
-        result
     }
 
     pub(crate) fn sound_engine(&self, engine: u64) {
@@ -1004,6 +982,24 @@ impl Handle {
             stamp,
             states: states.into(),
             checkpoint,
+            reply,
+        });
+        result
+    }
+
+    pub(crate) fn duplicate_project(
+        &self,
+        rev: u64,
+        stamp: Option<(u64, u64)>,
+        states: crate::projects::sound::SoundUpdate,
+        path: std::path::PathBuf,
+    ) -> Receiver<Result<crate::projects::file::Content, String>> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::DuplicateProject {
+            rev,
+            stamp,
+            states,
+            path,
             reply,
         });
         result
@@ -1058,8 +1054,7 @@ struct Conductor {
     known: Known,
     journal: Option<Sender<JournalEvent>>,
     sounds: crate::projects::sound::SoundOrder,
-    cursor_writer: Option<Sender<CursorMove>>,
-    edit_revision: u64,
+    cursor_writer: Option<Sender<crate::projects::sound::CursorCapture>>,
 }
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
@@ -1098,7 +1093,6 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         project_wakeup: None,
         shared,
         last_rev: session.project.rev,
-        edit_revision: session.project.rev,
         session,
         opened: None,
         history: History::new(UNDO_DEPTH),
@@ -1273,17 +1267,6 @@ impl Conductor {
                 self.request_cursor(CursorAction::GoTo(step), epoch, None, Some(reply))
             }
             Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
-            Request::ApplyCursor(action, rev, stamp, reply) => {
-                let result = if !self.closing
-                    && self.session.project.rev == rev
-                    && self.sounds.accepts(stamp)
-                {
-                    self.move_cursor(action)
-                } else {
-                    None
-                };
-                let _ = reply.send(result);
-            }
             Request::SoundEngine(engine) => self.sounds.engine(engine),
             Request::SettledSound(event) => {
                 if self
@@ -1336,26 +1319,53 @@ impl Conductor {
                 checkpoint,
                 reply,
             } => {
-                if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
-                    let _ = reply.send(Err("The project changed during capture".into()));
-                } else if let Some(tx) = &self.journal {
-                    let event = JournalEvent::Persist {
-                        session: Box::new(self.session.clone()),
-                        states,
-                        checkpoint,
-                        reply: reply.clone(),
-                    };
-                    if tx.send(event).is_err() {
-                        let _ = reply.send(Err("The project writer stopped".into()));
-                    }
-                } else {
-                    let _ = reply.send(Err("There is no open project folder".into()));
+                let event = JournalEvent::Persist {
+                    session: Box::new(self.session.clone()),
+                    states,
+                    checkpoint,
+                    reply: reply.clone(),
+                };
+                if let Err(why) = self.send_at_revision(rev, stamp, event) {
+                    let _ = reply.send(Err(why));
+                }
+            }
+            Request::DuplicateProject {
+                rev,
+                stamp,
+                states,
+                path,
+                reply,
+            } => {
+                let event = JournalEvent::Duplicate {
+                    session: Box::new(self.session.clone()),
+                    states,
+                    path,
+                    reply: reply.clone(),
+                };
+                if let Err(why) = self.send_at_revision(rev, stamp, event) {
+                    let _ = reply.send(Err(why));
                 }
             }
             Request::AttachJournal(tx) => {
                 self.journal = Some(tx);
             }
         }
+    }
+
+    fn send_at_revision(
+        &mut self,
+        rev: u64,
+        stamp: Option<(u64, u64)>,
+        event: JournalEvent,
+    ) -> Result<(), String> {
+        if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
+            return Err("The project changed during capture".into());
+        }
+        self.journal
+            .as_ref()
+            .ok_or("There is no open project folder")?
+            .send(event)
+            .map_err(|_| crate::projects::journal::WRITER_STOPPED.to_owned())
     }
 
     fn request_cursor(
@@ -1365,22 +1375,16 @@ impl Conductor {
         revision: Option<u64>,
         reply: Option<Sender<Option<String>>>,
     ) {
-        let reply = reply.unwrap_or_else(|| bounded(1).0);
-        if self.closing
+        let moved = if self.closing
             || epoch.is_some_and(|e| e != self.epoch())
             || revision.is_some_and(|r| r != self.session.project.rev)
         {
-            let _ = reply.send(None);
-        } else if let Some(writer) = &self.cursor_writer {
-            let _ = writer.send(CursorMove {
-                action,
-                epoch: self.epoch(),
-                revision,
-                edit_revision: self.edit_revision,
-                reply,
-            });
+            None
         } else {
-            let _ = reply.send(self.move_cursor(action));
+            self.move_cursor(action)
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(moved);
         }
     }
 
@@ -1409,6 +1413,7 @@ impl Conductor {
     }
 
     fn emit_journal(&mut self, event: JournalEvent) {
+        let Some(tx) = &self.journal else { return };
         if let JournalEvent::Landed {
             session,
             opened,
@@ -1416,19 +1421,10 @@ impl Conductor {
             ..
         } = &event
         {
-            if !restored {
-                self.edit_revision = session.project.rev;
-            }
-            if self.journal.is_some() {
-                self.sounds
-                    .project(&session.project, opened.is_some() || *restored);
-            }
+            self.sounds
+                .project(&session.project, opened.is_some() || *restored);
         }
-        if let Some(tx) = &self.journal
-            && tx.send(event).is_err()
-        {
-            self.journal = None;
-        }
+        let _ = tx.send(event);
     }
 
     fn epoch(&self) -> u64 {
@@ -2025,6 +2021,21 @@ impl Conductor {
 
     /// Make `project` (from undo or redo) the current one, as a new revision.
     fn restore(&mut self, mut project: Project, label: String) {
+        if let (Some(writer), Some(stamp)) = (&self.cursor_writer, self.sounds.stamp()) {
+            let (capture, sounds) = crate::projects::sound::CursorCapture::new(
+                self.epoch(),
+                self.session.project.rev,
+                stamp,
+            );
+            let deadline = capture.deadline;
+            if writer.send(capture).is_ok() {
+                self.emit_journal(JournalEvent::Departing {
+                    rev: self.session.project.rev,
+                    sounds,
+                    deadline,
+                });
+            }
+        }
         self.last_rev += 1;
         project.rev = self.last_rev;
         let perf = &mut self.session.perf;
@@ -2132,7 +2143,6 @@ impl Conductor {
 
     fn publish(&self) {
         let view = View {
-            edit_revision: self.edit_revision,
             effective_bpm: self.effective_bpm(),
             tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),

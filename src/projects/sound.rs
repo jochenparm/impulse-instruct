@@ -1,14 +1,63 @@
 //! Order native edits with project revisions on the conductor. Only the folder worker writes.
 use crate::engine::supervisor::Seed;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState, SlotKey, all_slots};
 use crate::model::{Project, StripRef, mixer::InsertInstance};
 
 pub(crate) type Capture =
     Arc<dyn Fn(u64, u64, CaptureAt, Duration) -> Result<CapturedStates, String> + Send + Sync>;
+
+/// A short opportunity to retain the departing sound. Only the folder writer waits.
+pub struct CursorCapture {
+    epoch: u64,
+    revision: u64,
+    stamp: (u64, u64),
+    pub(crate) deadline: Instant,
+    reply: Sender<SoundUpdate>,
+}
+
+impl CursorCapture {
+    pub(crate) fn new(
+        epoch: u64,
+        revision: u64,
+        stamp: (u64, u64),
+    ) -> (Self, Receiver<SoundUpdate>) {
+        let (reply, result) = bounded(1);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        (
+            Self {
+                epoch,
+                revision,
+                stamp,
+                deadline,
+                reply,
+            },
+            result,
+        )
+    }
+
+    pub(super) fn sample(self, capture: &Capture) {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        if let Ok(mut source) = capture(self.epoch, self.revision, CaptureAt::CursorMove, remaining)
+            && source.epoch == self.epoch
+            && source.revision == self.revision
+            && source.engine_instance == self.stamp.0
+            && source.sequence >= self.stamp.1
+        {
+            source.cursor_applied();
+            if Instant::now() <= self.deadline {
+                let _ = self.reply.send(SoundUpdate::captured(&mut source));
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SoundOrder {
@@ -26,6 +75,10 @@ struct Binding {
 }
 
 impl SoundOrder {
+    pub(crate) fn stamp(&self) -> Option<(u64, u64)> {
+        Some((self.engine?, self.sequence))
+    }
+
     pub fn engine(&mut self, id: u64) {
         self.engine = Some(id);
         self.sequence = 0;

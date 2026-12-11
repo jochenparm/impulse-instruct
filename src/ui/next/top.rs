@@ -111,6 +111,8 @@ fn folder_status(status: &projects::Status) -> &'static str {
         "storage error"
     } else if status.busy {
         "project busy"
+    } else if status.warning.is_some() {
+        "project notice"
     } else if !status.history_enabled {
         "history off"
     } else {
@@ -487,10 +489,13 @@ mod tests {
             history_off_reason: None,
             checkpoints: Vec::new(),
             error: None,
+            warning: None,
         };
         assert_eq!(folder_status(&status), "always saved");
         status.history_enabled = false;
         assert_eq!(folder_status(&status), "history off");
+        status.warning = Some("Using the last known plugin sound".into());
+        assert_eq!(folder_status(&status), "project notice");
         status.busy = true;
         assert_eq!(folder_status(&status), "project busy");
         status.error = Some("disk full".into());
