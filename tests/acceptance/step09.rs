@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::producer::{
-    ask_next, assert_real_model, billed, choose_voice, tempo, until_sounded_and_quiet,
+    ask_next, assert_real_model, assert_stand_in, billed, choose_voice, tempo,
+    until_sounded_and_quiet,
 };
 use crate::sound;
 
@@ -58,6 +59,7 @@ fn ci_09_voice() {
     app.until("the spoken tempo", 20.0, |a| {
         (tempo(a) == Some(97.0)).then_some(())
     });
+    assert_stand_in(&app);
     until_sounded_and_quiet(&app, "the Producer's answer", 20.0);
     let heard = app.stop_recording(recording);
     // The stand-in speaks as half a second of 880 Hz.

@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::producer::{
-    BAR, ask_next, assert_real_model, billed, log_since, project, rev, submit, view,
+    BAR, ask_next, assert_real_model, assert_stand_in, billed, log_since, project, rev, submit,
+    view,
 };
 
 /// The kick on every beat the script writes: start, length, pitch, velocity.
@@ -148,6 +149,7 @@ fn ci_05_producer() {
         20.0,
         as_scripted,
     );
+    assert_stand_in(&app);
 }
 
 #[test]
