@@ -394,7 +394,9 @@ impl Line {
         // Only the newest submission's outcome is shown, so each one first drops
         // what the last left, also one that ends here. A view switch changes only
         // what the window shows, as its tab does, so it leaves the line as it is.
+        // A microphone error belongs to its talk attempt and goes the same way.
         if !matches!(ask, Ok(Ask::Action(Action::Show(_)))) {
+            self.talk.error.clear();
             self.error.clear();
             self.sent = None;
             self.asked = None;
@@ -630,10 +632,12 @@ mod tests {
             });
             out.textures_delta.clear();
             let tree = probe::snapshot(0, 1.0, &out.platform_output.accesskit_update.unwrap());
-            let mut shown = tree
-                .nodes
-                .into_iter()
-                .filter(|n| matches!(n.id.as_deref(), Some("ask.error" | "ask.status")));
+            let mut shown = tree.nodes.into_iter().filter(|n| {
+                matches!(
+                    n.id.as_deref(),
+                    Some("ask.error" | "ask.status" | "ask.talk.error")
+                )
+            });
             let text = shown.next().and_then(|n| n.label);
             assert!(shown.next().is_none(), "an error and a status at once");
             text
@@ -681,6 +685,17 @@ mod tests {
             held.shown().as_deref(),
             Some("unknown command not_a_command")
         );
+    }
+
+    #[test]
+    fn a_typed_outcome_replaces_a_microphone_error() {
+        let mut held = Held::new();
+        held.line.talk.error = "No microphone: none here".into();
+        assert_eq!(held.shown().as_deref(), Some("No microphone: none here"));
+        let refusal = held.command("/remove_track track=999");
+        let why = Refusal::NoTrack(crate::model::TrackId(999));
+        refusal.send(Err(why.clone())).unwrap();
+        assert_eq!(held.shown(), Some(why.to_string()));
     }
 
     #[test]
