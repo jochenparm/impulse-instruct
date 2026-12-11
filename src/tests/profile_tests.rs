@@ -38,6 +38,7 @@ fn param(id: u32, group: &str, name: &str, max: f64, unit: &str) -> ParamInfo {
         unit: unit.into(),
         steps: 0,
         automatable: true,
+        assumed: false,
     }
 }
 

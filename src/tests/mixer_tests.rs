@@ -345,6 +345,79 @@ fn undoing_an_insert_parameter_restores_what_the_plugin_played() {
 }
 
 #[test]
+fn undo_and_redo_never_write_a_value_the_host_only_assumed() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use km_ipc::wire::ParamInfo;
+
+    use crate::engine::params::Parameters;
+
+    let (handle, _ports, _) = crate::conductor::spawn(session(), Box::new(|_| true));
+    let submit = |cmds| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "test".into(),
+            at: At::Now,
+            cmds,
+        };
+        let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
+        done.expect("the conductor answers").expect("it applies")
+    };
+    let done = submit(vec![add_insert(StripRef::Master, "lv2:fx", None)]);
+    let [Created::Insert(insert)] = done.created[..] else {
+        panic!("{:?}", done.created);
+    };
+    // An LV2 property the plugin has said nothing about: its declared
+    // default, 0, is not what it plays.
+    let volume = ParamInfo {
+        id: 1,
+        name: "volume".into(),
+        max: 1.0,
+        assumed: true,
+        ..ParamInfo::default()
+    };
+    let bank = Arc::new(Parameters::new("lv2:fx".into(), vec![volume]));
+    handle
+        .shared()
+        .publish_insert_controls([(insert, bank)].into_iter());
+    let volume_of = || {
+        let view = handle.view();
+        let (_, _, i) = view.session.project.insert(insert).expect("the insert");
+        i.params.get(&1).copied()
+    };
+    let set = |value| Command::SetInsertParam {
+        insert,
+        id: 1,
+        value,
+    };
+    let wait = |value| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while volume_of() != value {
+            assert!(Instant::now() < until, "the volume never became {value:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Dragged in its own window from a value nobody knows: no start.
+    handle.user_edit("Set volume", set(0.87), None);
+    wait(Some(0.87));
+    let undo = || handle.undo().recv_timeout(Duration::from_secs(5)).unwrap();
+    let redo = || handle.redo().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(undo().as_deref(), Some("Set volume"));
+    assert_eq!(volume_of(), None, "undo wrote the assumed value");
+    assert_eq!(redo().as_deref(), Some("Set volume"));
+    assert_eq!(volume_of(), Some(0.87));
+    assert_eq!(undo().as_deref(), Some("Set volume"));
+    assert_eq!(volume_of(), None);
+
+    // Typed, without a gesture: the same.
+    submit(vec![set(0.25)]);
+    assert_eq!(undo().as_deref(), Some("test"));
+    assert_eq!(volume_of(), None);
+}
+
+#[test]
 fn moving_onto_another_point_keeps_one_value_per_tick() {
     use crate::ui::automation::edit_points;
 

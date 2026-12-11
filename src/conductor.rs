@@ -1260,9 +1260,10 @@ impl Conductor {
                     if let Some(i) = before.insert_mut(*insert) {
                         if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
                             i.params.insert(*id, from);
-                        } else if p.value.is_finite() {
+                        } else if p.value.is_finite() && !p.assumed {
                             // What a plugin reports is not checked anywhere
-                            // else, and a project must stay writable.
+                            // else, and a project must stay writable. A
+                            // value the host only assumed is never written.
                             i.params.entry(*id).or_insert(p.value);
                         }
                     }
@@ -1288,7 +1289,7 @@ impl Conductor {
                     {
                         if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
                             slot.params.insert(*id, from);
-                        } else if p.value.is_finite() {
+                        } else if p.value.is_finite() && !p.assumed {
                             slot.params.entry(*id).or_insert(p.value);
                         }
                     }

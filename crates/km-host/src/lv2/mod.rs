@@ -169,6 +169,9 @@ pub struct Main {
     /// Current parameter values, by id, as far as the host can know them:
     /// what it sent and what the plugin reported.
     values: Vec<f64>,
+    /// Which of `values` are only the declared default: a property the
+    /// plugin has not reported and the host has not sent.
+    assumed: Vec<bool>,
     notices: Vec<Notice>,
     /// The size the editor asked its window to have.
     pub resize: Option<(u32, u32)>,
@@ -187,6 +190,9 @@ impl Main {
             self.notices.push(Notice::ParamEdit { id, edit });
         }
         *slot = value;
+        if let Some(assumed) = self.assumed.get_mut(id as usize) {
+            *assumed = false;
+        }
     }
 
     fn param_of(&self, port: u32) -> Option<u32> {
@@ -418,6 +424,8 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
                 unit: unit(lilv_port.get(&n(UNITS_UNIT))),
                 steps,
                 automatable: true,
+                // What `params` reports; the template knows nothing yet.
+                assumed: false,
             },
             target: Target::Port(port.index.0),
         });
@@ -461,6 +469,8 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
                     Kind::Float | Kind::Double => 0,
                 },
                 automatable: true,
+                // What `params` reports; the template knows nothing yet.
+                assumed: false,
             },
             target: Target::Property(uri, kind),
         });
@@ -526,6 +536,12 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     };
     let main = Main {
         values: params.iter().map(|p| p.info.default).collect(),
+        // A control port holds what the host wrote into it; a property is
+        // the plugin's until it says.
+        assumed: params
+            .iter()
+            .map(|p| matches!(p.target, Target::Property(..)))
+            .collect(),
         notices: Vec::new(),
         resize: None,
         link: None,
@@ -598,10 +614,17 @@ impl Lv2Backend {
             .filter_map(|line| line.strip_prefix(VALUE_LINE)?.split_once(' '))
             .filter_map(|(uri, value)| Some((uri, value.parse().ok()?)))
             .collect();
-        for (param, value) in self.params.iter().zip(main.values.iter_mut()) {
+        let held = &mut *main;
+        for ((param, value), assumed) in self
+            .params
+            .iter()
+            .zip(held.values.iter_mut())
+            .zip(held.assumed.iter_mut())
+        {
             if let Target::Property(uri, _) = &param.target {
                 let saved = uri.to_str().ok().and_then(|uri| known.get(uri));
                 *value = saved.copied().unwrap_or(param.info.default);
+                *assumed = saved.is_none();
             }
         }
         drop((main, audio));
@@ -815,14 +838,14 @@ impl Backend for Lv2Backend {
     fn params(&mut self) -> Vec<ParamInfo> {
         self.pump();
         let main = lock(&self.main);
-        let with_value = |(param, &value): (&Param, &f64)| ParamInfo {
-            value,
-            ..param.info.clone()
-        };
         self.params
             .iter()
-            .zip(&main.values)
-            .map(with_value)
+            .zip(main.values.iter().zip(&main.assumed))
+            .map(|(param, (&value, &assumed))| ParamInfo {
+                value,
+                assumed,
+                ..param.info.clone()
+            })
             .collect()
     }
 
@@ -1002,4 +1025,28 @@ impl Backend for Lv2Backend {
     }
 
     fn fd_ready(&mut self, _fd: RawFd) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_property_is_assumed_until_the_plugin_or_the_host_sets_it() {
+        let mut main = Main {
+            values: vec![0.5, 0.0],
+            assumed: vec![false, true],
+            notices: Vec::new(),
+            resize: None,
+            link: None,
+        };
+        main.set(1, 0.87, true);
+        assert_eq!(main.assumed, [false, false]);
+        assert_eq!(main.values, [0.5, 0.87]);
+        let edit = Notice::ParamEdit {
+            id: 1,
+            edit: Edit::Value(0.87),
+        };
+        assert_eq!(main.notices, [edit]);
+    }
 }

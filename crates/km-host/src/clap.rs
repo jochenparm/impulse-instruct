@@ -537,6 +537,7 @@ impl Backend for ClapBackend {
                     unit: String::new(),
                     steps: if stepped { (range as u32).max(1) } else { 0 },
                     automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
+                    assumed: false,
                 })
             })
             .collect()
