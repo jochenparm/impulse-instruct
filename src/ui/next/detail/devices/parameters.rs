@@ -3,10 +3,10 @@ use crate::ui::next::kit::icon::Icon;
 use crate::{
     agent::profile::Profile,
     command::{Author, Command},
-    conductor::Handle,
+    conductor::{Handle, InsertParamTarget},
     engine::{params::Parameters, supervisor::SlotKey},
     midi::router::LearnTarget,
-    model::{LockTarget, ParamTarget, Project},
+    model::{LockTarget, ParamTarget, Project, TrackId},
     ui::{instrument::plain_value, next::devices::first_params},
 };
 use egui::{Key, Ui};
@@ -27,10 +27,51 @@ struct ParamList {
     visible: Arc<[u32]>,
 }
 
+#[derive(Clone)]
+enum KnobTarget {
+    Instrument(TrackId, Arc<Parameters>),
+    Insert(InsertParamTarget),
+}
+
+impl KnobTarget {
+    fn new(chain: &Chain<'_>, place: Place, bank: &Arc<Parameters>) -> Option<Self> {
+        Some(match place {
+            Place::Instrument(track) => Self::Instrument(track, bank.clone()),
+            Place::Insert(insert) => {
+                let (strip, _, effect) = chain.view.session.project.insert(insert)?;
+                Self::Insert(InsertParamTarget {
+                    epoch: chain.view.epoch(),
+                    strip,
+                    insert,
+                    instance: effect.instance(),
+                    bank: bank.clone(),
+                })
+            }
+        })
+    }
+
+    fn matches(&self, place: Place, bank: &Arc<Parameters>) -> bool {
+        match (self, place) {
+            (Self::Instrument(track, held), Place::Instrument(id)) => {
+                *track == id && Arc::ptr_eq(held, bank)
+            }
+            (Self::Insert(target), Place::Insert(id)) => {
+                target.insert == id && Arc::ptr_eq(&target.bank, bank)
+            }
+            _ => false,
+        }
+    }
+
+    fn preview(&self, handle: &Handle, id: u32, value: f64) -> bool {
+        match self {
+            Self::Instrument(_, bank) => bank.preview(id, value),
+            Self::Insert(target) => target.preview(handle, id, value),
+        }
+    }
+}
+
 struct Drag {
-    slot: SlotKey,
-    plugin: String,
-    bank: Arc<Parameters>,
+    target: KnobTarget,
     id: u32,
     name: String,
     before: f64,
@@ -202,9 +243,10 @@ impl Panel {
         actions: &mut Actions,
     ) {
         let name = format!("{}.param.{}", prefix(device.place), p.id);
-        let held = self.drag.as_ref().filter(|d| {
-            d.slot == device.place.slot() && d.id == p.id && Arc::ptr_eq(&d.bank, bank)
-        });
+        let held = self
+            .drag
+            .as_ref()
+            .filter(|d| d.id == p.id && d.target.matches(device.place, bank));
         let current = bank.current(p.id).unwrap_or(p.value);
         let mut position = held.map_or_else(|| norm(p, current), |d| d.position);
         let before = held.map_or(current, |d| d.before);
@@ -242,11 +284,14 @@ impl Panel {
             .inner;
         if response.changed() && (self.drag.is_none() || held.is_some()) {
             let value = plain_value(p, position);
-            if bank.preview(p.id, value) {
+            let target = held
+                .map(|d| d.target.clone())
+                .or_else(|| KnobTarget::new(chain, device.place, bank));
+            if let Some(target) = target
+                && target.preview(chain.handle, p.id, value)
+            {
                 self.drag = Some(Drag {
-                    slot: device.place.slot(),
-                    plugin: device.plugin.clone(),
-                    bank: bank.clone(),
+                    target,
                     id: p.id,
                     name: p.name.clone(),
                     before,
@@ -375,27 +420,110 @@ impl Panel {
         let Some(d) = self.drag.take() else {
             return;
         };
-        let (live, cmd) = match d.slot {
-            SlotKey::Instrument { track } => (
-                handle.shared().controls(track, &d.plugin),
-                Command::SetParam {
-                    track,
-                    plugin: d.plugin.clone(),
-                    id: d.id,
-                    value: d.value,
-                },
-            ),
-            SlotKey::Insert { insert } => (
-                handle.shared().insert_controls(insert),
-                Command::SetInsertParam {
-                    insert,
-                    id: d.id,
-                    value: d.value,
-                },
-            ),
-        };
-        if d.value != d.before && live.is_some_and(|b| Arc::ptr_eq(&b, &d.bank)) {
-            handle.user_edit(&format!("Set {}", d.name), cmd, Some(d.before));
+        if d.value == d.before {
+            return;
+        }
+        match d.target {
+            KnobTarget::Insert(target) => {
+                handle.finish_insert_param(target, d.id, d.value, d.before, d.name)
+            }
+            KnobTarget::Instrument(track, bank) => {
+                if handle
+                    .shared()
+                    .controls(track, &bank.plugin)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &bank))
+                {
+                    handle.user_edit(
+                        &format!("Set {}", d.name),
+                        Command::SetParam {
+                            track,
+                            plugin: bank.plugin.clone(),
+                            id: d.id,
+                            value: d.value,
+                        },
+                        Some(d.before),
+                    );
+                }
+            }
         }
     }
+}
+
+#[test]
+fn detail_release_does_not_edit_a_restarted_insert() {
+    use crate::model::StripRef;
+    use crate::tests::engine_tests::p19::{conducted_with, send};
+    let wait = std::time::Duration::from_secs(5);
+    let (release, blocker) = crossbeam_channel::bounded(1);
+    let (handle, insert, _, bank) = conducted_with(Box::new(move |plugin| {
+        if plugin == "missing" {
+            blocker.recv_timeout(wait).unwrap();
+            return false;
+        }
+        true
+    }));
+    let view = handle.view();
+    let (strip, _, effect) = view.session.project.insert(insert).unwrap();
+    let target = KnobTarget::Insert(InsertParamTarget {
+        epoch: view.epoch(),
+        strip,
+        insert,
+        instance: effect.instance(),
+        bank: bank.clone(),
+    });
+    let finish = |value| {
+        let mut panel = Panel {
+            drag: Some(Drag {
+                target: target.clone(),
+                id: 1,
+                name: "gain".into(),
+                before: bank.value(0),
+                value,
+                position: 0.75,
+            }),
+            ..Default::default()
+        };
+        let mut output =
+            egui::Context::default().run_ui(Default::default(), |ui| panel.finish(ui, &handle));
+        output.textures_delta.clear();
+    };
+    let gain = || {
+        handle
+            .view()
+            .session
+            .project
+            .insert(insert)
+            .unwrap()
+            .2
+            .params
+            .get(&1)
+            .copied()
+    };
+    finish(25.0);
+    send(&handle, vec![Command::Stop]).unwrap();
+    assert_eq!(gain(), Some(25.0));
+
+    let old = handle.view().session.project.rev;
+    handle.user(
+        "Lookup",
+        Command::AddInsert {
+            strip: StripRef::Master,
+            plugin: "missing".into(),
+            at: None,
+        },
+    );
+    finish(75.0);
+    let replacement = Arc::new(Parameters::new(bank.plugin.clone(), bank.info.clone()));
+    handle.shared().publish_insert_controls(
+        &handle.view().session.project,
+        [(insert, replacement)].into_iter(),
+    );
+    release.send(()).unwrap();
+    send(&handle, vec![Command::Stop]).unwrap();
+    assert_eq!(gain(), Some(25.0));
+    assert_eq!(
+        handle.view().session.project.rev,
+        old,
+        "release after a restart committed to the replacement"
+    );
 }
