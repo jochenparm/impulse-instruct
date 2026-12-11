@@ -2,7 +2,7 @@
 //! tracks (after their fader) to buses; and clips' automation of plugin
 //! parameters.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,10 @@ impl std::fmt::Display for BusId {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Insert {
     pub id: InsertId,
+    /// Clones, including Undo snapshots, share the allocation. Its unit value
+    /// keeps structural equality independent of the runtime plugin instance.
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
     /// A key from the plugin registry, `<format>:<id>`.
     pub plugin: String,
     /// Explicit values in plugin units, by the plugin's parameter id.
@@ -48,6 +52,24 @@ pub struct Insert {
     /// Kept loaded, but the signal passes it by.
     #[serde(default)]
     pub bypass: bool,
+}
+
+/// Identity of a particular allocation for live plugin helpers and gestures.
+#[derive(Clone, Debug)]
+pub(crate) struct InsertInstance(Arc<()>);
+
+impl PartialEq for InsertInstance {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for InsertInstance {}
+
+impl Insert {
+    pub(crate) fn instance(&self) -> InsertInstance {
+        InsertInstance(self.allocation.clone())
+    }
 }
 
 /// Part of a track's signal, after its fader and pan, to a bus.

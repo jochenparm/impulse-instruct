@@ -32,8 +32,9 @@ use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
+use crate::model::mixer::InsertInstance;
 use crate::model::routing::{Endpoint, Match};
-use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId};
+use crate::model::{Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId};
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -119,6 +120,7 @@ pub struct InsertParamTarget {
     pub(crate) epoch: u64,
     pub(crate) strip: StripRef,
     pub(crate) insert: InsertId,
+    pub(crate) instance: InsertInstance,
     pub(crate) bank: Arc<Parameters>,
 }
 
@@ -127,16 +129,18 @@ impl InsertParamTarget {
         self.epoch == other.epoch
             && self.strip == other.strip
             && self.insert == other.insert
+            && self.instance == other.instance
             && Arc::ptr_eq(&self.bank, &other.bank)
     }
 
     fn matches(&self, project: &Project, shared: &Shared) -> bool {
-        project
-            .insert(self.insert)
-            .is_some_and(|(strip, _, slot)| strip == self.strip && slot.plugin == self.bank.plugin)
-            && shared
-                .insert_controls(self.insert)
-                .is_some_and(|bank| Arc::ptr_eq(&self.bank, &bank))
+        project.insert(self.insert).is_some_and(|(strip, _, slot)| {
+            strip == self.strip
+                && slot.instance() == self.instance
+                && shared
+                    .insert_controls_for(slot)
+                    .is_some_and(|bank| Arc::ptr_eq(&self.bank, &bank))
+        })
     }
 
     pub(crate) fn preview(&self, handle: &Handle, id: u32, value: f64) -> bool {
@@ -402,7 +406,7 @@ pub struct Shared {
     view: RwLock<Arc<View>>,
     pub clock: ClockStatus,
     controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
-    insert_controls: RwLock<BTreeMap<InsertId, Arc<Parameters>>>,
+    insert_controls: RwLock<BTreeMap<InsertId, (InsertInstance, Arc<Parameters>)>>,
     studio: RwLock<Arc<Studio>>,
     pub(crate) studio_edit: std::sync::Mutex<()>,
     /// Where the studio is saved; `None` keeps it in memory.
@@ -495,24 +499,36 @@ impl Shared {
         *self.controls.write().unwrap_or_else(|e| e.into_inner()) = banks.collect();
     }
 
-    /// The parameters of a running insert.
-    pub fn insert_controls(&self, insert: InsertId) -> Option<Arc<Parameters>> {
+    /// The parameters of the insert currently assigned this id.
+    pub fn insert_controls(&self, id: InsertId) -> Option<Arc<Parameters>> {
+        let view = self.view.read().unwrap_or_else(|e| e.into_inner());
+        self.insert_controls_for(view.session.project.insert(id)?.2)
+    }
+
+    pub(crate) fn insert_controls_for(&self, insert: &Insert) -> Option<Arc<Parameters>> {
         let banks = self
             .insert_controls
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        banks.get(&insert).cloned()
+        let (instance, bank) = banks.get(&insert.id)?;
+        (*instance == insert.instance() && bank.plugin == insert.plugin).then(|| bank.clone())
     }
 
     pub(crate) fn publish_insert_controls(
         &self,
+        project: &Project,
         banks: impl Iterator<Item = (InsertId, Arc<Parameters>)>,
     ) {
         let mut published = self
             .insert_controls
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        *published = banks.collect();
+        *published = banks
+            .filter_map(|(id, bank)| {
+                let (_, _, insert) = project.insert(id)?;
+                Some((id, (insert.instance(), bank)))
+            })
+            .collect();
     }
 }
 
@@ -1245,7 +1261,8 @@ impl Conductor {
         // The plugins' controls are the project before's until the
         // supervisor runs this one's.
         self.shared.publish_controls(std::iter::empty());
-        self.shared.publish_insert_controls(std::iter::empty());
+        self.shared
+            .publish_insert_controls(&self.session.project, std::iter::empty());
         self.send_snapshot(None);
         // Routed live notes can be driving envelopes even with the transport stopped.
         self.unsent.push_back(ClockMsg::Stop);
@@ -1404,8 +1421,7 @@ impl Conductor {
     /// there: an insert of a project opened before may have had its id.
     fn insert_bank(&self, project: &Project, insert: InsertId) -> Option<Arc<Parameters>> {
         let (_, _, i) = project.insert(insert)?;
-        let bank = self.shared.insert_controls(insert)?;
-        (bank.plugin == i.plugin).then_some(bank)
+        self.shared.insert_controls_for(i)
     }
 
     /// A parameter a modulator moves keeps its knob in the project, so a
@@ -1687,10 +1703,19 @@ impl Conductor {
                 self.before_bar = None;
             } else if let Some(switch) = &mut self.before_bar
                 && owns_device.is_none_or(|owns| owns(&switch.before.project))
-                && let Ok(applied) = apply_tx(switch.before.clone(), &tx, at_tick)
+                && let Ok(mut replay) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.
-                switch.before = applied.session;
+                // The same AddInsert applied to both snapshots creates one plugin instance.
+                for (actual, earlier) in applied.created.iter().zip(&replay.created) {
+                    if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
+                        && let Some((_, _, insert)) = self.session.project.insert(*id)
+                        && let Some(slot) = replay.session.project.insert_mut(*earlier)
+                    {
+                        slot.allocation = insert.allocation.clone();
+                    }
+                }
+                switch.before = replay.session;
             }
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {

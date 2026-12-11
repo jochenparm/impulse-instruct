@@ -264,13 +264,13 @@ impl MixerRouting {
                 });
                 if open
                     && supervisor.epoch() == seen.epoch
-                    && let Some(bank) = handle.shared().insert_controls(id)
-                    && bank.plugin == insert.plugin
+                    && let Some(bank) = handle.shared().insert_controls_for(insert)
                 {
                     let target = InsertParamTarget {
                         epoch: seen.epoch,
                         strip,
                         insert: id,
+                        instance: insert.instance(),
                         bank,
                     };
                     self.params(ui, handle, target);

@@ -370,7 +370,10 @@ fn undoing_an_insert_parameter_restores_what_the_plugin_played() {
     };
     let bank = || Arc::new(Parameters::new("clap:fx".into(), vec![gain.clone()]));
     let shared = handle.shared();
-    shared.publish_insert_controls([(dragged, bank()), (typed, bank())].into_iter());
+    shared.publish_insert_controls(
+        &handle.view().session.project,
+        [(dragged, bank()), (typed, bank())].into_iter(),
+    );
     let gain_of = |handle: &Handle, insert| {
         let view = handle.view();
         let (_, _, i) = view.session.project.insert(insert).expect("the insert");
@@ -435,7 +438,7 @@ fn undo_and_redo_never_write_a_value_the_host_only_assumed() {
     let bank = Arc::new(Parameters::new("lv2:fx".into(), vec![volume]));
     handle
         .shared()
-        .publish_insert_controls([(insert, bank)].into_iter());
+        .publish_insert_controls(&handle.view().session.project, [(insert, bank)].into_iter());
     let volume_of = || {
         let view = handle.view();
         let (_, _, i) = view.session.project.insert(insert).expect("the insert");

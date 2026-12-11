@@ -99,6 +99,7 @@ pub(super) fn apply(
             let id = InsertId(project.next_id);
             project.next_id += 1;
             let insert = Insert {
+                allocation: Default::default(),
                 id,
                 plugin: plugin.clone(),
                 params: Default::default(),

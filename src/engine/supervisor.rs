@@ -40,6 +40,7 @@ use super::{
 };
 use crate::command::Command;
 use crate::conductor::{self, Handle, View};
+use crate::model::mixer::InsertInstance;
 use crate::model::{BusId, Insert, InsertId, Project, StripRef, TrackId};
 
 /// A chain late for this long has its helper killed.
@@ -793,6 +794,7 @@ impl StripChain {
 
 struct Slot {
     strip: StripRef,
+    instance: Option<InsertInstance>,
     plugin: String,
     name: String,
     state: SlotState,
@@ -817,9 +819,10 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(strip: StripRef, plugin: &str, name: &str) -> Slot {
+    fn new(strip: StripRef, plugin: &str, name: &str, instance: Option<InsertInstance>) -> Slot {
         Slot {
             strip,
+            instance,
             plugin: plugin.into(),
             name: name.into(),
             state: SlotState::Loading,
@@ -848,6 +851,10 @@ impl Slot {
         self.stage = None;
         self.editor = false;
         self.gestures = Gestures::default();
+    }
+
+    fn matches(&self, (strip, plugin, instance): &SlotSpec<'_>) -> bool {
+        self.strip == *strip && self.plugin == *plugin && self.instance == *instance
     }
 
     /// The running helper.
@@ -974,14 +981,15 @@ pub(crate) fn reported_change_counts(
     since_load.is_none_or(|since| since >= SETTLING) && before.unwrap_or_default() != captured
 }
 
-/// Keep the strip with transient plugin state: Undo can reuse an insert id
-/// for the same plugin on another strip.
-type SlotOwner = (SlotKey, StripRef, String);
+/// The persisted slot id can be reused after Undo. Keep the actual insert
+/// allocation with transient states, including after its helper has gone.
+type SlotOwner = (SlotKey, StripRef, String, Option<InsertInstance>);
+type SlotSpec<'a> = (StripRef, &'a str, Option<InsertInstance>);
 
-fn owned_slots(slots: BTreeMap<SlotKey, (StripRef, &str)>) -> Vec<SlotOwner> {
+fn owned_slots(slots: BTreeMap<SlotKey, SlotSpec<'_>>) -> Vec<SlotOwner> {
     slots
         .into_iter()
-        .map(|(key, (strip, plugin))| (key, strip, plugin.to_owned()))
+        .map(|(key, (strip, plugin, instance))| (key, strip, plugin.to_owned(), instance))
         .collect()
 }
 
@@ -992,32 +1000,29 @@ fn shelved_seeds(
     let slots = project_slots(project, None);
     seeds
         .filter_map(|(key, plugin, state)| {
-            let &(strip, expected) = slots.get(&key)?;
-            (plugin == expected).then_some(((key, strip, plugin), state))
+            let (strip, expected, instance) = slots.get(&key)?;
+            (plugin == *expected).then(|| ((key, *strip, plugin, instance.clone()), state))
         })
         .collect()
 }
 
 /// Only inserts on a track with an instrument or an audio feed run.
-pub(super) fn wanted<'p>(
-    project: &'p Project,
-    fed: &Feeds,
-) -> BTreeMap<SlotKey, (StripRef, &'p str)> {
+pub(super) fn wanted<'p>(project: &'p Project, fed: &Feeds) -> BTreeMap<SlotKey, SlotSpec<'p>> {
     project_slots(project, Some(fed))
 }
 
 /// With no feed filter, include dormant inserts for project files and checkpoints.
-fn project_slots<'p>(
-    project: &'p Project,
-    fed: Option<&Feeds>,
-) -> BTreeMap<SlotKey, (StripRef, &'p str)> {
+fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<SlotKey, SlotSpec<'p>> {
     fn inserts<'p>(
-        wanted: &mut BTreeMap<SlotKey, (StripRef, &'p str)>,
+        wanted: &mut BTreeMap<SlotKey, SlotSpec<'p>>,
         strip: StripRef,
         list: &'p [Insert],
     ) {
         for i in list {
-            wanted.insert(SlotKey::Insert { insert: i.id }, (strip, i.plugin.as_str()));
+            wanted.insert(
+                SlotKey::Insert { insert: i.id },
+                (strip, i.plugin.as_str(), Some(i.instance())),
+            );
         }
     }
     let mut wanted = BTreeMap::new();
@@ -1025,7 +1030,7 @@ fn project_slots<'p>(
         if let Some(instrument) = &t.instrument {
             let strip = StripRef::Track { track: t.id };
             let plugin = instrument.plugin.as_str();
-            wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin));
+            wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin, None));
             inserts(&mut wanted, strip, &t.inserts);
         } else if fed.is_none_or(|fed| fed.contains_key(&t.id)) {
             inserts(&mut wanted, StripRef::Track { track: t.id }, &t.inserts);
@@ -1136,11 +1141,7 @@ impl State {
         }
         let starts = wanted(project, &fed)
             .into_iter()
-            .any(|(key, (strip, plugin))| {
-                self.slots
-                    .get(&key)
-                    .is_none_or(|slot| (slot.strip, slot.plugin.as_str()) != (strip, plugin))
-            });
+            .any(|(key, spec)| self.slots.get(&key).is_none_or(|slot| !slot.matches(&spec)));
         if starts {
             self.checkpoint(&view.session);
         }
@@ -1227,7 +1228,9 @@ impl State {
             .iter()
             .filter(|(key, slot)| {
                 slot.state == SlotState::Running
-                    && wanted.get(key) == Some(&(slot.strip, slot.plugin.as_str()))
+                    && wanted.get(key).is_some_and(|(strip, plugin, _)| {
+                        *strip == slot.strip && *plugin == slot.plugin
+                    })
                     && saved
                         .get(key)
                         .is_some_and(|(plugin, _)| *plugin == slot.plugin)
@@ -1240,7 +1243,9 @@ impl State {
         let running: Vec<SlotKey> = self.slots.keys().copied().collect();
         for key in running {
             let slot = &self.slots[&key];
-            let same = wanted.get(&key) == Some(&(slot.strip, slot.plugin.as_str()));
+            let same = wanted
+                .get(&key)
+                .is_some_and(|(strip, plugin, _)| *strip == slot.strip && *plugin == slot.plugin);
             let state = saved
                 .get(&key)
                 .filter(|(plugin, _)| same && *plugin == slot.plugin)
@@ -1249,7 +1254,10 @@ impl State {
                 Some(state) if slot.state == SlotState::Running => {
                     let slot = self.slots.get_mut(&key).expect("listed above");
                     match slot.load_state(state) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            slot.instance = wanted[&key].2.clone();
+                            true
+                        }
                         Err(why) => {
                             log::warn!("engine: {} did not take its saved state: {why}", slot.name);
                             false
@@ -1315,15 +1323,15 @@ impl State {
         let gone: Vec<SlotKey> = self
             .slots
             .iter()
-            .filter(|(key, slot)| wanted.get(key) != Some(&(slot.strip, slot.plugin.as_str())))
+            .filter(|(key, slot)| wanted.get(key).is_none_or(|spec| !slot.matches(spec)))
             .map(|(key, _)| *key)
             .collect();
         for key in gone {
             self.remove(key);
         }
-        for (key, (strip, plugin)) in wanted {
+        for (key, (strip, plugin, instance)) in wanted {
             if !self.slots.contains_key(&key) {
-                self.start(key, strip, plugin);
+                self.start(key, strip, plugin, instance);
             }
         }
     }
@@ -1341,8 +1349,10 @@ impl State {
             }
         }
         if let Some(state) = slot.saved.take() {
-            self.shelf
-                .push_back(((key, slot.strip, slot.plugin.clone()), state));
+            self.shelf.push_back((
+                (key, slot.strip, slot.plugin.clone(), slot.instance.clone()),
+                state,
+            ));
             if self.shelf.len() > SHELF {
                 self.shelf.pop_front();
             }
@@ -1356,14 +1366,19 @@ impl State {
         log::info!("engine: removed {}", slot.name);
     }
 
-    fn start(&mut self, key: SlotKey, strip: StripRef, plugin: &str) {
+    fn start(
+        &mut self,
+        key: SlotKey,
+        strip: StripRef,
+        plugin: &str,
+        instance: Option<InsertInstance>,
+    ) {
         let entry = self.registry.get(plugin);
         let name = entry.as_ref().map_or(plugin, |e| e.desc.name.as_str());
-        let mut slot = Slot::new(strip, plugin, name);
-        let shelved = self
-            .shelf
-            .iter()
-            .rposition(|((k, s, p), _)| *k == key && *s == strip && p == plugin);
+        let mut slot = Slot::new(strip, plugin, name, instance);
+        let shelved = self.shelf.iter().rposition(|((k, s, p, instance), _)| {
+            *k == key && *s == strip && p == plugin && *instance == slot.instance
+        });
         slot.saved = shelved
             .and_then(|i| self.shelf.remove(i))
             .map(|(_, state)| state);
@@ -1728,10 +1743,13 @@ impl State {
             SlotKey::Instrument { track } => Some((*track, banks(key)?)),
             SlotKey::Insert { .. } => None,
         }));
-        shared.publish_insert_controls(self.slots.keys().filter_map(|key| match key {
-            SlotKey::Insert { insert } => Some((*insert, banks(key)?)),
-            SlotKey::Instrument { .. } => None,
-        }));
+        shared.publish_insert_controls(
+            project,
+            self.slots.keys().filter_map(|key| match key {
+                SlotKey::Insert { insert } => Some((*insert, banks(key)?)),
+                SlotKey::Instrument { .. } => None,
+            }),
+        );
         let mut plan = mix_plan(project, &running, &taps, fed);
         plan.epoch = epoch;
         let planned: BTreeSet<ListenPoint> = (plan.strips.iter())
@@ -1979,23 +1997,29 @@ impl State {
     /// they were now), else its last state stands in.
     fn states_of(&mut self, slots: &[SlotOwner], strict: bool) -> Result<Vec<Seed>, String> {
         let mut states = Vec::new();
-        for owner @ (key, strip, plugin) in slots {
+        for owner @ (key, strip, plugin, instance) in slots {
             let state = match self.slots.get_mut(key) {
-                Some(slot) if slot.strip == *strip && slot.plugin == *plugin => match slot.state {
-                    // A save settles what a plugin reported; the autosave, a
-                    // checkpoint or a bounce leaves it to the quiet check.
-                    SlotState::Running => match slot.capture(strict) {
-                        Ok(state) => (!state.is_empty()).then_some(state),
-                        Err(why) if strict => {
-                            return Err(format!("{} did not give its state: {why}", slot.name));
-                        }
-                        Err(why) => {
-                            log::warn!("engine: {} gives its last state: {why}", slot.name);
-                            slot.saved.clone()
-                        }
-                    },
-                    _ => slot.saved.clone(),
-                },
+                Some(slot)
+                    if slot.strip == *strip
+                        && slot.plugin == *plugin
+                        && slot.instance == *instance =>
+                {
+                    match slot.state {
+                        // A save settles what a plugin reported; the autosave, a
+                        // checkpoint or a bounce leaves it to the quiet check.
+                        SlotState::Running => match slot.capture(strict) {
+                            Ok(state) => (!state.is_empty()).then_some(state),
+                            Err(why) if strict => {
+                                return Err(format!("{} did not give its state: {why}", slot.name));
+                            }
+                            Err(why) => {
+                                log::warn!("engine: {} gives its last state: {why}", slot.name);
+                                slot.saved.clone()
+                            }
+                        },
+                        _ => slot.saved.clone(),
+                    }
+                }
                 _ => self
                     .shelf
                     .iter()
