@@ -1,0 +1,562 @@
+use super::*;
+use crate::{command::Author, model::LockTarget};
+use egui::{Align2, FontId, Role, Sense, Shape, Stroke, StrokeKind, WidgetInfo};
+
+/// Normalized note segments. Unchanged clips share their Arc between conductor
+/// snapshots, even when another track or the transport changes.
+#[derive(Clone, Default)]
+pub(super) struct Cache {
+    view: Weak<View>,
+    notes: BTreeMap<ClipId, (Weak<Clip>, Vec<(f32, f32, f32)>)>,
+    previews: BTreeMap<(SceneId, TrackId), Option<Arc<Clip>>>,
+    authors: String,
+}
+impl Cache {
+    pub fn refresh(&mut self, view: &Arc<View>, audible: &Project) {
+        if self.view.ptr_eq(&Arc::downgrade(view)) {
+            return;
+        }
+        self.view = Arc::downgrade(view);
+        self.notes.retain(|_, (c, _)| c.strong_count() > 0);
+        self.previews.clear();
+        self.authors.clear();
+        let Some(up) = &view.upcoming else { return };
+        self.authors = up
+            .authors
+            .iter()
+            .filter_map(|a| match a {
+                Author::Agent(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        for scene in &up.project.scenes {
+            let previous = audible.scene(scene.id);
+            for (&track, &id) in &scene.clips {
+                let next = up
+                    .project
+                    .track(track)
+                    .and_then(|t| t.clips.iter().find(|c| c.id == id));
+                let old = previous
+                    .and_then(|s| s.clips.get(&track))
+                    .and_then(|id| audible.track(track)?.clips.iter().find(|c| c.id == *id));
+                if let Some(clip) = next
+                    && !old.is_some_and(|c| Arc::ptr_eq(c, clip))
+                {
+                    self.previews.insert((scene.id, track), Some(clip.clone()));
+                }
+            }
+            if let Some(old) = previous {
+                for &track in old.clips.keys().filter(|t| !scene.clips.contains_key(t)) {
+                    self.previews.insert((scene.id, track), None);
+                }
+            }
+        }
+    }
+
+    fn miniature(&mut self, clip: &Arc<Clip>) -> &[(f32, f32, f32)] {
+        let (source, points) = self.notes.entry(clip.id).or_default();
+        if !source.ptr_eq(&Arc::downgrade(clip)) {
+            *source = Arc::downgrade(clip);
+            points.clear();
+            let min = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
+            let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
+            let ticks = clip.len.max(1) as f32;
+            // Keep at most one segment per horizontal/pitch bin in a miniature;
+            // dense chords need no more paint than the space can resolve.
+            let mut bins = BTreeMap::new();
+            for n in clip.notes.iter() {
+                let x = (n.start as f32 / ticks).clamp(0.0, 1.0);
+                let end = (n.start.saturating_add(n.len) as f32 / ticks).clamp(x, 1.0);
+                let y = if max == min {
+                    0.5
+                } else {
+                    f32::from(max - n.pitch) / f32::from(max - min)
+                };
+                let extent = bins
+                    .entry(((x * 48.0) as u8, (y * 8.0) as u8))
+                    .or_insert((x, end, y));
+                extent.1 = extent.1.max(end);
+            }
+            points.extend(bins.into_values());
+        }
+        points
+    }
+}
+
+fn action(ui: &Ui, rect: Rect, id: &str, label: &str, selected: bool) -> Response {
+    let r = ui.interact(rect, ui.make_persistent_id(id), Sense::click_and_drag());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, r.enabled(), selected, label));
+    named(r, id)
+}
+
+fn triangle(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
+    let c = rect.center();
+    let w = t::SPACE_XS;
+    let points = vec![
+        c + vec2(-w, -w * 1.5),
+        c + vec2(w * 1.5, 0.0),
+        c + vec2(-w, w * 1.5),
+    ];
+    let stroke = Stroke::new(t::STROKE_WIDTH, color);
+    if filled {
+        ui.painter()
+            .add(Shape::convex_polygon(points, color, Stroke::NONE));
+    } else {
+        ui.painter().add(Shape::closed_line(points, stroke));
+    }
+}
+
+fn dashed(ui: &Ui, rect: Rect, color: Color32) {
+    let r = rect.shrink(t::HAIRLINE);
+    ui.painter().extend(Shape::dashed_line(
+        &[
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ],
+        Stroke::new(t::HAIRLINE, color),
+        t::SPACE_SM,
+        t::SPACE_XS,
+    ));
+}
+
+pub(super) fn draw(
+    ui: &mut Ui,
+    rect: Rect,
+    scene: &Scene,
+    track: &Track,
+    frame: &Frame,
+    cache: &mut Cache,
+    selection: Selection,
+) -> Option<Selection> {
+    let id = format!("scenes.cell.{}.{}", scene.id.0, track.id.0);
+    let ui = child(ui, &id, rect, rect);
+    let id_clip = scene.clips.get(&track.id).copied();
+    let current = id_clip.and_then(|id| track.clips.iter().find(|c| c.id == id));
+    let up = frame
+        .view
+        .upcoming
+        .as_ref()
+        .filter(|u| u.landing_bar > frame.tick);
+    let prepared = up
+        .and_then(|_| cache.previews.get(&(scene.id, track.id)))
+        .cloned();
+    let change = prepared.as_ref();
+    let display = change.map_or(current, |c| c.as_ref());
+    let active = frame
+        .view
+        .active_at(track.id, frame.tick)
+        .filter(|a| Some(a.clip) == id_clip && frame.playing && a.launch <= frame.tick);
+    let queued = up.filter(|u| {
+        u.performance
+            .active
+            .get(&track.id)
+            .is_some_and(|a| Some(a.clip) == id_clip && a.launch == u.landing_bar)
+    });
+    let next = frame.sections.as_ref().filter(|s| s.next == Some(scene.id));
+    let owner = track.owner.as_deref();
+    let owed = next.filter(|s| owner.is_some_and(|n| s.owed.iter().any(|a| a == n)));
+    let bar = frame.bar();
+    let message = if let Some(u) = up.filter(|_| change.is_some()) {
+        let label = if cache.authors.is_empty() {
+            "Prepared"
+        } else {
+            cache.authors.as_str()
+        };
+        format!(
+            "{label} · bar {} · in {} beats",
+            u.landing_bar / bar + 1,
+            (u.landing_bar - frame.tick).div_ceil(u64::from(crate::model::PPQ))
+        )
+    } else if let Some(u) = queued {
+        format!("Queued · bar {}", u.landing_bar / bar + 1)
+    } else if let Some(s) = owed {
+        format!(
+            "{} owed · bar {}",
+            owner.unwrap_or("Part"),
+            s.switch_bar + 1
+        )
+    } else if let Some(s) = next.filter(|_| display.is_some()) {
+        format!("Ready · bar {}", s.switch_bar + 1)
+    } else if let (Some(a), Some(c)) = (active, current) {
+        format!(
+            "Playing · {}/{}",
+            (frame.tick - a.launch) % u64::from(c.len) / bar + 1,
+            u64::from(c.len).div_ceil(bar)
+        )
+    } else {
+        String::new()
+    };
+    let selected = id_clip.is_some_and(|c| selection == Selection::Clip(track.id, c));
+    let locked = frame.project.is_locked(LockTarget::Track(track.id))
+        || id_clip.is_some_and(|c| frame.project.is_locked(LockTarget::Clip(c)));
+    let ink = color(track);
+    let agent = (change.is_some() && !cache.authors.is_empty()) || next.is_some();
+    let accent = if agent { t::AGENT } else { ink };
+    let fill = if display.is_none() {
+        t::GROUND
+    } else {
+        t::RAISED.lerp_to_gamma(accent, if active.is_some() { 0.27 } else { 0.13 })
+    };
+    ui.painter().rect_filled(rect, t::RADIUS_MEDIUM, fill);
+    let mut body = rect;
+    let name = display.map_or("Empty", |c| c.name.as_str());
+    if let Some(c) = current {
+        let play = Rect::from_min_max(
+            rect.min,
+            pos2(rect.left() + t::BUTTON_HEIGHT, rect.bottom()),
+        );
+        let r = action(
+            &ui,
+            play,
+            &format!("{id}.launch"),
+            &format!("Launch {}", c.name),
+            active.is_some(),
+        );
+        triangle(&ui, play, ink, active.is_some());
+        if r.clicked() {
+            frame.launch("Launch clip", Command::LaunchClip { clip: c.id });
+        }
+        body.min.x = play.right();
+    }
+    let r = action(
+        &ui,
+        body,
+        &format!("{id}.select"),
+        &format!("{} · {} · {name}", scene.name, track.name),
+        selected,
+    );
+    let state = if message.is_empty() {
+        if locked {
+            "Locked"
+        } else if display.is_some() {
+            "Stopped"
+        } else {
+            "Empty"
+        }
+    } else {
+        &message
+    };
+    r.ctx
+        .accesskit_node_builder(r.id, |node| node.set_value(state));
+    if selected || r.has_focus() || queued.is_some() || change.is_some() {
+        ui.painter().rect_stroke(
+            rect,
+            t::RADIUS_MEDIUM,
+            Stroke::new(
+                t::STROKE_WIDTH,
+                if selected || r.has_focus() {
+                    t::TEXT
+                } else {
+                    accent
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    } else if owed.is_some() {
+        dashed(&ui, rect, accent);
+    }
+    if display.is_some() {
+        let text = if locked {
+            format!("{name} · Locked")
+        } else {
+            name.to_owned()
+        };
+        ui.painter().text(
+            body.left_top() + vec2(t::SPACE_XS, t::SPACE_XS),
+            Align2::LEFT_TOP,
+            text,
+            FontId::proportional(t::BODY),
+            t::TEXT,
+        );
+    } else if message.is_empty() {
+        let marker = Rect::from_center_size(rect.center(), egui::Vec2::splat(t::SPACE_SM));
+        ui.painter().rect_stroke(
+            marker,
+            t::RADIUS_MARKER,
+            Stroke::new(t::HAIRLINE, t::LINE_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    if !message.is_empty() {
+        ui.painter().text(
+            body.left_bottom() + vec2(t::SPACE_XS, -t::SPACE_XS),
+            Align2::LEFT_BOTTOM,
+            &message,
+            FontId::proportional(t::CAPTION),
+            if agent { t::AGENT_TEXT } else { t::TEXT_MUTED },
+        );
+    }
+    if let Some(clip) = display {
+        let mini = Rect::from_min_max(
+            pos2(body.left() + t::SPACE_XS, body.top() + t::SPACE_XL),
+            pos2(
+                body.right() - t::SPACE_SM,
+                body.bottom()
+                    - if message.is_empty() {
+                        t::SPACE_SM
+                    } else {
+                        t::SPACE_LG
+                    },
+            ),
+        );
+        for &(x, end, y) in cache.miniature(clip) {
+            let a = pos2(
+                mini.left() + x * mini.width(),
+                mini.top() + y * mini.height(),
+            );
+            let b = pos2(
+                (mini.left() + end * mini.width()).max(a.x + t::STROKE_WIDTH),
+                a.y,
+            );
+            ui.painter()
+                .line_segment([a, b], Stroke::new(t::STROKE_WIDTH, ink));
+        }
+    }
+    if let (Some(a), Some(c)) = (active, current) {
+        let progress = ((frame.tick - a.launch) % u64::from(c.len)) as f32 / c.len as f32;
+        let line = rect.shrink(t::SPACE_XS);
+        ui.painter().line_segment(
+            [
+                line.left_bottom(),
+                pos2(line.left() + line.width() * progress, line.bottom()),
+            ],
+            Stroke::new(t::STROKE_WIDTH, ink),
+        );
+    }
+    if let Some(c) = current {
+        r.dnd_set_drag_payload(DragPayload::Clip(c.id));
+    }
+    if let Some(payload) = r.dnd_release_payload::<DragPayload>()
+        && let DragPayload::Clip(c) = *payload
+        && track.clips.iter().any(|v| v.id == c)
+    {
+        assign(frame, scene, track, Some(c));
+    }
+    if current.is_some() {
+        r.context_menu(|ui| assign_menu(ui, frame, scene, track));
+    } else {
+        egui::Popup::menu(&r).show(|ui| assign_menu(ui, frame, scene, track));
+    }
+    if r.clicked() {
+        current.map(|c| Selection::Clip(track.id, c.id))
+    } else {
+        None
+    }
+}
+
+fn assign(frame: &Frame, scene: &Scene, track: &Track, clip: Option<ClipId>) {
+    frame.handle.user(
+        "Assign scene clip",
+        Command::SetSceneClip {
+            scene: scene.id,
+            track: track.id,
+            clip,
+        },
+    );
+}
+fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
+    for (id, name) in std::iter::once((None, "Leave playing"))
+        .chain(track.clips.iter().map(|c| (Some(c.id), c.name.as_str())))
+    {
+        let r = ui.selectable_label(scene.clips.get(&track.id) == id.as_ref(), name);
+        let suffix = id.map_or_else(|| "clear".to_string(), |c| c.0.to_string());
+        if named(
+            r,
+            &format!("scene.{}.track.{}.clip.{suffix}", scene.id.0, track.id.0),
+        )
+        .clicked()
+        {
+            assign(frame, scene, track, id);
+            ui.close();
+        }
+    }
+    if scene.clips.contains_key(&track.id)
+        && named(
+            ui.button("Stop track clip"),
+            &format!("track.{}.stop-clip", track.id.0),
+        )
+        .clicked()
+    {
+        frame.launch("Stop clip", Command::StopClip { track: track.id });
+        ui.close();
+    }
+}
+
+pub(super) fn scene_label(
+    ui: &mut Ui,
+    rect: Rect,
+    scene: &Scene,
+    frame: &Frame,
+    rename: &mut Option<(SceneId, String)>,
+) {
+    let slot = frame.current_slot().map(|i| frame.project.song.slots[i]);
+    let playing = slot.is_some_and(|s| s.scene == scene.id)
+        || frame
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.current == Some(scene.id))
+        || (!scene.clips.is_empty()
+            && frame.playing
+            && scene.clips.iter().all(|(track, clip)| {
+                frame
+                    .view
+                    .active_at(*track, frame.tick)
+                    .is_some_and(|a| a.clip == *clip && a.launch <= frame.tick)
+            }));
+    let next = frame
+        .sections
+        .as_ref()
+        .is_some_and(|s| s.next == Some(scene.id));
+    let queued = frame.view.upcoming.as_ref().is_some_and(|u| {
+        u.landing_bar > frame.tick
+            && !scene.clips.is_empty()
+            && scene.clips.iter().all(|(track, clip)| {
+                u.performance
+                    .active
+                    .get(track)
+                    .is_some_and(|a| a.clip == *clip && a.launch == u.landing_bar)
+            })
+    });
+    ui.painter().rect_filled(rect, t::RADIUS_MEDIUM, t::PANEL);
+    let play = Rect::from_min_max(
+        rect.min,
+        pos2(rect.left() + t::BUTTON_HEIGHT, rect.bottom()),
+    );
+    let response = action(
+        ui,
+        play,
+        &format!("scene.{}.launch", scene.id.0),
+        &format!("Launch {}", scene.name),
+        playing,
+    );
+    triangle(ui, play, t::TEXT, playing);
+    if response.clicked() {
+        frame.launch("Launch scene", Command::LaunchScene { scene: scene.id });
+    }
+    let mut body = rect;
+    body.min.x = play.right();
+    if let Some((id, name)) = rename
+        && *id == scene.id
+    {
+        let mut edit = child(ui, ("rename", scene.id), body, body);
+        let text = edit.text_edit_singleline(name);
+        if text.gained_focus() {
+            text.request_focus();
+        }
+        if named(
+            edit.small_button("Save"),
+            &format!("scene.{}.save", scene.id.0),
+        )
+        .clicked()
+            || text.lost_focus() && edit.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            frame.handle.user(
+                "Rename scene",
+                Command::RenameScene {
+                    scene: scene.id,
+                    name: name.clone(),
+                },
+            );
+            *rename = None;
+        }
+    } else {
+        let r = action(
+            ui,
+            body,
+            &format!("scene.{}.menu", scene.id.0),
+            &scene.name,
+            playing,
+        );
+        r.dnd_set_drag_payload(DragPayload::Scene(scene.id));
+        let bars = slot
+            .filter(|s| s.scene == scene.id)
+            .map(|s| u64::from(s.bars))
+            .unwrap_or_else(|| {
+                scene
+                    .clips
+                    .iter()
+                    .filter_map(|(tid, id)| {
+                        frame
+                            .project
+                            .track(*tid)?
+                            .clips
+                            .iter()
+                            .find(|c| c.id == *id)
+                    })
+                    .map(|c| u64::from(c.len).div_ceil(frame.bar()))
+                    .max()
+                    .unwrap_or(1)
+            });
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(body));
+        p.text(
+            body.left_top() + vec2(t::SPACE_XS, t::SPACE_XS),
+            Align2::LEFT_TOP,
+            &scene.name,
+            FontId::proportional(t::BODY),
+            t::TEXT,
+        );
+        let label = if next {
+            "Up next · "
+        } else if queued {
+            "Queued · "
+        } else if playing {
+            "Playing · "
+        } else {
+            ""
+        };
+        p.text(
+            body.left_bottom() + vec2(t::SPACE_XS, -t::SPACE_SM),
+            Align2::LEFT_BOTTOM,
+            format!("{label}{bars} bar{}", if bars == 1 { "" } else { "s" }),
+            FontId::proportional(t::CAPTION),
+            t::TEXT_MUTED,
+        );
+        if next || queued {
+            dashed(ui, rect, if next { t::AGENT } else { t::TEXT_MUTED });
+        }
+        if playing {
+            let start = frame
+                .sections
+                .as_ref()
+                .filter(|s| s.current == Some(scene.id))
+                .map(|s| u64::from(s.switch_bar).saturating_sub(bars) * frame.bar())
+                .or_else(|| {
+                    scene
+                        .clips
+                        .keys()
+                        .find_map(|t| frame.view.active_at(*t, frame.tick).map(|a| a.launch))
+                })
+                .unwrap_or(0);
+            let length = bars * frame.bar();
+            let frac = (frame.tick.saturating_sub(start) % length) as f32 / length as f32;
+            p.line_segment(
+                [
+                    body.left_bottom(),
+                    pos2(body.left() + body.width() * frac, body.bottom()),
+                ],
+                Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED),
+            );
+        }
+        egui::Popup::menu(&r).show(|ui| {
+            if named(ui.button("Rename"), &format!("scene.{}.rename", scene.id.0)).clicked() {
+                *rename = Some((scene.id, scene.name.clone()));
+                ui.close();
+            }
+            if named(
+                ui.button("Delete scene"),
+                &format!("scene.{}.remove", scene.id.0),
+            )
+            .clicked()
+            {
+                frame
+                    .handle
+                    .user("Delete scene", Command::RemoveScene { scene: scene.id });
+                ui.close();
+            }
+        });
+    }
+}

@@ -174,6 +174,8 @@ pub enum ClockMsg {
 #[derive(Clone, Debug)]
 pub struct Upcoming {
     pub project: Project,
+    /// The clip launches and transport state prepared for the same bar.
+    pub performance: crate::model::Performance,
     pub landing_bar: u64,
     pub authors: Vec<Author>,
 }
@@ -1613,6 +1615,7 @@ impl Conductor {
         }
         (!authors.is_empty()).then_some(Upcoming {
             project: session.project,
+            performance: session.perf,
             landing_bar,
             authors,
         })
