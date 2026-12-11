@@ -83,7 +83,7 @@ impl Automation {
                         * area.height(),
             )
         };
-        ctx.grid_lines(ui, area, axis, PPQ);
+        ctx.grid_lines(ui, area, axis, PPQ, None);
         let painter = ui.painter_at(area);
         let draw = |points: &[AutoPoint], ink| {
             if let Some(first) = points.first() {

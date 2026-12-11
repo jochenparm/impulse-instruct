@@ -1,6 +1,7 @@
 use super::{
     Axis, ClipView, Viewport, control,
     ghosts::Change,
+    kit,
     time::{Rows, described, marked, primary_press},
     tokens,
 };
@@ -37,6 +38,46 @@ fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
         .x(rows.area, note.start.saturating_add(note.len))
         .min(r.right());
     r.is_positive().then_some(r)
+}
+
+pub(super) fn black(pitch: u8) -> bool {
+    matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// Louder notes are brighter: velocity 1 is a third of the way from the ground.
+fn shade(color: egui::Color32, vel: u8) -> egui::Color32 {
+    tokens::GROUND.lerp_to_gamma(color, 0.35 + 0.65 * f32::from(vel) / 127.0)
+}
+
+/// Piano keys beside the rows, with the Cs and Fs named.
+fn keyboard(painter: &egui::Painter, rows: &Rows, x: std::ops::RangeInclusive<f32>) {
+    let right = *x.end() - tokens::SPACE_XS;
+    for (pitch, row) in rows.iter() {
+        let key = Rect::from_x_y_ranges(*x.start()..=right, row.y_range());
+        let fill = if black(pitch) {
+            tokens::GROUND
+        } else {
+            tokens::CONTROL
+        };
+        painter.rect_filled(key, egui::CornerRadius::ZERO, fill);
+        painter.hline(
+            key.x_range(),
+            key.bottom(),
+            Stroke::new(tokens::HAIRLINE, tokens::PANEL),
+        );
+        let ink = match pitch % 12 {
+            0 => tokens::TEXT,
+            5 => tokens::TEXT_MUTED,
+            _ => continue,
+        };
+        painter.text(
+            pos2(right - tokens::SPACE_XS, key.center().y),
+            Align2::RIGHT_CENTER,
+            note_name(pitch),
+            FontId::monospace(tokens::CAPTION),
+            ink,
+        );
+    }
 }
 
 fn resize_handle(axis: Axis, note: &Note, visible: Rect) -> Option<Rect> {
@@ -116,7 +157,11 @@ impl Roll {
             }
             self.drawn = None;
         }
-        let height = (ui.available_height() - tokens::ROW_HEIGHT).max(tokens::ROW_HEIGHT);
+        // The inspector's card sits below; the canvas takes every other point.
+        let inspector = tokens::ROW_HEIGHT
+            + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
+            + ui.spacing().item_spacing.y;
+        let height = (ui.available_height() - inspector).max(tokens::ROW_HEIGHT);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         let keys = tokens::SPACE_XXXL.min(outer.width() / 4.0);
@@ -129,35 +174,26 @@ impl Roll {
             return;
         }
         let axis = view.navigate(&response, rect, ctx, zoom, true);
-        let rows = Rows::new(rect, view.low);
+        let rows = Rows::sized(rect, view.low, tokens::SPACE_MD);
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
         );
         let painter = ui.painter_at(outer);
-        ctx.grid_lines(ui, rect, axis, snap);
-        for p in (rows.low..=rows.low + rows.count - 1).rev() {
-            let r = rows.rect(p).unwrap();
-            painter.hline(
-                rect.x_range(),
-                r.top(),
-                Stroke::new(tokens::HAIRLINE, tokens::LINE),
-            );
-            painter.text(
-                pos2(rect.left() - tokens::SPACE_XS, r.center().y),
-                Align2::RIGHT_CENTER,
-                note_name(p),
-                FontId::monospace(tokens::CAPTION),
-                tokens::TEXT_MUTED,
-            );
-        }
+        ctx.grid_lines(ui, rect, axis, snap, Some(&rows));
+        keyboard(&painter, &rows, outer.left()..=rect.left());
         let velocity = Rect::from_min_max(pos2(rect.left(), rect.bottom()), outer.max);
         painter.rect_filled(velocity, tokens::RADIUS_MARKER, tokens::PANEL);
+        painter.hline(
+            velocity.x_range(),
+            velocity.top(),
+            Stroke::new(tokens::HAIRLINE, tokens::LINE),
+        );
         painter.text(
             pos2(rect.left() - tokens::SPACE_XS, velocity.center().y),
             Align2::RIGHT_CENTER,
             "Vel",
-            FontId::monospace(tokens::CAPTION),
+            FontId::proportional(tokens::CAPTION),
             tokens::TEXT_MUTED,
         );
         let position = ui.input(|i| i.pointer.interact_pos());
@@ -245,21 +281,33 @@ impl Roll {
                 tokens::HAIRLINE.min(r.width() / 4.0),
                 tokens::HAIRLINE,
             ));
-            painter.rect_filled(shape, tokens::RADIUS_MARKER, ctx.color);
+            let fill = shade(ctx.color, n.vel);
+            painter.rect(
+                shape,
+                tokens::RADIUS_MARKER * 2,
+                fill,
+                Stroke::new(tokens::HAIRLINE, tokens::GROUND),
+                StrokeKind::Inside,
+            );
             if selected {
                 painter.rect_stroke(
                     shape,
-                    tokens::RADIUS_MARKER,
+                    tokens::RADIUS_MARKER * 2,
                     Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
-                    StrokeKind::Inside,
+                    StrokeKind::Outside,
                 );
             }
-            let top = velocity.bottom() - f32::from(n.vel) / 127.0 * velocity.height();
+            // A stem and head in the velocity lane, white for the selection.
+            let ink = if selected { tokens::TEXT } else { fill };
+            let top = velocity.bottom()
+                - f32::from(n.vel) / 127.0 * (velocity.height() - tokens::SPACE_XS);
+            let x = r.left() + tokens::HAIRLINE;
             painter.vline(
-                r.left() + tokens::HAIRLINE,
+                x,
                 top..=velocity.bottom(),
-                Stroke::new(tokens::STROKE_WIDTH, ctx.color),
+                Stroke::new(tokens::STROKE_WIDTH, ink),
             );
+            painter.circle_filled(pos2(x, top), tokens::SPACE_XS * 0.75, ink);
             let clip_id = clip.id.0;
             let note_id = n.id;
             marked(
@@ -452,10 +500,20 @@ impl Roll {
             .iter()
             .filter(|n| self.selected.contains(&n.id))
             .collect();
-        let Some(first) = notes.first() else {
-            ui.weak("Shift+drag to select notes");
-            return;
-        };
+        crate::ui::next::style::inner_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(first) = notes.first() else {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(tokens::ROW_HEIGHT);
+                    ui.weak("Shift+drag to select notes");
+                });
+                return;
+            };
+            self.fields(ui, ctx, &notes, first);
+        });
+    }
+
+    fn fields(&mut self, ui: &mut Ui, ctx: &ClipView<'_>, notes: &[&Note], first: &Note) {
         egui::ScrollArea::horizontal()
             .id_salt("notes.inspector")
             .show(ui, |ui| {
@@ -463,7 +521,10 @@ impl Roll {
                     let (prefix, label) = if notes.len() == 1 {
                         (format!("note.{}", first.id), note_name(first.pitch))
                     } else {
-                        ("notes.selection".into(), format!("{} notes", notes.len()))
+                        (
+                            "notes.selection".into(),
+                            format!("{} notes selected", notes.len()),
+                        )
                     };
                     control(
                         ui.strong(label),
@@ -471,9 +532,9 @@ impl Roll {
                         "Selected notes",
                     );
                     for (field, key, label, min, max, speed) in [
-                        (Field::Vel, "velocity", "Vel", 1.0, 127.0, 0.5),
+                        (Field::Vel, "velocity", "Velocity", 1.0, 127.0, 0.5),
                         (Field::Len, "length", "Length", 1.0, 1e6, 8.0),
-                        (Field::Prob, "probability", "Chance %", 0.0, 100.0, 0.5),
+                        (Field::Prob, "probability", "Probability %", 0.0, 100.0, 0.5),
                         (Field::Ratchet, "ratchet", "Ratchet", 1.0, 8.0, 0.05),
                         (
                             Field::Pass,
@@ -499,7 +560,8 @@ impl Roll {
                             .pending
                             .filter(|(f, _)| *f == field)
                             .map_or(original, |(_, v)| v);
-                        ui.label(label);
+                        ui.add_space(tokens::SPACE_SM);
+                        kit::section_label(ui, &format!("{prefix}.{key}.label"), label);
                         let pending = self.pending.is_some_and(|(f, _)| f == field);
                         let parsed_mixed = Cell::new(false);
                         let mut widget = DragValue::new(&mut value)
