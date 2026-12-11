@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 mod menu_shots;
 mod mixer_tempo;
+mod parameter_menu;
 mod roll_locks;
 
 pub(super) fn command(app: &App, command: Value) -> Value {
