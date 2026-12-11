@@ -11,7 +11,9 @@
 
 pub mod file;
 pub mod folder;
+pub mod git;
 pub mod journal;
+pub mod recovery;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -93,6 +95,8 @@ struct Inner {
     conductor: conductor::Handle,
     home: PathBuf,
     engine: OnceLock<(States, Changes)>,
+    /// The shadow journal, told of every save as a checkpoint.
+    journal: OnceLock<crossbeam_channel::Sender<journal::JournalEvent>>,
     /// One operation at a time: held across files, the plugins and the
     /// conductor on purpose.  None of them calls back into here.
     op: Mutex<()>,
@@ -186,6 +190,7 @@ impl Handle {
                 conductor,
                 home,
                 engine: OnceLock::new(),
+                journal: OnceLock::new(),
                 op: Mutex::new(()),
                 recovery: Mutex::new(0),
                 busy: AtomicBool::new(false),
@@ -218,6 +223,11 @@ impl Handle {
     pub fn engine(&self, states: States, changes: Changes) {
         self.state().changes = changes();
         let _ = self.0.engine.set((states, changes));
+    }
+
+    /// Tell the shadow journal of every save (never waited on).
+    pub fn journal(&self, tx: crossbeam_channel::Sender<journal::JournalEvent>) {
+        let _ = self.0.journal.set(tx);
     }
 
     /// Whether this instance reopens and writes the autosave.
@@ -317,6 +327,13 @@ impl Handle {
             state.judged = None;
         }
         log::info!("projects: saved \"{name}\"");
+        if let Some(journal) = self.0.journal.get() {
+            let _ = journal.send(journal::JournalEvent::Checkpoint {
+                rev,
+                label: format!("Save \"{name}\""),
+                states: content.states.clone(),
+            });
+        }
         // The autosave is what opens at the next start: it must not be
         // older than the file.
         if let Err(why) = self.write_autosave(rev, changes, content) {
