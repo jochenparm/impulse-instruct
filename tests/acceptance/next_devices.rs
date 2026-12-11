@@ -171,6 +171,25 @@ fn ci_next_device_chain() {
     app.drag(&app.by_id("panel.detail.resize"), 0.0, -100.0);
     app.by_id("device.0.mod.1");
     app.shot("device-chain");
+    // Another writer changes the modulator while its untouched draft is open.
+    click("device.0.mod.1");
+    app.by_id("modulator.minimum");
+    submit(
+        &app,
+        json!([{"cmd":"set_modulator","track":0,"target":{"kind":"param","insert":null,"id":1},
+            "modulator":{"shape":"triangle","period_ticks":960,"min":0.125,"max":0.75}}]),
+    );
+    app.until("the open draft takes the other writer's range", 5.0, |a| {
+        (a.tree().by_id("modulator.minimum")?.value.as_deref()? == "0.125").then_some(())
+    });
+    click("modulator.remove");
+    app.until("the refreshed modulator is removed", 5.0, |a| {
+        // The project leaves out an empty list of modulators.
+        project(a)
+            .get("modulators")
+            .is_none_or(|m| m.as_array().is_some_and(Vec::is_empty))
+            .then_some(())
+    });
     click(&format!("insert.{plain}.options"));
     click(&format!("insert.{plain}.remove"));
     app.until("the chain retains just the bypassed delay", 5.0, |a| {
