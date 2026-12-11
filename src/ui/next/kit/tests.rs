@@ -23,7 +23,7 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         icon_button(ui, "play", "Play", Icon::Play, true);
         pill(ui, "scenes", "Scenes", false);
         toggle(ui, "loop", "Loop", &mut true);
-        track_chip(ui, "bass", "Bass", tokens::TRACKS[0].1);
+        track_chip(ui, "bass", "Bass", tokens::TRACKS[0].1, true);
         for (id, state) in [
             ("empty", ClipState::Empty),
             ("stopped", ClipState::Stopped),
@@ -84,6 +84,7 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
             (Some("Phrase"), Some(value))
         );
     }
+    assert_eq!(node("bass").toggled(), Some(Toggled::True));
     assert_eq!(node("play").toggled(), Some(Toggled::True));
     assert_eq!(node("scenes").toggled(), Some(Toggled::False));
     assert_eq!(node("loop").toggled(), Some(Toggled::True));

@@ -113,6 +113,7 @@ impl Gallery {
                                 &format!("gallery.track.{index}"),
                                 &caption,
                                 colour,
+                                self.track == index,
                             )
                             .clicked()
                             {

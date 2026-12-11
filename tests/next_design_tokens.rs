@@ -189,6 +189,14 @@ impl<'ast> Visit<'ast> for Guard {
                 for arg in &call.args {
                     self.check(&name, arg);
                 }
+            } else if ty == "Shape"
+                && matches!(
+                    name.as_str(),
+                    "circle_filled" | "circle_stroke" | "rect_filled" | "rect_stroke"
+                )
+                && let Some(radius) = call.args.get(1)
+            {
+                self.check(&format!("Shape::{name}"), radius);
             } else if matches!(
                 (ty.as_str(), name.as_str()),
                 ("FontId", "new" | "proportional" | "monospace") | ("Stroke" | "PathStroke", "new")
@@ -324,6 +332,9 @@ fn flags_visual_literals_and_accepts_domain_values_and_computed_layout() {
                 12.0,
             ));
             ui.painter().rect_filled(rect, 3.0, Color32::RED);
+            ui.painter().add(egui::Shape::circle_filled(center, 6.0, tokens::RAISED));
+            ui.painter().add(egui::Shape::rect_filled(rect, 3.0, tokens::PANEL));
+            ui.painter().add(egui::Shape::rect_filled(rect, tokens::RADIUS_SMALL, tokens::PANEL));
             let bpm = 120.0;
             let zoom = 0.125..=16.0;
         }
@@ -340,6 +351,8 @@ fn flags_visual_literals_and_accepts_domain_values_and_computed_layout() {
             "literal dimension in vec2",
             "literal dimension in rect_filled",
             "direct color Color32::RED",
+            "literal dimension in Shape::circle_filled",
+            "literal dimension in Shape::rect_filled",
         ]
     );
 }
