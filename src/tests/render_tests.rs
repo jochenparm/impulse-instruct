@@ -229,6 +229,14 @@ fn a_ratchet_repeats_the_note_evenly_at_half_its_slot() {
 }
 
 #[test]
+fn a_short_ratchet_keeps_its_gaps_when_its_repeats_share_a_block() {
+    let mut note = n(1, 0, 32, 38);
+    note.ratchet = 2;
+    let (events, _) = golden(snap(120.0, 0.0, BAR, vec![note]), None, 5_000);
+    assert_eq!(events, [on(0, 38), off(8, 38), on(16, 38), off(24, 38)]);
+}
+
+#[test]
 fn a_condition_plays_on_its_passes_only() {
     let mut note = n(1, 0, 240, 36);
     note.cond = Cond { a: 2, b: 4 };
