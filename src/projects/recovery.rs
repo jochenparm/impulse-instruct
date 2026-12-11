@@ -366,7 +366,7 @@ pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
 
 pub(super) fn verify_write_set(dir: &Path, tracked: &[String]) -> Result<(), String> {
     let disk = project_files(dir, &mut Vec::new())?;
-    if !disk.keys().filter(|p| !is_local(p)).eq(tracked) {
+    if tracked.iter().any(|path| !disk.contains_key(path)) {
         return Err("The recovered project files do not match the pending write".into());
     }
     read(&disk).map(|_| ())

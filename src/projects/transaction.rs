@@ -63,7 +63,7 @@ impl Intent {
             .map(|p| prev.get(p).map(|bytes| Sha256::digest(bytes).into()))
             .collect();
         Self {
-            format: 2,
+            format: 3,
             history,
             parent: parent.map(str::to_owned),
             entry: entry.clone(),
@@ -76,16 +76,36 @@ impl Intent {
         }
     }
 
+    /// Numbered payloads start with the visible writes. Full snapshots also freeze unchanged blobs.
+    fn payloads(&self) -> Vec<&String> {
+        let mut paths: Vec<_> = self.writes.iter().collect();
+        if self.full_index {
+            paths.extend(
+                self.tracked
+                    .iter()
+                    .filter(|p| self.writes.binary_search(p).is_err()),
+            );
+        }
+        paths
+    }
+
     fn validate(&self) -> Result<(), String> {
         let valid_preimages = match (self.format, &self.before) {
             (1, None) => true,
-            (2, Some(before)) => before.len() == self.writes.len() + self.removes.len(),
+            (2 | 3, Some(before)) => before.len() == self.writes.len() + self.removes.len(),
             _ => false,
         };
         if !valid_preimages
             || self.parent.as_ref().is_some_and(|s| {
                 !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit())
             })
+            || [&self.writes, &self.removes, &self.tracked]
+                .iter()
+                .any(|paths| paths.windows(2).any(|pair| pair[0] >= pair[1]))
+            || self
+                .writes
+                .iter()
+                .any(|p| self.removes.binary_search(p).is_ok())
             || self.tracked.iter().any(|p| is_local(p))
             || !self.tracked.iter().any(|p| p == "kapellmeister.json")
         {
@@ -144,7 +164,7 @@ fn publish(git: &Git, intent: &Intent, next: &Files) -> Result<Option<String>, F
     intent.validate()?;
     let stage = staging_dir(&git.dir.join("local"))?;
     let prepare = || -> Result<(), String> {
-        for (i, p) in intent.writes.iter().enumerate() {
+        for (i, p) in intent.payloads().into_iter().enumerate() {
             atomic_write(&stage.join(i.to_string()), &next[p]).map_err(|e| e.to_string())?;
         }
         let bytes = serde_json::to_vec(intent).map_err(|e| e.to_string())?;
@@ -417,28 +437,74 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
     } else {
         indexed(&["read-tree", "--empty"], None)?;
     }
-    let mut touched: BTreeSet<&String> = intent
-        .writes
-        .iter()
-        .chain(&intent.removes)
-        .filter(|p| !is_local(p))
+    let payloads = intent.payloads();
+    if intent.format < 3 && payloads.len() > intent.writes.len() {
+        // Old full snapshots retained only their changed bytes. Freeze and validate the rest once.
+        let mut frozen = Files::new();
+        for (i, path) in payloads.iter().enumerate() {
+            let stored = git.dir.join(PENDING).join(i.to_string());
+            let bytes = match optional_bytes(&stored)? {
+                Some(bytes) => bytes,
+                None if i >= intent.writes.len() => {
+                    let bytes =
+                        read_regular(&checked_file(&git.dir, path)?).map_err(|e| e.to_string())?;
+                    atomic_write(&stored, &bytes).map_err(|e| e.to_string())?;
+                    bytes
+                }
+                None => return Err(format!("Missing stored project file {path}").into()),
+            };
+            frozen.insert((*path).clone(), bytes);
+        }
+        super::folder::read(&frozen)?;
+    }
+    let blobs: Vec<_> = payloads
+        .into_iter()
+        .enumerate()
+        .filter(|(_, p)| !is_local(p))
         .collect();
-    let previous;
-    if intent.full_index {
-        touched.extend(&intent.tracked);
-        if let Some(base) = parent {
-            previous = git.project_entries(base)?;
-            touched.extend(previous.iter().map(|(_, p)| p));
+    if !blobs.is_empty() {
+        let input: String = blobs
+            .iter()
+            .map(|(i, _)| format!("{PENDING}/{i}\n"))
+            .collect();
+        let objects = git.feed(
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            input.into_bytes(),
+        )?;
+        let objects = std::str::from_utf8(&objects).map_err(|e| e.to_string())?;
+        if objects.lines().count() != blobs.len() {
+            return Err("Git did not store every captured project blob"
+                .to_owned()
+                .into());
+        }
+        let mut entries = Vec::new();
+        for ((_, path), line) in blobs.iter().zip(objects.lines()) {
+            let blob = oid(line.as_bytes().to_vec())?;
+            entries.extend_from_slice(format!("100644 {blob}\t{path}\0").as_bytes());
+        }
+        indexed(&["update-index", "-z", "--index-info"], Some(entries))?;
+    }
+    let mut removals: BTreeSet<_> = intent
+        .removes
+        .iter()
+        .filter(|p| !is_local(p))
+        .cloned()
+        .collect();
+    if let Some(base) = parent.filter(|_| intent.full_index) {
+        for (_, path) in git.project_entries(base)? {
+            if intent.tracked.binary_search(&path).is_err() {
+                removals.insert(path);
+            }
         }
     }
-    let mut paths = Vec::new();
-    for path in touched {
-        paths.extend_from_slice(path.as_bytes());
-        paths.push(0);
-    }
-    if !paths.is_empty() {
+    if !removals.is_empty() {
+        let mut paths = Vec::new();
+        for path in removals {
+            paths.extend_from_slice(path.as_bytes());
+            paths.push(0);
+        }
         indexed(
-            &["update-index", "--add", "--remove", "-z", "--stdin"],
+            &["update-index", "--force-remove", "-z", "--stdin"],
             Some(paths),
         )?;
     }

@@ -1250,6 +1250,38 @@ fn an_external_index_survives_journal_edits_and_a_changed_parent() {
 }
 
 #[test]
+fn history_resumption_commits_the_validated_snapshot_when_the_working_file_changes() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("frozen-working-model");
+    let dir = root.join("project");
+    let (session, states) = project_with_sound();
+    save_project_step(&dir, &root.join("missing-git"), &session, 1, Some(states));
+    let expected = std::fs::read_to_string(dir.join("project.json")).unwrap();
+    let git = write_script(
+        &root,
+        "change-after-validation",
+        r#"#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = read-tree ] && [ ! -e "$GIT_WORK_TREE/local/changed" ]; then
+        touch "$GIT_WORK_TREE/local/changed"
+        printf 'external unfinished save' > "$GIT_WORK_TREE/project.json"
+    fi
+done
+exec git "$@"
+"#,
+    );
+    let _ = crate::projects::journal::reopen_repo_with(&dir, &git);
+    assert_eq!(git_out(&dir, &["show", "main:project.json"]), expected);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("project.json")).unwrap(),
+        "external unfinished save"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pending_tempo_leaves_overlapping_external_commits_and_working_edits_intact() {
     if !have_git() {
         return;

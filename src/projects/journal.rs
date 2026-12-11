@@ -82,6 +82,7 @@ pub struct JournalStatus {
     /// it can), or a folder that is not the journal's (for this run).
     pub stalled: Option<String>,
     pub last_error: Option<String>,
+    pub(super) reopen_required: bool,
     pub head_oid: Option<String>,
     pub committed: u64,
     pub checkpoints: Vec<String>,
@@ -165,7 +166,7 @@ impl Journal {
             status: status.clone(),
             recovered_cell: recovered.clone(),
             recovered: false,
-            foreign: false,
+            read_only: false,
             retry_at: Instant::now(),
             retry_wait: STATE_POLL,
             missed: Vec::new(),
@@ -355,8 +356,8 @@ struct Worker {
     recovered_cell: Arc<OnceLock<Option<Arc<Recovered>>>>,
     /// The folder was read back; nothing is written before.
     recovered: bool,
-    /// The folder is not the journal's: nothing is written this run.
-    foreign: bool,
+    /// This writer cannot adopt the folder in its current session.
+    read_only: bool,
     retry_at: Instant,
     retry_wait: Duration,
     /// Edits that landed before the folder was read back.
@@ -524,7 +525,7 @@ impl Worker {
             }
             Err(Halt::Foreign(why)) => {
                 log::warn!("journal: {why}; the journal leaves it alone");
-                self.foreign = true;
+                self.read_only = true;
                 self.status
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -656,7 +657,7 @@ impl Worker {
 
     fn idle(&mut self, rx: &Receiver<JournalEvent>) {
         self.check_history();
-        if !self.recovered && !self.foreign && Instant::now() >= self.retry_at {
+        if !self.recovered && !self.read_only && Instant::now() >= self.retry_at {
             self.try_recover();
         }
         self.maybe_gc(rx);
@@ -731,7 +732,7 @@ impl Worker {
     }
 
     fn writable(&self) -> bool {
-        self.recovered && !self.foreign && !self.resume_blocked
+        self.recovered && !self.read_only && !self.resume_blocked
     }
 
     fn outcome(&self) -> Result<(), String> {
@@ -744,7 +745,7 @@ impl Worker {
 
     fn commit(&mut self, session: &Session, entry: &LogEntry) {
         if !self.writable() {
-            if !self.foreign {
+            if !self.read_only {
                 self.missed.push(entry.clone());
             }
             return;
@@ -846,6 +847,10 @@ impl Worker {
             entry,
             self.opts.timestamp.unwrap_or_else(unix_now),
         );
+        // A published write set is already our next durable snapshot, even if Git must retry.
+        if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
+            self.prev_files = next;
+        }
         match write {
             Ok(head) => self.head_oid = head,
             // Git first runs after the complete write set has been published.
@@ -855,7 +860,6 @@ impl Worker {
             }
             Err(fail) => return Err(fail),
         }
-        self.prev_files = next;
         if self.history_enabled {
             self.gc_due = true;
             self.status
@@ -878,7 +882,10 @@ impl Worker {
     }
 
     fn check_history(&mut self) {
-        if self.history_enabled || !self.recovered || self.foreign || Instant::now() < self.retry_at
+        if self.history_enabled
+            || !self.recovered
+            || self.read_only
+            || Instant::now() < self.retry_at
         {
             return;
         }
@@ -906,7 +913,9 @@ impl Worker {
                 } else {
                     Vec::new()
                 };
-                self.prev_files = files;
+                if self.check_live_model(&files).is_err() {
+                    return;
+                }
                 self.head_oid = head;
                 self.history_enabled = true;
                 self.resume_blocked = false;
@@ -923,7 +932,7 @@ impl Worker {
                 }
             }
             Err(Halt::Foreign(why)) => {
-                self.foreign = true;
+                self.read_only = true;
                 self.record_outcome(Err(Fail::Error(why)));
             }
             Err(Halt::Failed(fail)) => {
@@ -931,6 +940,21 @@ impl Worker {
                 self.record_outcome(Err(fail));
             }
         }
+    }
+
+    fn check_live_model(&mut self, files: &Files) -> Result<(), Fail> {
+        if files == &self.prev_files {
+            return Ok(());
+        }
+        let why = "The project changed outside Kapellmeister. Reopen it to load the saved edits.";
+        self.read_only = true;
+        self.status
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .reopen_required = true;
+        let failure = Fail::Error(why.into());
+        self.record_outcome(Err(failure.clone()));
+        Err(failure)
     }
 
     fn retry_pending(&mut self) -> Result<(), Fail> {
@@ -943,7 +967,7 @@ impl Worker {
                 }
                 Err(why) => return Err(String::from(why).into()),
             };
-            self.prev_files = files;
+            self.check_live_model(&files)?;
             self.head_oid = recovered.and_then(|r| r.head_oid);
             self.record_outcome(Ok(()));
         }

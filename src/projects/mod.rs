@@ -167,8 +167,16 @@ impl Handle {
     pub fn open(&self, name: &str, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
         valid_name(name)?;
-        if self.active().name == name {
-            return Ok(self.0.conductor.view().session.project.rev);
+        let current = self.active();
+        if current.name == name {
+            let rev = self.0.conductor.view().session.project.rev;
+            if !current.journal.status().reopen_required {
+                return Ok(rev);
+            }
+            self.wait_for_take()?;
+            // Release the suspended writer. Opening the folder acquires its exclusive lock again.
+            current.journal.close(None, lifecycle::WAIT);
+            return self.install(&self.0.directory.open(name)?, author, Some(rev));
         }
         self.switch(author, || self.0.directory.open(name))
     }
