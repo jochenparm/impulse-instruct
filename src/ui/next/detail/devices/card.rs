@@ -396,7 +396,10 @@ pub(super) fn modulator(
                         Frame::new()
                             .fill(tokens::CONTROL)
                             .corner_radius(tokens::RADIUS_PILL)
-                            .inner_margin(egui::Margin::symmetric(tokens::SPACE_SM as i8, tokens::HAIRLINE as i8))
+                            .inner_margin(egui::Margin::symmetric(
+                                tokens::SPACE_SM as i8,
+                                tokens::HAIRLINE as i8,
+                            ))
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -471,7 +474,10 @@ mod tests {
         );
         assert_eq!(envelope[0], 0.0);
         assert!(envelope.iter().all(|v| (0.0..=1.0).contains(v)));
-        assert!(envelope.iter().any(|v| *v > 0.8), "the attack rises towards full");
+        assert!(
+            envelope.iter().any(|v| *v > 0.8),
+            "the attack rises towards full"
+        );
         assert!(envelope[15] < 0.01);
     }
 

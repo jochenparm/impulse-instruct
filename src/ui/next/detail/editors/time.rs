@@ -160,9 +160,11 @@ pub(super) struct Rows {
 }
 impl Rows {
     pub fn new(area: Rect, low: u8) -> Self {
-        let count = (area.height() / super::tokens::SPACE_LG)
-            .round()
-            .clamp(1.0, 128.0) as u8;
+        Self::sized(area, low, super::tokens::SPACE_LG)
+    }
+    /// As many rows of about `row` points as fill the area.
+    pub fn sized(area: Rect, low: u8, row: f32) -> Self {
+        let count = (area.height() / row).round().clamp(1.0, 128.0) as u8;
         Self {
             area,
             count,
@@ -173,6 +175,10 @@ impl Rows {
         self.low
             + (((self.area.bottom() - point.y) / self.area.height() * f32::from(self.count)) as u8)
                 .min(self.count - 1)
+    }
+    /// Each visible pitch with its row, lowest first.
+    pub fn iter(&self) -> impl Iterator<Item = (u8, Rect)> + '_ {
+        (self.low..=self.low + self.count - 1).filter_map(|p| Some((p, self.rect(p)?)))
     }
     pub fn rect(&self, pitch: u8) -> Option<Rect> {
         let row = pitch.checked_sub(self.low)?;

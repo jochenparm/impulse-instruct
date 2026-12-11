@@ -89,9 +89,15 @@ impl ClipView<'_> {
         }
     }
 
-    fn grid_lines(&self, ui: &Ui, area: Rect, axis: Axis, grid: u32) {
+    /// The edit grid over the canvas; with `keys`, white-key rows are lighter.
+    fn grid_lines(&self, ui: &Ui, area: Rect, axis: Axis, grid: u32, keys: Option<&time::Rows>) {
         let painter = ui.painter_at(area);
         painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
+        for (pitch, row) in keys.into_iter().flat_map(|rows| rows.iter()) {
+            if !roll::black(pitch) {
+                painter.rect_filled(row, egui::CornerRadius::ZERO, tokens::PANEL);
+            }
+        }
         let divisions = axis.span * f64::from(tokens::SPACE_SM / area.width());
         let hop = (divisions / f64::from(grid)).ceil().max(1.0) as u32 * grid;
         let end = (axis.first + axis.span).ceil() as u32;
@@ -145,6 +151,7 @@ pub(super) fn show(
         .active_at(track_id, tick.max(0.0) as u64)
         .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
         .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len)) as u32);
+    let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
         *editors = Editors {
@@ -181,7 +188,9 @@ pub(super) fn show(
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
         ui.horizontal_wrapped(|ui| {
+            super::tabs(ui, selection, view, track);
             ui.strong(&clip.name);
+            super::note(ui, &track.name);
             for (mode, label, suffix) in [
                 (Mode::Roll, "Piano roll", "roll"),
                 (Mode::Steps, "Steps", "steps"),
@@ -195,28 +204,6 @@ pub(super) fn show(
                     editors.mode = mode;
                 }
             }
-            if let Some(u) = upcoming {
-                let authors = u
-                    .authors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let bar = 1 + u.landing_bar / u64::from(ctx.bar);
-                let remaining = crate::ui::next::preview::countdown(
-                    u.landing_bar.saturating_sub(tick as u64),
-                    ctx.bar,
-                    project.tempo.num,
-                );
-                let label = format!("{authors} · bar {bar} · in {remaining}");
-                if ctx.agent_preview {
-                    kit::agent_badge(ui, &ctx.id("upcoming"), &label);
-                } else {
-                    probe::identify(&ui.label(label), &ctx.id("upcoming"));
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
             let (page, range) = if editors.mode == Mode::Steps {
                 ("steps.page", "steps.range")
             } else {
@@ -275,6 +262,26 @@ pub(super) fn show(
                 "Time zoom",
             )
             .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
+            if let Some(u) = upcoming {
+                let authors = u
+                    .authors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bar = 1 + u.landing_bar / u64::from(ctx.bar);
+                let remaining = crate::ui::next::preview::countdown(
+                    u.landing_bar.saturating_sub(tick as u64),
+                    ctx.bar,
+                    project.tempo.num,
+                );
+                let label = format!("{authors} · bar {bar} · in {remaining}");
+                if ctx.agent_preview {
+                    kit::agent_badge(ui, &ctx.id("upcoming"), &label);
+                } else {
+                    probe::identify(&ui.label(label), &ctx.id("upcoming"));
+                }
+            }
         });
         match editors.mode {
             Mode::Roll => editors
