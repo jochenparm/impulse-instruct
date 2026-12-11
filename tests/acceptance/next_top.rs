@@ -60,5 +60,24 @@ fn ci_next_top_bar() {
         spent.name().unwrap().starts_with("Spent this session $"),
         "{spent:?}"
     );
+    // A control reports its whole rectangle, also where the bar cuts it off.
+    // The bar's frame (outer margin, hairline, inner margin: 10 points) lies
+    // between its second row and the panels below, so a control that reaches
+    // into it is cut. Each keeps the kit's button height (tokens::BUTTON_HEIGHT).
+    let below = app.by_id("panel.browser.resize").bounds.unwrap()[1];
+    for id in [
+        "history.undo",
+        "log.open",
+        "layout.panel.band",
+        "layout.panel.browser",
+    ] {
+        let [_, top, _, bottom] = app.by_id(id).bounds.unwrap();
+        assert!(bottom - top >= 34.0, "{id} is {} tall", bottom - top);
+        assert!(
+            bottom <= below - 10.0 + 0.5,
+            "{id} ends at {bottom}, into the bar's frame above {below}"
+        );
+    }
+    app.fullscreen();
     app.shot("top-bar");
 }

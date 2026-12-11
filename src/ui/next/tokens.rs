@@ -64,7 +64,8 @@ pub const FADER_CAP_RADIUS: u8 = 6;
 pub const FADER_CAP_TOP: Color32 = Color32::from_rgb(0x4d, 0x48, 0x42);
 pub const FADER_CAP_BOTTOM: Color32 = Color32::from_rgb(0x2e, 0x2a, 0x26);
 pub const PANEL_INSET: f32 = 10.0;
-pub const TOP_HEIGHT: f32 = 100.0;
+/// The top bar's two rows; its panel adds its frame's margins.
+pub const TOP_HEIGHT: f32 = TOP_ROW_HEIGHT + BUTTON_HEIGHT;
 pub const TOP_ROW_HEIGHT: f32 = 58.0;
 pub const BROWSER_WIDTH: f32 = 260.0;
 pub const BAND_WIDTH: f32 = 340.0;
