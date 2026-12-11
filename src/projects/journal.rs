@@ -893,23 +893,29 @@ impl Worker {
         }
         match recover(&self.git, true) {
             Ok((snapshot, files)) => {
+                let head = snapshot.and_then(|s| s.head_oid);
+                let checkpoints = if head.is_some() {
+                    match self.git.checkpoints() {
+                        Ok(names) => names,
+                        Err(fail) => {
+                            self.resume_blocked = true;
+                            self.record_outcome(Err(fail));
+                            return;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 self.prev_files = files;
-                self.head_oid = snapshot.and_then(|s| s.head_oid);
+                self.head_oid = head;
                 self.history_enabled = true;
                 self.resume_blocked = false;
-                let checkpoints = if self.head_oid.is_some() {
-                    self.git.checkpoints()
-                } else {
-                    Ok(Vec::new())
-                };
-                self.record_outcome(checkpoints.as_ref().map(|_| ()).map_err(Clone::clone));
+                self.record_outcome(Ok(()));
                 let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
                 status.history_enabled = true;
                 status.history_off_reason = None;
                 status.git_version = Some(version);
-                if let Ok(names) = checkpoints {
-                    status.checkpoints = names;
-                }
+                status.checkpoints = checkpoints;
                 drop(status);
                 let missed = std::mem::take(&mut self.missed);
                 if !missed.is_empty() {

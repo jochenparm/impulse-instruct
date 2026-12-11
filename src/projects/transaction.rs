@@ -323,9 +323,8 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date);
     let new = oid(git.call(command, None, git.timeout, &|| false)?)?;
-    super::git_lock::publish(git, "index", |p| fs::rename(&index, p), || Ok(()))?;
+    git.move_main_with_index(&new, parent, Some(&index))?;
     fs::remove_dir(stage).map_err(|why| why.to_string())?;
-    git.move_main(&new, parent)?;
     Ok(new)
 }
 

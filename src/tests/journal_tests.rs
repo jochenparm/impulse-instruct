@@ -732,7 +732,8 @@ fn a_backlog_folds_into_one_commit_listing_every_change() {
         "#!/bin/sh
 for arg in \"$@\"; do
   if [ \"$arg\" = \"commit-tree\" ]; then
-    sleep 0.5
+    touch \"$0.ready\"
+    while [ ! -f \"$0.release\" ]; do sleep 0.02; done
   fi
 done
 exec git \"$@\"
@@ -748,11 +749,18 @@ exec git \"$@\"
     );
     let sessions = tempo_sessions(600);
     let tx = journal.sender();
-    for (i, session) in sessions.iter().enumerate() {
+    tx.send(landed(sessions[0].clone(), 1, "Step 1")).unwrap();
+    wait_until(
+        "first commit holds the backlog",
+        Duration::from_secs(8),
+        || dir.join("slow-git.ready").exists(),
+    );
+    for (i, session) in sessions.iter().enumerate().skip(1) {
         let rev = i as u64 + 1;
         tx.send(landed(session.clone(), rev, &format!("Step {rev}")))
             .unwrap();
     }
+    std::fs::write(dir.join("slow-git.release"), b"").unwrap();
     journal.flush(Duration::from_secs(60)).unwrap();
     let commits: usize = git_out(&repo, &["rev-list", "--count", "HEAD"])
         .trim()

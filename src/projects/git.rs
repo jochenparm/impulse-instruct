@@ -508,7 +508,49 @@ impl Git {
     /// there is no branch yet).  A move that a stopped call made before it
     /// was stopped counts.
     pub fn move_main(&self, new: &str, old: Option<&str>) -> Result<(), Fail> {
-        self.publish_ref("refs/heads/main", new, old, true)?;
+        self.move_main_with_index(new, old, None)
+    }
+
+    pub(super) fn move_main_with_index(
+        &self,
+        new: &str,
+        old: Option<&str>,
+        index: Option<&Path>,
+    ) -> Result<(), Fail> {
+        self.publish_ref("refs/heads/main", new, old, true, || {
+            let Some(index) = index else { return Ok(()) };
+            super::git_lock::publish(
+                self,
+                "index",
+                |p| std::fs::rename(index, p),
+                || {
+                    // Both locks are ours. Preserve another client's index, including
+                    // staging on a branch they checked out instead of main.
+                    if super::recovery::read_regular_limit(&self.dir.join(".git/HEAD"), 1024)
+                        .map_err(|why| why.to_string())?
+                        != b"ref: refs/heads/main\n"
+                    {
+                        return Ok(false);
+                    }
+                    if super::recovery::file_type(&self.dir.join(".git/index"))?.is_none() {
+                        return Ok(true);
+                    }
+                    let changes = match old {
+                        Some(base) => self.run(&[
+                            "diff-index",
+                            "--cached",
+                            "--name-only",
+                            "--no-renames",
+                            "-z",
+                            base,
+                            "--",
+                        ])?,
+                        None => self.run(&["ls-files", "--cached", "-z"])?,
+                    };
+                    Ok(changes.is_empty())
+                },
+            )
+        })?;
         if self.main()?.as_deref() != Some(new) {
             return Err("Git did not retain the new project head".to_owned().into());
         }
@@ -521,6 +563,7 @@ impl Git {
         new: &str,
         old: Option<&str>,
         replay: bool,
+        under_ref_lock: impl FnOnce() -> Result<(), Fail>,
     ) -> Result<(), Fail> {
         super::transaction::oid(new.as_bytes().to_vec())?;
         super::git_lock::publish(
@@ -530,7 +573,8 @@ impl Git {
             || {
                 let current = self.reference(reference)?;
                 if current.as_deref() == old || (replay && current.as_deref() == Some(new)) {
-                    Ok(())
+                    under_ref_lock()?;
+                    Ok(true)
                 } else {
                     Err(format!("{reference} already exists or changed during publication").into())
                 }
@@ -656,7 +700,7 @@ impl Git {
                 write!(reference, "%{byte:02X}").expect("String write");
             }
         }
-        self.publish_ref(&reference, head, None, false)
+        self.publish_ref(&reference, head, None, false, || Ok(()))
     }
 
     pub(super) fn checkpoints(&self) -> Result<Vec<String>, Fail> {
