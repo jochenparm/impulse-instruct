@@ -88,7 +88,12 @@ jobs:
             pulseaudio pulseaudio-utils libasound2-plugins \
             libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libegl-mesa0 \
             libxkbcommon-x11-0
-          ./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_
+          skip=()
+          if [[ ! -e /dev/snd/seq ]]; then
+            echo "Skipping ci_10 (MIDI): this runner has no ALSA sequencer."
+            skip=(--skip ci_10)
+          fi
+          ./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_ "${skip[@]}"
 
       - name: Upload the acceptance evidence
         if: always()
