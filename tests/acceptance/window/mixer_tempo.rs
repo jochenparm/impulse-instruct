@@ -130,14 +130,22 @@ fn mixer(opts: Opts, effect: &str) {
     let [left, top, right, bottom] = pan.bounds.unwrap();
     let width = right - left;
     app.drag(&pan, width * 0.25, 0.0);
-    app.until("the bus pans right", 5.0, |a| {
-        (bus_pan(a)? > 0.25).then_some(())
+    let dragged = app.until("the bus pans right", 5.0, |a| {
+        bus_pan(a).filter(|v| *v > 0.25)
     });
-    // Double-click the same off-center point, so clicking the center cannot pass by accident.
-    let x = left + width * 0.75;
+    // Reset from the opposite side. Undo must go back to the drag's value.
+    let x = left + width * 0.25;
     pan.bounds = Some([x, top, x, bottom]);
     app.double_click(&pan);
     app.until("double-click restores the bus pan to center", 5.0, |a| {
+        (bus_pan(a)? == 0.0).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("one undo restores the dragged bus pan", 5.0, |a| {
+        (bus_pan(a)? == dragged).then_some(())
+    });
+    app.key("ctrl+shift+z");
+    app.until("redo centers the bus pan", 5.0, |a| {
         (bus_pan(a)? == 0.0).then_some(())
     });
     click(&format!("mixer.track.{track}.send.{bus}"));
