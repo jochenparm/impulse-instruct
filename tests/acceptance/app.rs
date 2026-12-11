@@ -59,11 +59,13 @@ impl Default for Opts {
 /// The test plugin as a `.clap` file (a link to the library cargo built).
 pub fn test_plugin() -> PathBuf {
     let link = report::run_dir().join("km-test-plugin.clap");
-    if !link.exists() {
-        let exe = std::env::current_exe().expect("test executable");
-        let library = exe.with_file_name("libkm_test_plugin.so");
-        assert!(library.exists(), "{} is missing", library.display());
-        std::os::unix::fs::symlink(library, &link).expect("link the test plugin");
+    let exe = std::env::current_exe().expect("test executable");
+    let library = exe.with_file_name("libkm_test_plugin.so");
+    assert!(library.exists(), "{} is missing", library.display());
+    match std::os::unix::fs::symlink(library, &link) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("cannot link the test plugin: {e}"),
     }
     link
 }
