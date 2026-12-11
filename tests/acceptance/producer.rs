@@ -1,5 +1,5 @@
-//! The Producer's panel and the project as the agent scenarios use them:
-//! asking, what the panel shows, and the billed tier's model.
+//! The Producer and the project as the agent scenarios use them: asking,
+//! the voice, and the billed tier's model.
 
 use std::path::Path;
 
@@ -7,31 +7,9 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::report;
-use crate::tree::Node;
 
 /// Ticks in a bar of 4/4 (960 a quarter).
 pub const BAR: u64 = 3840;
-
-/// Asks the Producer `request` in its field and presses Send.
-pub fn ask(app: &App, request: &str) {
-    let field = app.until("the Producer's field", 10.0, |a| {
-        let tree = a.tree();
-        let (x, y) = tree.find("Send")?.center()?;
-        let away = |n: &&Node| {
-            n.center()
-                .map_or(f64::MAX, |(nx, ny)| (nx - x).hypot(ny - y))
-        };
-        tree.all(|n| n.role == "TextInput")
-            .into_iter()
-            .min_by(|a, b| away(a).total_cmp(&away(b)))
-            .cloned()
-    });
-    app.click(&field);
-    app.type_text(request);
-    app.click(&app.find("Send"));
-    // The field keeps the focus, and the window's keys need it free.
-    app.key("Escape");
-}
 
 /// Asks the Producer `request` on the new window's ask line: Shift+Enter
 /// always asks, whatever the words.
@@ -41,13 +19,6 @@ pub fn ask_next(app: &App, request: &str) {
     app.key("shift+Return");
     // The line keeps the focus, and the window's keys need it free.
     app.key("Escape");
-}
-
-/// Whether a line of the window contains `text`.
-pub fn shows(app: &App, text: &str) -> bool {
-    let tree = app.tree();
-    let label = |n: &Node| n.role == "Label" && n.name().is_some_and(|l| l.contains(text));
-    tree.nodes.iter().any(label)
 }
 
 /// `GET /api/project`.
