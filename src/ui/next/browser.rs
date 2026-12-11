@@ -530,36 +530,30 @@ pub(super) fn show(
     let reserved = if editor {
         available * 0.6
     } else {
-        tokens::DETAIL_HEIGHT.min(available * 0.5)
+        (tokens::DETAIL_HEIGHT + tokens::ROW_HEIGHT).min(available * 0.5)
     };
     let picked = browser.rows(ui, (available - reserved).max(tokens::ROW_HEIGHT), project);
     ScrollArea::vertical()
         .id_salt("browser.actions")
         .max_height(ui.available_height())
         .show(ui, |ui| {
-            egui::Frame::new()
-                .fill(tokens::RAISED)
-                .corner_radius(tokens::RADIUS_MEDIUM)
-                .shadow(tokens::CONTROL_SHADOW)
-                .stroke(Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG))
-                .inner_margin(tokens::PANEL_INSET as i8)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    detail::Details {
-                        engine,
-                        handle,
-                        selection,
-                        projects,
-                        view,
-                    }
-                    .show(ui, browser);
-                    if !browser.message.is_empty() {
-                        ui.label(&browser.message);
-                    }
-                    if let Some(why) = &browser.catalog.error {
-                        ui.label(why);
-                    }
-                });
+            super::style::inner_card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                detail::Details {
+                    engine,
+                    handle,
+                    selection,
+                    projects,
+                    view,
+                }
+                .show(ui, browser);
+                if !browser.message.is_empty() {
+                    ui.label(&browser.message);
+                }
+                if let Some(why) = &browser.catalog.error {
+                    ui.label(why);
+                }
+            });
         });
     if let Some(item) = picked {
         // The new inspector and the space it occupies must appear together.

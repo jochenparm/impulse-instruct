@@ -20,6 +20,7 @@ fn ci_next_browser_sound_library() {
         ui: "next",
         ..Opts::default()
     });
+    assert_eq!(app.fullscreen(), (1920, 1080));
     const DELAY: &str = "clap:kapellmeister.test.delay";
     let label = |id: &str, name: &str| {
         app.until(&format!("{id} shows {name}"), 8.0, |a| {
