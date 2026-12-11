@@ -40,12 +40,13 @@ fn port_picker<'a>(
 
 impl Devices {
     pub fn show(&mut self, ui: &mut Ui, handle: &Handle) {
-        self.show_midi(ui, handle, MidiPanel::Classic);
+        self.clock(ui, handle, MidiPanel::Classic);
+        self.parameters(ui, handle, MidiPanel::Classic);
         ui.separator();
         self.modulators.show(ui, handle);
     }
 
-    pub(super) fn show_midi(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
+    pub(super) fn clock(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
         let inputs = || ports.iter().filter(|p| p.input).map(|p| p.name.as_str());
@@ -72,10 +73,16 @@ impl Devices {
                 .err()
                 .unwrap_or_default();
         }
-
+    }
+    pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
+        let shared = handle.shared();
+        let ports = &shared.routing().ports;
+        let outputs = || ports.iter().filter(|p| p.output).map(|p| p.name.as_str());
+        let studio = shared.studio();
         style.heading(ui, "Device parameters");
-        let refresh =
-            probe::identified(ui.button("Reload profiles"), "studio.profiles.reload").clicked();
+        let refresh = style
+            .button(ui, "studio.profiles.reload", "Reload profiles")
+            .clicked();
         if self.profiles.is_none() || refresh {
             self.profiles = Some(
                 device::list_profiles(&device::profile_dir()).unwrap_or_else(|why| {

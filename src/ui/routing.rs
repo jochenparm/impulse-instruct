@@ -16,7 +16,7 @@ use crate::midi::seq::Addr;
 use crate::midi::studio;
 use crate::model::Project;
 use crate::model::routing::{Endpoint, Route, RouteId, Rule};
-use crate::ui::{midi_panel::MidiPanel, probe, theme, widgets};
+use crate::ui::{midi_panel::MidiPanel, probe, widgets};
 
 /// What a row or column stands for.
 #[derive(Clone, PartialEq)]
@@ -133,7 +133,7 @@ impl Routing {
         let studio = shared.studio();
         style.heading(ui, "MIDI routing");
         if status.client.is_none() {
-            ui.label(RichText::new("No ALSA sequencer: routes wait.").color(theme::SMOKE));
+            ui.weak("No ALSA sequencer: routes wait.");
         }
         ui.horizontal_wrapped(|ui| {
             probe::identify(
@@ -200,7 +200,7 @@ impl Routing {
             }
         }
         if rows.is_empty() || columns.is_empty() {
-            ui.label(RichText::new("No ports to route.").color(theme::SMOKE));
+            ui.weak("No ports to route.");
         } else {
             ScrollArea::both()
                 .id_salt("routing_matrix")
@@ -233,17 +233,25 @@ impl Routing {
         handle: &Handle,
     ) {
         Grid::new("routing_grid").striped(true).show(ui, |ui| {
-            ui.label(RichText::new("from \\ to").color(theme::SMOKE));
+            ui.strong("From / to");
             let missing = |l: &Line| matches!(l.spot, Spot::Missing(_));
             for c in columns {
-                let color = if missing(c) { theme::ASH } else { theme::FOG };
+                let color = if missing(c) {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().text_color()
+                };
                 let short: String = c.label.chars().take(14).collect();
                 ui.label(RichText::new(short).small().color(color))
                     .on_hover_text(&c.label);
             }
             ui.end_row();
             for r in rows {
-                let color = if missing(r) { theme::ASH } else { theme::FOG };
+                let color = if missing(r) {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().text_color()
+                };
                 ui.label(RichText::new(&r.label).color(color));
                 for c in columns {
                     if r.end == c.end {
@@ -339,7 +347,11 @@ impl Routing {
             widgets::led(ui, state.is_some_and(|s| s.live));
             ui.label(format!("{} → {}", route.from.label(), route.to.label()));
             probe::identify(
-                &ui.label(RichText::new(how).small().color(theme::SMOKE)),
+                &ui.label(
+                    RichText::new(how)
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                ),
                 &format!("route.{}.status", route.id.0),
             );
             let switch = if route.enabled { "Off" } else { "On" };
@@ -408,7 +420,11 @@ impl Routing {
         }
         if let Some(why) = &self.error {
             probe::identify(
-                &ui.label(RichText::new(why).small().color(theme::CHALK)),
+                &ui.label(
+                    RichText::new(why)
+                        .small()
+                        .color(ui.visuals().error_fg_color),
+                ),
                 &format!("route.{}.rules.error", route.id.0),
             );
         }
