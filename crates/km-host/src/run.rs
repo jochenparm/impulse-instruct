@@ -304,7 +304,13 @@ impl Helper {
                 let params = self.loaded()?.params();
                 plain(Reply::Params { params })
             }
-            Request::GetState => Ok((Reply::State, self.loaded()?.state()?)),
+            Request::GetState => {
+                // A window can also close itself, without a CloseEditor request.
+                if self.loaded()?.finish_editor_edits()? {
+                    self.serve_plugin();
+                }
+                Ok((Reply::State, self.loaded()?.state()?))
+            }
             Request::SetState => {
                 // An empty state is a plugin's that keeps none: nothing to load.
                 let plugin = self.loaded()?;
@@ -324,6 +330,10 @@ impl Helper {
             }
             Request::CloseEditor => {
                 self.close_editor();
+                if let Some(backend) = &mut self.backend {
+                    backend.finish_editor_edits()?;
+                    self.serve_plugin();
+                }
                 plain(Reply::Ok)
             }
             Request::Presets => {
