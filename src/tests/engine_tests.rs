@@ -553,6 +553,7 @@ fn the_mix_plan_follows_the_project_track_order() {
 fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     use crate::model::{Bus, BusId, Insert, Send};
     let insert = |id, bypass| Insert {
+        allocation: Default::default(),
         id: InsertId(id),
         plugin: "clap:kapellmeister.test.delay".into(),
         params: Default::default(),

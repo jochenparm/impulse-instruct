@@ -84,7 +84,67 @@ fn a_saved_project_holds_every_plugin_state_of_its_revision() {
 }
 
 #[test]
+fn redo_restores_an_insert_but_a_fresh_add_on_the_same_strip_starts_from_defaults() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let strip = StripRef::Track { track: TRACK };
+    let insert = rig.insert_delay(strip);
+    let slot = SlotKey::Insert { insert };
+    let private = 0.25f64.to_le_bytes().to_vec();
+    rig.supervisor
+        .slot_set_state(slot, private.clone())
+        .unwrap();
+    let original = rig.handle.view();
+    let effect = original.session.project.insert(insert).unwrap().2;
+    let encoded = serde_json::to_value(effect).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!({"id":insert,"plugin":DELAY,"bypass":false})
+    );
+    let decoded: crate::model::Insert = serde_json::from_value(encoded).unwrap();
+    assert_eq!(*effect, decoded);
+    assert_ne!(effect.instance(), decoded.instance());
+    let wait = Duration::from_secs(5);
+    let undo = |rig: &mut Rig| {
+        assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+        rig.wait_for("the insert to unload", |slots| {
+            slots.iter().all(|s| s.slot != slot)
+        });
+    };
+    undo(&mut rig);
+    assert!(rig.handle.redo().recv_timeout(wait).unwrap().is_some());
+    rig.wait_for("the restored insert to run", |slots| {
+        slots
+            .iter()
+            .any(|s| s.slot == slot && s.state == SlotState::Running)
+    });
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), private);
+    undo(&mut rig);
+    assert_eq!(rig.insert_delay(strip), insert);
+    assert_eq!(
+        rig.supervisor.slot_state(slot).unwrap(),
+        1.0f64.to_le_bytes()
+    );
+    assert!(
+        rig.supervisor
+            .states_for(&original.session.project)
+            .unwrap()
+            .contains(&(slot, DELAY.into(), private))
+    );
+}
+
+#[test]
 fn a_reused_insert_on_another_strip_starts_and_checkpoints_without_the_old_sound() {
+    coalesced_insert_replacement(StripRef::Master);
+}
+
+#[test]
+fn a_reused_insert_on_the_same_strip_replaces_the_helper_even_if_undo_was_not_observed() {
+    coalesced_insert_replacement(StripRef::Track { track: TRACK });
+}
+
+fn coalesced_insert_replacement(destination: StripRef) {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
     };
@@ -94,6 +154,26 @@ fn a_reused_insert_on_another_strip_starts_and_checkpoints_without_the_old_sound
     let quiet = 0.25f64.to_le_bytes().to_vec();
     rig.supervisor.slot_set_state(slot, quiet.clone()).unwrap();
     let original = rig.handle.view();
+    let old_pid = rig
+        .supervisor
+        .status()
+        .iter()
+        .find(|s| s.slot == slot)
+        .unwrap()
+        .pid;
+    let target = conductor::InsertParamTarget {
+        epoch: original.epoch(),
+        strip: track,
+        insert,
+        instance: original
+            .session
+            .project
+            .insert(insert)
+            .unwrap()
+            .2
+            .instance(),
+        bank: rig.handle.shared().insert_controls(insert).unwrap(),
+    };
     let next_rev = original.session.project.rev + 1;
     let add = |strip| Command::AddInsert {
         strip,
@@ -105,22 +185,18 @@ fn a_reused_insert_on_another_strip_starts_and_checkpoints_without_the_old_sound
     let wait = Duration::from_secs(5);
     rig.supervisor.before_load(Arc::new(move |session, states| {
         if session.project.rev == next_rev {
-            // Complete both Undos and the replacement while the supervisor is
-            // still reconciling the old track. It will next see Master directly.
+            // Complete the replacement while the supervisor still sees the old insert.
             for _ in 0..2 {
                 assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
             }
-            assert_eq!(
-                send(&handle, vec![add(StripRef::Master)]).unwrap().created,
-                [Created::Insert(insert)]
-            );
-        } else if session
-            .project
-            .master
-            .inserts
-            .first()
-            .is_some_and(|i| i.id == insert)
-        {
+            let done = send(&handle, vec![add(destination)]).unwrap();
+            assert_eq!(done.created, [Created::Insert(insert)]);
+            assert!(handle.shared().insert_controls(insert).is_none());
+            assert!(!target.preview(&handle, 1, 0.75));
+            handle.finish_insert_param(target.clone(), 1, 0.75, 0.25, "gain".into());
+            send(&handle, vec![Command::Stop]).unwrap();
+            assert_eq!(handle.view().session.project.rev, done.rev);
+        } else if session.project.rev > next_rev {
             save.send(states).unwrap();
         }
     }));
@@ -128,11 +204,15 @@ fn a_reused_insert_on_another_strip_starts_and_checkpoints_without_the_old_sound
     let states = checkpoints.recv_timeout(wait).unwrap();
     assert!(
         states.iter().all(|(key, _, _)| *key != slot),
-        "checkpoint took the track's state for Master"
+        "checkpoint captured the replaced insert"
     );
-    rig.wait_for("the replacement to run on Master", |s| {
-        s.iter()
-            .any(|i| i.slot == slot && i.strip == StripRef::Master && i.state == SlotState::Running)
+    rig.wait_for("the new insert to have its own helper", |slots| {
+        slots.iter().any(|s| {
+            s.slot == slot
+                && s.strip == destination
+                && s.state == SlotState::Running
+                && s.pid != old_pid
+        })
     });
     assert_eq!(
         rig.supervisor.slot_state(slot).unwrap(),
@@ -322,7 +402,10 @@ fn conducted_with(known: conductor::Known) -> (Handle, InsertId, Arc<Parameters>
     let fx = Arc::new(Parameters::new("clap:fx".into(), vec![param(1, 50.0)]));
     let shared = handle.shared();
     shared.publish_controls(std::iter::once((TRACK, synth.clone())));
-    shared.publish_insert_controls(std::iter::once((insert, fx.clone())));
+    shared.publish_insert_controls(
+        &handle.view().session.project,
+        std::iter::once((insert, fx.clone())),
+    );
     (handle, insert, synth, fx)
 }
 
@@ -335,6 +418,47 @@ fn send(handle: &Handle, cmds: Vec<Command>) -> Result<conductor::Done, Refusal>
     };
     let done = handle.submit(tx).recv_timeout(Duration::from_secs(5));
     done.expect("the conductor answers")
+}
+
+#[test]
+fn an_insert_added_during_a_bar_switch_is_one_instance_on_both_sides() {
+    let (handle, _, _, _) = conducted();
+    send(&handle, vec![Command::Play]).unwrap();
+    handle.shared().clock.set(true, 1000.0);
+    let queued = handle.submit(Transaction {
+        author: Author::User,
+        label: "Next tempo".into(),
+        at: At::NextBar,
+        cmds: vec![Command::SetTempo { bpm: 128.0 }],
+    });
+    send(&handle, vec![]).unwrap();
+    handle.shared().clock.set(true, 3648.0);
+    let switch = queued
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(switch.landing_bar, Some(3840));
+    let created = send(
+        &handle,
+        vec![Command::AddInsert {
+            strip: StripRef::Master,
+            plugin: "clap:fx".into(),
+            at: None,
+        }],
+    )
+    .unwrap()
+    .created;
+    let [Created::Insert(id)] = created.as_slice() else {
+        panic!("no insert");
+    };
+    let view = handle.view();
+    let before = view.project_at(3648.0);
+    let after = view.project_at(3840.0);
+    assert_ne!(before.tempo.bpm, after.tempo.bpm);
+    assert_eq!(
+        before.insert(*id).unwrap().2.instance(),
+        after.insert(*id).unwrap().2.instance()
+    );
 }
 
 #[test]
@@ -351,9 +475,10 @@ fn an_insert_takes_values_only_from_its_own_plugins_controls() {
         }],
     ));
     // The controls of another project's insert that had this id.
-    handle
-        .shared()
-        .publish_insert_controls(std::iter::once((insert, other)));
+    handle.shared().publish_insert_controls(
+        &handle.view().session.project,
+        std::iter::once((insert, other)),
+    );
     let set = Command::SetInsertParam {
         insert,
         id: 1,
@@ -379,6 +504,14 @@ fn a_queued_mixer_gesture_edits_only_its_original_running_insert() {
         epoch: handle.view().epoch(),
         strip: StripRef::Track { track: TRACK },
         insert,
+        instance: handle
+            .view()
+            .session
+            .project
+            .insert(insert)
+            .unwrap()
+            .2
+            .instance(),
         bank: bank.clone(),
     };
     let gain = || {
@@ -417,9 +550,10 @@ fn a_queued_mixer_gesture_edits_only_its_original_running_insert() {
     );
     handle.finish_insert_param(target.clone(), 1, 75.0, before, "gain".into());
     let replacement = Arc::new(Parameters::new(bank.plugin.clone(), bank.info.clone()));
-    handle
-        .shared()
-        .publish_insert_controls([(insert, replacement.clone())].into_iter());
+    handle.shared().publish_insert_controls(
+        &handle.view().session.project,
+        [(insert, replacement.clone())].into_iter(),
+    );
     assert!(!target.preview(&handle, 1, 80.0));
     resume.send(()).unwrap();
     send(&handle, vec![Command::Stop]).unwrap();
