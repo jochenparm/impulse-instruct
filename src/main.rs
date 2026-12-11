@@ -332,8 +332,17 @@ fn run(args: Args) -> anyhow::Result<()> {
                 Ok(mut output) => {
                     output.info.chains = chains;
                     output.awake = awake;
-                    let states = supervisor.clone();
-                    projects.engine(std::sync::Arc::new(move |rev| states.project_states(rev)));
+                    let (states, changes) = (supervisor.clone(), supervisor.clone());
+                    projects.engine(
+                        std::sync::Arc::new(move |rev, strict| {
+                            if strict {
+                                states.project_states(rev)
+                            } else {
+                                states.project_states_last_known(rev)
+                            }
+                        }),
+                        std::sync::Arc::new(move || changes.state_changes()),
+                    );
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
                     engine_api.audio = Some(output.info.clone());

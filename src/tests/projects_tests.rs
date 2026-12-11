@@ -47,6 +47,11 @@ fn a_confirmation_from_another_project_cannot_replace_or_write_the_current_song(
     assert_eq!(std::fs::read(copy).unwrap(), original);
 }
 
+/// An engine whose plugins never change their state on their own.
+fn unchanged() -> crate::projects::Changes {
+    std::sync::Arc::new(|| 0)
+}
+
 /// A data folder of this test's own.
 pub(super) fn home(test: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -88,6 +93,7 @@ fn refused_during_capture(
     let conductor = conductor();
     let dir = home("replace-during-capture");
     let discarded = dir.join("discarded.kmproj");
+    let side = dir.join("discarded.next.kmproj");
     let projects = Handle::start(conductor.clone(), dir);
     projects.save_as("B", false).unwrap();
     projects.save_as("A", false).unwrap();
@@ -99,21 +105,24 @@ fn refused_during_capture(
     let saved = changed.clone();
     let editing = conductor.clone();
     let caller = std::thread::current().id();
-    projects.engine(Arc::new(move |_| {
-        if std::thread::current().id() == caller {
-            saved.get_or_init(|| {
-                let edit = crate::command::Transaction {
-                    author: Author::User,
-                    label: "edit during capture".into(),
-                    at: crate::command::At::Now,
-                    cmds: cmds.clone(),
-                };
-                editing.submit(edit).recv_timeout(WAIT).unwrap().unwrap();
-                editing.view().session.clone()
-            });
-        }
-        Ok(Vec::new())
-    }));
+    projects.engine(
+        Arc::new(move |_, _| {
+            if std::thread::current().id() == caller {
+                saved.get_or_init(|| {
+                    let edit = crate::command::Transaction {
+                        author: Author::User,
+                        label: "edit during capture".into(),
+                        at: crate::command::At::Now,
+                        cmds: cmds.clone(),
+                    };
+                    editing.submit(edit).recv_timeout(WAIT).unwrap().unwrap();
+                    editing.view().session.clone()
+                });
+            }
+            Ok(Vec::new())
+        }),
+        unchanged(),
+    );
 
     let error = replace(&projects).expect_err("the project changed during capture");
     let view = conductor.view();
@@ -121,6 +130,7 @@ fn refused_during_capture(
     assert_eq!(&view.session, changed.get().expect("capture ran"));
     assert_eq!(projects.status().name.as_deref(), Some("A"));
     assert_eq!(std::fs::read(discarded).unwrap(), b"previous discard");
+    assert!(!side.exists(), "a refused open leaves no copy behind");
     error
 }
 
@@ -303,11 +313,14 @@ fn a_preload_checkpoint_keeps_an_edit_made_during_save_as() {
     projects.save_as("First", false).unwrap();
     let (capture, captured) = crossbeam_channel::bounded(1);
     let (resume, resumed) = crossbeam_channel::bounded(1);
-    projects.engine(std::sync::Arc::new(move |_| {
-        capture.send(()).unwrap();
-        resumed.recv_timeout(WAIT).unwrap();
-        Ok(Vec::new())
-    }));
+    projects.engine(
+        std::sync::Arc::new(move |_, _| {
+            capture.send(()).unwrap();
+            resumed.recv_timeout(WAIT).unwrap();
+            Ok(Vec::new())
+        }),
+        unchanged(),
+    );
 
     let recovery = || {
         crate::projects::file::decode(&std::fs::read(data.join("autosave.kmproj")).unwrap())
@@ -363,14 +376,17 @@ fn a_newer_plugin_checkpoint_at_the_same_revision_survives_save_as() {
     let first = AtomicBool::new(true);
     let value = Arc::new(AtomicU8::new(1));
     let live = value.clone();
-    projects.engine(Arc::new(move |_| {
-        let captured = patch(live.load(Ordering::Relaxed));
-        if first.swap(false, Ordering::Relaxed) {
-            capture.send(()).unwrap();
-            resumed.recv_timeout(WAIT).unwrap();
-        }
-        Ok(captured)
-    }));
+    projects.engine(
+        Arc::new(move |_, _| {
+            let captured = patch(live.load(Ordering::Relaxed));
+            if first.swap(false, Ordering::Relaxed) {
+                capture.send(()).unwrap();
+                resumed.recv_timeout(WAIT).unwrap();
+            }
+            Ok(captured)
+        }),
+        unchanged(),
+    );
 
     std::thread::scope(|scope| {
         let save = scope.spawn(|| projects.save_as("Second", false));
@@ -468,13 +484,16 @@ fn a_clean_restart_keeps_the_newest_plugin_patch() {
             let first = Handle::start(spawn(session, Box::new(|_| true)).0, data.clone());
             let byte = Arc::new(AtomicU8::new(1));
             let live = byte.clone();
-            first.engine(Arc::new(move |_| Ok(patch(live.load(Ordering::Relaxed)))));
+            first.engine(
+                Arc::new(move |_, _| Ok(patch(live.load(Ordering::Relaxed)))),
+                unchanged(),
+            );
             first.save_as("Song", false).unwrap();
             if saved_elsewhere {
                 let second = Handle::start(conductor(), data.clone());
                 assert!(!second.autosaves());
                 second.open("Song", false, Author::User).unwrap();
-                second.engine(Arc::new(move |_| Ok(patch(2))));
+                second.engine(Arc::new(move |_, _| Ok(patch(2))), unchanged());
                 second.save().unwrap();
             } else {
                 byte.store(2, Ordering::Relaxed);
@@ -524,6 +543,85 @@ fn a_checkpoint_keeps_the_session_for_the_next_start() {
     }
     let (conductor, _) = restart(&data);
     assert_eq!(conductor.view().session.project.tracks[0].name, "Bass");
+}
+
+/// An engine whose instrument on track 0 has the patch `byte` and changed
+/// its state `changes` times; it does not answer a save (`strict`).
+fn engine_on(
+    projects: &Handle,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    Vec<crate::engine::supervisor::Seed>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    let slot = crate::engine::supervisor::SlotKey::Instrument {
+        track: crate::model::TrackId(0),
+    };
+    let patch = vec![(slot, "clap:test.synth".to_string(), vec![7])];
+    let last = patch.clone();
+    let changes = Arc::new(AtomicU64::new(0));
+    let count = changes.clone();
+    projects.engine(
+        Arc::new(move |_, strict| match strict {
+            true => Err("the synth did not answer".into()),
+            false => Ok(last.clone()),
+        }),
+        Arc::new(move || count.load(Ordering::Relaxed)),
+    );
+    (changes, patch)
+}
+
+fn recovered(data: &std::path::Path, file: &str) -> crate::projects::file::Read {
+    crate::projects::file::decode(&std::fs::read(data.join(file)).unwrap()).unwrap()
+}
+
+#[test]
+fn a_plugin_change_alone_is_unsaved_work_also_after_a_restart() {
+    let data = home("plugin-change");
+    {
+        let (conductor, projects) = restart(&data);
+        add_track(&conductor, "Bass");
+        projects.save_as("Song", false).unwrap();
+        let (changes, patch) = engine_on(&projects);
+        assert!(!projects.status().dirty);
+        changes.fetch_add(1, Ordering::Relaxed);
+        assert!(projects.status().dirty, "a patch picked in the plugin");
+        let refused = projects.new_project(false, Author::User).unwrap_err();
+        assert_eq!(refused, UNSAVED);
+        // The autosave takes the last known patch when the plugin is silent.
+        assert!(projects.save().is_err());
+        projects.autosave().unwrap();
+        let autosave = recovered(&data, "autosave.kmproj");
+        assert!(autosave.unsaved);
+        assert_eq!(autosave.content.states, patch);
+    }
+    let (_, projects) = restart(&data);
+    let status = projects.status();
+    assert_eq!((status.name.as_deref(), status.dirty), (Some("Song"), true));
+    let refused = projects.new_project(false, Author::User).unwrap_err();
+    assert_eq!(refused, UNSAVED);
+}
+
+#[test]
+fn a_discarded_project_is_kept_before_the_open_takes_effect() {
+    let data = home("discard-first");
+    let (conductor, projects) = restart(&data);
+    projects.save_as("Empty", false).unwrap();
+    let (_, patch) = engine_on(&projects);
+    add_track(&conductor, "Bass");
+    std::fs::create_dir(data.join("discarded.next.kmproj")).unwrap();
+    let refused = projects.open("Empty", true, Author::User).unwrap_err();
+    assert!(refused.contains("could not be kept"), "{refused}");
+    assert_eq!(conductor.view().session.project.tracks.len(), 1);
+
+    std::fs::remove_dir(data.join("discarded.next.kmproj")).unwrap();
+    projects.open("Empty", true, Author::User).unwrap();
+    assert!(conductor.view().session.project.tracks.is_empty());
+    let discarded = recovered(&data, "discarded.kmproj").content;
+    assert_eq!(discarded.project.tracks[0].name, "Bass");
+    assert_eq!(discarded.states, patch, "with the last known patch");
+    assert!(!data.join("discarded.next.kmproj").exists());
 }
 
 // ─── the Producer's project tools ─────────────────────────────────────────────
