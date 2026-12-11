@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -588,6 +589,25 @@ impl Git {
                 }
             },
         )
+    }
+
+    /// Git reads the opened regular files, even if a pending payload name is replaced.
+    pub(super) fn hash_files(&self, files: Vec<File>) -> Result<Vec<u8>, Fail> {
+        let names: String = files
+            .iter()
+            .map(|file| format!("/proc/self/fd/{}\n", file.as_raw_fd()))
+            .collect();
+        let mut command = self.command(&["hash-object", "-w", "--no-filters", "--stdin-paths"]);
+        // SAFETY: the owned descriptors stay live until exec, and only fcntl runs after fork.
+        unsafe {
+            command.pre_exec(move || {
+                for file in &files {
+                    rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())?;
+                }
+                Ok(())
+            });
+        }
+        self.call(command, Some(names.into_bytes()), self.timeout, &|| false)
     }
 
     pub(super) fn contains_commit(&self, tip: &str, commit: &str) -> Result<bool, Fail> {

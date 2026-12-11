@@ -287,7 +287,7 @@ pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     read_regular_limit(path, u64::MAX)
 }
 
-pub(super) fn read_regular_limit(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
     let f = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -298,6 +298,11 @@ pub(super) fn read_regular_limit(path: &Path, max: u64) -> io::Result<Vec<u8>> {
             path.display()
         )));
     }
+    Ok(f)
+}
+
+pub(super) fn read_regular_limit(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let f = open_regular(path)?;
     let mut bytes = Vec::new();
     f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {

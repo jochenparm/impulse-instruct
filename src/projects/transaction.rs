@@ -293,17 +293,15 @@ fn apply_files(
         } else {
             None
         };
-        let before = match &intent.before {
-            Some(before) => before[i],
-            None if !is_local(rel) => working_file::digest(
-                legacy_base
-                    .as_ref()
-                    .and_then(|files| files.get(rel))
-                    .map(Vec::as_slice),
-            ),
-            None => None,
+        let known_before = match (&intent.before, &legacy_base) {
+            (Some(before), _) => Some(before[i]),
+            (None, Some(base)) if !is_local(rel) => {
+                Some(working_file::digest(base.get(rel).map(Vec::as_slice)))
+            }
+            _ if intent.parent.is_none() => Some(None),
+            _ => None,
         };
-        working_file::check_displaced(&path, &held, desired.as_deref(), before)?;
+        working_file::check_displaced(&path, &held, desired.as_deref(), known_before.flatten())?;
         if recorded {
             continue;
         }
@@ -311,6 +309,9 @@ fn apply_files(
         if current == desired {
             continue;
         }
+        let before = known_before.ok_or_else(|| {
+            format!("Cannot prove the original contents of {rel} for this pending project edit")
+        })?;
         if working_file::digest(current.as_deref()) != before {
             return Err(
                 format!("External working changes overlap the pending edit at {rel}").into(),
@@ -354,10 +355,10 @@ fn finish(
     };
     apply_files(git, pending, intent, history, recorded)?;
     if replay {
-        let required = if intent.full_index {
-            &intent.tracked
-        } else {
-            &intent.writes
+        let required: &[String] = match (recorded, intent.full_index) {
+            (true, _) => &[],
+            (false, true) => &intent.tracked,
+            (false, false) => &intent.writes,
         };
         super::recovery::verify_write_set(&git.dir, required)?;
     }
@@ -467,26 +468,28 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         .enumerate()
         .filter(|(_, p)| !is_local(p))
         .collect();
-    if !blobs.is_empty() {
-        let input: String = blobs
-            .iter()
-            .map(|(i, _)| format!("{PENDING}/{i}\n"))
-            .collect();
-        let objects = git.feed(
-            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-            input.into_bytes(),
-        )?;
+    let mut entries = Vec::new();
+    for batch in blobs.chunks(32) {
+        let mut files = Vec::with_capacity(batch.len());
+        for (i, _) in batch {
+            files.push(
+                super::recovery::open_regular(&git.dir.join(PENDING).join(i.to_string()))
+                    .map_err(|why| why.to_string())?,
+            );
+        }
+        let objects = git.hash_files(files)?;
         let objects = std::str::from_utf8(&objects).map_err(|e| e.to_string())?;
-        if objects.lines().count() != blobs.len() {
+        if objects.lines().count() != batch.len() {
             return Err("Git did not store every captured project blob"
                 .to_owned()
                 .into());
         }
-        let mut entries = Vec::new();
-        for ((_, path), line) in blobs.iter().zip(objects.lines()) {
+        for ((_, path), line) in batch.iter().zip(objects.lines()) {
             let blob = oid(line.as_bytes().to_vec())?;
             entries.extend_from_slice(format!("100644 {blob}\t{path}\0").as_bytes());
         }
+    }
+    if !entries.is_empty() {
         indexed(&["update-index", "-z", "--index-info"], Some(entries))?;
     }
     let mut removals: BTreeSet<_> = intent
