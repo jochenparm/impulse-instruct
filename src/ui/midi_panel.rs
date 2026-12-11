@@ -1,5 +1,8 @@
-//! Presentation of the MIDI panels shared by the two shells.
-use super::{next::kit, probe, widgets};
+//! Presentation of routing and device controls shared by the two shells.
+use super::{
+    next::{kit, tokens},
+    probe, widgets,
+};
 use crate::midi::router::PortInfo;
 use egui::{Response, Ui};
 
@@ -15,6 +18,21 @@ impl MidiPanel {
             Self::Classic => widgets::section_header(ui, &title.to_ascii_uppercase()),
             Self::Studio => {
                 ui.heading(title);
+            }
+        }
+    }
+
+    pub fn activity_light(self, ui: &mut Ui, active: bool) {
+        match self {
+            Self::Classic => widgets::led(ui, active),
+            Self::Studio => {
+                let (mark, color, label) = if active {
+                    ("●", tokens::METER_SAFE, "Active")
+                } else {
+                    ("○", tokens::TEXT_MUTED, "Inactive")
+                };
+                ui.label(egui::RichText::new(mark).size(tokens::CAPTION).color(color))
+                    .accessible_name(label);
             }
         }
     }
