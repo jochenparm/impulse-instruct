@@ -1009,6 +1009,9 @@ struct Slot {
     /// When the supervisor last gave the plugin a state or started it.
     loaded_at: Option<Instant>,
     parameters: Arc<Parameters>,
+    /// Notices already received when GetParams sampled this bank. Its values
+    /// may include those edits, so cannot establish their starting positions.
+    notices_at_scan: usize,
     rescan_pending: bool,
     applied: BTreeMap<u32, f64>,
     gestures: Gestures,
@@ -1035,6 +1038,7 @@ impl Slot {
             dirty_since: None,
             loaded_at: None,
             parameters: Arc::default(),
+            notices_at_scan: 0,
             rescan_pending: false,
             applied: BTreeMap::new(),
             gestures: Gestures::default(),
@@ -1048,6 +1052,7 @@ impl Slot {
         self.state = state;
         self.message = Some(why.into());
         self.helper = None;
+        self.notices_at_scan = 0;
         self.stage = None;
         self.editor = false;
         self.gestures = Gestures::default();
@@ -1068,8 +1073,10 @@ impl Slot {
     /// Send a request to the running helper.  One that fails to answer is
     /// lost: its channel may hold half a message.
     fn request(&mut self, request: Request, blob: &[u8]) -> Result<(Reply, Vec<u8>), String> {
+        let replaces = matches!(request, Request::LoadPreset { .. })
+            || matches!(request, Request::SetState) && !blob.is_empty();
         let result = self.helper()?.request(request, blob);
-        result.map_err(|e| {
+        let reply = result.map_err(|e| {
             if e.kind() == std::io::ErrorKind::Other {
                 // `Reply::Err` from the plugin: the helper is fine.
                 e.to_string()
@@ -1077,7 +1084,12 @@ impl Slot {
                 self.down(SlotState::Crashed, "stopped answering");
                 format!("{} stopped answering: {e}", self.name)
             }
-        })
+        })?;
+        if replaces {
+            let received = self.helper()?.notices.len();
+            self.discard_native_edits(received);
+        }
+        Ok(reply)
     }
 
     fn open_editor(&mut self, title: String, restored: bool) -> Result<(), String> {
@@ -1111,9 +1123,69 @@ impl Slot {
         match self.request(Request::GetParams, &[]) {
             Ok((Reply::Params { params }, _)) => {
                 self.parameters = Arc::new(Parameters::new(self.plugin.clone(), params));
+                self.notices_at_scan = self
+                    .helper
+                    .as_ref()
+                    .expect("answered GetParams")
+                    .notices
+                    .len();
             }
             other => log::warn!("{}: could not read its parameters: {other:?}", self.name),
         }
+    }
+
+    fn apply_notices(&mut self, key: SlotKey, conductor: &Handle, epoch: u64, now: Instant) {
+        let notices = std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
+        let mut closed = false;
+        let mut refresh = false;
+        let mut completed = Vec::new();
+        let sampled = std::mem::take(&mut self.notices_at_scan);
+        for (index, notice) in notices.into_iter().enumerate() {
+            match notice {
+                Notice::EditorClosed => {
+                    self.editor = false;
+                    closed = true;
+                }
+                Notice::StateDirty => self.dirty_since = Some(now),
+                Notice::ParamsChanged => {
+                    refresh = true;
+                    self.dirty_since = Some(now);
+                }
+                Notice::ParamEdit { id, edit } => {
+                    self.dirty_since = Some(now);
+                    if let Some(before) = self.parameters.current(id) {
+                        let before =
+                            (index >= sampled && !self.parameters.assumed(id)).then_some(before);
+                        if let Some(done) = self.gestures.edit(id, edit, before, now) {
+                            completed.push(done);
+                        }
+                    }
+                }
+                Notice::LatencyChanged { samples } => self.latency = samples,
+                Notice::EditorResized { .. } => {}
+            }
+        }
+        self.gestures.finish(now, closed, &mut completed);
+        for (id, before, value) in completed {
+            let Some(p) = self.parameters.get(id) else {
+                continue;
+            };
+            if !(p.min..=p.max).contains(&value) || before == Some(value) {
+                continue;
+            }
+            let cmd = match key {
+                SlotKey::Instrument { track } => Command::SetParam {
+                    track,
+                    plugin: self.plugin.clone(),
+                    id,
+                    value,
+                },
+                SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
+            };
+            let label = format!("Set {}", p.name);
+            conductor.user_edit_in(epoch, &label, cmd, before);
+        }
+        self.rescan_parameters(refresh);
     }
 
     fn apply_parameters(&mut self, desired: &BTreeMap<u32, f64>) {
@@ -1185,10 +1257,11 @@ impl Slot {
     /// knob turned in its window before, are no edit of the project.
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         self.request(Request::SetState, state)?;
-        // The reply follows any queued edits from before this restore. The next
-        // watch must not replay them into a project that reused the same helper.
-        let received = self.helper()?.notices.len();
-        self.discard_native_edits(received);
+        if state.is_empty() {
+            // Even a stateless plugin is crossing a project boundary here.
+            let received = self.helper()?.notices.len();
+            self.discard_native_edits(received);
+        }
         self.saved = Some(state.to_vec());
         self.loaded_at = Some(Instant::now());
         self.applied.clear();
@@ -1198,7 +1271,11 @@ impl Slot {
 
     fn discard_native_edits(&mut self, received: usize) {
         if let Some(helper) = &mut self.helper {
+            let len = helper.notices.len();
             discard_source_notices(&mut helper.notices, received);
+            self.notices_at_scan = self
+                .notices_at_scan
+                .saturating_sub(len - helper.notices.len());
         }
         self.gestures = Gestures::default();
         self.dirty_since = None;
@@ -1885,56 +1962,7 @@ impl State {
                 continue;
             }
             let now = Instant::now();
-            let mut closed = false;
-            let mut refresh = false;
-            let mut completed = Vec::new();
-            for notice in std::mem::take(&mut helper.notices) {
-                match notice {
-                    Notice::EditorClosed => {
-                        slot.editor = false;
-                        closed = true;
-                    }
-                    Notice::StateDirty => slot.dirty_since = Some(now),
-                    Notice::ParamsChanged => {
-                        refresh = true;
-                        slot.dirty_since = Some(now);
-                    }
-                    Notice::ParamEdit { id, edit } => {
-                        slot.dirty_since = Some(now);
-                        if let Some(before) = slot.parameters.current(id) {
-                            // A value the host only assumed is no start to
-                            // go back to.
-                            let before = (!slot.parameters.assumed(id)).then_some(before);
-                            if let Some(done) = slot.gestures.edit(id, edit, before, now) {
-                                completed.push(done);
-                            }
-                        }
-                    }
-                    Notice::LatencyChanged { samples } => slot.latency = samples,
-                    Notice::EditorResized { .. } => {}
-                }
-            }
-            slot.gestures.finish(now, closed, &mut completed);
-            for (id, before, value) in completed {
-                let Some(p) = slot.parameters.get(id) else {
-                    continue;
-                };
-                if !(p.min..=p.max).contains(&value) || before == Some(value) {
-                    continue;
-                }
-                let cmd = match *key {
-                    SlotKey::Instrument { track } => Command::SetParam {
-                        track,
-                        plugin: slot.plugin.clone(),
-                        id,
-                        value,
-                    },
-                    SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
-                };
-                let label = format!("Set {}", p.name);
-                self.conductor.user_edit_in(epoch, &label, cmd, before);
-            }
-            slot.rescan_parameters(refresh);
+            slot.apply_notices(*key, &self.conductor, epoch, now);
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
                 && epoch == view.epoch()
                 && slot.belongs_to(&view.session.project, *key)
@@ -2699,6 +2727,14 @@ fn plan_inputs(
     h.finish()
 }
 
+/// Install the project's seed before activating a newly launched helper.
+fn seed_helper(helper: &mut HelperClient, state: &[u8]) -> std::io::Result<()> {
+    helper.request(Request::SetState, state)?;
+    let received = helper.notices.len();
+    discard_source_notices(&mut helper.notices, received);
+    Ok(())
+}
+
 /// Start a helper for `entry`, restore `state` if given, and activate it as
 /// stage `stage` of the chain `fd` names.  The helper, whether it got
 /// real-time priority, and its latency.
@@ -2728,13 +2764,13 @@ fn start_helper(
     }
     // A plugin that refuses its saved state does not run with its
     // defaults: a save would put those in place of the state it was given.
-    if let Some(state) = state
-        && let Err(e) = helper.request(Request::SetState, state)
-    {
-        return Err(format!(
-            "{name} did not take its saved state ({e}); its state is kept: reload it to try \
+    if let Some(state) = state {
+        seed_helper(&mut helper, state).map_err(|e| {
+            format!(
+                "{name} did not take its saved state ({e}); its state is kept: reload it to try \
              again, or remove it to start it afresh"
-        ));
+            )
+        })?;
     }
     let rate = config.sample_rate;
     match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
@@ -2833,29 +2869,153 @@ mod settled_tests {
     }
 
     #[test]
-    fn reusing_a_helper_after_open_discards_queued_edits_to_the_old_sound() {
+    fn a_native_gesture_seen_by_the_replacement_parameter_scan_reaches_the_project() {
+        use crate::command::{At, Author, Session, Transaction, apply_tx};
         let Some(mut slot) = sine_slot() else {
             return;
         };
-        // These preceded the SetState reply on the same socket.
-        slot.helper.as_mut().unwrap().notices.extend([
-            Notice::ParamEdit {
-                id: 1,
-                edit: Edit::Value(0.25),
-            },
-            Notice::StateDirty,
-            Notice::EditorClosed,
-        ]);
-        let seed = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
-        slot.load_state(&seed).unwrap();
-        assert_eq!(slot.capture(CaptureMode::Boundary).unwrap(), seed);
-        let pending = &slot.helper.as_ref().unwrap().notices;
-        assert!(pending.contains(&Notice::EditorClosed));
-        assert!(
-            !pending
-                .iter()
-                .any(|n| matches!(n, Notice::ParamEdit { .. }))
+        let track = TrackId(0);
+        let tx = Transaction {
+            author: Author::User,
+            label: "Set up instrument".into(),
+            at: At::Now,
+            cmds: vec![
+                Command::AddTrack {
+                    name: "Test".into(),
+                    role: None,
+                },
+                Command::SetInstrument {
+                    track,
+                    plugin: Some(slot.plugin.clone()),
+                },
+                Command::SetParam {
+                    track,
+                    plugin: slot.plugin.clone(),
+                    id: 1,
+                    value: 0.375,
+                },
+            ],
+        };
+        let session = apply_tx(Session::default(), &tx, 0).unwrap().session;
+        let (handle, _ports, _thread) = conductor::spawn(session, Box::new(|_| true));
+        let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+        slot.request(Request::SetState, &state).unwrap();
+        // The helper has replied to the replacement. Its next parameter read
+        // already reflects the final value reported by this new gesture.
+        let notices = &mut slot.helper.as_mut().unwrap().notices;
+        for edit in [Edit::Begin, Edit::Value(0.75), Edit::End] {
+            notices.push_back(Notice::ParamEdit { id: 1, edit });
+        }
+        slot.refresh_parameters();
+        assert_eq!(slot.parameters.current(1), Some(0.75));
+        handle
+            .shared()
+            .publish_controls(std::iter::once((track, slot.parameters.clone())));
+        slot.apply_notices(
+            SlotKey::Instrument { track },
+            &handle,
+            handle.view().epoch(),
+            Instant::now(),
         );
+        let value = || {
+            handle
+                .view()
+                .session
+                .project
+                .track(track)
+                .unwrap()
+                .instrument
+                .as_ref()
+                .unwrap()
+                .params[&1]
+        };
+        assert!(
+            handle
+                .undo()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(value(), 0.375);
+        assert!(
+            handle
+                .redo()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(value(), 0.75);
+    }
+
+    #[test]
+    fn only_a_successful_sound_replacement_retires_pending_native_edits() {
+        let Some(mut slot) = sine_slot() else {
+            return;
+        };
+        let (Reply::Presets { presets }, _) = slot.request(Request::Presets, &[]).unwrap() else {
+            panic!("expected presets");
+        };
+        let quiet = presets.into_iter().find(|p| p.name == "Quiet").unwrap();
+        let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+        let invalid = Request::LoadPreset {
+            id: "missing".into(),
+        };
+        for (request, bytes, succeeds, replaces) in [
+            (Request::SetState, &[][..], true, false),
+            (invalid, &[], false, false),
+            (Request::SetState, &state, true, true),
+            (Request::LoadPreset { id: quiet.id }, &[], true, true),
+        ] {
+            let old = Notice::ParamEdit {
+                id: 1,
+                edit: Edit::Value(0.125),
+            };
+            let now = Instant::now();
+            slot.gestures.edit(1, Edit::Value(0.25), Some(0.5), now);
+            let notices = &mut slot.helper.as_mut().unwrap().notices;
+            notices.clear();
+            notices.extend([Notice::EditorClosed, old.clone(), Notice::StateDirty]);
+            let result = slot.request(request, bytes);
+            assert_eq!(result.is_ok(), succeeds, "{result:?}");
+            let notices = &slot.helper.as_ref().unwrap().notices;
+            assert!(notices.contains(&Notice::EditorClosed));
+            assert_eq!(notices.contains(&old), !replaces);
+            assert_eq!(
+                slot.gestures.edit(1, Edit::End, None, now).is_some(),
+                !replaces
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_and_reused_helpers_retire_the_native_edits_that_preceded_the_seed() {
+        let Some(mut slot) = sine_slot() else { return };
+        let seed = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+        for launching in [true, false] {
+            let helper = slot.helper.as_mut().unwrap();
+            helper.notices.clear();
+            helper.notices.extend([
+                Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::Value(0.25),
+                },
+                Notice::StateDirty,
+                Notice::EditorClosed,
+            ]);
+            if launching {
+                seed_helper(helper, &seed).unwrap();
+            } else {
+                slot.load_state(&seed).unwrap();
+            }
+            assert_eq!(slot.capture(CaptureMode::Boundary).unwrap(), seed);
+            let pending = &slot.helper.as_ref().unwrap().notices;
+            assert!(pending.contains(&Notice::EditorClosed));
+            assert!(
+                !pending
+                    .iter()
+                    .any(|n| matches!(n, Notice::ParamEdit { .. }))
+            );
+        }
     }
 
     #[test]
