@@ -1,10 +1,11 @@
 use super::{
     ClipView, Viewport,
+    roll::shade,
     time::{Rows, marked, primary_press},
     tokens,
 };
 use crate::{
-    model::SIXTEENTH,
+    model::{Note, SIXTEENTH},
     ui::step_grid::{self, edit_cells},
 };
 use egui::{PointerButton, Rect, Sense, Stroke, StrokeKind, Ui, pos2};
@@ -42,11 +43,7 @@ impl Steps {
         view.low = rows.low;
         let first = axis.first as u32 / SIXTEENTH;
         let end = ((axis.first + axis.span).ceil() as u32).div_ceil(SIXTEENTH);
-        let on: BTreeSet<_> = clip
-            .notes
-            .iter()
-            .map(|n| (n.start / SIXTEENTH, n.pitch))
-            .collect();
+        let on = notes_by_step(&clip.notes);
         let upcoming = ctx.upcoming.map(|c| {
             c.notes
                 .iter()
@@ -67,7 +64,7 @@ impl Steps {
         });
         if let Some(p) = primary_press(&response).filter(|p| area.contains(*p)) {
             let at = cell(p);
-            self.brush = Some(!on.contains(&at));
+            self.brush = Some(!on.contains_key(&at));
             self.previous = Some(at);
         }
         if let (Some(brush), Some(p), Some(prev)) = (self.brush, current, self.previous) {
@@ -109,22 +106,34 @@ impl Steps {
                     continue;
                 }
                 let shape = cell.shrink(tokens::HAIRLINE.min(cell.width() / 4.0));
+                let note = on.get(&(step, pitch));
                 let active = self
                     .paint
                     .get(&(step, pitch))
                     .copied()
-                    .unwrap_or_else(|| on.contains(&(step, pitch)));
-                let fill = if active {
-                    ctx.color
-                } else if (step / 4).is_multiple_of(2) {
+                    .unwrap_or(note.is_some());
+                let ground = if (step / 4).is_multiple_of(2) {
                     tokens::CONTROL
                 } else {
                     tokens::RAISED
                 };
-                painter.rect_filled(shape, tokens::RADIUS_MARKER, fill);
+                painter.rect_filled(shape, tokens::RADIUS_MARKER, ground);
+                if active {
+                    // Velocity is brightness; the chance to play fills the step from below.
+                    let (fill, prob) =
+                        note.map_or((ctx.color, 1.0), |n| (shade(ctx.color, n.vel), n.prob));
+                    let level = shape.with_min_y(shape.bottom() - shape.height() * prob);
+                    painter.rect_filled(level, tokens::RADIUS_MARKER, fill);
+                    painter.rect_stroke(
+                        shape,
+                        tokens::RADIUS_MARKER,
+                        Stroke::new(tokens::HAIRLINE, fill),
+                        StrokeKind::Inside,
+                    );
+                }
                 if upcoming
                     .as_ref()
-                    .is_some_and(|s| s.contains(&(step, pitch)) != on.contains(&(step, pitch)))
+                    .is_some_and(|s| s.contains(&(step, pitch)) != on.contains_key(&(step, pitch)))
                 {
                     painter.rect_stroke(
                         shape,
@@ -138,11 +147,16 @@ impl Steps {
                     (step, pitch),
                     format_args!("clip.{}.step.{step}.{pitch}", clip.id.0),
                     || {
-                        format!(
-                            "{} step {}",
-                            crate::command::digest::note_name(pitch),
-                            step + 1
-                        )
+                        let name = crate::command::digest::note_name(pitch);
+                        match note {
+                            Some(n) => format!(
+                                "{name} step {}, velocity {}, chance {:.0} %",
+                                step + 1,
+                                n.vel,
+                                n.prob * 100.0
+                            ),
+                            None => format!("{name} step {}", step + 1),
+                        }
                     },
                     cell,
                     Some(active),
@@ -158,4 +172,13 @@ impl Steps {
         }
         ui.advance_cursor_after_rect(outer);
     }
+}
+
+/// The first note starting in each sixteenth, by step and pitch.
+fn notes_by_step(notes: &[Note]) -> BTreeMap<(u32, u8), &Note> {
+    let mut steps = BTreeMap::new();
+    for n in notes {
+        steps.entry((n.start / SIXTEENTH, n.pitch)).or_insert(n);
+    }
+    steps
 }
