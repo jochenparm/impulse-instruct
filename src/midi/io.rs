@@ -462,6 +462,7 @@ impl Routing {
         self.tracks = tracks;
         shared.publish_routing(RouterStatus {
             client: Some(client.client()),
+            learning: self.learning,
             ports: self.ports.clone(),
             virtual_ports: self
                 .virtuals
@@ -657,6 +658,10 @@ impl Routing {
                 if handle.view().epoch() == epoch {
                     self.learning = target.map(|(track, param)| (epoch, track, param));
                     self.subscribe(client);
+                    let shared = handle.shared();
+                    let mut status = (*shared.routing()).clone();
+                    status.learning = self.learning;
+                    shared.publish_routing(status);
                 }
             }
         }

@@ -197,8 +197,7 @@ async fn post_learn(State(handle): State<Handle>, Json(body): Json<LearnBody>) -
             return refused(StatusCode::BAD_REQUEST, why);
         }
     };
-    let epoch = handle.view().epoch();
-    match handle.shared().midi(MidiRequest::Learn { epoch, target }) {
+    match handle.learn_controller(target) {
         Ok(()) => Json(json!({ "learning": target.is_some() })).into_response(),
         Err(why) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
     }

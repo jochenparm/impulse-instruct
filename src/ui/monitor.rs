@@ -16,7 +16,7 @@ use crate::midi::monitor::{Dir, Filter, PortStats, Record, TRACK_CLIENT};
 use crate::midi::router::RouterStatus;
 use crate::model::Project;
 use crate::model::routing::{Kind, Msg};
-use crate::ui::{theme, widgets};
+use crate::ui::{midi_panel::MidiPanel, probe, theme};
 
 /// Records the panel keeps on screen.
 const SHOWN: usize = 500;
@@ -153,10 +153,20 @@ impl MonitorPanel {
     }
 
     pub fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
+        self.panel(ui, project, handle, MidiPanel::Classic);
+    }
+
+    pub(super) fn panel(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        handle: &Handle,
+        style: MidiPanel,
+    ) {
         let shared = handle.shared();
         let status = shared.routing();
-        widgets::section_header(ui, "MIDI MONITOR");
-        self.controls(ui, project, handle);
+        style.heading(ui, "MIDI monitor");
+        self.controls(ui, project, handle, style);
         if !self.paused {
             let new = shared.monitor.since(self.since, &self.filter(), SHOWN);
             if let Some(last) = new.last() {
@@ -211,17 +221,17 @@ impl MonitorPanel {
             self.counted = Some(Instant::now());
         }
         self.statistics(ui, &status, project);
-        self.bindings(ui, project, handle);
+        self.bindings(ui, project, handle, style);
     }
 
-    fn controls(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
+    fn controls(&mut self, ui: &mut Ui, project: &Project, handle: &Handle, style: MidiPanel) {
         let shared = handle.shared();
         ui.horizontal_wrapped(|ui| {
             let pause = if self.paused { "Resume" } else { "Pause" };
-            if ui.small_button(pause).clicked() {
+            if style.button(ui, "monitor.pause", pause).clicked() {
                 self.paused = !self.paused;
             }
-            if ui.small_button("Clear").clicked() {
+            if style.button(ui, "monitor.clear", "Clear").clicked() {
                 shared.monitor.clear();
                 self.refilter();
             }
@@ -231,7 +241,7 @@ impl MonitorPanel {
             } else {
                 "Capture"
             };
-            if ui.small_button(capture).clicked() {
+            if style.button(ui, "monitor.capture", capture).clicked() {
                 let file = capturing.is_none().then(|| {
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -245,13 +255,16 @@ impl MonitorPanel {
                 }
             }
             if let Some(file) = &capturing {
-                ui.label(
-                    RichText::new(file.display().to_string())
-                        .small()
-                        .color(theme::SMOKE),
+                probe::identify(
+                    &ui.label(
+                        RichText::new(file.display().to_string())
+                            .small()
+                            .color(theme::SMOKE),
+                    ),
+                    "monitor.capture.path",
                 );
             }
-            if ui.small_button("Panic").clicked()
+            if style.button(ui, "midi.panic", "Panic").clicked()
                 && let Err(why) = shared.midi(MidiRequest::Panic)
             {
                 log::warn!("MIDI: {why}");
@@ -266,31 +279,46 @@ impl MonitorPanel {
                 || "Record: off".to_string(),
                 |t| format!("Record: {}", name(t)),
             );
-            ComboBox::from_id_salt("record_arm")
+            let arm = ComboBox::from_id_salt("record_arm")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     let mut choice = armed;
-                    ui.selectable_value(&mut choice, None, "Off");
+                    probe::identify(
+                        &ui.selectable_value(&mut choice, None, "Off"),
+                        "midi.record-arm.off",
+                    );
                     for t in &project.tracks {
-                        ui.selectable_value(&mut choice, Some(t.id), &t.name);
+                        probe::identify(
+                            &ui.selectable_value(&mut choice, Some(t.id), &t.name),
+                            &format!("midi.record-arm.{}", t.id.0),
+                        );
                     }
                     if choice != armed {
                         handle.user("Arm recording", Command::Record { track: choice });
                     }
                 });
+            probe::identify(&arm.response, "midi.record-arm");
         });
         ui.horizontal_wrapped(|ui| {
             let mut changed = false;
-            for (dir, label) in [
-                (None, "Both ways"),
-                (Some(Dir::In), "In"),
-                (Some(Dir::Out), "Out"),
+            for (dir, label, id) in [
+                (None, "Both ways", "both"),
+                (Some(Dir::In), "In", "in"),
+                (Some(Dir::Out), "Out", "out"),
             ] {
-                changed |= ui.selectable_value(&mut self.dir, dir, label).changed();
+                changed |= probe::identified(
+                    ui.selectable_value(&mut self.dir, dir, label),
+                    &format!("monitor.filter.direction.{id}"),
+                )
+                .changed();
             }
             ui.add_space(8.0);
             for ((_, label), on) in KINDS.iter().zip(self.kinds.iter_mut()) {
-                changed |= ui.checkbox(on, *label).changed();
+                changed |= probe::identified(
+                    ui.checkbox(on, *label),
+                    &format!("monitor.filter.kind.{}", label.to_ascii_lowercase()),
+                )
+                .changed();
             }
             if changed {
                 self.refilter();
@@ -337,11 +365,11 @@ impl MonitorPanel {
         });
     }
 
-    fn bindings(&self, ui: &mut Ui, project: &Project, handle: &Handle) {
+    fn bindings(&self, ui: &mut Ui, project: &Project, handle: &Handle, style: MidiPanel) {
         if project.bindings.is_empty() {
             return;
         }
-        widgets::section_header(ui, "CONTROLLERS");
+        style.heading(ui, "Controllers");
         for b in &project.bindings {
             ui.horizontal(|ui| {
                 let track = project
@@ -356,7 +384,10 @@ impl MonitorPanel {
                     b.from.label(),
                     b.target.id
                 ));
-                if ui.small_button("Remove").clicked() {
+                if style
+                    .button(ui, &format!("controller.{}.remove", b.id.0), "Remove")
+                    .clicked()
+                {
                     handle.user("Remove controller", Command::Unbind { binding: b.id });
                 }
             });

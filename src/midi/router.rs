@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use super::rules::{self, Held};
 use super::seq::Addr;
-use crate::model::TrackId;
 use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
+use crate::model::{ParamTarget, TrackId};
 
 /// The sequencer client name of `rtpmidid`: its ports are network sessions.
 pub const RTPMIDID: &str = "rtpmidid";
@@ -131,6 +131,9 @@ pub struct VirtualPort {
 pub struct RouterStatus {
     /// Kapellmeister's sequencer client; `None` without an ALSA sequencer.
     pub client: Option<i32>,
+    /// Pending controller assignment, scoped to the displayed project epoch.
+    #[serde(skip)]
+    pub learning: Option<(u64, TrackId, ParamTarget)>,
     /// Other programs' ports.
     pub ports: Vec<PortInfo>,
     /// Kapellmeister's own ports that routes name.

@@ -22,6 +22,31 @@ struct Edit {
     value: Modulator,
 }
 
+/// Only live parameter banks for plugins still mounted on this track.
+pub(super) fn parameter_banks(
+    track: &crate::model::Track,
+    handle: &Handle,
+) -> Vec<(Option<InsertId>, String, Arc<Parameters>)> {
+    let mut banks: Vec<(Option<InsertId>, String, Arc<Parameters>)> = Vec::new();
+    if let Some(plugin) = &track.instrument
+        && let Some(bank) = handle.shared().controls(track.id, &plugin.plugin)
+    {
+        banks.push((None, "Instrument".into(), bank));
+    }
+    for insert in &track.inserts {
+        if let Some(bank) = handle.shared().insert_controls(insert.id)
+            && bank.plugin == insert.plugin
+        {
+            banks.push((
+                Some(insert.id),
+                format!("{} · {}", insert.id, insert.plugin),
+                bank,
+            ));
+        }
+    }
+    banks
+}
+
 impl Modulators {
     pub(super) fn show(&mut self, ui: &mut Ui, handle: &Handle) {
         let view = handle.view();
@@ -52,23 +77,7 @@ impl Modulators {
             self.target = existing().next().map(|m| m.target);
         }
         let target = self.target.get_or_insert(ModTarget::Cc { controller: 1 });
-        let mut banks: Vec<(Option<InsertId>, String, Arc<Parameters>)> = Vec::new();
-        if let Some(plugin) = &track.instrument
-            && let Some(bank) = handle.shared().controls(id, &plugin.plugin)
-        {
-            banks.push((None, "Instrument".into(), bank));
-        }
-        for insert in &track.inserts {
-            if let Some(bank) = handle.shared().insert_controls(insert.id)
-                && bank.plugin == insert.plugin
-            {
-                banks.push((
-                    Some(insert.id),
-                    format!("{} · {}", insert.id, insert.plugin),
-                    bank,
-                ));
-            }
-        }
+        let banks = parameter_banks(track, handle);
         let param = |insert, id| {
             banks
                 .iter()
