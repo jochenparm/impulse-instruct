@@ -64,6 +64,9 @@ pub struct App {
     /// Sockets need a short path: the sound server's and the runtime folder.
     runtime: PathBuf,
     env: Vec<(&'static str, String)>,
+    /// API keys for a real model: handed to the app alone, never to the
+    /// sound server or the recorder, and written nowhere.
+    keys: Vec<(&'static str, String)>,
     args: Vec<String>,
     pub port: u16,
     pulse: Child,
@@ -190,7 +193,7 @@ impl App {
 
         let inherited = |name: &str| std::env::var(name).unwrap_or_default();
         let path = |p: &Path| p.display().to_string();
-        let mut env = vec![
+        let env = vec![
             ("PATH", format!("{}:{}", bin.display(), inherited("PATH"))),
             ("DISPLAY", inherited("DISPLAY")),
             ("XAUTHORITY", inherited("XAUTHORITY")),
@@ -228,12 +231,13 @@ impl App {
             .expect("a free port")
             .port();
         args.push(port.to_string());
+        let mut keys = Vec::new();
         match &opts.model {
             None => args.push("--mock".into()),
             Some(_) => {
                 for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
                     if let Ok(value) = std::env::var(key) {
-                        env.push((key, value));
+                        keys.push((key, value));
                     }
                 }
             }
@@ -278,6 +282,7 @@ impl App {
             dir,
             runtime,
             env,
+            keys,
             args,
             port,
             pulse,
@@ -306,7 +311,7 @@ impl App {
             .args(&self.args)
             .current_dir(self.dir.join("work"))
             .env_clear()
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .envs(self.env.iter().chain(&self.keys).map(|(k, v)| (k, v)))
             .stdout(log.try_clone().expect("app.log"))
             .stderr(log)
             .process_group(0)
