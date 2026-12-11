@@ -151,6 +151,7 @@ pub(super) fn apply(
             project.next_id += 1;
             project.buses.push(Arc::new(Bus {
                 id,
+                allocation: Default::default(),
                 name: name.clone(),
                 inserts: Vec::new(),
                 mix: StripMix::default(),

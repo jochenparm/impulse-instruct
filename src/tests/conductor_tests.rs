@@ -1011,6 +1011,47 @@ fn publish_level(h: &Handle, track: TrackId, plugin: &str) {
 }
 
 #[test]
+fn a_new_bus_keeps_its_gesture_identity_on_both_sides_of_a_pending_bar() {
+    let mut session = Session::default();
+    session.perf.playing = true;
+    let (h, _ports, _) = spawn(session, Box::new(|_| true));
+    h.shared().clock.set(true, 3648.0);
+    h.submit(tx(
+        Author::Api,
+        At::NextBar,
+        vec![Command::SetTempo { bpm: 115.0 }],
+    ))
+    .recv_timeout(WAIT)
+    .unwrap()
+    .unwrap();
+    let done = h
+        .submit(tx(
+            Author::User,
+            At::Now,
+            vec![Command::AddBus {
+                name: "Return".into(),
+            }],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let [Created::Bus(id)] = done.created.as_slice() else {
+        panic!("expected a bus")
+    };
+    let view = h.view();
+    assert_ne!(
+        view.project_at(3648.0).tempo.bpm,
+        view.project_at(3840.0).tempo.bpm
+    );
+    let before = view.project_at(3648.0).bus(*id).unwrap();
+    let after = view.project_at(3840.0).bus(*id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &before.allocation,
+        &after.allocation
+    ));
+}
+
+#[test]
 fn guarded_device_edit_preserves_the_other_instrument_until_the_bar() {
     use crate::{
         midi::router::LearnTarget,

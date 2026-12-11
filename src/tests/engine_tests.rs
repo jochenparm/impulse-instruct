@@ -570,6 +570,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     project.tracks = vec![std::sync::Arc::new(dry), std::sync::Arc::new(wet)];
     project.buses = vec![std::sync::Arc::new(Bus {
         id: BusId(20),
+        allocation: Default::default(),
         name: "Echo".into(),
         inserts: vec![insert(21, false)],
         mix: Default::default(),
