@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use alsa::Direction;
 use alsa::seq::{
-    Addr, EvNote, Event, EventType, PortCap, PortSubscribeIter, PortType, QuerySubsType, Seq,
+    Addr, EvCtrl, EvNote, Event, EventType, PortCap, PortSubscribeIter, PortType, QuerySubsType,
+    Seq,
 };
 
 pub(crate) struct Keyboard {
@@ -35,7 +36,7 @@ impl Keyboard {
         }
     }
 
-    fn subscriber(&self, client: i32) -> Option<Addr> {
+    pub fn subscriber(&self, client: i32) -> Option<Addr> {
         PortSubscribeIter::new(&self.seq, self.addr, QuerySubsType::READ)
             .map(|s| s.get_dest())
             .find(|dest| dest.client == client)
@@ -43,6 +44,19 @@ impl Keyboard {
 
     pub fn subscribed_by(&self, client: i32) -> bool {
         self.subscriber(client).is_some()
+    }
+
+    pub fn control_to(&self, dest: Addr, channel: u8, controller: u8, value: u8) {
+        let control = EvCtrl {
+            channel,
+            param: controller.into(),
+            value: value.into(),
+        };
+        let mut event = Event::new(EventType::Controller, &control);
+        event.set_source(self.addr.port);
+        event.set_dest(dest);
+        event.set_direct();
+        self.seq.event_output_direct(&mut event).unwrap();
     }
 
     pub fn note_to(&self, client: i32, pitch: u8, velocity: u8, duration_ms: u32) {
