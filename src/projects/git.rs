@@ -532,7 +532,9 @@ impl Git {
                     {
                         return Ok(false);
                     }
+                    if super::git_lock::index_was_published(&self.dir)? { return Ok(false); }
                     if super::recovery::file_type(&self.dir.join(".git/index"))?.is_none() {
+                        super::git_lock::mark_index(&self.dir)?;
                         return Ok(true);
                     }
                     let changes = match old {
@@ -547,7 +549,11 @@ impl Git {
                         ])?,
                         None => self.run(&["ls-files", "--cached", "-z"])?,
                     };
-                    Ok(changes.is_empty())
+                    if !changes.is_empty() {
+                        return Err("Git history is waiting for externally staged changes. The project write is pending in the folder.".to_owned().into());
+                    }
+                    super::git_lock::mark_index(&self.dir)?;
+                    Ok(true)
                 },
             )
         })?;
@@ -572,7 +578,9 @@ impl Git {
             |p| std::fs::write(p, format!("{new}\n")),
             || {
                 let current = self.reference(reference)?;
-                if current.as_deref() == old || (replay && current.as_deref() == Some(new)) {
+                if replay && current.as_deref() == Some(new) {
+                    Ok(false)
+                } else if current.as_deref() == old {
                     under_ref_lock()?;
                     Ok(true)
                 } else {

@@ -1181,20 +1181,42 @@ fn an_external_index_survives_journal_edits_and_a_changed_parent() {
         }
         let head = git_out(&dir, &["rev-parse", "main"]);
         let external_index = std::fs::read(dir.join(".git/index")).unwrap();
+        let staged = git_out(&dir, &["diff", "--cached", "--binary"]);
+        let previous_project = git_out(&dir, &["show", "main:project.json"]);
         tx.send(landed(edits.next().unwrap(), 2, "Change tempo"))
             .unwrap();
         let result = journal.flush(Duration::from_secs(8));
+        assert_eq!(git_out(&dir, &["diff", "--cached", "--binary"]), staged);
+        assert!(result.is_err());
         assert_eq!(
             std::fs::read(dir.join(".git/index")).unwrap(),
             external_index
         );
-        if commit_first {
-            assert!(result.is_err());
-            assert_eq!(git_out(&dir, &["rev-parse", "main"]), head);
-        } else {
-            result.unwrap();
-            assert_ne!(git_out(&dir, &["rev-parse", "main"]), head);
-        }
+        assert_eq!(git_out(&dir, &["rev-parse", "main"]), head);
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=Writer",
+                "-c",
+                "user.email=writer@example.invalid",
+                "commit",
+                "-qm",
+                "Score notes",
+            ],
+        );
+        assert_eq!(
+            git_out(&dir, &["show", "main:project.json"]),
+            previous_project
+        );
+        assert_eq!(
+            git_out(&dir, &["show", "main:score-notes.txt"]),
+            std::fs::read_to_string(note).unwrap()
+        );
+        assert_ne!(
+            std::fs::read_to_string(dir.join("project.json")).unwrap(),
+            previous_project
+        );
         journal.close(None, Duration::from_secs(8));
     }
 }
