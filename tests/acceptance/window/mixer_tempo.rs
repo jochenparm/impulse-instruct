@@ -125,7 +125,28 @@ fn mixer(opts: Opts, effect: &str) {
             .then_some(())
         },
     );
-    click(&app, effect);
+    // The effect picker and the installed insert both use the plugin name.
+    // Wait for the picker to close and the mixer to lay out the insert's header.
+    let mut previous = None;
+    let header = app.until("the collapsed bus insert is ready to open", 10.0, |app| {
+        let tree = app.tree();
+        let buttons = tree.all(|node| node.role == "Button" && node.name() == Some(effect));
+        let [header] = buttons.as_slice() else {
+            return None;
+        };
+        let bounds = header.bounds?;
+        let [_, top, right, bottom] = bounds;
+        let bypass = tree.find("Bypass")?;
+        let (x, y) = bypass.center()?;
+        if header.toggled != Some(false) || right > x || !(top..=bottom).contains(&y) {
+            return None;
+        }
+        let stable = previous
+            .replace((tree.frame, bounds))
+            .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
+        stable.then(|| (*header).clone())
+    });
+    app.click(&header);
     let expanded = app.until("the bus insert shows its parameter sliders", 10.0, |app| {
         let tree = app.tree();
         let name = tree.find(effect)?;
