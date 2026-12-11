@@ -172,6 +172,9 @@ fn strip(mix: &StripMix, inserts: &[Insert]) -> Result<(), String> {
 
 fn track(project: &Project, track: &Track) -> Result<(), String> {
     strip(&track.mix, &track.inserts)?;
+    if super::drum_map(&track.drums)? != track.drums {
+        return Err("its drum map is not in pitch order".into());
+    }
     if let Some(out) = track.midi_out.as_ref().filter(|out| out.channel > 15) {
         return Err(format!("MIDI channel {} is outside 0..=15", out.channel));
     }

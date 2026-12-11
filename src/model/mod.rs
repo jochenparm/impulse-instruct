@@ -205,6 +205,20 @@ pub struct Track {
     pub clips: Vec<Arc<Clip>>,
     #[serde(default)]
     pub timeline: Vec<Placement>,
+    /// What each pitch plays on a drum instrument, in pitch order. Empty
+    /// means the General MIDI drum layout is assumed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drums: Vec<DrumName>,
+}
+
+/// The name of the drum sound a pitch plays, such as 36 "Kick".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DrumName {
+    /// MIDI note number, 0..=127.
+    #[schemars(range(max = 127))]
+    pub pitch: u8,
+    #[schemars(length(min = 1, max = 40))]
+    pub name: String,
 }
 
 impl Track {
@@ -221,7 +235,16 @@ impl Track {
             sends: Vec::new(),
             clips: Vec::new(),
             timeline: Vec::new(),
+            drums: Vec::new(),
         }
+    }
+
+    /// The drum map's name for `pitch`, for labels; an unmapped pitch has none.
+    pub fn drum_name(&self, pitch: u8) -> Option<&str> {
+        self.drums
+            .iter()
+            .find(|d| d.pitch == pitch)
+            .map(|d| d.name.as_str())
     }
 }
 
