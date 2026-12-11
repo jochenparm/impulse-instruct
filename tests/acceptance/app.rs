@@ -595,7 +595,10 @@ impl App {
         });
     }
 
+    /// A press on one of the app's controls: its window comes to the front
+    /// first, so that a plugin's window over it cannot take the press.
     fn press(&self, node: &Node, button: u8) {
+        self.focus();
         let tree = self.tree();
         let (x, y) = self.screen(node, tree.pixels_per_point);
         self.display.motion(x, y);
@@ -629,6 +632,7 @@ impl App {
     /// Drags from `node`'s center by `dx`, `dy` points, in steps.
     pub fn drag(&self, node: &Node, dx: f64, dy: f64) {
         const STEPS: i32 = 5;
+        self.focus();
         let tree = self.tree();
         let scale = tree.pixels_per_point;
         let (x, y) = self.screen(node, scale);
