@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     command::{At, Author, Command, Transaction},
-    conductor::{Done, Handle, View},
+    conductor::{Done, Handle, Upcoming, View},
     model::{Clip, LoopRegion, Placement, Project, Track, TrackId},
     ui::{bounce::Export, midi_file::Files, probe},
 };
@@ -215,18 +215,25 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
                     marker(ui, &format!("timeline.tempo.marker.{tick}"), &text, r);
                 }
             }
-            let agent_preview = view
+            let upcoming = view
                 .upcoming
                 .as_ref()
-                .is_some_and(|u| u.authors.iter().any(|a| matches!(a, Author::Agent(_))));
-            if let Some(upcoming) = &view.upcoming {
+                .filter(|u| tick < u.landing_bar as f64);
+            let agent_preview =
+                upcoming.is_some_and(|u| u.authors.iter().any(|a| matches!(a, Author::Agent(_))));
+            if let Some(upcoming) = upcoming {
                 let who = upcoming
                     .authors
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let label = format!("{who} · bar {}", upcoming.landing_bar / u64::from(bar) + 1);
+                let landing = upcoming.landing_bar;
+                let remaining = geometry::countdown(landing - tick as u64, bar, project.tempo.num);
+                let label = format!(
+                    "{who} · bar {} · in {remaining}",
+                    landing / u64::from(bar) + 1
+                );
                 if agent_preview {
                     kit::agent_badge(ui, "timeline.upcoming", &label);
                 } else {
@@ -235,6 +242,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
             }
             let frame = LaneFrame {
                 view: &view,
+                upcoming,
                 handle,
                 bar,
                 grid: timeline.grid.ticks(bar, project.tempo.num),
@@ -299,7 +307,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
                     );
                 }
             }
-            if let Some(upcoming) = &view.upcoming {
+            if let Some(upcoming) = upcoming {
                 for track in upcoming
                     .project
                     .tracks

@@ -155,4 +155,72 @@ fn ci_next_timeline_drag() {
         keys_before
     );
     app.shot("timeline-placements-loop");
+    queued_placement(&app, t, c, bar);
+}
+
+fn queued_placement(app: &App, track: u64, clip: u64, bar: u32) {
+    command(app, json!({"cmd":"set_loop_region","region":null}));
+    command(app, json!({"cmd":"set_tempo","bpm":40}));
+    app.click(&app.by_id("layout.panel.detail"));
+    app.click(&app.by_id("timeline.play"));
+    let playing_bar = app.until("the clock advancing in a bar's first beat", 8.0, |app| {
+        let tree = app.tree();
+        let mut fields = tree.by_id("transport.position")?.name()?.split('.');
+        let bar: u64 = fields.next()?.parse().ok()?;
+        (fields.next()? == "1" && fields.next()? != "000").then_some(bar)
+    });
+
+    let start = 5 * bar;
+    let live = format!("timeline.placement.{track}.{start}");
+    let preview = format!("timeline.preview.{track}.{start}");
+    let landing = format!("API · bar {} · in ", playing_bar + 1);
+    let http = app.http.clone();
+    let url = app.url("/api/cmd");
+    std::thread::scope(|scope| {
+        // This request returns when the conductor prepares the new project for the audio clock.
+        let request = scope.spawn(move || {
+            let tx = json!({"at":"next_bar","cmds":[{"cmd":"place_clip","clip":clip,"start":start,"len":bar}]});
+            let reply = http.post(url).send_json(tx).expect("queue placement");
+            assert_eq!(reply.status(), 200);
+        });
+        app.until("queued Pulse, its author and its landing bar", 8.0, |app| {
+            let tree = app.tree();
+            tree.by_id("timeline.upcoming")?
+                .name()?
+                .strip_prefix(&landing)?;
+            assert_eq!(tree.by_id(&preview)?.name(), Some("Queued Pulse"));
+            assert!(
+                tree.by_id(&live).is_none(),
+                "queued placement is already editable"
+            );
+            Some(())
+        });
+        app.shot("timeline-queued-placement");
+        app.until(
+            "Pulse becomes editable when the clock reaches the landing bar",
+            8.0,
+            |app| {
+                let tree = app.tree();
+                if tree.by_id("timeline.upcoming").is_some() {
+                    assert!(
+                        tree.by_id(&live).is_none(),
+                        "placement appeared before the bar"
+                    );
+                    assert!(
+                        tree.by_id(&preview).is_some(),
+                        "preview vanished before the bar"
+                    );
+                    return None;
+                }
+                (tree.by_id(&live)?.name() == Some("Pulse") && tree.by_id(&preview).is_none())
+                    .then_some(())
+            },
+        );
+        request.join().expect("next-bar command");
+    });
+    app.click(&app.by_id(&live));
+    app.until("selecting the landed placement opens Detail", 5.0, |app| {
+        (app.tree().by_id("layout.panel.detail")?.toggled == Some(true)).then_some(())
+    });
+    app.click(&app.by_id("transport.stop"));
 }
