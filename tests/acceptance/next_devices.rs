@@ -129,6 +129,9 @@ fn ci_next_device_chain() {
     let edits = log_since(&app, before);
     assert_eq!(edits.len(), 1);
     assert_eq!(edits[0]["label"], "Change parameter lock");
+    app.until("the locked knob shows its lock", 5.0, |a| {
+        a.tree().by_id("device.0.param.1.locked").map(|_| ())
+    });
     app.right_click(&app.by_id("device.0.param.1"));
     let lock_id = "device.0.param.1.lock";
     let unlock = app.until("the gain menu shows its lock is on", 5.0, |a| {
@@ -143,7 +146,10 @@ fn ci_next_device_chain() {
     let mut closed_frame = None;
     let knob = app.until("unlocked gain knob with its menu dismissed", 5.0, |a| {
         let tree = a.tree();
-        if tree.by_id(lock_id).is_some() || !project(a)["locks"].as_array()?.is_empty() {
+        if tree.by_id(lock_id).is_some()
+            || tree.by_id("device.0.param.1.locked").is_some()
+            || !project(a)["locks"].as_array()?.is_empty()
+        {
             closed_frame = None;
             return None;
         }
