@@ -324,7 +324,7 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         .env("GIT_COMMITTER_DATE", &date);
     let new = oid(git.call(command, None, git.timeout, &|| false)?)?;
     git.move_main_with_index(&new, parent, Some(&index))?;
-    fs::remove_dir(stage).map_err(|why| why.to_string())?;
+    fs::remove_dir_all(stage).map_err(|why| why.to_string())?;
     Ok(new)
 }
 

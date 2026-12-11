@@ -57,6 +57,29 @@ fn owns_lock(payload: &Path, lock: &Path) -> Result<bool, Fail> {
     }
 }
 
+/// Keep proof along with this durable write set if the ref is interrupted
+/// after publishing the ordinary index. A later Git client replaces its inode.
+pub(super) fn index_was_published(dir: &Path) -> Result<bool, Fail> {
+    let proof = dir.join("local/write-set/published-index");
+    if file_type(&proof)?.is_none() {
+        return Ok(false);
+    }
+    owns_lock(&proof, &dir.join(".git/index"))
+}
+
+pub(super) fn mark_index(dir: &Path) -> Result<(), Fail> {
+    let pending = dir.join("local/write-set");
+    let proof = pending.join("published-index");
+    match fs::remove_file(&proof) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_fail(e)),
+    }
+    fs::hard_link(dir.join(INDEX_RECEIPT).join("payload"), proof)
+        .and_then(|()| sync_dir(&pending))
+        .map_err(io_fail)
+}
+
 /// Caller holds exclusive access to journal helpers. Other Git clients can keep
 /// their own locks: only the inode also named in our private receipt is ours.
 pub(super) fn retire(dir: &Path) -> Result<(), Fail> {
