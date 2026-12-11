@@ -395,6 +395,7 @@ fn run(args: Args) -> anyhow::Result<()> {
             let (chains, awake) = device::parallel_chains(wanted, cpu);
             let sample_rate = prepared.sample_rate();
             let (plans, plan_ports) = engine::plan_rings();
+            let (previews, player) = engine::preview::rings();
             let engine = engine::Engine::new(
                 f64::from(sample_rate),
                 clock_ports,
@@ -402,7 +403,8 @@ fn run(args: Args) -> anyhow::Result<()> {
                 plan_ports,
                 to_midi,
             )
-            .with_parallel_chains(!chains.cores.is_empty());
+            .with_parallel_chains(!chains.cores.is_empty())
+            .with_previews(player);
             let stats = engine.stats();
             let config = supervisor::Config {
                 helper: helper.clone(),
@@ -434,6 +436,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                     );
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
+                    engine_api.previews = Some(previews);
                     engine_api.audio = device::Audio::new(output);
                 }
                 Err((why, engine)) => {

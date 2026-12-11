@@ -32,6 +32,8 @@ pub struct EngineApi {
     pub data_dir: PathBuf,
     /// The scan of the plugin folders, shared with the window.
     pub rescan: registry::Rescan,
+    /// The browser's previews on the output; `None` when no device plays.
+    pub previews: Option<crate::engine::preview::Previews>,
     pub bouncer: Bouncer,
     /// Saving and opening projects by name; `None` in tests without them.
     pub projects: Option<crate::projects::Handle>,

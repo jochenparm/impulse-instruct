@@ -157,11 +157,12 @@ impl Rig {
         deadline: f64,
         notes: Vec<NoteSpec>,
     ) -> Rig {
-        Rig::make(helper, entries, frames, deadline, notes, false)
+        Rig::make(helper, entries, frames, deadline, notes, false, None)
     }
 
     /// [`Rig::with`], the engine starting every chain of a kind before it
-    /// waits for any (`parallel`).
+    /// waits for any (`parallel`), and playing the browser's previews from
+    /// `previews`.
     pub(super) fn make(
         helper: PathBuf,
         entries: Vec<Entry>,
@@ -169,6 +170,7 @@ impl Rig {
         deadline: f64,
         notes: Vec<NoteSpec>,
         parallel: bool,
+        previews: Option<crate::engine::preview::Player>,
     ) -> Rig {
         let key = entries[0].key.clone();
         let registry = Registry::with(entries);
@@ -188,6 +190,10 @@ impl Rig {
         )
         .with_deadline(deadline)
         .with_parallel_chains(parallel);
+        let engine = match previews {
+            Some(player) => engine.with_previews(player),
+            None => engine,
+        };
         let config = Config {
             helper,
             sample_rate: RATE,
@@ -1074,4 +1080,84 @@ fn a_frame_count_the_app_would_refuse_at_start_is_not_kept() {
     let why = format!("frames must be 16 to 2048, not {too_many}");
     assert_eq!(refused, Err(why));
     assert!(!dir.join("settings.json").exists());
+}
+
+#[test]
+fn a_preview_plays_out_gives_way_to_the_next_and_stops() {
+    use crate::engine::preview::{self, Player};
+    let (previews, mut player) = preview::rings();
+    let mix = |player: &mut Player, frames: usize| {
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        player.take_cues();
+        player.mix(&mut left, &mut right);
+        left
+    };
+    previews.play(vec![[0.5, -0.5]; 3]).unwrap();
+    assert_eq!(mix(&mut player, 2), [0.5, 0.5]);
+    assert_eq!(mix(&mut player, 2), [0.5, 0.0], "played out");
+    assert_eq!(mix(&mut player, 2), [0.0, 0.0]);
+    previews.play(vec![[0.25, 0.25]; 4]).unwrap();
+    assert_eq!(mix(&mut player, 1), [0.25]);
+    previews.play(vec![[1.0, 1.0]; 4]).unwrap();
+    assert_eq!(
+        mix(&mut player, 1),
+        [1.0],
+        "the next one plays from its start"
+    );
+    previews.stop().unwrap();
+    assert_eq!(mix(&mut player, 1), [0.0]);
+}
+
+/// The test instrument plays A4 at gain 0.5 on a track while the browser
+/// plays a steady 0.25: the output carries both, the track only its own.
+#[test]
+fn a_preview_sounds_on_the_output_and_on_no_track() {
+    use crate::engine::preview;
+    use crate::engine::supervisor::ListenPoint;
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let (previews, player) = preview::rings();
+    let entries = vec![sine_entry(plugin)];
+    let mut rig = Rig::make(
+        helper,
+        entries,
+        128,
+        50.0,
+        a4_all_bar(),
+        false,
+        Some(player),
+    );
+    let track = ListenPoint::Track(TRACK);
+    let loudest = |frames: &[[f32; 2]]| {
+        let each = frames.iter().map(|[l, r]| l.abs().max(r.abs()));
+        each.fold(0.0f32, f32::max)
+    };
+    // A track's ring starts with the first listen and fills once a plan
+    // carries it.
+    rig.supervisor.listen(track, 0.1).unwrap();
+    rig.play(8);
+    let until = Instant::now() + Duration::from_secs(10);
+    while loudest(&rig.supervisor.listen(track, 0.1).unwrap().frames) < 0.4 {
+        assert!(Instant::now() < until, "the track's ring stays empty");
+        rig.run(8);
+    }
+    previews.play(vec![[0.25, 0.25]; 48_000]).unwrap();
+    let heard = rig.run(100);
+    assert!(
+        (peak(&heard) - 0.75).abs() < 0.01,
+        "output {}",
+        peak(&heard)
+    );
+    let on_track = loudest(&rig.supervisor.listen(track, 0.2).unwrap().frames);
+    assert!((on_track - 0.5).abs() < 0.01, "track {on_track}");
+    previews.stop().unwrap();
+    // On past what the limiter holds back.
+    rig.run(20);
+    let after = rig.run(100);
+    assert!(
+        (peak(&after) - 0.5).abs() < 0.01,
+        "after the stop {}",
+        peak(&after)
+    );
 }
