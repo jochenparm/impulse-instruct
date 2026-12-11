@@ -45,6 +45,11 @@ fn ci_next_studio_routes_and_devices() {
     app.key("ctrl+a");
     app.type_text("7");
     app.key("Return");
+    let disconnect = "studio.track-output.clear";
+    assert!(
+        app.by_id(disconnect).disabled,
+        "the track has no output yet"
+    );
     click("studio.track-output.apply");
     app.until("track output and channel saved", 5.0, |app| {
         let current = app.get("/api/project").1;
@@ -55,7 +60,18 @@ fn ci_next_studio_routes_and_devices() {
         (track["midi_out"] == json!({"port":"Studio offline destination","channel":6}))
             .then_some(())
     });
-    click("studio.track-output.clear");
+    // The conductor publishes the assignment before Studio draws its enabled button.
+    let clear = app.until(
+        "Disconnect enabled for the saved track output",
+        10.0,
+        |app| {
+            app.tree()
+                .by_id(disconnect)
+                .filter(|node| !node.disabled && node.bounds.is_some())
+                .cloned()
+        },
+    );
+    app.click(&clear);
     app.until("track output disconnected", 5.0, |app| {
         let current = app.get("/api/project").1;
         let track = current["project"]["tracks"]
