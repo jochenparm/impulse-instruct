@@ -44,9 +44,16 @@ pub fn lines() -> Vec<Line> {
 }
 
 /// Whether a record belongs in the console: this program's own records, and
-/// warnings or errors from anything.
+/// warnings or errors from anything. The clipboard library warns at every
+/// start on a desktop without the data-control protocol that it falls back
+/// to X11, which works: only its errors show.
 pub fn shows(target: &str, level: log::Level) -> bool {
-    target.starts_with("kapellmeister") || level <= log::Level::Warn
+    let worst = if target.starts_with("arboard") {
+        log::Level::Error
+    } else {
+        log::Level::Warn
+    };
+    target.starts_with("kapellmeister") || level <= worst
 }
 
 struct Tee(env_logger::Logger);
@@ -88,5 +95,19 @@ pub fn init(level: log::LevelFilter) {
             .build();
     if log::set_boxed_logger(Box::new(Tee(logger))).is_ok() {
         log::set_max_level(level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows;
+    use log::Level;
+
+    #[test]
+    fn the_clipboard_library_shows_only_its_errors() {
+        assert!(!shows("arboard::platform::linux", Level::Warn));
+        assert!(shows("arboard::platform::linux", Level::Error));
+        assert!(shows("wgpu_core::device", Level::Warn));
+        assert!(shows("kapellmeister::agent", Level::Debug));
     }
 }
