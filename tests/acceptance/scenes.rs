@@ -46,13 +46,42 @@ fn ci_next_scenes() {
         ..Opts::default()
     });
     let names = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"];
-    let tracks = create(
+    let mut tracks = create(
         &app,
-        names
+        vec![json!({"cmd":"add_track","name":names[0]})],
+        "track",
+    );
+    let first = format!("track.{}.select", tracks[0]);
+    let [left, _, right, _] = bounds(&app.by_id(&first));
+    let tile = app.by_id("scenes.track.add");
+    let pitch = bounds(&tile)[0] - left;
+    assert!(
+        (164.0..=188.0).contains(&pitch),
+        "one-track column pitch {pitch}"
+    );
+    assert!(right <= bounds(&tile)[0], "the add tile overlaps the track");
+    app.click(&tile);
+    let hats = app.until("the add tile creates a second track", 5.0, |app| {
+        let project = app.get("/api/project").1;
+        project["project"]["tracks"].as_array()?.get(1)?["id"].as_u64()
+    });
+    command(
+        &app,
+        json!({"cmd":"rename_track","track":hats,"name":names[1]}),
+    );
+    tracks.push(hats);
+    tracks.extend(create(
+        &app,
+        names[2..]
             .iter()
             .map(|n| json!({"cmd":"add_track","name":n}))
             .collect(),
         "track",
+    ));
+    let second = bounds(&app.by_id(&format!("track.{hats}.select")));
+    assert!(
+        ((second[0] - left) - pitch).abs() <= 2.0,
+        "column pitch changed with track count"
     );
     let scenes = create(
         &app,
