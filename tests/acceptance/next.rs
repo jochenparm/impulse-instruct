@@ -66,7 +66,11 @@ fn ci_next_window_state() {
     assert_eq!(app.by_id("view.scenes").toggled, Some(true));
     for name in ["timeline", "scenes", "stage", "studio"] {
         let id = format!("view.{name}");
-        app.click(&app.by_id(&id));
+        if matches!(name, "timeline" | "scenes") {
+            app.key("Tab");
+        } else {
+            app.click(&app.by_id(&id));
+        }
         assert_eq!(app.by_id(&id).toggled, Some(true), "{id} selected");
         app.shot(name);
     }
