@@ -166,6 +166,23 @@ pub(super) struct Projects {
     leaving: bool,
 }
 
+/// The new frame shows project activity after its controls so they stay in place.
+pub(super) struct Activity {
+    busy: bool,
+    queued: bool,
+}
+
+impl Activity {
+    pub(super) fn show(self, ui: &mut Ui) {
+        if self.busy {
+            ui.spinner();
+        }
+        if self.queued {
+            ui.label("Saving after the autosave");
+        }
+    }
+}
+
 impl Projects {
     pub fn reset_project(&mut self) {
         self.dialog = None;
@@ -208,7 +225,7 @@ impl Projects {
         }
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, projects: &Handle) {
+    pub(super) fn menu(&mut self, ui: &mut Ui, projects: &Handle) -> Activity {
         let ctx = ui.ctx();
         self.poll(ctx, projects);
         let status = projects.status();
@@ -272,11 +289,9 @@ impl Projects {
         if let Some(action) = selected {
             self.run(ui.ctx(), projects, action, false);
         }
-        if self.worker.is_some() || status.busy {
-            ui.spinner();
-        }
-        if self.queued {
-            ui.label("Saving after the autosave");
+        Activity {
+            busy: self.worker.is_some() || status.busy,
+            queued: self.queued,
         }
     }
 

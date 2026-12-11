@@ -163,7 +163,7 @@ impl Shell {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("KAPELLMEISTER").strong().color(theme::CHALK));
             if let Some(projects) = projects {
-                self.projects.menu(ui, projects);
+                self.projects.menu(ui, projects).show(ui);
             }
             ui.add_space(16.0);
             let mut play = playing;

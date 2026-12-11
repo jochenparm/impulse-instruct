@@ -157,9 +157,7 @@ impl eframe::App for Shell {
             .map(|p| p.in_epoch(self.epoch));
         Panel::top("next.header").show(root, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if let Some(projects) = &projects {
-                    self.projects.menu(ui, projects);
-                }
+                let project_activity = projects.as_ref().map(|p| self.projects.menu(ui, p));
                 self.transport.show(ui, &self.workspace.handle, &view);
                 ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
                     self.ask.show(ui, &self.workspace)
@@ -176,6 +174,9 @@ impl eframe::App for Shell {
                     .label(audio)
                     .on_hover_text(self.api.as_deref().unwrap_or("API off"));
                 probe::identify(&status, "engine.status");
+                if let Some(activity) = project_activity {
+                    activity.show(ui);
+                }
             });
             ui.horizontal(|ui| {
                 for (id, name, open) in [
