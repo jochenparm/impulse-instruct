@@ -221,7 +221,7 @@ fn random_edits_round_trip_through_the_folder_layout() {
     for step in 0..120u32 {
         let track = session.project.tracks[0].id;
         let clip = session.project.tracks[0].clips[0].id;
-        let cmd = match step % 6 {
+        let cmd = match step % 7 {
             0 => Command::SetMix {
                 track,
                 gain: Some(((next() % 10) as f32) / 5.0),
@@ -253,6 +253,10 @@ fn random_edits_round_trip_through_the_folder_layout() {
             4 => Command::SetBrief {
                 text: format!("Step {step} brief"),
             },
+            5 => Command::SetTrackColor {
+                track,
+                color: (next() % u64::from(crate::model::TRACK_COLORS)) as u8,
+            },
             _ => Command::RenameClip {
                 clip,
                 name: format!("Clip {step}"),
@@ -269,4 +273,55 @@ fn random_edits_round_trip_through_the_folder_layout() {
         let map = files(&c).unwrap();
         assert_eq!(read(&map).unwrap(), c, "step {step}");
     }
+}
+
+#[test]
+fn legacy_tracks_get_free_colors_and_explicit_choices_survive_a_folder_round_trip() {
+    let tx = Transaction {
+        author: Author::User,
+        label: "Four tracks".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Part".into(),
+                role: None,
+            };
+            4
+        ],
+    };
+    let session = apply_tx(Session::default(), &tx, 0).unwrap().session;
+    let content = Content::of(&session.project, &session.perf, Vec::new());
+    let mut map = files(&content).unwrap();
+
+    for (tid, replacement) in [(0, None), (1, None), (2, Some(0)), (3, Some(5))] {
+        let path = format!("tracks/{tid}/track.json");
+        let mut doc: Value = serde_json::from_slice(&map[&path]).unwrap();
+        match replacement {
+            Some(c) => doc["color"] = json!(c),
+            None => {
+                doc.as_object_mut().unwrap().remove("color");
+            }
+        }
+        map.insert(path, serde_json::to_vec(&doc).unwrap());
+    }
+
+    let restored = read(&map).unwrap();
+    assert!(
+        restored
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.color)
+            .eq([1, 2, 0, 5])
+    );
+    assert_eq!(read(&files(&restored).unwrap()).unwrap(), restored);
+
+    let mut invalid = map;
+    let mut bad: Value = serde_json::from_slice(&invalid["tracks/0/track.json"]).unwrap();
+    bad["color"] = json!(255);
+    invalid.insert(
+        "tracks/0/track.json".into(),
+        serde_json::to_vec(&bad).unwrap(),
+    );
+    assert!(read(&invalid).unwrap_err().contains("colour"));
 }

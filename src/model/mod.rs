@@ -6,7 +6,7 @@
 //! What is playing right now ([`Performance`]) is kept apart: it is not saved
 //! and not undone.
 
-mod track_color;
+pub(crate) mod track_color;
 pub use track_color::TRACK_COLORS;
 pub(crate) use track_color::TrackColors;
 pub mod mixer;

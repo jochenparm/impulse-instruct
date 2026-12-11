@@ -7,12 +7,12 @@ use super::Track;
 /// Number of track colours, separate from the colour reserved for agents.
 pub const TRACK_COLORS: u8 = 12;
 
-pub(super) fn missing() -> u8 {
+pub(crate) fn missing() -> u8 {
     // Only a missing field in an old project can produce this marker.
     u8::MAX
 }
 
-pub(super) fn read<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+pub(crate) fn read<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     let color = u8::deserialize(d)?;
     Track::check_color(color).map_err(D::Error::custom)?;
     Ok(color)
@@ -51,13 +51,17 @@ impl TrackColors {
     }
 }
 
-pub(super) fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Arc<Track>>, D::Error> {
-    let mut tracks = Vec::<Arc<Track>>::deserialize(d)?;
+pub(crate) fn fill_missing(tracks: &mut [Arc<Track>]) {
     if tracks.iter().any(|t| t.color == missing()) {
-        let mut colors = TrackColors::of(&tracks);
+        let mut colors = TrackColors::of(tracks);
         for track in tracks.iter_mut().filter(|t| t.color == missing()) {
             Arc::make_mut(track).color = colors.take();
         }
     }
+}
+
+pub(super) fn read_tracks<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Arc<Track>>, D::Error> {
+    let mut tracks = Vec::<Arc<Track>>::deserialize(d)?;
+    fill_missing(&mut tracks);
     Ok(tracks)
 }
