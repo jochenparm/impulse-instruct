@@ -29,6 +29,7 @@ mod next;
 mod next_ask;
 mod next_devices;
 mod next_top;
+mod project_menu;
 mod scene_previews;
 mod scenes;
 mod stage;
