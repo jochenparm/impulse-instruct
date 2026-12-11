@@ -19,6 +19,7 @@ pub mod meter;
 pub mod mix;
 pub mod params;
 pub mod pcm;
+pub mod preview;
 pub mod registry;
 pub mod supervisor;
 
@@ -123,6 +124,8 @@ pub struct Engine {
     stats: Arc<meter::EngineStats>,
     cycle: u32,
     midi: Producer<Timed>,
+    /// What the browser plays, after the master and before the limiter.
+    preview: Option<preview::Player>,
 }
 
 impl Engine {
@@ -158,6 +161,7 @@ impl Engine {
             stats: Arc::default(),
             cycle: 0,
             midi,
+            preview: None,
         }
     }
 
@@ -184,6 +188,13 @@ impl Engine {
     /// them, instead of one after another (for helpers on other cores).
     pub fn with_parallel_chains(mut self, parallel: bool) -> Engine {
         self.parallel = parallel;
+        self
+    }
+
+    /// Play the browser's previews (see [`preview`]): the live engine's,
+    /// never a bounce's.
+    pub fn with_previews(mut self, player: preview::Player) -> Engine {
+        self.preview = Some(player);
         self
     }
 
@@ -243,6 +254,9 @@ impl Engine {
         let started = Instant::now();
         let missed = self.missed;
         self.take_messages();
+        if let Some(preview) = &mut self.preview {
+            preview.take_cues();
+        }
         let channels = channels.max(1);
         let total = out.len() / channels;
         // Note events sound when their frame leaves the limiter.
@@ -254,6 +268,10 @@ impl Engine {
             let frames = (total - done).min(MAX_FRAMES);
             let at = heard + Duration::from_secs_f64(done as f64 / self.sample_rate);
             self.run_block(frames, at);
+            if let Some(preview) = &mut self.preview {
+                let [left, right] = &mut self.master;
+                preview.mix(&mut left[..frames], &mut right[..frames]);
+            }
             let [left, right] = &self.master;
             let [heard_l, heard_r] = &mut self.heard;
             for (i, frame) in out[done * channels..(done + frames) * channels]

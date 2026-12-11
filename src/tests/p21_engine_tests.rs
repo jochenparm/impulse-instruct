@@ -11,7 +11,7 @@ use crate::engine::supervisor::least_used_core;
 fn mixed(parallel: bool) -> Option<Vec<f32>> {
     let (helper, plugin) = fixtures()?;
     let entries = vec![sine_entry(plugin.clone()), delay_entry(plugin)];
-    let mut rig = Rig::make(helper, entries, 128, 50.0, a4_all_bar(), parallel);
+    let mut rig = Rig::make(helper, entries, 128, 50.0, a4_all_bar(), parallel, None);
     let done = rig.submit(vec![
         Command::AddTrack {
             name: "Low".into(),
