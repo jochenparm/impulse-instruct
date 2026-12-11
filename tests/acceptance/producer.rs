@@ -12,11 +12,14 @@ use crate::report;
 pub const BAR: u64 = 3840;
 
 /// Asks the Producer `request` on the new window's ask line: Shift+Enter
-/// always asks, whatever the words.
+/// always asks, whatever the words. Shift stays down across the frames
+/// that see the Return.
 pub fn ask_next(app: &App, request: &str) {
     app.click(&app.by_id("ask.input"));
     app.type_text(request);
-    app.key("shift+Return");
+    let shift = app.hold("shift");
+    app.key("Return");
+    drop(shift);
     // The line keeps the focus, and the window's keys need it free.
     app.key("Escape");
 }

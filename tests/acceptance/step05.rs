@@ -29,6 +29,7 @@ fn script() -> Value {
             ["add_clip", { "track": 1, "bars": 1, "launch": true, "notes": kicks }],
         ] },
         { "text": "Four on the floor, from the next bar." },
+        { "text": "The song plays on." },
     ] })
 }
 
@@ -150,6 +151,16 @@ fn ci_05_producer() {
         as_scripted,
     );
     assert_stand_in(&app);
+
+    // Words that name a command go to the Producer all the same.
+    let since = rev(&app);
+    ask_next(&app, "stop");
+    app.until("the Producer's answer", 20.0, |a| {
+        let status = a.tree().by_id("ask.status")?.name()?.to_owned();
+        (status == "The song plays on.").then_some(())
+    });
+    assert_eq!(view(&app)["performance"]["playing"], true, "stop ran");
+    assert!(log_since(&app, since).is_empty(), "a step landed");
 }
 
 #[test]
