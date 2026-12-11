@@ -186,6 +186,5 @@ once another project has been opened.
 
 ## Not yet built
 
-- Piano roll: velocity, length edits, other grids, per-note probability, ratchet and condition. Clip and track locks, swing and meter controls, hiring and dismissing players in the window.
 - A drum map per track, tempo changes inside a song, a turn deadline before the bar line.
 - Version 1.0.0 is set only when all of this is built or listed as a known limit, each phase ended with a run of the real binary through its API, the user's acceptance run is done, and every pull request is merged.
