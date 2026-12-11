@@ -113,3 +113,44 @@ fn checkpoint_keeps_a_bypassed_sound_and_its_knob_value_on_resume_and_reopen() {
     assert_eq!(rig.supervisor.slot_state(slot).unwrap(), opaque);
     resume(&mut rig);
 }
+
+#[test]
+fn starting_a_plugin_does_not_store_an_older_knob_at_the_new_revision() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let (send, received) = crossbeam_channel::unbounded();
+    rig.supervisor
+        .before_load_with_sequence(move |session, states, _| {
+            send.send((session.project.rev, states)).unwrap();
+        });
+    let add_effect = || Command::AddInsert {
+        strip: StripRef::Master,
+        plugin: DELAY.into(),
+        at: None,
+    };
+    let changed = rig
+        .submit(vec![
+            Command::SetParam {
+                track: TRACK,
+                plugin: SINE.into(),
+                id: 1,
+                value: 0.75,
+            },
+            add_effect(),
+        ])
+        .rev;
+    let (revision, states) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(revision, changed);
+    assert!(
+        !states.iter().any(|(key, ..)| *key == slot),
+        "saved stale state: {states:?}"
+    );
+
+    super::p4::wait_gain(&mut rig, 0.75);
+    let next = rig.submit(vec![add_effect()]).rev;
+    let (revision, states) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(revision, next);
+    assert!(states.contains(&(slot, SINE.into(), sine_state(0.75, 0.0))));
+}

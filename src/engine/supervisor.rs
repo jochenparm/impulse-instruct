@@ -1444,7 +1444,22 @@ impl State {
             let Some(slot) = self.slots.get_mut(&key) else {
                 continue;
             };
-            if slot.state != SlotState::Running || !slot.matches(&spec) {
+            let desired = match key {
+                SlotKey::Instrument { track } => session
+                    .project
+                    .track(track)
+                    .and_then(|track| track.instrument.as_ref())
+                    .map(|instrument| &instrument.params),
+                SlotKey::Insert { insert } => {
+                    session.project.insert(insert).map(|(_, _, i)| &i.params)
+                }
+            };
+            // Reconcile calls this hook before the new revision's mix plan is published.
+            if slot.state != SlotState::Running
+                || !slot.matches(&spec)
+                || desired != Some(&slot.applied)
+                || !slot.parameters.project_applied()
+            {
                 continue;
             }
             match slot.capture(mode) {
