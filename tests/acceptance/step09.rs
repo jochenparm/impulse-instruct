@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::producer::{
-    ask_next, assert_real_model, billed, choose_voice, shows, tempo, until_sounded_and_quiet,
+    ask_next, assert_real_model, billed, choose_voice, tempo, until_sounded_and_quiet,
 };
 use crate::sound;
 
@@ -45,14 +45,11 @@ fn ci_09_voice() {
     choose_voice(&app);
 
     say(&app, &vec![0.0; sound::RATE as usize]);
-    // shortcut: only the log names a refused clip (the ask line and the
-    // Producer's card do not), read it beside the line once that shows it.
-    let log = app.by_id("log.open");
-    app.click(&log);
-    app.until("the silent clip refused", 10.0, |a| {
-        shows(a, "Could not hear you: the clip is silent").then_some(())
+    // The ask line says why, as the outcome of that talk attempt.
+    app.until("the silent clip refused at the line", 10.0, |a| {
+        let why = a.tree().by_id("ask.error")?.name()?.to_owned();
+        (why == "Could not hear you: the clip is silent.").then_some(())
     });
-    app.click(&log);
     assert_eq!(tempo(&app), Some(120.0));
 
     reset_meters(&app);
