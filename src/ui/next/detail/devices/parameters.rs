@@ -1,4 +1,5 @@
 use super::{Actions, Chain, Device, Place, identify, kit, modulation, prefix, tokens};
+use crate::ui::next::kit::icon::Icon;
 use crate::{
     agent::profile::Profile,
     command::{Author, Command},
@@ -54,6 +55,11 @@ fn configured(project: &Project, place: Place, plugin: &str, id: u32) -> Option<
     }
 }
 
+/// Four knob columns fill a device card.
+fn column(ui: &Ui) -> f32 {
+    (tokens::DEVICE_CARD_WIDTH - ui.spacing().item_spacing.x * 3.0) / 4.0
+}
+
 fn norm(p: &ParamInfo, v: f64) -> f32 {
     if p.max <= p.min {
         0.0
@@ -80,17 +86,6 @@ impl Panel {
             return;
         }
         let mut changed = !std::sync::Weak::ptr_eq(&list.bank, &Arc::downgrade(bank));
-        if kit::pill(
-            ui,
-            &format!("{base}.parameters"),
-            "All parameters",
-            list.all,
-        )
-        .clicked()
-        {
-            list.all = !list.all;
-            changed = true;
-        }
         if list.all {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut list.filter).hint_text("Find parameter or group"),
@@ -119,10 +114,11 @@ impl Panel {
         if ids.is_empty() {
             ui.label("No matching parameters");
         }
-        // Four knobs per row, with the full plugin list virtualized.
+        // Four knobs per row in fixed columns, with the full plugin list virtualized.
+        let column = column(ui);
         let grid = egui::ScrollArea::vertical()
             .id_salt((&base, "params"))
-            .max_height(tokens::KNOB_SIZE * 4.0)
+            .max_height(ui.available_height())
             .show_rows(
                 ui,
                 tokens::PARAM_ROW_HEIGHT,
@@ -132,7 +128,11 @@ impl Panel {
                         ui.horizontal(|ui| {
                             for &id in ids.iter().skip(row * 4).take(4) {
                                 let p = bank.get(id).expect("reported parameter");
-                                self.parameter(ui, chain, device, bank, p, actions);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(column, tokens::PARAM_ROW_HEIGHT),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| self.parameter(ui, chain, device, bank, p, actions),
+                                );
                             }
                         });
                     }
@@ -147,6 +147,33 @@ impl Panel {
             egui::WidgetInfo::labeled(egui::Role::ScrollView, true, "Parameter grid")
         });
         crate::ui::probe::identify(&viewport, &format!("{base}.parameters.viewport"));
+    }
+
+    /// The width of the knob columns the device showed last, at most four.
+    pub(super) fn grid_width(&self, ui: &Ui, device: &Device) -> f32 {
+        let gap = ui.spacing().item_spacing.x;
+        let columns = self
+            .lists
+            .get(&device.place.slot())
+            .map_or(4, |l| l.visible.len().clamp(1, 4)) as f32;
+        columns * column(ui) + (columns - 1.0) * gap
+    }
+
+    /// Show every parameter with a search field, or the profile's first ones.
+    pub(super) fn all_button(&mut self, ui: &mut Ui, device: &Device) {
+        let list = self.lists.entry(device.place.slot()).or_default();
+        if kit::icon_button(
+            ui,
+            &format!("{}.parameters", prefix(device.place)),
+            "All parameters",
+            Icon::Effect,
+            list.all,
+        )
+        .clicked()
+        {
+            list.all = !list.all;
+            list.bank = std::sync::Weak::new();
+        }
     }
 
     fn parameter(
