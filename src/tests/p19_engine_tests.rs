@@ -595,3 +595,81 @@ fn a_capture_for_something_else_leaves_a_reported_change_to_the_quiet_check() {
     );
     assert_eq!(after_capture(None, None, &[], true), (None, None));
 }
+
+/// Going back through the history: the test instrument takes the state of
+/// the step, the same state again changes nothing, and none of it is a
+/// change of the project.
+#[test]
+fn a_history_step_gives_only_the_plugins_whose_state_differs_and_is_no_change() {
+    use crate::engine::supervisor::Restored;
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let epoch = rig.handle.view().epoch();
+    let changes = rig.supervisor.state_changes();
+    let quiet = sine_state(0.25, 0.0);
+    let step = vec![(slot, SINE.to_string(), quiet.clone())];
+
+    let restored = rig.supervisor.restore_states(epoch, step.clone()).unwrap();
+    assert_eq!(
+        restored,
+        Restored {
+            set: vec![slot],
+            skipped: Vec::new()
+        }
+    );
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), quiet);
+    assert_eq!(rig.supervisor.params(TRACK).unwrap()[0].value, 0.25);
+    let bar = rig.play(BAR / 128);
+    assert!((peak(&bar) - 0.25).abs() < 1e-3, "peak {}", peak(&bar));
+    assert_eq!(
+        rig.supervisor.restore_states(epoch, step).unwrap(),
+        Restored::default()
+    );
+
+    let elsewhere = vec![
+        (slot, DELAY.to_string(), quiet.clone()),
+        (
+            SlotKey::Instrument { track: TrackId(9) },
+            SINE.to_string(),
+            quiet.clone(),
+        ),
+    ];
+    let skipped = rig
+        .supervisor
+        .restore_states(epoch, elsewhere)
+        .unwrap()
+        .skipped;
+    let why: Vec<&str> = skipped.iter().map(|(_, why)| why.as_str()).collect();
+    assert_eq!(
+        why,
+        [
+            &format!("it plays {SINE} now, not {DELAY}"),
+            "it does not run"
+        ]
+    );
+    assert_eq!(
+        rig.supervisor.state_changes(),
+        changes,
+        "a history step is no change"
+    );
+
+    let later = vec![(slot, SINE.to_string(), sine_state(0.5, 0.0))];
+    let refused = rig.supervisor.restore_states(epoch + 1, later);
+    assert_eq!(refused, Err(crate::conductor::REPLACED.into()));
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), quiet);
+}
+
+#[test]
+fn a_state_is_given_again_while_a_change_the_plugin_reported_is_pending() {
+    use crate::engine::supervisor::needs_state;
+    use std::time::Instant;
+    let (old, new) = (&b"old"[..], &b"new"[..]);
+    assert!(!needs_state(Some(old), None, old), "the plugin has it");
+    assert!(needs_state(Some(old), None, new));
+    assert!(needs_state(None, None, old));
+    // The plugin reported a change that has not settled: what it has now
+    // is not `saved`.
+    assert!(needs_state(Some(old), Some(Instant::now()), old));
+}
