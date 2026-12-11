@@ -389,6 +389,7 @@ pub(super) fn show(
     workspace: &mut Workspace,
     state: &mut WindowState,
     projects: &mut Projects,
+    view: &Arc<crate::conductor::View>,
 ) {
     let Workspace {
         handle,
@@ -437,7 +438,6 @@ pub(super) fn show(
         search.request_focus();
     }
 
-    let view = handle.view();
     let project = &view.session.project;
     // Both scroll areas share the sidebar's top-down layout. Reserve room for
     // the inspector even when the library contains thousands of entries.
@@ -459,7 +459,7 @@ pub(super) fn show(
                         handle,
                         selection,
                         projects,
-                        view: &view,
+                        view,
                     }
                     .show(ui, browser);
                     if !browser.message.is_empty() {
