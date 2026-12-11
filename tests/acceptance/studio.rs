@@ -1,5 +1,6 @@
 //! Open each Studio page and operate a project route entirely with the real window.
 use super::app::{App, Opts, SINE};
+use super::keyboard::Keyboard;
 use serde_json::json;
 
 #[test]
@@ -9,16 +10,7 @@ fn ci_next_studio_routes_and_devices() {
         ui: "next",
         ..Opts::default()
     });
-    let (status, reply) = app.post("/api/cmd", json!({"cmd":"add_track","name":"Studio keys"}));
-    assert_eq!(status, 200, "{reply}");
-    let track = reply["created"][0]["track"].as_u64().unwrap();
-    let (status, reply) = app.post(
-        "/api/cmd",
-        json!({
-            "cmd":"set_instrument","track":track,"plugin":SINE
-        }),
-    );
-    assert_eq!(status, 200, "{reply}");
+    let track = add_sine_track(&app);
     let (status, reply) = app.post("/api/cmd", json!({
         "cmd":"add_route","from":{"kind":"port","name":"Missing Studio keys"},"to":{"kind":"track","track":track}
     }));
@@ -129,4 +121,107 @@ fn ci_next_studio_routes_and_devices() {
     });
     app.by_id("studio.audio.auto-frames");
     app.shot("studio-audio");
+}
+
+fn add_sine_track(app: &App) -> u64 {
+    let (status, reply) = app.post("/api/cmd", json!({"cmd":"add_track","name":"Studio keys"}));
+    assert_eq!(status, 200, "{reply}");
+    let track = reply["created"][0]["track"].as_u64().unwrap();
+    let (status, reply) = app.post(
+        "/api/cmd",
+        json!({
+            "cmd":"set_instrument","track":track,"plugin":SINE
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    track
+}
+
+#[test]
+#[ignore = "requires the ALSA sequencer, a virtual display and private audio"]
+fn local_next_studio_learns_one_controller() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let track = add_sine_track(&app);
+    let keyboard = Keyboard::open();
+    let (client, source) = app.until("test keyboard listed in the app", 10.0, |app| {
+        let routes = app.get("/api/midi/routes").1;
+        let client = i32::try_from(routes["client"].as_i64()?).ok()?;
+        let source = routes["ports"].as_array()?.iter().find(|port| {
+            port["client"] == keyboard.addr.client && port["port"] == keyboard.addr.port
+        })?;
+        Some((client, source["name"].as_str()?.to_owned()))
+    });
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.studio");
+    click("studio.devices");
+    click("studio.learn.parameter");
+    click("studio.learn.parameter.instrument.2");
+
+    let project = || app.get("/api/project").1["project"].clone();
+    let before = project();
+    assert!(before["bindings"].as_array().is_none_or(Vec::is_empty));
+    click("studio.learn.start");
+    let dest = app.until("learning subscribed to our keyboard", 5.0, |_| {
+        keyboard.subscriber(client)
+    });
+    click("studio.learn.cancel");
+    app.by_id("studio.learn.start");
+
+    // Keep the numeric input port from the app's subscription. After cancellation
+    // the app may unsubscribe, but the control must still arrive to prove it is ignored.
+    let send = |channel, controller, value| {
+        keyboard.control_to(dest, channel, controller, value);
+        let message =
+            json!({"type":"control","channel":channel,"controller":controller,"value":value});
+        app.until("control from our keyboard in the monitor", 5.0, |app| {
+            app.get("/api/midi/monitor?since=0")
+                .1
+                .as_array()?
+                .iter()
+                .any(|e| {
+                    e["client"] == keyboard.addr.client
+                        && e["port"] == keyboard.addr.port
+                        && e["dir"] == "in"
+                        && e["msg"] == message
+                })
+                .then_some(())
+        });
+    };
+    send(4, 17, 81);
+    assert_eq!(project(), before, "cancelled learning changed the project");
+
+    click("studio.learn.start");
+    app.by_id("studio.learn.cancel");
+    send(6, 74, 90);
+    let bindings = app.until("the controller bound to the project", 5.0, |_| {
+        project()["bindings"]
+            .as_array()
+            .filter(|b| !b.is_empty())
+            .cloned()
+    });
+    let [binding] = bindings.as_slice() else {
+        panic!("one learned binding expected: {bindings:?}");
+    };
+    assert_eq!(binding["from"], json!({"kind":"port","name":source}));
+    assert_eq!(
+        binding["when"],
+        json!({
+            "channels":[6], "kinds":["control"], "controllers":{"lo":74,"hi":74},
+            "keys":null, "velocities":null
+        })
+    );
+    assert_eq!(binding["track"], track);
+    assert_eq!(binding["target"], json!({"insert":null,"id":2}));
+    app.by_id("studio.learn.start");
+
+    send(2, 75, 113);
+    assert_eq!(
+        project()["bindings"],
+        json!(bindings),
+        "a second control changed the binding"
+    );
+    app.shot("studio-controller-learn");
 }
