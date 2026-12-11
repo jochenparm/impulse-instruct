@@ -714,7 +714,8 @@ impl Audio {
     /// `None`), and keep that choice in the settings in `data_dir`.  The
     /// new stream has called back before the old one stops; until then
     /// anything that goes wrong leaves the old one playing.  A device that
-    /// does not play at the engine's rate is kept for the next start.
+    /// does not play at the engine's rate is kept for the next start, as is
+    /// another size for a sound card that cannot be opened twice.
     /// Takes up to some seconds: not for the window's thread.
     pub fn switch(
         &self,
@@ -741,8 +742,19 @@ impl Audio {
             Err(Unready::Failed(why)) => return Err(why),
         };
         let turn = old.turn.wrapping_add(1);
+        let same = prepared.info.id == old.info.device.id;
         let (slot, stats, errors) = (old.slot.clone(), old.stats.clone(), old.errors.clone());
-        let (stream, info, called) = open(prepared, slot, turn, old.info.cpu, stats, errors)?;
+        let (stream, info, called) = match open(prepared, slot, turn, old.info.cpu, stats, errors) {
+            Ok(opened) => opened,
+            // A sound card opened directly cannot be opened twice: in
+            // another size it plays from the next start.
+            Err(why) if same => {
+                save_device(data_dir, wanted, frames)?;
+                let why = format!("{why}; it is open now, so the change applies at the next start");
+                return Ok(Switched::NextStart { why });
+            }
+            Err(why) => return Err(why),
+        };
         let deadline = Instant::now() + STARTS;
         while !called.load(Ordering::Acquire) {
             if Instant::now() >= deadline {
