@@ -116,17 +116,31 @@ pub fn billed(budget: f64) -> Opts {
     }
 }
 
-/// The top bar names a real model for the Producer's last turn, not a
-/// stand-in, and shows what the session spent.
-pub fn assert_real_model(app: &App) {
-    let (model, spent) = app.until("the model's name and the spend", 10.0, |a| {
+/// The model the top bar reports for the Producer's last turn (before any
+/// turn it names the configured one, which does not count) and what the
+/// session has spent, in dollars.
+fn turn_model(app: &App) -> (String, f64) {
+    app.until("the model a turn ran on and the spend", 10.0, |a| {
         let tree = a.tree();
-        let model = tree.by_id("spend.model")?.name()?.to_owned();
-        let spent = tree.by_id("spend.session")?.name()?.to_owned();
-        Some((model, spent))
-    });
+        let model = tree.by_id("spend.model")?;
+        (model.value.as_deref() == Some("reported")).then_some(())?;
+        let spent = report::spent_usd(tree.by_id("spend.session")?.name()?)?;
+        Some((model.label.clone()?, spent))
+    })
+}
+
+/// After a successful turn: the top bar names the real model that turn ran
+/// on, not a stand-in, and the session has spent something.
+pub fn assert_real_model(app: &App) {
+    let (model, spent) = turn_model(app);
     assert!(
-        !["mock", "script"].contains(&model.as_str()) && report::spent_usd(&spent).is_some(),
-        "the Producer ran on {model:?}, {spent:?}"
+        !["mock", "script"].contains(&model.as_str()) && spent > 0.0,
+        "the Producer ran on {model:?} for ${spent}"
     );
+}
+
+/// After a successful turn on the scripted stand-in: the top bar names it,
+/// and nothing was spent.
+pub fn assert_stand_in(app: &App) {
+    assert_eq!(turn_model(app), ("script".to_string(), 0.0));
 }
