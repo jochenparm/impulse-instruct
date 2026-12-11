@@ -299,7 +299,7 @@ impl Details<'_> {
         }
         let preparing = matches!(browser.rendering, Render::Preparing(_));
         let stopping = matches!(browser.rendering, Render::Discarding(_));
-        let playing = preparing || browser.playing_until.is_some();
+        let playing = preparing || browser.preview_playing();
         let rate = self.engine.audio.info().map(|info| info.sample_rate);
         let enabled = !stopping && (playing || (rate.is_some() && self.engine.previews.is_some()));
         let label = if playing { "Stop preview" } else { "Preview" };

@@ -5,21 +5,23 @@
 //! plays, and a stop ends it.  The engine allocates and frees nothing:
 //! clips come and go boxed, through rings.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
 /// A rendered phrase, at the engine's rate.
-pub struct Clip(Vec<[f32; 2]>);
-
-enum Cue {
-    Play(Box<Clip>),
-    Stop,
+pub struct Clip {
+    frames: Vec<[f32; 2]>,
+    generation: u64,
 }
 
 /// The engine's end: the clip that plays and how far it has played.
 pub struct Player {
-    cues: Consumer<Cue>,
+    cues: Consumer<Box<Clip>>,
+    generation: Arc<AtomicU64>,
     /// Clips played out or replaced, to be freed off the audio thread.
     done: Producer<Box<Clip>>,
     playing: Option<(Box<Clip>, usize)>,
@@ -30,14 +32,10 @@ impl Player {
     /// clip each one replaces.
     pub fn take_cues(&mut self) {
         while self.done.slots() > 0 {
-            let Ok(cue) = self.cues.pop() else {
+            let Ok(clip) = self.cues.pop() else {
                 break;
             };
-            let next = match cue {
-                Cue::Play(clip) => Some((clip, 0)),
-                Cue::Stop => None,
-            };
-            if let Some((old, _)) = std::mem::replace(&mut self.playing, next) {
+            if let Some((old, _)) = self.playing.replace((clip, 0)) {
                 let _ = self.done.push(old);
             }
         }
@@ -49,14 +47,19 @@ impl Player {
         let Some((clip, at)) = &mut self.playing else {
             return;
         };
-        let part = &clip.0[*at..(*at + left.len()).min(clip.0.len())];
+        // Stop can invalidate even a full queue. Retire a cancelled clip on
+        // the usual return ring, without sounding it while that ring is full.
+        if clip.generation != self.generation.load(Ordering::Acquire) {
+            *at = clip.frames.len();
+        }
+        let part = &clip.frames[*at..(*at + left.len()).min(clip.frames.len())];
         for ((l, r), [pl, pr]) in left.iter_mut().zip(right.iter_mut()).zip(part) {
             *l += pl;
             *r += pr;
         }
         *at += part.len();
         // Played out; a full ring keeps it here until the next block.
-        if *at == clip.0.len()
+        if *at == clip.frames.len()
             && self.done.slots() > 0
             && let Some((played, _)) = self.playing.take()
         {
@@ -70,27 +73,34 @@ impl Player {
 pub struct Previews(Arc<Mutex<Sender>>);
 
 struct Sender {
-    cues: Producer<Cue>,
+    cues: Producer<Box<Clip>>,
+    generation: Arc<AtomicU64>,
     done: Consumer<Box<Clip>>,
 }
 
 impl Previews {
     /// Play `frames`, at the engine's rate, in place of any preview.
     pub fn play(&self, frames: Vec<[f32; 2]>) -> Result<(), String> {
-        self.cue(Cue::Play(Box::new(Clip(frames))))
+        let mut sender = self.reclaim_played();
+        let generation = sender.generation.load(Ordering::Relaxed);
+        sender
+            .cues
+            .push(Box::new(Clip { frames, generation }))
+            .map_err(|_| "the engine takes no previews now".to_owned())
     }
 
-    /// Stop the preview that plays, if one does.
+    /// Invalidate every queued or playing clip, even while the callback is stalled.
     pub fn stop(&self) -> Result<(), String> {
-        self.cue(Cue::Stop)
+        self.reclaim_played()
+            .generation
+            .fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
-    fn cue(&self, cue: Cue) -> Result<(), String> {
+    fn reclaim_played(&self) -> MutexGuard<'_, Sender> {
         let mut sender = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // Free here what the engine is done with.
         while sender.done.pop().is_ok() {}
-        let refused = "the engine takes no previews now";
-        sender.cues.push(cue).map_err(|_| refused.to_string())
+        sender
     }
 }
 
@@ -98,11 +108,14 @@ impl Previews {
 pub fn rings() -> (Previews, Player) {
     let (cues_in, cues) = RingBuffer::new(8);
     let (done, done_out) = RingBuffer::new(8);
+    let generation = Arc::new(AtomicU64::new(0));
     let sender = Sender {
+        generation: generation.clone(),
         cues: cues_in,
         done: done_out,
     };
     let player = Player {
+        generation,
         cues,
         done,
         playing: None,
