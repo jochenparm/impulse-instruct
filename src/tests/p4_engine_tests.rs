@@ -119,7 +119,7 @@ fn set_param(id: u32, value: f64) -> Command {
     }
 }
 
-fn wait_gain(rig: &mut Rig, gain: f64) {
+pub(super) fn wait_gain(rig: &mut Rig, gain: f64) {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         rig.run(2);

@@ -373,6 +373,8 @@ enum Ask {
     ),
     /// The revision, and whether a plugin that does not answer fails the lot.
     ProjectStates(u64, bool, Sender<Result<Vec<Seed>, String>>),
+    /// The revision: its states as last known, no plugin asked.
+    KnownStates(u64, Sender<Result<Vec<Seed>, String>>),
     /// A copy of the project at a revision, and the slots it names.
     StatesFor(
         u64,
@@ -651,6 +653,16 @@ impl Supervisor {
     /// that does not give its state gives its last one (for recovery).
     pub fn project_states_last_known(&self, rev: u64) -> Result<Vec<Seed>, String> {
         self.ask(|reply| Ask::ProjectStates(rev, false, reply))
+    }
+
+    /// The plugin states of the project at revision `rev` as the supervisor
+    /// last captured them (a save, the autosave, a counted change), without
+    /// asking a plugin: unlike [`project_states`](Self::project_states) it
+    /// captures nothing, so a change still waiting to be counted as unsaved
+    /// stays waiting.  For the journal.  Refused when the project has moved
+    /// on from `rev`.
+    pub fn last_known_states(&self, rev: u64) -> Result<Vec<Seed>, String> {
+        self.ask(|reply| Ask::KnownStates(rev, reply))
     }
 
     /// The plugin states a copy of the project starts from (a bounce's):
@@ -1917,6 +1929,10 @@ impl State {
                 let result = self.project_states(rev, strict);
                 Box::new(move || drop(reply.send(result)))
             }
+            Ask::KnownStates(rev, reply) => {
+                let result = self.known_states(rev);
+                Box::new(move || drop(reply.send(result)))
+            }
             Ask::StatesFor(rev, slots, reply) => {
                 let result = self.states_for(rev, &slots);
                 Box::new(move || drop(reply.send(result)))
@@ -1961,6 +1977,40 @@ impl State {
         self.states_of(&slots, strict)
     }
 
+    /// See [`Supervisor::last_known_states`].
+    fn known_states(&mut self, rev: u64) -> Result<Vec<Seed>, String> {
+        let view = self.conductor.view();
+        let project = &view.session.project;
+        if project.rev != rev {
+            return Err(format!(
+                "the project is at revision {} now, not {rev}",
+                project.rev
+            ));
+        }
+        // The plugins become this project's, as before any question.
+        self.sync(&view, &self.feeds());
+        let states = named(project)
+            .into_iter()
+            .filter_map(|(key, plugin)| {
+                let state = match self.slots.get(&key) {
+                    Some(slot) if slot.plugin == plugin => slot.saved.clone(),
+                    _ => self.shelved(key, plugin),
+                };
+                state.map(|state| (key, plugin.to_string(), state))
+            })
+            .collect();
+        Ok(states)
+    }
+
+    /// The last state of a removed plugin `plugin` in `key`.
+    fn shelved(&self, key: SlotKey, plugin: &str) -> Option<Vec<u8>> {
+        self.shelf
+            .iter()
+            .rev()
+            .find(|(k, p, _)| *k == key && p == plugin)
+            .map(|(_, _, state)| state.clone())
+    }
+
     /// See [`Supervisor::states_for`].
     fn states_for(&mut self, rev: u64, slots: &[(SlotKey, String)]) -> Result<Vec<Seed>, String> {
         let view = self.conductor.view();
@@ -2003,12 +2053,7 @@ impl State {
                     },
                     _ => slot.saved.clone(),
                 },
-                _ => self
-                    .shelf
-                    .iter()
-                    .rev()
-                    .find(|(k, p, _)| k == key && p == plugin)
-                    .map(|(_, _, state)| state.clone()),
+                _ => self.shelved(*key, plugin),
             };
             if let Some(state) = state {
                 states.push((*key, plugin.clone(), state));
