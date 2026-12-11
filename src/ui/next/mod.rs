@@ -210,7 +210,7 @@ impl eframe::App for Shell {
                     }
                 });
             });
-            layout::show(root, &mut self.window, &mut self.workspace);
+            layout::show(root, &mut self.window, &mut self.workspace, &view);
         }
         if let Some(projects) = projects {
             self.projects.guard_close(root.ctx(), &projects);
