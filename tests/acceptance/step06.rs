@@ -1,5 +1,6 @@
-//! Step 6: a player hired in the window plays in the jam; two sections
-//! switch, each on a bar line; dismissed, the player leaves its track.
+//! Step 6: a player hired in the new window's band rail plays in the jam;
+//! two sections switch, each on a bar line; dismissed, the player leaves
+//! its track.
 
 use serde_json::{Value, json};
 
@@ -101,36 +102,31 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
         ]
     );
 
-    // Hired in the window's form.
-    app.click(&app.find("Hire a player"));
-    let name = app.until("the hiring form's name field", 5.0, |a| {
-        let tree = a.tree();
-        let form = tree
-            .nodes
-            .iter()
-            .position(|n| n.name() == Some("Hire a player"))?;
-        tree.nodes[form..]
-            .iter()
-            .find(|n| n.role == "TextInput")
-            .cloned()
-    });
-    app.click(&name);
+    // Hired in the band rail's form.
+    app.click(&app.by_id("band.hire"));
+    app.click(&app.by_id("band.hire.name"));
     app.type_text(PLAYER);
-    app.click(&app.near("Drums", "Hire"));
-    app.click(&app.find("Hire"));
+    app.click(&app.by_id(&format!("band.hire.track.{TRACK}")));
+    app.click(&app.by_id("band.hire.submit"));
     app.until("the player to own the track", 5.0, |a| {
         (view(a)["project"]["tracks"][0]["owner"] == PLAYER).then_some(())
     });
-    // At most 30 % heat nobody touches a playing section.
-    app.click(&app.find("50%"));
-    app.key("ctrl+a");
-    app.type_text("25\n");
-    app.find("25%");
+    // At most 30 % heat nobody touches a playing section; above 0 the
+    // player composes. The slider takes no typed value: drag it down from 50.
+    app.drag(&app.by_id("band.heat"), -40.0, 0.0);
+    app.until("heat between 1 and 30 percent", 5.0, |a| {
+        let shown = a.tree().by_id("band.heat.value")?.name()?.to_owned();
+        let percent: u32 = shown.strip_suffix(" %")?.parse().ok()?;
+        (1..=30).contains(&percent).then_some(())
+    });
 
     let since = view(app)["project"]["rev"].as_u64().expect("a revision");
-    app.click(&app.find("JAM"));
+    app.click(&app.by_id("band.jam"));
     app.until("the jam", 5.0, |a| {
-        a.tree().find("JAM")?.toggled.filter(|&on| on).map(|_| ())
+        let tree = a.tree();
+        (tree.by_id("band.jam")?.toggled == Some(true)
+            && tree.by_id("band.jam.state")?.name()? == "Running")
+            .then_some(())
     });
     let switches = |a: &App| {
         log_since(a, since)
@@ -160,7 +156,7 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
     assert!(launched[0] < launched[1], "{launched:?}");
     app.shot("jam");
 
-    app.click(&app.find("Dismiss"));
+    app.click(&app.by_id(&format!("band.agent.{PLAYER}.dismiss")));
     app.until("the track to be free", 5.0, |a| {
         view(a)["project"]["tracks"][0]["owner"]
             .is_null()
@@ -169,9 +165,10 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
 }
 
 #[test]
-#[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
 fn ci_06_jam() {
     let app = App::start(Opts {
+        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -181,11 +178,18 @@ fn ci_06_jam() {
 #[test]
 #[ignore = "bills a jam of two sections: scripts/acceptance.sh --billed"]
 fn billed_06_jam() {
-    let app = App::start(billed(0.23));
+    let app = App::start(Opts {
+        ui: "next",
+        ..billed(0.23)
+    });
     // A real band chooses its own scenes and notes.
     jam(&app, 300.0, None);
     // A jam names no model in the panel; what it spent shows it was real.
-    let line = app.spend_line().unwrap_or_default();
+    let line = app
+        .by_id("spend.session")
+        .name()
+        .unwrap_or_default()
+        .to_owned();
     let spent = crate::report::spent_usd(&line).unwrap_or_default();
     assert!(spent > 0.0, "nothing was billed: {line:?}");
 }
