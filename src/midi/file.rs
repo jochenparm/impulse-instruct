@@ -541,6 +541,12 @@ impl<'a> Writer<'a> {
                     TrackEventKind::Meta(MetaMessage::Tempo(_)) if edits.tempo && tick == 0 => {
                         continue;
                     }
+                    // The project's own tempo changes replace the file's later ones.
+                    TrackEventKind::Meta(MetaMessage::Tempo(_))
+                        if tick > 0 && !project.tempo_changes.is_empty() =>
+                    {
+                        continue;
+                    }
                     TrackEventKind::Meta(MetaMessage::TimeSignature(..))
                         if edits.meter && tick == 0 =>
                     {

@@ -35,7 +35,7 @@ use super::{Engine, plan_rings};
 use crate::command::{At, Author, Command, NoteSpec, Session, Transaction, apply_tx};
 use crate::conductor::{self, Handle};
 use crate::model::{PPQ, Project, TrackId};
-use crate::sequencer::render::{FRAME_EPSILON, ticks_per_sample};
+use crate::sequencer::render::{FRAME_EPSILON, samples_between, ticks_per_sample};
 
 /// Frames each block renders.
 const BLOCK: usize = 512;
@@ -330,13 +330,18 @@ fn play(
     let guess = (to / ticks_per_sample(tempo, rate)) as usize + tail;
     loop {
         let (n0, t0) = (bounce.master.len(), bounce.engine.state.tick());
-        let bpm = bounce.engine.cur.as_deref().map_or(tempo, |c| c.tempo.bpm);
-        let tps = ticks_per_sample(bpm, rate);
         let playing = bounce.engine.state.playing;
         bounce.block()?;
-        // A frame as the sequencer places a note on it.
-        let frame_of =
-            |n: usize, t: f64, tick: f64| n + ((tick - t).max(0.0) / tps + FRAME_EPSILON) as usize;
+        // A frame as the sequencer places a note on it, at the tempo each
+        // part of the song between plays.
+        let snap = bounce.engine.cur.as_deref();
+        let frame_of = |n: usize, t: f64, tick: f64| {
+            let samples = snap.map_or_else(
+                || (tick - t).max(0.0) / ticks_per_sample(tempo, rate),
+                |snap| samples_between(snap, t, tick, rate),
+            );
+            n + (samples + FRAME_EPSILON) as usize
+        };
         if playing && start.is_none() && bounce.engine.state.tick() > from {
             start = Some(frame_of(n0, t0, from));
         }

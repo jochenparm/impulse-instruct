@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use crate::command::{Author, Command, Session, apply};
 use crate::midi::file;
 use crate::model::{ClipId, LoopRegion, Placement, Project, TrackId};
-use crate::sequencer::render::{EventKind, Events, RenderState, compile_playback, render_block};
+use crate::sequencer::render::{
+    EventKind, Events, RenderState, compile_playback, render_block, samples_between,
+};
 
 fn edit(s: Session, value: Value) -> Session {
     apply(s, &serde_json::from_value(value).unwrap(), &Author::User, 0)
@@ -368,7 +370,13 @@ fn the_song_changes_tempo_where_it_says_on_the_sample() {
             [(100, on(42)), (400, off(42)), (800, on(50)), (950, off(50))],
             "block {block}"
         );
-    }
+    } // A bounce finds its frames the same way.
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let between = |from: f64, to: f64| samples_between(&snap, from, to, 1920.0);
+    assert_eq!(between(0.0, 500.0), 800.0);
+    assert_eq!(between(0.0, 650.0), 950.0);
+    assert_eq!(between(300.0, 650.0), 550.0);
+    assert_eq!(between(650.0, 300.0), 0.0);
 }
 
 #[test]
@@ -403,6 +411,12 @@ fn tempo_changes_are_set_replaced_and_removed_by_tick() {
     let s = edit(s, json!({"cmd":"set_tempo_change","tick":960,"bpm":100.0}));
     assert_eq!(s.project.tempo_changes.len(), 1);
     assert_eq!(s.project.tempo_changes[0].bpm, 100.0);
+    // Agents see them, with the tick that removes or replaces one.
+    let summary = crate::command::digest::summarize(&s.project, &s.perf, None);
+    assert!(
+        summary.contains("Tempo changes in the song: 100 BPM from 1.2.000 (tick 960)."),
+        "{summary}"
+    );
     for refused in [
         json!({"cmd":"set_tempo_change","tick":0,"bpm":90.0}),
         json!({"cmd":"set_tempo_change","tick":10,"bpm":500.0}),
@@ -455,4 +469,40 @@ fn an_exported_timeline_carries_its_tempo_changes() {
         midly::Timing::Timecode(..) => panic!("metrical expected"),
     };
     assert_eq!(tempos, [(0, 500_000), (480 * ppq / 960, 1_000_000)]);
+}
+
+#[test]
+fn an_imported_file_exports_one_tempo_map_once_the_song_changes_tempo() {
+    // Each tempo event's tick, in quarters of 960, and its length of a quarter.
+    let tempos = |project: &Project| {
+        let bytes = file::export(project).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let ppq = match smf.header.timing {
+            midly::Timing::Metrical(ppq) => u32::from(ppq.as_int()),
+            midly::Timing::Timecode(..) => panic!("metrical expected"),
+        };
+        let mut found = Vec::new();
+        for track in &smf.tracks {
+            let mut at = 0u32;
+            for event in track {
+                at += event.delta.as_int();
+                if let TrackEventKind::Meta(MetaMessage::Tempo(us)) = event.kind {
+                    found.push((at * 960 / ppq, us.as_int()));
+                }
+            }
+        }
+        found
+    };
+    let mut project = Project::default();
+    file::import(&mut project, &STANDARD.encode(fixture())).unwrap();
+    // The file's own map: 120 BPM, then 140 BPM.
+    assert_eq!(tempos(&project).len(), 2);
+    let s = edit(
+        Session {
+            project,
+            ..Session::default()
+        },
+        json!({"cmd":"set_tempo_change","tick":480,"bpm":60.0}),
+    );
+    assert_eq!(tempos(&s.project), [(0, 500_000), (480, 1_000_000)]);
 }

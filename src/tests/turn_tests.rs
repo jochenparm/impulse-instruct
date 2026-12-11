@@ -71,7 +71,7 @@ fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: boo
         "The user asks:\nmake a beat".into(),
         limits,
         &AtomicBool::new(cancel),
-        &|| false,
+        &|| None,
     )
 }
 
@@ -401,8 +401,9 @@ fn nothing_a_model_sends_can_break_a_tool() {
 }
 
 #[test]
-fn a_turn_near_its_bar_line_keeps_what_it_staged_and_ignores_a_late_reply() {
+fn a_turn_keeps_its_work_before_the_bar_line_and_drops_it_once_the_line_has_passed() {
     use std::cell::Cell;
+    use std::time::Duration;
     let plugins = plugins();
     let world = World {
         device_dir: std::path::Path::new("unused-device-profiles"),
@@ -414,12 +415,14 @@ fn a_turn_near_its_bar_line_keeps_what_it_staged_and_ignores_a_late_reply() {
         sounds: &[],
         projects: None,
     };
-    let run = |backend: &mut MockBackend, on_time: u32| {
-        // Asked before each round and when each reply arrives.
+    // `left` is asked before each round and when each reply arrives; the
+    // fourth time is when the second reply has come back.
+    let run = |backend: &mut MockBackend, times: [Duration; 4]| {
         let asked = Cell::new(0);
-        let late = || {
+        let left = || {
+            let t = times[asked.get().min(3)];
             asked.set(asked.get() + 1);
-            asked.get() > on_time
+            Some(t)
         };
         run_turn(
             backend,
@@ -430,7 +433,7 @@ fn a_turn_near_its_bar_line_keeps_what_it_staged_and_ignores_a_late_reply() {
             "The user asks:\nmake a beat".into(),
             Limits::PRODUCER,
             &AtomicBool::new(false),
-            &late,
+            &left,
         )
     };
     let script = || {
@@ -446,26 +449,33 @@ fn a_turn_near_its_bar_line_keeps_what_it_staged_and_ignores_a_late_reply() {
             Ok(says("A kick on the one.")),
         ])
     };
-    // The second reply arrives after the deadline: only the first round's track stands.
+    let minute = Duration::from_secs(60);
+    // The second reply comes just before the line: the first round's track lands, not its clip.
     let mut backend = script();
-    let turn = run(&mut backend, 3);
+    let turn = run(
+        &mut backend,
+        [minute, minute, minute, Duration::from_millis(100)],
+    );
     assert_eq!(turn.end, TurnEnd::Late);
     assert_eq!((turn.rounds, backend.seen.len()), (2, 2));
     assert_eq!(turn.created, [Created::Track(TrackId(0))]);
-    assert_eq!(turn.cmds.len(), 1);
-    // Already too late: no model call at all.
+    // It comes after the line: what the turn staged would land in the next section.
     let mut backend = script();
-    let turn = run(&mut backend, 0);
+    let turn = run(&mut backend, [minute, minute, minute, Duration::ZERO]);
+    assert_eq!(turn.end, TurnEnd::Missed);
+    assert!(turn.cmds.is_empty() && turn.created.is_empty());
+    // Too little time for a round: no model call at all.
+    let mut backend = script();
+    let turn = run(&mut backend, [Duration::from_secs(3); 4]);
     assert_eq!(
         (turn.end, turn.rounds, backend.seen.len()),
         (TurnEnd::Late, 0, 0)
     );
-    assert!(turn.cmds.is_empty());
 }
 
 #[test]
-fn the_deadline_is_a_quarter_second_before_the_bar_line_and_only_while_playing() {
-    use crate::agent::turn::near_bar;
+fn the_time_left_runs_out_at_the_bar_line_and_only_while_playing() {
+    use crate::agent::turn::until_bar;
     use crate::conductor::Anchor;
     use std::time::{Duration, Instant};
     let at = Instant::now();
@@ -476,14 +486,20 @@ fn the_deadline_is_a_quarter_second_before_the_bar_line_and_only_while_playing()
         rate: 1920.0,
     };
     let after = |ms| at + Duration::from_millis(ms);
-    assert!(!near_bar(Some(playing), after(1700), 1, 3840));
-    assert!(near_bar(Some(playing), after(1760), 1, 3840));
-    assert!(near_bar(Some(playing), after(2500), 1, 3840));
-    assert!(!near_bar(Some(playing), after(1760), 2, 3840));
+    let ms = |left: Option<Duration>| left.map(|d| d.as_millis());
+    assert_eq!(
+        ms(until_bar(Some(playing), after(1700), 1, 3840)),
+        Some(300)
+    );
+    assert_eq!(ms(until_bar(Some(playing), after(2500), 1, 3840)), Some(0));
+    assert_eq!(
+        ms(until_bar(Some(playing), after(1700), 2, 3840)),
+        Some(2300)
+    );
     let stopped = Anchor {
         rate: 0.0,
         ..playing
     };
-    assert!(!near_bar(Some(stopped), after(5000), 1, 3840));
-    assert!(!near_bar(None, after(5000), 1, 3840));
+    assert_eq!(until_bar(Some(stopped), after(500), 1, 3840), None);
+    assert_eq!(until_bar(None, after(500), 1, 3840), None);
 }

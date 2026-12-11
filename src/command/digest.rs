@@ -449,6 +449,17 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
         if perf.playing { "playing" } else { "stopped" },
         project.rev
     );
+    if !project.tempo_changes.is_empty() {
+        let changes: Vec<String> = project
+            .tempo_changes
+            .iter()
+            .map(|c| {
+                let at = position(u64::from(c.tick), bar);
+                format!("{} BPM from {at} (tick {})", c.bpm, c.tick)
+            })
+            .collect();
+        out += &format!("Tempo changes in the song: {}.\n", changes.join(", "));
+    }
     if !project.brief.is_empty() {
         out += &format!("Brief: {}\n", project.brief);
     }

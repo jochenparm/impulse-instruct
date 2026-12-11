@@ -288,17 +288,23 @@ impl Due {
             .saturating_sub(self.before)
     }
 
-    /// Whether that bar line is, at `at`, too near for another round.
-    fn near(&self, conductor: &conductor::Handle, at: Instant) -> bool {
+    /// How long until that bar line; none while the transport is stopped.
+    fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
         let bar_ticks = conductor.view().session.project.tempo.bar_ticks();
-        turn::near_bar(conductor.shared().clock.anchor(), at, self.bar(), bar_ticks)
+        turn::until_bar(
+            conductor.shared().clock.anchor(),
+            Instant::now(),
+            self.bar(),
+            bar_ticks,
+        )
+    }
+
+    /// Too near for a turn to start: it could not finish a round in time.
+    fn too_near(&self, conductor: &conductor::Handle) -> bool {
+        self.left(conductor)
+            .is_some_and(|t| t < turn::MARGIN + turn::LEAD)
     }
 }
-
-/// A jam turn is not started with less time than this before its bar line:
-/// a round takes seconds, and a reply after the deadline is paid for and
-/// thrown away.
-const TURN_LEAD: Duration = Duration::from_secs(5);
 
 /// What a turn came to.
 #[derive(Debug, Default)]
@@ -365,7 +371,14 @@ pub fn take_turn(
                 "that was made in this turn and does not sound yet; listen on your next turn"
                     .into(),
             ),
-            (true, true) => (outside.ears)(at, seconds),
+            (true, true) => {
+                // At the tempo heard now: a song's own change or an outside clock.
+                let bar_ticks = f64::from(project.tempo.bar_ticks());
+                let rate = (conductor.shared().clock.anchor().map(|a| a.rate))
+                    .filter(|&rate| rate > 0.0)
+                    .unwrap_or(project.tempo.bpm * f64::from(crate::model::PPQ) / 60.0);
+                (outside.ears)(at, seconds).map(|heard| (heard, (bar_ticks / rate) as f32))
+            }
         }
     };
     let device_dir = outside.home.join("devices");
@@ -411,13 +424,9 @@ pub fn take_turn(
             _ => {}
         }
     }
-    let late = || {
-        job.due
-            .as_ref()
-            .is_some_and(|due| due.near(conductor, Instant::now()))
-    };
+    let left = || job.due.as_ref().and_then(|due| due.left(conductor));
     let turn = run_turn(
-        backend, system, &tools, &world, stage, opening, job.limits, cancel, &late,
+        backend, system, &tools, &world, stage, opening, job.limits, cancel, &left,
     );
 
     let said = match job.scope {
@@ -446,6 +455,9 @@ pub fn take_turn(
         ))),
         TurnEnd::Late => lines.push(note(
             "Stopped in time for the bar line; what was done until then is applied.",
+        )),
+        TurnEnd::Missed => lines.push(note(
+            "The bar line passed while the model answered; nothing was changed.",
         )),
         TurnEnd::CutOff => lines.push(note("The answer was cut off; nothing was changed.")),
         TurnEnd::Declined => lines.push(note("The model declined; nothing was changed.")),
@@ -1270,7 +1282,7 @@ impl Leader {
                     before: 0,
                 };
                 // Too late for this section: an extension or the next plan asks again.
-                if due.near(&conductor, Instant::now() + TURN_LEAD) {
+                if due.too_near(&conductor) {
                     return;
                 }
                 let style = session
@@ -1311,7 +1323,7 @@ impl Leader {
                     switch: jam.due.clone(),
                     before: schedule::TOUCH_CLEARANCE,
                 };
-                if due.near(&conductor, Instant::now() + TURN_LEAD) {
+                if due.too_near(&conductor) {
                     return;
                 }
                 let style = session

@@ -128,6 +128,21 @@ pub fn bpm_at(snap: &PlaybackSnapshot, tick: f64) -> f64 {
     }
 }
 
+/// How many samples at `sample_rate` the song of `snap` takes from tick
+/// `from` to tick `to`, each part at the tempo it plays (none backwards).
+pub fn samples_between(snap: &PlaybackSnapshot, from: f64, to: f64, sample_rate: f64) -> f64 {
+    let mut at = from;
+    let mut samples = 0.0;
+    while at < to {
+        let end = next_tempo_change(snap, at)
+            .filter(|&next| next > at)
+            .map_or(to, |next| next.min(to));
+        samples += (end - at) / ticks_per_sample(bpm_at(snap, at), sample_rate);
+        at = end;
+    }
+    samples
+}
+
 /// The first song tick after `tick` at which the tempo of `snap` may change:
 /// one of its song's tempo changes, or the end of a looped song's pass.
 fn next_tempo_change(snap: &PlaybackSnapshot, tick: f64) -> Option<f64> {

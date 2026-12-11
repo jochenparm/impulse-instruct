@@ -273,7 +273,8 @@ fn listen(
 ) -> (bool, String) {
     let ears = |at, seconds| {
         asked.borrow_mut().push((at, seconds));
-        Ok(heard(seconds, |t| both(sine(110.0, 0.25, t))))
+        // A bar of 4/4 at 120 BPM.
+        Ok((heard(seconds, |t| both(sine(110.0, 0.25, t))), 2.0))
     };
     let world = World {
         device_dir: std::path::Path::new("unused-device-profiles"),

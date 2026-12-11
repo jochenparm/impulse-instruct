@@ -111,6 +111,11 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         f64::from(rng.next(5)) / 2.0 - 1.0,
     );
     let (on, channel) = (rng.next(2) == 0, rng.next(17));
+    // Up to three names, a pitch now and then twice; none removes the map.
+    let drums: Vec<Value> = (0..rng.next(4))
+        .map(|_| json!({ "pitch": 35 + rng.next(4), "name": "Hit" }))
+        .collect();
+    let (change_at, bpm) = (1 + rng.next(8) * 960, 60 + rng.next(8) * 20);
     match rng.next(67) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
@@ -156,6 +161,9 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         42 => json!({ "cmd": "set_meter", "num": 1 + rng.next(7), "den": den }),
         43 => json!({ "cmd": locking, "target": rng.of(&lock) }),
         44 => json!({ "cmd": "set_owner", "track": track, "owner": maybe(rng, json!("Player")) }),
+        45 => json!({ "cmd": "set_drum_map", "track": track, "drums": drums }),
+        46 => json!({ "cmd": "set_tempo_change", "tick": change_at,
+                      "bpm": maybe(rng, json!(bpm)) }),
         47 => rng
             .of(&[
                 json!({ "cmd": "rename_track", "track": track, "name": "R" }),
