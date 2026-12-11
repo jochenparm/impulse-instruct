@@ -183,14 +183,3 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: jq -e 'length > 0 and all(.[]; . == "success")' <<< "$RESULTS"
-
-  # Keep the existing protection meaningful until the repository requires CI.
-  legacy:
-    name: Unit tests
-    if: always()
-    needs: ci
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          CI_RESULT: ${{ needs.ci.result }}
-        run: test "$CI_RESULT" = success
