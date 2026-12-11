@@ -363,7 +363,9 @@ fn conducted() -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
     conducted_with(Box::new(|_| true))
 }
 
-fn conducted_with(known: conductor::Known) -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
+pub(crate) fn conducted_with(
+    known: conductor::Known,
+) -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
     let (handle, _ports, _) = conductor::spawn(Session::default(), known);
     let tx = Transaction {
         author: Author::User,
@@ -409,7 +411,7 @@ fn conducted_with(known: conductor::Known) -> (Handle, InsertId, Arc<Parameters>
     (handle, insert, synth, fx)
 }
 
-fn send(handle: &Handle, cmds: Vec<Command>) -> Result<conductor::Done, Refusal> {
+pub(crate) fn send(handle: &Handle, cmds: Vec<Command>) -> Result<conductor::Done, Refusal> {
     let tx = Transaction {
         author: Author::User,
         label: "test".into(),

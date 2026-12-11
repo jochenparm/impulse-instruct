@@ -40,7 +40,7 @@ mod p17;
 #[path = "p18_engine_tests.rs"]
 mod p18;
 #[path = "p19_engine_tests.rs"]
-mod p19;
+pub(crate) mod p19;
 #[path = "p20_engine_tests.rs"]
 mod p20;
 #[path = "p21_engine_tests.rs"]
