@@ -61,18 +61,30 @@ fn ci_next_ask_command() {
     app.type_text("add tr");
     let rows = app.until("suggestions under the line", 5.0, |app| {
         let tree = app.tree();
-        let command = tree.by_id("ask.suggest.add_track")?.bounds?;
+        let command = tree.by_id("ask.suggest.add_track")?.clone();
         let ask = tree.by_id("ask.suggest.producer")?.bounds?;
         Some((command, ask))
     });
-    assert!(rows.0[1] < rows.1[1], "Ask the Producer is the last row");
-    app.type_text("ack name=Bass\n");
-    app.until("the typed command adds a track", 5.0, |app| {
+    assert!(
+        rows.0.bounds.unwrap()[1] < rows.1[1],
+        "Ask the Producer is the last row"
+    );
+    // A chosen suggestion leaves the caret after it, ready for its arguments.
+    app.click(&rows.0);
+    app.until("the chosen command in the focused line", 5.0, |app| {
+        let tree = app.tree();
+        let focused = tree.focused.and_then(|i| tree.nodes.get(i))?;
+        (focused.id.as_deref() == Some("ask.input")
+            && focused.value.as_deref() == Some("/add_track "))
+        .then_some(())
+    });
+    app.type_text("name=Bass\n");
+    app.until("the completed command adds a track", 5.0, |app| {
         track_named(app, "Bass").then_some(())
     });
     assert_eq!(
         project(&app)["undo"].as_str(),
-        Some("add track name=Bass"),
+        Some("add_track name=Bass"),
         "the typed text labels the step"
     );
     app.shot("top-bar");

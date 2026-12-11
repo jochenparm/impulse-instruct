@@ -363,3 +363,29 @@ fn live_producer_turn_builds_a_beat() {
     assert!(view.session.perf.playing, "it was asked to start it");
     assert!(spent < 0.05, "one turn cost ${spent:.4}");
 }
+
+#[test]
+fn an_asked_turn_answers_with_its_own_lines_whatever_is_asked_next() {
+    let agents = crate::agent::spawn_with(
+        conductor(),
+        crate::engine::registry::Registry::default(),
+        crate::agent::scripted_models(vec![says("First."), says("Second.")], vec![]),
+        Outside::new(None, "/nonexistent".into()).without_provider(),
+    );
+    let answer = agents.ask("one");
+    agents.prompt("two");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !agents.status(|s| s.lines.iter().any(|l| l.text == "Second.")) {
+        assert!(std::time::Instant::now() < deadline, "the second turn");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (landed, lines) = answer.recv_timeout(WAIT).unwrap();
+    assert!(landed);
+    let said: Vec<_> = lines
+        .iter()
+        .filter(|l| l.who == Who::Producer)
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(said, ["First."]);
+    assert!(answer.try_recv().is_err(), "one answer per request");
+}

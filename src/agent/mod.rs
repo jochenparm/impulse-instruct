@@ -164,8 +164,12 @@ impl Status {
     }
 }
 
+/// How a prompt turn ended: whether it landed (or ended well with nothing
+/// to change), and what it said.
+pub type Answer = (bool, Vec<Line>);
+
 enum Input {
-    Prompt(String),
+    Prompt(String, Option<Sender<Answer>>),
     Jam(bool),
     Heat(f32),
     Voice(Option<String>),
@@ -184,8 +188,22 @@ impl Handle {
     /// Ask the Producer for something.  Prompts are served one at a time.
     pub fn prompt(&self, text: &str) {
         if !text.trim().is_empty() {
-            let _ = self.inputs.send(Input::Prompt(text.trim().to_string()));
+            let _ = self
+                .inputs
+                .send(Input::Prompt(text.trim().to_string(), None));
         }
+    }
+
+    /// Ask the Producer and hear how that turn ended, whatever else is asked
+    /// meanwhile. Nothing arrives if the request is dropped unanswered.
+    pub fn ask(&self, text: &str) -> Receiver<Answer> {
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        if !text.trim().is_empty() {
+            let _ = self
+                .inputs
+                .send(Input::Prompt(text.trim().to_string(), Some(reply)));
+        }
+        answer
     }
 
     /// Stop the Producer's running prompt turn after its current round;
@@ -823,7 +841,7 @@ type SoundJob = Box<dyn FnOnce() -> Line + Send>;
 
 /// A turn that finished on its own thread.
 enum Finished {
-    Prompt(Outcome, Memory),
+    Prompt(Outcome, Memory, Option<Sender<Answer>>),
     Plan(Outcome),
     Compose(String, Outcome),
     Touch(String, Outcome),
@@ -933,7 +951,7 @@ struct Leader {
     done: Sender<Finished>,
     /// The Producer's memory; away while its prompt turn runs.
     memory: Option<Memory>,
-    prompts: VecDeque<String>,
+    prompts: VecDeque<(String, Option<Sender<Answer>>)>,
     /// A track appears while a sound job runs; later jobs on that track wait their turn.
     sound_jobs: BTreeMap<TrackId, VecDeque<SoundJob>>,
     heat: f32,
@@ -951,7 +969,7 @@ impl Leader {
         loop {
             select! {
                 recv(inbox) -> input => match input {
-                    Ok(Input::Prompt(prompt)) => self.prompts.push_back(prompt),
+                    Ok(Input::Prompt(prompt, reply)) => self.prompts.push_back((prompt, reply)),
                     Ok(Input::Jam(on)) => self.set_jam(on),
                     Ok(Input::Heat(heat)) => self.heat = heat,
                     Ok(Input::Voice(voice)) => self.voice = voice,
@@ -986,7 +1004,7 @@ impl Leader {
         // stays.
         let before = self.prompts.len();
         self.prompts
-            .retain(|prompt| !prompt.ends_with(voice::SPOKEN));
+            .retain(|(prompt, _)| !prompt.ends_with(voice::SPOKEN));
         if self.prompts.len() < before {
             self.say(vec![note(
                 "What you said was for the project before; say it again.",
@@ -1209,7 +1227,8 @@ impl Leader {
         if self.prompts.is_empty() || self.producer_busy() || self.turns >= MAX_TURNS {
             return;
         }
-        let (Some(prompt), Some(mut memory)) = (self.prompts.pop_front(), self.memory.take())
+        let (Some((prompt, reply)), Some(mut memory)) =
+            (self.prompts.pop_front(), self.memory.take())
         else {
             return;
         };
@@ -1241,7 +1260,7 @@ impl Leader {
                 &*cancel,
             );
             let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &listening);
-            Finished::Prompt(outcome, memory)
+            Finished::Prompt(outcome, memory, reply)
         });
     }
 
@@ -1654,7 +1673,7 @@ impl Leader {
 
     fn finish(&mut self, turn: Finished) {
         match turn {
-            Finished::Prompt(outcome, memory) => {
+            Finished::Prompt(outcome, memory, reply) => {
                 // A conversation about the project before is not kept.
                 self.memory = Some(match outcome.epoch == self.epoch {
                     true => memory,
@@ -1662,6 +1681,9 @@ impl Leader {
                 });
                 self.band_changes(&outcome.effects, outcome.epoch);
                 self.update(|s| s.busy = false);
+                if let Some(reply) = reply {
+                    let _ = reply.send((outcome.applied, outcome.lines.clone()));
+                }
                 self.say(outcome.lines);
             }
             Finished::Plan(outcome) if outcome.epoch != self.epoch => self.say(outcome.lines),
@@ -1725,7 +1747,7 @@ impl Leader {
                         "What you said was for the project before; say it again.",
                     )]),
                     Ok(words) if words.is_empty() => self.say(vec![note("Heard no words.")]),
-                    Ok(words) => self.prompts.push_back(words + voice::SPOKEN),
+                    Ok(words) => self.prompts.push_back((words + voice::SPOKEN, None)),
                     Err(why) => self.say(vec![note(format!("Could not hear you: {why}."))]),
                 }
             }

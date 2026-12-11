@@ -1,10 +1,12 @@
 //! The ask-or-do line in the frame: a window action, a project command or a
 //! request to the Producer, typed or spoken.
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, TryRecvError};
+use egui::text::{CCursor, CCursorRange};
+use egui::widgets::text_edit::TextEditState;
 use egui::{Key, Modifiers, Popup, Rect, Ui};
 use serde_json::{Map, Value};
 
-use crate::agent::Who;
+use crate::agent::{Answer, Who};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::Done;
@@ -107,13 +109,15 @@ fn arguments(name: &str, rest: &str) -> Result<Map<String, Value>, String> {
         let (key, raw) = token
             .split_once('=')
             .ok_or_else(|| format!("{name} expects key=value, not {token}"))?;
-        let text = match &fields[key]["type"] {
-            Value::String(t) => t == "string",
-            Value::Array(types) => types.iter().any(|t| t == "string"),
+        let takes = |kind: &str| match &fields[key]["type"] {
+            Value::String(t) => t == kind,
+            Value::Array(types) => types.iter().any(|t| t == kind),
             _ => false,
         };
+        // Unquoted null clears a field that may be empty; "null" in quotes is text.
         let value = match serde_json::from_str::<Value>(raw) {
-            Ok(value) if value.is_string() || !text => value,
+            Ok(Value::Null) if takes("null") => Value::Null,
+            Ok(value) if value.is_string() || !takes("string") => value,
             _ => Value::String(raw.to_string()),
         };
         args.insert(key.to_string(), value);
@@ -184,14 +188,30 @@ pub(super) fn suggestions(text: &str) -> Vec<&'static str> {
     first
 }
 
+/// How a request's turn ended: the Producer's reply when it landed, else
+/// what stopped it (a refusal, a cancel).
+fn outcome((landed, lines): &Answer) -> String {
+    let last = |who: Who| lines.iter().rev().find(|l| l.who == who);
+    let (first, then) = if *landed {
+        (Who::Producer, Who::Note)
+    } else {
+        (Who::Note, Who::Producer)
+    };
+    last(first)
+        .or_else(|| last(then))
+        .map_or_else(|| "The Producer said nothing".into(), |l| l.text.clone())
+}
+
 #[derive(Default)]
 pub(super) struct Line {
     text: String,
     talk: Talk,
     error: String,
     sent: Option<Receiver<Result<Done, Refusal>>>,
-    /// The Producer's lines before the last request from this line.
-    asked: Option<usize>,
+    /// The last request from this line, until its turn ends.
+    asked: Option<Receiver<Answer>>,
+    /// How that turn ended.
+    answer: Option<String>,
     /// Where the suggestions were last frame, so a click on one keeps them open.
     popup: Option<Rect>,
 }
@@ -260,6 +280,10 @@ impl Line {
         match chosen {
             Some(Some(name)) => {
                 self.text = format!("/{name} ");
+                let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                let end = CCursor::new(self.text.chars().count());
+                state.cursor.set_char_range(Some(CCursorRange::one(end)));
+                state.store(ui.ctx(), id);
                 ui.memory_mut(|m| m.request_focus(id));
             }
             Some(None) => {
@@ -276,22 +300,25 @@ impl Line {
         if !self.error.is_empty() {
             let why = ui.colored_label(tokens::METER_CLIP, &self.error);
             probe::identify(&why, "ask.error");
-        } else if let Some(from) = self.asked {
-            let (busy, reply) = space.agent.status(|s| {
-                // Its own words, else what happened to the turn.
-                let new = s.lines.get(from..).unwrap_or_default();
-                let reply = [Who::Producer, Who::Note]
-                    .into_iter()
-                    .find_map(|who| new.iter().rev().find(|l| l.who == who));
-                (s.busy, reply.map(|l| l.text.clone()))
-            });
-            let line = match (busy, reply) {
-                (true, _) => "The Producer is working".to_string(),
-                (false, Some(reply)) => reply,
-                (false, None) => String::new(),
+        } else {
+            if let Some(asked) = &self.asked {
+                match asked.try_recv() {
+                    Ok(answer) => self.answer = Some(outcome(&answer)),
+                    Err(TryRecvError::Disconnected) => {
+                        self.answer = Some("The request was not answered".into());
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+                if self.answer.is_some() {
+                    self.asked = None;
+                }
+            }
+            let line = match (&self.asked, &self.answer) {
+                (Some(_), _) => Some("The Producer is working"),
+                (None, answer) => answer.as_deref(),
             };
-            if !line.is_empty() {
-                let shown = ui.colored_label(tokens::AGENT_TEXT, &line);
+            if let Some(line) = line {
+                let shown = ui.colored_label(tokens::AGENT_TEXT, line);
                 probe::identify(&shown, "ask.status");
             }
         }
@@ -316,8 +343,8 @@ impl Line {
                 None
             }
             Ok(Ask::Producer(text)) => {
-                self.asked = Some(space.agent.status(|s| s.lines.len()));
-                space.agent.prompt(&text);
+                self.asked = Some(space.agent.ask(&text));
+                self.answer = None;
                 None
             }
         };
@@ -405,6 +432,56 @@ mod tests {
             parse("record", clip),
             Ok(Ask::Command(Command::Record { track: None }))
         );
+    }
+
+    #[test]
+    fn unquoted_null_clears_a_field_that_may_be_empty() {
+        let owner = |owner: Option<&str>| {
+            Ok(Ask::Command(Command::SetOwner {
+                track: TrackId(0),
+                owner: owner.map(str::to_string),
+            }))
+        };
+        assert_eq!(ask("/set_owner track=0 owner=null"), owner(None));
+        assert_eq!(
+            ask("/set_owner track=0 owner=\"null\""),
+            owner(Some("null"))
+        );
+        assert_eq!(ask("/set_owner track=0 owner=Keys"), owner(Some("Keys")));
+        // A name that cannot be empty keeps null as its text.
+        assert_eq!(
+            ask("/add_track name=null"),
+            Ok(Ask::Command(Command::AddTrack {
+                name: "null".into(),
+                role: None
+            }))
+        );
+    }
+
+    #[test]
+    fn a_request_shows_how_its_own_turn_ended() {
+        let line = |who, text: &str| crate::agent::Line {
+            who,
+            text: text.into(),
+        };
+        let reply = line(Who::Producer, "Darker it is.");
+        let applied = line(Who::Note, "Applied as one step (1 change).");
+        assert_eq!(
+            outcome(&(true, vec![reply.clone(), applied.clone()])),
+            "Darker it is."
+        );
+        assert_eq!(
+            outcome(&(true, vec![applied])),
+            "Applied as one step (1 change)."
+        );
+        // A refusal or cancel is not hidden behind what the Producer said first.
+        let refused = line(Who::Note, "Not applied: track 3 is locked.");
+        assert_eq!(
+            outcome(&(false, vec![reply.clone(), refused])),
+            "Not applied: track 3 is locked."
+        );
+        assert_eq!(outcome(&(false, vec![reply])), "Darker it is.");
+        assert_eq!(outcome(&(true, vec![])), "The Producer said nothing");
     }
 
     #[test]
