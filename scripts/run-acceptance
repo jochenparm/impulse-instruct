@@ -38,6 +38,23 @@ def contact_sheet(run):
     print(f"Contact sheet: {sheet}")
 
 
+def alsa_cases(binary, cases):
+    # With no --ignored, libtest prints the #[ignore] reason for these exact
+    # (already discovered as ignored) names without starting their scenarios.
+    output = subprocess.check_output(
+        [binary, "--format", "pretty", "--color", "never", "--exact", *cases], text=True,
+    )
+    reasons = {}
+    for line in output.splitlines():
+        if line.startswith("test "):
+            name, marker, reason = line[5:].partition(" ... ignored")
+            if marker:
+                reasons[name] = reason
+    if set(reasons) != set(cases):
+        raise RuntimeError("libtest did not report the ignore status of every case in this shard")
+    return [name for name in cases if "ALSA sequencer" in reasons[name]]
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="Cargo acceptance test executable")
@@ -45,6 +62,8 @@ async def main():
     parser.add_argument("--jobs", type=int, default=2, help="maximum concurrent scenarios (default: 2; 1 for serial)")
     parser.add_argument("--shard", type=shard, default=(1, 1), metavar="I/M", help="take every Mth test, starting at I (1-based)")
     parser.add_argument("--contact-sheet", action="store_true", help="make a montage of the screenshots")
+    parser.add_argument("--report-missing-alsa", action="store_true",
+                        help="report hosted ci_ cases requiring the absent ALSA sequencer")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -64,6 +83,21 @@ async def main():
     cases = eligible[index - 1::count]
     if not cases:
         parser.error("no scenarios in the selected tiers and shard")
+
+    omitted = []
+    if args.report_missing_alsa:
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if tiers != ["ci"] or not summary or Path("/dev/snd/seq").exists():
+            parser.error("--report-missing-alsa requires hosted CI without /dev/snd/seq")
+        omitted = alsa_cases(binary, cases)
+        if omitted:
+            notice = "This runner has no ALSA sequencer. The following scenarios require it.\n\n" + "\n".join(
+                f"- `{name}`" for name in omitted
+            )
+            print(notice, flush=True)
+            with open(summary, "a") as stream:
+                print(notice, file=stream)
+            cases = [name for name in cases if name not in omitted]
 
     root = binary.parents[2] / "acceptance"
     root.mkdir(exist_ok=True)
@@ -120,6 +154,8 @@ async def main():
     rows = {line.split("|")[1].strip(): line for line in lines[2:]}
     with report.open("w") as stream:
         print(*lines[:2], sep="\n", file=stream)
+        for name in omitted:
+            print(f"| {artifacts[name]} | ci | no ALSA sequencer | — | — |", file=stream)
         for name, code, elapsed in results:
             leaf = artifacts[name]
             row = rows.get(leaf)
