@@ -125,28 +125,39 @@ pub fn parallel_chains(wanted: bool, audio: Option<u16>) -> (Chains, Option<File
     if !wanted {
         return (Chains::default(), None);
     }
-    let refused = |why: String| {
-        log::warn!("audio: parallel chains are off: {why}");
-        let chains = Chains {
-            cores: Vec::new(),
-            refused: Some(why),
-        };
-        (chains, None)
+    let (awake, file) = match keep_cores_awake() {
+        Ok(file) => (Ok(()), Some(file)),
+        Err(why) => (Err(why), None),
     };
-    let awake = match keep_cores_awake() {
-        Ok(awake) => awake,
-        Err(why) => return refused(why),
-    };
-    let cores = chain_cores(audio);
-    if cores.len() < 2 {
-        return refused("this machine offers one core for them".into());
+    let chains = chains_for(wanted, awake, chain_cores(audio));
+    match &chains.refused {
+        Some(why) => log::warn!("audio: parallel chains are off: {why}"),
+        None => log::info!(
+            "audio: plugin chains run on cores {:?}, kept awake",
+            chains.cores
+        ),
     }
-    log::info!("audio: plugin chains run on cores {cores:?}, kept awake");
-    let chains = Chains {
-        cores,
-        refused: None,
+    // Back on one core, nothing needs to stay awake.
+    let file = file.filter(|_| chains.refused.is_none());
+    (chains, file)
+}
+
+/// The decision of [`parallel_chains`]: whether the cores could be kept
+/// awake (or why not), and the cores this machine offers the chains.
+pub fn chains_for(wanted: bool, awake: Result<(), String>, cores: Vec<u16>) -> Chains {
+    let refused = |why: String| Chains {
+        cores: Vec::new(),
+        refused: Some(why),
     };
-    (chains, Some(awake))
+    match awake {
+        _ if !wanted => Chains::default(),
+        Err(why) => refused(why),
+        Ok(()) if cores.len() < 2 => refused("this machine offers one core for them".into()),
+        Ok(()) => Chains {
+            cores,
+            refused: None,
+        },
+    }
 }
 
 /// Where the plugin chains run, for the API and the window.

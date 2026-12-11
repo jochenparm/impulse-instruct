@@ -69,7 +69,8 @@ impl Mixer {
                 }
                 if let Some(stats) = &engine.stats {
                     ui.separator();
-                    meters::engine_line(ui, stats.line(), &supervisor.status());
+                    let chains = engine.audio.as_ref().map(|a| &a.chains);
+                    meters::engine_line(ui, stats.line(), &supervisor.status(), chains);
                 }
             }
         });

@@ -103,3 +103,28 @@ fn a_new_strip_goes_to_the_core_fewest_strips_use() {
         Some(4)
     );
 }
+
+#[test]
+fn parallel_chains_fall_back_to_one_core_and_say_why() {
+    use crate::engine::device::{Chains, chains_for};
+    let off = |why: &str| Chains {
+        cores: Vec::new(),
+        refused: Some(why.into()),
+    };
+    assert_eq!(chains_for(false, Ok(()), vec![2, 3]), Chains::default());
+    assert_eq!(
+        chains_for(true, Err("no write access".into()), vec![2, 3]),
+        off("no write access")
+    );
+    assert_eq!(
+        chains_for(true, Ok(()), vec![2]),
+        off("this machine offers one core for them")
+    );
+    assert_eq!(
+        chains_for(true, Ok(()), vec![2, 3]),
+        Chains {
+            cores: vec![2, 3],
+            refused: None
+        }
+    );
+}
