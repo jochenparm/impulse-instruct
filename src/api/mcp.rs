@@ -24,6 +24,11 @@ use super::projects::{blocking, listing, scoped};
 
 struct Server(Handle, Option<Projects>);
 
+/// A tool's schema that takes one name.
+fn named(what: &str) -> Value {
+    json!({"type":"object","properties":{"name":{"type":"string","description":what}},"required":["name"],"additionalProperties":false})
+}
+
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut tools: Vec<_> = COMMAND_TOOLS
         .iter()
@@ -43,23 +48,33 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         (
             "list_projects",
-            "List the saved projects and which one is open, with whether it has unsaved changes.",
+            "List the projects by name and which one is open, with whether it keeps history and its checkpoints. Every project is always saved.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
-        ),
-        (
-            "save_project",
-            "Save the open project, or under a name. Never replaces another project. Save before opening or starting another project.",
-            json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}),
         ),
         (
             "open_project",
-            "Open a saved project by name. Refused while the open project has unsaved changes: save it first.",
-            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}),
+            "Open a project by name in place of the open one, which stays saved.",
+            named("The project's name, from list_projects."),
         ),
         (
             "new_project",
-            "Start an empty project. Refused while the open project has unsaved changes: save it first.",
+            "Start an empty project under a new name in place of the open one, which stays saved.",
             json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "checkpoint_project",
+            "Name the open project's current state as a checkpoint. Refused with the reason when the project keeps no history.",
+            named("The checkpoint's name."),
+        ),
+        (
+            "duplicate_project",
+            "Copy the open project, with its history, under a new name and open the copy.",
+            named("A name no project has."),
+        ),
+        (
+            "rename_project",
+            "Give the open project a new name.",
+            named("A name no project has."),
         ),
         (
             "get_log",
@@ -95,13 +110,7 @@ struct Batch {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SaveName {
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OpenName {
+struct Named {
     name: String,
 }
 
@@ -132,33 +141,28 @@ impl Server {
                 }
                 return blocking(self.1.clone(), |p| listing(&p)).await;
             }
-            "save_project" => {
-                let body: SaveName =
-                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return blocking(scoped(&self.1, &self.0), move |p| {
-                    let name = match body.name {
-                        Some(name) => p.save_as(&name, false)?,
-                        None => p.save()?,
-                    };
-                    Ok(json!({ "name": name }))
-                })
-                .await;
-            }
-            "open_project" => {
-                let body: OpenName =
-                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return blocking(scoped(&self.1, &self.0), move |p| {
-                    let rev = p.open(&body.name, false, Author::Mcp)?;
-                    Ok(json!({ "name": body.name, "rev": rev }))
-                })
-                .await;
-            }
             "new_project" => {
                 if !args.is_empty() {
                     return Err("new_project takes no arguments".into());
                 }
                 return blocking(scoped(&self.1, &self.0), |p| {
-                    Ok(json!({ "rev": p.new_project(false, Author::Mcp)? }))
+                    let rev = p.new_project(Author::Mcp)?;
+                    Ok(json!({ "name": p.status().name, "rev": rev }))
+                })
+                .await;
+            }
+            "open_project" | "checkpoint_project" | "duplicate_project" | "rename_project" => {
+                let Named { name: target } =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                let tool = name.to_owned();
+                return blocking(scoped(&self.1, &self.0), move |p| {
+                    let rev = match tool.as_str() {
+                        "open_project" => p.open(&target, Author::Mcp)?,
+                        "checkpoint_project" => p.checkpoint(&target, Author::Mcp)?,
+                        "duplicate_project" => p.duplicate(&target, Author::Mcp)?,
+                        _ => return Ok(json!({ "name": p.rename(&target)? })),
+                    };
+                    Ok(json!({ "name": target, "rev": rev }))
                 })
                 .await;
             }

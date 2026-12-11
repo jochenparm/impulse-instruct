@@ -689,9 +689,10 @@ pub fn take_turn(
                 | Effect::Say { track, .. } => &mut track.0,
                 Effect::Device(control) => &mut control.change.track.0,
                 Effect::Dismiss { .. }
-                | Effect::SaveProject { .. }
+                | Effect::CheckpointProject { .. }
                 | Effect::OpenProject { .. }
-                | Effect::NewProject => continue,
+                | Effect::NewProject
+                | Effect::DuplicateProject { .. } => continue,
             };
             if let Some(&new) = ids.get(&u64::from(*id)) {
                 *id = new as u32;
@@ -839,27 +840,29 @@ pub(crate) fn project_files(projects: &crate::projects::Handle, files: Vec<Effec
     let mut lines = Vec::new();
     for effect in files {
         let (what, done) = match effect {
-            Effect::SaveProject { name: Some(name) } => (
-                format!("save the project as \"{name}\""),
-                projects.save_as(&name, false).map(|_| ()),
+            Effect::CheckpointProject { name } => (
+                format!("set the checkpoint \"{name}\""),
+                projects.checkpoint(&name, author.clone()),
             ),
-            Effect::SaveProject { name: None } => {
-                ("save the project".into(), projects.save().map(|_| ()))
-            }
             Effect::OpenProject { name } => (
                 format!("open \"{name}\""),
-                projects.open(&name, false, author.clone()).map(|_| ()),
+                projects.open(&name, author.clone()),
             ),
             Effect::NewProject => (
                 "start a new project".into(),
-                projects.new_project(false, author.clone()).map(|_| ()),
+                projects.new_project(author.clone()),
+            ),
+            Effect::DuplicateProject { name } => (
+                format!("duplicate the project as \"{name}\""),
+                projects.duplicate(&name, author.clone()),
             ),
             _ => continue,
         };
         match done {
-            Ok(()) => lines.push(note(format!("Did {what}."))),
+            Ok(_) => lines.push(note(format!("Did {what}."))),
             Err(why) => {
-                lines.push(note(format!("Could not {what}: {why}.")));
+                let end = if why.ends_with('.') { "" } else { "." };
+                lines.push(note(format!("Could not {what}: {why}{end}")));
                 break;
             }
         }
@@ -1663,7 +1666,10 @@ impl Leader {
         let mut files = Vec::new();
         for effect in effects {
             match effect {
-                Effect::SaveProject { .. } | Effect::OpenProject { .. } | Effect::NewProject => {
+                Effect::CheckpointProject { .. }
+                | Effect::OpenProject { .. }
+                | Effect::NewProject
+                | Effect::DuplicateProject { .. } => {
                     files.push(effect.clone());
                 }
                 Effect::Dismiss { name } => {

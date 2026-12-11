@@ -1,5 +1,6 @@
-//! Saving and opening projects by name over HTTP.  Names only: no route
-//! takes a file path (export and import are for the window).
+//! Projects by name over HTTP: list, open, new, checkpoint, duplicate and
+//! rename.  Names only: no route takes a file path (export and import are
+//! for the window).  A project is always saved; a refusal is the handle's.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -16,25 +17,16 @@ use crate::projects::Handle as Projects;
 
 type Shared = Extension<Option<Projects>>;
 
-#[derive(Default, Deserialize)]
+/// The body of every route that names a project or a checkpoint.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SaveBody {
-    name: Option<String>,
-    replace: Option<bool>,
+struct Named {
+    name: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OpenBody {
-    name: String,
-    discard: Option<bool>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewBody {
-    discard: Option<bool>,
-}
+struct NewBody {}
 
 /// The projects and what is open: the same for HTTP and MCP.  Blocking.
 pub(super) fn listing(projects: &Projects) -> Result<Value, String> {
@@ -96,24 +88,20 @@ async fn get_projects(Extension(projects): Shared) -> Response {
     run(projects, |p| listing(&p)).await
 }
 
-async fn post_save(
-    State(conductor): State<Handle>,
-    Extension(projects): Shared,
-    body: Bytes,
+/// A route whose body is `T`, run against the handle of the project open
+/// when it was asked for.
+async fn scoped_run<T: DeserializeOwned + Send + 'static>(
+    conductor: &Handle,
+    projects: Option<Projects>,
+    body: &Bytes,
+    empty_ok: bool,
+    work: impl FnOnce(Projects, T) -> Result<Value, String> + Send + 'static,
 ) -> Response {
-    let projects = scoped(&projects, &conductor);
-    let body: SaveBody = match parse(&body, true) {
-        Ok(body) => body,
-        Err(why) => return bad_request(why),
-    };
-    run(projects, move |p| {
-        let name = match body.name {
-            Some(name) => p.save_as(&name, body.replace.unwrap_or(false))?,
-            None => p.save()?,
-        };
-        Ok(json!({ "name": name }))
-    })
-    .await
+    let projects = scoped(&projects, conductor);
+    match parse(body, empty_ok) {
+        Ok(body) => run(projects, move |p| work(p, body)).await,
+        Err(why) => bad_request(why),
+    }
 }
 
 async fn post_open(
@@ -121,14 +109,9 @@ async fn post_open(
     Extension(projects): Shared,
     body: Bytes,
 ) -> Response {
-    let projects = scoped(&projects, &conductor);
-    let body: OpenBody = match parse(&body, false) {
-        Ok(body) => body,
-        Err(why) => return bad_request(why),
-    };
-    run(projects, move |p| {
-        let rev = p.open(&body.name, body.discard.unwrap_or(false), Author::Api)?;
-        Ok(json!({ "name": body.name, "rev": rev }))
+    scoped_run(&conductor, projects, &body, false, |p, Named { name }| {
+        let rev = p.open(&name, Author::Api)?;
+        Ok(json!({ "name": name, "rev": rev }))
     })
     .await
 }
@@ -138,14 +121,44 @@ async fn post_new(
     Extension(projects): Shared,
     body: Bytes,
 ) -> Response {
-    let projects = scoped(&projects, &conductor);
-    let body: NewBody = match parse(&body, true) {
-        Ok(body) => body,
-        Err(why) => return bad_request(why),
-    };
-    run(projects, move |p| {
-        let rev = p.new_project(body.discard.unwrap_or(false), Author::Api)?;
-        Ok(json!({ "rev": rev }))
+    scoped_run(&conductor, projects, &body, true, |p, NewBody {}| {
+        let rev = p.new_project(Author::Api)?;
+        Ok(json!({ "name": p.status().name, "rev": rev }))
+    })
+    .await
+}
+
+async fn post_checkpoint(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    scoped_run(&conductor, projects, &body, false, |p, Named { name }| {
+        let rev = p.checkpoint(&name, Author::Api)?;
+        Ok(json!({ "name": name, "rev": rev }))
+    })
+    .await
+}
+
+async fn post_duplicate(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    scoped_run(&conductor, projects, &body, false, |p, Named { name }| {
+        let rev = p.duplicate(&name, Author::Api)?;
+        Ok(json!({ "name": name, "rev": rev }))
+    })
+    .await
+}
+
+async fn post_rename(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    scoped_run(&conductor, projects, &body, false, |p, Named { name }| {
+        Ok(json!({ "name": p.rename(&name)? }))
     })
     .await
 }
@@ -154,8 +167,10 @@ async fn post_new(
 pub fn routes(projects: Option<Projects>) -> Router<Handle> {
     Router::new()
         .route("/api/projects", get(get_projects))
-        .route("/api/projects/save", post(post_save))
         .route("/api/projects/open", post(post_open))
         .route("/api/projects/new", post(post_new))
+        .route("/api/projects/checkpoint", post(post_checkpoint))
+        .route("/api/projects/duplicate", post(post_duplicate))
+        .route("/api/projects/rename", post(post_rename))
         .layer(Extension(projects))
 }
