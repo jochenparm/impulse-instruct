@@ -29,7 +29,7 @@ pub(super) fn show(
             .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
-                browser::show(ui, workspace, state, projects);
+                browser::show(ui, workspace, state, projects, frame_view);
             });
         state.browser_width = response.response.rect.width();
         identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");

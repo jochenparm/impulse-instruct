@@ -222,15 +222,12 @@ impl Details<'_> {
     }
 
     fn command(&self, browser: &mut Browser, label: String, cmd: Command) {
-        let reply = self.handle.submit_in(
-            self.view.epoch(),
-            Transaction {
-                at: At::Now,
-                author: Author::User,
-                label: label.clone(),
-                cmds: vec![cmd],
-            },
-        );
+        let reply = self.handle.submit(Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: label.clone(),
+            cmds: vec![cmd],
+        });
         browser.operation = Some(Job::spawn("apply library choice", move || {
             reply
                 .recv()
@@ -406,6 +403,66 @@ fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> O
 mod tests {
     use super::*;
     use crate::model::ClipId;
+
+    #[test]
+    fn a_browser_choice_from_the_old_frame_cannot_load_onto_a_reused_track_id() {
+        use crate::{command::Session, conductor};
+        use std::time::Duration;
+
+        let wait = Duration::from_secs(2);
+        let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+        handle
+            .submit(Transaction {
+                at: At::Now,
+                author: Author::User,
+                label: "Track".into(),
+                cmds: vec![Command::AddTrack {
+                    name: "Keys".into(),
+                    role: None,
+                }],
+            })
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+        let drawn = handle.view();
+        let frame = handle.in_epoch(drawn.epoch());
+        let track = drawn.session.project.tracks[0].id;
+        handle
+            .open(drawn.session.clone(), vec![], Author::User, "Other song")
+            .recv_timeout(wait)
+            .unwrap();
+        let replacement = handle.view();
+        assert_ne!(replacement.epoch(), drawn.epoch());
+        let mut browser = Browser::default();
+        // Even if newer data reaches the inspector, the drawn frame owns the edit.
+        Details {
+            engine: &Default::default(),
+            handle: &frame,
+            projects: &mut Default::default(),
+            selection: &mut Selection::Track(track),
+            view: &replacement,
+        }
+        .command(
+            &mut browser,
+            "Load synth".into(),
+            Command::SetInstrument {
+                track,
+                plugin: Some("example".into()),
+            },
+        );
+        let err = browser.operation.unwrap().wait(wait).unwrap().unwrap_err();
+        assert!(err.contains(conductor::REPLACED), "{err}");
+        assert!(
+            handle
+                .view()
+                .session
+                .project
+                .track(track)
+                .unwrap()
+                .instrument
+                .is_none()
+        );
+    }
 
     #[test]
     fn loading_selects_the_destination_and_preserves_its_open_clip() {
