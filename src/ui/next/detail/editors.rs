@@ -7,7 +7,7 @@ mod time;
 use super::{WindowState, Workspace};
 use crate::{
     command::{At, Author, Command, Transaction},
-    conductor::Handle,
+    conductor::{Handle, View},
     model::{Clip, ClipId, SIXTEENTH, Track, TrackId},
     ui::{
         next::{kit, tokens},
@@ -121,8 +121,8 @@ pub(super) fn show(
     workspace: &mut Workspace,
     track_id: TrackId,
     clip_id: ClipId,
+    view: &View,
 ) {
-    let view = workspace.handle.view();
     let (playing, tick) = workspace.handle.clock();
     let project = view.project_at(tick);
     let Some((track, clip)) = project.clip(clip_id).filter(|(t, _)| t.id == track_id) else {

@@ -56,7 +56,7 @@ pub(super) fn show(
             .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_height(ui.available_height());
-                detail::show(ui, state, workspace);
+                detail::show(ui, state, workspace, frame_view);
             });
         state.detail_height = response.response.rect.height();
         identify_splitter(root, "detail", "Resize detail area", "panel.detail.resize");
