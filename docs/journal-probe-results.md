@@ -32,26 +32,26 @@ sequence of `small`, `clip`, `state` and `checkpoint` changes):
 
 | Mode | Kind | Count | p50 (ms) | p99 (ms) | max (ms) |
 |---|---|---|---|---|---|
-| `none` (`core.fsync=none`) | `small` | 140 | 9.69 | 17.28 | 18.62 |
-| `none` | `clip` | 71 | 11.08 | 18.01 | 18.01 |
-| `none` | `state` | 22 | 10.79 | 19.18 | 19.18 |
-| `none` | `checkpoint` | 7 | 16.89 | 20.26 | 20.26 |
-| `none` | **all** | **240** | **10.44** | **19.31** | **20.26** |
-| `default` (Git default) | `small` | 140 | 9.58 | 16.88 | 17.03 |
-| `default` | `clip` | 71 | 10.06 | 18.50 | 18.50 |
-| `default` | `state` | 22 | 9.65 | 16.63 | 16.63 |
-| `default` | `checkpoint` | 7 | 11.74 | 17.15 | 17.15 |
-| `default` | **all** | **240** | **9.85** | **17.15** | **18.50** |
-| `all+batch` (`core.fsync=all`, `batch`) | `small` | 140 | 13.79 | 21.86 | 24.28 |
-| `all+batch` | `clip` | 71 | 15.12 | 33.65 | 33.65 |
-| `all+batch` | `state` | 22 | 13.92 | 21.64 | 21.64 |
-| `all+batch` | `checkpoint` | 7 | 17.97 | 19.52 | 19.52 |
-| `all+batch` | **all** | **240** | **14.41** | **21.86** | **33.65** |
-| `all+fsync` (`core.fsync=all`, `fsync`) | `small` | 140 | 14.42 | 26.45 | 26.85 |
-| `all+fsync` | `clip` | 71 | 16.54 | 40.09 | 40.09 |
-| `all+fsync` | `state` | 22 | 15.57 | 21.82 | 21.82 |
-| `all+fsync` | `checkpoint` | 7 | 21.90 | 30.24 | 30.24 |
-| `all+fsync` | **all** | **240** | **15.75** | **26.85** | **40.09** |
+| `none` (`core.fsync=none`) | `small` | 140 | 9.39 | 16.50 | 16.62 |
+| `none` | `clip` | 71 | 10.09 | 17.91 | 17.91 |
+| `none` | `state` | 22 | 10.18 | 17.13 | 17.13 |
+| `none` | `checkpoint` | 7 | 13.16 | 19.23 | 19.23 |
+| `none` | **all** | **240** | **9.73** | **17.20** | **19.23** |
+| `default` (Git default) | `small` | 140 | 9.44 | 17.11 | 17.20 |
+| `default` | `clip` | 71 | 10.65 | 25.59 | 25.59 |
+| `default` | `state` | 22 | 10.24 | 16.80 | 16.80 |
+| `default` | `checkpoint` | 7 | 14.45 | 20.79 | 20.79 |
+| `default` | **all** | **240** | **9.81** | **20.79** | **25.59** |
+| `all+batch` (`core.fsync=all`, `batch`) | `small` | 140 | 13.94 | 29.86 | 32.10 |
+| `all+batch` | `clip` | 71 | 15.14 | 40.60 | 40.60 |
+| `all+batch` | `state` | 22 | 14.03 | 30.36 | 30.36 |
+| `all+batch` | `checkpoint` | 7 | 18.15 | 26.19 | 26.19 |
+| `all+batch` | **all** | **240** | **14.60** | **31.39** | **40.60** |
+| `all+fsync` (`core.fsync=all`, `fsync`) | `small` | 140 | 13.92 | 24.53 | 25.77 |
+| `all+fsync` | `clip` | 71 | 16.24 | 41.57 | 41.57 |
+| `all+fsync` | `state` | 22 | 14.12 | 22.06 | 22.06 |
+| `all+fsync` | `checkpoint` | 7 | 22.94 | 25.68 | 25.68 |
+| `all+fsync` | **all** | **240** | **14.75** | **26.42** | **41.57** |
 
 ## 2. Two-hour jam growth and commit latency (2,880 commits)
 
@@ -61,38 +61,38 @@ instances and 12 distinct 50,208-byte `.state` blobs, replayed through
 
 | Simulated min | Commits | Worktree (KiB) | `.git` bytes (KiB) | Loose objects | Loose `count-objects` size (KiB) | Packed objects | Pack (KiB) |
 |---|---|---|---|---|---|---|---|
-| 0 | 1 | 154.6 | 38.5 | 25 | 25 | 0 | 0 |
-| 30 | 720 | 234.1 | 919.1 | 3,087 | 10,275 | 0 | 0 |
-| 60 | 1,440 | 239.5 | 1,641.7 | 5,703 | 27,043 | 0 | 0 |
-| 90 | 2,160 | 243.5 | 2,353.2 | 8,250 | 36,394 | 0 | 0 |
-| 120 | 2,880 | 247.3 | 3,077.4 | 10,788 | 52,676 | 0 | 0 |
+| 0 | 1 | 154.7 | 38.5 | 25 | 25 | 0 | 0 |
+| 30 | 720 | 234.1 | 920.2 | 3,087 | 8,339 | 0 | 0 |
+| 60 | 1,440 | 239.6 | 1,643.6 | 5,703 | 27,031 | 0 | 0 |
+| 90 | 2,160 | 243.5 | 2,356.1 | 8,250 | 37,318 | 0 | 0 |
+| 120 | 2,880 | 247.3 | 3,081.2 | 10,788 | 53,888 | 0 | 0 |
 
-While logical file bytes inside `.git` total 3,077.4 KiB (3.01 MiB) before
-GC, loose objects allocate roughly 51.4 MiB (52,676 KiB) on disk on ZFS
+While logical file bytes inside `.git` total 3,081.2 KiB (3.01 MiB) before
+GC, loose objects allocate roughly 52.6 MiB (53,888 KiB) on disk on ZFS
 mid-session because each small loose file takes a filesystem block; that is
 what a user's disk meter sees until `git gc` runs (while stopped) and packs
-the 10,788 objects down to 2,549.5 KiB (2.49 MiB).
+the 10,788 objects down to 2,550.0 KiB (2.49 MiB).
 
 Full 2,880-commit latency breakdown (default `core.fsync`):
 
 | Kind | Count | p50 (ms) | p99 (ms) | max (ms) |
 |---|---|---|---|---|
-| `small` | 1,680 | 9.54 | 17.57 | 44.22 |
-| `clip` | 841 | 10.38 | 18.17 | 38.93 |
-| `state` | 270 | 10.07 | 17.98 | 18.65 |
-| `checkpoint` | 89 | 13.09 | 26.62 | 26.62 |
-| **all** | **2,880** | **9.92** | **18.26** | **44.22** |
+| `small` | 1,680 | 9.18 | 16.40 | 18.36 |
+| `clip` | 841 | 9.90 | 17.02 | 18.40 |
+| `state` | 270 | 9.67 | 17.06 | 17.52 |
+| `checkpoint` | 89 | 12.57 | 19.51 | 19.51 |
+| **all** | **2,880** | **9.52** | **17.05** | **19.51** |
 
 ## 3. Garbage collection and project load times
 
 | Operation | Pre-GC (ms) | Post-GC (ms) |
 |---|---|---|
-| `git gc --quiet` (10,788 loose objects) | 985.3 | - |
-| Load working tree (`folder::read` + `check`) | 0.95 | - |
-| Load `HEAD` (`ls-tree` + `cat-file --batch` + `folder::read`) | 6.87 | 6.02 |
-| Load `HEAD~2000` (`ls-tree` + `cat-file --batch` + `folder::read`) | 25.40 | 5.66 |
+| `git gc --quiet` (10,788 loose objects) | 981.7 | - |
+| Load working tree (`folder::read` + `check`) | 1.00 | - |
+| Load `HEAD` (`ls-tree` + `cat-file --batch` + `folder::read`) | 8.18 | 6.34 |
+| Load `HEAD~2000` (`ls-tree` + `cat-file --batch` + `folder::read`) | 37.57 | 6.87 |
 
-After `git gc`: `.git` drops to 2,549.5 KiB (0 loose objects, 10,788 packed in
+After `git gc`: `.git` drops to 2,550.0 KiB (0 loose objects, 10,788 packed in
 a 1,356 KiB packfile).
 
 ## 4. Live 128-frame Surge XT audio under commits and `git gc`
@@ -107,17 +107,17 @@ and deadline-overrun wakeups.
 
 | Window | Scheduled slots | Executed | Duration (ms) | Late slots | IPC overhead p50 / p99 / max (us) | Wake lateness p99 / max (us) | Signal |
 |---|---|---|---|---|---|---|---|
-| `before` (idle baseline) | 11,250 | 11,250 | 30,000.0 | 0 (0.000%) | 20.4 / 36.1 / 53.8 | 116.6 / 244.3 | yes |
-| `during_5ps` (5 commits/s, 150 landed) | 11,250 | 11,250 | 30,000.0 | 0 (0.000%) | 22.0 / 36.1 / 55.3 | 120.5 / 271.7 | yes |
-| `during_gc` (full 2,880-commit `git gc`) | 370 | 370 | 986.7 | 0 (0.000%) | 9.5 / 26.8 / 33.7 | 98.1 / 117.2 | yes |
-| `after` (recovery baseline) | 11,250 | 11,250 | 30,000.0 | 0 (0.000%) | 19.8 / 34.6 / 51.8 | 113.4 / 268.2 | yes |
-| `commit_overlap` (slots overlapping commits) | 753 | 753 | 1,717.4 exposure | 0 (0.000%) | 21.4 / 35.1 / 43.1 | 112.4 / 229.3 | yes |
-| `gc_overlap` (slots overlapping `git gc`) | 371 | 371 | 985.3 exposure | 0 (0.000%) | 9.5 / 26.8 / 33.7 | 98.1 / 117.2 | yes |
+| `before` (idle baseline) | 11,250 | 11,250 | 30,000.0 | 0 (0.000%) | 21.8 / 36.6 / 55.3 | 156.5 / 268.9 | yes |
+| `during_5ps` (5 commits/s, 150 landed) | 11,250 | 11,250 | 30,000.0 | 0 (0.000%) | 20.0 / 36.7 / 56.2 | 142.8 / 292.7 | yes |
+| `during_gc` (full 2,880-commit `git gc`) | 368 | 368 | 981.3 | 0 (0.000%) | 10.9 / 31.2 / 31.9 | 124.1 / 142.8 | yes |
+| `after` (recovery baseline) | 11,251 | 11,251 | 30,002.7 | 0 (0.000%) | 20.7 / 37.4 / 56.0 | 149.3 / 316.8 | yes |
+| `commit_overlap` (slots overlapping commits) | 758 | 758 | 1,700.6 exposure | 0 (0.000%) | 22.9 / 36.8 / 41.2 | 143.7 / 292.7 | yes |
+| `gc_overlap` (slots overlapping `git gc`) | 369 | 369 | 981.7 exposure | 0 (0.000%) | 11.0 / 31.2 / 31.9 | 124.1 / 142.8 | yes |
 
-An earlier run that overlapped a concurrent 30-second Xvfb + PulseAudio
-acceptance run (`10:08:43Z` to `10:09:13Z`) also recorded 0 late slots of
-34,132 scheduled slots (0 of 615 commit-overlapping, 0 of 383 GC-overlapping;
-peak IPC overhead 364.0 us, peak wakeup lateness 693.3 us).
+An earlier pre-rebase run that overlapped a concurrent 30-second Xvfb +
+PulseAudio acceptance run (`10:08:43Z` to `10:09:13Z`) also recorded 0 late
+slots of 34,132 scheduled slots (0 of 615 commit-overlapping, 0 of 383
+GC-overlapping; peak IPC overhead 364.0 us, peak wakeup lateness 693.3 us).
 
 Scope note: this probe measures a single hosted Surge XT `km-host` IPC loop on
 its own RT driver thread rather than a full `Engine` stream with `cpal`
