@@ -96,6 +96,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     egui::FontId::monospace(t::STAGE_BODY),
                 );
                 ui.spacing_mut().item_spacing = vec2(t::SPACE_LG, t::SPACE_SM);
+                let header_top = ui.cursor().top();
                 if width >= t::STAGE_HERO_MIN {
                     ui.columns(3, |cols| {
                         stage.current(&mut cols[0]);
@@ -112,7 +113,18 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     ((width + t::SPACE_LG) / (t::STAGE_CARD_MIN + t::SPACE_LG)).floor() as usize;
                 let across = across.clamp(1, stage.band.agents.len());
                 let card_height = if stage.band.agents.len() == across {
-                    (height - t::STAGE_VERTICAL_CHROME)
+                    // The title, status chips and clock can wrap. Reserve their
+                    // actual height so a single row of cards leaves the heat
+                    // and jam controls fully inside the viewport.
+                    let header = ui.cursor().top() - header_top;
+                    let card_margins = style::panel()
+                        .inner_margin(t::SPACE_LG as i8)
+                        .total_margin()
+                        .sum()
+                        .y;
+                    let footer = t::SPACE_MD + t::BUTTON_HEIGHT + 3.0 * t::SPACE_SM;
+                    let reserved = 2.0 * t::SPACE_XL + header + card_margins + footer;
+                    (height - reserved.max(t::STAGE_VERTICAL_CHROME))
                         .clamp(t::STAGE_CARD_SHORT, t::STAGE_CARD_TALL)
                 } else {
                     t::STAGE_CARD_SHORT
