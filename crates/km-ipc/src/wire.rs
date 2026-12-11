@@ -65,6 +65,9 @@ pub enum Request {
     SetState,
     OpenEditor {
         title: String,
+        /// Reopening after a project operation must leave keyboard focus with its owner.
+        #[serde(default)]
+        restored: bool,
     },
     CloseEditor,
     /// The presets the plugin exposes.

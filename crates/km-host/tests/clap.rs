@@ -52,7 +52,13 @@ fn state(helper: &mut HelperClient) -> Vec<u8> {
 
 fn open_editor(helper: &mut HelperClient, title: &str) -> (u32, u32) {
     let title = title.into();
-    match helper.request(Request::OpenEditor { title }, &[]) {
+    match helper.request(
+        Request::OpenEditor {
+            title,
+            restored: false,
+        },
+        &[],
+    ) {
         Ok((Reply::EditorOpened { width, height }, _)) => (width, height),
         other => panic!("unexpected reply to OpenEditor: {other:?}"),
     }

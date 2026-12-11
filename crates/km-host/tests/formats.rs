@@ -478,7 +478,15 @@ fn open_editor_without_a_gui_is_refused_not_fatal() {
         let (mut helper, _) = plugin.load();
         let title = "no editor".into();
         assert!(
-            helper.request(Request::OpenEditor { title }, &[]).is_err(),
+            helper
+                .request(
+                    Request::OpenEditor {
+                        title,
+                        restored: false
+                    },
+                    &[]
+                )
+                .is_err(),
             "{plugin:?}"
         );
         assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
@@ -515,6 +523,7 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
     let title = format!("km-host editor test {}", std::process::id());
     let request = Request::OpenEditor {
         title: title.clone(),
+        restored: false,
     };
     match helper.request(request, &[]) {
         Ok((Reply::EditorOpened { width, height }, _)) => assert_eq!((width, height), (256, 64)),
@@ -606,6 +615,32 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
     while shade(150) <= shade(220) {
         assert!(Instant::now() < deadline, "the bar is not drawn for 0.75");
     }
+    helper.request(Request::CloseEditor, &[]).unwrap();
+    let restored = Request::OpenEditor {
+        title: title.clone(),
+        restored: true,
+    };
+    assert!(matches!(
+        helper.request(restored, &[]).unwrap().0,
+        Reply::EditorOpened { .. }
+    ));
+    let window = find_window(&conn, root, title.as_bytes(), 3).expect("the restored window");
+    let user_time = conn
+        .intern_atom(false, b"_NET_WM_USER_TIME")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let hint = conn
+        .get_property(false, window, user_time, AtomEnum::CARDINAL, 0, 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!(
+        hint.value32().and_then(|mut values| values.next()),
+        Some(0),
+        "a restored editor must map without taking the keyboard focus"
+    );
     helper.request(Request::CloseEditor, &[]).unwrap();
     assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
 }

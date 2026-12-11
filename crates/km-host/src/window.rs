@@ -45,7 +45,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl EditorWindow {
     /// Create the window, not yet visible.
-    pub fn open(title: &str) -> Result<EditorWindow, String> {
+    pub fn open(title: &str, restored: bool) -> Result<EditorWindow, String> {
         let (conn, screen) = x11rb::connect(None).map_err(err)?;
         let root = &conn.setup().roots[screen];
         let window = conn.generate_id().map_err(err)?;
@@ -77,6 +77,17 @@ impl EditorWindow {
         let (wm_protocols, wm_delete) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_DELETE_WINDOW")?);
         let (net_wm_name, utf8) = (atom(b"_NET_WM_NAME")?, atom(b"UTF8_STRING")?);
         let replace = PropMode::REPLACE;
+        if restored {
+            // EWMH reserves zero for a window that should map without activation.
+            conn.change_property32(
+                replace,
+                window,
+                atom(b"_NET_WM_USER_TIME")?,
+                AtomEnum::CARDINAL,
+                &[0],
+            )
+            .map_err(err)?;
+        }
         conn.change_property8(
             replace,
             window,

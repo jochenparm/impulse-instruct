@@ -497,6 +497,7 @@ fn painted(conn: &impl Connection, windows: &[Window]) -> Result<bool, String> {
 fn open_editor(helper: &mut HelperClient, title: &str) -> (u32, u32) {
     let request = Request::OpenEditor {
         title: title.into(),
+        restored: false,
     };
     match helper.request(request, &[]).expect("editor opens").0 {
         Reply::EditorOpened { width, height } => (width, height),
@@ -607,6 +608,7 @@ fn quitting_while_active_with_the_editor_open_is_a_clean_exit() {
     assert!(matches!(reply(), Reply::Activated { .. }));
     send(Request::OpenEditor {
         title: "km-host vst3 quit test".into(),
+        restored: false,
     });
     assert!(matches!(reply(), Reply::EditorOpened { .. }));
     std::thread::sleep(Duration::from_millis(300));
