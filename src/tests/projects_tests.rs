@@ -1,662 +1,388 @@
-// ─── tests/projects_tests.rs ────────────────────────────────────────────────
-// Saving, opening and autosaving projects (src/projects/mod.rs) against a
-// real conductor and a folder of the test's own.  No engine: plugin states
-// come from a stand-in.
-
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+// Project folders through the same handle used by the window, HTTP and the
+// Producer. Each test owns its conductor and data directory.
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::journal_tests::{have_git, test_dir, tx_by};
 use crate::command::{Author, Command, Session};
-use crate::conductor::{Handle as Conductor, spawn};
-use crate::projects::{Handle, TAKE_PENDING, UNSAVED};
+use crate::conductor::{self, Handle as Conductor};
+use crate::engine::supervisor::{Seed, SlotKey};
+use crate::model::TrackId;
+use crate::projects::file::{Content, decode, encode};
+use crate::projects::journal::{Journal, reopen_repo};
+use crate::projects::{Handle, TAKE_PENDING};
 
-const WAIT: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(8);
 
-#[test]
-fn a_confirmation_from_another_project_cannot_replace_or_write_the_current_song() {
-    let conductor = conductor();
-    let dir = home("old-confirmation");
-    let projects = Handle::start(conductor.clone(), dir.clone());
-    let first = projects.in_epoch(conductor.view().epoch());
-    add_track(&conductor, "First track");
-    first.save_as("First", false).unwrap();
-    let copy = dir.join("copy.kmproj");
-    first.export(&copy, false).unwrap();
-    let original = std::fs::read(&copy).unwrap();
-
-    projects.new_project(false, Author::User).unwrap();
-    add_track(&conductor, "Second track");
-    projects.save_as("Second", false).unwrap();
-    add_track(&conductor, "Unsaved track");
-    let view = conductor.view();
-    let status = projects.status();
-    for error in [
-        first.save().unwrap_err(),
-        first.save_as("First", true).unwrap_err(),
-        first.export(&copy, true).unwrap_err(),
-        first.new_project(true, Author::User).unwrap_err(),
-        first.open("First", true, Author::User).unwrap_err(),
-        first.import(&copy, true).unwrap_err(),
-    ] {
-        assert_eq!(error, crate::conductor::REPLACED);
-    }
-    assert_eq!(projects.status(), status);
-    assert_eq!(conductor.view().epoch(), view.epoch());
-    assert_eq!(conductor.view().session.project, view.session.project);
-    assert_eq!(std::fs::read(copy).unwrap(), original);
+fn start(home: &Path) -> (Conductor, Handle) {
+    let conductor = conductor::spawn(Session::default(), Box::new(|_| true)).0;
+    let projects = Handle::start(conductor.clone(), home.to_owned()).unwrap();
+    (conductor, projects)
 }
 
-/// An engine whose plugins never change their state on their own.
-fn unchanged() -> crate::projects::Changes {
-    std::sync::Arc::new(|| 0)
+fn edit(conductor: &Conductor, cmds: Vec<Command>) {
+    conductor
+        .submit(tx_by(Author::User, "Edit", cmds))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
 }
 
-/// A data folder of this test's own.
-pub(super) fn home(test: &str) -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "km-projects-test-{}-{test}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
-pub(super) fn conductor() -> Conductor {
-    spawn(Session::default(), Box::new(|_| true)).0
-}
-
-/// Add a track as the user and wait until it is there.
-pub(super) fn add_track(conductor: &Conductor, name: &str) {
-    let tx = crate::command::Transaction {
-        author: Author::User,
-        label: "add".into(),
-        at: crate::command::At::Now,
-        cmds: vec![Command::AddTrack {
+fn add(conductor: &Conductor, name: &str) {
+    edit(
+        conductor,
+        vec![Command::AddTrack {
             name: name.into(),
             role: None,
         }],
-    };
-    conductor.submit(tx).recv_timeout(WAIT).unwrap().unwrap();
-}
-
-/// A is dirty. Change it in the engine's capture callback, after the file
-/// service has checked permission to replace A but before it asks the conductor.
-fn refused_during_capture(
-    cmds: Vec<Command>,
-    replace: impl FnOnce(&Handle) -> Result<u64, String>,
-) -> String {
-    use std::sync::{Arc, OnceLock};
-
-    let conductor = conductor();
-    let dir = home("replace-during-capture");
-    let discarded = dir.join("discarded.kmproj");
-    let side = dir.join("discarded.next.kmproj");
-    let projects = Handle::start(conductor.clone(), dir);
-    projects.save_as("B", false).unwrap();
-    projects.save_as("A", false).unwrap();
-    add_track(&conductor, "Keep this track");
-    std::fs::write(&discarded, b"previous discard").unwrap();
-
-    let epoch = conductor.view().epoch();
-    let changed = Arc::new(OnceLock::new());
-    let saved = changed.clone();
-    let editing = conductor.clone();
-    let caller = std::thread::current().id();
-    projects.engine(
-        Arc::new(move |_, _| {
-            if std::thread::current().id() == caller {
-                saved.get_or_init(|| {
-                    let edit = crate::command::Transaction {
-                        author: Author::User,
-                        label: "edit during capture".into(),
-                        at: crate::command::At::Now,
-                        cmds: cmds.clone(),
-                    };
-                    editing.submit(edit).recv_timeout(WAIT).unwrap().unwrap();
-                    editing.view().session.clone()
-                });
-            }
-            Ok(Vec::new())
-        }),
-        unchanged(),
-    );
-
-    let error = replace(&projects).expect_err("the project changed during capture");
-    let view = conductor.view();
-    assert_eq!(view.epoch(), epoch);
-    assert_eq!(&view.session, changed.get().expect("capture ran"));
-    assert_eq!(projects.status().name.as_deref(), Some("A"));
-    assert_eq!(std::fs::read(discarded).unwrap(), b"previous discard");
-    assert!(!side.exists(), "a refused open leaves no copy behind");
-    error
-}
-
-#[test]
-fn open_preserves_a_recording_started_during_discard_capture() {
-    let cmds = vec![
-        Command::Record {
-            track: Some(crate::model::TrackId(0)),
-        },
-        Command::Play,
-    ];
-    let error = refused_during_capture(cmds, |p| p.open("B", true, Author::User));
-    assert_eq!(error, crate::projects::RECORDING);
-}
-
-#[test]
-fn new_preserves_an_edit_made_during_discard_capture() {
-    refused_during_capture(vec![Command::SetTempo { bpm: 187.0 }], |p| {
-        p.new_project(true, Author::User)
-    });
-}
-
-#[test]
-fn a_project_is_saved_under_a_name_and_opened_again() {
-    let conductor = conductor();
-    let projects = Handle::start(conductor.clone(), home("save-open"));
-    assert!(projects.autosaves());
-    let status = projects.status();
-    assert_eq!((status.name, status.dirty), (None, false));
-    add_track(&conductor, "Bass");
-    assert!(projects.status().dirty);
-    assert!(projects.save().unwrap_err().contains("no name yet"));
-    assert_eq!(projects.save_as("First", false).unwrap(), "First");
-    let status = projects.status();
-    assert_eq!(
-        (status.name.as_deref(), status.dirty),
-        (Some("First"), false)
-    );
-    assert_eq!(projects.list().unwrap()[0].name, "First");
-
-    // A new project replaces it; opening brings it back under its name.
-    projects.new_project(false, Author::User).unwrap();
-    assert!(conductor.view().session.project.tracks.is_empty());
-    add_track(&conductor, "Lead");
-    let refused = projects.open("First", false, Author::User).unwrap_err();
-    assert_eq!(refused, UNSAVED);
-    let rev = projects.open("First", true, Author::User).unwrap();
-    let view = conductor.view();
-    assert_eq!(view.epoch(), rev);
-    assert_eq!(view.session.project.tracks[0].name, "Bass");
-    let status = projects.status();
-    assert_eq!(
-        (status.name.as_deref(), status.dirty),
-        (Some("First"), false)
     );
 }
 
-fn set_tempo(conductor: &Conductor, bpm: f64) {
-    let tx = crate::command::Transaction {
-        author: Author::User,
-        label: "tempo".into(),
-        at: crate::command::At::Now,
-        cmds: vec![Command::SetTempo { bpm }],
-    };
-    conductor.submit(tx).recv_timeout(WAIT).unwrap().unwrap();
+fn patch(byte: u8) -> Vec<Seed> {
+    vec![(
+        SlotKey::Instrument { track: TrackId(0) },
+        "clap:test.synth".into(),
+        vec![byte],
+    )]
 }
 
-#[test]
-fn an_import_counts_as_unsaved_and_a_new_project_does_not() {
-    let conductor = conductor();
-    let data = home("import");
-    let projects = Handle::start(conductor.clone(), data.clone());
-    assert!(!projects.status().dirty);
-    let empty = data.join("empty.kmproj");
-    projects.export(&empty, false).unwrap();
-    projects.import(&empty, false).unwrap();
-    assert!(projects.status().dirty, "an import is saved nowhere yet");
-    let refused = projects.new_project(false, Author::User).unwrap_err();
-    assert_eq!(refused, UNSAVED);
-    projects.new_project(true, Author::User).unwrap();
-    assert!(!projects.status().dirty);
-}
-
-#[test]
-fn a_save_does_not_write_over_what_another_instance_saved() {
-    let data = home("two-writers");
-    let (first, second) = (conductor(), conductor());
-    let a = Handle::start(first.clone(), data.clone());
-    let b = Handle::start(second.clone(), data.clone());
-    add_track(&first, "Bass");
-    a.save_as("Shared", false).unwrap();
-    b.open("Shared", false, Author::User).unwrap();
-    add_track(&second, "Drums");
-    b.save().unwrap();
-
-    set_tempo(&first, 135.0);
-    let refused = a.save().unwrap_err();
-    assert!(refused.contains("saved elsewhere"), "{refused}");
-    let bytes = std::fs::read(data.join("projects/Shared.kmproj")).unwrap();
-    let kept = crate::projects::file::decode(&bytes)
-        .unwrap()
-        .content
-        .project;
-    assert_eq!(kept.tracks.len(), 2, "the other instance's track stays");
-    a.save_as("Shared", true).unwrap();
-}
-
-/// Start an instance on `data` as after a restart: the autosave reopens.
-/// The instance before lets go of the autosave once its autosave thread
-/// next looks, so this waits for that.
-fn restart(data: &std::path::Path) -> (Conductor, Handle) {
-    let until = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let conductor = conductor();
-        let projects = Handle::start(conductor.clone(), data.to_path_buf());
-        if projects.autosaves() {
-            return (conductor, projects);
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "the autosave stayed taken"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[test]
-fn replacing_a_project_checkpoints_the_selected_content_before_returning() {
-    use crate::projects::file::{Content, decode, encode};
-
-    let data = home("replace-checkpoint");
-    let (_, projects) = restart(&data);
+fn full_content(byte: u8) -> Content {
     let session = super::project_file_tests::full();
-    let track = crate::engine::supervisor::SlotKey::Instrument {
-        track: crate::model::TrackId(0),
-    };
-    let patch = (track, "clap:test.synth".into(), vec![0, 7, 255]);
-    let song = Content::of(&session.project, &session.perf, vec![patch]);
-    let outside = data.join("outside.kmproj");
-    std::fs::write(&outside, encode(&song, None, false).unwrap()).unwrap();
-    let recovery = || decode(&std::fs::read(data.join("autosave.kmproj")).unwrap()).unwrap();
-
-    projects.import(&outside, false).unwrap();
-    let imported = recovery();
-    assert!(imported.name.is_none() && imported.unsaved);
-    assert_eq!(imported.content, song);
-    projects.save_as("First", false).unwrap();
-
-    projects.new_project(false, Author::User).unwrap();
-    let empty = recovery();
-    assert!(empty.name.is_none() && !empty.unsaved);
-    assert_eq!(empty.content, Content::default());
-
-    projects.open("First", false, Author::User).unwrap();
-    let opened = recovery();
-    assert_eq!(opened.name.as_deref(), Some("First"));
-    assert!(!opened.unsaved);
-    assert_eq!(opened.content, song);
+    Content::of(&session.project, &session.perf, patch(byte))
 }
 
 #[test]
-fn a_delayed_preload_checkpoint_cannot_replace_the_opened_song() {
-    let data = home("retired-checkpoint");
-    let (conductor, projects) = restart(&data);
-    add_track(&conductor, "Old keys");
-    projects.save_as("First", false).unwrap();
-    let previous = conductor.view();
-    projects.new_project(false, Author::User).unwrap();
-    let path = data.join("autosave.kmproj");
-    let selected = std::fs::read(&path).unwrap();
-
-    projects.checkpoint(&previous.session, Vec::new());
-    assert_eq!(std::fs::read(path).unwrap(), selected);
+fn commands_from_a_previous_epoch_leave_the_current_folder_and_export_untouched() {
+    let home = test_dir("folder-epoch");
+    let (conductor, projects) = start(&home);
+    projects.rename("First").unwrap();
+    let first = projects.in_epoch(conductor.view().epoch());
+    projects.new_project(Author::User).unwrap();
+    let status = projects.status();
+    let file = home.join("copy.kmproj");
+    projects.export(&file, false).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let epoch = conductor.view().epoch();
+    for error in [
+        first.checkpoint("Stale", Author::User).unwrap_err(),
+        first.duplicate("Stale", Author::User).unwrap_err(),
+        first.rename("Stale").unwrap_err(),
+        first.open("First", Author::User).unwrap_err(),
+        first.new_project(Author::User).unwrap_err(),
+        first.import(&file).unwrap_err(),
+        first.export(&file, true).unwrap_err(),
+    ] {
+        assert_eq!(error, conductor::REPLACED);
+    }
+    assert_eq!(conductor.view().epoch(), epoch);
+    assert_eq!(projects.status(), status);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    assert!(!home.join("projects/Stale").exists());
+    projects.close(WAIT).unwrap();
 }
 
 #[test]
-fn a_preload_checkpoint_keeps_an_edit_made_during_save_as() {
-    let data = home("save-preload");
-    let (conductor, projects) = restart(&data);
-    projects.save_as("First", false).unwrap();
-    let (capture, captured) = crossbeam_channel::bounded(1);
-    let (resume, resumed) = crossbeam_channel::bounded(1);
-    projects.engine(
-        std::sync::Arc::new(move |_, _| {
-            capture.send(()).unwrap();
-            resumed.recv_timeout(WAIT).unwrap();
-            Ok(Vec::new())
-        }),
-        unchanged(),
+fn a_named_folder_reopens_with_its_latest_edits_and_duplicates_keep_its_history() {
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("folder-names");
+    let (conductor, projects) = start(&home);
+    assert_eq!(projects.status().name, "Untitled");
+    add(&conductor, "Bass");
+    projects.rename("First").unwrap();
+    let rev = projects.checkpoint("Verse", Author::User).unwrap();
+    assert_eq!(rev, conductor.view().session.project.rev);
+    projects.duplicate("Copy", Author::User).unwrap();
+    assert_eq!(projects.status().checkpoints, ["Verse"]);
+    add(&conductor, "Drums");
+    projects.rename("Beat").unwrap();
+    assert!(!home.join("projects/Copy").exists());
+    assert!(projects.rename("First").is_err());
+    assert!(projects.open("../First", Author::Api).is_err());
+    projects.open("First", Author::User).unwrap();
+    assert_eq!(conductor.view().session.project.tracks.len(), 1);
+    edit(&conductor, vec![Command::SetTempo { bpm: 142.0 }]);
+    projects.close(WAIT).unwrap();
+    let (conductor, projects) = start(&home);
+    assert_eq!(projects.status().name, "First");
+    assert_eq!(projects.status().checkpoints, ["Verse"]);
+    assert_eq!(conductor.view().session.project.tempo.bpm, 142.0);
+    projects.open("Beat", Author::User).unwrap();
+    assert_eq!(conductor.view().session.project.tracks[1].name, "Drums");
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn a_second_instance_or_locked_destination_cannot_replace_the_open_project() {
+    let home = test_dir("folder-ownership");
+    let (conductor, projects) = start(&home);
+    projects.rename("Source").unwrap();
+    projects.duplicate("Target", Author::User).unwrap();
+    projects.open("Source", Author::User).unwrap();
+    let contender = conductor::spawn(Session::default(), Box::new(|_| true)).0;
+    assert!(Handle::start(contender, home.clone()).is_err());
+    let other = Journal::start(home.join("projects/Target"));
+    other.flush(WAIT).unwrap();
+    let epoch = conductor.view().epoch();
+    assert!(projects.open("Target", Author::User).is_err());
+    assert_eq!(conductor.view().epoch(), epoch);
+    assert_eq!(
+        std::fs::read_to_string(home.join("current-project")).unwrap(),
+        "Source"
     );
+    add(&conductor, "Survives refusal");
+    projects.close(WAIT).unwrap();
+    other.close(None, WAIT);
+    let song = reopen_repo(&home.join("projects/Source")).unwrap().unwrap();
+    assert_eq!(song.content.project.tracks[0].name, "Survives refusal");
+}
 
-    let recovery = || {
-        crate::projects::file::decode(&std::fs::read(data.join("autosave.kmproj")).unwrap())
-            .unwrap()
-    };
-    std::thread::scope(|scope| {
-        let save = scope.spawn(|| projects.save_as("Second", false));
-        captured.recv_timeout(WAIT).unwrap();
-        add_track(&conductor, "Incoming keys");
-        projects.checkpoint(&conductor.view().session, Vec::new());
-        let during = recovery();
-        resume.send(()).unwrap();
-        save.join().unwrap().unwrap();
-        assert_eq!(during.name.as_deref(), Some("First"));
-        assert_eq!(during.content.project.tracks[0].name, "Incoming keys");
-    });
-    let after = recovery();
-    assert_eq!(after.name.as_deref(), Some("Second"));
-    assert!(after.unsaved);
-    assert_eq!(after.content.project.tracks[0].name, "Incoming keys");
-    let named = std::fs::read(data.join("projects/Second.kmproj")).unwrap();
-    assert!(
-        crate::projects::file::decode(&named)
+#[test]
+fn export_import_and_restart_keep_the_complete_project_and_sound() {
+    let home = test_dir("folder-portable");
+    let (conductor, projects) = start(&home);
+    let content = full_content(7);
+    let original = home.join("Song.kmproj");
+    let bytes = encode(&content, None, false).unwrap();
+    std::fs::write(&original, &bytes).unwrap();
+    projects.import(&original).unwrap();
+    assert_eq!(projects.status().name, "Song");
+    assert_eq!(
+        conductor.view().opened.as_ref().unwrap().states,
+        content.states
+    );
+    let copy = home.join("copy.kmproj");
+    projects.export(&copy, false).unwrap();
+    assert!(projects.export(&copy, false).is_err());
+    assert_eq!(
+        decode(&std::fs::read(&copy).unwrap()).unwrap().content,
+        content
+    );
+    projects.engine(Arc::new(|_, _| Ok(patch(9))));
+    projects.export(&copy, true).unwrap();
+    assert_eq!(
+        decode(&std::fs::read(copy).unwrap())
             .unwrap()
             .content
-            .project
-            .tracks
-            .is_empty()
+            .states,
+        patch(9)
     );
+    projects.close(WAIT).unwrap();
+    let (conductor, projects) = start(&home);
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(9));
+    assert_eq!(std::fs::read(original).unwrap(), bytes);
+    projects.close(WAIT).unwrap();
 }
 
 #[test]
-fn a_newer_plugin_checkpoint_at_the_same_revision_survives_save_as() {
-    use crate::engine::supervisor::SlotKey;
-    use crate::model::TrackId;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU8};
-
-    let data = home("save-preload-patch");
-    let session = super::project_file_tests::full();
-    let conductor = spawn(session, Box::new(|_| true)).0;
-    let projects = Handle::start(conductor.clone(), data.clone());
-    projects.save_as("First", false).unwrap();
-    let patch = |v| {
-        vec![(
-            SlotKey::Instrument { track: TrackId(0) },
-            "clap:test.synth".into(),
-            vec![v],
-        )]
-    };
-    let (capture, captured) = crossbeam_channel::bounded(1);
-    let (resume, resumed) = crossbeam_channel::bounded(1);
-    let first = AtomicBool::new(true);
-    let value = Arc::new(AtomicU8::new(1));
-    let live = value.clone();
-    projects.engine(
-        Arc::new(move |_, _| {
-            let captured = patch(live.load(Ordering::Relaxed));
-            if first.swap(false, Ordering::Relaxed) {
-                capture.send(()).unwrap();
-                resumed.recv_timeout(WAIT).unwrap();
-            }
-            Ok(captured)
-        }),
-        unchanged(),
+fn legacy_projects_convert_by_name_once_and_invalid_files_stay_listed() {
+    let home = test_dir("folder-legacy");
+    let root = home.join("projects");
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("Song.kmproj");
+    let bytes = encode(&full_content(3), Some("Song"), false).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    std::fs::write(root.join("Broken.kmproj"), b"broken").unwrap();
+    let (conductor, projects) = start(&home);
+    assert!(!root.join("Song").exists());
+    assert!(
+        projects
+            .list()
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "Broken" && p.error.is_some())
     );
-
-    std::thread::scope(|scope| {
-        let save = scope.spawn(|| projects.save_as("Second", false));
-        captured.recv_timeout(WAIT).unwrap();
-        value.store(2, Ordering::Relaxed);
-        projects.checkpoint(&conductor.view().session, patch(2));
-        resume.send(()).unwrap();
-        save.join().unwrap().unwrap();
-    });
-    let bytes = std::fs::read(data.join("autosave.kmproj")).unwrap();
-    let recovered = crate::projects::file::decode(&bytes).unwrap();
-    assert_eq!(recovered.name.as_deref(), Some("Second"));
-    assert_eq!(recovered.content.states, patch(2));
+    assert!(projects.open("Broken", Author::Api).is_err());
+    assert!(!root.join("Broken").exists());
+    projects.open("Song", Author::Api).unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(3));
+    projects.new_project(Author::User).unwrap();
+    std::fs::write(&source, b"old file is no longer used").unwrap();
+    projects.open("Song", Author::Api).unwrap();
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(3));
+    assert!(
+        projects
+            .list()
+            .unwrap()
+            .iter()
+            .find(|p| p.name == "Song")
+            .unwrap()
+            .error
+            .is_none()
+    );
+    projects.close(WAIT).unwrap();
 }
 
 #[test]
-fn an_open_reports_when_only_the_recovery_write_failed() {
-    let data = home("open-recovery-error");
-    let (conductor, projects) = restart(&data);
-    projects.save_as("First", false).unwrap();
-    add_track(&conductor, "Second");
-    projects.save_as("Second", false).unwrap();
-    let path = data.join("autosave.kmproj");
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-
-    let error = projects.open("First", false, Author::User).unwrap_err();
-    assert!(error.contains("took effect"), "{error}");
-    assert_eq!(projects.status().name.as_deref(), Some("First"));
+fn an_old_autosave_is_recovered_once_and_discarded_files_require_explicit_import() {
+    let home = test_dir("folder-old-autosave");
+    let root = home.join("projects");
+    std::fs::create_dir(&root).unwrap();
+    let auto = encode(&full_content(2), Some("Earlier"), true).unwrap();
+    let discarded = encode(&full_content(8), None, false).unwrap();
+    std::fs::write(home.join("autosave.kmproj"), &auto).unwrap();
+    std::fs::write(root.join("Recovered.kmproj"), &auto).unwrap();
+    let discarded_file = home.join("discarded.kmproj");
+    std::fs::write(&discarded_file, &discarded).unwrap();
+    let (conductor, projects) = start(&home);
+    assert_eq!(projects.status().name, "Recovered 2");
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(2));
+    projects.new_project(Author::User).unwrap();
+    let fresh = projects.status().name;
+    projects.close(WAIT).unwrap();
+    let (conductor, projects) = start(&home);
+    assert_eq!(projects.status().name, fresh);
     assert!(conductor.view().session.project.tracks.is_empty());
-    std::fs::remove_dir(&path).unwrap();
-    projects.autosave().unwrap();
-    let saved = crate::projects::file::decode(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved.name.as_deref(), Some("First"));
+    projects.import(&discarded_file).unwrap();
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(8));
+    assert_eq!(std::fs::read(home.join("autosave.kmproj")).unwrap(), auto);
+    assert_eq!(std::fs::read(discarded_file).unwrap(), discarded);
+    projects.close(WAIT).unwrap();
 }
 
 #[test]
-fn a_restart_keeps_unsaved_changes_unsaved() {
-    let data = home("restart-unsaved");
-    {
-        let (conductor, projects) = restart(&data);
-        add_track(&conductor, "Bass");
-        projects.save_as("Song", false).unwrap();
-        set_tempo(&conductor, 140.0);
-        projects.autosave().unwrap();
-    }
-    let (conductor, projects) = restart(&data);
-    assert_eq!(conductor.view().session.project.tempo.bpm, 140.0);
-    let status = projects.status();
-    assert_eq!((status.name.as_deref(), status.dirty), (Some("Song"), true));
-    let refused = projects.new_project(false, Author::User).unwrap_err();
-    assert_eq!(refused, UNSAVED);
-}
-
-/// While the instance on `data` runs, another one saves "Song" with a
-/// second track (it does not have the autosave, which the first holds).
-fn saved_elsewhere(data: &std::path::Path) {
-    let other = conductor();
-    let second = Handle::start(other.clone(), data.to_path_buf());
-    assert!(!second.autosaves());
-    second.open("Song", true, Author::User).unwrap();
-    add_track(&other, "Drums");
-    second.save().unwrap();
+fn an_edit_during_checkpoint_capture_leaves_the_newer_revision_untagged() {
+    let home = test_dir("folder-checkpoint-race");
+    let (conductor, projects) = start(&home);
+    let once = Arc::new(std::sync::Once::new());
+    let editor = conductor.clone();
+    projects.engine(Arc::new(move |_, _| {
+        once.call_once(|| add(&editor, "Landed during capture"));
+        Ok(Vec::new())
+    }));
+    assert!(projects.checkpoint("Earlier", Author::User).is_err());
+    assert!(projects.status().checkpoints.is_empty());
+    let name = projects.status().name;
+    projects.close(WAIT).unwrap();
+    let song = reopen_repo(&home.join("projects").join(name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(song.content.project.tracks[0].name, "Landed during capture");
 }
 
 #[test]
-fn a_restart_takes_up_what_another_instance_saved_since() {
-    let data = home("restart-moved");
-    {
-        let (conductor, projects) = restart(&data);
-        add_track(&conductor, "Bass");
-        projects.save_as("Song", false).unwrap();
-        saved_elsewhere(&data);
-    }
-    let (conductor, projects) = restart(&data);
-    assert_eq!(conductor.view().session.project.tracks.len(), 2);
-    assert!(!projects.status().dirty);
-    projects.save().unwrap();
-}
-
-#[test]
-fn a_clean_restart_keeps_the_newest_plugin_patch() {
-    use crate::engine::supervisor::SlotKey;
-    use crate::model::TrackId;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU8;
-
-    let slot = SlotKey::Instrument { track: TrackId(0) };
-    let patch = move |byte| vec![(slot, "clap:test.synth".into(), vec![byte])];
-
-    for saved_elsewhere in [false, true] {
-        let data = home("restart-patch");
-        {
-            let session = super::project_file_tests::full();
-            let first = Handle::start(spawn(session, Box::new(|_| true)).0, data.clone());
-            let byte = Arc::new(AtomicU8::new(1));
-            let live = byte.clone();
-            first.engine(
-                Arc::new(move |_, _| Ok(patch(live.load(Ordering::Relaxed)))),
-                unchanged(),
-            );
-            first.save_as("Song", false).unwrap();
-            if saved_elsewhere {
-                let second = Handle::start(conductor(), data.clone());
-                assert!(!second.autosaves());
-                second.open("Song", false, Author::User).unwrap();
-                second.engine(Arc::new(move |_, _| Ok(patch(2))), unchanged());
-                second.save().unwrap();
-            } else {
-                byte.store(2, Ordering::Relaxed);
-                first.autosave().unwrap();
-            }
+fn a_forced_capture_failure_preserves_the_source_and_selected_folder() {
+    let home = test_dir("folder-refusal");
+    let (conductor, projects) = start(&home);
+    projects.rename("Source").unwrap();
+    projects.duplicate("Target", Author::User).unwrap();
+    projects.open("Source", Author::User).unwrap();
+    let epoch = conductor.view().epoch();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let capture = failing.clone();
+    projects.engine(Arc::new(move |_, _| {
+        if capture.load(Ordering::Acquire) {
+            Err("cannot read the sound".into())
+        } else {
+            Ok(Vec::new())
         }
-        let (conductor, projects) = restart(&data);
-        assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(2));
-        projects.save().unwrap();
-        let bytes = std::fs::read(data.join("projects/Song.kmproj")).unwrap();
-        assert_eq!(
-            crate::projects::file::decode(&bytes)
-                .unwrap()
-                .content
-                .states,
-            patch(2)
-        );
-    }
-}
-
-#[test]
-fn unsaved_changes_from_before_a_restart_do_not_write_over_a_newer_save() {
-    let data = home("restart-conflict");
-    {
-        let (conductor, projects) = restart(&data);
-        add_track(&conductor, "Bass");
-        projects.save_as("Song", false).unwrap();
-        set_tempo(&conductor, 140.0);
-        projects.autosave().unwrap();
-        saved_elsewhere(&data);
-    }
-    let (conductor, projects) = restart(&data);
-    assert_eq!(conductor.view().session.project.tempo.bpm, 140.0);
-    assert!(projects.status().dirty);
-    let refused = projects.save().unwrap_err();
-    assert!(refused.contains("saved elsewhere"), "{refused}");
-}
-
-#[test]
-fn a_checkpoint_keeps_the_session_for_the_next_start() {
-    let data = home("checkpoint");
-    {
-        let (conductor, projects) = restart(&data);
-        add_track(&conductor, "Bass");
-        let view = conductor.view();
-        projects.checkpoint(&view.session, Vec::new());
-    }
-    let (conductor, _) = restart(&data);
-    assert_eq!(conductor.view().session.project.tracks[0].name, "Bass");
-}
-
-/// An engine whose instrument on track 0 has the patch `byte` and changed
-/// its state `changes` times; it does not answer a save (`strict`).
-fn engine_on(
-    projects: &Handle,
-) -> (
-    std::sync::Arc<std::sync::atomic::AtomicU64>,
-    Vec<crate::engine::supervisor::Seed>,
-) {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    let slot = crate::engine::supervisor::SlotKey::Instrument {
-        track: crate::model::TrackId(0),
-    };
-    let patch = vec![(slot, "clap:test.synth".to_string(), vec![7])];
-    let last = patch.clone();
-    let changes = Arc::new(AtomicU64::new(0));
-    let count = changes.clone();
-    projects.engine(
-        Arc::new(move |_, strict| match strict {
-            true => Err("the synth did not answer".into()),
-            false => Ok(last.clone()),
-        }),
-        Arc::new(move || count.load(Ordering::Relaxed)),
+    }));
+    assert_eq!(
+        projects.open("Target", Author::User).unwrap_err(),
+        "cannot read the sound"
     );
-    (changes, patch)
-}
-
-fn recovered(data: &std::path::Path, file: &str) -> crate::projects::file::Read {
-    crate::projects::file::decode(&std::fs::read(data.join(file)).unwrap()).unwrap()
+    assert_eq!(conductor.view().epoch(), epoch);
+    assert_eq!(projects.status().name, "Source");
+    assert_eq!(
+        std::fs::read_to_string(home.join("current-project")).unwrap(),
+        "Source"
+    );
+    failing.store(false, Ordering::Release);
+    add(&conductor, "Still editable");
+    projects.close(WAIT).unwrap();
 }
 
 #[test]
-fn a_plugin_change_alone_is_unsaved_work_also_after_a_restart() {
-    let data = home("plugin-change");
-    {
-        let (conductor, projects) = restart(&data);
-        add_track(&conductor, "Bass");
-        projects.save_as("Song", false).unwrap();
-        let (changes, patch) = engine_on(&projects);
-        assert!(!projects.status().dirty);
-        changes.fetch_add(1, Ordering::Relaxed);
-        assert!(projects.status().dirty, "a patch picked in the plugin");
-        let refused = projects.new_project(false, Author::User).unwrap_err();
-        assert_eq!(refused, UNSAVED);
-        // The autosave takes the last known patch when the plugin is silent.
-        assert!(projects.save().is_err());
-        projects.autosave().unwrap();
-        let autosave = recovered(&data, "autosave.kmproj");
-        assert!(autosave.unsaved);
-        assert_eq!(autosave.content.states, patch);
+fn a_selection_write_failure_keeps_the_outgoing_project_available() {
+    let home = test_dir("folder-selection-error");
+    let (conductor, projects) = start(&home);
+    projects.rename("Source").unwrap();
+    projects.duplicate("Target", Author::User).unwrap();
+    projects.open("Source", Author::User).unwrap();
+    let epoch = conductor.view().epoch();
+    let selection = home.join("current-project");
+    std::fs::remove_file(&selection).unwrap();
+    std::fs::create_dir(&selection).unwrap();
+    assert!(projects.open("Target", Author::User).is_err());
+    assert_eq!(conductor.view().epoch(), epoch);
+    assert_eq!(projects.status().name, "Source");
+    std::fs::remove_dir(&selection).unwrap();
+    add(&conductor, "After refusal");
+    projects.open("Target", Author::User).unwrap();
+    let source = reopen_repo(&home.join("projects/Source")).unwrap().unwrap();
+    assert_eq!(source.content.project.tracks[0].name, "After refusal");
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn closing_or_checkpointing_an_open_project_cannot_reuse_sound_from_a_previous_epoch() {
+    let home = test_dir("folder-late-sound");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Song.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let old = conductor.view().session.clone();
+    projects.new_project(Author::User).unwrap();
+    projects.before_plugin_load(&old, patch(9));
+    if have_git() {
+        projects.checkpoint("Fresh", Author::User).unwrap();
     }
-    let (_, projects) = restart(&data);
-    let status = projects.status();
-    assert_eq!((status.name.as_deref(), status.dirty), (Some("Song"), true));
-    let refused = projects.new_project(false, Author::User).unwrap_err();
-    assert_eq!(refused, UNSAVED);
+    let name = projects.status().name;
+    projects.close(WAIT).unwrap();
+    let fresh = reopen_repo(&home.join("projects").join(name))
+        .unwrap()
+        .unwrap();
+    assert!(fresh.content.states.is_empty());
+    let first = reopen_repo(&home.join("projects/Song")).unwrap().unwrap();
+    assert_eq!(first.content.states, patch(1));
 }
 
 #[test]
-fn a_discarded_project_is_kept_before_the_open_takes_effect() {
-    let data = home("discard-first");
-    let (conductor, projects) = restart(&data);
-    projects.save_as("Empty", false).unwrap();
-    let (_, patch) = engine_on(&projects);
-    add_track(&conductor, "Bass");
-    std::fs::create_dir(data.join("discarded.next.kmproj")).unwrap();
-    let refused = projects.open("Empty", true, Author::User).unwrap_err();
-    assert!(refused.contains("could not be kept"), "{refused}");
-    assert_eq!(conductor.view().session.project.tracks.len(), 1);
-
-    std::fs::remove_dir(data.join("discarded.next.kmproj")).unwrap();
-    projects.open("Empty", true, Author::User).unwrap();
-    assert!(conductor.view().session.project.tracks.is_empty());
-    let discarded = recovered(&data, "discarded.kmproj").content;
-    assert_eq!(discarded.project.tracks[0].name, "Bass");
-    assert_eq!(discarded.states, patch, "with the last known patch");
-    assert!(!data.join("discarded.next.kmproj").exists());
-}
-
-#[test]
-fn an_open_waits_a_moment_for_a_take_that_just_ended() {
-    let data = home("take-pending");
-    let conductor = conductor();
-    let projects = Handle::start(conductor.clone(), data.clone());
-    projects.save_as("Empty", false).unwrap();
+fn pending_midi_takes_and_active_recording_keep_the_outgoing_project_selected() {
+    let home = test_dir("folder-pending-take");
+    let (conductor, projects) = start(&home);
+    projects.rename("Empty").unwrap();
+    projects.new_project(Author::User).unwrap();
+    let source = projects.status().name;
+    add(&conductor, "Piano");
     let pending = &conductor.shared().take_pending;
     pending.store(true, Ordering::Release);
-    let refused = projects.open("Empty", false, Author::User).unwrap_err();
     assert_eq!(
-        refused, TAKE_PENDING,
-        "a take that never lands holds it off"
+        projects.open("Empty", Author::User).unwrap_err(),
+        TAKE_PENDING
     );
-
-    // The MIDI thread lands the take, then says it is done.
-    let land = |name: &'static str| {
-        let midi = conductor.clone();
-        pending.store(true, Ordering::Release);
-        std::thread::spawn(move || {
+    assert_eq!(projects.status().name, source);
+    pending.store(false, Ordering::Release);
+    edit(
+        &conductor,
+        vec![
+            Command::Record {
+                track: Some(TrackId(0)),
+            },
+            Command::Play,
+        ],
+    );
+    assert_eq!(
+        projects.open("Empty", Author::User).unwrap_err(),
+        crate::projects::RECORDING
+    );
+    edit(&conductor, vec![Command::Stop]);
+    pending.store(true, Ordering::Release);
+    std::thread::scope(|s| {
+        s.spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
-            add_track(&midi, name);
-            midi.shared().take_pending.store(false, Ordering::Release);
-        })
-    };
-    let landing = land("Take 1");
-    let refused = projects.open("Empty", false, Author::User).unwrap_err();
-    assert_eq!(refused, UNSAVED, "the take is judged with the project");
-    landing.join().unwrap();
-    let landing = land("Take 2");
-    projects.open("Empty", true, Author::User).unwrap();
-    landing.join().unwrap();
-    assert!(conductor.view().session.project.tracks.is_empty());
-    let discarded = recovered(&data, "discarded.kmproj").content;
-    let names: Vec<_> = discarded.project.tracks.iter().map(|t| &t.name).collect();
-    assert_eq!(names, ["Take 1", "Take 2"]);
+            add(&conductor, "Final take");
+            pending.store(false, Ordering::Release);
+        });
+        projects.open("Empty", Author::User).unwrap();
+    });
+    let old = reopen_repo(&home.join("projects").join(source))
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.content.project.tracks[1].name, "Final take");
+    projects.close(WAIT).unwrap();
 }

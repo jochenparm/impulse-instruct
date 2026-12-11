@@ -818,12 +818,11 @@ impl FakeEngine {
 }
 
 #[test]
-fn large_states_wait_for_a_save_an_undo_or_close() {
+fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     if !have_git() {
         return;
     }
     let dir = test_dir("large-state");
-    let home = test_dir("large-state-home");
     let journal = Journal::start(dir.clone());
     let known: Known = Box::new(|key| key == "clap:big.pad");
     let (handle, _ports, _thread) = conductor::spawn(Session::default(), known);
@@ -871,22 +870,23 @@ fn large_states_wait_for_a_save_an_undo_or_close() {
     let log = git_out(&dir, &["log", "-2", "--format=%s"]);
     assert_eq!(log, "undo Tempo\nKeep plugin sounds\n");
 
-    // A save is a checkpoint.
-    let projects = crate::projects::Handle::start(handle.clone(), home.clone());
-    projects.journal(journal.sender());
     let bigger = vec![0xCD; LARGE_STATE_BYTES + 128];
     engine.change(state(bigger.clone()));
-    let saved = state(bigger.clone());
-    projects.engine(Arc::new(move |_, _| Ok(saved.clone())), Arc::new(|| 0));
     journal.flush(Duration::from_secs(5)).unwrap();
     assert_eq!(std::fs::read(&state_file).unwrap(), big);
-    projects.save_as("Song", false).unwrap();
+    let rev = handle.view().session.project.rev;
+    handle
+        .persist_journal(
+            rev,
+            state(bigger.clone()),
+            Some(("Song".into(), Author::User)),
+        )
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
     journal.flush(Duration::from_secs(5)).unwrap();
     assert_eq!(std::fs::read(&state_file).unwrap(), bigger);
-    assert_eq!(
-        git_out(&dir, &["log", "-1", "--format=%s"]),
-        "Save \"Song\"\n"
-    );
+    assert_eq!(git_out(&dir, &["log", "-1", "--format=%s"]), "Song\n");
 
     // Close takes the last states of the revision it is at.
     let biggest = vec![0xEF; LARGE_STATE_BYTES + 256];
@@ -901,7 +901,6 @@ fn large_states_wait_for_a_save_an_undo_or_close() {
     let rec = reopen_repo(&dir).unwrap().unwrap();
     assert_eq!(rec.content.states, state(biggest));
     let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(home);
 }
 
 #[test]
