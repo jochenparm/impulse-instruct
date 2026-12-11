@@ -478,6 +478,37 @@ fn a_clip_heard_once_another_project_is_open_is_refused_not_asked() {
     );
 }
 
+#[test]
+fn a_spoken_request_still_waiting_when_another_project_opens_says_why_it_ends() {
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    // The typed request before it keeps the Producer busy for a while.
+    let slow = crate::llm::mock::Scripted {
+        reply: says("One."),
+        delay: Duration::from_millis(500),
+    };
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        agent::scripted_models(vec![slow], vec![]),
+        outside(Arc::new(Heard::default()), Ok("set the tempo to 97")),
+    );
+    let _typed = agents.ask("one");
+    let spoken = agents.hear(clip(1.0));
+    let spoken = spoken
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(agents.status(|s| s.busy), "the spoken request waits");
+    let opened = conductor.open(Session::default(), vec![], Author::Api, "Open");
+    opened.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (landed, lines) = spoken.answer.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!landed);
+    assert_eq!(
+        lines.last().map(|l| l.text.as_str()),
+        Some("What you said was for the project before; say it again.")
+    );
+}
+
 // ─── against the real services ────────────────────────────────────────────────
 
 /// One line there and back: the speech model says it, the transcription

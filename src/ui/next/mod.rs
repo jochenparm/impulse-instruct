@@ -183,7 +183,7 @@ impl eframe::App for Shell {
             self.workspace.band = Default::default();
             self.projects.reset_project();
             self.workspace.studio.reset_project();
-            self.ask = Default::default();
+            self.ask = self.ask.reopened();
             self.transport = Default::default();
             cancel_project_drag(root.ctx());
             egui::Popup::close_all(root.ctx());
