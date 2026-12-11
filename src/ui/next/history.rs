@@ -120,11 +120,17 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
                 .show(ui, |ui| {
                     for (index, step) in steps.iter().enumerate().rev() {
                         let (author, what) = parts(step);
-                        let row =
-                            ui.selectable_label(index + 1 == cursor, format!("{author}: {what}"));
+                        let row = ui
+                            .push_id(("history.older", step.id), |ui| {
+                                ui.selectable_label(
+                                    index + 1 == cursor,
+                                    format!("{author}: {what}"),
+                                )
+                            })
+                            .inner;
                         probe::identify(&row, &format!("history.older.{}", step.id));
                         if row.clicked() {
-                            drop(handle.go_to(index + 1));
+                            drop(handle.go_to(step.id));
                             ui.close();
                         }
                     }
@@ -134,8 +140,16 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         older.response.on_hover_text("Every step");
     }
     for index in shown {
-        if chip(ui, &steps[index], index, cursor).clicked() {
-            drop(handle.go_to(index + 1));
+        let step = &steps[index];
+        // The widget follows its step, so a press held across a new step stays on this chip.
+        let clicked = ui
+            .push_id(("history.step", step.id), |ui| {
+                chip(ui, step, index, cursor)
+            })
+            .inner
+            .clicked();
+        if clicked {
+            drop(handle.go_to(step.id));
         }
     }
 }

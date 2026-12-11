@@ -87,8 +87,9 @@ fn the_conductor_goes_to_a_step_as_one_new_revision() {
         handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
     }
     let before = handle.view();
+    let [first, _, third] = [0, 1, 2].map(|i| chip_request(&before, i));
     assert_eq!(
-        handle.go_to(1).recv_timeout(wait).unwrap().as_deref(),
+        handle.go_to(first).recv_timeout(wait).unwrap().as_deref(),
         Some("go to tempo 90")
     );
     let view = handle.view();
@@ -99,25 +100,71 @@ fn the_conductor_goes_to_a_step_as_one_new_revision() {
     assert_eq!(view.session.project.tempo.bpm, 90.0);
     assert_eq!(view.session.project.rev, before.session.project.rev + 1);
     assert_eq!(
-        handle.go_to(1).recv_timeout(wait).unwrap(),
+        handle.go_to(first).recv_timeout(wait).unwrap(),
         None,
         "nothing moved"
     );
     assert_eq!(
-        handle.go_to(0).recv_timeout(wait).unwrap().as_deref(),
-        Some("go to the start")
-    );
-    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
-    assert_eq!(
         handle.redo().recv_timeout(wait).unwrap().as_deref(),
-        Some("tempo 90")
+        Some("tempo 100")
     );
-    handle.go_to(3).recv_timeout(wait).unwrap();
+    handle.go_to(third).recv_timeout(wait).unwrap();
     assert_eq!(handle.view().session.project.tempo.bpm, 110.0);
     // A request from a window that still shows another project moves nothing.
     let stale = handle.in_epoch(before.epoch() + 1);
-    assert_eq!(stale.go_to(0).recv_timeout(wait).unwrap(), None);
+    assert_eq!(stale.go_to(first).recv_timeout(wait).unwrap(), None);
     assert_eq!(handle.view().history_cursor, 3);
+}
+
+/// What a history chip sends when clicked: the step it shows.
+fn chip_request(view: &crate::conductor::View, index: usize) -> u64 {
+    view.history[index].id
+}
+
+#[test]
+fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
+    use crate::command::{At, Command, Session, Transaction};
+    use std::time::Duration;
+    let wait = Duration::from_secs(2);
+    let (handle, _ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let tempo = |bpm: f64| {
+        let tx = Transaction {
+            author: Author::Api,
+            label: format!("tempo {bpm}"),
+            at: At::Now,
+            cmds: vec![Command::SetTempo { bpm }],
+        };
+        handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+    };
+    for bpm in [90.0, 100.0, 110.0] {
+        tempo(bpm);
+    }
+    // The window shows the third step; meanwhile another writer undoes it
+    // and makes a new one in its place, then undoes twice.
+    let held = chip_request(&handle.view(), 2);
+    handle.undo().recv_timeout(wait).unwrap();
+    tempo(130.0);
+    handle.undo().recv_timeout(wait).unwrap();
+    handle.undo().recv_timeout(wait).unwrap();
+    let before = handle.view();
+    assert_eq!(handle.go_to(held).recv_timeout(wait).unwrap(), None);
+    assert_eq!(
+        handle.view().session.project.rev,
+        before.session.project.rev
+    );
+    assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
+
+    // Steps past the retention cap push the held first one out.
+    let held = chip_request(&handle.view(), 0);
+    for n in 0..200 {
+        tempo(60.0 + f64::from(n));
+    }
+    let before = handle.view();
+    assert_eq!(handle.go_to(held).recv_timeout(wait).unwrap(), None);
+    assert_eq!(
+        handle.view().session.project.rev,
+        before.session.project.rev
+    );
 }
 
 #[test]
