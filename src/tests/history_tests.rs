@@ -72,6 +72,55 @@ fn a_change_after_undo_clears_redo() {
 }
 
 #[test]
+fn the_conductor_goes_to_a_step_as_one_new_revision() {
+    use crate::command::{At, Command, Session, Transaction};
+    use std::time::Duration;
+    let wait = Duration::from_secs(2);
+    let (handle, _ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    for bpm in [90.0, 100.0, 110.0] {
+        let tx = Transaction {
+            author: Author::User,
+            label: format!("tempo {bpm}"),
+            at: At::Now,
+            cmds: vec![Command::SetTempo { bpm }],
+        };
+        handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+    }
+    let before = handle.view();
+    assert_eq!(
+        handle.go_to(1).recv_timeout(wait).unwrap().as_deref(),
+        Some("go to tempo 90")
+    );
+    let view = handle.view();
+    assert_eq!(
+        (view.history_cursor, view.history.clone()),
+        (1, before.history.clone())
+    );
+    assert_eq!(view.session.project.tempo.bpm, 90.0);
+    assert_eq!(view.session.project.rev, before.session.project.rev + 1);
+    assert_eq!(
+        handle.go_to(1).recv_timeout(wait).unwrap(),
+        None,
+        "nothing moved"
+    );
+    assert_eq!(
+        handle.go_to(0).recv_timeout(wait).unwrap().as_deref(),
+        Some("go to the start")
+    );
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+    assert_eq!(
+        handle.redo().recv_timeout(wait).unwrap().as_deref(),
+        Some("tempo 90")
+    );
+    handle.go_to(3).recv_timeout(wait).unwrap();
+    assert_eq!(handle.view().session.project.tempo.bpm, 110.0);
+    // A request from a window that still shows another project moves nothing.
+    let stale = handle.in_epoch(before.epoch() + 1);
+    assert_eq!(stale.go_to(0).recv_timeout(wait).unwrap(), None);
+    assert_eq!(handle.view().history_cursor, 3);
+}
+
+#[test]
 fn replacing_redo_after_undo_to_the_depth_limit_keeps_the_parent() {
     let mut h = History::new(2);
     h.push_by(Author::Api, "first", 0);
