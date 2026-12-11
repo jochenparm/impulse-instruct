@@ -367,6 +367,16 @@ enum Ask {
         Vec<(SlotKey, String)>,
         Sender<Result<Vec<Seed>, String>>,
     ),
+    /// The project the states are of ([`View::epoch`]), and the states.
+    Restore(u64, Vec<Seed>, Sender<Result<Restored, String>>),
+}
+
+/// How [`Supervisor::restore_states`] went: the slots it set, and those it
+/// could not, with why.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Restored {
+    pub set: Vec<SlotKey>,
+    pub skipped: Vec<(SlotKey, String)>,
 }
 
 /// How everyone else reaches the supervisor.  Its thread ends, and kills
@@ -416,6 +426,17 @@ impl Supervisor {
     /// supervisor has opened it.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Put the plugin states of a step of the history (`seeds`, of the
+    /// project of `epoch`) into the plugins that run, as moving through the
+    /// history does: only where a state is not the one a plugin has, and as
+    /// the supervisor's own load does, so what a plugin reports while it
+    /// settles is no edit.  Never counted in
+    /// [`state_changes`](Self::state_changes).  Refused with
+    /// [`conductor::REPLACED`] once another project is open.
+    pub fn restore_states(&self, epoch: u64, seeds: Vec<Seed>) -> Result<Restored, String> {
+        self.ask(|reply| Ask::Restore(epoch, seeds, reply))
     }
 
     /// How often a plugin's state changed without a command: a state or
@@ -862,6 +883,27 @@ impl Slot {
             after_capture(self.saved.take(), self.dirty_since, &state, settles);
         Ok(state)
     }
+
+    /// Give the plugin `state` as the supervisor itself does (a project
+    /// opened, the history moved): what it reports while it settles, and a
+    /// knob turned in its window before, are no edit of the project.
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        self.request(Request::SetState, state)?;
+        self.saved = Some(state.to_vec());
+        self.dirty_since = None;
+        self.loaded_at = Some(Instant::now());
+        self.applied.clear();
+        self.gestures = Gestures::default();
+        self.refresh_parameters();
+        Ok(())
+    }
+}
+
+/// Whether a plugin must be given `wanted`: unless it is the state last
+/// known, with no change the plugin reported since, which `saved` would
+/// not hold yet.
+pub(crate) fn needs_state(saved: Option<&[u8]>, reported: Option<Instant>, wanted: &[u8]) -> bool {
+    reported.is_some() || saved != Some(wanted)
 }
 
 /// The last known state and the change reported since it, after `state`
@@ -1076,6 +1118,51 @@ impl State {
         }
     }
 
+    /// [`Supervisor::restore_states`]: as [`open`](Self::open) gives a
+    /// plugin that stays its state, once the engine is done with what it
+    /// sent it, but only the plugins whose state is not the one wanted.
+    fn restore(&mut self, seeds: &[Seed]) -> Restored {
+        let due = |slot: &Slot, plugin: &str, state: &[u8]| {
+            slot.state == SlotState::Running
+                && slot.plugin == plugin
+                && needs_state(slot.saved.as_deref(), slot.dirty_since, state)
+        };
+        let strips: BTreeSet<StripRef> = seeds
+            .iter()
+            .filter_map(|(key, plugin, state)| {
+                let slot = self.slots.get(key)?;
+                due(slot, plugin, state).then_some(slot.strip)
+            })
+            .collect();
+        if !strips.is_empty() {
+            self.settle(&strips);
+        }
+        let mut restored = Restored::default();
+        for (key, plugin, state) in seeds {
+            let why = match self.slots.get_mut(key) {
+                None => Some("it does not run".to_string()),
+                Some(slot) if slot.plugin != *plugin => {
+                    Some(format!("it plays {} now, not {plugin}", slot.plugin))
+                }
+                Some(slot) if slot.state != SlotState::Running => {
+                    Some(format!("{} is not running", slot.name))
+                }
+                Some(slot) if !due(slot, plugin, state) => None,
+                Some(slot) => match slot.load_state(state) {
+                    Ok(()) => {
+                        restored.set.push(*key);
+                        None
+                    }
+                    Err(why) => Some(format!("{} did not take it: {why}", slot.name)),
+                },
+            };
+            if let Some(why) = why {
+                restored.skipped.push((*key, why));
+            }
+        }
+        restored
+    }
+
     /// Make the plugins sound like a project that was just opened: none
     /// keeps a sound of the project before.  A plugin that runs in a slot
     /// of the same key, strip and plugin takes its saved state at once;
@@ -1115,18 +1202,8 @@ impl State {
             let kept = match state {
                 Some(state) if slot.state == SlotState::Running => {
                     let slot = self.slots.get_mut(&key).expect("listed above");
-                    match slot.request(Request::SetState, state) {
-                        Ok(_) => {
-                            slot.saved = Some(state.to_vec());
-                            slot.dirty_since = None;
-                            slot.loaded_at = Some(Instant::now());
-                            slot.applied.clear();
-                            // A knob turned in its window before is no edit
-                            // of this project.
-                            slot.gestures = Gestures::default();
-                            slot.refresh_parameters();
-                            true
-                        }
+                    match slot.load_state(state) {
+                        Ok(()) => true,
                         Err(why) => {
                             log::warn!("engine: {} did not take its saved state: {why}", slot.name);
                             false
@@ -1762,6 +1839,13 @@ impl State {
             }
             Ask::StatesFor(rev, slots, reply) => {
                 let result = self.states_for(rev, &slots);
+                Box::new(move || drop(reply.send(result)))
+            }
+            Ask::Restore(epoch, seeds, reply) => {
+                let result = match replaced(Some(epoch)) {
+                    true => Err(conductor::REPLACED.into()),
+                    false => Ok(self.restore(&seeds)),
+                };
                 Box::new(move || drop(reply.send(result)))
             }
         };
