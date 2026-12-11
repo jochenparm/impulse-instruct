@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::engine_tests::{SINE, sine_entry, sine_rig, sine_state};
+use super::engine_tests::{SINE, fixtures, sine_entry, sine_rig, sine_state};
 use crate::agent::sounds::{Sound, Sounds};
 use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
 use crate::conductor::REPLACED;
@@ -212,4 +212,53 @@ fn one_rescan_runs_at_a_time_and_a_failed_one_still_ends() {
     };
     assert_eq!(rescan.status(), failed);
     assert_eq!(registry.list().len(), 1, "a failed scan keeps the plugins");
+}
+
+#[test]
+fn the_waveform_shows_where_a_phrase_is_loud_however_short() {
+    let decaying = [[0.8, -0.2], [0.1, -0.6], [0.3, 0.0], [0.0, 0.1]];
+    assert_eq!(library::waveform(&decaying, 2), [0.8, 0.3]);
+    assert_eq!(library::waveform(&decaying[..1], 3), [0.8, 0.8, 0.8]);
+    assert_eq!(library::waveform(&[], 2), [0.0, 0.0]);
+}
+
+/// A kept sound at gain 0.75 and the test instrument's Quiet preset, at
+/// 0.25, through the test instrument in a helper of their own: neither
+/// sounds like its default gain, 0.5.  The phrase's notes have velocity
+/// 100 of 127.  Skipped when the helper is not built.
+#[test]
+fn a_kept_sound_and_a_preset_preview_through_their_own_patch() {
+    let Some(rig) = sine_rig() else { return };
+    let (helper, plugin) = fixtures().expect("the helper is built");
+    let home = home("preview");
+    let sounds = Sounds::at(&home);
+    let loud = sounds
+        .save(&quiet_sine("you"), &sine_state(0.75, 0.0))
+        .unwrap();
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    let presets = rig.supervisor.slot_presets(slot).unwrap();
+    assert_eq!(sounds.index(SINE, &presets), Ok(true));
+    let listed = library::sounds(&home);
+    let quiet = listed
+        .iter()
+        .find(|l| l.sound.name == "Quiet")
+        .expect("Quiet");
+
+    let registry = Registry::with(vec![sine_entry(plugin)]);
+    for (id, gain) in [(loud.as_str(), 0.75), (quiet.id.as_str(), 0.25)] {
+        let job = library::preview(&registry, &helper, &home, id, 48_000);
+        let preview = job
+            .wait(Duration::from_secs(60))
+            .expect("rendered")
+            .unwrap();
+        let loudest = preview.waveform.iter().copied().fold(0.0f32, f32::max);
+        let heard = gain * 100.0 / 127.0;
+        assert!(
+            (loudest - heard).abs() < 1e-3,
+            "{id}: {loudest}, not {heard}"
+        );
+        assert_eq!(preview.waveform.len(), library::WAVEFORM);
+        assert_eq!(preview.frames.len(), 96_000, "two seconds at 48 kHz");
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }
