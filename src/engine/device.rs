@@ -741,11 +741,23 @@ impl Audio {
         frames: Option<u32>,
         data_dir: &Path,
     ) -> Result<Switched, String> {
+        self.switch_with(data_dir, || (wanted.map(str::to_owned), frames))
+    }
+
+    /// Resolve a preference change while holding the same lock as the stream swap and save.
+    /// This lets Studio apply just its edited fields on top of any earlier switch.
+    pub(crate) fn switch_with(
+        &self,
+        data_dir: &Path,
+        choose: impl FnOnce() -> (Option<String>, Option<u32>),
+    ) -> Result<Switched, String> {
+        let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let (device, frames) = choose();
+        let wanted = device.as_deref();
         if let Some(frames) = frames.filter(|f| !FRAMES.contains(f)) {
             let (min, max) = (FRAMES.start(), FRAMES.end());
             return Err(format!("frames must be {min} to {max}, not {frames}"));
         }
-        let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(old) = output.as_mut() else {
             self.keep_device(data_dir, wanted, frames)?;
             let why = "no audio device plays now".into();
