@@ -64,6 +64,8 @@ pub struct Shell {
     /// Console lines seen at the last repaint.
     console_seen: u64,
     tempo_drag: Option<f64>,
+    meter_drag: Option<u8>,
+    swing_drag: Option<f64>,
     tracks: tracks::Tracks,
     monitor: monitor::MonitorPanel,
     mixer: mixer::Mixer,
@@ -99,6 +101,8 @@ impl Shell {
             instrument: Default::default(),
             console_seen: 0,
             tempo_drag: None,
+            meter_drag: None,
+            swing_drag: None,
             tracks: Default::default(),
             monitor: Default::default(),
             mixer: Default::default(),
@@ -120,6 +124,8 @@ impl Shell {
         self.handle = self.handle.in_epoch(self.epoch);
         self.projects.reset_project();
         self.tempo_drag = None;
+        self.meter_drag = None;
+        self.swing_drag = None;
         self.tracks = Default::default();
         self.instrument = Default::default();
         self.roll = Default::default();
@@ -196,7 +202,67 @@ impl Shell {
                 }
             });
             theme::screen_chip(ui, theme::VOID, |ui| {
-                ui.label(RichText::new(format!("{}/{}", tempo.num, tempo.den)).color(theme::HAZE));
+                let mut num = self.meter_drag.unwrap_or(tempo.num);
+                let edit = ui
+                    .add(
+                        egui::DragValue::new(&mut num)
+                            .range(1..=32)
+                            .speed(0.05)
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text("Beats per bar");
+                if edit.changed() {
+                    self.meter_drag = Some(num);
+                }
+                if !edit.dragged()
+                    && let Some(num) = self.meter_drag.take()
+                    && num != tempo.num
+                {
+                    let den = tempo.den;
+                    self.handle
+                        .user("Set time signature", Command::SetMeter { num, den });
+                }
+                ui.label("/");
+                let mut den = tempo.den;
+                egui::ComboBox::from_id_salt("meter-den")
+                    .width(32.0)
+                    .selected_text(den.to_string())
+                    .show_ui(ui, |ui| {
+                        for d in [1u8, 2, 4, 8, 16] {
+                            ui.selectable_value(&mut den, d, d.to_string());
+                        }
+                    })
+                    .response
+                    .on_hover_text("The note value of one beat");
+                if den != tempo.den {
+                    let num = tempo.num;
+                    self.handle
+                        .user("Set time signature", Command::SetMeter { num, den });
+                }
+            });
+            theme::screen_chip(ui, theme::VOID, |ui| {
+                let mut swing = self.swing_drag.unwrap_or(f64::from(tempo.swing) * 100.0);
+                let edit = ui
+                    .add(
+                        egui::DragValue::new(&mut swing)
+                            .range(0.0..=100.0)
+                            .speed(0.5)
+                            .fixed_decimals(0)
+                            .update_while_editing(false)
+                            .suffix("% swing"),
+                    )
+                    .on_hover_text("At 100 % the off-beat sixteenth sits at 75 % of its pair.");
+                if edit.changed() {
+                    self.swing_drag = Some(swing);
+                }
+                if !edit.dragged()
+                    && let Some(swing) = self.swing_drag.take()
+                {
+                    let swing = (swing / 100.0) as f32;
+                    if swing != tempo.swing {
+                        self.handle.user("Set swing", Command::SetSwing { swing });
+                    }
+                }
             });
             theme::screen_chip(ui, theme::VOID, |ui| {
                 let at = position(tick.max(0.0) as u64, tempo.bar_ticks());

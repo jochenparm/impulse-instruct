@@ -3,7 +3,7 @@ use egui::{RichText, ScrollArea, Ui};
 
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction};
 use crate::conductor::{Done, Handle};
-use crate::model::{ClipId, Project, TrackId};
+use crate::model::{ClipId, LockTarget, Project, TrackId};
 use crate::ui::{theme, widgets};
 
 /// Only the selection belongs to the window. Project data always comes from the conductor.
@@ -12,6 +12,30 @@ pub(crate) struct Tracks {
     pub track: Option<TrackId>,
     pub clip: Option<ClipId>,
     pending: Option<Receiver<Result<Done, Refusal>>>,
+}
+
+/// Agents leave a locked track or clip as it is. Only the user sets or lifts a lock.
+fn lock(ui: &mut Ui, project: &Project, handle: &Handle, target: LockTarget) {
+    let locked = project.is_locked(target);
+    let what = match target {
+        LockTarget::Clip(_) => "clip",
+        LockTarget::Track(_) | LockTarget::Param { .. } => "track",
+    };
+    let hint = if locked {
+        format!("Locked for agents. Click to unlock the {what}.")
+    } else {
+        format!("Lock the {what}: agents leave it as it is.")
+    };
+    let toggle = ui
+        .selectable_label(locked, RichText::new("lock").small())
+        .on_hover_text(hint);
+    if toggle.clicked() {
+        if locked {
+            handle.user(&format!("Unlock {what}"), Command::Unlock { target });
+        } else {
+            handle.user(&format!("Lock {what}"), Command::Lock { target });
+        }
+    }
 }
 
 impl Tracks {
@@ -82,7 +106,12 @@ impl Tracks {
         ScrollArea::vertical().id_salt("track_list").show(ui, |ui| {
             for track in &session.project.tracks {
                 ui.push_id(track.id, |ui| {
-                    let row = ui.selectable_label(self.track == Some(track.id), &track.name);
+                    let row = ui
+                        .horizontal(|ui| {
+                            lock(ui, &session.project, handle, LockTarget::Track(track.id));
+                            ui.selectable_label(self.track == Some(track.id), &track.name)
+                        })
+                        .inner;
                     if row.clicked() {
                         self.pending = None;
                         self.track = Some(track.id);
@@ -103,6 +132,7 @@ impl Tracks {
                                 .active_at(track.id, tick)
                                 .is_some_and(|a| a.clip == clip.id);
                             ui.horizontal(|ui| {
+                                lock(ui, &session.project, handle, LockTarget::Clip(clip.id));
                                 let action = if active { "Stop" } else { "Launch" };
                                 if ui
                                     .small_button(action)

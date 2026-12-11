@@ -270,6 +270,90 @@ fn moving_notes_stays_inside_the_clip_and_the_midi_range() {
 }
 
 #[test]
+fn editing_notes_keeps_their_ids_and_changes_only_the_given_fields() {
+    let s = bass();
+    let edit = |ids: Vec<u32>, vel, cond| Command::EditNotes {
+        clip: ClipId(1),
+        ids,
+        len: None,
+        vel,
+        prob: None,
+        ratchet: None,
+        cond,
+    };
+    let all = Command::EditNotes {
+        clip: ClipId(1),
+        ids: vec![1],
+        len: Some(120),
+        vel: Some(64),
+        prob: Some(0.5),
+        ratchet: Some(3),
+        cond: Some(Cond { a: 2, b: 4 }),
+    };
+    let edited = run(s.clone(), Author::User, vec![all]).unwrap().session;
+    let find = |s: &Session, id| {
+        *s.project.tracks[0].clips[0]
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap()
+    };
+    let one = find(&edited, 1);
+    assert_eq!(
+        (
+            one.start,
+            one.pitch,
+            one.len,
+            one.vel,
+            one.prob,
+            one.ratchet
+        ),
+        (480, 36, 120, 64, 0.5, 3)
+    );
+    assert_eq!(one.cond, Cond { a: 2, b: 4 });
+    assert_eq!(find(&edited, 2), find(&s, 2));
+
+    let again = run(
+        edited.clone(),
+        Author::User,
+        vec![edit(vec![1], Some(90), None)],
+    )
+    .unwrap()
+    .session;
+    let one = find(&again, 1);
+    assert_eq!((one.len, one.vel, one.ratchet), (120, 90, 3));
+    assert_eq!(one.cond, Cond { a: 2, b: 4 });
+
+    for bad in [
+        edit(vec![1], Some(0), None),
+        edit(vec![1], None, Some(Cond { a: 3, b: 2 })),
+        edit(vec![1, 9], Some(90), None),
+    ] {
+        assert!(run(s.clone(), Author::User, vec![bad]).is_err());
+    }
+    let locked = run(
+        s,
+        Author::User,
+        vec![Command::Lock {
+            target: LockTarget::Clip(ClipId(1)),
+        }],
+    )
+    .unwrap()
+    .session;
+    let soft = vec![edit(vec![1], Some(30), None)];
+    assert_eq!(
+        run(
+            locked.clone(),
+            Author::Agent("Bassist".into()),
+            soft.clone()
+        )
+        .unwrap_err(),
+        Refusal::Locked(LockTarget::Clip(ClipId(1)))
+    );
+    assert!(run(locked, Author::User, soft).is_ok());
+}
+
+#[test]
 fn shortening_a_clip_drops_the_notes_past_its_end() {
     let s = run(
         bass(),

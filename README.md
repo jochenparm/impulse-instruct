@@ -20,7 +20,9 @@ The Producer can list, save, open and start projects by name too, once its turn 
 
 ## Editing and playback
 
-Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
+Select a track to choose its instrument, open its native editor or search its parameters by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click a knob to lock it against agent edits, or click **lock** beside a track or clip in the track list to keep agents from changing it. Ctrl+Z undoes and Ctrl+Shift+Z redoes. The transport sets the tempo, the time signature and the swing. At 100 % swing the off-beat sixteenth sits at three quarters of its pair.
+
+In the **Piano roll**, click to add a note or select one. Drag to draw, drag a note to move it, or drag its right edge to change its length. **Grid** snaps from quarters down to thirty-seconds, triplets included; **Off** places notes to the tick. The selected note's row sets its length, velocity, probability, ratchet and condition: the pass it plays on out of every so many passes of the clip. Dragging one of these values is one undo step. A light line along a note's bottom shows its velocity, a dimmed note may skip a pass and marks inside a note show its repeats. Right-click a note to remove it.
 
 Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
 
@@ -46,7 +48,7 @@ Enter a musical request in the Producer panel, such as “keep the kick and give
 
 Agents can listen to the master, a track or a bus and get numbers back: level, balance across four frequency bands, stereo width, the lowest pitch, the chord and how busy the rhythm is. They hear what is playing now, so the song has to be running, and what an agent changes in a turn is heard on its next one.
 
-Ask the Producer to hire a player for a track or use a named style. From then on only that player writes its tracks' clips, notes and sound, while the Producer still plans, launches scenes and arranges. Each of the 29 styles describes its tempo, key, track line-up, effects and character. Switch **JAM** on to have the band compose one section while the previous section plays. The switch happens on a bar line, and completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
+Ask the Producer to hire a player for a track or use a named style. From then on only that player writes its tracks' clips, notes and sound, while the Producer still plans, launches scenes and arranges. You can also hire one yourself under **Hire a player**: give it a name, its tracks and, if you like, a sentence on how it plays. **Dismiss** beside a player gives its tracks back. Neither calls a model. Each of the 29 styles describes its tempo, key, track line-up, effects and character. Switch **JAM** on to have the band compose one section while the previous section plays. The switch happens on a bar line, and completed sections land on the timeline. **HEAT** controls how long a section lasts and how far the next one changes. At zero, the band holds the current section.
 
 Ask the Producer to keep an instrument sound under a name or find one by description. It renders a short phrase from the saved patch to tag the sound (how low it sits, bright or dark, short or sustained, wide or mono), even with playback stopped. The library stores patches in `~/.kapellmeister/sounds/` and indexes the factory or user presets each plugin exposes to the host. Many synthesizers keep their presets to their own browser and expose few or none. Undo can restore the instrument assignment after a sound change. To preserve its exact patch, ask the Producer to save it, wait for the library confirmation, then request the new sound in a separate turn.
 
@@ -95,8 +97,6 @@ To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/networ
 
 Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 
-- In the piano roll: velocity, changing a note's length, grids other than sixteenths, and a note's probability, ratchet and condition. Agents and the API can set all of them.
-- Locking a clip or a track from the window (parameters lock with Ctrl+click), controls for swing and time signature, and hiring or dismissing a player without the Producer.
 - A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
 
 ## Build and run
