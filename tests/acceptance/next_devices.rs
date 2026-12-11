@@ -245,4 +245,19 @@ fn ci_next_device_chain() {
             );
         }
     }
+
+    app.resize(800, 500);
+    let width = 800.0 / app.tree().pixels_per_point;
+    app.drag(&app.by_id("panel.browser.resize"), width, 0.0);
+    app.drag(&app.by_id("panel.band.resize"), -width, 0.0);
+    let tree = app.tree();
+    let left = tree.by_id("panel.browser.resize").unwrap().bounds.unwrap()[2];
+    let right = tree.by_id("panel.band.resize").unwrap().bounds.unwrap()[0];
+    for id in ["track.0.settings", "modulator.midi"] {
+        let [x, y, end, bottom] = tree.by_id(id).unwrap().bounds.unwrap();
+        assert!(
+            left <= x && end <= right && bottom - y == action[3] - action[1],
+            "{id} at {x}..{end} must fit on one line between {left} and {right}"
+        );
+    }
 }
