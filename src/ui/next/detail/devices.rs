@@ -145,7 +145,8 @@ impl Devices {
             color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         };
         let devices = devices::chain(project, strip, &engine.registry);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let first_row = ui.cursor().top();
             super::tabs(ui, selection, view, track, handle.clock().1);
             ui.label(RichText::new(&track.name).strong());
             let count = match devices.len() {
@@ -163,8 +164,26 @@ impl Devices {
             if let Some(message) = &self.actions.message {
                 super::note(ui, message);
             }
+            const MODULATE: &str = "Modulate MIDI CC";
+            let button_width = |label: &str| {
+                let text = egui::WidgetText::from(label).into_galley(
+                    ui,
+                    None,
+                    f32::INFINITY,
+                    egui::TextStyle::Button,
+                );
+                let padding =
+                    ui.spacing().button_padding.x + ui.visuals().widgets.inactive.bg_stroke.width;
+                text.size().x + 2.0 * padding
+            };
+            let actions_width = button_width(track::SETTINGS)
+                + ui.spacing().item_spacing.x
+                + button_width(MODULATE);
+            if ui.cursor().top() > first_row || ui.available_size_before_wrap().x < actions_width {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if kit::button(ui, "modulator.midi", "Modulate MIDI CC").clicked() {
+                if kit::button(ui, "modulator.midi", MODULATE).clicked() {
                     self.actions.modulation =
                         Some(modulation::Edit::cc(track, &view.session.project, 1));
                 }
