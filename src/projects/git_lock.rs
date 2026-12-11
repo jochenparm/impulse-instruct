@@ -10,7 +10,8 @@ use super::recovery::{
     atomic_write, file_type, read_regular_limit, rename_new, staging_dir, sync_dir,
 };
 
-const RECEIPT: &str = "local/git-publication";
+const REF_RECEIPT: &str = "local/git-publication";
+const INDEX_RECEIPT: &str = "local/git-index-publication";
 
 fn paths(dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let tag = rel
@@ -32,9 +33,6 @@ fn paths(dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
         }
         dest.push(component);
     }
-    if file_type(&dest)?.is_some_and(|t| !t.is_file()) {
-        return Err(format!("Invalid Git file {rel}"));
-    }
     Ok((dest, repo.join(format!("{rel}.lock"))))
 }
 
@@ -49,7 +47,12 @@ fn owns_lock(payload: &Path, lock: &Path) -> Result<bool, Fail> {
     }
     match lock.symlink_metadata() {
         Ok(meta) => Ok(meta.is_file() && source.dev() == meta.dev() && source.ino() == meta.ino()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENAMETOOLONG) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(io_fail(e)),
     }
 }
@@ -57,7 +60,12 @@ fn owns_lock(payload: &Path, lock: &Path) -> Result<bool, Fail> {
 /// Caller holds exclusive access to journal helpers. Other Git clients can keep
 /// their own locks: only the inode also named in our private receipt is ours.
 pub(super) fn retire(dir: &Path) -> Result<(), Fail> {
-    let receipt = dir.join(RECEIPT);
+    retire_one(dir, INDEX_RECEIPT)?;
+    retire_one(dir, REF_RECEIPT)
+}
+
+fn retire_one(dir: &Path, name: &str) -> Result<(), Fail> {
+    let receipt = dir.join(name);
     match file_type(&receipt)? {
         None => return Ok(()),
         Some(t) if t.is_dir() => {}
@@ -81,13 +89,35 @@ pub(super) fn publish(
     git: &Git,
     rel: &str,
     prepare: impl FnOnce(&Path) -> io::Result<()>,
-    check: impl FnOnce() -> Result<(), Fail>,
+    check: impl FnOnce() -> Result<bool, Fail>,
 ) -> Result<(), Fail> {
     let (dest, lock) = paths(&git.dir, rel)?;
     let local = git.dir.join("local");
-    let receipt = git.dir.join(RECEIPT);
+    let name = if rel == "index" {
+        INDEX_RECEIPT
+    } else {
+        REF_RECEIPT
+    };
+    let receipt = git.dir.join(name);
     let idle = git.wait_for_orphans()?;
-    retire(&git.dir)?;
+    retire_one(&git.dir, name)?;
+    if lock.file_name().expect("lock filename").len() > libc::NAME_MAX as usize {
+        return Err("The checkpoint name is too long for a Git reference lock"
+            .to_owned()
+            .into());
+    }
+    let parent = dest.parent().expect("Git file parent");
+    if file_type(parent)?.is_none() {
+        fs::create_dir(parent)
+            .and_then(|()| sync_dir(parent.parent().expect("ref parent")))
+            .map_err(io_fail)?;
+    }
+    if file_type(&dest)?.is_some_and(|t| !t.is_file()) {
+        return Err(format!("Invalid Git file {rel}").into());
+    }
+    if file_type(&lock)?.is_some() {
+        return Err(format!("Git file {} is locked", dest.display()).into());
+    }
     let stage = staging_dir(&local)?;
     let payload = stage.join("payload");
     prepare(&payload)
@@ -96,19 +126,16 @@ pub(super) fn publish(
         .map_err(io_fail)?;
     rename_new(&stage, &receipt)?;
     sync_dir(&local).map_err(io_fail)?;
-    let parent = dest.parent().expect("Git file parent");
-    if file_type(parent)?.is_none() {
-        fs::create_dir(parent)
-            .and_then(|()| sync_dir(parent.parent().expect("ref parent")))
-            .map_err(io_fail)?;
-    }
     // Git's lockfile convention excludes external writers before the expected ref is read.
     fs::hard_link(receipt.join("payload"), &lock)
         .map_err(|e| format!("cannot acquire {}: {e}", lock.display()))?;
     drop(idle);
     let result = check();
     let _idle = git.wait_for_orphans()?;
-    let result = result.and_then(|()| {
+    let result = result.and_then(|install| {
+        if !install {
+            return Ok(());
+        }
         if !owns_lock(&receipt.join("payload"), &lock)? {
             return Err("The Git publication lock changed".to_owned().into());
         }
@@ -116,6 +143,6 @@ pub(super) fn publish(
             .and_then(|()| sync_dir(parent))
             .map_err(io_fail)
     });
-    retire(&git.dir)?;
+    retire_one(&git.dir, name)?;
     result
 }

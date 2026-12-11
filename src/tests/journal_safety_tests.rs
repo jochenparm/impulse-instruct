@@ -1146,3 +1146,100 @@ fn recovery_retires_only_the_git_lock_linked_to_the_journal_receipt() {
     }
     assert_eq!(git_out(&dir, &["rev-parse", "main"]), before);
 }
+
+#[test]
+fn an_external_index_survives_journal_edits_and_a_changed_parent() {
+    if !have_git() {
+        return;
+    }
+    for commit_first in [true, false] {
+        let root = test_dir("git-user-index");
+        let dir = root.join("project");
+        let journal = Journal::start(dir.clone());
+        let tx = journal.sender();
+        let mut edits = tempo_sessions(2).into_iter();
+        tx.send(landed(edits.next().unwrap(), 1, "Start")).unwrap();
+        journal.flush(Duration::from_secs(8)).unwrap();
+        let note = dir.join("score-notes.txt");
+        std::fs::write(&note, b"first draft").unwrap();
+        git_out(&dir, &["add", "score-notes.txt"]);
+        if commit_first {
+            git_out(
+                &dir,
+                &[
+                    "-c",
+                    "user.name=Writer",
+                    "-c",
+                    "user.email=writer@example.invalid",
+                    "commit",
+                    "-qm",
+                    "External",
+                ],
+            );
+            std::fs::write(&note, b"second draft").unwrap();
+            git_out(&dir, &["add", "score-notes.txt"]);
+        }
+        let head = git_out(&dir, &["rev-parse", "main"]);
+        let external_index = std::fs::read(dir.join(".git/index")).unwrap();
+        tx.send(landed(edits.next().unwrap(), 2, "Change tempo"))
+            .unwrap();
+        let result = journal.flush(Duration::from_secs(8));
+        assert_eq!(
+            std::fs::read(dir.join(".git/index")).unwrap(),
+            external_index
+        );
+        if commit_first {
+            assert!(result.is_err());
+            assert_eq!(git_out(&dir, &["rev-parse", "main"]), head);
+        } else {
+            result.unwrap();
+            assert_ne!(git_out(&dir, &["rev-parse", "main"]), head);
+        }
+        journal.close(None, Duration::from_secs(8));
+    }
+}
+
+#[test]
+fn failed_checkpoint_enumeration_holds_offline_edits_until_history_is_ready() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("git-resume-tags");
+    let dir = root.join("project");
+    let binary = root.join("returning-git");
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: binary,
+            ..Default::default()
+        },
+    );
+    let tx = journal.sender();
+    let mut edits = tempo_sessions(2).into_iter();
+    tx.send(landed(edits.next().unwrap(), 1, "Offline"))
+        .unwrap();
+    journal.flush(Duration::from_secs(8)).unwrap();
+    let file = dir.join("project.json");
+    let before = std::fs::read(&file).unwrap();
+    write_script(
+        &root,
+        "returning-git",
+        "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = 'refs/tags/checkpoints/' ]; then exit 7; fi; done\nexec git \"$@\"\n",
+    );
+    wait_until(
+        "checkpoint inspection failed",
+        Duration::from_secs(8),
+        || journal.status().last_error.is_some(),
+    );
+    tx.send(landed(edits.next().unwrap(), 2, "Queued")).unwrap();
+    assert!(journal.flush(Duration::from_secs(8)).is_err());
+    assert!(!journal.status().history_enabled);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    write_script(&root, "returning-git", "#!/bin/sh\nexec git \"$@\"\n");
+    wait_until(
+        "complete history inspection followed by queued edit",
+        Duration::from_secs(8),
+        || journal.status().history_enabled && std::fs::read(&file).unwrap() != before,
+    );
+    journal.close(None, Duration::from_secs(8));
+}

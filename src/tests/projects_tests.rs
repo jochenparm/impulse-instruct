@@ -1046,3 +1046,28 @@ fn an_unwritable_home_does_not_publish_a_refused_project_next_to_its_source() {
     assert!(!home.join("projects/Attempt").exists());
     projects.close(WAIT).unwrap();
 }
+
+#[test]
+fn an_overlong_checkpoint_lock_cannot_strand_a_saved_project() {
+    let home = test_dir("folder-long-checkpoint");
+    let (_, projects) = start(&home);
+    let name = "é".repeat(42);
+    assert!(projects.checkpoint(&name, Author::User).is_err());
+    let dir = home.join("projects/Untitled");
+    let receipt = dir.join("local/git-publication");
+    assert!(!receipt.exists());
+    projects.close(WAIT).unwrap();
+    // An older writer could have durably recorded this impossible lock name.
+    std::fs::create_dir(&receipt).unwrap();
+    let encoded = "%C3%A9".repeat(42);
+    std::fs::write(
+        receipt.join("target"),
+        format!("refs/tags/checkpoints/{encoded}"),
+    )
+    .unwrap();
+    std::fs::write(receipt.join("payload"), b"pending").unwrap();
+    let (_, reopened) = start(&home);
+    reopened.checkpoint("Take", Author::User).unwrap();
+    assert!(!receipt.exists());
+    reopened.close(WAIT).unwrap();
+}
