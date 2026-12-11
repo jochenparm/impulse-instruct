@@ -94,10 +94,12 @@ pub enum Input {
     ClientChanged(i32),
     /// The kernel dropped a port, or all ports of a client.
     Removed { client: i32, port: Option<i32> },
-    /// A variable-length packet for the monitor (never forwarded by a route).
+    /// A variable-length packet for the monitor (never forwarded by a route):
+    /// its first bytes, as many as the monitor shows, and its whole length.
     SysEx {
         from: Addr,
         bytes: Vec<u8>,
+        len: usize,
         time: Option<Duration>,
     },
     /// MIDI from `from`, arrived at our port `at`, at queue time `time`
@@ -321,7 +323,7 @@ impl Client {
     }
 
     /// Deliver one complete, reviewed device template directly from our output port.
-    pub(super) fn send_sysex(&self, dest: Addr, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn send_sysex(&self, dest: Addr, bytes: &[u8]) -> Result<(), String> {
         let len = u32::try_from(bytes.len()).map_err(|_| "SysEx message too large")?;
         // SAFETY: ALSA copies the payload before the direct output call returns.
         unsafe {
@@ -426,10 +428,17 @@ impl Client {
                     // ALSA owns the variable-length event data until the next read.
                     let ext = ev.data.ext;
                     if !ext.ptr.is_null() && ext.len != 0 {
+                        // A patch dump can be long: copy only what the monitor shows.
+                        let len = ext.len as usize;
+                        let shown = len.min(super::monitor::SYSEX_SHOWN);
                         let bytes =
-                            std::slice::from_raw_parts(ext.ptr.cast::<u8>(), ext.len as usize)
-                                .to_vec();
-                        return Some(Input::SysEx { from, bytes, time });
+                            std::slice::from_raw_parts(ext.ptr.cast::<u8>(), shown).to_vec();
+                        return Some(Input::SysEx {
+                            from,
+                            bytes,
+                            len,
+                            time,
+                        });
                     }
                 }
                 if let Some(msg) = decode(ev) {

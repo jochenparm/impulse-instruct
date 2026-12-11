@@ -10,8 +10,8 @@ use serde::Deserialize;
 use crate::llm::chat::{ChatBackend, Item, Request, Stop, ToolDef};
 use crate::llm::tool_schema::strictify;
 use crate::midi::device::{
-    DeviceDefinition, DeviceProfile, Message, Parameter, TemplateByte, Variable, profile_dir,
-    profile_path,
+    DeviceDefinition, DeviceProfile, Message, Parameter, SYSEX_FRAME_MAX, TemplateByte, Variable,
+    profile_dir, profile_path,
 };
 
 const CHUNK_BYTES: usize = 8192;
@@ -63,7 +63,7 @@ fn take_chunk(text: &str) -> (&str, &str) {
 impl NamedParameter {
     fn into_entry(mut self) -> Result<(String, Parameter), String> {
         if let Message::Sysex { template } = &mut self.message {
-            if template.len() > 256
+            if template.len() > SYSEX_FRAME_MAX
                 || !matches!(
                     template.as_slice(),
                     [TemplateByte::Literal(240), .., TemplateByte::Literal(247)]

@@ -214,3 +214,32 @@ fn midi_loopback_port_scans_do_not_retransmit_a_held_step() {
     handle.user("Stop", Command::Stop);
     assert_eq!(heard, [10, 110, 10, 110]);
 }
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_loopback_a_long_sysex_is_read_as_far_as_the_monitor_shows_it() {
+    use crate::midi::monitor::SYSEX_SHOWN;
+    use crate::midi::seq::{Addr as Port, Client, Input};
+
+    let sender = Client::open("km sysex out").unwrap();
+    let receiver = Client::open("km sysex in").unwrap();
+    let to = Port {
+        client: receiver.client(),
+        port: receiver.input_port(),
+    };
+    // A patch dump far longer than the monitor keeps.
+    let mut dump = vec![0xF0];
+    dump.extend((0..598u32).map(|i| (i % 128) as u8));
+    dump.push(0xF7);
+    sender.send_sysex(to, &dump).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < deadline, "no SysEx arrived");
+        receiver.wait(Duration::from_millis(10));
+        if let Some(Input::SysEx { bytes, len, .. }) = receiver.read() {
+            assert_eq!(len, dump.len());
+            assert_eq!(bytes, dump[..SYSEX_SHOWN]);
+            break;
+        }
+    }
+}

@@ -78,6 +78,8 @@ impl PortProfile {
                 let state = nrpn[usize::from(dir == Dir::Out)].get_mut(usize::from(channel))?;
                 Some((controller, value, state.receive(controller, value)))
             }
+            // The start of a longer packet is not a frame, even if it ends in F7.
+            Observed::SysEx { sysex_bytes } if sysex_bytes != sysex.len() => return None,
             Observed::SysEx { .. } => None,
             _ => return None,
         };
@@ -313,5 +315,9 @@ mod tests {
         assert_eq!(decode(&[240, 125, 4, 1, 1, 12, 13, 247]), None);
         assert_eq!(decode(&[240, 125, 4, 1, 1, 12, 12]), None);
         assert_eq!(decode(&[240, 124, 4, 1, 1, 12, 12, 247]), None);
+        // The shown start of a longer packet.
+        let frame = [240, 125, 4, 1, 1, 12, 12, 247];
+        let cut = p.decode(Dir::In, Observed::SysEx { sysex_bytes: 600 }, &frame);
+        assert_eq!(cut, None);
     }
 }

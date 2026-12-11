@@ -9,6 +9,10 @@ use std::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The longest SysEx frame, F0 to F7, a parameter may use. The MIDI monitor
+/// keeps this much of every packet, so it sees any parameter's whole frame.
+pub const SYSEX_FRAME_MAX: usize = 256;
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceDefinition {
@@ -111,6 +115,9 @@ impl Parameter {
             }
             Message::Nrpn { number } if *number > 16383 => Err("NRPN must be in 0..=16383"),
             Message::Sysex { template } => {
+                if template.len() + 2 > SYSEX_FRAME_MAX {
+                    return Err("a SysEx frame from F0 to F7 is at most 256 bytes");
+                }
                 if !matches!(template.first(), Some(TemplateByte::Literal(0..=127))) {
                     return Err("SysEx payload needs a manufacturer ID");
                 }
