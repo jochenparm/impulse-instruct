@@ -74,18 +74,20 @@ fn local_07_mixer_with_surge_effects() {
 }
 
 fn mixer(opts: Opts, effect: &str) {
-    let app = App::start(opts);
-    app.until("instrument and effect are available", 30.0, |app| {
+    let app = App::start(Opts { ui: "next", ..opts });
+    let effect_key = app.until("instrument and effect are available", 30.0, |app| {
         let plugins = get(app, "/api/plugins");
-        let plugins = plugins.as_array().unwrap();
-        (plugins.iter().any(|p| p["key"] == SINE)
-            && plugins
-                .iter()
-                .any(|p| p["name"] == effect && p["format"] == "clap"))
-        .then_some(())
+        let plugins = plugins.as_array()?;
+        if !plugins.iter().any(|p| p["key"] == SINE) {
+            return None;
+        }
+        let plugin = plugins
+            .iter()
+            .find(|p| p["name"] == effect && p["format"] == "clap")?;
+        plugin["key"].as_str().map(str::to_owned)
     });
     let created = command(&app, json!({"cmd":"add_track","name":"Meter source"}));
-    let track = &created["created"][0]["track"];
+    let track = created["created"][0]["track"].as_u64().unwrap();
     command(
         &app,
         json!({"cmd":"set_instrument","track":track,"plugin":SINE}),
@@ -97,127 +99,148 @@ fn mixer(opts: Opts, effect: &str) {
         "notes":[{"start":0,"pitch":69,"len":15360,"vel":110}]}),
     );
 
-    click(&app, "Mixer routing");
-    click(&app, "+ Bus");
-    app.click(&app.near("Bus 1", "SENDS"));
-    app.click(&app.near("+ Effect", "+ Bus"));
-    click(&app, effect);
-    app.until(
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.studio");
+    click("studio.mixer");
+    click("mixer.bus.add");
+    let bus = app.until("the mixer adds Bus 1", 5.0, |a| {
+        let project = get(a, "/api/project");
+        let bus = &project["project"]["buses"][0];
+        (bus["name"] == "Bus 1")
+            .then(|| bus["id"].as_u64())
+            .flatten()
+    });
+    click(&format!("mixer.track.{track}.send.{bus}"));
+    click(&format!("mixer.bus.{bus}.insert.add"));
+    let entry = format!("mixer.bus.{bus}.effect.{effect_key}");
+    click(&entry);
+    let insert = app.until(
         "the selected bus has its send and a running insert",
         20.0,
         |app| {
             let project = get(app, "/api/project");
             let project = &project["project"];
-            let bus = &project["buses"][0];
-            let insert = &bus["inserts"][0];
-            (project["tracks"][0]["sends"][0]["bus"].as_u64().is_some()
-                && project["tracks"][0]["sends"][0]["bus"] == bus["id"]
-                && insert["id"].as_u64().is_some()
+            let insert = &project["buses"][0]["inserts"][0];
+            let id = insert["id"].as_u64()?;
+            (project["tracks"][0]["sends"][0]["bus"] == bus
+                && insert["plugin"] == effect_key
                 && get(app, "/api/engine")["strips"]
-                    .as_array()
-                    .unwrap()
+                    .as_array()?
                     .iter()
                     .any(|s| {
-                        s["slot"] == json!({"kind":"insert","insert":insert["id"]})
-                            && s["plugin"] == insert["plugin"]
+                        s["slot"] == json!({"kind":"insert","insert":id})
+                            && s["plugin"] == effect_key
                             && s["state"] == "running"
                     }))
-            .then_some(())
+            .then_some(id)
         },
     );
-    // The effect picker and the installed insert both use the plugin name.
-    // Wait for the picker to close and the mixer to lay out the insert's header.
+    let expand_id = format!("mixer.insert.{insert}.expand");
     let mut previous = None;
-    let header = app.until("the collapsed bus insert is ready to open", 10.0, |app| {
-        let tree = app.tree();
-        let buttons = tree.all(|node| node.role == "Button" && node.name() == Some(effect));
-        let [header] = buttons.as_slice() else {
-            return None;
-        };
+    let header = app.until("the collapsed bus insert is ready to open", 10.0, |a| {
+        let tree = a.tree();
+        let header = tree.by_id(&expand_id)?;
         let bounds = header.bounds?;
         let [_, top, right, bottom] = bounds;
-        let bypass = tree.find("Bypass")?;
-        let (x, y) = bypass.center()?;
-        if header.toggled != Some(false) || right > x || !(top..=bottom).contains(&y) {
+        let (x, y) = tree
+            .by_id(&format!("mixer.insert.{insert}.bypass"))?
+            .center()?;
+        if tree.by_id(&entry).is_some()
+            || header.toggled != Some(false)
+            || header.name() != Some(effect)
+            || right > x
+            || !(top..=bottom).contains(&y)
+        {
+            previous = None;
             return None;
         }
         let stable = previous
             .replace((tree.frame, bounds))
             .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
-        stable.then(|| (*header).clone())
+        stable.then(|| header.clone())
     });
     app.click(&header);
-    let expanded = app.until("the bus insert shows its parameter sliders", 10.0, |app| {
-        let tree = app.tree();
-        let name = tree.find(effect)?;
-        let (_, top) = name.center()?;
-        let [left, bottom, right, _] = tree.near("+ Effect", "+ Bus")?.bounds?;
-        let has_slider = tree.nodes.iter().any(|node| {
-            node.role == "Slider"
-                && node
-                    .center()
-                    .is_some_and(|(x, y)| (left..=right).contains(&x) && y > top && y < bottom)
-        });
-        (name.toggled == Some(true) && has_slider).then_some(tree.frame)
+    let params = format!("mixer.insert.{insert}.param.");
+    let expanded = app.until("the bus insert shows its parameter sliders", 10.0, |a| {
+        let tree = a.tree();
+        (tree.by_id(&expand_id)?.toggled == Some(true)
+            && tree.nodes.iter().any(|n| {
+                n.role == "Slider"
+                    && !n.disabled
+                    && n.bounds.is_some()
+                    && n.id.as_ref().is_some_and(|id| id.starts_with(&params))
+            }))
+        .then_some(tree.frame)
     });
     app.until("the expanded insert has painted", 5.0, |app| {
         (app.tree().frame > expanded).then_some(())
     });
     app.shot("bus-insert-controls");
-    let project = get(&app, "/api/project");
-    let bus = &project["project"]["buses"][0]["id"];
     // Give each signal a different level to detect a meter displaying the wrong strip.
     command(&app, json!({"cmd":"set_bus_mix","bus":bus,"gain":0.25}));
     let strips = [
-        (json!({"kind":"track","track":track}), "Meter source"),
-        (json!({"kind":"bus","bus":bus}), "Bus 1"),
-        (json!({"kind":"master"}), "Master"),
+        (
+            json!({"kind":"track","track":track}),
+            format!("mixer.track.{track}.level"),
+            "Meter source",
+        ),
+        (
+            json!({"kind":"bus","bus":bus}),
+            format!("mixer.bus.{bus}.level"),
+            "Bus 1",
+        ),
+        (
+            json!({"kind":"master"}),
+            "mixer.master.level".into(),
+            "Master",
+        ),
     ];
-
-    click(&app, "PLAY");
+    click("transport.play");
     app.until(
         "track, bus and master show the sounding strips",
         20.0,
         |app| meters_agree(app, &strips, live_levels_match).then_some(()),
     );
     let tree = app.tree();
-    for prefix in [
-        "Audio load ",
-        "Late blocks ",
-        "Helpers without RT ",
-        "Limiter ",
+    for (id, prefix) in [
+        ("mixer.engine.load", "Audio load "),
+        ("mixer.engine.late", "Late blocks "),
+        ("mixer.engine.non-rt-helpers", "Helpers without RT "),
+        ("mixer.engine.limiter", "Limiter "),
     ] {
         assert!(
-            tree.nodes
-                .iter()
-                .filter_map(|n| n.name())
-                .any(|name| name.starts_with(prefix)),
+            tree.by_id(id)
+                .and_then(|n| n.name())
+                .is_some_and(|name| name.starts_with(prefix)),
             "missing engine readout: {prefix}"
         );
     }
-    click(&app, "STOP");
+    click("transport.stop");
     app.until("the stopped strips keep their held peaks", 10.0, |app| {
         meters_agree(app, &strips, held_peaks_match).then_some(())
     });
 }
 
-fn meters_agree(app: &App, strips: &[(Value, &str)], check: fn(&str, &Value) -> bool) -> bool {
+fn meters_agree(
+    app: &App,
+    strips: &[(Value, String, &str)],
+    check: fn(&str, &Value) -> bool,
+) -> bool {
     let meters = get(app, "/api/meters");
     let rows = meters["strips"].as_array().unwrap();
     let tree = app.tree();
-    strips.iter().all(|(strip, name)| {
+    strips.iter().all(|(strip, id, name)| {
         let Some(row) = rows.iter().find(|row| row["strip"] == *strip) else {
             return false;
         };
-        tree.nodes
-            .iter()
-            .filter(|n| n.role == "Meter")
-            .filter_map(|n| n.name())
-            .any(|label| {
-                label
-                    .split_once('\n')
-                    .is_some_and(|(strip, readout)| strip == *name && check(readout, row))
-            })
+        tree.by_id(id).is_some_and(|node| {
+            node.role == "Meter"
+                && node.name() == Some(format!("{name} stereo level").as_str())
+                && node
+                    .value
+                    .as_deref()
+                    .is_some_and(|readout| check(readout, row))
+        })
     })
 }
 
@@ -225,7 +248,7 @@ fn live_levels_match(readout: &str, row: &Value) -> bool {
     if row["level"][0].as_f64().unwrap() < 0.001 {
         return false;
     }
-    let mut lines = readout.lines();
+    let mut lines = readout.split(" · ");
     ["L", "R"].into_iter().enumerate().all(|(side, channel)| {
         let mut words = lines.next().unwrap_or_default().split_whitespace();
         if words.next() != Some(channel) {
@@ -244,7 +267,7 @@ fn live_levels_match(readout: &str, row: &Value) -> bool {
 }
 
 fn held_peaks_match(readout: &str, row: &Value) -> bool {
-    let mut lines = readout.lines();
+    let mut lines = readout.split(" · ");
     let held = &row["held"];
     // Wait for the live reading to decay by 12 dB while the peak stays high.
     row["level"][0].as_f64().unwrap() < held[0].as_f64().unwrap() / 4.0
@@ -257,6 +280,6 @@ fn held_peaks_match(readout: &str, row: &Value) -> bool {
             };
             lines
                 .next()
-                .is_some_and(|line| line.ends_with(&format!("   held {db} dBFS")))
+                .is_some_and(|line| line.ends_with(&format!(", held {db} dBFS")))
         })
 }
