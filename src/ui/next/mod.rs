@@ -9,6 +9,7 @@ mod history;
 pub mod kit;
 mod layout;
 mod persistence;
+mod preview;
 mod scenes;
 mod stage;
 pub mod state;

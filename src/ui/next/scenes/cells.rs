@@ -15,7 +15,7 @@ pub(super) struct Cache {
     view: Weak<View>,
     notes: BTreeMap<ClipId, Miniature>,
     previews: BTreeMap<(SceneId, TrackId), Option<Arc<Clip>>>,
-    authors: String,
+    pub(super) authors: String,
     pub future_rows: Vec<Arc<Scene>>,
     pub future_columns: Vec<Arc<Track>>,
 }
@@ -197,27 +197,23 @@ pub(super) fn draw(
     let owner = track.owner.as_deref();
     let owed = next.filter(|s| owner.is_some_and(|n| s.owed.iter().any(|a| a == n)));
     let bar = frame.bar();
-    let message = if let Some(u) = up.filter(|_| change.is_some()) {
+    let message = if let Some(at) = frame.queued_at.as_ref().filter(|_| change.is_some()) {
         let label = if cache.authors.is_empty() {
             "Prepared"
         } else {
-            cache.authors.as_str()
+            &cache.authors
         };
-        format!(
-            "{label} · bar {} · in {} beats",
-            u.landing_bar / bar + 1,
-            (u.landing_bar - frame.tick).div_ceil(bar / u64::from(frame.project.tempo.num))
-        )
-    } else if let Some(u) = queued {
-        format!("Queued · bar {}", u.landing_bar / bar + 1)
-    } else if let Some(s) = owed {
-        format!(
-            "{} owed · bar {}",
-            owner.unwrap_or("Part"),
-            s.switch_bar + 1
-        )
-    } else if let Some(s) = next.filter(|_| display.is_some()) {
-        format!("Ready · bar {}", s.switch_bar + 1)
+        format!("{label} · {at}")
+    } else if let Some(at) = frame.queued_at.as_ref().filter(|_| queued.is_some()) {
+        format!("Queued · {at}")
+    } else if let Some(at) = frame.section_at.as_ref().filter(|_| next.is_some()) {
+        if owed.is_some() {
+            format!("{} owed · {at}", owner.unwrap_or("Part"))
+        } else if display.is_some() {
+            format!("Ready · {at}")
+        } else {
+            String::new()
+        }
     } else if let (Some(a), Some(c)) = (active, current) {
         format!(
             "Playing · {}/{}",
@@ -278,8 +274,10 @@ pub(super) fn draw(
     } else {
         &message
     };
-    r.ctx
-        .accesskit_node_builder(r.id, |node| node.set_value(state));
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        node.set_label(&label);
+        node.set_value(state);
+    });
     if selected || r.has_focus() || queued.is_some() || change.is_some() {
         ui.painter().rect_stroke(
             rect,
@@ -480,6 +478,35 @@ fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
     }
 }
 
+/// A proposed scene has no live controls until the conductor lands it.
+pub(super) fn upcoming_scene(ui: &mut Ui, rect: Rect, scene: &Scene, when: &Landing, agent: bool) {
+    let id = format!("scene.{}.preview", scene.id.0);
+    let node = ui.interact(rect, ui.make_persistent_id(&id), Sense::hover());
+    node.widget_info(|| WidgetInfo::labeled(Role::Label, true, &scene.name));
+    node.ctx.accesskit_node_builder(node.id, |n| {
+        n.set_label(&scene.name);
+        n.set_value(format!("Up next · {when}"));
+    });
+    named(node, &id);
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, t::RADIUS_MEDIUM, t::PANEL);
+    p.text(
+        rect.left_top() + vec2(t::SPACE_SM, t::SPACE_XS),
+        Align2::LEFT_TOP,
+        &scene.name,
+        FontId::proportional(t::BODY),
+        t::TEXT,
+    );
+    p.text(
+        rect.left_bottom() + vec2(t::SPACE_SM, -t::SPACE_SM),
+        Align2::LEFT_BOTTOM,
+        format!("Up next · {}", when.remaining),
+        FontId::proportional(t::CAPTION),
+        if agent { t::AGENT_TEXT } else { t::TEXT_MUTED },
+    );
+    dashed(ui, rect, if agent { t::AGENT } else { t::TEXT_MUTED });
+}
+
 pub(super) fn scene_label(
     ui: &mut Ui,
     rect: Rect,
@@ -640,21 +667,27 @@ pub(super) fn scene_label(
             FontId::proportional(t::BODY),
             t::TEXT,
         );
-        let label = if next {
-            "Up next · "
+        let proposal = if next {
+            frame.section_at.as_ref().map(|at| ("Up next", at))
         } else if queued {
-            "Queued · "
-        } else if playing {
-            "Playing · "
+            frame.queued_at.as_ref().map(|at| ("Queued", at))
         } else {
-            ""
+            None
+        };
+        let caption = if let Some((kind, at)) = proposal {
+            r.ctx
+                .accesskit_node_builder(r.id, |n| n.set_value(format!("{kind} · {at}")));
+            format!("{kind} · {}", at.remaining)
+        } else {
+            let prefix = if playing { "Playing · " } else { "" };
+            format!("{prefix}{bars} bar{}", if bars == 1 { "" } else { "s" })
         };
         p.text(
             body.left_bottom() + vec2(t::SPACE_XS, -t::SPACE_SM),
             Align2::LEFT_BOTTOM,
-            format!("{label}{bars} bar{}", if bars == 1 { "" } else { "s" }),
+            caption,
             FontId::proportional(t::CAPTION),
-            t::TEXT_MUTED,
+            if next { t::AGENT_TEXT } else { t::TEXT_MUTED },
         );
         if next || queued {
             dashed(ui, rect, if next { t::AGENT } else { t::TEXT_MUTED });
