@@ -43,8 +43,14 @@ if cargo test --test acceptance -- --ignored --list local_ | grep -q '::local_';
   done
 fi
 
+skip=()
+if [[ ! -e /dev/snd/seq ]]; then
+  echo "Skipping ci_10 (MIDI): this machine has no ALSA sequencer. The full local run requires one."
+  skip=(--skip ci_10)
+fi
+
 status=0
-./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 "${tiers[@]}" ||
+./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 "${tiers[@]}" "${skip[@]}" ||
   status=$?
 
 # UTC stamps sort by time: the last folder is this run's.
