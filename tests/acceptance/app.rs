@@ -295,6 +295,12 @@ impl App {
                         keys.push((key, value));
                     }
                 }
+                // The app looks for its keys in the working folder's .env
+                // too: linked there, never read here.
+                let dotenv = repo.join(".env");
+                if dotenv.exists() {
+                    std::os::unix::fs::symlink(&dotenv, work.join(".env")).expect("link .env");
+                }
             }
         }
 
