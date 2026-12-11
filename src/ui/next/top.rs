@@ -25,6 +25,76 @@ fn part<R>(
     })
 }
 
+/// Widths of the top row's parts as last drawn. A part that gives way keeps
+/// its last width, so it comes back once that fits again.
+#[derive(Clone, Copy, Debug, Default)]
+struct Parts {
+    /// The project card and the transport up to the Time tile.
+    left: f32,
+    /// What the card's fixed width adds to the card.
+    spare: f32,
+    /// The Swing and Position tiles.
+    tiles: f32,
+    /// The engine readout without its words, with the project's activity.
+    readout: f32,
+    /// What the readout's words add to it.
+    words: f32,
+}
+
+/// What the top row shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Split {
+    words: bool,
+    readout: bool,
+    spare: bool,
+    tiles: bool,
+    /// The widest the left side may draw; past it the side is cut off.
+    left: f32,
+    ask: f32,
+}
+
+/// Fit the top row's parts into `row`. Until the ask line has its minimum,
+/// the readout's words give way, then the whole readout, the card's spare
+/// width, then the Swing and Position tiles; the left side never takes the
+/// ask line's minimum. The ask line takes the rest, up to its own width.
+/// A gap follows the left side, and another comes before the readout.
+fn split(row: f32, parts: Parts) -> Split {
+    let room = row - t::SPACE_XL;
+    let sides = |s: &Split| {
+        let shown = |on: bool, width: f32| if on { width } else { 0.0 };
+        let readout = t::SPACE_XL + parts.readout + shown(s.words, parts.words);
+        (
+            parts.left + shown(s.spare, parts.spare) + shown(s.tiles, parts.tiles),
+            shown(s.readout, readout),
+        )
+    };
+    let mut split = Split {
+        words: true,
+        readout: true,
+        spare: true,
+        tiles: true,
+        left: room,
+        ask: 0.0,
+    };
+    let give_way: [fn(&mut Split); 4] = [
+        |s| s.words = false,
+        |s| s.readout = false,
+        |s| s.spare = false,
+        |s| s.tiles = false,
+    ];
+    for give in give_way {
+        let (left, right) = sides(&split);
+        if left + right + t::ASK_MIN_WIDTH <= room {
+            break;
+        }
+        give(&mut split);
+    }
+    let (left, right) = sides(&split);
+    split.left = (room - right - t::ASK_MIN_WIDTH).max(0.0);
+    split.ask = (room - left.min(split.left) - right).clamp(0.0, t::ASK_WIDTH);
+    split
+}
+
 /// The project card's second line. Busy says only that a save, an open or an
 /// import is under way, not which.
 fn saved(status: &projects::Status) -> &'static str {
@@ -94,36 +164,59 @@ impl Shell {
         let row = Layout::left_to_right(Align::Center);
         let back = Layout::right_to_left(Align::Center);
 
-        // The tiles and the readout take the width they need; the ask line gets the room between.
-        let left = part(ui, top, row, |ui| {
+        // The tiles and the readout give way, as last frame's widths say, so
+        // the ask line between them keeps its minimum.
+        let parts_id = Id::unique("top.parts");
+        let mut parts: Parts = ui.data(|d| d.get_temp(parts_id)).unwrap_or_default();
+        let split = split(top.width(), parts);
+        let bound = Rect::from_min_size(top.min, vec2(split.left, top.height()));
+        let left = part(ui, bound, row, |ui| {
             let card = ui.scope(|ui| {
                 projects.map(|p| {
                     let status = p.status();
                     self.projects.menu(ui, p, project_card(&status))
                 })
             });
-            let used = card.response.rect.width().min(t::PROJECT_CARD_WIDTH);
-            ui.add_space(t::PROJECT_CARD_WIDTH - used);
-            let activity = card.inner;
+            let spare = (t::PROJECT_CARD_WIDTH - card.response.rect.width()).max(0.0);
+            if split.spare {
+                ui.add_space(spare);
+            }
             ui.add_space(t::SPACE_LG);
-            self.transport.show(ui, &self.workspace.handle, view);
-            activity
+            let tiles = self
+                .transport
+                .show(ui, &self.workspace.handle, view, split.tiles);
+            (card.inner, spare, tiles)
         });
-        let (activity, left) = (left.inner, left.response.rect);
-        let right = Rect::from_min_max(pos2(left.right(), top.top()), top.max);
+        let ((activity, spare, tiles), drawn) = (left.inner, left.response.rect);
+        parts.spare = spare;
+        parts.tiles = tiles.unwrap_or(parts.tiles);
+        parts.left = drawn.width() - tiles.unwrap_or_default();
+        if split.spare {
+            parts.left -= spare;
+        }
+        let left = drawn.right().min(bound.right());
+        let right = Rect::from_min_max(pos2(left, top.top()), top.max);
         let right = part(ui, right, back, |ui| {
-            self.engine_readout(ui);
+            if !split.readout {
+                return None;
+            }
+            let words = self.engine_readout(ui, split.words);
             if let Some(activity) = activity {
                 activity.show(ui);
             }
-        })
-        .response
-        .rect;
-        let room = Rect::from_min_max(
-            pos2(left.right() + t::SPACE_XL, top.top()),
-            pos2(right.left() - t::SPACE_XL, top.bottom()),
-        );
-        let width = room.width().clamp(0.0, t::ASK_WIDTH);
+            Some(words)
+        });
+        let end = match right.inner {
+            Some(words) => {
+                parts.words = words.unwrap_or(parts.words);
+                parts.readout = right.response.rect.width() - words.unwrap_or_default();
+                right.response.rect.left() - t::SPACE_XL
+            }
+            None => top.right(),
+        };
+        ui.data_mut(|d| d.insert_temp(parts_id, parts));
+        let room = Rect::from_min_max(pos2(left + t::SPACE_XL, top.top()), pos2(end, top.bottom()));
+        let width = room.width().min(split.ask).max(0.0);
         let ask = Align2::LEFT_CENTER.align_size_within_rect(vec2(width, t::ASK_HEIGHT), room);
         let action = part(ui, ask, row, |ui| {
             ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
@@ -206,25 +299,34 @@ impl Shell {
         ui.advance_cursor_after_rect(full);
     }
 
-    /// Load as a bar and its share, late blocks, rate and frames; a click opens the audio setup.
-    fn engine_readout(&mut self, ui: &mut Ui) {
+    /// Load as a bar and its share, late blocks, rate and frames; a click
+    /// opens the audio setup. With `words`, also the rate and the captions;
+    /// then their width.
+    fn engine_readout(&mut self, ui: &mut Ui, words: bool) -> Option<f32> {
         let engine = &self.workspace.engine;
         let line = engine.stats.as_ref().map(|s| s.line()).unwrap_or_default();
         let audio = engine
             .audio
             .info()
             .map_or_else(|| "Audio off".into(), |a| rate(a.sample_rate, a.frames));
-        let caption = |text: &str| RichText::new(text).size(t::CAPTION).color(t::TEXT_MUTED);
+        let caption = |ui: &mut Ui, text: &str| {
+            if !words {
+                return 0.0;
+            }
+            let text = RichText::new(text).size(t::CAPTION).color(t::TEXT_MUTED);
+            ui.label(text).rect.width() + ui.spacing().item_spacing.x
+        };
         let value = |text: String| {
             RichText::new(text)
                 .size(t::CAPTION)
                 .monospace()
                 .color(t::TEXT)
         };
+        let mut said = 0.0;
         let group = ui.scope(|ui| {
-            ui.label(caption(&audio));
+            said += caption(ui, &audio);
             ui.label(value(line.late_blocks.to_string()));
-            ui.label(caption("Late blocks"));
+            said += caption(ui, "Late blocks");
             ui.label(value(format!("{:.0} %", line.load * 100.0)));
             let (bar, _) =
                 ui.allocate_exact_size(vec2(t::LOAD_BAR_WIDTH, t::LOAD_BAR_HEIGHT), Sense::hover());
@@ -238,7 +340,7 @@ impl Shell {
                 [pos2(x, bar.top()), pos2(x, bar.bottom())],
                 egui::Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED),
             );
-            ui.label(caption("Load"));
+            said += caption(ui, "Load");
         });
         let open = ui.interact(
             group.response.rect,
@@ -257,6 +359,7 @@ impl Shell {
             self.workspace.studio.open_audio();
             self.window.view = View::Studio;
         }
+        words.then_some(said)
     }
 }
 
@@ -336,6 +439,57 @@ mod tests {
         // Busy may be an open or an import as well as a save.
         assert_eq!(saved(&status(None, true, true)), "working");
         assert_eq!(saved(&status(Some("Night"), false, true)), "working");
+    }
+
+    /// Widths the top row measures with the reference tracks.
+    const PARTS: Parts = Parts {
+        left: 490.0,
+        spare: 47.0,
+        tiles: 158.0,
+        readout: 108.0,
+        words: 185.0,
+    };
+
+    /// The top row of a window `window` points wide: less the panel's frame.
+    fn row(window: f32) -> f32 {
+        window - 2.0 * (f32::from(t::PANEL_MARGIN) + t::HAIRLINE + t::SPACE_LG)
+    }
+
+    #[test]
+    fn the_top_row_gives_way_so_the_ask_line_keeps_its_minimum() {
+        let wide = split(row(1920.0), PARTS);
+        assert!(
+            wide.words && wide.readout && wide.spare && wide.tiles,
+            "{wide:?}"
+        );
+        assert_eq!(wide.ask, t::ASK_WIDTH);
+        assert!(
+            wide.left >= PARTS.left + PARTS.spare + PARTS.tiles,
+            "{wide:?}"
+        );
+
+        let laptop = split(row(1280.0), PARTS);
+        assert!(!laptop.words && laptop.readout && laptop.spare && laptop.tiles);
+        assert!(laptop.ask >= t::ASK_MIN_WIDTH, "{laptop:?}");
+
+        // At the least window everything gives way, and then the left side
+        // is cut off rather than the ask line.
+        let least = split(row(800.0), PARTS);
+        assert!(!least.readout && !least.spare && !least.tiles, "{least:?}");
+        assert!(least.left < PARTS.left, "{least:?}");
+        assert_eq!(least.ask, t::ASK_MIN_WIDTH);
+    }
+
+    #[test]
+    fn parts_give_way_in_order_at_every_width() {
+        for window in (800..=1920).step_by(10) {
+            let s = split(row(window as f32), PARTS);
+            let shown = [s.words, s.readout, s.spare, s.tiles];
+            // Once a part shows, every part after it in the order does too.
+            let first = shown.iter().position(|&on| on).unwrap_or(shown.len());
+            assert!(shown[first..].iter().all(|&on| on), "{window}: {s:?}");
+            assert!(s.ask >= t::ASK_MIN_WIDTH, "{window}: {s:?}");
+        }
     }
 
     #[test]

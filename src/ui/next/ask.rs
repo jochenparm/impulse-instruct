@@ -18,6 +18,8 @@ use super::{Selection, Workspace, kit, kit::icon::Icon, state::View, tokens as t
 
 /// Rows the popup lists before its last one, "Ask the Producer".
 const SUGGESTIONS: usize = 8;
+/// The shortcut that focuses the line.
+const KEYS: &str = "Ctrl K";
 
 /// What the window does itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +240,9 @@ impl Line {
         let submit = ui.is_enabled() && focused && ui.input(|i| i.key_pressed(Key::Enter));
         let always_ask = ui.input(|i| i.modifiers.shift);
         let mut action = None;
+        // The key cap is a hint: it shows only once the line has its minimum without it.
+        let cap = ui.available_width() - t::ASK_MIN_WIDTH
+            >= kit::keycap_width(ui, KEYS) + ui.spacing().item_spacing.x;
         let well = Frame::new()
             .fill(t::GROUND)
             .corner_radius(t::RADIUS_PILL)
@@ -255,7 +260,9 @@ impl Line {
                         .corner_radius(t::RADIUS_PILL)
                         .min_size(Vec2::splat(t::BUTTON_HEIGHT));
                     let level = self.talk.press(ui, &space.agent, mic);
-                    kit::keycap(ui, "Ctrl K");
+                    if cap {
+                        kit::keycap(ui, KEYS);
+                    }
                     if self.asked.is_some()
                         && kit::icon_button(
                             ui,
@@ -382,7 +389,8 @@ impl Line {
             return;
         };
         ui.scope(|ui| {
-            ui.set_max_width(t::ASK_WIDTH / 3.0);
+            // At most half of what the line has left, so the field keeps the rest.
+            ui.set_max_width(ui.available_width() * 0.5);
             let shown = ui
                 .add(egui::Label::new(RichText::new(text).size(t::CAPTION).color(color)).truncate())
                 .on_hover_text(text);

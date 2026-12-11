@@ -79,6 +79,8 @@ pub const SCENE_STRIP_HEIGHT: f32 = 252.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;
 pub const ASK_WIDTH: f32 = 540.0;
+/// The ask line's least width: hold-to-talk, a cancel and a field to type in.
+pub const ASK_MIN_WIDTH: f32 = 300.0;
 pub const ASK_HEIGHT: f32 = BUTTON_HEIGHT + PANEL_GAP;
 /// The project card keeps its width, so the transport beside it never moves.
 pub const PROJECT_CARD_WIDTH: f32 = 200.0;

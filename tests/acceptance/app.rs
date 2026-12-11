@@ -736,6 +736,16 @@ impl App {
         size
     }
 
+    /// Give the window a `width` by `height` client and wait until it draws at that size.
+    pub fn resize(&self, width: u16, height: u16) {
+        let window = self.window();
+        self.display.resize(window, width.into(), height.into());
+        self.until("the window to take its new size", 5.0, |app| {
+            (app.display.size(window) == (width, height)).then_some(())
+        });
+        self.wait_frames(self.frame());
+    }
+
     /// The window as `<name>.png` in the scenario's folder.
     pub fn shot(&self, name: &str) -> PathBuf {
         // The frame the tree showed last is on the screen once the next one is.
