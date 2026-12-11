@@ -43,6 +43,7 @@ fn fraction(gain: f32) -> f32 {
 }
 
 fn stereo(ui: &mut Ui, id: &str, name: &str, level: Option<&Level>) {
+    let mut bounds = Rect::NOTHING;
     for (side, suffix) in ["L", "R"].into_iter().enumerate() {
         let text = level.map_or_else(
             || format!("{name} {suffix}: no audio meter available"),
@@ -81,8 +82,33 @@ fn stereo(ui: &mut Ui, id: &str, name: &str, level: Option<&Level>) {
         if signal > 0.0 {
             ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
         }
+        bounds = bounds.union(r.rect);
         r.on_hover_text(text);
     }
+    let id = format!("{id}.level");
+    let pair = ui.interact(bounds, ui.make_persistent_id(&id), egui::Sense::hover());
+    pair.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Meter,
+            pair.enabled(),
+            format!("{name} stereo level"),
+        )
+    });
+    probe::identify(&pair, &id);
+    pair.ctx.accesskit_node_builder(pair.id, |node| {
+        node.set_value(level.map_or_else(
+            || "No audio meter available for this strip.".into(),
+            |l| {
+                format!(
+                    "L {} dBFS, held {} dBFS · R {} dBFS, held {} dBFS",
+                    gain_text(l.level[0]),
+                    gain_text(l.held[0]),
+                    gain_text(l.level[1]),
+                    gain_text(l.held[1])
+                )
+            },
+        ));
+    });
 }
 
 fn switch(ui: &mut Ui, id: &str, short: &str, label: &str, on: bool) -> bool {
@@ -126,21 +152,56 @@ pub(super) fn show(
     ui.painter().rect_filled(rect, t::RADIUS_MEDIUM, t::PANEL);
     let inner = rect.shrink(t::SPACE_XS);
     let mut panel = child(ui, "controls", inner, inner);
-    ScrollArea::vertical()
+    let output = ScrollArea::vertical()
         .id_salt("mixer-controls")
         .auto_shrink([false, false])
         .show(&mut panel, |ui| {
             ui.spacing_mut().item_spacing = vec2(t::SPACE_XS, t::SPACE_XS);
-            if let Some(tr) = track {
-                if let Some(owner) = tr.owner.as_deref() {
-                    let activity = f.owners.get(owner).map_or("idle", String::as_str);
-                    kit::agent_badge(ui, &format!("{id}.owner"), &format!("{owner} · {activity}"));
-                } else {
-                    ui.weak("Unassigned");
-                }
-            } else {
-                ui.strong("Master");
-            }
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), t::SPACE_XL),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    if let Some(tr) = track {
+                        if let Some(owner) = tr.owner.as_deref() {
+                            let activity = f.owners.get(owner).map_or("idle", String::as_str);
+                            if activity != "idle" {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(t::SPACE_SM),
+                                    egui::Sense::hover(),
+                                );
+                                let opacity = if ui.style().animation_time > 0.0 {
+                                    let phase = ui
+                                        .input(|i| i.time)
+                                        .rem_euclid(f64::from(t::PULSE_SECONDS))
+                                        as f32
+                                        / t::PULSE_SECONDS;
+                                    ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
+                                    t::PULSE_MIN_OPACITY
+                                        + (1.0 - t::PULSE_MIN_OPACITY)
+                                            * (1.0 + (std::f32::consts::TAU * phase).cos())
+                                            * 0.5
+                                } else {
+                                    1.0
+                                };
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    t::SPACE_XS,
+                                    t::AGENT.gamma_multiply(opacity),
+                                );
+                            }
+                            kit::agent_badge(
+                                ui,
+                                &format!("{id}.owner"),
+                                &format!("{owner} · {activity}"),
+                            );
+                        } else {
+                            ui.weak("Unassigned");
+                        }
+                    } else {
+                        ui.strong("Master");
+                    }
+                },
+            );
             ui.horizontal_top(|ui| {
                 let control = format!("{id}.gain");
                 let change = edits.adjust(ui, &control, gain * 0.5, |ui, v| {
@@ -245,5 +306,11 @@ pub(super) fn show(
                 }
             }
         });
+    probe::mark(
+        &panel,
+        "viewport",
+        format_args!("{name} mixer viewport"),
+        output.inner_rect,
+    );
     selected
 }
