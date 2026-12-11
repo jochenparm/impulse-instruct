@@ -176,16 +176,20 @@ impl Devices {
                     ui.spacing().button_padding.x + ui.visuals().widgets.inactive.bg_stroke.width;
                 text.size().x + 2.0 * padding
             };
-            let actions_width = button_width(track::SETTINGS)
-                + ui.spacing().item_spacing.x
-                + button_width(MODULATE);
+            let settings_width = button_width(track::SETTINGS);
+            let actions_width =
+                settings_width + ui.spacing().item_spacing.x + button_width(MODULATE);
             if ui.cursor().top() > first_row || ui.available_size_before_wrap().x < actions_width {
                 ui.end_row();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let actions = Layout::right_to_left(Align::Center).with_main_wrap(true);
+            ui.with_layout(actions, |ui| {
                 if kit::button(ui, "modulator.midi", MODULATE).clicked() {
                     self.actions.modulation =
                         Some(modulation::Edit::cc(track, &view.session.project, 1));
+                }
+                if ui.available_size_before_wrap().x < settings_width {
+                    ui.end_row();
                 }
                 track::settings(ui, &chain, &mut self.settings);
             });
