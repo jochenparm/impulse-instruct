@@ -151,9 +151,9 @@ pub enum Request {
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>, Option<u64>),
     Redo(Option<Sender<Option<String>>>, Option<u64>),
-    /// Undo or redo until this many retained changes are in effect.
-    /// Reply: the label of the step that is then current, if anything moved.
-    GoTo(usize, Sender<Option<String>>, Option<u64>),
+    /// Undo or redo until the retained step with this id is the current one.
+    /// Reply: its label, if anything moved; a step no longer retained moves nothing.
+    GoTo(u64, Sender<Option<String>>, Option<u64>),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -763,13 +763,15 @@ impl Handle {
         outcome
     }
 
-    /// Undo or redo, as one change, until `cursor` of the retained changes
-    /// ([`View::history`]) are in effect.
-    pub fn go_to(&self, cursor: usize) -> Receiver<Option<String>> {
+    /// Undo or redo, as one change, until the step with this id
+    /// ([`View::history`]) is the current one. A window names the step it
+    /// shows, so a step that was replaced or evicted meanwhile is refused
+    /// rather than another one restored in its place.
+    pub fn go_to(&self, step: u64) -> Receiver<Option<String>> {
         let (reply, outcome) = bounded(1);
         let _ = self
             .requests
-            .send(Request::GoTo(cursor, reply, self.edit_epoch));
+            .send(Request::GoTo(step, reply, self.edit_epoch));
         outcome
     }
 
@@ -1064,16 +1066,14 @@ impl Conductor {
             Request::GoTo(_, reply, Some(epoch)) if epoch != self.epoch() => {
                 let _ = reply.send(None);
             }
-            Request::GoTo(cursor, reply, _) => {
-                let current = self.session.project.clone();
-                let label = self.history.scrub_to(cursor, current).map(|state| {
-                    let steps = self.history.steps();
-                    let label = match self.history.current_index().checked_sub(1) {
-                        Some(i) => format!("go to {}", steps[i].label),
-                        None => "go to the start".to_string(),
-                    };
+            Request::GoTo(step, reply, _) => {
+                let steps = self.history.steps();
+                let label = steps.iter().position(|s| s.id == step).and_then(|index| {
+                    let current = self.session.project.clone();
+                    let state = self.history.scrub_to(index + 1, current)?;
+                    let label = format!("go to {}", steps[index].label);
                     self.restore(state, label.clone());
-                    label
+                    Some(label)
                 });
                 let _ = reply.send(label);
             }
