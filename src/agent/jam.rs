@@ -53,8 +53,9 @@ pub fn tracks_of(project: &Project, player: &str) -> Vec<TrackId> {
         .collect()
 }
 
-/// What hiring `player` does: it gets `tracks` and, if given, a style.
-/// The Producer's tool and the window share these rules.
+/// What hiring `player` does: it gets `tracks`, which nobody plays yet, and,
+/// if given, a style. The Producer's tool and the window share these rules;
+/// to give a player's track to someone else, dismiss that player first.
 pub fn hire(
     project: &Project,
     player: &str,
@@ -70,6 +71,14 @@ pub fn hire(
     }
     if tracks.is_empty() {
         return Err("a player needs at least one track".into());
+    }
+    for &id in tracks {
+        let track = project
+            .track(id)
+            .ok_or_else(|| format!("there is no {id}"))?;
+        if let Some(owner) = &track.owner {
+            return Err(format!("{id} belongs to {owner}"));
+        }
     }
     let mut cmds: Vec<Command> = tracks
         .iter()

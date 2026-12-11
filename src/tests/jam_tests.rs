@@ -352,6 +352,38 @@ fn hiring_gives_tracks_away_in_the_same_turn_and_dismissing_waits_for_it() {
 }
 
 #[test]
+fn a_hire_needs_a_new_name_and_tracks_nobody_plays() {
+    let session = run(
+        band_session(),
+        Author::User,
+        json!([{ "cmd": "add_track", "name": "Keys" }]),
+    )
+    .unwrap()
+    .session;
+    let project = &session.project;
+    let keys = project.tracks[2].id;
+    let style = || Some("Sparse and warm.".to_string());
+    for (name, tracks, why) in [
+        (" ", vec![keys], "needs a name"),
+        ("Drummer", vec![keys], "taken"),
+        (PRODUCER, vec![keys], "taken"),
+        ("Pianist", vec![], "at least one track"),
+        ("Pianist", vec![keys, TrackId(0)], "belongs to Drummer"),
+        ("Pianist", vec![TrackId(99)], "no track 99"),
+    ] {
+        let refused = jam::hire(project, name, &tracks, style()).unwrap_err();
+        assert!(refused.contains(why), "{name}: {refused}");
+    }
+    assert_eq!(
+        jam::hire(project, " Pianist ", &[keys], style()).unwrap(),
+        cmds(json!([
+            { "cmd": "set_owner", "track": keys.0, "owner": "Pianist" },
+            { "cmd": "set_style", "player": "Pianist", "style": "Sparse and warm." },
+        ]))
+    );
+}
+
+#[test]
 fn a_plan_names_an_existing_scene_and_only_players_of_the_band() {
     let mut stage = Stage::new(band_session(), agent(PRODUCER));
     let plan = |scene: u32, player: &str| json!({ "scene": scene, "briefs": [{ "player": player, "task": "Half time." }] });
