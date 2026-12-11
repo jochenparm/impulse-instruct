@@ -91,6 +91,25 @@ impl SoundOrder {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct StoredSounds {
+    pub(super) states: Vec<Seed>,
+    pub(super) cleared: BTreeMap<SlotKey, String>,
+}
+
+impl StoredSounds {
+    pub(super) fn set(&mut self, seed: Seed) {
+        self.states.retain(|s| s.0 != seed.0);
+        if seed.2.is_empty() {
+            self.cleared.insert(seed.0, seed.1);
+        } else {
+            self.cleared.remove(&seed.0);
+            self.states.push(seed);
+            self.states.sort_by_key(|s| s.0);
+        }
+    }
+}
+
 /// A forced snapshot replaces all available slots. Before a load, the engine reports
 /// only the small slots it sampled, so omission retains the previous bytes.
 pub enum SoundUpdate {
@@ -122,34 +141,55 @@ impl SoundUpdate {
         }
     }
 
-    pub(super) fn apply(self, project: &Project, known: &mut Vec<Seed>) {
+    pub(super) fn apply(self, project: &Project, known: &mut StoredSounds) {
+        let owners = super::file::slots(project);
         match self {
-            Self::Stored => return,
+            Self::Stored => {}
             Self::Complete {
                 states,
                 unavailable,
             } => {
-                let mut next = super::file::kept(project, &states);
-                for (slot, plugin) in unavailable {
-                    if let Some(saved) = known.iter().find(|s| s.0 == slot && s.1 == plugin) {
-                        next.retain(|s| s.0 != slot);
-                        next.push(saved.clone());
+                let keyed = |states: Vec<Seed>| {
+                    states
+                        .into_iter()
+                        .map(|seed| (seed.0, seed))
+                        .collect::<BTreeMap<_, _>>()
+                };
+                let mut supplied = keyed(states);
+                let mut previous = keyed(std::mem::take(&mut known.states));
+                let unavailable: BTreeMap<_, _> = unavailable.into_iter().collect();
+                let mut next = StoredSounds::default();
+                for (slot, plugin) in owners {
+                    let captured = supplied.remove(&slot).filter(|s| s.1 == plugin);
+                    let missing = unavailable.get(&slot).is_some_and(|p| p == plugin);
+                    let cleared = known.cleared.get(&slot).is_some_and(|p| p == plugin);
+                    let state = if missing && cleared {
+                        None
+                    } else if missing {
+                        previous
+                            .remove(&slot)
+                            .filter(|s| s.1 == plugin)
+                            .or(captured)
+                    } else {
+                        captured
+                    };
+                    if let Some(seed) = state.filter(|s| !s.2.is_empty()) {
+                        next.states.push(seed);
+                    } else if !missing || cleared {
+                        next.cleared.insert(slot, plugin.to_owned());
                     }
                 }
                 *known = next;
             }
             Self::BeforeLoad(states) => {
-                for seed in super::file::kept(project, &states) {
-                    if !super::journal::keep_state(seed.2.len(), false) {
-                        continue;
-                    }
-                    known.retain(|s| s.0 != seed.0);
-                    if !seed.2.is_empty() {
-                        known.push(seed);
+                for seed in states {
+                    if owners.get(&seed.0) == Some(&seed.1.as_str())
+                        && super::journal::keep_state(seed.2.len(), false)
+                    {
+                        known.set(seed);
                     }
                 }
             }
         }
-        known.sort_by_key(|s| s.0);
     }
 }

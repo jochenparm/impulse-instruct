@@ -283,7 +283,6 @@ fn save_on_quit(projects: kapellmeister::projects::Handle) {
                 let budget = std::time::Duration::from_secs(3);
                 let deadline = tokio::time::Instant::now() + budget;
                 let close = tokio::task::spawn_blocking(move || {
-                    log::info!("signal received: closing the project, then exiting");
                     if let Err(why) = projects.close(budget) {
                         log::warn!("projects: {why}");
                     }

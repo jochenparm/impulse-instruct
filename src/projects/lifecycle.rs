@@ -161,7 +161,7 @@ impl Directory {
             _ => return Err("Cannot determine which folder owns the interrupted rename".into()),
         };
         super::recovery::sync_dir(&self.root).map_err(|why| reason(&self.root, why))?;
-        self.remember(&current)?;
+        self.write_selection(&current)?;
         self.clear_rename()
     }
 
@@ -173,6 +173,11 @@ impl Directory {
     }
 
     pub fn remember(&self, name: &str) -> Result<(), String> {
+        self.recover_rename()?;
+        self.write_selection(name)
+    }
+
+    fn write_selection(&self, name: &str) -> Result<(), String> {
         let path = self.home.join("current-project");
         super::recovery::atomic_write(&path, name.as_bytes()).map_err(|e| reason(&path, e))
     }
@@ -202,12 +207,20 @@ impl Directory {
         stage: Option<PathBuf>,
     ) -> Result<OpenFolder, String> {
         let journal = Journal::start(path);
-        journal.flush(WAIT)?;
-        let initial = journal
-            .recovered()
-            .ok_or_else(|| format!("Project “{name}” has no saved state"))?
-            .content
-            .clone();
+        let content = journal.flush(WAIT).and_then(|()| {
+            journal
+                .recovered()
+                .ok_or_else(|| format!("Project “{name}” has no saved state"))
+        });
+        let initial = match content {
+            Ok(saved) => saved.content.clone(),
+            Err(why) => {
+                if let Some(path) = &stage {
+                    Self::discard_stage(&journal, path)?;
+                }
+                return Err(why);
+            }
+        };
         Ok(OpenFolder {
             name: name.to_owned(),
             initial,
@@ -215,6 +228,19 @@ impl Directory {
             label: format!("Open “{name}”"),
             stage,
         })
+    }
+
+    fn discard_stage(journal: &JournalHandle, stage: &Path) -> Result<(), String> {
+        let _ = journal.finish(None, WAIT);
+        let _writer = super::recovery::try_lock_folder(stage)?;
+        let git = super::git::Git {
+            bin: "git".into(),
+            dir: stage.into(),
+            timeout: WAIT,
+            cancelled: Arc::default(),
+        };
+        let _helpers = git.wait_for_orphans()?;
+        fs::remove_dir_all(stage).map_err(|why| reason(stage, why))
     }
 
     pub fn create(
@@ -267,8 +293,8 @@ impl Directory {
             })
         };
         let result = build();
-        if result.is_err() && journal.finish(None, WAIT).is_ok() {
-            let _ = fs::remove_dir_all(stage);
+        if result.is_err() {
+            Self::discard_stage(&journal, &stage)?;
         }
         result
     }
@@ -297,7 +323,7 @@ impl Directory {
         let result = folder
             .journal
             .rename_to(&new)
-            .and_then(|()| self.remember(name));
+            .and_then(|()| self.write_selection(name));
         if let Err(why) = result {
             if folder.journal.status().dir == new
                 && let Err(rollback) = folder.journal.rename_to(&old)
@@ -462,13 +488,26 @@ impl Handle {
             .name
             .clone();
         let new_path = self.0.directory.root.join(&next.name);
+        let mut changing_selection = false;
         let install = || {
+            if expected.is_some() {
+                self.0.directory.recover_rename()?;
+                if self
+                    .0
+                    .directory
+                    .selection()?
+                    .is_some_and(|selected| selected != previous_name)
+                {
+                    return Err("The current project selection changed".into());
+                }
+            }
             if next.stage.is_some() {
                 if self.0.conductor.view().session.project.rev != rev {
                     return Err("The project changed while opening".into());
                 }
                 next.journal.rename_to(&new_path)?;
             }
+            changing_selection = true;
             self.0.directory.remember(&next.name)?;
             self.0
                 .conductor
@@ -487,22 +526,20 @@ impl Handle {
         let new_rev = match install() {
             Ok(rev) => rev,
             Err(error) => {
+                if changing_selection && previous_name != next.name {
+                    self.0.directory.remember(&previous_name).map_err(|why| {
+                        format!(
+                            "{error}. Could not restore the selection of {previous_name}: {why}"
+                        )
+                    })?;
+                }
                 if let Some(stage) = &next.stage {
                     if next.journal.status().dir == new_path {
                         next.journal.rename_to(stage).map_err(|why| {
                             format!("{error}. Could not withdraw {}: {why}", next.name)
                         })?;
                     }
-                    if next.journal.finish(None, WAIT).is_ok() {
-                        let _ = fs::remove_dir_all(stage);
-                    }
-                }
-                if previous_name != next.name {
-                    self.0.directory.remember(&previous_name).map_err(|why| {
-                        format!(
-                            "{error}. Could not restore the selection of {previous_name}: {why}"
-                        )
-                    })?;
+                    Directory::discard_stage(&next.journal, stage)?;
                 }
                 return Err(error);
             }

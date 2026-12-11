@@ -18,7 +18,7 @@ use super::folder::{Files, is_local};
 use super::git::{Fail, Git, Owner, git_supported, loose_objects, owner, probe};
 use super::recovery::{Halt, recover, try_lock_folder, unix_now};
 pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
-use super::sound::SoundUpdate;
+use super::sound::{SoundUpdate, StoredSounds};
 use crate::command::digest::LogEntry;
 use crate::command::{Author, Session};
 use crate::engine::supervisor::{Seed, SettledState};
@@ -52,7 +52,7 @@ pub enum JournalEvent {
         playing: bool,
     },
     Settled(SettledState),
-    StatesAt(u64, Sender<Result<Vec<Seed>, String>>),
+    StatesAt(u64, Sender<Result<StoredSounds, String>>),
     Persist {
         session: Box<Session>,
         states: SoundUpdate,
@@ -170,7 +170,8 @@ impl Journal {
             retry_wait: STATE_POLL,
             missed: Vec::new(),
             prev_files: Files::new(),
-            known_states: Vec::new(),
+            known: StoredSounds::default(),
+            resume_blocked: false,
             committed_states: Vec::new(),
             states_given: false,
             opened_early: false,
@@ -212,7 +213,7 @@ impl JournalHandle {
         self.tx.clone()
     }
 
-    pub(super) fn states_at(&self, revision: u64) -> Result<Vec<Seed>, String> {
+    pub(super) fn states_at(&self, revision: u64) -> Result<StoredSounds, String> {
         let (reply, result) = bounded(1);
         self.tx
             .send(JournalEvent::StatesAt(revision, reply))
@@ -362,7 +363,8 @@ struct Worker {
     missed: Vec<LogEntry>,
     prev_files: Files,
     /// Every plugin's state as last known.
-    known_states: Vec<Seed>,
+    known: StoredSounds,
+    resume_blocked: bool,
     /// The states the folder holds: large ones lag until a checkpoint.
     committed_states: Vec<Seed>,
     /// States came with an event before the folder was read back.
@@ -410,8 +412,9 @@ impl Worker {
                         self.retain_sounds(&session.project);
                     }
                     if let Some(states) = opened {
-                        self.known_states = kept(&session.project, &states);
-                        self.committed_states = self.known_states.clone();
+                        self.known.cleared.clear();
+                        self.known.states = kept(&session.project, &states);
+                        self.committed_states = self.known.states.clone();
                         self.states_given = true;
                         self.opened_early |= !self.recovered;
                     }
@@ -428,7 +431,7 @@ impl Worker {
                 JournalEvent::Settled(event) => self.settled(event),
                 JournalEvent::StatesAt(rev, reply) => {
                     let result = if rev == self.last_rev {
-                        Ok(self.known_states.clone())
+                        Ok(self.known.clone())
                     } else {
                         Err("The project changed during capture".into())
                     };
@@ -552,7 +555,7 @@ impl Worker {
                 self.committed_states = rec.content.states.clone();
             }
             if !self.states_given {
-                self.known_states = rec.content.states.clone();
+                self.known.states = rec.content.states.clone();
             }
         }
         if self.history_enabled && self.head_oid.is_some() {
@@ -614,8 +617,8 @@ impl Worker {
             return;
         };
         let committed = kept(&session.project, &self.committed_states);
-        self.known_states = kept(&session.project, &self.known_states);
-        self.committed_states = pick_states(&committed, &self.known_states, false);
+        self.known.states = kept(&session.project, &self.known.states);
+        self.committed_states = pick_states(&committed, &self.known.states, false);
         let entry = match entries.len() {
             1 => entries.remove(0),
             _ => fold_entries(&entries),
@@ -627,7 +630,8 @@ impl Worker {
     fn take_states(&mut self, rev: u64, states: Vec<Seed>) {
         match &self.last_session {
             Some(session) if rev == self.last_rev => {
-                self.known_states = kept(&session.project, &states);
+                self.known.cleared.clear();
+                self.known.states = kept(&session.project, &states);
                 self.states_given = true;
             }
             _ => log::info!(
@@ -642,7 +646,7 @@ impl Worker {
         let Some(session) = self.last_session.clone() else {
             return;
         };
-        let all = pick_states(&self.committed_states, &self.known_states, true);
+        let all = pick_states(&self.committed_states, &self.known.states, true);
         if all == self.committed_states {
             return;
         }
@@ -667,7 +671,12 @@ impl Worker {
                     .get(slot)
                     .is_some_and(|owner| owner.1 == plugin && Some(owner) == after.get(slot))
             };
-            self.known_states.retain(belongs);
+            self.known.cleared.retain(|slot, plugin| {
+                before
+                    .get(slot)
+                    .is_some_and(|owner| owner.1 == plugin && Some(owner) == after.get(slot))
+            });
+            self.known.states.retain(belongs);
             self.committed_states.retain(belongs);
         }
     }
@@ -677,13 +686,9 @@ impl Worker {
         let Some(session) = self.last_session.clone() else {
             return;
         };
-        self.known_states.retain(|(slot, _, _)| *slot != event.slot);
-        if !bytes.is_empty() {
-            self.known_states.push((event.slot, event.plugin, bytes));
-            self.known_states.sort_by_key(|s| s.0);
-        }
+        self.known.set((event.slot, event.plugin, bytes));
         self.states_given = true;
-        let next = pick_states(&self.committed_states, &self.known_states, false);
+        let next = pick_states(&self.committed_states, &self.known.states, false);
         if next != self.committed_states {
             self.committed_states = next;
             self.commit(&session, &own_entry(self.last_rev, "Update plugin sounds"));
@@ -726,7 +731,7 @@ impl Worker {
     }
 
     fn writable(&self) -> bool {
-        self.recovered && !self.foreign
+        self.recovered && !self.foreign && !self.resume_blocked
     }
 
     fn outcome(&self) -> Result<(), String> {
@@ -784,8 +789,8 @@ impl Worker {
         let rev = session.project.rev;
         self.last_rev = rev;
         let force = !matches!(states, SoundUpdate::BeforeLoad(_));
-        states.apply(&session.project, &mut self.known_states);
-        self.committed_states = pick_states(&self.committed_states, &self.known_states, force);
+        states.apply(&session.project, &mut self.known);
+        self.committed_states = pick_states(&self.committed_states, &self.known.states, force);
         self.states_given = true;
         self.last_session = Some(session.clone());
         let content = Content::of(
@@ -873,7 +878,8 @@ impl Worker {
     }
 
     fn check_history(&mut self) {
-        if self.history_enabled || !self.writable() || Instant::now() < self.retry_at {
+        if self.history_enabled || !self.recovered || self.foreign || Instant::now() < self.retry_at
+        {
             return;
         }
         self.retry_at = Instant::now() + STATE_POLL;
@@ -890,7 +896,12 @@ impl Worker {
                 self.prev_files = files;
                 self.head_oid = snapshot.and_then(|s| s.head_oid);
                 self.history_enabled = true;
-                let checkpoints = self.git.checkpoints();
+                self.resume_blocked = false;
+                let checkpoints = if self.head_oid.is_some() {
+                    self.git.checkpoints()
+                } else {
+                    Ok(Vec::new())
+                };
                 self.record_outcome(checkpoints.as_ref().map(|_| ()).map_err(Clone::clone));
                 let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
                 status.history_enabled = true;
@@ -899,12 +910,20 @@ impl Worker {
                 if let Ok(names) = checkpoints {
                     status.checkpoints = names;
                 }
+                drop(status);
+                let missed = std::mem::take(&mut self.missed);
+                if !missed.is_empty() {
+                    self.commit_landed(missed);
+                }
             }
             Err(Halt::Foreign(why)) => {
                 self.foreign = true;
                 self.record_outcome(Err(Fail::Error(why)));
             }
-            Err(Halt::Failed(fail)) => self.record_outcome(Err(fail)),
+            Err(Halt::Failed(fail)) => {
+                self.resume_blocked = true;
+                self.record_outcome(Err(fail));
+            }
         }
     }
 
