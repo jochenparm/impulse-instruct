@@ -1,0 +1,613 @@
+// ─── tests/journal_safety_tests.rs ───────────────────────────────────────────
+// The journal never harms anything outside its own folder and never makes
+// the app wait: git tied to its own repository whatever the environment,
+// foreign and unfinished repositories, no real identity in `.git`, a git that
+// never answers, a git a killed app left running, a failed read at start,
+// and a folder of thousands of files.
+
+use std::path::Path;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::{Duration, Instant};
+
+use super::journal_tests::{
+    git_ok, git_out, have_git, known_none, landed, tempo_sessions, test_dir, tx_by, wait_until,
+    write_script,
+};
+use crate::command::{Author, Command, Session, apply_tx};
+use crate::conductor;
+use crate::engine::supervisor::SlotKey;
+use crate::model::TrackId;
+use crate::projects::file::Content;
+use crate::projects::journal::{Journal, JournalEvent, JournalOpts, reopen_repo};
+
+/// A repository of someone else's: a commit, a change not committed and a
+/// file not tracked.
+fn foreign_repo(repo: &Path) {
+    std::fs::create_dir_all(repo).unwrap();
+    git_out(repo, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(repo.join("notes.txt"), "committed\n").unwrap();
+    git_out(repo, &["add", "notes.txt"]);
+    git_out(repo, &["commit", "--quiet", "-m", "theirs"]);
+    std::fs::write(repo.join("notes.txt"), "work not committed\n").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "not tracked\n").unwrap();
+}
+
+/// Everything of a repository a stray git call could change.
+fn snapshot(repo: &Path) -> Vec<Vec<u8>> {
+    vec![
+        std::fs::read(repo.join(".git/index")).unwrap(),
+        git_out(repo, &["rev-parse", "refs/heads/main"]).into_bytes(),
+        git_out(
+            repo,
+            &["--no-optional-locks", "status", "--porcelain", "-uall"],
+        )
+        .into_bytes(),
+        git_out(repo, &["count-objects", "-v"]).into_bytes(),
+        std::fs::read(repo.join("notes.txt")).unwrap(),
+        std::fs::read(repo.join("untracked.txt")).unwrap(),
+        std::fs::read(repo.join(".git/config")).unwrap(),
+    ]
+}
+
+fn this_test(name: &str) -> ProcessCommand {
+    let mut cmd = ProcessCommand::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", &format!("tests::journal_safety_tests::{name}")])
+        .arg("--quiet");
+    cmd
+}
+
+/// Three edits, a gc and a reopen in `dir`, as a child process does it.
+fn three_edits(dir: &Path) {
+    let journal = Journal::start_with(
+        dir.into(),
+        JournalOpts {
+            gc_threshold: 1,
+            ..JournalOpts::default()
+        },
+    );
+    for (i, session) in tempo_sessions(3).into_iter().enumerate() {
+        let rev = i as u64 + 1;
+        journal
+            .sender()
+            .send(landed(session, rev, &format!("Step {rev}")))
+            .unwrap();
+    }
+    journal.flush(Duration::from_secs(10)).unwrap();
+    journal.close(None, Duration::from_secs(10));
+    assert_eq!(reopen_repo(dir).unwrap().unwrap().rev, 3);
+}
+
+#[test]
+fn git_never_leaves_the_journal_repository_whatever_the_environment() {
+    if let Some(dir) = std::env::var_os("KM_JOURNAL_ENV_CHILD") {
+        three_edits(Path::new(&dir));
+        return;
+    }
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("env");
+    let victim = root.join("victim");
+    foreign_repo(&victim);
+    let before = snapshot(&victim);
+    let dir = root.join("journal");
+    let status = this_test("git_never_leaves_the_journal_repository_whatever_the_environment")
+        .env("KM_JOURNAL_ENV_CHILD", &dir)
+        .env("GIT_DIR", victim.join(".git"))
+        .env("GIT_WORK_TREE", &victim)
+        .env("GIT_INDEX_FILE", victim.join(".git/index"))
+        .env("GIT_OBJECT_DIRECTORY", victim.join(".git/objects"))
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            format!("'core.worktree'='{}'", victim.display()),
+        )
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.worktree")
+        .env("GIT_CONFIG_VALUE_0", &victim)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "the journal failed under a foreign GIT_DIR"
+    );
+    assert_eq!(snapshot(&victim), before, "the other repository changed");
+    assert_eq!(git_out(&dir, &["rev-list", "--count", "HEAD"]).trim(), "3");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_journal_inside_another_repository_never_touches_it() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("parent");
+    let parent = root.join("parent");
+    foreign_repo(&parent);
+    std::fs::write(parent.join(".git/info/exclude"), "/journal*/\n").unwrap();
+    let before = snapshot(&parent);
+
+    // A first `git init` that was killed: no HEAD, the journal's note that
+    // it began one.  Without GIT_DIR, git would have found the parent.
+    let unfinished = parent.join("journal");
+    std::fs::create_dir_all(unfinished.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(unfinished.join("local")).unwrap();
+    std::fs::write(unfinished.join("local/git-init"), "").unwrap();
+    three_edits(&unfinished);
+    let set_aside = std::fs::read_dir(unfinished.join("local"))
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("unfinished-git-")
+        });
+    assert!(set_aside, "the unfinished repository was set aside");
+
+    // A `.git` without HEAD the journal did not begin: left alone.
+    let strange = parent.join("journal-strange");
+    std::fs::create_dir_all(strange.join(".git/objects")).unwrap();
+    std::fs::write(strange.join("keep.txt"), "mine\n").unwrap();
+    let journal = Journal::start(strange.clone());
+    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    assert!(why.contains("did not make"), "{why}");
+    journal.close(None, Duration::from_secs(5));
+    assert!(!strange.join(".git/HEAD").exists());
+    assert!(!strange.join("local").exists());
+    assert_eq!(std::fs::read(strange.join("keep.txt")).unwrap(), b"mine\n");
+    assert!(reopen_repo(&strange).is_err());
+
+    assert_eq!(snapshot(&parent), before, "the parent repository changed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_foreign_folder_where_the_journal_would_be_is_left_alone() {
+    if !have_git() {
+        return;
+    }
+    // The data folder is a home folder that holds a `journal` repository.
+    let home = test_dir("home");
+    let theirs = home.join("journal");
+    foreign_repo(&theirs);
+    let before = snapshot(&theirs);
+    let journal = Journal::start(theirs.clone());
+    let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
+    handle.attach_journal(journal.sender());
+    handle
+        .submit(tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo { bpm: 90.0 }],
+        ))
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    assert!(why.contains("did not make"), "{why}");
+    assert_eq!(journal.status().stalled, Some(why));
+    journal.close(None, Duration::from_secs(5));
+    assert!(reopen_repo(&theirs).is_err());
+    assert_eq!(snapshot(&theirs), before);
+    assert!(!theirs.join("local").exists());
+
+    // A folder of other files, no repository: also not the journal's.
+    let photos = home.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("holiday.jpg"), "jpeg").unwrap();
+    let journal = Journal::start(photos.clone());
+    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    journal.close(None, Duration::from_secs(5));
+    let names: Vec<_> = std::fs::read_dir(&photos)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["holiday.jpg"]);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn no_file_under_git_names_the_login_or_the_host() {
+    if !have_git() {
+        return;
+    }
+    let login = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let names: Vec<&str> = [login.trim(), host.trim()]
+        .into_iter()
+        .filter(|name| name.len() >= 3)
+        .collect();
+    if names.is_empty() {
+        eprintln!("skipped: no login or host name to look for");
+        return;
+    }
+    let dir = test_dir("privacy");
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            gc_threshold: 1,
+            ..JournalOpts::default()
+        },
+    );
+    let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
+    handle.attach_journal(journal.sender());
+    for bpm in [100.0, 110.0] {
+        handle
+            .submit(tx_by(
+                Author::User,
+                "Tempo",
+                vec![Command::SetTempo { bpm }],
+            ))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    }
+    handle.undo().recv_timeout(Duration::from_secs(5)).unwrap();
+    journal.flush(Duration::from_secs(10)).unwrap();
+    journal.close(None, Duration::from_secs(10));
+    // Recovery resets the work tree: no reflog may take an identity then.
+    reopen_repo(&dir).unwrap().unwrap();
+
+    assert!(!dir.join(".git/logs").exists(), "a reflog was written");
+    let mut stack = vec![dir.join(".git")];
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            stack.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        for name in &names {
+            let found = bytes.windows(name.len()).any(|w| w == name.as_bytes());
+            assert!(!found, "{} names {name}", path.display());
+        }
+    }
+    let people = git_out(&dir, &["log", "--format=%an %ae %cn %ce"]);
+    for name in &names {
+        assert!(!people.contains(name), "{people}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_git_that_never_answers_delays_neither_start_nor_close() {
+    let dir = test_dir("hung");
+    let hung = write_script(&dir, "hung-git", "#!/bin/sh\nexec sleep 1000\n");
+    let started = Instant::now();
+    let journal = Journal::start_with(
+        dir.join("repo"),
+        JournalOpts {
+            git_bin: hung,
+            ..JournalOpts::default()
+        },
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "start waited {:?} for git",
+        started.elapsed()
+    );
+    let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
+    handle.attach_journal(journal.sender());
+    handle
+        .submit(tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo { bpm: 90.0 }],
+        ))
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let closing = Instant::now();
+    journal.close(None, Duration::from_millis(500));
+    assert!(
+        closing.elapsed() < Duration::from_millis(1500),
+        "close waited {:?} for git",
+        closing.elapsed()
+    );
+
+    // A git that answers its version but nothing else: stopped and reported.
+    let mute = write_script(
+        &dir,
+        "mute-git",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'git version 2.56.1'\n  exit 0\nfi\nexec sleep 1000\n",
+    );
+    let journal = Journal::start_with(
+        dir.join("repo2"),
+        JournalOpts {
+            git_bin: mute,
+            git_timeout: Duration::from_millis(300),
+            ..JournalOpts::default()
+        },
+    );
+    journal
+        .sender()
+        .send(landed(tempo_sessions(1).remove(0), 1, "One"))
+        .unwrap();
+    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    assert!(why.contains("gave no answer"), "{why}");
+    assert_eq!(journal.status().stalled, Some(why));
+    let closing = Instant::now();
+    journal.close(None, Duration::from_secs(5));
+    assert!(closing.elapsed() < Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_folder_of_3000_files_and_a_large_early_file_reads_back() {
+    if !have_git() {
+        return;
+    }
+    let mut cmds: Vec<Command> = (0..30)
+        .map(|t| Command::AddTrack {
+            name: format!("Track {t}"),
+            role: None,
+        })
+        .collect();
+    for t in 0..30 {
+        for c in 0..100 {
+            cmds.push(Command::AddClip {
+                track: TrackId(t),
+                name: Some(format!("Clip {c}")),
+                bars: Some(1),
+                notes: None,
+                launch: None,
+            });
+        }
+    }
+    cmds.push(Command::SetInstrument {
+        track: TrackId(0),
+        plugin: Some("clap:big".into()),
+    });
+    let big = apply_tx(Session::default(), &tx_by(Author::User, "Big", cmds), 0)
+        .unwrap()
+        .session;
+    // `states/` comes before `tracks/`: 2 MiB early in what git lists.
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    let states = vec![(slot, "clap:big".to_string(), vec![7u8; 2 * 1024 * 1024])];
+    let dir = test_dir("many-files");
+    let journal = Journal::start(dir.clone());
+    let JournalEvent::Landed { session, entry, .. } = landed(big.clone(), 1, "Big") else {
+        unreachable!()
+    };
+    // Opened, so the large state is kept at once.
+    let opened = JournalEvent::Landed {
+        session,
+        entry,
+        opened: Some(states.clone()),
+        restored: false,
+    };
+    journal.sender().send(opened).unwrap();
+    journal.flush(Duration::from_secs(120)).unwrap();
+    journal.close(None, Duration::from_secs(10));
+    let tracked = git_out(&dir, &["ls-files"]).lines().count();
+    assert!(tracked > 3000, "{tracked}");
+
+    let expected = Content::of(&big.project, &big.perf, states);
+    let rec = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(rec.content, expected);
+    // Also read back on the journal thread at start.
+    let again = Journal::start(dir.clone());
+    again.flush(Duration::from_secs(120)).unwrap();
+    assert_eq!(again.recovered().unwrap().content, expected);
+    again.close(None, Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovery_waits_for_a_git_a_killed_app_left_running() {
+    if let Some(dir) = std::env::var_os("KM_JOURNAL_ORPHAN_CHILD") {
+        let git = std::env::var_os("KM_JOURNAL_GIT").unwrap();
+        let journal = Journal::start_with(
+            dir.into(),
+            JournalOpts {
+                git_bin: git.into(),
+                ..JournalOpts::default()
+            },
+        );
+        let session = tempo_sessions(1).remove(0);
+        journal.sender().send(landed(session, 1, "One")).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("orphan");
+    let entered = root.join("in-update-ref");
+    let slow_ref = write_script(
+        &root,
+        "slow-ref-git",
+        &format!(
+            "#!/bin/sh
+for arg in \"$@\"; do
+  if [ \"$arg\" = \"update-ref\" ]; then
+    touch '{}'
+    sleep 1
+  fi
+done
+exec git \"$@\"
+",
+            entered.display()
+        ),
+    );
+    let dir = root.join("journal");
+    let mut child = this_test("recovery_waits_for_a_git_a_killed_app_left_running")
+        .env("KM_JOURNAL_ORPHAN_CHILD", &dir)
+        .env("KM_JOURNAL_GIT", &slow_ref)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("git to move the branch", Duration::from_secs(30), || {
+        entered.exists()
+    });
+    // Only the app dies: its git goes on.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let rec = reopen_repo(&dir)
+        .unwrap()
+        .expect("the commit the left git finished");
+    assert_eq!(rec.rev, 1);
+    let head = rec.head_oid.unwrap();
+    assert_eq!(
+        git_out(&dir, &["rev-parse", "refs/heads/main"]).trim(),
+        head
+    );
+    assert!(dir.join("project.json").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_read_at_start_keeps_the_history_and_waits() {
+    if !have_git() {
+        return;
+    }
+    for failing in ["for-each-ref", "cat-file"] {
+        let dir = test_dir("transient");
+        let repo = dir.join("repo");
+        // A project with a plugin state, then three edits of it.
+        let keys = vec![
+            Command::AddTrack {
+                name: "Keys".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:x".into()),
+            },
+        ];
+        let mut session = apply_tx(Session::default(), &tx_by(Author::User, "Keys", keys), 0)
+            .unwrap()
+            .session;
+        let sessions: Vec<Session> = (0..4)
+            .map(|i| {
+                let bpm = 100.0 + f64::from(i);
+                let tx = tx_by(Author::User, "Tempo", vec![Command::SetTempo { bpm }]);
+                session = apply_tx(session.clone(), &tx, 0).unwrap().session;
+                session.clone()
+            })
+            .collect();
+        let slot = SlotKey::Instrument { track: TrackId(0) };
+        let states = vec![(slot, "clap:x".to_string(), b"sound".to_vec())];
+        let first = Journal::start(repo.clone());
+        for (i, session) in sessions.iter().take(3).enumerate() {
+            let rev = i as u64 + 1;
+            let JournalEvent::Landed { session, entry, .. } =
+                landed(session.clone(), rev, &format!("Step {rev}"))
+            else {
+                unreachable!()
+            };
+            let opened = (rev == 1).then(|| states.clone());
+            first
+                .sender()
+                .send(JournalEvent::Landed {
+                    session,
+                    entry,
+                    opened,
+                    restored: false,
+                })
+                .unwrap();
+        }
+        first.flush(Duration::from_secs(10)).unwrap();
+        first.close(None, Duration::from_secs(10));
+        let old_head = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+        let old_head = old_head.trim();
+        let project_before = std::fs::read(repo.join("project.json")).unwrap();
+
+        let flag = dir.join("fail-once");
+        std::fs::write(&flag, "").unwrap();
+        let flaky = write_script(
+            &dir,
+            "flaky-git",
+            &format!(
+                "#!/bin/sh
+for arg in \"$@\"; do
+  if [ \"$arg\" = \"{failing}\" ] && [ -f '{flag}' ]; then
+    rm -f '{flag}'
+    echo 'fatal: could not read' >&2
+    exit 128
+  fi
+done
+exec git \"$@\"
+",
+                flag = flag.display()
+            ),
+        );
+        let journal = Journal::start_with(
+            repo.clone(),
+            JournalOpts {
+                git_bin: flaky,
+                ..JournalOpts::default()
+            },
+        );
+        let why = journal.flush(Duration::from_secs(10)).unwrap_err();
+        assert!(why.contains("could not be read back"), "{failing}: {why}");
+        assert_eq!(
+            std::fs::read(repo.join("project.json")).unwrap(),
+            project_before,
+            "{failing}: the folder was not kept"
+        );
+        journal
+            .sender()
+            .send(landed(sessions[3].clone(), 4, "After"))
+            .unwrap();
+        wait_until("the journal to recover", Duration::from_secs(15), || {
+            let status = journal.status();
+            status.stalled.is_none() && status.committed == 1
+        });
+        let new_head = git_out(&repo, &["rev-parse", "refs/heads/main"]);
+        let new_head = new_head.trim();
+        assert_ne!(new_head, old_head);
+        assert!(
+            git_ok(&repo, &["merge-base", "--is-ancestor", old_head, new_head]),
+            "{failing}: history was replaced"
+        );
+        journal.close(None, Duration::from_secs(10));
+        let rec = reopen_repo(&repo).unwrap().unwrap();
+        assert_eq!(rec.rev, 4);
+        assert_eq!(
+            rec.content.states, states,
+            "{failing}: the plugin state was lost"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_branch_that_cannot_be_read_is_not_taken_for_a_new_one() {
+    if !have_git() {
+        return;
+    }
+    let dir = test_dir("broken-ref");
+    let first = Journal::start(dir.clone());
+    for (i, session) in tempo_sessions(3).into_iter().enumerate() {
+        let rev = i as u64 + 1;
+        first.sender().send(landed(session, rev, "Step")).unwrap();
+    }
+    first.flush(Duration::from_secs(10)).unwrap();
+    first.close(None, Duration::from_secs(10));
+    let branch = dir.join(".git/refs/heads/main");
+    let head = std::fs::read(&branch).unwrap();
+    let project = std::fs::read(dir.join("project.json")).unwrap();
+
+    std::fs::write(&branch, "garbage\n").unwrap();
+    let journal = Journal::start(dir.clone());
+    let why = journal.flush(Duration::from_secs(10)).unwrap_err();
+    assert!(why.contains("cannot be read"), "{why}");
+    assert_eq!(std::fs::read(dir.join("project.json")).unwrap(), project);
+    // Mended, the next attempt reads it back.
+    std::fs::write(&branch, &head).unwrap();
+    wait_until("the journal to recover", Duration::from_secs(15), || {
+        journal.status().stalled.is_none()
+    });
+    journal.close(None, Duration::from_secs(10));
+    assert_eq!(reopen_repo(&dir).unwrap().unwrap().rev, 3);
+    let _ = std::fs::remove_dir_all(dir);
+}

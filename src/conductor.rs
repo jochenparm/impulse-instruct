@@ -1170,9 +1170,10 @@ impl Conductor {
             states: states.clone(),
         }));
         self.emit_journal(JournalEvent::Landed {
-            session: self.session.clone(),
+            session: Box::new(self.session.clone()),
             entry,
             opened: Some(states),
+            restored: false,
         });
         // The plugins' controls are the project before's until the
         // supervisor runs this one's.
@@ -1609,9 +1610,10 @@ impl Conductor {
             self.session = session;
             if let Some(entry) = landed_entry {
                 self.emit_journal(JournalEvent::Landed {
-                    session: self.session.clone(),
+                    session: Box::new(self.session.clone()),
                     entry,
                     opened: None,
+                    restored: false,
                 });
             } else if before.perf.playing != playing_now {
                 self.emit_journal(JournalEvent::Transport {
@@ -1699,9 +1701,10 @@ impl Conductor {
         log::info!("rev {}: {label}", self.last_rev);
         self.session.project = project;
         self.emit_journal(JournalEvent::Landed {
-            session: self.session.clone(),
+            session: Box::new(self.session.clone()),
             entry,
             opened: None,
+            restored: true,
         });
         if let Some(switch) = &mut self.before_bar {
             let (playing, tick) = self.shared.clock.get();

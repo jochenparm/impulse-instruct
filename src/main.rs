@@ -309,17 +309,15 @@ fn save_on_quit(
     }
 }
 
+/// The plugin states last known and the revision they are of, for the
+/// journal's close (the autosave has just captured them).
 fn final_states(
     handle: &conductor::Handle,
     supervisor: Option<&supervisor::Supervisor>,
-) -> Vec<supervisor::Seed> {
-    let Some(supervisor) = supervisor else {
-        return Vec::new();
-    };
+) -> Option<(u64, Vec<supervisor::Seed>)> {
     let rev = handle.view().session.project.rev;
-    supervisor
-        .project_states_last_known(rev)
-        .unwrap_or_default()
+    let states = supervisor?.last_known_states(rev).ok()?;
+    Some((rev, states))
 }
 
 fn run(args: Args) -> anyhow::Result<()> {
@@ -385,6 +383,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     // The session as it last was is back before anything else looks at it:
     // the engine then finds its plugins' states with it.
     let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone());
+    projects.journal(journal.sender());
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
     midi::io::spawn(from_clock, handle.clone());
@@ -457,8 +456,14 @@ fn run(args: Args) -> anyhow::Result<()> {
                         });
                     let changes_fn: kapellmeister::projects::Changes =
                         std::sync::Arc::new(move || changes.state_changes());
-                    projects.engine(states_fn.clone(), changes_fn.clone());
-                    journal.engine(states_fn, changes_fn);
+                    projects.engine(states_fn, changes_fn.clone());
+                    // The journal only reads what is known: it must not take
+                    // a change from the unsaved-work count.
+                    let known = supervisor.clone();
+                    journal.engine(
+                        std::sync::Arc::new(move |rev, _| known.last_known_states(rev)),
+                        changes_fn,
+                    );
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
                     engine_api.previews = Some(previews);
