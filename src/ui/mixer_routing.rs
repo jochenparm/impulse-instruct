@@ -6,7 +6,7 @@
 //! slider is heard (or shown) at once and becomes one undoable command when
 //! it is let go; everything else is a command at once.
 
-use egui::{ComboBox, RichText, ScrollArea, Slider, TextEdit, Ui};
+use egui::{ComboBox, Frame, RichText, ScrollArea, Slider, TextEdit, Ui};
 
 use crate::api::EngineApi;
 use crate::command::Command;
@@ -14,7 +14,7 @@ use crate::conductor::{Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
-use crate::ui::{probe::identified, theme, widgets};
+use crate::ui::{next::tokens, probe::identified, widgets};
 
 /// A slider being dragged, committed once when it is let go.
 enum Drag {
@@ -60,6 +60,19 @@ pub struct MixerRouting {
     drag: Option<Drag>,
 }
 
+fn section(ui: &mut Ui, card: Option<Frame>, name: &str, draw: impl FnOnce(&mut Ui)) {
+    if let Some(frame) = card {
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading(name);
+            draw(ui);
+        });
+    } else {
+        widgets::section_header(ui, &name.to_ascii_uppercase());
+        draw(ui);
+    }
+}
+
 impl MixerRouting {
     /// The routing of the `selected` track, then every bus, then the master.
     pub fn show(
@@ -69,6 +82,20 @@ impl MixerRouting {
         selected: Option<TrackId>,
         engine: &EngineApi,
         handle: &Handle,
+    ) {
+        self.show_in(ui, view, selected, engine, handle, None);
+    }
+
+    /// The two shells share the controls and their pending drag; Studio can
+    /// place the selected track and master beside its buses on a wide console.
+    pub(super) fn show_in(
+        &mut self,
+        ui: &mut Ui,
+        view: &crate::conductor::View,
+        selected: Option<TrackId>,
+        engine: &EngineApi,
+        handle: &Handle,
+        card: Option<Frame>,
     ) {
         let project = &view.session.project;
         let plugins = engine.registry.list();
@@ -84,20 +111,53 @@ impl MixerRouting {
             supervisor: engine.supervisor.as_ref(),
             handle,
         };
-        if let Some(track) = selected.and_then(|id| project.track(id)) {
-            widgets::section_header(ui, "INSERTS");
-            self.chain(
-                ui,
-                &seen,
-                StripRef::Track { track: track.id },
-                &track.inserts,
-            );
-            widgets::section_header(ui, "SENDS");
-            self.sends(ui, project, track, handle);
+        let track = selected.and_then(|id| project.track(id)).map(AsRef::as_ref);
+        if card.is_some()
+            && ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP
+        {
+            ui.columns(2, |cols| {
+                self.track_route(&mut cols[0], card, &seen, project, track);
+                section(&mut cols[0], card, "Master", |ui| {
+                    self.master(ui, &seen, project)
+                });
+                section(&mut cols[1], card, "Buses", |ui| {
+                    self.buses(ui, &seen, project)
+                });
+            });
+        } else {
+            self.track_route(ui, card, &seen, project, track);
+            section(ui, card, "Buses", |ui| self.buses(ui, &seen, project));
+            section(ui, card, "Master", |ui| self.master(ui, &seen, project));
         }
-        widgets::section_header(ui, "BUSES");
+        self.finish_drag(ui, handle);
+    }
+
+    fn track_route(
+        &mut self,
+        ui: &mut Ui,
+        card: Option<Frame>,
+        seen: &Seen<'_>,
+        project: &Project,
+        track: Option<&Track>,
+    ) {
+        if let Some(track) = track {
+            section(ui, card, "Inserts", |ui| {
+                self.chain(
+                    ui,
+                    seen,
+                    StripRef::Track { track: track.id },
+                    &track.inserts,
+                )
+            });
+            section(ui, card, "Sends", |ui| {
+                self.sends(ui, project, track, seen.handle)
+            });
+        }
+    }
+
+    fn buses(&mut self, ui: &mut Ui, seen: &Seen<'_>, project: &Project) {
         for bus in &project.buses {
-            ui.push_id(("bus", bus.id), |ui| self.bus(ui, &seen, bus));
+            ui.push_id(("bus", bus.id), |ui| self.bus(ui, seen, bus));
             ui.separator();
         }
         ui.horizontal(|ui| {
@@ -110,11 +170,13 @@ impl MixerRouting {
                     "" => format!("Bus {}", project.buses.len() + 1),
                     typed => typed.to_string(),
                 };
-                handle.user("Add bus", Command::AddBus { name });
+                seen.handle.user("Add bus", Command::AddBus { name });
                 self.new_bus.clear();
             }
         });
-        widgets::section_header(ui, "MASTER");
+    }
+
+    fn master(&mut self, ui: &mut Ui, seen: &Seen<'_>, project: &Project) {
         let mut gain = match self.drag {
             Some(Drag::MasterGain(gain)) => gain,
             _ => project.master.gain,
@@ -123,8 +185,7 @@ impl MixerRouting {
         if identified(ui.add(fader), "mixer.master.gain").changed() {
             self.drag = Some(Drag::MasterGain(gain));
         }
-        self.chain(ui, &seen, StripRef::Master, &project.master.inserts);
-        self.finish_drag(ui, handle);
+        self.chain(ui, seen, StripRef::Master, &project.master.inserts);
     }
 
     /// A strip's inserts, and a menu of effects to add.
@@ -216,17 +277,17 @@ impl MixerRouting {
                 Some(_) => "Loading…",
                 None => "Audio offline",
             };
-            ui.label(RichText::new(why).color(theme::SMOKE));
+            ui.label(RichText::new(why).color(ui.visuals().weak_text_color()));
             return;
         };
         match info.state {
             SlotState::Loading => {
-                ui.label(RichText::new("Loading…").color(theme::SMOKE));
+                ui.label(RichText::new("Loading…").color(ui.visuals().weak_text_color()));
             }
             SlotState::Crashed | SlotState::Failed => {
                 ui.horizontal(|ui| {
                     let why = info.message.as_deref().unwrap_or("unavailable");
-                    ui.label(RichText::new(why).color(theme::CHALK));
+                    ui.label(RichText::new(why).color(ui.visuals().error_fg_color));
                     if control(ui.small_button("Reload"), "reload").clicked() {
                         let supervisor = supervisor.clone();
                         let device = info.clone();
@@ -284,7 +345,7 @@ impl MixerRouting {
         let bank = &target.bank;
         let insert = target.insert;
         if bank.info.is_empty() {
-            ui.label(RichText::new("No parameters.").color(theme::SMOKE));
+            ui.label(RichText::new("No parameters.").color(ui.visuals().weak_text_color()));
             return;
         }
         ScrollArea::vertical()
@@ -336,7 +397,7 @@ impl MixerRouting {
     /// The selected track's send to every bus, after its fader.
     fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Track, handle: &Handle) {
         if project.buses.is_empty() {
-            ui.label(RichText::new("No buses.").color(theme::SMOKE));
+            ui.label(RichText::new("No buses.").color(ui.visuals().weak_text_color()));
             return;
         }
         for bus in &project.buses {
@@ -382,7 +443,7 @@ impl MixerRouting {
         let id = bus.id;
         let control = |r, suffix| identified(r, &format!("mixer.bus.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&bus.name).color(theme::HAZE));
+            ui.strong(&bus.name);
             let mute = bus.mix.mute;
             if control(ui.selectable_label(mute, "Mute"), "mute").clicked() {
                 let cmd = Command::SetBusMix {
