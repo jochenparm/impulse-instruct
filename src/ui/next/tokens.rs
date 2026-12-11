@@ -115,6 +115,19 @@ pub const TOGGLE_WIDTH: f32 = 36.0;
 pub const TOGGLE_HEIGHT: f32 = 20.0;
 pub const TOGGLE_THUMB_SIZE: f32 = 16.0;
 
+// The Stage expands its hero and cards on a performance display.
+pub const STAGE_HERO_MIN: f32 = 760.0;
+pub const STAGE_BODY: f32 = 18.0;
+pub const STAGE_CARD_MIN: f32 = 280.0;
+pub const STAGE_CARD_SHORT: f32 = 290.0;
+pub const STAGE_CARD_TALL: f32 = 560.0;
+pub const STAGE_VERTICAL_CHROME: f32 = 320.0;
+pub const STAGE_HEAT_LENGTH: f32 = 200.0;
+pub const STAGE_PREVIEW_SHARE: f32 = 0.39;
+pub const STAGE_WARMTH: f32 = 0.30;
+pub const STAGE_BREATH: f32 = 0.07;
+pub const STAGE_CARD_TINT: f32 = 0.14;
+
 pub const HAIRLINE: f32 = 1.0;
 pub const STROKE_WIDTH: f32 = 2.0;
 pub const RADIUS_MARKER: u8 = 2;

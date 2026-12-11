@@ -22,7 +22,8 @@ pub(super) fn show(
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
     workspace.browser.poll(&workspace.engine);
-    if state.browser {
+    let full_stage = state.view == View::Stage;
+    if state.browser && !full_stage {
         let response = Panel::left("browser")
             .default_size(state.browser_width)
             .size_range(fitted(BROWSER_WIDTH, side_limit))
@@ -35,7 +36,7 @@ pub(super) fn show(
         identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");
     }
 
-    if state.band {
+    if state.band && !full_stage {
         let response = Panel::right("band")
             .default_size(state.band_width)
             .size_range(fitted(BAND_WIDTH, side_limit))
@@ -50,7 +51,7 @@ pub(super) fn show(
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
     }
 
-    if state.detail {
+    if state.detail && !full_stage {
         let response = Panel::bottom("detail")
             .resizable(true)
             .default_size(state.detail_height)
@@ -81,7 +82,7 @@ pub(super) fn show(
         match state.view {
             View::Scenes => scenes::show(ui, state, workspace, frame_view),
             View::Timeline => timeline::show(ui, state, workspace, frame_view),
-            View::Stage => stage::show(ui, workspace),
+            View::Stage => stage::show(ui, workspace, frame_view),
             View::Studio => studio::show(ui, workspace, frame_view),
         }
     });
