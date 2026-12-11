@@ -33,6 +33,7 @@ use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
 use crate::midi::studio::Studio;
 use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, TrackId};
+use crate::projects::journal::JournalEvent;
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -140,6 +141,8 @@ pub enum Request {
         label: String,
         reply: Sender<Result<u64, &'static str>>,
     },
+    /// Attach the background project journal; never waited on by the conductor.
+    AttachJournal(Sender<JournalEvent>),
 }
 
 /// What the clock is told.
@@ -732,6 +735,12 @@ impl Handle {
         });
         outcome
     }
+
+    /// Hand landed edits, undo/redo steps and project openings to the
+    /// background journal thread without blocking.
+    pub fn attach_journal(&self, tx: Sender<JournalEvent>) {
+        let _ = self.requests.send(Request::AttachJournal(tx));
+    }
 }
 
 struct BarSwitch {
@@ -763,6 +772,7 @@ struct Conductor {
     unsent: VecDeque<ClockMsg>,
     retired: Consumer<Box<PlaybackSnapshot>>,
     known: Known,
+    journal: Option<Sender<JournalEvent>>,
 }
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
@@ -810,6 +820,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         unsent: VecDeque::new(),
         retired,
         known,
+        journal: None,
     };
     conductor.send_snapshot(None);
     conductor.publish();
@@ -850,6 +861,7 @@ impl Conductor {
                 && self.song.is_some()
             {
                 self.session.perf.playing = false;
+                self.emit_journal(JournalEvent::Transport { playing: false });
                 self.publish();
             }
             self.flush();
@@ -945,6 +957,17 @@ impl Conductor {
                 };
                 let _ = reply.send(result);
             }
+            Request::AttachJournal(tx) => {
+                self.journal = Some(tx);
+            }
+        }
+    }
+
+    fn emit_journal(&mut self, event: JournalEvent) {
+        if let Some(tx) = &self.journal
+            && tx.send(event).is_err()
+        {
+            self.journal = None;
         }
     }
 
@@ -1000,18 +1023,24 @@ impl Conductor {
             let owner = project.clip(active.clip).map(|(owner, _)| owner.id);
             owner == Some(*track)
         });
-        self.log.push(LogEntry {
+        let entry = LogEntry {
             rev: self.last_rev,
             author,
             label: label.clone(),
             lines: vec![label.clone()],
-        });
+        };
+        self.log.push(entry.clone());
         log::info!("rev {}: {label}", self.last_rev);
         self.session = session;
         self.opened = Some(Arc::new(Opened {
             rev: self.last_rev,
-            states,
+            states: states.clone(),
         }));
+        self.emit_journal(JournalEvent::Landed {
+            session: self.session.clone(),
+            entry,
+            opened: Some(states),
+        });
         // The plugins' controls are the project before's until the
         // supervisor runs this one's.
         self.shared.publish_controls(std::iter::empty());
@@ -1368,6 +1397,7 @@ impl Conductor {
             {
                 self.transport_source = None;
             }
+            let mut landed_entry = None;
             if applied.edited {
                 self.last_rev = session.project.rev;
                 self.history
@@ -1380,7 +1410,8 @@ impl Conductor {
                     entry.label,
                     entry.lines.join("; ")
                 );
-                self.log.push(entry);
+                self.log.push(entry.clone());
+                landed_entry = Some(entry);
             }
             if session.perf.playing && !before.perf.playing {
                 self.shared
@@ -1395,7 +1426,19 @@ impl Conductor {
                     song.start = 0;
                 }
             }
+            let playing_now = session.perf.playing;
             self.session = session;
+            if let Some(entry) = landed_entry {
+                self.emit_journal(JournalEvent::Landed {
+                    session: self.session.clone(),
+                    entry,
+                    opened: None,
+                });
+            } else if before.perf.playing != playing_now {
+                self.emit_journal(JournalEvent::Transport {
+                    playing: playing_now,
+                });
+            }
             self.before_bar
                 .take_if(|s| !playing || tick >= s.tick as f64 || bar.is_some_and(|b| b != s.tick));
             if let Some(bar) = bar {
@@ -1458,14 +1501,20 @@ impl Conductor {
                 self.unsent.push_back(ClockMsg::Stop);
             }
         }
-        self.log.push(LogEntry {
+        let entry = LogEntry {
             rev: self.last_rev,
             author: Author::User,
             label: label.clone(),
             lines: vec![label.clone()],
-        });
+        };
+        self.log.push(entry.clone());
         log::info!("rev {}: {label}", self.last_rev);
         self.session.project = project;
+        self.emit_journal(JournalEvent::Landed {
+            session: self.session.clone(),
+            entry,
+            opened: None,
+        });
         if let Some(switch) = &mut self.before_bar {
             let (playing, tick) = self.shared.clock.get();
             if !playing || tick >= switch.tick as f64 {

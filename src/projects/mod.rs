@@ -11,6 +11,7 @@
 
 pub mod file;
 pub mod folder;
+pub mod journal;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
