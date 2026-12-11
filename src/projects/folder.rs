@@ -43,30 +43,33 @@ struct MetaDoc {
     app: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+/// `project.json`.  What it always holds is required: a folder without it
+/// is refused, not filled in.
+#[derive(Serialize, Deserialize)]
 struct ProjectDoc {
     tempo: Tempo,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     locks: BTreeSet<LockTarget>,
     song: Song,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     loop_region: Option<LoopRegion>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     midi_files: Vec<Arc<MidiFile>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     buses: Vec<Arc<Bus>>,
     master: Master,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     styles: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     routes: Vec<Route>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<Binding>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     modulators: Vec<Modulation>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tempo_changes: Vec<TempoChange>,
+    /// The tracks in the project's order (their folders are by id).
+    tracks: Vec<TrackId>,
     next_id: u32,
 }
 
@@ -96,6 +99,8 @@ struct TrackDoc {
     timeline: Vec<Placement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     drums: Vec<DrumName>,
+    /// The clips in the track's order (their files are by id).
+    clips: Vec<ClipId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -229,6 +234,8 @@ fn format_project(project: &Project) -> Result<Vec<u8>, String> {
             &project.tempo_changes,
         )?;
     }
+    let order: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
+    push_field(&mut out, &mut first, "tracks", &order)?;
     push_field(&mut out, &mut first, "next_id", &project.next_id)?;
     out.push_str("\n}\n");
     Ok(out.into_bytes())
@@ -270,6 +277,8 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     if !track.drums.is_empty() {
         push_array_field(&mut out, &mut first, "drums", &track.drums)?;
     }
+    let order: Vec<ClipId> = track.clips.iter().map(|c| c.id).collect();
+    push_field(&mut out, &mut first, "clips", &order)?;
     out.push_str("\n}\n");
     Ok(out.into_bytes())
 }
@@ -339,6 +348,25 @@ fn parse_state_path(path: &str) -> Result<SlotKey, String> {
         });
     }
     Err(format!("unknown state slot in {path}"))
+}
+
+/// The values of `items` in `order`, which must name each of them once.
+pub fn in_order<K: Ord + std::fmt::Display, V>(
+    order: &[K],
+    mut items: BTreeMap<K, V>,
+    list: &str,
+) -> Result<Vec<V>, String> {
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        let item = items
+            .remove(key)
+            .ok_or_else(|| format!("{list} lists {key} twice or without its file"))?;
+        out.push(item);
+    }
+    match items.keys().next() {
+        Some(key) => Err(format!("{key} is not listed in {list}")),
+        None => Ok(out),
+    }
 }
 
 /// Turn `content` into a deterministic map of relative folder paths and file
@@ -466,32 +494,33 @@ pub fn read(files: &Files) -> Result<Content, String> {
             return Err(format!("clips for missing {track_id}"));
         }
     }
-    let mut assembled_tracks: Vec<Arc<Track>> = tracks
-        .into_iter()
-        .map(|(track_id, doc)| {
-            let track_clips: Vec<Arc<Clip>> = clips
-                .remove(&track_id)
-                .unwrap_or_default()
-                .into_values()
-                .map(Arc::new)
-                .collect();
-            Arc::new(Track {
-                id: doc.id,
-                name: doc.name,
-                color: doc.color,
-                role: doc.role,
-                owner: doc.owner,
-                instrument: doc.instrument,
-                midi_out: doc.midi_out,
-                mix: doc.mix,
-                inserts: doc.inserts,
-                sends: doc.sends,
-                clips: track_clips,
-                timeline: doc.timeline,
-                drums: doc.drums,
+    let mut assembled_tracks: Vec<Arc<Track>> =
+        in_order(&project_doc.tracks, tracks, PROJECT_FILE)?
+            .into_iter()
+            .map(|doc| {
+                let path = format!("tracks/{}/track.json", doc.id.0);
+                let track_clips = clips.remove(&doc.id).unwrap_or_default();
+                let track_clips: Vec<Arc<Clip>> = in_order(&doc.clips, track_clips, &path)?
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+                Ok(Arc::new(Track {
+                    id: doc.id,
+                    name: doc.name,
+                    color: doc.color,
+                    role: doc.role,
+                    owner: doc.owner,
+                    instrument: doc.instrument,
+                    midi_out: doc.midi_out,
+                    mix: doc.mix,
+                    inserts: doc.inserts,
+                    sends: doc.sends,
+                    clips: track_clips,
+                    timeline: doc.timeline,
+                    drums: doc.drums,
+                }))
             })
-        })
-        .collect();
+            .collect::<Result<_, String>>()?;
     crate::model::track_color::fill_missing(&mut assembled_tracks);
 
     let project = Project {
