@@ -334,7 +334,7 @@ pub(super) fn draw(
         }
         ui.painter()
             .galley(badge.center() - galley.size() * 0.5, galley, color);
-        title.max.x = badge.left() - t::SPACE_XS;
+        title.max.x = (badge.left() - t::SPACE_XS).max(title.left());
     }
     if display.is_some() {
         let painter = ui.painter_at(title);
@@ -344,7 +344,7 @@ pub(super) fn draw(
             t::TEXT,
         );
         job.wrap.max_rows = 1;
-        job.wrap.max_width = title.width().max(0.0);
+        job.wrap.max_width = title.width();
         let galley = painter.layout_job(job);
         if galley.elided {
             r.clone().on_hover_text(name);
