@@ -107,6 +107,29 @@ fn ci_next_top_bar() {
         talk[0] >= right && talk[2] <= 800.0,
         "hold-to-talk at {talk:?}"
     );
+    // The meter pair stays whole beside the line: its denominator is a
+    // picker of usable size that ends before the gap ahead of the line (24
+    // points) and the line's margin (12), and picking in it changes the
+    // project's time signature. The card keeps its mark, which names it.
+    let picker = bounds("transport.meter.denominator");
+    assert!(
+        picker[2] - picker[0] >= 18.0
+            && picker[3] - picker[1] >= 18.0
+            && picker[2] + 24.0 + 12.0 <= left,
+        "the denominator at {picker:?}, the field from {left}"
+    );
+    assert!(bounds("transport.meter.numerator")[2] < picker[0]);
+    let card = tree.by_id("project.menu").unwrap();
+    assert!(card.name().unwrap().starts_with("Untitled"), "{card:?}");
+    app.click(&app.by_id("transport.meter.denominator"));
+    let eighth = app.until("the denominators to pick from", 5.0, |app| {
+        app.tree().by_id("transport.meter.denominator.8").cloned()
+    });
+    app.click(&eighth);
+    app.until("the project in 4/8", 5.0, |app| {
+        let tempo = &app.get("/api/project").1["project"]["tempo"];
+        (tempo["num"] == 4 && tempo["den"] == 8).then_some(())
+    });
     app.shot("top-bar-800");
 
     // The row may wrap between tabs; every tab keeps its full-size label and hit target.
