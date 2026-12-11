@@ -1,15 +1,17 @@
 //! A project write is recoverable before any of its visible files change.
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::folder::{Files, is_local};
 use super::git::{Fail, Git};
 use super::journal::{author_identity, commit_message};
 use super::recovery::{
-    atomic_write, checked_file, file_type, prune_empty_parents, read_regular, rename_new,
-    staging_dir, sync_dir,
+    atomic_write, checked_file, file_type, optional_bytes, prune_empty_parents, read_regular,
+    rename_new, staging_dir, sync_dir,
 };
 use crate::command::digest::LogEntry;
 
@@ -31,6 +33,8 @@ struct Intent {
     removes: Vec<String>,
     tracked: Vec<String>,
     full_index: bool,
+    #[serde(default)]
+    before: Option<Vec<Option<[u8; 32]>>>,
 }
 
 impl Intent {
@@ -43,29 +47,42 @@ impl Intent {
         history: bool,
         full_index: bool,
     ) -> Self {
+        let writes: Vec<_> = next
+            .keys()
+            .filter(|p| prev.get(*p) != next.get(*p))
+            .cloned()
+            .collect();
+        let removes: Vec<_> = prev
+            .keys()
+            .filter(|p| !next.contains_key(*p))
+            .cloned()
+            .collect();
+        let before = writes
+            .iter()
+            .chain(&removes)
+            .map(|p| prev.get(p).map(|bytes| Sha256::digest(bytes).into()))
+            .collect();
         Self {
-            format: 1,
+            format: 2,
             history,
             parent: parent.map(str::to_owned),
             entry: entry.clone(),
             timestamp,
-            writes: next
-                .iter()
-                .filter(|(p, b)| prev.get(*p) != Some(*b))
-                .map(|(p, _)| p.clone())
-                .collect(),
-            removes: prev
-                .keys()
-                .filter(|p| !next.contains_key(*p))
-                .cloned()
-                .collect(),
+            writes,
+            removes,
+            before: Some(before),
             tracked: next.keys().filter(|p| !is_local(p)).cloned().collect(),
             full_index: full_index || parent.is_none(),
         }
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.format != 1
+        let valid_preimages = match (self.format, &self.before) {
+            (1, None) => true,
+            (2, Some(before)) => before.len() == self.writes.len() + self.removes.len(),
+            _ => false,
+        };
+        if !valid_preimages
             || self.parent.as_ref().is_some_and(|s| {
                 !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit())
             })
@@ -183,6 +200,102 @@ pub(super) fn resume(git: &Git, history: bool) -> Result<(), Fail> {
     Ok(())
 }
 
+// A prepared commit can already be on main when the process loses its last acknowledgement.
+fn reconcile_tip(git: &Git, pending: &Path, intent: &Intent, tip: &str) -> Result<bool, Fail> {
+    if let Some(prepared) = optional_bytes(&pending.join("commit"))? {
+        let prepared = oid(prepared)?;
+        if prepared == tip || git.contains_commit(tip, &prepared)? {
+            return Ok(true);
+        }
+    }
+    let base = intent
+        .parent
+        .as_deref()
+        .ok_or("Another commit created the project branch".to_owned())?;
+    if !git.contains_commit(tip, base)? {
+        return Err(
+            "The project's Git branch no longer descends from the pending edit"
+                .to_owned()
+                .into(),
+        );
+    }
+    let changes = git.run(&[
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        base,
+        tip,
+        "--",
+    ])?;
+    for path in changes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = std::str::from_utf8(path).map_err(|e| e.to_string())?;
+        if (intent.full_index && project_path(path)?)
+            || intent
+                .writes
+                .iter()
+                .chain(&intent.removes)
+                .any(|p| p == path)
+        {
+            return Err(format!("External Git changes overlap the pending edit at {path}").into());
+        }
+    }
+    Ok(false)
+}
+
+fn apply_files(git: &Git, pending: &Path, intent: &Intent, history: bool) -> Result<(), Fail> {
+    let legacy_base =
+        if history && intent.format == 1 && file_type(&git.dir.join(".git"))?.is_some() {
+            intent
+                .parent
+                .as_deref()
+                .map(|base| git.read_tree(base))
+                .transpose()?
+        } else {
+            None
+        };
+    let mut changes = Vec::new();
+    for (i, rel) in intent.writes.iter().chain(&intent.removes).enumerate() {
+        let path = checked_file(&git.dir, rel)?;
+        let desired = if i < intent.writes.len() {
+            Some(read_regular(&pending.join(i.to_string())).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let current = optional_bytes(&path)?;
+        if current == desired {
+            continue;
+        }
+        let safe = match &intent.before {
+            Some(before) => current.as_ref().map(|bytes| Sha256::digest(bytes).into()) == before[i],
+            // Older pending writes can prove tracked bytes against their original Git tree.
+            None if !is_local(rel) && legacy_base.is_some() => {
+                current.as_ref() == legacy_base.as_ref().and_then(|files| files.get(rel))
+            }
+            None => intent.parent.is_none() && current.is_none(),
+        };
+        if !safe {
+            return Err(
+                format!("External working changes overlap the pending edit at {rel}").into(),
+            );
+        }
+        changes.push((path, desired));
+    }
+    // Check the whole write set before replacing even one file.
+    for (path, desired) in changes {
+        if let Some(bytes) = desired {
+            create_parent(path.parent().expect("project file has a parent"))
+                .map_err(|e| e.to_string())?;
+            atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+        } else {
+            remove_if_present(&path)?;
+            prune_empty_parents(&git.dir, &path);
+        }
+    }
+    Ok(())
+}
+
 fn finish(
     git: &Git,
     history: bool,
@@ -190,34 +303,51 @@ fn finish(
     intent: &Intent,
     replay: bool,
 ) -> Result<Option<String>, Fail> {
-    let mut writes = Vec::new();
-    for (i, rel) in intent.writes.iter().enumerate() {
-        let bytes = read_regular(&pending.join(i.to_string())).map_err(|e| e.to_string())?;
-        writes.push((checked_file(&git.dir, rel)?, bytes));
-    }
-    let removes = intent
-        .removes
-        .iter()
-        .map(|p| checked_file(&git.dir, p))
-        .collect::<Result<Vec<_>, _>>()?;
-    for (path, bytes) in writes {
-        let parent = path.parent().expect("project file has a parent");
-        create_parent(parent).map_err(|e| e.to_string())?;
-        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
-    }
-    for path in removes {
-        remove_if_present(&path)?;
-        prune_empty_parents(&git.dir, &path);
+    let parent = if history && file_type(&git.dir.join(".git"))?.is_some() {
+        git.main()?
+    } else {
+        intent.parent.clone()
+    };
+    let changed = parent != intent.parent;
+    let recorded = if changed {
+        let tip = parent
+            .as_deref()
+            .ok_or("The project's Git branch was removed".to_owned())?;
+        reconcile_tip(git, pending, intent, tip)?
+    } else {
+        false
+    };
+    if !recorded {
+        apply_files(git, pending, intent, history)?;
     }
     if replay {
-        super::recovery::verify_write_set(&git.dir, &intent.tracked)?;
+        let mut tracked = intent.tracked.clone();
+        if let Some(tip) = parent.as_deref().filter(|_| changed && !intent.full_index) {
+            let mut model: BTreeSet<_> = git
+                .project_entries(tip)?
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            if !recorded {
+                for p in &intent.removes {
+                    model.remove(p);
+                }
+                model.extend(intent.writes.iter().filter(|p| !is_local(p)).cloned());
+            }
+            tracked = model.into_iter().collect();
+        }
+        super::recovery::verify_write_set(&git.dir, &tracked)?;
     }
     let offline = git.dir.join(OFFLINE);
     let head = if history {
         if file_type(&git.dir.join(".git"))?.is_none() {
             git.init()?;
         }
-        let head = commit_files(git, intent, intent.parent.as_deref())?;
+        let head = if recorded {
+            parent.expect("observed project commit")
+        } else {
+            commit_files(git, intent, parent.as_deref())?
+        };
         remove_if_present(&offline)?;
         Some(head)
     } else {
@@ -282,24 +412,29 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         command.env("GIT_INDEX_FILE", &index);
         git.call(command, input, git.timeout, &|| false)
     };
-    let mut paths = Vec::new();
-    if let Some(base) = parent.filter(|_| !intent.full_index) {
+    if let Some(base) = parent {
         indexed(&["read-tree", base], None)?;
-        for path in intent
-            .writes
-            .iter()
-            .chain(&intent.removes)
-            .filter(|p| !is_local(p))
-        {
-            paths.extend_from_slice(path.as_bytes());
-            paths.push(0);
-        }
     } else {
         indexed(&["read-tree", "--empty"], None)?;
-        for path in &intent.tracked {
-            paths.extend_from_slice(path.as_bytes());
-            paths.push(0);
+    }
+    let mut touched: BTreeSet<&String> = intent
+        .writes
+        .iter()
+        .chain(&intent.removes)
+        .filter(|p| !is_local(p))
+        .collect();
+    let previous;
+    if intent.full_index {
+        touched.extend(&intent.tracked);
+        if let Some(base) = parent {
+            previous = git.project_entries(base)?;
+            touched.extend(previous.iter().map(|(_, p)| p));
         }
+    }
+    let mut paths = Vec::new();
+    for path in touched {
+        paths.extend_from_slice(path.as_bytes());
+        paths.push(0);
     }
     if !paths.is_empty() {
         indexed(
@@ -323,6 +458,8 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date);
     let new = oid(git.call(command, None, git.timeout, &|| false)?)?;
+    atomic_write(&git.dir.join(PENDING).join("commit"), new.as_bytes())
+        .map_err(|e| e.to_string())?;
     git.move_main_with_index(&new, parent, Some(&index))?;
     fs::remove_dir_all(stage).map_err(|why| why.to_string())?;
     Ok(new)

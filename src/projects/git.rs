@@ -590,10 +590,26 @@ impl Git {
         )
     }
 
-    /// Every file of the commit `oid`.
-    pub fn read_tree(&self, oid: &str) -> Result<Files, Fail> {
+    pub(super) fn contains_commit(&self, tip: &str, commit: &str) -> Result<bool, Fail> {
+        Ok(self
+            .run(&["rev-list", "--max-count=1", commit, "--not", tip])?
+            .is_empty())
+    }
+
+    pub(super) fn project_entries(&self, oid: &str) -> Result<Vec<(String, String)>, Fail> {
         let listing = self.run(&["ls-tree", "-r", "-z", oid])?;
-        let entries = parse_ls_tree(&listing)?;
+        let mut model = Vec::new();
+        for (blob, path) in parse_ls_tree(&listing)? {
+            if !super::folder::is_local(&path) && super::transaction::project_path(&path)? {
+                model.push((blob, path));
+            }
+        }
+        Ok(model)
+    }
+
+    /// The project model in a commit, excluding any other files the user tracks.
+    pub fn read_tree(&self, oid: &str) -> Result<Files, Fail> {
+        let entries = self.project_entries(oid)?;
         let mut batch = Vec::new();
         for (oid, _) in &entries {
             batch.extend_from_slice(oid.as_bytes());

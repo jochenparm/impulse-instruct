@@ -1157,7 +1157,7 @@ fn an_external_index_survives_journal_edits_and_a_changed_parent() {
         let dir = root.join("project");
         let journal = Journal::start(dir.clone());
         let tx = journal.sender();
-        let mut edits = tempo_sessions(2).into_iter();
+        let mut edits = tempo_sessions(3).into_iter();
         tx.send(landed(edits.next().unwrap(), 1, "Start")).unwrap();
         journal.flush(Duration::from_secs(8)).unwrap();
         let note = dir.join("score-notes.txt");
@@ -1193,6 +1193,7 @@ fn an_external_index_survives_journal_edits_and_a_changed_parent() {
             external_index
         );
         assert_eq!(git_out(&dir, &["rev-parse", "main"]), head);
+        journal.close(None, Duration::from_secs(8));
         git_out(
             &dir,
             &[
@@ -1211,13 +1212,92 @@ fn an_external_index_survives_journal_edits_and_a_changed_parent() {
         );
         assert_eq!(
             git_out(&dir, &["show", "main:score-notes.txt"]),
-            std::fs::read_to_string(note).unwrap()
+            std::fs::read_to_string(&note).unwrap()
         );
         assert_ne!(
             std::fs::read_to_string(dir.join("project.json")).unwrap(),
             previous_project
         );
+        let external_head = git_out(&dir, &["rev-parse", "main"]);
+        let recovered = reopen_repo(&dir).unwrap().unwrap();
+        assert_eq!(recovered.content.project.tempo.bpm, 61.0);
+        assert_eq!(git_out(&dir, &["rev-parse", "main^"]), external_head);
+        assert!(git_out(&dir, &["diff", "--cached"]).is_empty());
+        // The next full synchronization also inherits files that belong to the user.
+        save_project_step(
+            &dir,
+            &dir.join("missing-git"),
+            &edits.next().unwrap(),
+            3,
+            None,
+        );
+        assert_eq!(
+            reopen_repo(&dir)
+                .unwrap()
+                .unwrap()
+                .content
+                .project
+                .tempo
+                .bpm,
+            62.0
+        );
+        assert_eq!(
+            git_out(&dir, &["show", "main:score-notes.txt"]),
+            std::fs::read_to_string(&note).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn pending_tempo_leaves_overlapping_external_commits_and_working_edits_intact() {
+    if !have_git() {
+        return;
+    }
+    for commit_tempo in [true, false] {
+        let dir = test_dir("overlapping-git-edit");
+        let mut edits = tempo_sessions(3).into_iter();
+        let journal = Journal::start(dir.clone());
+        let tx = journal.sender();
+        tx.send(landed(edits.next().unwrap(), 1, "Start")).unwrap();
+        journal.flush(Duration::from_secs(8)).unwrap();
+        std::fs::write(dir.join("notes"), b"keep me").unwrap();
+        git_out(&dir, &["add", "notes"]);
+        tx.send(landed(edits.next().unwrap(), 2, "Pending"))
+            .unwrap();
+        assert!(journal.flush(Duration::from_secs(8)).is_err());
         journal.close(None, Duration::from_secs(8));
+        let path = dir.join("project.json");
+        if commit_tempo {
+            let session = edits.next().unwrap();
+            let files = crate::projects::folder::files(&Content::of(
+                &session.project,
+                &session.perf,
+                vec![],
+            ))
+            .unwrap();
+            std::fs::write(&path, &files["project.json"]).unwrap();
+            git_out(&dir, &["add", "project.json"]);
+        }
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=Writer",
+                "-c",
+                "user.email=w@x",
+                "commit",
+                "-qm",
+                "External",
+            ],
+        );
+        let external = git_out(&dir, &["rev-parse", "main"]);
+        std::fs::write(&path, b"uncommitted external work").unwrap();
+        assert!(reopen_repo(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted external work");
+        assert_eq!(git_out(&dir, &["rev-parse", "main"]), external);
+        assert!(dir.join("local/write-set/intent.json").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
