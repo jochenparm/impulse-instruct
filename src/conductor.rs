@@ -30,9 +30,10 @@ use crate::engine::supervisor::Seed;
 use crate::history::{History, Step};
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
-use crate::midi::router::RouterStatus;
+use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
-use crate::model::{InsertId, LockTarget, ModTarget, PPQ, ParamTarget, Project, TrackId};
+use crate::model::routing::{Endpoint, Match};
+use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, TrackId};
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -122,6 +123,13 @@ pub enum Request {
         epoch: u64,
     },
     ClockLost(ClockSource),
+    /// A controller arrived after learning was armed; the slot may have changed.
+    Learned {
+        epoch: u64,
+        target: LearnTarget,
+        from: Endpoint,
+        when: Match,
+    },
     /// The last field: the project ([`View::epoch`]) the transaction was
     /// prepared for, if it says.  It is refused once another one is open.
     Tx(Transaction, Option<Reply>, Option<f64>, Option<u64>),
@@ -500,9 +508,24 @@ impl Handle {
     }
 
     /// Bind the next controller to the displayed project, or cancel that project's learn.
-    pub fn learn_controller(&self, target: Option<(TrackId, ParamTarget)>) -> Result<(), String> {
+    pub fn learn_controller(&self, target: Option<LearnTarget>) -> Result<(), String> {
         let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
         self.shared.midi(MidiRequest::Learn { epoch, target })
+    }
+
+    pub(crate) fn bind_learned(
+        &self,
+        epoch: u64,
+        target: LearnTarget,
+        from: Endpoint,
+        when: Match,
+    ) {
+        let _ = self.requests.send(Request::Learned {
+            epoch,
+            target,
+            from,
+            when,
+        });
     }
 
     /// Follow the source's measured tempo without editing the saved project.
@@ -906,6 +929,28 @@ impl Conductor {
                     }
                     None => self.external_transport(Command::Stop, None),
                     Some(_) => {}
+                }
+            }
+            Request::Learned {
+                epoch,
+                target,
+                from,
+                when,
+            } => {
+                if epoch == self.epoch() && target.matches(&self.session.project) {
+                    let bind = Command::Bind {
+                        from,
+                        when,
+                        track: target.track,
+                        target: target.param,
+                    };
+                    let tx = Transaction {
+                        author: Author::User,
+                        label: "Learn".into(),
+                        at: At::Now,
+                        cmds: vec![bind],
+                    };
+                    self.schedule(tx, None, None, None);
                 }
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
