@@ -22,6 +22,7 @@ mod clock;
 mod midi;
 mod step00;
 mod step01;
+mod step01_surge;
 mod step02;
 mod step12;
 
