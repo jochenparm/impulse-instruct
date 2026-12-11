@@ -1,11 +1,16 @@
 //! The CLAP face of the test instrument.
 
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
+use std::os::fd::RawFd;
 
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
     PluginAudioPortsImpl,
+};
+use clack_extensions::gui::{
+    GuiApiType, GuiConfiguration, GuiSize, PluginGui, PluginGuiImpl, Window,
 };
 use clack_extensions::note_ports::{
     NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
@@ -15,12 +20,18 @@ use clack_extensions::params::{
     HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
+use clack_extensions::posix_fd::{FdFlags, HostPosixFd, PluginPosixFd, PluginPosixFdImpl};
 use clack_extensions::preset_discovery::prelude::{
     Flags, IndexerInfo, Location, LocationInfo, MetadataReceiver, PluginPresetLoad,
     PluginPresetLoadImpl, PresetDiscoveryFactoryImpl, PresetDiscoveryFactoryWrapper,
     ProviderDescriptor, ProviderImpl, ProviderInstance, UniversalPluginId,
 };
 use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_extensions::timer::{HostTimer, PluginTimer, PluginTimerImpl, TimerId};
+use clack_plugin::events::Pckn;
+use clack_plugin::events::event_types::{
+    ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
+};
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::plugin::features::{INSTRUMENT, STEREO, SYNTHESIZER};
 use clack_plugin::prelude::*;
@@ -30,7 +41,36 @@ use clack_plugin::utils::Cookie;
 use clack_plugin::entry::prelude::*;
 
 use crate::delay::{Delay, Plain};
+use crate::editor::{Editor, Gesture, HEIGHT, WIDTH};
 use crate::synth::{GAIN, OCTAVE, PARAMS, Params, Synth};
+
+/// Gesture events the editor made that the host has not been told yet.
+const EDITS: usize = 256;
+/// How often the editor reads its display and redraws a gain set elsewhere.
+const REDRAW_MS: u32 = 50;
+
+/// One step of a gesture in the editor, for the host.
+#[derive(Clone, Copy)]
+enum Edit {
+    Begin,
+    Value(f64),
+    End,
+}
+
+/// Tell the host what the editor did since the last time.
+fn report(edits: &mut rtrb::Consumer<Edit>, output: &mut OutputEvents) {
+    let id = ClapId::new(GAIN as u32 + 1);
+    while let Ok(edit) = edits.pop() {
+        // A full queue loses an event; the gain itself is already set.
+        let _ = match edit {
+            Edit::Begin => output.try_push(ParamGestureBeginEvent::new(0, id)),
+            Edit::Value(value) => {
+                output.try_push(ParamValueEvent::new(0, id, Pckn::match_all(), value))
+            }
+            Edit::End => output.try_push(ParamGestureEndEvent::new(0, id)),
+        };
+    }
+}
 
 /// "Quiet" sets gain to 0.25 at the written octave.
 const QUIET: &std::ffi::CStr = c"quiet";
@@ -70,7 +110,10 @@ impl Plugin for Sine {
             .register::<PluginNotePorts>()
             .register::<PluginParams>()
             .register::<PluginPresetLoad>()
-            .register::<PluginState>();
+            .register::<PluginState>()
+            .register::<PluginGui>()
+            .register::<PluginPosixFd>()
+            .register::<PluginTimer>();
     }
 }
 
@@ -92,13 +135,79 @@ impl DefaultPluginFactory for Sine {
         host: HostMainThreadHandle<'a>,
         shared: &'a Shared,
     ) -> Result<MainThread<'a>, PluginError> {
-        Ok(MainThread { shared, host })
+        let (edits, reported) = rtrb::RingBuffer::new(EDITS);
+        Ok(MainThread {
+            shared,
+            host,
+            editor: RefCell::new(None),
+            timer: Cell::new(None),
+            edits: RefCell::new(edits),
+            reported: RefCell::new(Some(reported)),
+        })
     }
 }
 
 pub struct MainThread<'a> {
     shared: &'a Shared,
     host: HostMainThreadHandle<'a>,
+    editor: RefCell<Option<Editor>>,
+    timer: Cell<Option<TimerId>>,
+    edits: RefCell<rtrb::Producer<Edit>>,
+    /// The other end of `edits` while the instrument is not active; the
+    /// audio processor holds it while it is.
+    reported: RefCell<Option<rtrb::Consumer<Edit>>>,
+}
+
+impl MainThread<'_> {
+    fn push(&self, edit: Edit) {
+        let _ = self.edits.borrow_mut().push(edit);
+    }
+
+    /// Set the gain from the editor, and tell the host if it moved.
+    fn edit_gain(&self, value: f64) {
+        let before = self.shared.params.get(GAIN);
+        self.shared.params.set(GAIN, value);
+        let now = self.shared.params.get(GAIN);
+        if now != before {
+            self.push(Edit::Value(now));
+        }
+    }
+
+    /// Ask the host to collect the edits, from the next block or a flush.
+    fn request_flush(&self) {
+        if let Some(params) = self.host.get_extension::<HostParams>() {
+            params.request_flush(&self.host.shared());
+        }
+    }
+
+    /// Take what the editor's display sent and draw what changed.
+    fn serve(&self) {
+        let mut editor = self.editor.borrow_mut();
+        let Some(editor) = editor.as_mut() else {
+            return;
+        };
+        let mut gestures = Vec::new();
+        let Ok(exposed) = editor.read(&mut gestures) else {
+            return;
+        };
+        for gesture in &gestures {
+            match *gesture {
+                Gesture::Begin(value) => {
+                    self.push(Edit::Begin);
+                    self.edit_gain(value);
+                }
+                Gesture::Move(value) => self.edit_gain(value),
+                Gesture::End(value) => {
+                    self.edit_gain(value);
+                    self.push(Edit::End);
+                }
+            }
+        }
+        if !gestures.is_empty() {
+            self.request_flush();
+        }
+        let _ = editor.draw(self.shared.params.get(GAIN), exposed);
+    }
 }
 
 impl PluginPresetLoadImpl for MainThread<'_> {
@@ -202,8 +311,11 @@ impl PluginMainThreadParams for MainThread<'_> {
         text.to_str().ok()?.trim().parse().ok()
     }
 
-    fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+    fn flush(&self, input: &InputEvents, output: &mut OutputEvents) {
         self.shared.apply(input);
+        if let Some(edits) = self.reported.borrow_mut().as_mut() {
+            report(edits, output);
+        }
     }
 }
 
@@ -223,9 +335,138 @@ impl PluginStateImpl for MainThread<'_> {
     }
 }
 
+/// The editor is embedded in the host's X11 window, at one size.
+const EMBEDDED_X11: GuiConfiguration<'static> = GuiConfiguration {
+    api_type: GuiApiType::X11,
+    is_floating: false,
+};
+
+impl PluginGuiImpl for MainThread<'_> {
+    fn is_api_supported(&self, configuration: GuiConfiguration) -> bool {
+        configuration == EMBEDDED_X11
+    }
+
+    fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
+        Some(EMBEDDED_X11)
+    }
+
+    fn create(&self, configuration: GuiConfiguration) -> Result<(), PluginError> {
+        if configuration != EMBEDDED_X11 {
+            return Err(PluginError::Message(
+                "the editor is embedded in an X11 window",
+            ));
+        }
+        self.destroy();
+        let editor = Editor::connect().map_err(|_| PluginError::Message("no X11 display"))?;
+        let fds = self
+            .host
+            .get_extension::<HostPosixFd>()
+            .ok_or(PluginError::Message("the host watches no descriptors"))?;
+        fds.register_fd(&self.host, editor.fd(), FdFlags::READ)
+            .map_err(|_| PluginError::Message("the host does not watch the display"))?;
+        // Also redraws a gain set elsewhere: undo, automation, the API.
+        if let Some(timers) = self.host.get_extension::<HostTimer>() {
+            self.timer
+                .set(timers.register_timer(&self.host, REDRAW_MS).ok());
+        }
+        *self.editor.borrow_mut() = Some(editor);
+        Ok(())
+    }
+
+    fn destroy(&self) {
+        let Some(editor) = self.editor.borrow_mut().take() else {
+            return;
+        };
+        if let Some(fds) = self.host.get_extension::<HostPosixFd>() {
+            let _ = fds.unregister_fd(&self.host, editor.fd());
+        }
+        if let (Some(id), Some(timers)) =
+            (self.timer.take(), self.host.get_extension::<HostTimer>())
+        {
+            let _ = timers.unregister_timer(&self.host, id);
+        }
+        // A gesture the closing window cut short still ends.
+        if editor.dragging() {
+            self.push(Edit::End);
+            self.request_flush();
+        }
+    }
+
+    fn set_scale(&self, _scale: f64) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn get_size(&self) -> Option<GuiSize> {
+        Some(GuiSize {
+            width: WIDTH.into(),
+            height: HEIGHT.into(),
+        })
+    }
+
+    fn set_size(&self, size: GuiSize) -> Result<(), PluginError> {
+        if Some(size) == self.get_size() {
+            Ok(())
+        } else {
+            Err(PluginError::Message("the editor has one size"))
+        }
+    }
+
+    fn set_parent(&self, window: Window) -> Result<(), PluginError> {
+        let parent = window
+            .as_x11_handle()
+            .and_then(|handle| u32::try_from(handle).ok())
+            .ok_or(PluginError::Message("not an X11 window"))?;
+        let mut editor = self.editor.borrow_mut();
+        let editor = editor
+            .as_mut()
+            .ok_or(PluginError::Message("the editor was not created"))?;
+        editor
+            .embed(parent)
+            .map_err(|_| PluginError::Message("the editor's window was not made"))
+    }
+
+    fn set_transient(&self, _window: Window) -> Result<(), PluginError> {
+        Err(PluginError::Message("the editor is embedded, not floating"))
+    }
+
+    fn show(&self) -> Result<(), PluginError> {
+        self.shown(true)
+    }
+
+    fn hide(&self) -> Result<(), PluginError> {
+        self.shown(false)
+    }
+}
+
+impl MainThread<'_> {
+    fn shown(&self, shown: bool) -> Result<(), PluginError> {
+        let editor = self.editor.borrow();
+        let editor = editor
+            .as_ref()
+            .ok_or(PluginError::Message("the editor was not created"))?;
+        editor
+            .show(shown)
+            .map_err(|_| PluginError::Message("the display connection is gone"))
+    }
+}
+
+impl PluginPosixFdImpl for MainThread<'_> {
+    fn on_fd(&self, _fd: RawFd, _flags: FdFlags) {
+        self.serve();
+    }
+}
+
+impl PluginTimerImpl for MainThread<'_> {
+    fn on_timer(&self, _timer_id: TimerId) {
+        self.serve();
+    }
+}
+
 pub struct Processor<'a> {
     shared: &'a Shared,
     synth: Synth,
+    /// The editor's gestures, while the instrument is active.
+    edits: Option<rtrb::Consumer<Edit>>,
 }
 
 impl Processor<'_> {
@@ -260,14 +501,19 @@ impl Processor<'_> {
 impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
     fn activate(
         _host: HostAudioProcessorHandle<'a>,
-        _main_thread: &MainThread<'a>,
+        main_thread: &MainThread<'a>,
         shared: &'a Shared,
         audio_config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
         Ok(Processor {
             shared,
             synth: Synth::new(audio_config.sample_rate),
+            edits: main_thread.reported.borrow_mut().take(),
         })
+    }
+
+    fn deactivate(self, main_thread: &MainThread<'a>) {
+        *main_thread.reported.borrow_mut() = self.edits;
     }
 
     fn process(
@@ -301,13 +547,19 @@ impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
         for other in channels {
             other.copy_from_slice(left);
         }
+        if let Some(edits) = &mut self.edits {
+            report(edits, events.output);
+        }
         Ok(ProcessStatus::Continue)
     }
 }
 
 impl PluginAudioProcessorParams for Processor<'_> {
-    fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
+    fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
         self.shared.apply(input);
+        if let Some(edits) = &mut self.edits {
+            report(edits, output);
+        }
     }
 }
 
