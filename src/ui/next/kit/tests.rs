@@ -41,6 +41,8 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         agent_badge(ui, "producer", "Producer");
         avatar(ui, "player", "Drummer", tokens::AGENT);
         status_pill(ui, "status", "Writing", tokens::AGENT_TEXT);
+        activity_light(ui, "active", true);
+        activity_light(ui, "inactive", false);
         format_badge(ui, "format", "CLAP");
         section_label(ui, "section", "Format");
         ui.add_enabled_ui(false, |ui| button(ui, "off", "Unavailable"));
@@ -73,6 +75,8 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         ("producer", "Producer", Role::Label),
         ("player", "Drummer", Role::Label),
         ("status", "Writing", Role::Label),
+        ("active", "Active", Role::Label),
+        ("inactive", "Inactive", Role::Label),
         ("format", "CLAP", Role::Label),
         ("section", "Format", Role::Label),
         ("off", "Unavailable", Role::Button),

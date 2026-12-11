@@ -344,7 +344,11 @@ impl Routing {
             None => "starting".to_string(),
         };
         ui.horizontal_wrapped(|ui| {
-            style.activity_light(ui, state.is_some_and(|s| s.live));
+            style.activity_light(
+                ui,
+                &format!("route.{}.activity", route.id.0),
+                state.is_some_and(|s| s.live),
+            );
             ui.label(format!("{} → {}", route.from.label(), route.to.label()));
             probe::identify(
                 &ui.label(
