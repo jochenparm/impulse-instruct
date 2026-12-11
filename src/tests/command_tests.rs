@@ -735,3 +735,43 @@ fn a_drum_map_names_pitches_in_order_and_the_agents_read_it() {
     let cleared = run(mapped, Author::User, vec![set(&[])]).unwrap().session;
     assert!(cleared.project.tracks[0].drums.is_empty());
 }
+
+#[test]
+fn the_step_grid_names_one_pitch_at_a_time_and_offers_the_general_midi_names() {
+    use crate::model::DrumName;
+    use crate::ui::step_grid::{general_midi, renamed};
+    let set = |s: Session, drums: Vec<DrumName>| {
+        run(
+            s,
+            Author::User,
+            vec![Command::SetDrumMap {
+                track: TrackId(0),
+                drums,
+            }],
+        )
+        .unwrap()
+        .session
+    };
+    let names = |s: &Session| -> Vec<(u8, String)> {
+        let drums = &s.project.tracks[0].drums;
+        drums.iter().map(|d| (d.pitch, d.name.clone())).collect()
+    };
+    let s = set(bass(), renamed(&[], 38, " Snare "));
+    let drums = s.project.tracks[0].drums.clone();
+    let s = set(s, renamed(&drums, 36, "Kick"));
+    assert_eq!(names(&s), [(36, "Kick".into()), (38, "Snare".into())]);
+    let drums = s.project.tracks[0].drums.clone();
+    let s = set(s, renamed(&drums, 38, "Rim"));
+    assert_eq!(names(&s), [(36, "Kick".into()), (38, "Rim".into())]);
+    let drums = s.project.tracks[0].drums.clone();
+    let s = set(s, renamed(&drums, 36, "  "));
+    assert_eq!(names(&s), [(38, "Rim".into())]);
+
+    // Every General MIDI name fits a drum map.
+    let s = set(s, general_midi());
+    let track = &s.project.tracks[0];
+    assert_eq!(track.drums.len(), 47);
+    assert_eq!(track.drum_name(36), Some("Bass Drum 1"));
+    assert_eq!(track.drum_name(42), Some("Closed Hi-Hat"));
+    assert_eq!(track.drum_name(81), Some("Open Triangle"));
+}

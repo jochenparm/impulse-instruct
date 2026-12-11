@@ -186,5 +186,4 @@ once another project has been opened.
 
 ## Not yet built
 
-- Drum-map names in the step grid and naming pitches in the window (model, command and agents have the map).
 - Version 1.0.0 is set only when all of this is built or listed as a known limit, each phase ended with a run of the real binary through its API, the user's acceptance run is done, and every pull request is merged.

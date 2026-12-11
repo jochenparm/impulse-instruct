@@ -493,7 +493,7 @@ impl eframe::App for Shell {
                                 ((tick as u64 - a.launch) % u64::from(clip.len.max(1))) as u32
                             });
                         if self.editor == Editor::Steps {
-                            self.steps.show(ui, clip, playhead, &self.handle);
+                            self.steps.show(ui, track, clip, playhead, &self.handle);
                         } else if self.editor == Editor::Automation {
                             self.automation
                                 .show(ui, track, clip, playhead, &self.handle);
