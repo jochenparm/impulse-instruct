@@ -7,11 +7,25 @@
 //! backend hands back no commands: half a change is worse than none.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::agent::tools::{Effect, Stage, World, run_tool};
 use crate::command::{Command, Created};
+use crate::conductor::Anchor;
 use crate::llm::backend::BackendError;
 use crate::llm::chat::{ChatBackend, Item, Request, Stop, ToolDef};
+
+/// How long before its bar line a turn stops, so that what it staged
+/// reaches the conductor in time for that bar.
+pub const MARGIN: Duration = Duration::from_millis(250);
+
+/// Whether the line of `bar` is less than [`MARGIN`] after `now` (or has
+/// passed) by the clock that runs. Never while the transport is stopped.
+pub fn near_bar(anchor: Option<Anchor>, now: Instant, bar: u32, bar_ticks: u32) -> bool {
+    anchor
+        .filter(|a| a.rate > 0.0)
+        .is_some_and(|a| a.tick_at(now + MARGIN) >= f64::from(bar) * f64::from(bar_ticks))
+}
 
 /// How far one turn may go.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +64,9 @@ pub enum TurnEnd {
     Done,
     /// It used all its rounds or calls; what it staged until then stands.
     OutOfRounds,
+    /// The bar line it worked towards came near; what it staged until then
+    /// stands, and a reply that arrived later was not acted on.
+    Late,
     /// The output limit cut an answer off.
     CutOff,
     /// The model declined.
@@ -59,7 +76,7 @@ pub enum TurnEnd {
 }
 
 pub struct Turn {
-    /// The turn's transaction, empty unless it ended `Done` or `OutOfRounds`.
+    /// The turn's transaction, empty unless it ended `Done`, `OutOfRounds` or `Late`.
     pub cmds: Vec<Command>,
     /// What those commands created on the turn's copy, in order.
     pub created: Vec<Created>,
@@ -74,7 +91,8 @@ pub struct Turn {
 }
 
 /// Run one turn on `stage`, the agent's private copy of the session,
-/// starting from `message`.
+/// starting from `message`. `late` says when the bar line the turn works
+/// towards has come too near for another round.
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn(
     backend: &mut dyn ChatBackend,
@@ -85,12 +103,16 @@ pub fn run_turn(
     message: String,
     limits: Limits,
     cancel: &AtomicBool,
+    late: &dyn Fn() -> bool,
 ) -> Turn {
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
     let end = loop {
         if cancel.load(Ordering::Relaxed) {
             break TurnEnd::Cancelled;
+        }
+        if late() {
+            break TurnEnd::Late;
         }
         if rounds == limits.rounds {
             break TurnEnd::OutOfRounds;
@@ -106,6 +128,10 @@ pub fn run_turn(
             Ok(reply) => reply,
             Err(err) => break TurnEnd::Failed(err),
         };
+        // What it staged would now land after its bar line.
+        if late() {
+            break TurnEnd::Late;
+        }
         if !reply.text.trim().is_empty() {
             if !text.is_empty() {
                 text.push('\n');
@@ -145,7 +171,7 @@ pub fn run_turn(
             break TurnEnd::OutOfRounds;
         }
     };
-    let keep = matches!(end, TurnEnd::Done | TurnEnd::OutOfRounds);
+    let keep = matches!(end, TurnEnd::Done | TurnEnd::OutOfRounds | TurnEnd::Late);
     Turn {
         cmds: if keep { stage.cmds } else { Vec::new() },
         created: if keep { stage.created } else { Vec::new() },

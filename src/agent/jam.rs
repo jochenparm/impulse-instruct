@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use crate::command::digest::{LogEntry, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
@@ -24,6 +25,11 @@ pub const SECTION_RESERVE_USD: f64 = 0.02;
 #[derive(Debug, Default)]
 pub struct Jam {
     pub state: JamState,
+    /// The bar line the playing section ends on, read by the turns that
+    /// work towards it. An extension moves it; a launch gives the next
+    /// section a new one, so a turn for a section that has started finds
+    /// its bar line passed.
+    pub due: Arc<AtomicU32>,
     /// The scene the next section will play, once planned.
     pub next_scene: Option<SceneId>,
     /// What each player was asked to write for it.

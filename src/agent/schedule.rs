@@ -21,7 +21,7 @@ const SHORTEST: Duration = Duration::from_secs(30);
 const TOUCH_HEAT: f32 = 0.3;
 /// A touch must land this many bars before the switch, so it never collides
 /// with the section change.
-const TOUCH_CLEARANCE: u32 = 2;
+pub(crate) const TOUCH_CLEARANCE: u32 = 2;
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(300);
 
