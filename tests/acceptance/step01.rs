@@ -73,7 +73,8 @@ fn ci_01_sound() {
     });
 
     // SIGINT writes the autosave; the next start opens it.
-    assert_eq!(app.stop(Signal::INT).code(), Some(130));
+    let ended = app.stop(Signal::INT);
+    assert_eq!(ended.code(), Some(130), "after SIGINT the app ended with {ended:?}");
     app.restart();
     app.find("Track 1");
 }
