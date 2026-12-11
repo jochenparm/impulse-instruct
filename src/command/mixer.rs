@@ -234,13 +234,20 @@ pub(super) fn apply(
             modulator,
         } => {
             let owner = writable_track(&project, author, *track)?;
+            // A saved attachment can outlive its device. Its owner can still remove it.
+            let remove_saved = *author == Author::User
+                && modulator.is_none()
+                && project
+                    .modulators
+                    .iter()
+                    .any(|m| m.track == *track && m.target == *target);
             match *target {
                 ModTarget::Param { insert: None, id } => {
                     let lock = LockTarget::Param { track: *track, id };
                     if *author != Author::User && project.is_locked(lock) {
                         return Err(Refusal::Locked(lock));
                     }
-                    if owner.instrument.is_none() {
+                    if owner.instrument.is_none() && !remove_saved {
                         return invalid(format!("{track} has no instrument"));
                     }
                 }
@@ -248,7 +255,7 @@ pub(super) fn apply(
                     insert: Some(insert),
                     ..
                 } => {
-                    if !owner.inserts.iter().any(|i| i.id == insert) {
+                    if !remove_saved && !owner.inserts.iter().any(|i| i.id == insert) {
                         return invalid(format!("{insert} is not on {track}"));
                     }
                 }

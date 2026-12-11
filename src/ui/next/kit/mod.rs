@@ -13,7 +13,7 @@ use egui::{
     WidgetInfo, vec2,
 };
 use icon::Icon;
-pub use levels::{fader, knob, meter};
+pub use levels::{KnobFace, fader, knob, meter, parameter_knob};
 
 /// Give the widget a stable egui identity as well as a public accessibility id.
 /// This preserves keyboard focus if surrounding controls move or gain siblings.

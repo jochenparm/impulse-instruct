@@ -76,6 +76,8 @@ pub const ROW_HEIGHT: f32 = 34.0;
 pub const BUTTON_HEIGHT: f32 = 34.0;
 pub const ICON_SIZE: f32 = 18.0;
 pub const KNOB_SIZE: f32 = 44.0;
+pub const DEVICE_CARD_WIDTH: f32 = 300.0;
+pub const PARAM_ROW_HEIGHT: f32 = 76.0;
 pub const CLIP_HEIGHT: f32 = 56.0;
 /// Sample width on the sheet; scene cells fill the width of their track column.
 pub const CLIP_WIDTH: f32 = 150.0;

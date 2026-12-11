@@ -3,6 +3,7 @@ mod ask;
 mod band;
 mod browser;
 mod detail;
+pub(crate) mod devices;
 mod gallery;
 mod history;
 pub mod kit;
@@ -46,6 +47,7 @@ struct Workspace {
     studio: studio::Studio,
     timeline: timeline::Timeline,
     browser: browser::Browser,
+    devices: detail::Devices,
 }
 
 pub struct Shell {
@@ -84,6 +86,7 @@ impl Shell {
                 studio: studio::Studio::default(),
                 timeline: timeline::Timeline::default(),
                 browser: browser::Browser::default(),
+                devices: Default::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -151,6 +154,7 @@ impl eframe::App for Shell {
             self.workspace.selection = Selection::None;
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
+            self.workspace.devices = Default::default();
             self.projects.reset_project();
             self.workspace.studio.reset_project();
             self.ask = Default::default();
@@ -225,6 +229,7 @@ impl eframe::App for Shell {
                 &mut self.projects,
                 &view,
             );
+            self.workspace.devices.finish(root, &self.workspace.handle);
         }
         if let Some(projects) = projects {
             self.projects.guard_close(root.ctx(), &projects);

@@ -401,6 +401,14 @@ pub(super) fn show(
                 ui.close();
             }
         });
+        if let Some(payload) = chip.dnd_hover_payload::<DragPayload>()
+            && let DragPayload::Plugin(plugin) = &*payload
+            && chip.dnd_release_payload::<DragPayload>().is_some()
+            && let Some(edit) =
+                super::devices::drop_on_track(project, &workspace.engine.registry, track.id, plugin)
+        {
+            drop(workspace.handle.submit(edit.transaction()));
+        }
         if chip.clicked() {
             select = Some(Selection::Track(track.id));
         }

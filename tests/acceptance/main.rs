@@ -24,6 +24,7 @@ mod clock;
 mod editors;
 mod midi;
 mod next;
+mod next_devices;
 mod scenes;
 mod step00;
 mod step01;

@@ -214,7 +214,7 @@ impl Modulators {
     }
 }
 
-fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
+pub(super) fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
     use Shape::{Envelope, Random, Saw, Sine, Square, Step, Triangle};
     let label = |shape| match shape {
         Sine => "Sine",
@@ -225,57 +225,77 @@ fn shape_controls(ui: &mut Ui, m: &mut Modulator) {
         Step => "Step",
         Envelope => "Note envelope",
     };
-    ComboBox::from_label("Shape")
+    let choices = ComboBox::from_label("Shape")
         .selected_text(label(m.shape))
         .show_ui(ui, |ui| {
             for shape in [Sine, Triangle, Square, Saw, Random, Step, Envelope] {
-                if ui
-                    .selectable_value(&mut m.shape, shape, label(shape))
-                    .changed()
-                    && shape == Shape::Step
-                    && m.steps.is_empty()
-                {
+                let item = ui.selectable_value(&mut m.shape, shape, label(shape));
+                super::probe::identify(&item, &format!("modulator.shape.{shape:?}"));
+                if item.changed() && shape == Step && m.steps.is_empty() {
                     m.steps = vec![0.0, 1.0];
                 }
             }
         });
-    if m.shape == Shape::Envelope {
-        let ticks = |ui: &mut Ui, label: &str, value: &mut u32| {
-            ui.add(DragValue::new(value).prefix(label).suffix(" ticks"));
+    super::probe::identify(&choices.response, "modulator.shape");
+    if m.shape == Envelope {
+        let ticks = |ui: &mut Ui, id: &str, name: &str, value: &mut u32| {
+            let response = ui.add(DragValue::new(value).prefix(name).suffix(" ticks"));
+            super::probe::identify(&response.accessible_name(name.trim()), id);
         };
-        ticks(ui, "Attack ", &mut m.envelope.attack_ticks);
-        ticks(ui, "Decay ", &mut m.envelope.decay_ticks);
-        ui.add(Slider::new(&mut m.envelope.sustain, 0.0..=1.0).text("Sustain"));
-        ticks(ui, "Release ", &mut m.envelope.release_ticks);
+        ticks(
+            ui,
+            "modulator.envelope.attack",
+            "Attack ",
+            &mut m.envelope.attack_ticks,
+        );
+        ticks(
+            ui,
+            "modulator.envelope.decay",
+            "Decay ",
+            &mut m.envelope.decay_ticks,
+        );
+        let sustain = ui.add(Slider::new(&mut m.envelope.sustain, 0.0..=1.0).text("Sustain"));
+        super::probe::identify(&sustain, "modulator.envelope.sustain");
+        ticks(
+            ui,
+            "modulator.envelope.release",
+            "Release ",
+            &mut m.envelope.release_ticks,
+        );
         return;
     }
     let period = match m.shape {
-        Shape::Random => "Hold ",
-        Shape::Step => "Step length ",
+        Random => "Hold ",
+        Step => "Step length ",
         _ => "Period ",
     };
-    ui.add(
+    let response = ui.add(
         DragValue::new(&mut m.period_ticks)
             .range(1..=u32::MAX)
             .prefix(period)
             .suffix(" ticks"),
     );
+    super::probe::identify(&response.accessible_name(period.trim()), "modulator.period");
     match m.shape {
-        Shape::Random => {
-            ui.add(DragValue::new(&mut m.seed).prefix("Seed "));
+        Random => {
+            let seed = ui.add(DragValue::new(&mut m.seed).prefix("Seed "));
+            super::probe::identify(&seed.accessible_name("Seed"), "modulator.seed");
         }
-        Shape::Step => {
+        Step => {
             for (i, level) in m.steps.iter_mut().enumerate() {
-                ui.add(Slider::new(level, 0.0..=1.0).text(format!("Step {}", i + 1)));
+                let step = ui.add(Slider::new(level, 0.0..=1.0).text(format!("Step {}", i + 1)));
+                super::probe::identify(&step, &format!("modulator.steps.{i}"));
             }
             ui.horizontal(|ui| {
-                if ui.button("Add step").clicked() {
+                let add = ui.button("Add step");
+                super::probe::identify(&add, "modulator.steps.add");
+                if add.clicked() {
                     m.steps.push(*m.steps.last().unwrap_or(&0.0));
                 }
-                if ui
-                    .add_enabled(m.steps.len() > 1, egui::Button::new("Remove last step"))
-                    .clicked()
-                {
+                let remove =
+                    ui.add_enabled(m.steps.len() > 1, egui::Button::new("Remove last step"));
+                super::probe::identify(&remove, "modulator.steps.remove");
+                if remove.clicked() {
                     m.steps.pop();
                 }
             });

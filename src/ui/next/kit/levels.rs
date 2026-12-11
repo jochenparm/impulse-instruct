@@ -79,12 +79,39 @@ pub fn meter(ui: &mut Ui, id: &str, name: &str, direction: Direction, level: f32
 }
 
 pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) -> Response {
+    parameter_knob(ui, id, name, value, color, KnobFace::default())
+}
+
+/// A device may modulate part of its parameter range or have a change queued
+/// for the next bar. Both decorations describe published project data.
+#[derive(Default)]
+pub struct KnobFace<'a> {
+    pub readout: Option<&'a str>,
+    pub modulation: Option<(f32, f32)>,
+    pub upcoming: bool,
+    pub step: Option<f32>,
+}
+
+pub fn parameter_knob(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    value: &mut f32,
+    color: Color32,
+    face: KnobFace<'_>,
+) -> Response {
+    let step = face.step.unwrap_or(VALUE_STEP);
     named(ui, id, name, |ui| {
-        let label = ui.painter().layout_no_wrap(
+        let mut job = egui::text::LayoutJob::simple_singleline(
             name.into(),
             FontId::proportional(tokens::CAPTION),
             tokens::TEXT,
         );
+        if face.readout.is_some() {
+            job.wrap.max_rows = 1;
+            job.wrap.max_width = (tokens::DEVICE_CARD_WIDTH - tokens::SPACE_SM * 3.0) / 4.0;
+        }
+        let label = ui.painter().layout_job(job);
         let size = vec2(
             tokens::KNOB_SIZE.max(label.size().x),
             tokens::KNOB_SIZE + label.size().y + tokens::CAPTION + tokens::SPACE_XS,
@@ -122,7 +149,7 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
                         *value = 1.0;
                     }
                 }
-                *value += (up as f32 - down as f32) * VALUE_STEP;
+                *value += (up as f32 - down as f32) * step;
                 for request in input.accesskit_action_requests(response.id, Action::SetValue) {
                     if let Some(ActionData::NumericValue(requested)) = request.data
                         && requested.is_finite()
@@ -153,20 +180,40 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
         };
         arc(1.0, tokens::GROUND);
         arc(*value, color);
-        let face = radius - tokens::SPACE_XS;
-        let body = Rect::from_center_size(center, Vec2::splat(face * 2.0));
+        if let Some((low, high)) = face.modulation {
+            let outer = radius + tokens::STROKE_WIDTH;
+            for i in 0..=32 {
+                let t = i as f32 / 32.0;
+                if (low..=high).contains(&t) {
+                    painter.circle_filled(
+                        center + direction(t) * outer,
+                        tokens::HAIRLINE,
+                        tokens::TEXT,
+                    );
+                }
+            }
+        }
+        if face.upcoming {
+            painter.circle_stroke(
+                center,
+                radius + tokens::SPACE_XS,
+                Stroke::new(tokens::HAIRLINE, tokens::AGENT),
+            );
+        }
+        let face_radius = radius - tokens::SPACE_XS;
+        let body = Rect::from_center_size(center, Vec2::splat(face_radius * 2.0));
         painter.add(tokens::CONTROL_SHADOW.as_shape(body, tokens::RADIUS_PILL));
         painter.circle(
             center,
-            face,
+            face_radius,
             tokens::CONTROL,
             Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
         );
         let pointer = direction(*value);
         painter.line_segment(
             [
-                center + pointer * face * 0.3,
-                center + pointer * face * 0.94,
+                center + pointer * face_radius * 0.3,
+                center + pointer * face_radius * 0.94,
             ],
             Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
         );
@@ -178,7 +225,9 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
         painter.text(
             rect.center_bottom(),
             Align2::CENTER_BOTTOM,
-            format!("{:.0}%", *value * 100.0),
+            face.readout
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{:.0}%", *value * 100.0)),
             FontId::new(tokens::CAPTION, font::numeric_medium()),
             tokens::TEXT_MUTED,
         );
@@ -187,7 +236,10 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_min_numeric_value(0.0);
             node.set_max_numeric_value(1.0);
-            node.set_numeric_value_step(f64::from(VALUE_STEP));
+            node.set_numeric_value_step(f64::from(step));
+            if let Some(readout) = face.readout {
+                node.set_value(readout);
+            }
             if response.enabled() {
                 node.add_action(Action::SetValue);
                 if *value > 0.0 {
