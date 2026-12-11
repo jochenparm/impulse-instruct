@@ -94,6 +94,99 @@ impl Display {
         best.map(|(_, win)| win)
     }
 
+    /// The shown window titled `title` (`_NET_WM_NAME`, else `WM_NAME`),
+    /// such as a plugin's editor, `<strip>: <plugin>`.
+    pub fn window_titled(&self, title: &str) -> Option<Window> {
+        let names = [
+            (self.atom("_NET_WM_NAME"), self.atom("UTF8_STRING")),
+            (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()),
+        ];
+        let mut stack = vec![self.root];
+        while let Some(win) = stack.pop() {
+            if let Some(tree) = self.conn.query_tree(win).ok().and_then(|c| c.reply().ok()) {
+                stack.extend(tree.children);
+            }
+            let titled = names.iter().any(|&(property, kind)| {
+                self.conn
+                    .get_property(false, win, property, kind, 0, 1024)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|reply| reply.value == title.as_bytes())
+            });
+            let viewable = || {
+                self.conn
+                    .get_window_attributes(win)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+            };
+            if titled && viewable() {
+                return Some(win);
+            }
+        }
+        None
+    }
+
+    /// The window's width and height.
+    pub fn size(&self, win: Window) -> (u16, u16) {
+        let geometry = self
+            .conn
+            .get_geometry(win)
+            .expect("get_geometry")
+            .reply()
+            .expect("the window's size");
+        (geometry.width, geometry.height)
+    }
+
+    /// How many different colours the `width` by `height` pixels at `x`, `y`
+    /// of the screen show (1 for an area not painted yet).
+    pub fn colours(&self, x: i32, y: i32, width: u16, height: u16) -> usize {
+        let image = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                x.clamp(0, i16::MAX.into()) as i16,
+                y.clamp(0, i16::MAX.into()) as i16,
+                width,
+                height,
+                !0,
+            )
+            .expect("get_image")
+            .reply()
+            .expect("the screen's pixels");
+        let mut seen: Vec<[u8; 3]> = image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, _]| [r, g, b])
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    }
+
+    /// The colour of the screen's pixel at `x`, `y`.
+    pub fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
+        let image = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                x.clamp(0, i16::MAX.into()) as i16,
+                y.clamp(0, i16::MAX.into()) as i16,
+                1,
+                1,
+                !0,
+            )
+            .expect("get_image")
+            .reply()
+            .expect("the screen's pixel");
+        let [b, g, r, _] = image.data.as_chunks::<4>().0[0];
+        [r, g, b]
+    }
+
     /// Where the window's top left corner is on the screen.
     pub fn origin(&self, win: Window) -> (i32, i32) {
         let at = self
