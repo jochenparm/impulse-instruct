@@ -331,6 +331,7 @@ fn sound(
                 .filter_map(|tag| Some(tag.as_str()?.trim().to_string()))
                 .filter(|tag| !tag.is_empty())
                 .collect(),
+            author: stage.author.to_string(),
         };
         stage.effects.push(Effect::SaveSound { track, sound });
         return Ok(json!({ "ok": true, "saved": "once this turn is over" }));

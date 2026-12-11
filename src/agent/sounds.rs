@@ -33,6 +33,10 @@ pub struct Sound {
     pub role: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Who kept it: "you" or an agent's name.  Empty for a preset and for
+    /// sounds kept before this was written down.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
 }
 
 impl Sound {
@@ -62,6 +66,17 @@ struct Shipped {
 impl Shipped {
     fn read(path: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    /// A preset of this plugin as a sound of the library.
+    fn sound(&self, preset: &Preset) -> Sound {
+        Sound {
+            name: preset.name.clone(),
+            plugin: self.plugin.clone(),
+            role: preset.category.clone().unwrap_or_default(),
+            tags: vec!["preset".into()],
+            author: String::new(),
+        }
     }
 }
 
@@ -169,12 +184,7 @@ impl Sounds {
         let saved: BTreeSet<_> = sounds.iter().map(|(id, _)| id.clone()).collect();
         for (file, shipped) in self.shipped(|_| true) {
             sounds.extend(shipped.presets.iter().enumerate().map(|(n, preset)| {
-                let sound = Sound {
-                    name: preset.name.clone(),
-                    plugin: shipped.plugin.clone(),
-                    role: preset.category.clone().unwrap_or_default(),
-                    tags: vec!["preset".into()],
-                };
+                let sound = shipped.sound(preset);
                 let mut id = format!("{file}{PRESET}{n}");
                 // Older studios may already have a saved sound with this exact ID.
                 if saved.contains(&id) {
@@ -260,18 +270,19 @@ impl Sounds {
 
     /// What the sound `id` is loaded from.
     pub fn source(&self, id: &str) -> Result<Source, String> {
-        self.resolve(id).map(|(_, source)| source)
+        self.find(id).map(|(_, source)| source)
     }
 
-    fn resolve(&self, id: &str) -> Result<(String, Source), String> {
+    /// The sound `id`, as [`list`](Self::list) has it, and what it is
+    /// loaded from.
+    pub fn find(&self, id: &str) -> Result<(Sound, Source), String> {
         let unknown = || format!("there is no sound {id}");
-        if !id.is_empty()
-            && id == slug(id)
-            && let Some(sound) = Sound::read(&self.dir.join(format!("{id}.json")))
+        if let Some(path) = self.kept(id)
+            && let Some(sound) = Sound::read(&path)
         {
-            let state = std::fs::read(self.dir.join(format!("{id}.state")))
+            let state = std::fs::read(path.with_extension("state"))
                 .map_err(|e| format!("cannot read saved sound {id}: {e}"))?;
-            return Ok((sound.plugin, Source::State(state)));
+            return Ok((sound, Source::State(state)));
         }
         let (file, n) =
             preset_slot(id.strip_prefix("preset:").unwrap_or(id)).ok_or_else(unknown)?;
@@ -280,7 +291,17 @@ impl Sounds {
             .pop()
             .ok_or_else(unknown)?;
         let preset = shipped.presets.get(n).ok_or_else(unknown)?;
-        Ok((shipped.plugin, Source::Preset(preset.id.clone())))
+        Ok((shipped.sound(preset), Source::Preset(preset.id.clone())))
+    }
+
+    /// When the sound `id` was kept; `None` for a preset.
+    pub fn kept_at(&self, id: &str) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.kept(id)?).ok()?.modified().ok()
+    }
+
+    /// Where the description of a kept sound `id` would be.
+    fn kept(&self, id: &str) -> Option<PathBuf> {
+        (!id.is_empty() && id == slug(id)).then(|| self.dir.join(format!("{id}.json")))
     }
 }
 
@@ -388,7 +409,7 @@ pub(super) fn put_for(
     expected: Option<&str>,
     epoch: Option<u64>,
 ) -> Result<(), String> {
-    let (plugin, source) = Sounds::at(&outside.home).resolve(id)?;
+    let (Sound { plugin, .. }, source) = Sounds::at(&outside.home).find(id)?;
     if let Some(expected) = expected
         && expected != plugin
     {
