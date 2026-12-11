@@ -9,6 +9,28 @@ fn clip(app: &App) -> Value {
     app.get("/api/project").1["project"]["tracks"][0]["clips"][0].take()
 }
 
+fn open_clip(app: &App) -> u64 {
+    let track = command(app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let id = command(
+        app,
+        json!({"cmd":"add_clip","track":track,"name":"Answer","bars":2,"notes":[
+        {"start":480,"len":480,"pitch":60,"vel":80},{"start":1440,"len":480,"pitch":62,"vel":100}]}),
+    )["created"][0]["clip"]
+        .as_u64()
+        .unwrap();
+    let scene = command(app, json!({"cmd":"add_scene","name":"Verse"}))["created"][0]["scene"]
+        .as_u64()
+        .unwrap();
+    command(
+        app,
+        json!({"cmd":"set_scene_clip","track":track,"clip":id,"scene":scene}),
+    );
+    app.click(&app.by_id(&format!("scenes.cell.{scene}.{track}.select")));
+    id
+}
+
 #[test]
 #[ignore = "drives the clip editors on a virtual display: scripts/acceptance.sh"]
 fn ci_next_clip_editors() {
@@ -16,28 +38,11 @@ fn ci_next_clip_editors() {
         ui: "next",
         ..Opts::default()
     });
-    let track = command(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
-        .as_u64()
-        .unwrap();
-    let id = command(
-        &app,
-        json!({"cmd":"add_clip","track":track,"name":"Answer","bars":2,"notes":[
-        {"start":480,"len":480,"pitch":60,"vel":80},{"start":1440,"len":480,"pitch":62,"vel":100}]}),
-    )["created"][0]["clip"]
-        .as_u64()
-        .unwrap();
-    let scene = command(&app, json!({"cmd":"add_scene","name":"Verse"}))["created"][0]["scene"]
-        .as_u64()
-        .unwrap();
-    command(
-        &app,
-        json!({"cmd":"set_scene_clip","track":track,"clip":id,"scene":scene}),
-    );
+    let id = open_clip(&app);
     command(
         &app,
         json!({"cmd":"set_automation","clip":id,"target":{"id":1},"points":[{"tick":480,"value":0.2},{"tick":1440,"value":0.8}]}),
     );
-    app.click(&app.by_id(&format!("scenes.cell.{scene}.{track}.select")));
     let key = |suffix: &str| format!("clip.{id}.{suffix}");
     let notes = clip(&app)["notes"].as_array().unwrap().clone();
     let select = |note: &Value| app.by_id(&key(&format!("note.{}.select", note["id"])));
@@ -158,4 +163,76 @@ fn ci_next_clip_editors() {
             (b - a < right - left - 2.0).then_some(())
         },
     );
+}
+
+#[test]
+#[ignore = "shows published note changes on a private display and clock"]
+fn ci_next_roll_ghost_notes() {
+    let app = App::start(Opts {
+        ui: "next",
+        script: Some(json!({"producer": [
+            {"calls": [
+                ["move_notes", {"clip":1, "ids":[1], "ticks":480, "semitones":1}],
+                ["remove_notes", {"clip":1, "ids":[2]}],
+                ["add_notes", {"clip":1, "notes":[{"start":2400, "len":480, "pitch":59}]}]
+            ]},
+            {"text":"The new notes are ready."}
+        ]})),
+        ..Opts::default()
+    });
+    let id = open_clip(&app);
+    assert_eq!(id, 1, "the Producer edits the selected clip");
+    let note = |n, suffix: &str| format!("clip.{id}.note.{n}.{suffix}");
+    let moved = note(1, "select");
+    let removed = note(2, "select");
+    let added = note(3, "select");
+    let original_start = app.by_id(&moved).bounds.unwrap()[0];
+    app.click(&app.by_id(&removed));
+    app.until("second note selected", 5.0, |app| {
+        (app.tree().by_id(&removed)?.toggled == Some(true)).then_some(())
+    });
+    command(&app, json!({"cmd":"set_tempo","bpm":40}));
+    app.click(&app.by_id("transport.play"));
+    let bar = app.until("clock moving in the first beat", 8.0, |app| {
+        let tree = app.tree();
+        let mut position = tree.by_id("transport.position")?.name()?.split('.');
+        let bar: u64 = position.next()?.parse().ok()?;
+        (position.next()? == "1" && position.next()? != "000").then_some(bar)
+    });
+    app.key("ctrl+k");
+    app.type_text("Prepare a variation on the Keys clip");
+    app.key("Return");
+    let upcoming = format!("clip.{id}.upcoming");
+    let landing = format!("Producer · bar {} · in ", bar + 1);
+    let destination = app.until("read-only note changes before the bar", 8.0, |app| {
+        let tree = app.tree();
+        tree.by_id(&upcoming)?.name()?.strip_prefix(&landing)?;
+        let ghost = tree.by_id(&note(1, "preview"))?;
+        let bounds = ghost.bounds?;
+        assert_eq!(ghost.role, "Label");
+        let live = tree.by_id(&moved)?.bounds?;
+        assert_eq!(live[0], original_start);
+        // The future note starts at the old one's end and is one pitch higher.
+        // Compare rows in this frame: the inspector changes their height.
+        assert_eq!(bounds[0], live[2]);
+        assert!((bounds[3] - live[1]).abs() < 0.01);
+        assert!(ghost.name()?.contains("Move C#4 at tick 960"));
+        let deletion = tree.by_id(&note(2, "preview"))?;
+        assert!(deletion.name()?.contains("Remove"));
+        assert_eq!(deletion.bounds, tree.by_id(&removed)?.bounds);
+        assert_eq!(tree.by_id(&removed)?.toggled, Some(true));
+        assert!(tree.by_id(&note(3, "preview"))?.name()?.contains("Add"));
+        assert!(tree.by_id(&added).is_none());
+        Some(bounds[0])
+    });
+    app.shot("piano-roll-prepared-notes");
+    app.until("the landing notes replace the ghosts", 8.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&upcoming).is_none()
+            && tree.by_id(&moved)?.bounds?[0] == destination
+            && tree.by_id(&added).is_some()
+            && tree.by_id(&removed).is_none()
+            && (1..=3).all(|n| tree.by_id(&note(n, "preview")).is_none()))
+        .then_some(())
+    });
 }

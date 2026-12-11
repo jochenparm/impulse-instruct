@@ -1,5 +1,6 @@
 //! Detail views use one clip, one time viewport and the same conductor actions as Classic.
 mod automation;
+mod ghosts;
 mod roll;
 mod steps;
 mod time;
@@ -31,6 +32,7 @@ pub(in crate::ui::next) struct Editors {
     mode: Mode,
     viewport: Viewport,
     grid: u32,
+    ghosts: ghosts::Ghosts,
     roll: roll::Roll,
     steps: steps::Steps,
     automation: automation::Automation,
@@ -43,6 +45,7 @@ impl Default for Editors {
             mode: Mode::Roll,
             viewport: Viewport::new(48),
             grid: SIXTEENTH,
+            ghosts: Default::default(),
             roll: Default::default(),
             steps: Default::default(),
             automation: Default::default(),
@@ -58,11 +61,21 @@ struct ClipView<'a> {
     color: Color32,
     playhead: Option<u32>,
     upcoming: Option<&'a Clip>,
+    ghost_notes: &'a [(crate::model::Note, ghosts::Change)],
+    agent_preview: bool,
 }
 
 impl ClipView<'_> {
     fn id(&self, suffix: &str) -> String {
         format!("clip.{}.{}", self.clip.id.0, suffix)
+    }
+
+    fn preview_color(&self) -> Color32 {
+        if self.agent_preview {
+            tokens::AGENT
+        } else {
+            self.color
+        }
     }
 
     fn send(&self, label: &str, cmds: Vec<Command>) {
@@ -132,20 +145,6 @@ pub(super) fn show(
         .active_at(track_id, tick.max(0.0) as u64)
         .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
         .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len)) as u32);
-    let upcoming = view
-        .upcoming
-        .as_ref()
-        .and_then(|u| u.project.clip(clip_id).map(|(_, c)| (u, c)))
-        .filter(|(_, c)| *c != clip);
-    let ctx = ClipView {
-        clip,
-        track,
-        bar: project.tempo.bar_ticks(),
-        handle: &workspace.handle,
-        color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
-        playhead,
-        upcoming: upcoming.map(|(_, c)| c.as_ref()),
-    };
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
         *editors = Editors {
@@ -156,6 +155,28 @@ pub(super) fn show(
             ..Default::default()
         };
     }
+    let upcoming = view
+        .upcoming
+        .as_ref()
+        .filter(|u| tick < u.landing_bar as f64);
+    let after = match upcoming {
+        Some(u) => u.project.clip(clip_id).map(|(_, c)| c),
+        None => Some(clip),
+    };
+    editors.ghosts.update(clip, after);
+    let upcoming = upcoming.filter(|_| editors.ghosts.clip_changed);
+    let ctx = ClipView {
+        clip,
+        track,
+        bar: project.tempo.bar_ticks(),
+        handle: &workspace.handle,
+        color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
+        playhead,
+        agent_preview: upcoming
+            .is_some_and(|u| u.authors.iter().any(|a| matches!(a, Author::Agent(_)))),
+        ghost_notes: &editors.ghosts.notes,
+        upcoming: upcoming.and(after.map(AsRef::as_ref)),
+    };
     let viewport = &mut editors.viewport;
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
@@ -174,17 +195,25 @@ pub(super) fn show(
                     editors.mode = mode;
                 }
             }
-            if let Some((u, _)) = upcoming {
+            if let Some(u) = upcoming {
                 let authors = u
                     .authors
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                ui.colored_label(
-                    tokens::AGENT_TEXT,
-                    format!("{authors} · bar {}", 1 + u.landing_bar / u64::from(ctx.bar)),
+                let bar = 1 + u.landing_bar / u64::from(ctx.bar);
+                let remaining = crate::ui::next::preview::countdown(
+                    u.landing_bar.saturating_sub(tick as u64),
+                    ctx.bar,
+                    project.tempo.num,
                 );
+                let label = format!("{authors} · bar {bar} · in {remaining}");
+                if ctx.agent_preview {
+                    kit::agent_badge(ui, &ctx.id("upcoming"), &label);
+                } else {
+                    probe::identify(&ui.label(label), &ctx.id("upcoming"));
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {

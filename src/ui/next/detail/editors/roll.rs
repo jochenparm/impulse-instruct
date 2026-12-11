@@ -1,6 +1,7 @@
 use super::{
     Axis, ClipView, Viewport, control,
-    time::{Rows, marked, primary_press},
+    ghosts::Change,
+    time::{Rows, described, marked, primary_press},
     tokens,
 };
 use crate::{
@@ -298,23 +299,49 @@ impl Roll {
                 None,
             );
         }
-        if let Some(upcoming) = ctx.upcoming {
-            for n in upcoming.notes.iter().filter(|n| {
-                let first = clip.notes.partition_point(|old| old.start < n.start);
-                !clip.notes[first..]
-                    .iter()
-                    .take_while(|old| old.start == n.start)
-                    .any(|old| old == *n)
-            }) {
-                if let Some(r) = note_rect(&rows, axis, n) {
-                    painter.rect_stroke(
-                        r,
-                        tokens::RADIUS_MARKER,
-                        Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
-                        StrokeKind::Inside,
-                    );
-                }
+        for &(n, change) in ctx.ghost_notes {
+            let Some(r) = note_rect(&rows, axis, &n) else {
+                continue;
+            };
+            let stroke = Stroke::new(
+                tokens::STROKE_WIDTH,
+                if ctx.agent_preview {
+                    tokens::AGENT_TEXT
+                } else {
+                    tokens::TEXT
+                },
+            );
+            if change == Change::Remove {
+                // Strike the committed note without covering its selection outline.
+                painter.line_segment([r.left_center(), r.right_center()], stroke);
+            } else {
+                painter.rect_filled(
+                    r,
+                    tokens::RADIUS_MARKER,
+                    ctx.preview_color()
+                        .gamma_multiply(tokens::PULSE_MIN_OPACITY),
+                );
+                painter.rect_stroke(r, tokens::RADIUS_MARKER, stroke, StrokeKind::Inside);
+                let top = velocity.bottom() - f32::from(n.vel) / 127.0 * velocity.height();
+                painter.vline(r.left() + tokens::HAIRLINE, top..=velocity.bottom(), stroke);
             }
+            described(
+                ui,
+                (n.id, "preview"),
+                format_args!("clip.{}.note.{}.preview", clip.id.0, n.id),
+                || {
+                    format!(
+                        "{} {} at tick {}, length {}, velocity {}",
+                        change.verb(),
+                        note_name(n.pitch),
+                        n.start,
+                        n.len,
+                        n.vel
+                    )
+                },
+                r,
+                |node| node.set_role(egui::accesskit::Role::Label),
+            );
         }
         ctx.playhead(ui, rect, axis);
         if let (Some(motion), Some(p)) = (&self.motion, position) {

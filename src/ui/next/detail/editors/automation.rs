@@ -51,7 +51,14 @@ impl Automation {
         let info = info.as_ref();
         let preview = preview(ctx.upcoming, self.lane.target(), points);
         if matches!(preview, Preview::Removed) {
-            let removal = ui.colored_label(tokens::AGENT_TEXT, "Prepared change removes this lane");
+            let removal = ui.colored_label(
+                if ctx.agent_preview {
+                    tokens::AGENT_TEXT
+                } else {
+                    tokens::TEXT
+                },
+                "Prepared change removes this lane",
+            );
             crate::ui::probe::identify(&removal, &ctx.id("automation.preview.remove"));
         }
         let size = ui.available_size();
@@ -94,7 +101,7 @@ impl Automation {
         };
         draw(points, ctx.color);
         if let Preview::Points(prepared) = preview {
-            draw(prepared, tokens::AGENT);
+            draw(prepared, ctx.preview_color());
         }
         for p in points {
             let at = position(*p);
