@@ -107,10 +107,27 @@ pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>, accent: Color32) -> Respons
     ui.scope(|ui| {
         ui.spacing_mut().slider_rail_height = tokens::FADER_RAIL_WIDTH;
         let visuals = ui.visuals_mut();
+        let focus_stroke = visuals.selection.stroke;
         visuals.widgets.inactive.bg_fill =
             tokens::LINE_STRONG.lerp_to_gamma(tokens::TEXT_MUTED, 0.5);
         visuals.selection.bg_fill = accent;
-        ui.add(slider.trailing_fill(true))
+        // The native value editor also draws its selection on this light rail accent.
+        visuals.selection.stroke.color = tokens::GROUND;
+        let response = ui.add(slider.trailing_fill(true));
+        if response.has_focus()
+            && ui.ctx().text_edit_focused()
+            && let Some(field) = ui.ctx().read_response(response.id)
+        {
+            // The focused value editor lends the slider its id, but its own rect
+            // covers only the number. Retain the shell's visible focus outline.
+            ui.painter().rect_stroke(
+                field.rect,
+                ui.visuals().widgets.active.corner_radius,
+                focus_stroke,
+                StrokeKind::Inside,
+            );
+        }
+        response
     })
     .inner
 }
