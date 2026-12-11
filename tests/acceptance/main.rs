@@ -24,6 +24,7 @@ mod browser;
 mod clock;
 mod editors;
 mod midi;
+mod minimum_rails;
 mod next;
 mod next_ask;
 mod next_devices;

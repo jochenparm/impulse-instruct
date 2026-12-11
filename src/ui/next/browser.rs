@@ -479,6 +479,9 @@ pub(super) fn show(
                         .rich_text()
                         .size(tokens::ICON_SIZE),
                     |ui| {
+                        // The popup can expand over the workspace even at the
+                        // minimum rail width. Show each action on one line.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         if ui
                             .add_enabled_ui(browser.operation.is_none(), |ui| {
                                 super::kit::button(ui, "browser.rescan", "Rescan plugins")

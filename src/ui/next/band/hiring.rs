@@ -148,14 +148,26 @@ impl Hiring {
         }
     }
 
-    pub(super) fn dismiss(&mut self, ui: &mut Ui, handle: &Handle, view: &View, name: &str) {
+    pub(super) fn dismiss(
+        &mut self,
+        ui: &mut Ui,
+        handle: &Handle,
+        view: &View,
+        name: &str,
+        compact: bool,
+    ) {
+        let id = format!("band.agent.{name}.dismiss");
         let r = ui
             .add_enabled_ui(self.pending.is_none(), |ui| {
-                kit::button(ui, &format!("band.agent.{name}.dismiss"), "Dismiss")
+                if compact {
+                    kit::icon_action(ui, &id, "Dismiss", kit::icon::Icon::Dismiss)
+                } else {
+                    kit::button(ui, &id, "Dismiss")
+                }
             })
             .inner
             .on_hover_text(format!(
-                "Return {name}’s tracks to the band and remove their style."
+                "Dismiss {name}, return their tracks to the band and remove their style."
             ));
         if r.clicked()
             && let Some(mut tx) = jam::release(&view.session.project, name)

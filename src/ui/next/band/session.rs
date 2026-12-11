@@ -27,13 +27,9 @@ pub(super) fn show(
                 "band.jam.state",
                 if running { "Running" } else { "Stopped" },
             );
-            if kit::pill(
-                ui,
-                "band.jam",
-                if running { "Stop jam" } else { "Start jam" },
-                running,
-            )
-            .clicked()
+            let action = if running { "Stop jam" } else { "Start jam" };
+            super::wrap_action(ui, action);
+            if kit::pill(ui, "band.jam", action, running).clicked()
                 && handle.view().epoch() == view.epoch()
             {
                 agent.jam_in(view.epoch(), !running);
@@ -134,14 +130,11 @@ pub(super) fn show(
             {
                 agent.adjust_section(view.epoch(), s.start_bar, Adjustment::Extend);
             }
+            let action = if held { "Release hold" } else { "Hold section" };
+            super::wrap_action(ui, action);
             let hold = ui
                 .add_enabled_ui(section.is_some(), |ui| {
-                    kit::pill(
-                        ui,
-                        "band.jam.hold",
-                        if held { "Release hold" } else { "Hold section" },
-                        held,
-                    )
+                    kit::pill(ui, "band.jam.hold", action, held)
                 })
                 .inner;
             if hold.clicked()

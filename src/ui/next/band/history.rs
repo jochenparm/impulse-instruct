@@ -37,6 +37,7 @@ pub(super) fn show(
     ui.horizontal_wrapped(|ui| {
         probe::identify(&ui.label(label), &format!("{id}.change"));
         let current = applied.last().is_some_and(|last| last.id == step.id);
+        super::wrap_action(ui, "Undo");
         let undo = ui
             .add_enabled_ui(current, |ui| kit::button(ui, &format!("{id}.undo"), "Undo"))
             .inner;
