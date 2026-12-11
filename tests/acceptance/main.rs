@@ -26,6 +26,7 @@ mod midi;
 mod next;
 mod next_ask;
 mod next_devices;
+mod next_top;
 mod scene_previews;
 mod scenes;
 mod step00;
