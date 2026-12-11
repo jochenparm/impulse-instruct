@@ -119,7 +119,28 @@ fn ci_next_studio_routes_and_devices() {
         let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         (settings["audio_device"] == device).then_some(())
     });
-    app.by_id("studio.audio.auto-frames");
+    app.until(
+        "Studio finished applying the preferred device",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            (!tree.by_id("studio.audio.apply")?.disabled
+                && tree.by_id("studio.audio.auto-frames")?.toggled == Some(true))
+            .then_some(())
+        },
+    );
+    let (status, reply) = app.post("/api/audio/device", json!({"device":device, "frames":256}));
+    assert_eq!(status, 200, "{reply}");
+    app.until(
+        "Studio follows the externally selected buffer",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            (tree.by_id("studio.audio.auto-frames")?.toggled == Some(false)
+                && tree.by_id("studio.audio.frames")?.value.as_deref() == Some("256"))
+            .then_some(())
+        },
+    );
     app.shot("studio-audio");
 }
 
