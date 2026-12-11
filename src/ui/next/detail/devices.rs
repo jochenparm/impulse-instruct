@@ -166,7 +166,7 @@ impl Devices {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if kit::button(ui, "modulator.midi", "Modulate MIDI CC").clicked() {
                     self.actions.modulation =
-                        Some(modulation::Edit::cc(track, &view.session.project));
+                        Some(modulation::Edit::cc(track, &view.session.project, 1));
                 }
                 track::settings(ui, &chain, &mut self.settings);
             });
