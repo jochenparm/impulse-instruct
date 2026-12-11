@@ -573,3 +573,25 @@ fn a_reported_change_counts_once_settled_and_only_when_the_state_differs() {
     assert!(!counts(Some(settling), Some(old), new));
     assert!(!counts(Some(Duration::ZERO), None, new));
 }
+
+#[test]
+fn a_capture_for_something_else_leaves_a_reported_change_to_the_quiet_check() {
+    use crate::engine::supervisor::{after_capture, reported_change_counts as counts};
+    use std::time::Instant;
+    let (old, new) = (b"old".to_vec(), b"new".to_vec());
+    let reported = Some(Instant::now());
+    // A bounce or a kept sound takes the state while a report waits: the
+    // state from before the report stays the one the change is judged by.
+    let (saved, waiting) = after_capture(Some(old.clone()), reported, &new, false);
+    assert_eq!((saved.as_deref(), waiting), (Some(&old[..]), reported));
+    assert!(counts(None, saved.as_deref(), &new), "still a change");
+    // The quiet check (or a save) settles it.
+    let settled = after_capture(saved, waiting, &new, true);
+    assert_eq!(settled, (Some(new.clone()), None));
+    // With nothing reported, any capture is the last known state.
+    assert_eq!(
+        after_capture(Some(old), None, &new, false),
+        (Some(new), None)
+    );
+    assert_eq!(after_capture(None, None, &[], true), (None, None));
+}

@@ -421,7 +421,9 @@ impl Supervisor {
     /// How often a plugin's state changed without a command: a state or
     /// preset loaded on request, at once; a change the plugin reported (a
     /// patch picked in its own window) once it has been quiet for [`QUIET`],
-    /// if its state then differs from the last one known.  Not what the
+    /// if its state then differs from the one known before the report (a
+    /// bounce, a sound kept or the autosave taking it meanwhile does not
+    /// change which, see [`after_capture`]).  Not what the
     /// supervisor loads itself (a project opened, a plugin started from its
     /// saved state), nor what a plugin reports while it settles after that.
     pub fn state_changes(&self) -> u64 {
@@ -852,13 +854,31 @@ impl Slot {
     }
 
     /// The plugin's state now; empty for one that keeps none, which is then
-    /// not kept as its last state either.
-    fn capture(&mut self) -> Result<Vec<u8>, String> {
+    /// not kept as its last state either.  See [`after_capture`] for
+    /// `settles`.
+    fn capture(&mut self, settles: bool) -> Result<Vec<u8>, String> {
         let (_, state) = self.request(Request::GetState, &[])?;
-        self.saved = (!state.is_empty()).then(|| state.clone());
-        self.dirty_since = None;
+        (self.saved, self.dirty_since) =
+            after_capture(self.saved.take(), self.dirty_since, &state, settles);
         Ok(state)
     }
+}
+
+/// The last known state and the change reported since it, after `state`
+/// was captured.  A capture that `settles` (the quiet check, a save, a
+/// preset loaded) takes the state and closes the report.  Any other (a
+/// bounce, a sound kept, the autosave) leaves both while a report waits, so
+/// the quiet check still compares with the state from before the report.
+pub(crate) fn after_capture(
+    saved: Option<Vec<u8>>,
+    reported: Option<Instant>,
+    state: &[u8],
+    settles: bool,
+) -> (Option<Vec<u8>>, Option<Instant>) {
+    if reported.is_some() && !settles {
+        return (saved, reported);
+    }
+    ((!state.is_empty()).then(|| state.to_vec()), None)
 }
 
 /// Whether a plugin's state `captured` after it reported a change, that
@@ -1466,7 +1486,7 @@ impl State {
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET) {
                 let before = slot.saved.clone();
                 let since_load = slot.loaded_at.map(|at| since.saturating_duration_since(at));
-                if let Ok(state) = slot.capture()
+                if let Ok(state) = slot.capture(true)
                     && reported_change_counts(since_load, before.as_deref(), &state)
                 {
                     self.changes.fetch_add(1, Ordering::AcqRel);
@@ -1687,7 +1707,7 @@ impl State {
                 let result = match self.slots.get_mut(&key) {
                     None => Err(not_found(key)),
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
-                    Some(slot) if slot.state == SlotState::Running => slot.capture(),
+                    Some(slot) if slot.state == SlotState::Running => slot.capture(false),
                     Some(slot) => slot
                         .saved
                         .clone()
@@ -1728,7 +1748,7 @@ impl State {
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) => slot
                         .request(Request::LoadPreset { id }, &[])
-                        .and_then(|_| slot.capture())
+                        .and_then(|_| slot.capture(true))
                         .map(|_| {
                             slot.refresh_parameters();
                             self.changes.fetch_add(1, Ordering::AcqRel);
@@ -1805,7 +1825,9 @@ impl State {
         for (key, plugin) in slots {
             let state = match self.slots.get_mut(key) {
                 Some(slot) if slot.plugin == *plugin => match slot.state {
-                    SlotState::Running => match slot.capture() {
+                    // A save settles what a plugin reported; the autosave, a
+                    // checkpoint or a bounce leaves it to the quiet check.
+                    SlotState::Running => match slot.capture(strict) {
                         Ok(state) => (!state.is_empty()).then_some(state),
                         Err(why) if strict => {
                             return Err(format!("{} did not give its state: {why}", slot.name));
