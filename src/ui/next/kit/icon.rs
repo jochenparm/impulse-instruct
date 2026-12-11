@@ -2,11 +2,12 @@
 
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
-    ICON_CHEVRON_RIGHT, ICON_DESCRIPTION, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_GRAPHIC_EQ,
-    ICON_HEADPHONES, ICON_HISTORY, ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_OPEN_IN_NEW, ICON_PIANO,
-    ICON_PLAY_ARROW, ICON_POWER_SETTINGS_NEW, ICON_PREVIEW, ICON_QUEUE_MUSIC,
-    ICON_RADIO_BUTTON_CHECKED, ICON_REDO, ICON_SEARCH, ICON_STOP, ICON_TUNE, ICON_UNDO,
-    ICON_VOLUME_OFF,
+    ICON_BOTTOM_PANEL_OPEN, ICON_CHAT, ICON_CHEVRON_RIGHT, ICON_DESCRIPTION, ICON_EXPAND_MORE,
+    ICON_FOLDER_OPEN, ICON_GRAPHIC_EQ, ICON_HEADPHONES, ICON_HISTORY, ICON_LEFT_PANEL_OPEN,
+    ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_MIC, ICON_MUSIC_NOTE, ICON_NOTES, ICON_OPEN_IN_NEW,
+    ICON_PIANO, ICON_PLAY_ARROW, ICON_POWER_SETTINGS_NEW, ICON_PREVIEW, ICON_QUEUE_MUSIC,
+    ICON_RADIO_BUTTON_CHECKED, ICON_REDO, ICON_RIGHT_PANEL_OPEN, ICON_SEARCH, ICON_STOP,
+    ICON_STOP_CIRCLE, ICON_TUNE, ICON_UNDO, ICON_VOLUME_OFF,
 };
 
 use crate::ui::next::tokens::ICON_SIZE;
@@ -35,6 +36,14 @@ pub enum Icon {
     Undo,
     Redo,
     History,
+    Chat,
+    Mic,
+    Logo,
+    Log,
+    Cancel,
+    BrowserPanel,
+    DetailPanel,
+    BandPanel,
 }
 
 impl Icon {
@@ -62,6 +71,14 @@ impl Icon {
             Self::Undo => ICON_UNDO,
             Self::Redo => ICON_REDO,
             Self::History => ICON_HISTORY,
+            Self::Chat => ICON_CHAT,
+            Self::Mic => ICON_MIC,
+            Self::Logo => ICON_MUSIC_NOTE,
+            Self::Log => ICON_NOTES,
+            Self::Cancel => ICON_STOP_CIRCLE,
+            Self::BrowserPanel => ICON_LEFT_PANEL_OPEN,
+            Self::DetailPanel => ICON_BOTTOM_PANEL_OPEN,
+            Self::BandPanel => ICON_RIGHT_PANEL_OPEN,
         };
         glyph.rich_text().size(ICON_SIZE)
     }

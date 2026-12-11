@@ -78,6 +78,20 @@ pub const SCENE_STRIP_HEIGHT: f32 = 252.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;
 pub const ASK_WIDTH: f32 = 540.0;
+pub const ASK_HEIGHT: f32 = BUTTON_HEIGHT + PANEL_GAP;
+/// The project card keeps its width, so the transport beside it never moves.
+pub const PROJECT_CARD_WIDTH: f32 = 200.0;
+/// The project card's mark in the top bar.
+pub const LOGO_SIZE: f32 = 30.0;
+/// A stat tile: a caption above a value.
+pub const STAT_HEIGHT: f32 = BUTTON_HEIGHT + SPACE_SM;
+pub const HISTORY_CHIP_HEIGHT: f32 = 26.0;
+pub const HISTORY_DOT_SIZE: f32 = 6.0;
+pub const LOAD_BAR_WIDTH: f32 = 64.0;
+pub const LOAD_BAR_HEIGHT: f32 = 6.0;
+/// Lines of the console log its popup shows before it scrolls.
+pub const LOG_HEIGHT: f32 = 420.0;
+pub const LOG_WIDTH: f32 = 640.0;
 
 /// The reference system board has 46-point colour samples and a more compact track strip.
 pub const SWATCH_HEIGHT: f32 = 46.0;
@@ -124,6 +138,9 @@ pub const CONTROL_SHADOW: Shadow = Shadow {
 };
 pub const PANEL_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 10);
 pub const CONTROL_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 18);
+/// The shaded upper edge inside a recessed field or tile.
+pub const WELL_EDGE: Color32 = Color32::from_black_alpha(115);
+pub const CLEAR: Color32 = Color32::TRANSPARENT;
 
 pub const TRANSITION_SECONDS: f32 = 0.12;
 pub const PULSE_SECONDS: f32 = 1.60;

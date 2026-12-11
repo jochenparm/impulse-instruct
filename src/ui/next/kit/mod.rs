@@ -2,7 +2,9 @@
 
 pub mod font;
 pub mod icon;
+mod keycap;
 mod levels;
+mod stat;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +15,9 @@ use egui::{
     WidgetInfo, vec2,
 };
 use icon::Icon;
+pub use keycap::keycap;
 pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob};
+pub use stat::stat;
 
 /// Give the widget a stable egui identity as well as a public accessibility id.
 /// This preserves keyboard focus if surrounding controls move or gain siblings.
