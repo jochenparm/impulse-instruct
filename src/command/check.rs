@@ -73,9 +73,16 @@ pub fn check(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
+/// How far a file's id counters may be: the commands count up from there
+/// without running over.
+const ID_MAX: u32 = u32::MAX / 2;
+
 /// Every id is handed out once by the one counter, so each is unique and
 /// below `next_id`: otherwise the next thing made would share an id.
 fn ids(project: &Project) -> Result<(), String> {
+    if project.next_id > ID_MAX {
+        return Err(format!("the next id is above {ID_MAX}"));
+    }
     let inserts = |list: &[Insert]| list.iter().map(|i| (i.id.0, i.id.to_string())).collect();
     let mut all: Vec<(u32, String)> = inserts(&project.master.inserts);
     for track in &project.tracks {
@@ -186,6 +193,9 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
     // length of nothing is refused: playback divides by it.
     if clip.len == 0 {
         return Err("it has no length".into());
+    }
+    if clip.next_note > ID_MAX {
+        return Err(format!("the next note id is above {ID_MAX}"));
     }
     let mut ids = BTreeSet::new();
     for note in clip.notes.iter() {

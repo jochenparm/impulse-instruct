@@ -107,6 +107,20 @@ async fn a_refusal_is_a_conflict_with_the_reason() {
 }
 
 #[tokio::test]
+async fn a_transaction_for_another_project_is_refused() {
+    let addr = serve().await;
+    let (_, project) = call(addr, "GET", "/api/project", "").await;
+    let epoch = project["epoch"].as_u64().unwrap();
+    let tx =
+        |epoch| format!(r#"{{"epoch": {epoch}, "cmds": [{{"cmd": "set_tempo", "bpm": 99}}]}}"#);
+    let (status, body) = call(addr, "POST", "/api/cmd", &tx(epoch + 1)).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["error"], crate::conductor::REPLACED);
+    let (status, body) = call(addr, "POST", "/api/cmd", &tx(epoch)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
 async fn undo_and_redo_answer_with_the_label() {
     let addr = serve().await;
     let (status, _) = call(addr, "POST", "/api/undo", "").await;
