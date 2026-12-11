@@ -159,42 +159,53 @@ fn say(stage: &mut Stage, world: &World<'_>, args: &Map<String, Value>) -> Resul
     Ok(json!({ "ok": true, "spoken": "once this turn is over" }))
 }
 
-/// The Producer's tools for its project files, offered where there are
-/// projects.  Saving, opening and starting one happen once the turn is over.
-const PROJECT_TOOLS: [&str; 3] = ["save_project", "open_project", "new_project"];
+/// The Producer's tools for its projects, offered where there are projects.
+/// A project is always saved; checkpoints, opening, starting and
+/// duplicating one happen once the turn is over.
+const PROJECT_TOOLS: [&str; 4] = [
+    "checkpoint_project",
+    "open_project",
+    "new_project",
+    "duplicate_project",
+];
 const LIST_PROJECTS: &str = "list_projects";
 
-pub fn project_tools() -> [ToolDef; 4] {
+pub fn project_tools() -> [ToolDef; 5] {
     let name = |what: &str| json!({ "type": "string", "description": what });
     [
         read_tool(
             LIST_PROJECTS,
-            "The projects saved on this machine, the one changed last first, and which one is \
-             open and whether it has unsaved changes.",
+            "The projects on this machine by name, which one is open, and whether it keeps \
+             history and its checkpoints. Every change is saved as it lands.",
             json!({}),
             &[],
         ),
         read_tool(
-            "save_project",
-            "Save the project once this turn is over, with this turn's changes: under its own \
-             name, or under a new name (it never writes over another project).",
-            json!({ "name": { "type": ["string", "null"],
-                              "description": "A new name, or null for the project's own." } }),
+            "checkpoint_project",
+            "Name the project as it stands once this turn is over, with this turn's changes, \
+             as a checkpoint. Refused with the reason when the project keeps no history.",
+            json!({ "name": name("The checkpoint's name, e.g. Verse ready.") }),
             &["name"],
         ),
         read_tool(
             "open_project",
-            "Open a saved project once this turn is over, in place of this one. Refused while \
-             this project has unsaved changes: call save_project first, in this turn or before.",
+            "Open a project once this turn is over, in place of this one, which stays saved.",
             json!({ "name": name("The project's name, from list_projects.") }),
             &["name"],
         ),
         read_tool(
             "new_project",
-            "Start an empty project once this turn is over, in place of this one. Refused \
-             while this project has unsaved changes: call save_project first.",
+            "Start an empty project once this turn is over, in place of this one, which stays \
+             saved.",
             json!({}),
             &[],
+        ),
+        read_tool(
+            "duplicate_project",
+            "Copy this project with its history under a new name once this turn is over, with \
+             this turn's changes, and go on in the copy.",
+            json!({ "name": name("A name no project has.") }),
+            &["name"],
         ),
     ]
 }
@@ -203,24 +214,28 @@ pub fn project_tools() -> [ToolDef; 4] {
 fn list_projects(world: &World<'_>) -> Result<String, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
     let status = projects.status();
-    let open = match &status.name {
-        Some(name) => format!("Open: \"{name}\""),
-        None => "Open: a project without a name".into(),
-    };
-    let unsaved = if status.dirty {
-        ", with unsaved changes"
-    } else {
-        ""
+    let history = match (status.history_enabled, &status.history_off_reason) {
+        (true, _) if status.checkpoints.is_empty() => "history on, no checkpoints".into(),
+        (true, _) => format!("history on, checkpoints: {}", status.checkpoints.join(", ")),
+        (false, Some(why)) => format!("history off: {why}"),
+        (false, None) => "history off".into(),
     };
     let rows: Vec<String> = projects
         .list()?
         .into_iter()
-        .map(|listed| listed.name)
+        .map(|listed| match listed.error {
+            Some(why) => format!("{} (cannot be opened: {why})", listed.name),
+            None => listed.name,
+        })
         .collect();
-    Ok(format!("{open}{unsaved}.\n{}", listing(rows, "projects")))
+    Ok(format!(
+        "Open: \"{}\" ({history}).\n{}",
+        status.name,
+        listing(rows, "projects")
+    ))
 }
 
-/// Stage a project tool: the file work happens once the turn has landed.
+/// Stage a project tool: the work happens once the turn has landed.
 fn project(
     stage: &mut Stage,
     world: &World<'_>,
@@ -229,25 +244,25 @@ fn project(
 ) -> Result<Value, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
     let effect = match name {
-        "save_project"
+        "checkpoint_project" | "duplicate_project"
             if stage
                 .effects
                 .iter()
                 .any(|e| matches!(e, Effect::LoadSound { .. })) =>
         {
-            // The sound is put in place after the turn, on its own: a save
-            // in the same turn could catch the patch before it.
-            return Err("load_sound and save_project need separate turns: save in the next".into());
+            // The sound is put in place after the turn, on its own: a
+            // checkpoint or copy in the same turn could catch the patch before it.
+            return Err(format!(
+                "load_sound and {name} need separate turns: call {name} in the next"
+            ));
         }
-        "save_project" => {
-            let name = match args.get("name") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(text_arg(args, "name")?),
-            };
-            if let Some(name) = &name {
-                crate::projects::file::valid_name(name)?;
+        "checkpoint_project" | "duplicate_project" => {
+            let target = text_arg(args, "name")?;
+            crate::projects::file::valid_name(&target)?;
+            match name {
+                "checkpoint_project" => Effect::CheckpointProject { name: target },
+                _ => Effect::DuplicateProject { name: target },
             }
-            Effect::SaveProject { name }
         }
         "open_project" => {
             let name = text_arg(args, "name")?;
@@ -428,16 +443,20 @@ pub enum Effect {
         track: TrackId,
         text: String,
     },
-    /// Save the project, under `name` if given.
-    SaveProject {
-        name: Option<String>,
+    /// Name the project as it stands as the checkpoint `name`.
+    CheckpointProject {
+        name: String,
     },
-    /// Open the saved project `name` in place of this one.
+    /// Open the project `name` in place of this one.
     OpenProject {
         name: String,
     },
     /// Start an empty project in place of this one.
     NewProject,
+    /// Copy this project as `name` and go on in the copy.
+    DuplicateProject {
+        name: String,
+    },
 }
 
 /// A turn's private copy of the session and what the turn did to it.
@@ -1017,7 +1036,12 @@ fn write(
     if USER_ONLY.contains(&name) {
         return Err("only the user may lock, unlock, route MIDI and bind controllers".into());
     }
-    let replaces = |e: &Effect| matches!(e, Effect::OpenProject { .. } | Effect::NewProject);
+    let replaces = |e: &Effect| {
+        matches!(
+            e,
+            Effect::OpenProject { .. } | Effect::NewProject | Effect::DuplicateProject { .. }
+        )
+    };
     if stage.effects.iter().any(replaces) {
         return Err("this turn already replaces the project: nothing follows that".into());
     }
