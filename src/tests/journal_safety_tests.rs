@@ -388,6 +388,8 @@ fn foreign_repo(repo: &Path) {
 
 /// Everything of a repository a stray git call could change.
 fn snapshot(repo: &Path) -> Vec<Vec<u8>> {
+    // Filesystems can update allocated block counts after Git has finished writing.
+    let counts = git_out(repo, &["count-objects", "-v"]);
     vec![
         std::fs::read(repo.join(".git/index")).unwrap(),
         git_out(repo, &["rev-parse", "refs/heads/main"]).into_bytes(),
@@ -396,7 +398,21 @@ fn snapshot(repo: &Path) -> Vec<Vec<u8>> {
             &["--no-optional-locks", "status", "--porcelain", "-uall"],
         )
         .into_bytes(),
-        git_out(repo, &["count-objects", "-v"]).into_bytes(),
+        counts
+            .lines()
+            .filter(|line| !line.starts_with("size"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes(),
+        git_out(
+            repo,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ],
+        )
+        .into_bytes(),
         std::fs::read(repo.join("notes.txt")).unwrap(),
         std::fs::read(repo.join("untracked.txt")).unwrap(),
         std::fs::read(repo.join(".git/config")).unwrap(),
