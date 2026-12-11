@@ -5,7 +5,7 @@
 ```bash
 cargo check                          # fast type-check, no binary
 cargo build -p kapellmeister -p km-host   # debug build of the app and its plugin helper
-cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link
+cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link, --ui-test
 ./start.sh                           # release build of app + plugin helper, then launch
 ./start.sh --dev                     # debug build + verbose log
 cargo test --workspace               # unit tests, no network/audio/display (builds km-host first)
@@ -18,6 +18,8 @@ cargo test live_ -- --ignored        # billed live checks, need a key (one Produ
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
 cargo test midi_thru -- --ignored       # routes, live notes, recording, learn, panic through ALSA
 ./scripts/run-tests.sh --coverage    # HTML coverage report
+./scripts/acceptance.sh [--billed]   # the real app and window on a virtual display; report in target/acceptance/
+./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_   # the CI tier alone
 ./scripts/build-all.sh               # release binaries (app + km-host) -> dist/
 ```
 
@@ -66,6 +68,7 @@ Linux only.
 | `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
 | `src/ui/mixer.rs`, `src/ui/meters.rs` | Track and bus stereo meters with a fixed master meter and engine status line. The mixer reads the same supervisor levels and engine stats as `GET /api/meters`. |
 | `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
+| `src/ui/probe.rs` | With `--ui-test`: egui's accessibility output (in egui only) read by a plugin's output hook into one `Snapshot` per frame (role, label, value, bounds in points, toggled, disabled; frame number, focus, scale) for `GET /api/ui/tree`. `mark(ui, id_salt, label, rect)` names a painted item; its label is formatted only while the tree is kept. |
 | `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
 | `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
@@ -100,6 +103,7 @@ Linux only.
 | `crates/km-test-plugin` | The test instrument (a cosine per note, `gain` and `octave`) as CLAP, VST3 and LV2 from one library; LV2 Turtle in `lv2/`. `crates/km-host/tests/formats.rs` holds every backend to the same tests with it. |
 | `crates/km-probe`, `crates/km-probe-io` | Measurement programs; results in `docs/p0-probe-results.md`. |
 | `src/tests/` | App unit tests, one file per area (each under 1000 lines). |
+| `tests/acceptance/` | **The acceptance suite** (all `#[ignore]`, tiers `ci_`, `local_`, `billed_`): `App::start(Opts)` runs the built binary with `--ui-test` on a private PulseAudio server, folders, port and plugin links, and refuses to run without `KM_XVFB=1` (set by `scripts/with-xvfb.sh`); `find`, `near`, `right_of` over the UI tree; `click`, `right_click`, `click_with`, `drag`, `key`, `type_text`, `hold` through XTest, each waiting for the window to draw; `until`, `get`, `post` (status and body); `record_sink`, `shot`, `stop`, `restart`. Each run writes `target/acceptance/<UTC stamp>/report.md` and a folder per scenario. |
 
 ## Coding style
 
@@ -181,6 +185,8 @@ GET  /api/audio/devices          output devices: id, name
 POST /api/bounce                 {"name", "from", "to", "tail", "sample_rate", "stems": [{"track"} | {"bus"}]}
                                  202; master.wav and stems into ~/.kapellmeister/exports/<name>-<UTC stamp>/
 GET  /api/bounce                 {"state": "idle" | "running" (progress) | "done" (files, seconds, peak) | "failed"}
+GET  /api/ui/tree                with --ui-test only (404 without): {"frame", "focused", "pixels_per_point",
+                                 "nodes": [{"role", "label", "value", "bounds", "toggled", "disabled"}]}
 GET  /api/meters                 {"strips": [{"strip", "level": [l, r], "held": [l, r]}], "engine": {"load", "peak",
                                  "blocks", "late_blocks", "limiter_db", "realtime", "device_errors", "helpers_without_realtime"}}
 POST /api/meters/reset           forget the held peaks; answers like GET
