@@ -101,6 +101,20 @@ fn selection(ui: &mut Ui, id: &str, name: &str, text: egui::RichText, selected: 
     press(ui, id, name, button, tokens::RADIUS_PILL)
 }
 
+/// Keep the native slider's range, input handling and accessibility while giving
+/// both sides of the thumb a visible rail. egui draws the fill along its axis.
+pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>, accent: Color32) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_rail_height = tokens::FADER_RAIL_WIDTH;
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill =
+            tokens::LINE_STRONG.lerp_to_gamma(tokens::TEXT_MUTED, 0.5);
+        visuals.selection.bg_fill = accent;
+        ui.add(slider.trailing_fill(true))
+    })
+    .inner
+}
+
 pub fn toggle(ui: &mut Ui, id: &str, name: &str, on: &mut bool) -> Response {
     named(ui, id, name, |ui| {
         let (rect, mut response) = ui.allocate_exact_size(
