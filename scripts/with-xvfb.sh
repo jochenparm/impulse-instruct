@@ -24,11 +24,17 @@ trap '[[ ! -e "$authority" ]] || unlink "$authority"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Ubuntu 22.04's xvfb-run merges stderr into stdout. Keep diagnostic output
-# off stdout so a wrapped command can stream a screenshot or other data.
+# xvfb-run merges stderr into stdout. Keep diagnostic output off stdout so a
+# wrapped command can stream a screenshot or other data. Newer versions of
+# xvfb-run do not hand extra descriptors on, so the command reopens this
+# script's stderr by its path.
+export WITH_XVFB_STDERR=/proc/$$/fd/2
 # shellcheck disable=SC2016 # Bash expands this script on the new display.
 xvfb-run -a -f "$authority" -s '-screen 0 1920x1080x24' bash -eu -c '
-  exec 2>&3 3>&-
+  if { : >>"$WITH_XVFB_STDERR"; } 2>/dev/null; then
+    exec 2>>"$WITH_XVFB_STDERR"
+  fi
+  unset WITH_XVFB_STDERR
   openbox --sm-disable >&2 &
   wm_pid=$!
   cleanup() {
@@ -49,4 +55,4 @@ xvfb-run -a -f "$authority" -s '-screen 0 1920x1080x24' bash -eu -c '
   # The acceptance suite sends synthetic input only where this is set.
   export KM_XVFB=1
   "$@"
-' with-xvfb "$@" 3>&2
+' with-xvfb "$@"
