@@ -1,5 +1,6 @@
 //! Presentation of the MIDI panels shared by the two shells.
 use super::{next::kit, probe, widgets};
+use crate::midi::router::PortInfo;
 use egui::{Response, Ui};
 
 #[derive(Clone, Copy)]
@@ -23,5 +24,18 @@ impl MidiPanel {
             Self::Classic => probe::identified(ui.small_button(name), id),
             Self::Studio => kit::button(ui, id, name),
         }
+    }
+}
+
+pub(super) fn output_choice(ports: &[PortInfo], port: &PortInfo) -> (String, String) {
+    let outputs = ports.iter().filter(|p| p.output);
+    let duplicate = outputs
+        .clone()
+        .any(|p| p.addr() != port.addr() && p.name.eq_ignore_ascii_case(&port.name));
+    if duplicate || crate::midi::router::find(outputs, &port.name) != Some(port.addr()) {
+        let address = format!("{}:{}", port.client, port.port);
+        (format!("{} ({address})", port.name), address)
+    } else {
+        (port.name.clone(), port.name.clone())
     }
 }
