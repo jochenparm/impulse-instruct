@@ -381,14 +381,10 @@ impl EditInbox {
         }
     }
 
-    /// New invocations start in the candidate generation. A failed operation
-    /// leaves both sides of this boundary valid.
-    fn begin_replacement(&self) -> u64 {
-        self.stream.generation.fetch_add(1, Release)
-    }
-
-    fn retire_source(&mut self, source: u64) {
-        self.retired = source;
+    /// DSP can still read the old sound while the plugin loads its replacement.
+    /// Start the next generation only after the load returns successfully.
+    fn retire_source(&mut self) {
+        self.retired = self.stream.generation.fetch_add(1, Release);
         self.notices.retain(|n| {
             !matches!(
                 n,
@@ -572,9 +568,8 @@ impl ClapBackend {
                 .notices
                 .append(&mut h.pending.borrow_mut().notices)
         });
-        let source = self.edits.begin_replacement();
         apply(self)?;
-        self.edits.retire_source(source);
+        self.edits.retire_source();
         Ok(())
     }
 
@@ -1136,19 +1131,21 @@ mod tests {
             let id = ClapId::new(1);
             let value = |v| ParamValueEvent::new(0, id, Pckn::match_all(), v);
             let mut old_call = Edits::audio(&mut ring, &stream);
-            let source = inbox.begin_replacement();
-            // The source callback began before the boundary but only reports
-            // its value once the replacement operation is in flight.
             OutputEvents::from_buffer(&mut old_call)
                 .try_push(value(0.375))
+                .unwrap();
+            // This callback starts inside the load and emits after it returns.
+            let mut during_load = Edits::audio(&mut ring, &stream);
+            if success {
+                inbox.retire_source();
+            }
+            OutputEvents::from_buffer(&mut during_load)
+                .try_push(value(0.5))
                 .unwrap();
             let mut next_call = Edits::audio(&mut ring, &stream);
             OutputEvents::from_buffer(&mut next_call)
                 .try_push(value(0.875))
                 .unwrap();
-            if success {
-                inbox.retire_source(source);
-            }
             inbox.collect();
             let reported = |v| {
                 inbox.notices.contains(&Notice::ParamEdit {
@@ -1157,6 +1154,7 @@ mod tests {
                 })
             };
             assert_eq!(reported(0.375), !success);
+            assert_eq!(reported(0.5), !success);
             assert!(reported(0.875));
         }
     }
@@ -1169,7 +1167,9 @@ mod tests {
                 let stream = inbox.stream.clone();
                 let (mut old_ring, _old_reader) = rtrb::RingBuffer::new(1);
                 let mut old_call = Edits::audio(&mut old_ring, &stream);
-                let source = inbox.begin_replacement();
+                if success {
+                    inbox.retire_source();
+                }
                 let id = ClapId::new(1);
                 let reject = |call: &mut Edits<'_>| {
                     let mut out = OutputEvents::from_buffer(call);
@@ -1182,9 +1182,6 @@ mod tests {
                 }
                 // A late old drop cannot overwrite a newer recorded loss.
                 reject(&mut old_call);
-                if success {
-                    inbox.retire_source(source);
-                }
                 assert_eq!(inbox.confirm().is_ok(), success && !new_drop);
             }
         }
