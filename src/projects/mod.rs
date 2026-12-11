@@ -45,6 +45,8 @@ const ATTEMPTS: usize = 3;
 
 /// Why a project with unsaved changes is not replaced.
 pub const UNSAVED: &str = "the project has unsaved changes: save it first";
+/// Part of the refusal to save over a file another instance saved since.
+pub const SAVED_ELSEWHERE: &str = "was saved elsewhere since it was opened here";
 pub use crate::conductor::RECORDING;
 
 /// Every plugin's state of the project at a revision: the engine's
@@ -276,8 +278,7 @@ impl Handle {
             let now = std::fs::read(&path).ok().map(|bytes| fingerprint(&bytes));
             if now.is_some() && now != file {
                 return Err(format!(
-                    "\"{name}\" was saved elsewhere since it was opened here: save it under \
-                     another name, or replace it"
+                    "\"{name}\" {SAVED_ELSEWHERE}: save it under another name, or replace it"
                 ));
             }
         }
