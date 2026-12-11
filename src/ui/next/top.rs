@@ -140,30 +140,32 @@ impl Shell {
         }
 
         let tools = part(ui, second, back, |ui| {
-            for (id, name, icon, open) in [
-                (
-                    "layout.panel.band",
-                    "Band",
-                    Icon::BandPanel,
-                    &mut self.window.band,
-                ),
-                (
-                    "layout.panel.detail",
-                    "Detail",
-                    Icon::DetailPanel,
-                    &mut self.window.detail,
-                ),
-                (
-                    "layout.panel.browser",
-                    "Browser",
-                    Icon::BrowserPanel,
-                    &mut self.window.browser,
-                ),
-            ] {
-                if kit::icon_button(ui, id, name, icon, *open).clicked() {
-                    *open = !*open;
+            ui.add_enabled_ui(self.window.view != View::Stage, |ui| {
+                for (id, name, icon, open) in [
+                    (
+                        "layout.panel.band",
+                        "Band",
+                        Icon::BandPanel,
+                        &mut self.window.band,
+                    ),
+                    (
+                        "layout.panel.detail",
+                        "Detail",
+                        Icon::DetailPanel,
+                        &mut self.window.detail,
+                    ),
+                    (
+                        "layout.panel.browser",
+                        "Browser",
+                        Icon::BrowserPanel,
+                        &mut self.window.browser,
+                    ),
+                ] {
+                    if kit::icon_button(ui, id, name, icon, *open).clicked() {
+                        *open = !*open;
+                    }
                 }
-            }
+            });
             log_button(ui);
             ui.add_space(t::SPACE_SM);
             let spend = crate::ui::producer::spend_line(

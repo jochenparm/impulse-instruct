@@ -27,6 +27,7 @@ struct Stage<'a> {
     project: &'a Project,
     tick: u64,
     playing: bool,
+    bpm: f64,
     levels: Vec<Level>,
 }
 
@@ -45,7 +46,10 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
             })
             .collect(),
     });
+    let bpm = super::transport::tempo_source(&workspace.handle, view)
+        .map_or(project.tempo.bpm, |(_, bpm)| bpm);
     let stage = Stage {
+        bpm,
         band,
         view,
         project,
@@ -258,11 +262,8 @@ impl Stage<'_> {
                     named(
                         ui,
                         "stage.tempo",
-                        RichText::new(format!(
-                            "{:.1} BPM   {}/{}",
-                            self.view.effective_bpm, tempo.num, tempo.den
-                        ))
-                        .monospace(),
+                        RichText::new(format!("{:.1} BPM   {}/{}", self.bpm, tempo.num, tempo.den))
+                            .monospace(),
                     );
                     ui.weak(if self.playing {
                         "Transport playing"
@@ -448,14 +449,12 @@ impl Stage<'_> {
                     });
                 }
             }
-            if let Some(entry) = self
-                .view
-                .log
-                .iter()
-                .rev()
-                .find(|entry| matches!(&entry.author,Author::Agent(who) if who==name))
-            {
-                ui.weak(format!("Last change · {}", entry.label));
+            if let Some(label) = last_change(self.view, name) {
+                named(
+                    ui,
+                    &format!("stage.agent.{name}.change"),
+                    RichText::new(format!("Last change · {label}")).color(t::TEXT_MUTED),
+                );
             }
         });
     }
@@ -526,6 +525,14 @@ impl Stage<'_> {
                 notes(ui, &parts, height);
             });
     }
+}
+
+fn last_change<'a>(view: &'a View, name: &str) -> Option<&'a str> {
+    view.history[..view.history_cursor]
+        .iter()
+        .rev()
+        .find(|step| matches!(&step.author, Author::Agent(who) if who == name))
+        .map(|step| step.label.as_str())
 }
 
 fn badge(ui: &mut Ui, text: &str, ink: Color32, fill: Color32) {
@@ -600,5 +607,33 @@ mod tests {
         assert_eq!(warmth(0.8, false, 0.0), warmth(0.8, false, 9.0));
         assert!(warmth(0.8, true, 0.5) > warmth(0.8, true, 1.5));
         assert!(warmth(0.8, true, 1.5) > warmth(0.2, true, 0.5));
+    }
+    #[test]
+    fn last_change_follows_the_applied_history_of_the_open_project() {
+        use crate::command::{At, Command, Session, Transaction};
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Session::default(), Box::new(|_| true));
+        let set_tempo = |bpm, label: &str| {
+            handle
+                .submit(Transaction {
+                    author: Author::Agent("Keys".into()),
+                    label: label.into(),
+                    at: At::Now,
+                    cmds: vec![Command::SetTempo { bpm }],
+                })
+                .recv()
+                .unwrap()
+                .unwrap();
+        };
+        set_tempo(110.0, "First change");
+        set_tempo(111.0, "Second change");
+        assert_eq!(last_change(&handle.view(), "Keys"), Some("Second change"));
+        handle.undo().recv().unwrap().unwrap();
+        assert_eq!(last_change(&handle.view(), "Keys"), Some("First change"));
+        handle
+            .open(Session::default(), vec![], Author::User, "Next project")
+            .recv()
+            .unwrap();
+        assert_eq!(last_change(&handle.view(), "Keys"), None);
     }
 }
