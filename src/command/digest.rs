@@ -380,7 +380,7 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::PlaceClip { clip, start, len } => {
             format!("placed {} at {start} for {len} ticks", clip_name(*clip))
         }
-        Command::RemovePlacement { track, start } => {
+        Command::RemovePlacement { track, start, .. } => {
             format!("removed the placement at {start} on {}", track_name(*track))
         }
         Command::SetLoopRegion { region } => match region {

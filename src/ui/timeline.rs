@@ -195,10 +195,7 @@ impl Timeline {
                         label: "Edit placement".into(),
                         at: At::Now,
                         cmds: vec![
-                            Command::RemovePlacement {
-                                track: id,
-                                start: p.start,
-                            },
+                            Command::remove_observed_placement(id, p),
                             Command::PlaceClip {
                                 clip: p.clip,
                                 start: self.cursor,
@@ -211,10 +208,7 @@ impl Timeline {
                 if ui.button("Remove").clicked() {
                     handle.user(
                         "Remove placement",
-                        Command::RemovePlacement {
-                            track: id,
-                            start: p.start,
-                        },
+                        Command::remove_observed_placement(id, p),
                     );
                 }
             }

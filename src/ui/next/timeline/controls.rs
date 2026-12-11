@@ -269,10 +269,7 @@ impl Timeline {
                             self.command(
                                 handle,
                                 "Remove placement",
-                                vec![Command::RemovePlacement {
-                                    track,
-                                    start: p.start,
-                                }],
+                                vec![Command::remove_observed_placement(track, p)],
                             );
                             ui.close();
                         }
