@@ -329,6 +329,9 @@ impl ChainPlan {
             self.status.late();
             return None;
         }
+        for stage in &self.stages {
+            stage.parameters.block_finished();
+        }
         self.status.late_since.store(0, Ordering::Relaxed);
         Some(self.stages.len() % 2)
     }
