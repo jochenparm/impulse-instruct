@@ -317,13 +317,23 @@ impl Shell {
                     .color(t::TEXT_MUTED),
             );
             probe::identify(&spent, "spend.session");
+            // Until a turn has run on a model, the configured one stands in,
+            // and the control's value tells which it is.
             let model = self.workspace.agent.status(|s| s.model.clone());
-            let model = if model.is_empty() {
-                crate::config::model_short(&crate::config::get().roles.producer).to_string()
+            let (model, source) = if model.is_empty() {
+                let configured = &crate::config::get().roles.producer;
+                (
+                    crate::config::model_short(configured).to_string(),
+                    "configured",
+                )
             } else {
-                model
+                (model, "reported")
             };
-            let shown = ui.label(RichText::new(model).size(t::CAPTION).color(t::TEXT));
+            let shown = ui.label(RichText::new(&model).size(t::CAPTION).color(t::TEXT));
+            shown.ctx.accesskit_node_builder(shown.id, |node| {
+                node.set_label(model.as_str());
+                node.set_value(source);
+            });
             probe::identify(&shown.on_hover_text("The Producer's model"), "spend.model");
         })
         .response
