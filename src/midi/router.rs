@@ -254,13 +254,16 @@ impl Table {
     ) {
         let mut produced = Vec::new();
         for (key, live) in self.live.iter().filter(|(_, l)| l.from == *from) {
+            let notes = held.entry(key.clone()).or_default();
+            // Rearming already released the old track. Its key-up must not silence the new one.
+            if matches!(key, Key::Armed(_))
+                && let Msg::NoteOff { channel, key, .. } = msg
+                && !notes.holds(channel, key)
+            {
+                continue;
+            }
             produced.clear();
-            rules::process(
-                &live.rules,
-                held.entry(key.clone()).or_default(),
-                msg,
-                &mut produced,
-            );
+            rules::process(&live.rules, notes, msg, &mut produced);
             out.extend(produced.drain(..).map(|m| (live.to.clone(), m)));
         }
     }
@@ -276,6 +279,7 @@ impl Table {
         held: &mut BTreeMap<Key, Held>,
         out: &mut Vec<(End, Msg)>,
     ) {
+        let mut retired = Vec::new();
         for (key, live) in &self.live {
             let same_ends = next
                 .live
@@ -285,12 +289,18 @@ impl Table {
             if same_ends && !(project_changed && project_note) {
                 continue;
             }
-            if let Some(mut notes) = held.remove(key) {
-                let mut ends = Vec::new();
-                notes.release_all(&mut ends);
-                out.extend(ends.into_iter().map(|m| (live.to.clone(), m)));
+            if let Some(notes) = held.remove(key) {
+                retired.push((live, notes));
             }
         }
         held.retain(|key, _| next.live.contains_key(key));
+        for (old, mut notes) in retired {
+            for (key, _) in next.live.iter().filter(|(_, l)| l.from == old.from) {
+                notes.suppress_releases_in(held.entry(key.clone()).or_default());
+            }
+            let mut ends = Vec::new();
+            notes.release_all(&mut ends);
+            out.extend(ends.into_iter().map(|m| (old.to.clone(), m)));
+        }
     }
 }
