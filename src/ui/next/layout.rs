@@ -22,7 +22,8 @@ pub(super) fn show(
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
     workspace.browser.poll(&workspace.engine);
-    let full_stage = state.view == View::Stage;
+    let active = state.view;
+    let full_stage = active == View::Stage;
     if state.browser && !full_stage {
         let response = Panel::left("browser")
             .default_size(state.browser_width)
@@ -73,13 +74,14 @@ pub(super) fn show(
                 (View::Stage, "Stage", "view.stage"),
                 (View::Studio, "Studio", "view.studio"),
             ] {
-                if kit::pill(ui, id, label, state.view == view).clicked() {
+                if kit::pill(ui, id, label, active == view).clicked() {
                     state.view = view;
                 }
             }
         });
         ui.separator();
-        match state.view {
+        // A view change takes effect with its panels on the next frame.
+        match active {
             View::Scenes => scenes::show(ui, state, workspace, frame_view),
             View::Timeline => timeline::show(ui, state, workspace, frame_view),
             View::Stage => stage::show(ui, workspace, frame_view),
