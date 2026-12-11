@@ -137,26 +137,30 @@ fn with_previews<'a, T: Clone>(
     }
 }
 
-pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Workspace) {
+pub(super) fn show(
+    ui: &mut Ui,
+    window: &mut WindowState,
+    workspace: &mut Workspace,
+    frame_view: &Arc<View>,
+) {
     let id = Id::unique("scenes.view.state");
     let mut state: State = ui.data_mut(|d| d.remove_temp(id)).unwrap_or_default();
-    // The conductor publishes the created clip before sending this receipt.
-    // Read the view afterwards so a successful receipt can resolve its clip.
-    let created = state.pending.as_ref().and_then(|r| r.try_recv().ok());
-    let view = workspace.handle.view();
     let (playing, tick) = workspace.handle.clock();
-    let project = view.project_at(tick);
-    if state.epoch != view.epoch() {
+    let project = frame_view.project_at(tick);
+    if state.epoch != frame_view.epoch() {
         state = State {
-            epoch: view.epoch(),
+            epoch: frame_view.epoch(),
             ..State::default()
         };
-    } else if let Some(result) = created {
+    } else if let Some(result) = state.pending.as_ref().and_then(|r| r.try_recv().ok()) {
         state.pending = None;
         match result {
             Ok(done) => {
-                if let Some(Created::Clip(id)) = done.created.first()
-                    && let Some((track, _)) = view.session.project.clip(*id)
+                // Publication precedes the reply, but can follow this frame's snapshot.
+                let current = workspace.handle.view();
+                if current.epoch() == frame_view.epoch()
+                    && let Some(Created::Clip(id)) = done.created.first()
+                    && let Some((track, _)) = current.session.project.clip(*id)
                 {
                     workspace.selection = Selection::Clip(track.id, *id);
                     window.detail = true;
@@ -165,7 +169,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
             Err(err) => state.error = Some(err.to_string()),
         }
     }
-    state.cache.refresh(&view, project);
+    state.cache.refresh(frame_view, project);
     let (sections, owners) = workspace.agent.status(|s| {
         let owners = project
             .tracks
@@ -213,7 +217,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
             );
         }
         let song = ui.menu_button("Song chain", |ui| {
-            song::menu(ui, project, &view, playing, tick as u64, handle)
+            song::menu(ui, project, frame_view, playing, tick as u64, handle)
         });
         named(song.response, "song.chain");
         if let Some(error) = state.error.as_deref() {
@@ -221,7 +225,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
         }
     });
     let frame = Frame {
-        view: &view,
+        view: frame_view,
         project,
         playing,
         tick: tick as u64,
@@ -250,7 +254,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
     }
     // Append genuinely new objects from the published preview without moving
     // existing controls. They become editable only after the landing tick.
-    let pending = view
+    let pending = frame_view
         .upcoming
         .as_ref()
         .filter(|u| u.landing_bar > frame.tick);
@@ -268,7 +272,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
     let mut content = child(ui, "cells", body, body);
     let mut select = None;
     let scrolled = ScrollArea::both()
-        .id_salt(("clips", view.epoch()))
+        .id_salt(("clips", frame_view.epoch()))
         .auto_shrink([false, false])
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
@@ -437,5 +441,111 @@ mod tests {
         assert_eq!(visible(59.5, 120.0, 60.0, 64), 0..3);
         assert_eq!(visible(31.0 * 150.0, 300.0, 150.0, 32), 31..32);
         assert_eq!(visible(0.0, 300.0, 150.0, 0), 0..0);
+    }
+    #[test]
+    fn click_from_a_captured_frame_cannot_assign_a_clip_in_a_replacement_project() {
+        use crate::{
+            agent,
+            api::EngineApi,
+            command::{Session, apply_tx},
+            conductor,
+        };
+        use egui::{
+            Event, RawInput,
+            accesskit::{Action, ActionRequest, NodeId, TreeId, TreeUpdate},
+        };
+        use std::time::Duration;
+        let wait = Duration::from_secs(2);
+        let session = apply_tx(
+            Session::default(),
+            &Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: "Set up".into(),
+                cmds: vec![
+                    Command::AddTrack {
+                        name: "Keys".into(),
+                        role: None,
+                    },
+                    Command::AddScene {
+                        name: "Intro".into(),
+                    },
+                ],
+            },
+            0,
+        )
+        .unwrap()
+        .session;
+        let (handle, _clock, _thread) = conductor::spawn(session.clone(), Box::new(|_| true));
+        let captured = handle.view();
+        let data = std::env::temp_dir().join(format!("km-scene-frame-{}", std::process::id()));
+        let engine = EngineApi::default();
+        let agent = agent::spawn_with(
+            handle.clone(),
+            engine.registry.clone(),
+            agent::scripted_models(vec![], vec![]),
+            agent::outside::Outside::new(None, data).without_provider(),
+        );
+        let mut workspace = Workspace {
+            handle: handle.in_epoch(captured.epoch()),
+            engine,
+            agent,
+            selection: Selection::None,
+            gallery: Default::default(),
+            studio: Default::default(),
+        };
+        let mut window = WindowState::default();
+        let ctx = egui::Context::default();
+        kit::font::install(&ctx);
+        ctx.enable_accesskit();
+        let mut draw = |click: Option<NodeId>| {
+            let events = click
+                .into_iter()
+                .map(|target_node| {
+                    Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    })
+                })
+                .collect();
+            let input = RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(ui, &mut window, &mut workspace, &captured));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let control = |tree: &TreeUpdate, id: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(id))
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .0
+        };
+        let tree = draw(None);
+        let cell = control(&tree, "scenes.cell.1.0.select");
+        draw(Some(cell));
+        // Popups measure their first frame before exposing their contents.
+        let tree = draw(None);
+        let add = control(&tree, "scene.1.track.0.clip.add");
+        // Shell has captured the old view. The open completes before the menu
+        // handles its click; track, scene and the next free clip ID are reused.
+        let replacement = handle
+            .open(session, vec![], Author::Api, "Replace")
+            .recv_timeout(wait)
+            .unwrap();
+        assert_ne!(replacement, captured.epoch());
+        draw(Some(add));
+        let state: State = ctx
+            .data_mut(|d| d.get_temp(Id::unique("scenes.view.state")))
+            .unwrap();
+        let reply = state.pending.unwrap().recv_timeout(wait).unwrap();
+        assert!(matches!(reply,Err(Refusal::Invalid(reason)) if reason==conductor::REPLACED));
+        assert!(handle.view().session.project.tracks[0].clips.is_empty());
+        assert!(handle.view().session.project.scenes[0].clips.is_empty());
     }
 }

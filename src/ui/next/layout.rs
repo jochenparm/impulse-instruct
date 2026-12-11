@@ -1,6 +1,7 @@
 //! The workspace frame. A view owns its content; the frame owns the navigation and splitters.
 
-use std::ops::RangeInclusive;
+use crate::conductor;
+use std::{ops::RangeInclusive, sync::Arc};
 
 use egui::{CentralPanel, Panel, Ui};
 
@@ -11,7 +12,12 @@ use super::{
 };
 use crate::ui::probe;
 
-pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Workspace) {
+pub(super) fn show(
+    root: &mut Ui,
+    state: &mut WindowState,
+    workspace: &mut Workspace,
+    frame_view: &Arc<conductor::View>,
+) {
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
     if state.browser {
@@ -69,7 +75,7 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
         });
         ui.separator();
         match state.view {
-            View::Scenes => scenes::show(ui, state, workspace),
+            View::Scenes => scenes::show(ui, state, workspace, frame_view),
             View::Timeline => timeline::show(ui, state, workspace),
             View::Stage => stage::show(ui, workspace),
             View::Studio => studio::show(ui, workspace),
