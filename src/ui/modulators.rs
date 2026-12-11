@@ -107,7 +107,7 @@ impl Modulators {
                 ui.menu_button(label, |ui| {
                     let frame = egui::Frame::menu(ui.style());
                     let height = ui.ctx().content_rect().height() - frame.total_margin().sum().y;
-                    egui::ScrollArea::vertical()
+                    let list = egui::ScrollArea::vertical()
                         .max_height(height)
                         .show(ui, |ui| {
                             for p in bank.info.iter().filter(|p| p.automatable) {
@@ -120,6 +120,12 @@ impl Modulators {
                                 }
                             }
                         });
+                    super::probe::mark(
+                        ui,
+                        "parameter-list",
+                        "Modulation parameters",
+                        list.inner_rect,
+                    );
                 });
             }
         });
