@@ -69,7 +69,7 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
         });
         ui.separator();
         match state.view {
-            View::Scenes => scenes::show(ui, workspace),
+            View::Scenes => scenes::show(ui, state, workspace),
             View::Timeline => timeline::show(ui, state, workspace),
             View::Stage => stage::show(ui, workspace),
             View::Studio => studio::show(ui, workspace),

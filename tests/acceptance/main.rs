@@ -22,6 +22,7 @@ mod x11;
 mod clock;
 mod midi;
 mod next;
+mod scenes;
 mod step00;
 mod step01;
 mod step01_surge;
