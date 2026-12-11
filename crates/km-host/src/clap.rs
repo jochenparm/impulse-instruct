@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_ulong};
 use std::os::fd::RawFd;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -79,7 +80,9 @@ struct Shared {
     flush: AtomicBool,
     /// The main thread requests a final params.flush after destroying an editor.
     editor_flush: AtomicU32,
-    editor_flushed: AtomicU32,
+    /// The worker returned from params.flush; EditInbox separately confirms
+    /// that every event the plugin offered could be retained.
+    editor_flush_finished: AtomicU32,
     main: thread::Thread,
     /// A `GuiSize::pack_to_u64` the plugin wants its editor to get; 0 = none.
     resize: AtomicU64,
@@ -307,13 +310,56 @@ fn edit_of(event: &UnknownEvent) -> Option<(u32, Edit)> {
     Some((id?.get(), edit))
 }
 
-/// A plugin's output event list that keeps only parameter edits.
-struct Edits<F>(F);
+/// The CLAP output list, backed by main-thread notices or the DSP's bounded ring.
+enum Edits<'a> {
+    Main(&'a mut Vec<Notice>),
+    Audio(&'a mut rtrb::Producer<(u32, Edit)>, &'a AtomicU64),
+}
 
-impl<F: FnMut(u32, Edit)> OutputEventBuffer for Edits<F> {
+impl OutputEventBuffer for Edits<'_> {
     fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
         if let Some((id, edit)) = edit_of(event) {
-            (self.0)(id, edit);
+            match self {
+                Self::Main(notices) => notices.push(Notice::ParamEdit { id, edit }),
+                Self::Audio(ring, dropped) => ring.push((id, edit)).map_err(|_| {
+                    dropped.fetch_add(1, Relaxed);
+                    TryPushError::new()
+                })?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The main thread keeps notices received before a close in order with the
+/// final flush. A plugin may discard an event even when try_push returns false.
+#[derive(Default)]
+struct EditInbox {
+    receiver: Option<rtrb::Consumer<(u32, Edit)>>,
+    notices: Vec<Notice>,
+    dropped: Arc<AtomicU64>,
+    /// Events lost before a successful explicit state or preset replacement
+    /// no longer belong to the sound being captured.
+    replaced: u64,
+}
+
+impl EditInbox {
+    fn collect(&mut self) {
+        if let Some(receiver) = &mut self.receiver {
+            let queued = receiver
+                .read_chunk(receiver.slots())
+                .expect("sole edit consumer");
+            self.notices.extend(
+                queued
+                    .into_iter()
+                    .map(|(id, edit)| Notice::ParamEdit { id, edit }),
+            );
+        }
+    }
+
+    fn confirm(&self) -> Result<(), String> {
+        if self.dropped.load(Acquire) != self.replaced {
+            return Err("CLAP parameter edit queue overflowed; the gesture is incomplete. Restore a known plugin state or replace the plugin before capture.".into());
         }
         Ok(())
     }
@@ -338,7 +384,7 @@ struct ClapBackend {
     posix_fd: Option<PluginPosixFd>,
     latency: Option<PluginLatency>,
     /// Edits seen by the processor of the last activation.
-    edits: Option<rtrb::Consumer<(u32, Edit)>>,
+    edits: EditInbox,
     /// The latency the app knows of.
     reported_latency: u32,
     editor_open: bool,
@@ -394,7 +440,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             restart: AtomicBool::new(false),
             flush: AtomicBool::new(false),
             editor_flush: AtomicU32::new(0),
-            editor_flushed: AtomicU32::new(0),
+            editor_flush_finished: AtomicU32::new(0),
             main: thread::current(),
             resize: AtomicU64::new(0),
             editor_closed: AtomicBool::new(false),
@@ -433,7 +479,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         timer: plugin.get_extension(),
         posix_fd: plugin.get_extension(),
         latency: plugin.get_extension(),
-        edits: None,
+        edits: EditInbox::default(),
         reported_latency: 0,
         editor_open: false,
         closed_edits: false,
@@ -500,7 +546,8 @@ impl Backend for ClapBackend {
         let main = self.instance.plugin_handle();
         self.reported_latency = self.latency.map_or(0, |ext| ext.get(&main));
         let (edits, consumer) = rtrb::RingBuffer::new(EDIT_RING);
-        self.edits = Some(consumer);
+        self.edits.collect();
+        self.edits.receiver = Some(consumer);
         let channels = |ports: &[Vec<Vec<f32>>]| ports.iter().map(Vec::len).sum();
         let processor = ClapProcessor {
             plugin: plugin.into(),
@@ -512,6 +559,7 @@ impl Backend for ClapBackend {
             outputs,
             events: EventBuffer::with_capacity(MAX_EVENTS),
             edits,
+            dropped_edits: self.edits.dropped.clone(),
             params: self.params,
         };
         let activated = Activated {
@@ -571,8 +619,11 @@ impl Backend for ClapBackend {
 
     fn set_state(&mut self, mut state: &[u8]) -> Result<(), String> {
         let ext = self.state.ok_or("the plugin has no state")?;
+        let previous = self.edits.dropped.load(Acquire);
         ext.load(&self.instance.plugin_handle(), &mut state)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.edits.replaced = previous;
+        Ok(())
     }
 
     fn presets(&mut self) -> Result<Vec<Preset>, String> {
@@ -595,6 +646,7 @@ impl Backend for ClapBackend {
         };
         self.instance
             .access_handler(|h| h.preset_error.borrow_mut().take());
+        let previous = self.edits.dropped.load(Acquire);
         let loaded =
             ext.load_from_location(&self.instance.plugin_handle(), location, key.as_deref());
         loaded.map_err(|_| {
@@ -602,7 +654,9 @@ impl Backend for ClapBackend {
                 .instance
                 .access_handler(|h| h.preset_error.borrow_mut().take());
             why.unwrap_or_else(|| format!("the plugin did not load preset {id}"))
-        })
+        })?;
+        self.edits.replaced = previous;
+        Ok(())
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {
@@ -640,13 +694,16 @@ impl Backend for ClapBackend {
 
     fn finish_editor_edits(&mut self) -> Result<bool, String> {
         if !self.closed_edits {
-            return Ok(false);
+            return self.edits.confirm().map(|()| false);
         }
+        // Make the whole ring available for the closing Value/End. Only the
+        // main thread consumes it, including while device DSP is stopped.
+        self.edits.collect();
         if self.instance.is_active() {
             self.instance.access_shared_handler(|shared| {
                 let serial = shared.editor_flush.fetch_add(1, Release).wrapping_add(1);
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while shared.editor_flushed.load(Acquire) != serial {
+                while shared.editor_flush_finished.load(Acquire) != serial {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         return Err("audio worker did not flush the closed CLAP editor".to_owned());
                     };
@@ -660,7 +717,7 @@ impl Backend for ClapBackend {
                 .access_shared_handler(|h| h.flush.store(true, Relaxed));
         }
         self.closed_edits = false;
-        Ok(true)
+        self.edits.confirm().map(|()| true)
     }
 
     fn editor_resized(&mut self, width: u32, height: u32) {
@@ -688,19 +745,17 @@ impl Backend for ClapBackend {
                 shared.resize.swap(0, Relaxed),
             )
         });
+        // Edits left in the ring at deactivation precede an inactive flush.
+        self.edits.collect();
+        host.notices.append(&mut self.edits.notices);
         // An active plugin flushes on the audio thread, with its next block.
         if flush
             && let (Some(params), Some(mut plugin)) =
                 (self.params, self.instance.inactive_plugin_handle())
         {
-            let mut edits = Edits(|id, edit| host.notices.push(Notice::ParamEdit { id, edit }));
+            let mut edits = Edits::Main(&mut host.notices);
             let mut edits = OutputEvents::from_buffer(&mut edits);
             params.flush(&mut plugin, &InputEvents::empty(), &mut edits);
-        }
-        if let Some(edits) = &mut self.edits {
-            while let Ok((id, edit)) = edits.pop() {
-                host.notices.push(Notice::ParamEdit { id, edit });
-            }
         }
         // Restarting is the app's business; what can be told from here is a
         // latency the plugin already reports differently.
@@ -771,6 +826,7 @@ struct ClapProcessor {
     output_ports: AudioPorts,
     events: EventBuffer,
     edits: rtrb::Producer<(u32, Edit)>,
+    dropped_edits: Arc<AtomicU64>,
     params: Option<PluginParams>,
 }
 
@@ -877,11 +933,7 @@ impl ClapProcessor {
                     port.iter_mut().map(|channel| &mut channel[..frames]),
                 ),
             }));
-        let edits = &mut self.edits;
-        // A full ring drops the edit: the audio thread cannot wait.
-        let mut edits = Edits(|id, edit| {
-            let _ = edits.push((id, edit));
-        });
+        let mut edits = Edits::Audio(&mut self.edits, &self.dropped_edits);
         plugin
             .process(
                 &inputs,
@@ -908,15 +960,12 @@ impl Processor for ClapProcessor {
     fn service_control(&mut self) {
         let pending = self.plugin.access_shared_handler(|h| {
             let requested = h.editor_flush.load(Acquire);
-            (requested != h.editor_flushed.load(Relaxed)).then_some(requested)
+            (requested != h.editor_flush_finished.load(Relaxed)).then_some(requested)
         });
         if let Some(serial) = pending {
             self.set_audio_thread(thread_token());
             if let Some(params) = self.params {
-                let ring = &mut self.edits;
-                let mut edits = Edits(|id, edit| {
-                    let _ = ring.push((id, edit));
-                });
+                let mut edits = Edits::Audio(&mut self.edits, &self.dropped_edits);
                 params.flush_active(
                     &mut self.plugin.plugin_handle(),
                     &InputEvents::empty(),
@@ -924,7 +973,7 @@ impl Processor for ClapProcessor {
                 );
             }
             self.plugin.access_shared_handler(|h| {
-                h.editor_flushed.store(serial, Release);
+                h.editor_flush_finished.store(serial, Release);
                 h.main.unpark();
             });
         }
@@ -953,5 +1002,98 @@ impl Drop for ClapProcessor {
         self.set_audio_thread(thread_token());
         self.plugin.ensure_processing_stopped();
         self.set_audio_thread(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clack_host::events::event_types::{ParamGestureBeginEvent, ParamGestureEndEvent};
+
+    #[test]
+    fn a_full_ring_refuses_the_final_clap_value_and_end() {
+        let (mut ring, reader) = rtrb::RingBuffer::new(1);
+        let mut inbox = EditInbox {
+            receiver: Some(reader),
+            ..Default::default()
+        };
+        let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+        let mut output = OutputEvents::from_buffer(&mut edits);
+        let id = ClapId::new(1);
+        assert!(output.try_push(ParamGestureBeginEvent::new(0, id)).is_ok());
+        assert!(
+            output
+                .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.75))
+                .is_err(),
+            "CLAP reported that the rejected final value fit"
+        );
+        assert!(output.try_push(ParamGestureEndEvent::new(0, id)).is_err());
+        // The plugin swallowed both errors. Draining the surviving Begin or
+        // finishing a later empty flush cannot certify this incomplete batch.
+        assert!(
+            inbox
+                .confirm()
+                .unwrap_err()
+                .contains("gesture is incomplete")
+        );
+        inbox.collect();
+        assert_eq!(
+            inbox.notices,
+            [Notice::ParamEdit {
+                id: 1,
+                edit: Edit::Begin
+            }]
+        );
+        assert!(inbox.confirm().is_err());
+    }
+
+    #[test]
+    fn collecting_the_full_ring_preserves_the_final_value_and_end_in_order() {
+        let (mut ring, reader) = rtrb::RingBuffer::new(EDIT_RING);
+        let mut inbox = EditInbox {
+            receiver: Some(reader),
+            ..Default::default()
+        };
+        let id = ClapId::new(1);
+        {
+            let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+            let mut output = OutputEvents::from_buffer(&mut edits);
+            output.try_push(ParamGestureBeginEvent::new(0, id)).unwrap();
+            for _ in 1..EDIT_RING {
+                output
+                    .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.25))
+                    .unwrap();
+            }
+        }
+        inbox.collect();
+        let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+        let mut output = OutputEvents::from_buffer(&mut edits);
+        output
+            .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.75))
+            .unwrap();
+        output.try_push(ParamGestureEndEvent::new(0, id)).unwrap();
+        inbox.confirm().unwrap();
+        inbox.collect();
+        assert_eq!(inbox.notices.len(), EDIT_RING + 2);
+        assert_eq!(
+            inbox.notices[0],
+            Notice::ParamEdit {
+                id: 1,
+                edit: Edit::Begin
+            }
+        );
+        assert_eq!(
+            inbox.notices[EDIT_RING..],
+            [
+                Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::Value(0.75)
+                },
+                Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::End
+                },
+            ]
+        );
     }
 }
