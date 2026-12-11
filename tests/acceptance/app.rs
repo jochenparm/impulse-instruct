@@ -414,6 +414,7 @@ impl App {
             .current_dir(self.dir.join("work"))
             .env_clear()
             .envs(self.env.iter().chain(&self.keys).map(|(k, v)| (k, v)))
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
             .stdout(log.try_clone().expect("app.log"))
             .stderr(log)
             .process_group(0)
