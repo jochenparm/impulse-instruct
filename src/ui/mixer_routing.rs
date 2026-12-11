@@ -136,6 +136,9 @@ fn pan_double_click(rail: &Response) -> bool {
         rail.enabled() && rect.contains(pos) && rail.ctx.layer_id_at(pos) == Some(rail.layer_id)
     };
     let last_here = on_rail(last);
+    if last_here {
+        rail.request_focus();
+    }
     let prior_here = prior.map(on_rail);
     rail.ctx.data_mut(|data| {
         let previous = data.get_temp_mut_or_default::<bool>(rail.id.with("previous_pan_click"));
@@ -681,5 +684,30 @@ mod tests {
             }
         }
         assert_eq!(commits, [0.0], "the reset must be one undo step");
+
+        // A single click focuses the rail so the arrow keys can fine-tune the pan.
+        let unfocused = frame(&mut pan, 3.8, vec![]);
+        unfocused.surrender_focus();
+        assert!(!unfocused.has_focus());
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            frame(
+                &mut pan,
+                4.0 + i as f64 * 0.04,
+                vec![Event::PointerMoved(left), button(left, pressed)],
+            );
+        }
+        assert_eq!(pan, 0.0);
+        frame(
+            &mut pan,
+            4.1,
+            vec![Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(pan > 0.0);
     }
 }
