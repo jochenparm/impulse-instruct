@@ -76,7 +76,7 @@ pub(super) fn show(
         ui.separator();
         match state.view {
             View::Scenes => scenes::show(ui, state, workspace, frame_view),
-            View::Timeline => timeline::show(ui, state, workspace),
+            View::Timeline => timeline::show(ui, state, workspace, frame_view),
             View::Stage => stage::show(ui, workspace),
             View::Studio => studio::show(ui, workspace),
         }

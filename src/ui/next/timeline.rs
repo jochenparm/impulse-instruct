@@ -102,7 +102,12 @@ struct Drag {
     origin: f32,
 }
 
-pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspace) {
+pub(super) fn show(
+    ui: &mut Ui,
+    state: &mut WindowState,
+    workspace: &mut Workspace,
+    view: &std::sync::Arc<View>,
+) {
     let Workspace {
         handle,
         engine,
@@ -110,7 +115,6 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
         timeline,
         ..
     } = workspace;
-    let view = handle.view();
     let tick = handle.clock().1.max(0.0);
     // The conductor prepares the next session just before its audible bar.
     let project = view.project_at(tick);
@@ -146,7 +150,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, &view, *selection);
+            timeline.toolbar(ui, state, handle, view, *selection);
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -245,7 +249,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
                 }
             }
             let frame = LaneFrame {
-                view: &view,
+                view,
                 upcoming,
                 handle,
                 bar,
@@ -328,7 +332,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut WindowState, workspace: &mut Workspa
                     );
                 }
             }
-            timeline.files.show(ui, handle, &view);
+            timeline.files.show(ui, handle, view);
             timeline.export.show(ui, &view.session, engine);
         });
 }
