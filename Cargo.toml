@@ -60,6 +60,7 @@ anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
 rustfft = "6"
+sha2 = "0.11"
 
 # The default Link build uses cmake and a C++ compiler.
 rusty_link = { version = "0.4", optional = true }

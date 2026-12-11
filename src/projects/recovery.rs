@@ -122,7 +122,14 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             if let Some(old) = head.as_deref() {
                 let tree = git.read_tree(old)?;
                 changed = tree.iter().ne(disk.iter().filter(|(p, _)| !is_local(p)));
-                let msg = git.run(&["log", "-1", "--format=%B", old])?;
+                let msg = git.run(&[
+                    "log",
+                    "-1",
+                    "--first-parent",
+                    "--format=%B",
+                    "--grep=^Revision: [0-9][0-9]*$",
+                    old,
+                ])?;
                 let (label, lines, rev) = parse_commit_message(&String::from_utf8_lossy(&msg))
                     .ok_or_else(|| "The project commit has no revision".to_owned())?;
                 if offline.is_none() {
