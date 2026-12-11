@@ -525,7 +525,6 @@ impl eframe::App for Shell {
                 })
             });
         if let Some(projects) = &projects {
-            self.projects.guard_close(root.ctx(), projects);
             self.projects.show_dialog(root.ctx(), projects, epoch);
         }
     }
