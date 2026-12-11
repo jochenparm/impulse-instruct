@@ -84,9 +84,18 @@ fn live_retry_requires_reopening_a_changed_project_model() {
     if !have_git() {
         return;
     }
-    for commit_brief in [true, false] {
+    for (commit_brief, remove_brief) in [(true, false), (false, false), (true, true), (false, true)]
+    {
         let home = test_dir("live-external-model");
         let (conductor, projects) = start(&home);
+        if remove_brief {
+            edit(
+                &conductor,
+                vec![Command::SetBrief {
+                    text: "previous brief".into(),
+                }],
+            );
+        }
         projects.checkpoint("Start", Author::User).unwrap();
         let name = projects.status().name;
         let dir = home.join("projects").join(&name);
@@ -94,7 +103,13 @@ fn live_retry_requires_reopening_a_changed_project_model() {
         git_out(&dir, &["add", "notes"]);
         edit(&conductor, vec![Command::SetTempo { bpm: 151.0 }]);
         assert!(projects.checkpoint("Waiting", Author::User).is_err());
-        std::fs::write(dir.join("brief.md"), "external brief").unwrap();
+        let wanted = if remove_brief {
+            std::fs::remove_file(dir.join("brief.md")).unwrap();
+            ""
+        } else {
+            std::fs::write(dir.join("brief.md"), "external brief").unwrap();
+            "external brief"
+        };
         if commit_brief {
             git_out(&dir, &["add", "brief.md"]);
         }
@@ -113,17 +128,25 @@ fn live_retry_requires_reopening_a_changed_project_model() {
         add(&conductor, "Stale edit");
         let why = projects.checkpoint("Stale", Author::User).unwrap_err();
         assert!(why.to_lowercase().contains("reopen"), "{why}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("brief.md")).unwrap(),
-            "external brief"
-        );
-        assert_eq!(git_out(&dir, &["show", "main:brief.md"]), "external brief");
+        let assert_brief = || {
+            assert_eq!(dir.join("brief.md").exists(), !remove_brief);
+            let name = git_out(&dir, &["ls-tree", "--name-only", "main", "brief.md"]);
+            assert_eq!(name.trim().is_empty(), remove_brief);
+            if !remove_brief {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("brief.md")).unwrap(),
+                    wanted
+                );
+                assert_eq!(git_out(&dir, &["show", "main:brief.md"]), wanted);
+            }
+        };
+        assert_brief();
         projects.open(&name, Author::User).unwrap();
-        assert_eq!(conductor.view().session.project.brief, "external brief");
+        assert_eq!(conductor.view().session.project.brief, wanted);
         assert_eq!(conductor.view().session.project.tempo.bpm, 151.0);
         add(&conductor, "Fresh edit");
         projects.checkpoint("Fresh", Author::User).unwrap();
-        assert_eq!(git_out(&dir, &["show", "main:brief.md"]), "external brief");
+        assert_brief();
         projects.close(WAIT).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }

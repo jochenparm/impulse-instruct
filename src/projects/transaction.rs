@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use super::working_file;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::folder::{Files, is_local};
 use super::git::{Fail, Git};
@@ -60,7 +60,7 @@ impl Intent {
         let before = writes
             .iter()
             .chain(&removes)
-            .map(|p| prev.get(p).map(|bytes| Sha256::digest(bytes).into()))
+            .map(|p| working_file::digest(prev.get(p).map(Vec::as_slice)))
             .collect();
         Self {
             format: 3,
@@ -264,7 +264,13 @@ fn reconcile_tip(git: &Git, pending: &Path, intent: &Intent, tip: &str) -> Resul
     Ok(false)
 }
 
-fn apply_files(git: &Git, pending: &Path, intent: &Intent, history: bool) -> Result<(), Fail> {
+fn apply_files(
+    git: &Git,
+    pending: &Path,
+    intent: &Intent,
+    history: bool,
+    recorded: bool,
+) -> Result<(), Fail> {
     let legacy_base =
         if history && intent.format == 1 && file_type(&git.dir.join(".git"))?.is_some() {
             intent
@@ -277,39 +283,48 @@ fn apply_files(git: &Git, pending: &Path, intent: &Intent, history: bool) -> Res
         };
     let mut changes = Vec::new();
     for (i, rel) in intent.writes.iter().chain(&intent.removes).enumerate() {
+        let held = pending.join(format!("displaced-{i}"));
+        if recorded && file_type(&held)?.is_none() {
+            continue;
+        }
         let path = checked_file(&git.dir, rel)?;
         let desired = if i < intent.writes.len() {
             Some(read_regular(&pending.join(i.to_string())).map_err(|e| e.to_string())?)
         } else {
             None
         };
+        let before = match &intent.before {
+            Some(before) => before[i],
+            None if !is_local(rel) => working_file::digest(
+                legacy_base
+                    .as_ref()
+                    .and_then(|files| files.get(rel))
+                    .map(Vec::as_slice),
+            ),
+            None => None,
+        };
+        working_file::check_displaced(&path, &held, desired.as_deref(), before)?;
+        if recorded {
+            continue;
+        }
         let current = optional_bytes(&path)?;
         if current == desired {
             continue;
         }
-        let safe = match &intent.before {
-            Some(before) => current.as_ref().map(|bytes| Sha256::digest(bytes).into()) == before[i],
-            // Older pending writes can prove tracked bytes against their original Git tree.
-            None if !is_local(rel) && legacy_base.is_some() => {
-                current.as_ref() == legacy_base.as_ref().and_then(|files| files.get(rel))
-            }
-            None => intent.parent.is_none() && current.is_none(),
-        };
-        if !safe {
+        if working_file::digest(current.as_deref()) != before {
             return Err(
                 format!("External working changes overlap the pending edit at {rel}").into(),
             );
         }
-        changes.push((path, desired));
+        changes.push((path, held, desired, before));
     }
-    // Check the whole write set before replacing even one file.
-    for (path, desired) in changes {
-        if let Some(bytes) = desired {
+    for (path, held, desired, before) in changes {
+        if desired.is_some() {
             create_parent(path.parent().expect("project file has a parent"))
                 .map_err(|e| e.to_string())?;
-            atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
-        } else {
-            remove_if_present(&path)?;
+        }
+        working_file::install(&path, &held, desired.as_deref(), before)?;
+        if desired.is_none() {
             prune_empty_parents(&git.dir, &path);
         }
     }
@@ -337,26 +352,14 @@ fn finish(
     } else {
         false
     };
-    if !recorded {
-        apply_files(git, pending, intent, history)?;
-    }
+    apply_files(git, pending, intent, history, recorded)?;
     if replay {
-        let mut tracked = intent.tracked.clone();
-        if let Some(tip) = parent.as_deref().filter(|_| changed && !intent.full_index) {
-            let mut model: BTreeSet<_> = git
-                .project_entries(tip)?
-                .into_iter()
-                .map(|(_, p)| p)
-                .collect();
-            if !recorded {
-                for p in &intent.removes {
-                    model.remove(p);
-                }
-                model.extend(intent.writes.iter().filter(|p| !is_local(p)).cloned());
-            }
-            tracked = model.into_iter().collect();
-        }
-        super::recovery::verify_write_set(&git.dir, &tracked)?;
+        let required = if intent.full_index {
+            &intent.tracked
+        } else {
+            &intent.writes
+        };
+        super::recovery::verify_write_set(&git.dir, required)?;
     }
     let offline = git.dir.join(OFFLINE);
     let head = if history {
@@ -375,6 +378,8 @@ fn finish(
         atomic_write(&offline, &bytes).map_err(|e| e.to_string())?;
         None
     };
+    // A writer may have kept an old inode open until the Git commit finished.
+    apply_files(git, pending, intent, history, true)?;
     // Rename first: an interrupted cleanup is never mistaken for a write to replay.
     let retired = staging_dir(&git.dir.join("local"))?;
     fs::rename(pending, &retired).map_err(|e| e.to_string())?;
