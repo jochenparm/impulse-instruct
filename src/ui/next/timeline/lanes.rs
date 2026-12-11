@@ -1,0 +1,274 @@
+//! Track lanes, placed clips and their drag handles.
+use super::*;
+
+pub(super) struct LaneFrame<'a> {
+    pub view: &'a View,
+    pub handle: &'a Handle,
+    pub bar: u32,
+    pub grid: u32,
+    pub agent_preview: bool,
+}
+
+impl LaneFrame<'_> {
+    pub fn preview_color(&self, track: &Track) -> egui::Color32 {
+        if self.agent_preview {
+            AGENT
+        } else {
+            TRACKS[usize::from(track.color)].1
+        }
+    }
+}
+
+impl Timeline {
+    pub(super) fn lane(
+        &mut self,
+        ui: &mut Ui,
+        axis: Axis,
+        track: &Track,
+        frame: &LaneFrame<'_>,
+        selection: &mut Selection,
+    ) -> bool {
+        let mut open_detail = false;
+        let lane = axis.rect;
+        let LaneFrame {
+            view,
+            handle,
+            bar,
+            grid,
+            ..
+        } = *frame;
+        let painter = ui.painter_at(lane);
+        for (_, x) in grid_lines(axis, bar) {
+            painter.vline(x, lane.y_range(), Stroke::new(HAIRLINE, LINE));
+        }
+        let lane_response = ui.interact(
+            lane,
+            ui.scope_id().with(("timeline.lane", track.id)),
+            Sense::click(),
+        );
+        named(
+            &lane_response,
+            &format!("timeline.track.{}.lane", track.id.0),
+            &format!("{} placements", track.name),
+        );
+        if lane_response.clicked()
+            && let Some(pos) = lane_response.interact_pointer_pos()
+        {
+            self.cursor = (axis.at(pos.x) as u32) / bar * bar;
+            self.selected = None;
+            *selection = Selection::Track(track.id);
+            open_detail = true;
+        }
+        if let Some(payload) = lane_response.dnd_release_payload::<DragPayload>()
+            && let DragPayload::Clip(id) = *payload
+            && let Some(clip) = track.clips.iter().find(|c| c.id == id)
+            && let Some(pos) = ui.ctx().pointer_latest_pos()
+        {
+            let start = geometry::snap(axis.at(pos.x), grid);
+            self.command(
+                handle,
+                "Place clip",
+                vec![Command::PlaceClip {
+                    clip: id,
+                    start,
+                    len: clip.len,
+                }],
+            );
+            *selection = Selection::Clip(track.id, id);
+            open_detail = true;
+        }
+        let future = view
+            .upcoming
+            .as_ref()
+            .and_then(|u| u.project.track(track.id));
+        for &p in &track.timeline {
+            let Some(rect) = interval(axis, lane, f64::from(p.start), f64::from(p.end())) else {
+                continue;
+            };
+            let Some(clip) = track.clips.iter().find(|c| c.id == p.clip) else {
+                continue;
+            };
+            let rect = rect.shrink2(egui::Vec2::Y * SPACE_XS);
+            let id = format!("timeline.placement.{}.{}", track.id.0, p.start);
+            let body = ui.interact(rect, ui.scope_id().with(&id), Sense::click_and_drag());
+            named(&body, &id, &clip.name);
+            let mut handle_rect = rect;
+            handle_rect.min.x = rect.right() - SPACE_MD.min(rect.width() / 3.0);
+            let resize = ui
+                .interact(handle_rect, body.id.with("resize"), Sense::drag())
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            named(&resize, &format!("{id}.resize"), "Resize placement");
+            if body.clicked() || body.drag_started() || resize.drag_started() {
+                self.select(track.id, p, selection);
+                open_detail = true;
+            }
+            if body.drag_started() || resize.drag_started() {
+                self.drag = ui.input(|i| i.pointer.press_origin()).map(|pos| Drag {
+                    track: track.id,
+                    original: p,
+                    edit: if resize.drag_started() {
+                        Edit::Resize
+                    } else {
+                        Edit::Move
+                    },
+                    origin: pos.x,
+                });
+            }
+            let candidate = self
+                .drag
+                .filter(|d| d.track == track.id && d.original == p)
+                .and_then(|d| {
+                    let pointer = ui.ctx().pointer_latest_pos()?;
+                    lane.intersect(ui.clip_rect())
+                        .contains(pointer)
+                        .then(|| d.edit.apply(p, axis.delta(pointer.x - d.origin), grid))
+                });
+            let showing = candidate.unwrap_or(p);
+            if let Some(drawn) = interval(
+                axis,
+                lane,
+                f64::from(showing.start),
+                f64::from(showing.end()),
+            ) {
+                let r = drawn.shrink2(egui::Vec2::Y * SPACE_XS);
+                clip_block(
+                    &painter,
+                    axis,
+                    r,
+                    showing,
+                    clip,
+                    TRACKS[usize::from(track.color)].1,
+                );
+                if self.selected == Some((track.id, p)) || body.has_focus() || resize.has_focus() {
+                    painter.rect_stroke(
+                        r,
+                        RADIUS_SMALL,
+                        Stroke::new(STROKE_WIDTH, TEXT),
+                        StrokeKind::Inside,
+                    );
+                }
+                if view.upcoming.is_some() && future.is_none_or(|t| !t.timeline.contains(&p)) {
+                    painter.rect_stroke(
+                        r,
+                        RADIUS_SMALL,
+                        Stroke::new(STROKE_WIDTH, frame.preview_color(track)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            if body.drag_stopped() || resize.drag_stopped() {
+                self.drag = None;
+                if let Some(moved) = candidate.filter(|m| *m != p) {
+                    if view
+                        .session
+                        .project
+                        .track(track.id)
+                        .is_some_and(|t| t.timeline.contains(&p))
+                    {
+                        self.edit(handle, track.id, p, moved);
+                    } else {
+                        self.message = "This placement changed during the drag.".into();
+                    }
+                }
+            }
+        }
+        if let Some(t) = future {
+            preview(ui, axis, t, Some(track), frame.preview_color(t));
+        }
+        open_detail
+    }
+}
+
+pub(super) fn preview(
+    ui: &Ui,
+    axis: Axis,
+    future: &Track,
+    audible: Option<&Track>,
+    color: egui::Color32,
+) {
+    let painter = ui.painter_at(axis.rect);
+    for &p in &future.timeline {
+        let Some(clip) = future.clips.iter().find(|c| c.id == p.clip) else {
+            continue;
+        };
+        if audible.is_some_and(|t| t.timeline.contains(&p) && t.clips.iter().any(|c| c == clip)) {
+            continue;
+        }
+        if let Some(visible) = interval(axis, axis.rect, f64::from(p.start), f64::from(p.end())) {
+            let r = visible.shrink2(egui::Vec2::Y * SPACE_XS);
+            clip_block(
+                &painter,
+                axis,
+                r,
+                p,
+                clip,
+                TRACKS[usize::from(future.color)].1,
+            );
+            painter.rect_stroke(
+                r,
+                RADIUS_SMALL,
+                Stroke::new(STROKE_WIDTH, color),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn clip_block(
+    painter: &Painter,
+    axis: Axis,
+    r: Rect,
+    placement: Placement,
+    clip: &Clip,
+    color: egui::Color32,
+) {
+    let paint = painter.with_clip_rect(painter.clip_rect().intersect(r));
+    paint.rect_filled(r, RADIUS_SMALL, RAISED.lerp_to_gamma(color, 0.32));
+    let stripe = Rect::from_min_max(r.min, pos2(r.left() + SPACE_XS, r.bottom()));
+    paint.rect_filled(stripe, RADIUS_MARKER, color);
+    let mut name_rect = r.shrink2(egui::Vec2::X * SPACE_XS);
+    name_rect.max.y = name_rect.center().y;
+    label(&paint, name_rect, &clip.name, TEXT);
+    if clip.notes.is_empty() || clip.len == 0 {
+        return;
+    }
+    let inset = r.shrink2(vec2(SPACE_XS, SPACE_XS));
+    if !inset.is_positive() {
+        return;
+    }
+    let notes = paint.with_clip_rect(paint.clip_rect().intersect(inset));
+    let first = f64::from(placement.start);
+    let loop_ticks = f64::from(clip.len);
+    if axis.x(first + loop_ticks) - axis.x(first) < STROKE_WIDTH {
+        // At this zoom individual repeats fall inside a single pixel.
+        notes.hline(
+            inset.x_range(),
+            inset.bottom() - SPACE_XS,
+            Stroke::new(STROKE_WIDTH, color),
+        );
+        return;
+    }
+    let lowest = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
+    let highest = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(lowest);
+    let first_loop = ((axis.at(r.left()) - first) / loop_ticks).floor().max(0.0);
+    let mut origin = first + first_loop * loop_ticks;
+    let end = axis.at(r.right()).min(f64::from(placement.end()));
+    while origin < end {
+        for note in clip.notes.iter() {
+            let from = origin + f64::from(note.start);
+            if from >= end {
+                break;
+            }
+            let y = egui::lerp(
+                inset.bottom()..=inset.center().y,
+                f32::from(note.pitch - lowest) / f32::from((highest - lowest).max(1)),
+            );
+            notes.hline(
+                axis.x(from)..=axis.x(from + f64::from(note.len)),
+                y,
+                Stroke::new(STROKE_WIDTH, color),
+            );
+        }
+        origin += loop_ticks;
+    }
+}

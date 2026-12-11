@@ -4,6 +4,7 @@ use std::sync::Arc;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 
+use super::probe::identify;
 use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::{Handle, View};
 
@@ -30,23 +31,36 @@ impl Files {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        ui.collapsing("MIDI file", |ui| {
+        let panel = ui.collapsing("MIDI file", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.path).hint_text("Path to a .mid file"));
-                ui.checkbox(&mut self.replace, "Replace existing file");
+                let path = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.path).hint_text("Path to a .mid file"),
+                    )
+                    .accessible_name("Path to a MIDI file");
+                identify(&path, "midi-file.path");
+                identify(
+                    &ui.checkbox(&mut self.replace, "Replace existing file"),
+                    "midi-file.replace",
+                );
                 ui.add_enabled_ui(self.result.is_none() && !self.path.is_empty(), |ui| {
-                    if ui.button("Import").clicked() {
-                        self.start(handle.clone(), view.clone(), true);
-                    }
-                    if ui.button("Export").clicked() {
-                        self.start(handle.clone(), view.clone(), false);
+                    for (label, id, import) in [
+                        ("Import", "midi-file.import", true),
+                        ("Export", "midi-file.export", false),
+                    ] {
+                        let action = ui.button(label);
+                        identify(&action, id);
+                        if action.clicked() {
+                            self.start(handle.clone(), view.clone(), import);
+                        }
                     }
                 });
             });
             if !self.message.is_empty() {
-                ui.label(&self.message);
+                identify(&ui.label(&self.message), "midi-file.status");
             }
         });
+        identify(&panel.header_response, "midi-file");
     }
 
     fn start(&mut self, handle: Handle, view: Arc<View>, import: bool) {
