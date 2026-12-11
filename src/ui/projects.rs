@@ -240,7 +240,13 @@ impl Projects {
         }
     }
 
-    pub(super) fn menu(&mut self, ui: &mut Ui, projects: &Handle) -> Activity {
+    /// The Project menu behind `button`; its entries and shortcuts are the same in both windows.
+    pub(super) fn menu(
+        &mut self,
+        ui: &mut Ui,
+        projects: &Handle,
+        button: egui::Button<'_>,
+    ) -> Activity {
         let ctx = ui.ctx();
         self.poll(ctx, projects);
         let status = projects.status();
@@ -285,7 +291,7 @@ impl Projects {
             });
         }
         ui.add_enabled_ui(ready, |ui| {
-            let menu = ui.menu_button("Project", |ui| {
+            let (menu, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
                 for (id, label, key, action) in entries {
                     let mut button = egui::Button::new(label);
                     if let Some(key) = key {
@@ -299,7 +305,7 @@ impl Projects {
                     }
                 }
             });
-            probe::identify(&menu.response, "project.menu");
+            probe::identify(&menu, "project.menu");
         });
         if let Some(action) = selected {
             self.run(ui.ctx(), projects, action, false);
