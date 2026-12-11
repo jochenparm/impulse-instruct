@@ -1,16 +1,19 @@
 //! The Producer's panel: the conversation, a line to ask on, and what the
 //! session has spent so far.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crossbeam_channel::Receiver;
 use egui::{Key, RichText, ScrollArea, TextEdit, Ui};
 
-use crate::agent::{self, Who};
+use crate::agent::{self, Who, jam};
 use crate::audio::capture::{self, Capture};
-use crate::command::Command;
+use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor;
 use crate::config;
 use crate::llm::backend::session_spent_usd;
+use crate::model::TrackId;
 use crate::ui::{theme, widgets};
 
 /// How often the panel looks for the Producer's answer while it works.
@@ -27,6 +30,18 @@ pub struct ProducerPanel {
     take: Option<Capture>,
     held: bool,
     talk_error: String,
+    hire: Hire,
+}
+
+/// The window's hiring form. It needs no model: the band lives in the project.
+#[derive(Default)]
+struct Hire {
+    name: String,
+    style: String,
+    tracks: BTreeSet<TrackId>,
+    /// The hire or dismissal on its way to the conductor.
+    sent: Option<Receiver<Result<conductor::Done, Refusal>>>,
+    error: String,
 }
 
 impl ProducerPanel {
@@ -38,6 +53,7 @@ impl ProducerPanel {
             take: None,
             held: false,
             talk_error: String::new(),
+            hire: Hire::default(),
         }
     }
 
@@ -47,6 +63,7 @@ impl ProducerPanel {
         // Dropping a held take closes the microphone. A fresh press starts the next take.
         self.take = None;
         self.talk_error.clear();
+        self.hire = Hire::default();
     }
 }
 
@@ -111,7 +128,7 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handl
             field.request_focus();
         }
     });
-    band(ui, panel);
+    band(ui, panel, conductor);
     voice(ui, panel);
     brief(ui, panel, conductor);
     ui.add_space(8.0);
@@ -193,11 +210,10 @@ fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
     }
 }
 
-/// The band line, the jam switch and its heat.
-fn band(ui: &mut Ui, panel: &mut ProducerPanel) {
-    let (jam, heat, players, section) = panel
-        .agent
-        .status(|s| (s.jam, s.heat, s.players.join(", "), s.section.clone()));
+/// The band line, the jam switch and its heat, and hiring and dismissing
+/// players by hand.
+fn band(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
+    let (jam, heat, section) = panel.agent.status(|s| (s.jam, s.heat, s.section.clone()));
     ui.horizontal(|ui| {
         let mut on = jam;
         if widgets::button_emboss(ui, "JAM", &mut on) {
@@ -211,13 +227,113 @@ fn band(ui: &mut Ui, panel: &mut ProducerPanel) {
             panel.agent.set_heat(percent / 100.0);
         }
     });
-    let band = if players.is_empty() {
-        "No players: ask the Producer to hire some.".to_string()
-    } else {
-        format!("Band: {players}")
-    };
-    ui.label(RichText::new(band).small().color(theme::ASH));
+    let view = conductor.view();
+    let project = &view.session.project;
+    let players = jam::band(project);
+    let hire = &mut panel.hire;
+    if let Some(sent) = &hire.sent
+        && let Ok(outcome) = sent.try_recv()
+    {
+        match outcome {
+            Ok(_) => {
+                hire.name.clear();
+                hire.style.clear();
+                hire.tracks.clear();
+                hire.error.clear();
+            }
+            Err(why) => hire.error = why.to_string(),
+        }
+        hire.sent = None;
+    }
+    if players.is_empty() {
+        ui.label(
+            RichText::new("No players: hire one here or ask the Producer.")
+                .small()
+                .color(theme::ASH),
+        );
+    }
+    for player in &players {
+        ui.horizontal(|ui| {
+            let tracks: Vec<&str> = project
+                .tracks
+                .iter()
+                .filter(|t| t.owner.as_deref() == Some(player.as_str()))
+                .map(|t| t.name.as_str())
+                .collect();
+            if ui
+                .small_button("Dismiss")
+                .on_hover_text("The player gives its tracks back and its style is forgotten.")
+                .clicked()
+                && let Some(mut tx) = jam::release(project, player)
+            {
+                tx.author = Author::User;
+                tx.label = format!("Dismiss {player}");
+                hire.sent = Some(conductor.submit(tx));
+            }
+            ui.label(
+                RichText::new(format!("{player}: {}", tracks.join(", ")))
+                    .small()
+                    .color(theme::FOG),
+            );
+        });
+    }
     if jam {
         ui.label(RichText::new(section).small().color(theme::ASH));
+    }
+    egui::CollapsingHeader::new("Hire a player")
+        .id_salt("hire-player")
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(&mut hire.name)
+                    .hint_text("Name")
+                    .desired_width(f32::INFINITY),
+            );
+            for track in &project.tracks {
+                let mut give = hire.tracks.contains(&track.id);
+                let label = match &track.owner {
+                    Some(owner) => format!("{} (now {owner})", track.name),
+                    None => track.name.clone(),
+                };
+                if ui.checkbox(&mut give, label).changed() {
+                    if give {
+                        hire.tracks.insert(track.id);
+                    } else {
+                        hire.tracks.remove(&track.id);
+                    }
+                }
+            }
+            hire.tracks.retain(|id| project.track(*id).is_some());
+            ui.add(
+                TextEdit::singleline(&mut hire.style)
+                    .hint_text("How the player plays (optional)")
+                    .desired_width(f32::INFINITY),
+            );
+            let tracks: Vec<TrackId> = hire.tracks.iter().copied().collect();
+            let style = Some(hire.style.trim().to_string()).filter(|s| !s.is_empty());
+            let checked = jam::hire(project, &hire.name, &tracks, style);
+            let button = ui.add_enabled(
+                checked.is_ok() && hire.sent.is_none(),
+                egui::Button::new("Hire"),
+            );
+            match checked {
+                Ok(cmds) if button.clicked() => {
+                    hire.sent = Some(conductor.submit(Transaction {
+                        author: Author::User,
+                        label: format!("Hire {}", hire.name.trim()),
+                        at: At::Now,
+                        cmds,
+                    }));
+                }
+                Err(why) if !hire.name.trim().is_empty() || !hire.tracks.is_empty() => {
+                    ui.label(RichText::new(why).small().color(theme::ASH));
+                }
+                _ => {}
+            }
+        });
+    if !hire.error.is_empty() {
+        ui.label(RichText::new(&hire.error).small().color(theme::CHALK));
+    }
+    if hire.sent.is_some() {
+        ui.ctx().request_repaint_after(WORKING_POLL);
     }
 }

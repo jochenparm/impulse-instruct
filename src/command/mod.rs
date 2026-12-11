@@ -293,6 +293,22 @@ pub enum Command {
         ticks: i64,
         semitones: i32,
     },
+    /// Change how notes play; the notes keep their ids, and a missing field
+    /// stays as it is.
+    EditNotes {
+        clip: ClipId,
+        ids: Vec<u32>,
+        /// Length in ticks, at least 1.
+        len: Option<u32>,
+        /// MIDI velocity 1..=127.
+        vel: Option<u8>,
+        /// Chance of playing on each pass, 0..=1.
+        prob: Option<f32>,
+        /// Repeats within the note, 1..=8.
+        ratchet: Option<u8>,
+        /// Plays on the a-th of every b passes.
+        cond: Option<Cond>,
+    },
     SetTempo {
         bpm: f64,
     },
@@ -950,6 +966,38 @@ pub fn apply(
                     note.pitch = pitch as u8;
                 }
                 sort_notes(&mut notes);
+                Ok(Clip {
+                    notes: Arc::new(notes),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::EditNotes {
+            clip,
+            ids,
+            len,
+            vel,
+            prob,
+            ratchet,
+            cond,
+        } => {
+            project = edit_clip(project, author, *clip, |c| {
+                let mut notes = c.notes.to_vec();
+                for id in ids {
+                    let Some(note) = notes.iter_mut().find(|n| n.id == *id) else {
+                        return invalid(format!("{} has no note {id}", c.id));
+                    };
+                    let spec = NoteSpec {
+                        start: note.start,
+                        len: len.unwrap_or(note.len),
+                        pitch: note.pitch,
+                        vel: Some(vel.unwrap_or(note.vel)),
+                        prob: Some(prob.unwrap_or(note.prob)),
+                        ratchet: Some(ratchet.unwrap_or(note.ratchet)),
+                        cond: Some(cond.unwrap_or(note.cond)),
+                    };
+                    *note = make_note(&spec, *id, c.len)?;
+                }
                 Ok(Clip {
                     notes: Arc::new(notes),
                     ..c.clone()

@@ -53,6 +53,38 @@ pub fn tracks_of(project: &Project, player: &str) -> Vec<TrackId> {
         .collect()
 }
 
+/// What hiring `player` does: it gets `tracks` and, if given, a style.
+/// The Producer's tool and the window share these rules.
+pub fn hire(
+    project: &Project,
+    player: &str,
+    tracks: &[TrackId],
+    style: Option<String>,
+) -> Result<Vec<Command>, String> {
+    let player = player.trim();
+    if player.is_empty() {
+        return Err("a player needs a name".into());
+    }
+    if player == PRODUCER || band(project).iter().any(|p| p == player) {
+        return Err(format!("the name {player} is taken"));
+    }
+    if tracks.is_empty() {
+        return Err("a player needs at least one track".into());
+    }
+    let mut cmds: Vec<Command> = tracks
+        .iter()
+        .map(|&track| Command::SetOwner {
+            track,
+            owner: Some(player.to_string()),
+        })
+        .collect();
+    cmds.push(Command::SetStyle {
+        player: player.to_string(),
+        style,
+    });
+    Ok(cmds)
+}
+
 /// Whether `player` has put a clip of its own into `scene`.
 pub fn composed(project: &Project, scene: SceneId, player: &str) -> bool {
     project.scene(scene).is_some_and(|scene| {

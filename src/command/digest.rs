@@ -298,6 +298,36 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             ids.len(),
             clip_name(*clip)
         ),
+        Command::EditNotes {
+            clip,
+            ids,
+            len,
+            vel,
+            prob,
+            ratchet,
+            cond,
+        } => {
+            let changes: Vec<String> = [
+                len.map(|v| format!("length {v} ticks")),
+                vel.map(|v| format!("velocity {v}")),
+                prob.map(|v| format!("probability {v:.2}")),
+                ratchet.map(|v| format!("ratchet {v}")),
+                cond.map(|c| format!("condition {}:{}", c.a, c.b)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            format!(
+                "set {} of {} notes in {}",
+                if changes.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    changes.join(", ")
+                },
+                ids.len(),
+                clip_name(*clip)
+            )
+        }
         Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
         Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
         Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),

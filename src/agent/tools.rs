@@ -36,9 +36,10 @@ const USER_ONLY: [&str; 7] = [
 ];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
-const PLAYER_COMMANDS: [&str; 12] = [
+const PLAYER_COMMANDS: [&str; 13] = [
     "add_clip",
     "add_notes",
+    "edit_notes",
     "move_notes",
     "remove_clip",
     "remove_notes",
@@ -911,11 +912,6 @@ fn band(
     match name {
         "hire_player" => {
             let player = text_arg(args, "name")?;
-            // The band as this turn has made it so far.
-            let band = crate::agent::jam::band(&stage.session.project);
-            if player == crate::agent::PRODUCER || band.contains(&player) {
-                return Err(format!("the name {player} is taken"));
-            }
             let tracks: Vec<TrackId> = args
                 .get("tracks")
                 .and_then(Value::as_array)
@@ -927,20 +923,13 @@ fn band(
                         .map(TrackId)
                 })
                 .collect();
-            if tracks.is_empty() {
-                return Err("a player needs at least one track".into());
-            }
-            let mut give: Vec<Command> = tracks
-                .iter()
-                .map(|&track| Command::SetOwner {
-                    track,
-                    owner: Some(player.clone()),
-                })
-                .collect();
-            give.push(Command::SetStyle {
-                player,
-                style: text_arg(args, "style").ok(),
-            });
+            // The band as this turn has made it so far.
+            let give = crate::agent::jam::hire(
+                &stage.session.project,
+                &player,
+                &tracks,
+                text_arg(args, "style").ok(),
+            )?;
             stage_all(stage, world, give)?;
             Ok(json!({ "ok": true }))
         }
