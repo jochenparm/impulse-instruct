@@ -1,5 +1,6 @@
 //! The selected track's instrument and insert chain, in signal order.
 
+mod card;
 mod modulation;
 mod parameters;
 mod track;
@@ -12,22 +13,20 @@ use crate::{
     agent::profile::{Profile, Profiles},
     api::EngineApi,
     conductor::{Handle, View},
-    engine::{
-        params::Parameters,
-        supervisor::{SlotState, StripInfo},
-    },
+    engine::{params::Parameters, supervisor::StripInfo},
     model::{InsertId, ModTarget, StripRef, Track, TrackId},
     ui::{
         next::{
+            Selection,
             devices::{self, Device, Gesture, Place},
             kit,
             state::DragPayload,
-            tokens,
+            style, tokens,
         },
         probe,
     },
 };
-use egui::{Color32, Frame, Response, ScrollArea, Ui};
+use egui::{Align, Color32, Layout, Response, RichText, ScrollArea, Ui};
 
 #[derive(Default)]
 pub(in crate::ui::next) struct Devices {
@@ -125,6 +124,7 @@ impl Devices {
         engine: &EngineApi,
         id: TrackId,
         view: &View,
+        selection: &mut Selection,
     ) {
         let project = &view.session.project;
         let Some(track) = project.track(id) else {
@@ -142,67 +142,129 @@ impl Devices {
             view,
             track,
             slots: &slots,
-            color: tokens::TRACKS[usize::from(track.color)].1,
+            color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         };
         let devices = devices::chain(project, strip, &engine.registry);
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("{} devices", track.name));
-            track::settings(ui, &chain, &mut self.settings);
-            plugin_menu(ui, &chain);
-            if kit::button(ui, "modulator.midi", "Modulate MIDI CC").clicked() {
-                self.actions.modulation = Some(modulation::Edit::cc(track, &view.session.project));
+        ui.horizontal(|ui| {
+            super::tabs(ui, selection, view, track);
+            ui.label(RichText::new(&track.name).strong());
+            let count = match devices.len() {
+                0 => "no devices".to_owned(),
+                1 => "1 device".to_owned(),
+                n => format!("{n} devices"),
+            };
+            super::note(
+                ui,
+                track
+                    .owner
+                    .as_ref()
+                    .map_or(count.clone(), |owner| format!("played by {owner}, {count}")),
+            );
+            if let Some(message) = &self.actions.message {
+                super::note(ui, message);
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::button(ui, "modulator.midi", "Modulate MIDI CC").clicked() {
+                    self.actions.modulation =
+                        Some(modulation::Edit::cc(track, &view.session.project));
+                }
+                track::settings(ui, &chain, &mut self.settings);
+            });
         });
-        if let Some(message) = &self.actions.message {
-            ui.label(message);
-        }
+        let height = ui.available_height();
         ScrollArea::both()
             .id_salt(("device-chain", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (i, d) in devices.iter().enumerate() {
-                        let profile =
-                            self.profiles
-                                .get(&engine.data_dir, &d.plugin, Instant::now());
-                        let name = prefix(d.place);
-                        let frame = Frame::new()
-                            .fill(tokens::RAISED)
-                            .corner_radius(tokens::RADIUS_MEDIUM)
-                            .inner_margin(tokens::SPACE_SM as i8)
-                            .shadow(tokens::CONTROL_SHADOW);
-                        let card = frame
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(tokens::DEVICE_CARD_WIDTH);
-                                    header(ui, &chain, d, &name, i, devices.len());
-                                    if let Some(bank) = controls(handle, d) {
-                                        self.params.show(
-                                            ui,
-                                            &chain,
-                                            d,
-                                            &bank,
-                                            profile,
-                                            &mut self.actions,
-                                        );
-                                    }
+                        if i > 0 {
+                            card::arrow(ui, height);
+                        }
+                        let response = self.card(ui, &chain, d, (i, devices.len()), height);
+                        let at = ui
+                            .input(|input| input.pointer.hover_pos())
+                            .map_or(i, |p| devices::drop_gap(i, p.x, response.rect.center().x));
+                        accept_drop(&response, &chain, at);
+                    }
+                    let end = card::add_tile(ui, &chain, height);
+                    accept_drop(&end, &chain, devices.len());
+                    card::out(ui, &chain, height, |ui| {
+                        self.loose_modulators(ui, &chain, &devices)
+                    });
+                });
+            });
+        modulation::show(ui, &chain, &mut self.actions.modulation);
+    }
+
+    /// One device: its header, knobs and modulators, and its plugin's state at the foot.
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        chain: &Chain<'_>,
+        d: &Device,
+        place: (usize, usize),
+        height: f32,
+    ) -> Response {
+        let profile = self
+            .profiles
+            .get(&chain.engine.data_dir, &d.plugin, Instant::now());
+        let name = prefix(d.place);
+        // As wide as its knobs and modulators, and never narrower than its header needs.
+        let modulators = if d.modulators.is_empty() {
+            0.0
+        } else {
+            card::MODULATOR_WIDTH + tokens::SPACE_SM
+        };
+        let width = (self.params.grid_width(ui, d) + modulators).max(tokens::DEVICE_CARD_WIDTH);
+        let card = style::inner_card()
+            .shadow(tokens::CONTROL_SHADOW)
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.set_height(height - (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    card::header(ui, chain, d, &name, place, &mut self.params);
+                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                        card::status(ui, chain, d, &name);
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(width - modulators);
+                                if let Some(bank) = controls(chain.handle, d) {
+                                    self.params.show(
+                                        ui,
+                                        chain,
+                                        d,
+                                        &bank,
+                                        profile,
+                                        &mut self.actions,
+                                    );
+                                }
+                            });
+                            if d.modulators.is_empty() {
+                                return;
+                            }
+                            ScrollArea::vertical()
+                                .id_salt((&name, "modulators"))
+                                .show(ui, |ui| {
                                     for (param, m) in &d.modulators {
-                                        let bank = controls(handle, d);
-                                        let descriptor = bank.as_ref().and_then(|b| b.get(*param));
-                                        let label = descriptor.map_or_else(
-                                            || format!("Unavailable parameter {param}"),
-                                            |p| p.name.clone(),
-                                        );
-                                        if kit::button(
+                                        let bank = controls(chain.handle, d);
+                                        let label =
+                                            bank.as_ref().and_then(|b| b.get(*param)).map_or_else(
+                                                || format!("parameter {param}"),
+                                                |p| p.name.clone(),
+                                            );
+                                        if card::modulator(
                                             ui,
                                             &format!("{name}.mod.{param}"),
-                                            &format!("{:?} · {label}", m.shape),
+                                            &label,
+                                            m,
+                                            chain.color,
                                         )
                                         .clicked()
                                         {
                                             self.actions.modulation =
                                                 Some(modulation::Edit::parameter(
-                                                    track.id,
+                                                    chain.track.id,
                                                     d,
                                                     *param,
                                                     label,
@@ -210,71 +272,48 @@ impl Devices {
                                                 ));
                                         }
                                     }
-                                })
-                            })
-                            .response;
-                        card.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Group, card.enabled(), &d.name)
+                                });
                         });
-                        identify(&card, &format!("{name}.card"), &d.name);
-                        let at = ui
-                            .input(|input| input.pointer.hover_pos())
-                            .map_or(i, |p| devices::drop_gap(i, p.x, card.rect.center().x));
-                        accept_drop(&card, &chain, at);
-                    }
-                    let end = ui.allocate_response(
-                        egui::vec2(tokens::BUTTON_HEIGHT, tokens::CLIP_HEIGHT),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().text(
-                        end.rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "+",
-                        egui::FontId::proportional(tokens::HEADING),
-                        tokens::TEXT_MUTED,
-                    );
-                    end.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Group,
-                            end.enabled(),
-                            "End of device chain",
-                        )
                     });
-                    identify(&end, "device.chain.end", "End of device chain");
-                    accept_drop(&end, &chain, devices.len());
                 });
-                for m in project.modulators.iter().filter(|m| m.track == id) {
-                    let name = match m.target {
-                        ModTarget::Cc { controller } => format!("MIDI CC {controller}"),
-                        ModTarget::Param { insert, id }
-                            if !devices.iter().any(|d| {
-                                d.place == insert.map_or(Place::Instrument(track.id), Place::Insert)
-                            }) =>
-                        {
-                            format!(
-                                "Unavailable {} parameter {id}",
-                                insert.map_or_else(|| "instrument".to_owned(), |i| i.to_string())
-                            )
-                        }
-                        _ => continue,
-                    };
-                    if kit::button(
-                        ui,
-                        &format!("modulator.{}", modulation::key(m.target)),
-                        &name,
+            })
+            .response;
+        card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, card.enabled(), &d.name));
+        identify(&card, &format!("{name}.card"), &d.name);
+        card
+    }
+
+    /// Modulators on a MIDI controller or on a device that is not on the track.
+    fn loose_modulators(&mut self, ui: &mut Ui, chain: &Chain<'_>, devices: &[Device]) {
+        let track = chain.track;
+        for m in chain.view.session.project.modulators.iter() {
+            if m.track != track.id {
+                continue;
+            }
+            let name = match m.target {
+                ModTarget::Cc { controller } => format!("MIDI CC {controller}"),
+                ModTarget::Param { insert, id }
+                    if !devices.iter().any(|d| {
+                        d.place == insert.map_or(Place::Instrument(track.id), Place::Insert)
+                    }) =>
+                {
+                    format!(
+                        "Unavailable {} parameter {id}",
+                        insert.map_or_else(|| "instrument".to_owned(), |i| i.to_string())
                     )
-                    .clicked()
-                    {
-                        self.actions.modulation = Some(modulation::Edit::saved(
-                            track,
-                            m.target,
-                            name,
-                            m.modulator.clone(),
-                        ));
-                    }
                 }
-            });
-        modulation::show(ui, &chain, &mut self.actions.modulation);
+                _ => continue,
+            };
+            let id = format!("modulator.{}", modulation::key(m.target));
+            if card::modulator(ui, &id, &name, &m.modulator, chain.color).clicked() {
+                self.actions.modulation = Some(modulation::Edit::saved(
+                    track,
+                    m.target,
+                    name,
+                    m.modulator.clone(),
+                ));
+            }
+        }
     }
 }
 
@@ -299,144 +338,6 @@ fn accept_drop(response: &Response, chain: &Chain<'_>, at: usize) {
             devices::drop_plugin(project, &chain.engine.registry, strip, key, at),
         );
     }
-}
-
-fn plugin_menu(ui: &mut Ui, chain: &Chain<'_>) {
-    let popup = ui.menu_button("Add device", |ui| {
-        ScrollArea::vertical()
-            .max_height(ui.ctx().content_rect().height() * 0.6)
-            .show(ui, |ui| {
-                for entry in chain.engine.registry.list().iter() {
-                    let id = format!("device.add.{}", entry.key);
-                    let name = format!(
-                        "{} · {}",
-                        entry.desc.name,
-                        crate::engine::registry::format_name(entry.format)
-                    );
-                    if kit::button(ui, &id, &name).clicked() {
-                        submit(
-                            chain.handle,
-                            devices::drop_on_track(
-                                &chain.view.session.project,
-                                &chain.engine.registry,
-                                chain.track.id,
-                                &entry.key,
-                            ),
-                        );
-                        ui.close();
-                    }
-                }
-            });
-    });
-    identify(&popup.response, "device.add", "Add device");
-}
-
-fn header(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, len: usize) {
-    let status = chain
-        .slots
-        .iter()
-        .find(|s| s.slot == d.place.slot() && s.plugin == d.plugin);
-    ui.horizontal_wrapped(|ui| {
-        let title = ui.add(
-            egui::Label::new(egui::RichText::new(&d.name).strong())
-                .sense(egui::Sense::click_and_drag()),
-        );
-        identify(&title, &format!("{name}.title"), &d.name);
-        if let Place::Insert(insert) = d.place {
-            title.dnd_set_drag_payload(insert);
-            if kit::pill(ui, &format!("{name}.bypass"), "Bypass", d.bypass).clicked() {
-                submit(chain.handle, devices::bypass(&chain.engine.registry, d));
-            }
-        }
-        let menu = ui.menu_button("Options", |ui| {
-            let strip = StripRef::Track {
-                track: chain.track.id,
-            };
-            if let Place::Insert(insert) = d.place {
-                for (suffix, label, at) in [
-                    ("up", "Move earlier", index.saturating_sub(1)),
-                    ("down", "Move later", (index + 2).min(len)),
-                ] {
-                    let gesture = devices::move_insert(
-                        &chain.view.session.project,
-                        &chain.engine.registry,
-                        strip,
-                        insert,
-                        at,
-                    );
-                    let button = ui
-                        .add_enabled_ui(gesture.is_some(), |ui| {
-                            kit::button(ui, &format!("{name}.{suffix}"), label)
-                        })
-                        .inner;
-                    if button.clicked() {
-                        submit(chain.handle, gesture);
-                        ui.close();
-                    }
-                }
-            }
-            if kit::button(ui, &format!("{name}.remove"), "Remove device").clicked() {
-                if let Some(gesture) =
-                    devices::remove(&chain.view.session.project, &chain.engine.registry, d)
-                {
-                    chain.edit_device(d, gesture);
-                }
-                ui.close();
-            }
-        });
-        identify(&menu.response, &format!("{name}.options"), "Device options");
-    });
-    ui.horizontal_wrapped(|ui| {
-        let mut text = match status {
-            Some(info) => format!("{:?} · {} frames", info.state, info.latency),
-            None if !d.installed => "Plugin not installed".into(),
-            None if chain.engine.supervisor.is_none() => "Audio offline".into(),
-            None => "Waiting for plugin".into(),
-        };
-        if let Some(info) = status {
-            if info.late {
-                text.push_str(" · Late");
-            }
-            if let Some(why) = &info.message {
-                text.push_str(" · ");
-                text.push_str(why);
-            }
-        }
-        let status_label = ui.small(&text);
-        identify(&status_label, &format!("{name}.status"), &text);
-        if let (Some(sup), Some(info)) = (&chain.engine.supervisor, status) {
-            if info.state == SlotState::Running && d.has_editor {
-                let open = !info.editor;
-                if kit::button(
-                    ui,
-                    &format!("{name}.editor"),
-                    if open { "Open editor" } else { "Close editor" },
-                )
-                .clicked()
-                {
-                    let sup = sup.clone();
-                    let epoch = chain.view.epoch();
-                    let device = info.clone();
-                    std::thread::spawn(move || {
-                        if let Err(why) = sup.slot_editor_for(device, epoch, open) {
-                            log::warn!("device editor: {why}");
-                        }
-                    });
-                }
-            } else if matches!(info.state, SlotState::Failed | SlotState::Crashed)
-                && kit::button(ui, &format!("{name}.reload"), "Reload").clicked()
-            {
-                let sup = sup.clone();
-                let epoch = chain.view.epoch();
-                let device = info.clone();
-                std::thread::spawn(move || {
-                    if let Err(why) = sup.slot_reload_for(device, epoch) {
-                        log::warn!("device reload: {why}");
-                    }
-                });
-            }
-        }
-    });
 }
 
 #[cfg(test)]

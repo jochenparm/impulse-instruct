@@ -1,0 +1,489 @@
+//! The pieces of the chain around the parameters: a device's header and
+//! status, arrows, the add tile, modulator cards and the track's output.
+
+use super::{Chain, Device, Place, devices, identify, kit, parameters, submit, tokens};
+use crate::{
+    engine::supervisor::{SlotKey, SlotState, StripInfo},
+    model::{Modulator, PPQ, StripRef, modulation::NoteGate, modulation::Shape},
+    ui::next::kit::icon::Icon,
+};
+use egui::{
+    Align, Button, FontId, Frame, Layout, Response, RichText, ScrollArea, Sense, Shape as Paint,
+    Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+pub(super) const MODULATOR_WIDTH: f32 = tokens::DEVICE_CARD_WIDTH / 2.0;
+
+fn mono(text: impl Into<String>) -> RichText {
+    RichText::new(text).font(FontId::new(tokens::CAPTION, kit::font::numeric_medium()))
+}
+
+fn caption(text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .size(tokens::CAPTION)
+        .color(tokens::TEXT_MUTED)
+}
+
+/// A muted label at the left, its value in mono at the right.
+pub(super) fn row(ui: &mut Ui, label: &str, value: &str) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = tokens::CAPTION + tokens::SPACE_XS;
+        ui.horizontal(|ui| {
+            ui.label(caption(label));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(mono(value));
+            });
+        });
+    });
+}
+
+/// A menu behind a round glyph button, shaped like the kit's icon buttons.
+fn menu(ui: &mut Ui, text: RichText, content: impl FnOnce(&mut Ui)) -> Response {
+    let button = Button::new(text)
+        .fill(tokens::CONTROL)
+        .stroke(Stroke::NONE)
+        .corner_radius(tokens::RADIUS_PILL)
+        .min_size(egui::Vec2::splat(tokens::BUTTON_HEIGHT));
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+        egui::containers::menu::MenuButton::from_button(button)
+            .ui(ui, content)
+            .0
+    })
+    .inner
+}
+
+pub(super) fn arrow(ui: &mut Ui, height: f32) {
+    ui.add_sized(
+        vec2(tokens::SPACE_MD, height),
+        egui::Label::new(Icon::Expand.text().color(tokens::TEXT_MUTED)),
+    );
+}
+
+pub(super) fn header(
+    ui: &mut Ui,
+    chain: &Chain<'_>,
+    d: &Device,
+    name: &str,
+    (index, len): (usize, usize),
+    params: &mut parameters::Panel,
+) {
+    let status = status_of(chain, d);
+    ui.horizontal(|ui| {
+        if let Place::Insert(_) = d.place
+            && kit::icon_button(
+                ui,
+                &format!("{name}.bypass"),
+                "Bypass",
+                Icon::Power,
+                d.bypass,
+            )
+            .clicked()
+        {
+            submit(chain.handle, devices::bypass(&chain.engine.registry, d));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            options(ui, chain, d, name, index, len);
+            editor(ui, chain, d, name, status);
+            params.all_button(ui, d);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let ink = if d.bypass {
+                    tokens::TEXT_MUTED
+                } else {
+                    tokens::TEXT
+                };
+                let title = ui
+                    .scope(|ui| {
+                        // Leave the format badge its room when a long name is cut short.
+                        ui.set_max_width(
+                            ui.available_width() - tokens::SPACE_XXXL - tokens::SPACE_SM,
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&d.name).strong().color(ink))
+                                .truncate()
+                                .sense(Sense::click_and_drag()),
+                        )
+                    })
+                    .inner;
+                identify(&title, &format!("{name}.title"), &d.name);
+                if let Place::Insert(insert) = d.place {
+                    title.dnd_set_drag_payload(insert);
+                }
+                let format = d.plugin.split(':').next().unwrap_or_default();
+                kit::format_badge(ui, &format!("{name}.format"), &format.to_uppercase());
+            });
+        });
+    });
+}
+
+fn status_of<'a>(chain: &Chain<'a>, d: &Device) -> Option<&'a StripInfo> {
+    chain
+        .slots
+        .iter()
+        .find(|s| s.slot == d.place.slot() && s.plugin == d.plugin)
+}
+
+fn options(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, len: usize) {
+    let menu = menu(ui, Icon::Collapse.text(), |ui| {
+        let strip = StripRef::Track {
+            track: chain.track.id,
+        };
+        if let Place::Insert(insert) = d.place {
+            for (suffix, label, at) in [
+                ("up", "Move earlier", index.saturating_sub(1)),
+                ("down", "Move later", (index + 2).min(len)),
+            ] {
+                let gesture = devices::move_insert(
+                    &chain.view.session.project,
+                    &chain.engine.registry,
+                    strip,
+                    insert,
+                    at,
+                );
+                let button = ui
+                    .add_enabled_ui(gesture.is_some(), |ui| {
+                        kit::button(ui, &format!("{name}.{suffix}"), label)
+                    })
+                    .inner;
+                if button.clicked() {
+                    submit(chain.handle, gesture);
+                    ui.close();
+                }
+            }
+        }
+        if kit::button(ui, &format!("{name}.remove"), "Remove device").clicked() {
+            if let Some(gesture) =
+                devices::remove(&chain.view.session.project, &chain.engine.registry, d)
+            {
+                chain.edit_device(d, gesture);
+            }
+            ui.close();
+        }
+    });
+    identify(&menu, &format!("{name}.options"), "Device options");
+}
+
+fn editor(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, status: Option<&StripInfo>) {
+    let (Some(sup), Some(info)) = (&chain.engine.supervisor, status) else {
+        return;
+    };
+    let epoch = chain.view.epoch();
+    if info.state == SlotState::Running && d.has_editor {
+        let open = !info.editor;
+        let label = if open { "Open editor" } else { "Close editor" };
+        if kit::icon_button(
+            ui,
+            &format!("{name}.editor"),
+            label,
+            Icon::OpenEditor,
+            info.editor,
+        )
+        .clicked()
+        {
+            let sup = sup.clone();
+            let device = info.clone();
+            std::thread::spawn(move || {
+                if let Err(why) = sup.slot_editor_for(device, epoch, open) {
+                    log::warn!("device editor: {why}");
+                }
+            });
+        }
+    } else if matches!(info.state, SlotState::Failed | SlotState::Crashed)
+        && kit::button(ui, &format!("{name}.reload"), "Reload").clicked()
+    {
+        let sup = sup.clone();
+        let device = info.clone();
+        std::thread::spawn(move || {
+            if let Err(why) = sup.slot_reload_for(device, epoch) {
+                log::warn!("device reload: {why}");
+            }
+        });
+    }
+}
+
+/// The plugin's state at the foot of its card.
+pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) {
+    let status = status_of(chain, d);
+    let mut text = match status {
+        Some(info) => format!("{:?} · {} frames", info.state, info.latency),
+        None if !d.installed => "Plugin not installed".into(),
+        None if chain.engine.supervisor.is_none() => "Audio offline".into(),
+        None => "Waiting for plugin".into(),
+    };
+    let mut color = match status.map(|s| s.state) {
+        Some(SlotState::Running) => tokens::METER_SAFE,
+        Some(SlotState::Failed | SlotState::Crashed) => tokens::METER_CLIP,
+        None if !d.installed => tokens::METER_CLIP,
+        _ => tokens::TEXT_MUTED,
+    };
+    if let Some(info) = status {
+        if info.late {
+            text.push_str(" · Late");
+            color = tokens::METER_HOT;
+        }
+        if let Some(why) = &info.message {
+            text.push_str(" · ");
+            text.push_str(why);
+        }
+    }
+    kit::status_pill(ui, &format!("{name}.status"), &text, color);
+}
+
+/// The recessed end of the chain: drop a plugin here, or pick one.
+pub(super) fn add_tile(ui: &mut Ui, chain: &Chain<'_>, height: f32) -> Response {
+    let (rect, end) = ui.allocate_exact_size(
+        vec2(tokens::SPACE_XXXL + tokens::SPACE_MD, height),
+        Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, tokens::RADIUS_INNER, tokens::GROUND);
+    ui.painter().rect_stroke(
+        rect,
+        tokens::RADIUS_INNER,
+        Stroke::new(tokens::HAIRLINE, tokens::CONTROL_SHADOW.color),
+        StrokeKind::Inside,
+    );
+    let mut slot = ui.new_child(
+        egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(
+            rect.center(),
+            egui::Vec2::splat(tokens::BUTTON_HEIGHT),
+        )),
+    );
+    let popup = menu(&mut slot, RichText::new("+").size(tokens::HEADING), |ui| {
+        ScrollArea::vertical()
+            .max_height(ui.ctx().content_rect().height() * 0.6)
+            .show(ui, |ui| {
+                for entry in chain.engine.registry.list().iter() {
+                    let id = format!("device.add.{}", entry.key);
+                    let name = format!(
+                        "{} · {}",
+                        entry.desc.name,
+                        crate::engine::registry::format_name(entry.format)
+                    );
+                    if kit::button(ui, &id, &name).clicked() {
+                        submit(
+                            chain.handle,
+                            devices::drop_on_track(
+                                &chain.view.session.project,
+                                &chain.engine.registry,
+                                chain.track.id,
+                                &entry.key,
+                            ),
+                        );
+                        ui.close();
+                    }
+                }
+            });
+    });
+    identify(&popup, "device.add", "Add device");
+    end.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Group, end.enabled(), "End of device chain")
+    });
+    identify(&end, "device.chain.end", "End of device chain");
+    end
+}
+
+fn pan_text(pan: f32) -> String {
+    let amount = (pan.abs() * 100.0).round();
+    match () {
+        _ if amount == 0.0 => "C".into(),
+        _ if pan < 0.0 => format!("L{amount}"),
+        _ => format!("R{amount}"),
+    }
+}
+
+fn db_text(gain: f32) -> String {
+    if gain > 0.0 {
+        format!("{:.1} dB", crate::audio::lin_to_db(gain))
+    } else {
+        "off".into()
+    }
+}
+
+/// What leaves the chain: the fader, pan, sends and the delay the plugins add.
+pub(super) fn out(ui: &mut Ui, chain: &Chain<'_>, height: f32, extra: impl FnOnce(&mut Ui)) {
+    let track = chain.track;
+    // A bypassed insert adds no delay to the chain.
+    let latency: u32 = chain
+        .slots
+        .iter()
+        .filter(|s| match s.slot {
+            SlotKey::Instrument { track: t } => t == track.id,
+            SlotKey::Insert { insert } => track.inserts.iter().any(|i| i.id == insert && !i.bypass),
+        })
+        .map(|s| s.latency)
+        .sum();
+    let card = crate::ui::next::style::inner_card()
+        .shadow(tokens::CONTROL_SHADOW)
+        .show(ui, |ui| {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.set_width(MODULATOR_WIDTH);
+                ui.set_min_height(height - (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0);
+                ui.label(RichText::new("Out").strong());
+                row(ui, "Fader", &db_text(track.mix.gain));
+                row(ui, "Pan", &pan_text(track.mix.pan));
+                for send in &track.sends {
+                    let bus = chain
+                        .view
+                        .session
+                        .project
+                        .buses
+                        .iter()
+                        .find(|b| b.id == send.bus)
+                        .map_or_else(|| send.bus.to_string(), |b| b.name.clone());
+                    row(ui, &format!("Send {bus}"), &db_text(send.level));
+                }
+                row(ui, "Latency", &format!("{latency} smp"));
+                extra(ui);
+            });
+        });
+    identify(&card.response, "device.chain.out", "Track output");
+}
+
+/// Two cycles of the shape (one envelope), as unit levels.
+fn curve(m: &Modulator, points: usize) -> Vec<f64> {
+    let unit = Modulator {
+        min: 0.0,
+        max: 1.0,
+        ..m.clone()
+    };
+    let e = &m.envelope;
+    let held = f64::from(e.attack_ticks + e.decay_ticks).max(1.0);
+    let (span, gate) = if m.shape == Shape::Envelope {
+        let gate = NoteGate {
+            triggered_at: 0.0,
+            released_at: Some(held * 2.0),
+        };
+        (held * 2.0 + f64::from(e.release_ticks), Some(gate))
+    } else {
+        (f64::from(m.period_ticks.max(1)) * 2.0, None)
+    };
+    (0..points)
+        .map(|i| unit.value_with_gate(span * i as f64 / (points - 1) as f64, gate))
+        .collect()
+}
+
+/// A note value when the period is one, else beats or ticks.
+fn period_text(ticks: u32) -> String {
+    let whole = PPQ * 4;
+    match ticks {
+        0 => "0 ticks".into(),
+        t if whole.is_multiple_of(t) => format!("1/{}", whole / t),
+        t if (whole * 3 / 2).is_multiple_of(t) => format!("1/{} dotted", whole * 3 / 2 / t),
+        t if t % PPQ == 0 => format!("{} beats", t / PPQ),
+        t => format!("{t} ticks"),
+    }
+}
+
+/// A modulator as a small card: its shape drawn, its rate and range, its target.
+pub(super) fn modulator(
+    ui: &mut Ui,
+    id: &str,
+    target: &str,
+    m: &Modulator,
+    color: egui::Color32,
+) -> Response {
+    let frame = Frame::new()
+        .fill(tokens::PANEL)
+        .corner_radius(tokens::RADIUS_INNER)
+        .inner_margin(tokens::SPACE_SM as i8)
+        .show(ui, |ui| {
+            ui.set_width(MODULATOR_WIDTH - tokens::SPACE_SM * 2.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:?}", m.shape)).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(tokens::CONTROL)
+                            .corner_radius(tokens::RADIUS_PILL)
+                            .inner_margin(egui::Margin::symmetric(tokens::SPACE_SM as i8, tokens::HAIRLINE as i8))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("to {target}")).size(tokens::CAPTION),
+                                    )
+                                    .truncate(),
+                                )
+                            });
+                    });
+                });
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), tokens::SPACE_XXL),
+                    Sense::hover(),
+                );
+                let levels = curve(m, 48);
+                let points = levels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        pos2(
+                            rect.left() + rect.width() * i as f32 / (levels.len() - 1) as f32,
+                            rect.bottom() - rect.height() * *v as f32,
+                        )
+                    })
+                    .collect();
+                ui.painter().add(Paint::line(
+                    points,
+                    Stroke::new(tokens::STROKE_WIDTH, color),
+                ));
+                if m.shape != Shape::Envelope {
+                    row(ui, "Rate", &period_text(m.period_ticks));
+                }
+                row(ui, "Range", &format!("{:.2} to {:.2}", m.min, m.max));
+            });
+        });
+    let name = format!("{:?} · {target}", m.shape);
+    let r = ui.interact(
+        frame.response.rect,
+        ui.make_persistent_id(id),
+        Sense::click(),
+    );
+    if r.hovered() {
+        ui.painter().rect_stroke(
+            r.rect,
+            tokens::RADIUS_INNER,
+            Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &name));
+    identify(&r, id, &name);
+    r.on_hover_text("Edit modulator")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sine_curve_rises_and_falls_twice_and_an_envelope_ends_silent() {
+        let sine = curve(&Modulator::default(), 9);
+        assert_eq!(sine.len(), 9);
+        assert!(sine[0] < 0.01 && sine[2] > 0.99 && sine[4] < 0.01 && sine[6] > 0.99);
+        let envelope = curve(
+            &Modulator {
+                shape: Shape::Envelope,
+                min: 10.0,
+                max: 20.0,
+                ..Modulator::default()
+            },
+            16,
+        );
+        assert_eq!(envelope[0], 0.0);
+        assert!(envelope.iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!(envelope.iter().any(|v| *v > 0.8), "the attack rises towards full");
+        assert!(envelope[15] < 0.01);
+    }
+
+    #[test]
+    fn periods_read_as_note_values() {
+        assert_eq!(period_text(PPQ), "1/4");
+        assert_eq!(period_text(PPQ / 2 * 3 / 2), "1/8 dotted");
+        assert_eq!(period_text(PPQ * 4), "1/1");
+        assert_eq!(period_text(PPQ * 8), "8 beats");
+        assert_eq!(period_text(100), "100 ticks");
+        assert_eq!(pan_text(0.0), "C");
+        assert_eq!(pan_text(-0.12), "L12");
+        assert_eq!(pan_text(0.5), "R50");
+    }
+}
