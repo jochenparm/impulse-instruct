@@ -195,8 +195,18 @@ fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
 
 impl Talk {
     pub(super) fn button(&mut self, ui: &mut Ui, agent: &agent::Handle) -> Option<f32> {
+        self.press(ui, agent, egui::Button::new("Hold to talk (F9)"))
+    }
+
+    /// The same gesture behind another face.
+    pub(super) fn press(
+        &mut self,
+        ui: &mut Ui,
+        agent: &agent::Handle,
+        button: egui::Button<'_>,
+    ) -> Option<f32> {
         let mut level = None;
-        let talk = ui.button("Hold to talk (F9)");
+        let talk = ui.add(button);
         super::probe::identify(&talk, "ask.talk");
         let held = ui.is_enabled()
             && (talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9)));

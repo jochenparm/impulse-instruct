@@ -17,6 +17,7 @@ mod studio;
 mod style;
 mod timeline;
 pub mod tokens;
+mod top;
 mod transport;
 
 use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};
@@ -203,57 +204,13 @@ impl eframe::App for Shell {
             self.workspace.gallery.show(root);
         } else {
             self.shortcuts(root.ctx(), playing);
-            Panel::top("next.header").show(root, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let project_activity = projects.as_ref().map(|p| self.projects.menu(ui, p));
-                    self.transport.show(ui, &self.workspace.handle, &view);
-                    let action = ui
-                        .add_enabled_ui(!self.projects.has_dialog(), |ui| {
-                            self.ask.show(ui, &self.workspace)
-                        })
-                        .inner;
-                    match action {
-                        Some(ask::Action::Show(next)) => self.window.view = next,
-                        Some(ask::Action::Undo) => drop(self.workspace.handle.undo()),
-                        Some(ask::Action::Redo) => drop(self.workspace.handle.redo()),
-                        Some(ask::Action::Save) => self.projects.save(),
-                        None => {}
-                    }
-                    let audio = self.workspace.engine.audio.info().map_or_else(
-                        || "Audio off".into(),
-                        |a| {
-                            let frames = a.frames.map_or_else(|| "auto".into(), |n| n.to_string());
-                            format!("{} Hz · {} frames", a.sample_rate, frames)
-                        },
-                    );
-                    if kit::button(ui, "engine.status", &audio)
-                        .on_hover_text(format!(
-                            "Audio setup · {}",
-                            self.api.as_deref().unwrap_or("API off")
-                        ))
-                        .clicked()
-                    {
-                        self.workspace.studio.open_audio();
-                        self.window.view = View::Studio;
-                    }
-                    if let Some(activity) = project_activity {
-                        activity.show(ui);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    for (id, name, open) in [
-                        ("layout.panel.browser", "Browser", &mut self.window.browser),
-                        ("layout.panel.detail", "Detail", &mut self.window.detail),
-                        ("layout.panel.band", "Band", &mut self.window.band),
-                    ] {
-                        if kit::pill(ui, id, name, *open).clicked() {
-                            *open = !*open;
-                        }
-                    }
-                    // After the panel toggles, so that a new step never moves them.
-                    history::show(ui, &self.workspace.handle, &view);
-                });
-            });
+            Panel::top("next.header")
+                .exact_size(tokens::TOP_HEIGHT)
+                .frame(style::panel().inner_margin(egui::Margin::symmetric(
+                    tokens::SPACE_LG as i8,
+                    tokens::SPACE_XS as i8,
+                )))
+                .show(root, |ui| self.header(ui, &view, projects.as_ref()));
             layout::show(
                 root,
                 &mut self.window,

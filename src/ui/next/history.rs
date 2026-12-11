@@ -2,7 +2,7 @@
 //! one outlined; every retained step from the history button.
 use std::ops::Range;
 
-use egui::{Atom, RichText, Stroke, Ui, Vec2};
+use egui::{Atom, RichText, Stroke, Ui, Vec2, vec2};
 
 use super::{kit, kit::icon::Icon, tokens as t};
 use crate::{command::Author, conductor, history::Step, ui::probe};
@@ -23,7 +23,7 @@ pub(super) fn parts(step: &Step) -> (String, &str) {
     (author, what)
 }
 
-fn shorten(text: &str, max: usize) -> String {
+pub(super) fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {
@@ -65,24 +65,31 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response
     } else {
         t::TEXT_MUTED
     };
-    let dot = if agent { t::AGENT } else { t::TEXT_MUTED };
-    let marker = Atom::paint(Vec2::splat(t::SPACE_SM), move |ui, atom| {
+    let dot = if agent { t::AGENT } else { t::TEXT };
+    let marker = Atom::paint(Vec2::splat(t::HISTORY_DOT_SIZE), move |ui, atom| {
         ui.painter()
-            .circle_filled(atom.rect.center(), t::SPACE_XS, dot);
+            .circle_filled(atom.rect.center(), t::HISTORY_DOT_SIZE * 0.5, dot);
     });
+    let undone = index >= cursor;
     let button = egui::Button::new((
         marker,
-        RichText::new(format!("{author}:")).color(if agent { t::AGENT_TEXT } else { ink }),
-        RichText::new(shorten(what, CHIP_CHARS)).color(ink),
+        RichText::new(format!("{author}:"))
+            .size(t::CAPTION)
+            .color(if agent { t::AGENT_TEXT } else { t::TEXT_MUTED }),
+        RichText::new(shorten(what, CHIP_CHARS))
+            .size(t::CAPTION)
+            .color(ink),
     ))
-    .fill(t::RAISED)
+    .fill(if undone { t::CLEAR } else { t::RAISED })
     .stroke(if current {
-        Stroke::new(t::STROKE_WIDTH, t::TEXT)
+        Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED)
+    } else if undone {
+        Stroke::new(t::HAIRLINE, t::LINE_STRONG)
     } else {
-        Stroke::new(t::HAIRLINE, t::LINE)
+        Stroke::NONE
     })
     .corner_radius(t::RADIUS_PILL)
-    .selected(current);
+    .min_size(Vec2::splat(t::HISTORY_CHIP_HEIGHT));
     let response = ui.add(button);
     let name = format!("{author}: {what}");
     let value = describe(step, index, cursor);
@@ -139,6 +146,9 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         probe::identify(&older.response, "history.older");
         older.response.on_hover_text("Every step");
     }
+    let spacing = ui.spacing_mut();
+    spacing.interact_size.y = t::HISTORY_CHIP_HEIGHT;
+    spacing.button_padding = vec2(t::SPACE_MD, t::HAIRLINE);
     for index in shown {
         let step = &steps[index];
         // The widget follows its step, so a press held across a new step stays on this chip.

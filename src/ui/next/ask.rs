@@ -3,7 +3,9 @@
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::text::{CCursor, CCursorRange};
 use egui::widgets::text_edit::TextEditState;
-use egui::{Key, Modifiers, Popup, Rect, Ui};
+use egui::{
+    Align, Frame, Key, Layout, Margin, Modifiers, Popup, Rect, RichText, Stroke, Ui, Vec2, vec2,
+};
 use serde_json::{Map, Value};
 
 use crate::agent::{Answer, Who};
@@ -12,7 +14,7 @@ use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::Done;
 use crate::ui::{probe, producer::Talk};
 
-use super::{Selection, Workspace, state::View, tokens};
+use super::{Selection, Workspace, kit, kit::icon::Icon, state::View, tokens as t};
 
 /// Rows the popup lists before its last one, "Ask the Producer".
 const SUGGESTIONS: usize = 8;
@@ -217,6 +219,9 @@ pub(super) struct Line {
 }
 
 impl Line {
+    /// The line as a recessed pill: speech mark, the field, what happened to
+    /// the last entry, a stop while a request runs, the Ctrl K cap and the
+    /// hold-to-talk pill.
     pub(super) fn show(&mut self, ui: &mut Ui, space: &Workspace) -> Option<Action> {
         let id = egui::Id::unique("ask.input");
         if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
@@ -228,15 +233,68 @@ impl Line {
                 self.error = why.to_string();
             }
         }
+        self.answered();
         let focused = ui.memory(|m| m.has_focus(id));
         let submit = ui.is_enabled() && focused && ui.input(|i| i.key_pressed(Key::Enter));
         let always_ask = ui.input(|i| i.modifiers.shift);
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut self.text)
-                .id(id)
-                .hint_text("Ask the band or type a command  ·  Ctrl+K")
-                .desired_width(tokens::ASK_WIDTH.min(ui.available_width())),
+        let mut action = None;
+        let well = Frame::new()
+            .fill(t::GROUND)
+            .corner_radius(t::RADIUS_PILL)
+            .inner_margin(Margin {
+                left: t::SPACE_MD as i8,
+                right: t::SPACE_XS as i8,
+                top: t::SPACE_XS as i8,
+                bottom: t::SPACE_XS as i8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mic = egui::Button::new((Icon::Mic.text(), "hold F9"))
+                        .fill(t::CONTROL)
+                        .corner_radius(t::RADIUS_PILL)
+                        .min_size(Vec2::splat(t::BUTTON_HEIGHT));
+                    let level = self.talk.press(ui, &space.agent, mic);
+                    kit::keycap(ui, "Ctrl K");
+                    if self.asked.is_some()
+                        && kit::icon_button(
+                            ui,
+                            "ask.cancel",
+                            "Stop the request",
+                            Icon::Cancel,
+                            false,
+                        )
+                        .clicked()
+                    {
+                        space.agent.cancel();
+                    }
+                    self.status(ui, level);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(Icon::Chat.text().color(t::TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.text)
+                                .id(id)
+                                .frame(Frame::NONE)
+                                .hint_text("Ask the band or type a command")
+                                .align(egui::Align2::LEFT_CENTER)
+                                .min_size(Vec2::splat(t::BUTTON_HEIGHT))
+                                .desired_width(ui.available_width()),
+                        )
+                    })
+                    .inner
+                })
+                .inner
+            });
+        let r = well.response.rect;
+        let inset = r.height() * 0.5;
+        ui.painter().line_segment(
+            [
+                r.left_top() + vec2(inset, t::HAIRLINE),
+                r.right_top() + vec2(-inset, t::HAIRLINE),
+            ],
+            Stroke::new(t::HAIRLINE, t::WELL_EDGE),
         );
+        let field = well.inner;
         probe::identify(&field, "ask.input");
         if field.changed() {
             self.error.clear();
@@ -244,7 +302,6 @@ impl Line {
         if focused && ui.input(|i| i.key_pressed(Key::Escape)) {
             field.surrender_focus();
         }
-        let mut action = None;
         if submit && !self.text.trim().is_empty() {
             let ask = if always_ask {
                 Ok(Ask::Producer(self.text.trim().to_string()))
@@ -293,38 +350,44 @@ impl Line {
             }
             None => {}
         }
-        let level = self.talk.button(ui, &space.agent);
-        if level.is_some() {
-            ui.label("Listening");
-        } else if !self.talk.error().is_empty() {
-            ui.label(self.talk.error());
-        }
-        if !self.error.is_empty() {
-            let why = ui.colored_label(tokens::METER_CLIP, &self.error);
-            probe::identify(&why, "ask.error");
-        } else {
-            if let Some(asked) = &self.asked {
-                match asked.try_recv() {
-                    Ok(answer) => self.answer = Some(outcome(&answer)),
-                    Err(TryRecvError::Disconnected) => {
-                        self.answer = Some("The request was not answered".into());
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-                if self.answer.is_some() {
-                    self.asked = None;
-                }
-            }
-            let line = match (&self.asked, &self.answer) {
-                (Some(_), _) => Some("The Producer is working"),
-                (None, answer) => answer.as_deref(),
-            };
-            if let Some(line) = line {
-                let shown = ui.colored_label(tokens::AGENT_TEXT, line);
-                probe::identify(&shown, "ask.status");
-            }
-        }
         action
+    }
+
+    /// Keep how the last request's turn ended once it has.
+    fn answered(&mut self) {
+        let Some(asked) = &self.asked else { return };
+        match asked.try_recv() {
+            Ok(answer) => self.answer = Some(outcome(&answer)),
+            Err(TryRecvError::Disconnected) => {
+                self.answer = Some("The request was not answered".into());
+            }
+            Err(TryRecvError::Empty) => return,
+        }
+        self.asked = None;
+    }
+
+    /// One short line inside the pill: listening, a refusal, the request's state.
+    fn status(&self, ui: &mut Ui, level: Option<f32>) {
+        let (id, text, color) = if level.is_some() {
+            ("ask.listening", "Listening", t::TEXT)
+        } else if !self.talk.error().is_empty() {
+            ("ask.talk.error", self.talk.error(), t::METER_CLIP)
+        } else if !self.error.is_empty() {
+            ("ask.error", self.error.as_str(), t::METER_CLIP)
+        } else if self.asked.is_some() {
+            ("ask.status", "The Producer is working", t::AGENT_TEXT)
+        } else if let Some(answer) = &self.answer {
+            ("ask.status", answer.as_str(), t::AGENT_TEXT)
+        } else {
+            return;
+        };
+        ui.scope(|ui| {
+            ui.set_max_width(t::ASK_WIDTH / 3.0);
+            let shown = ui
+                .add(egui::Label::new(RichText::new(text).size(t::CAPTION).color(color)).truncate())
+                .on_hover_text(text);
+            probe::identify(&shown, id);
+        });
     }
 
     fn run(&mut self, ask: Result<Ask, String>, space: &Workspace) -> Option<Action> {
