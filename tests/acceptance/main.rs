@@ -19,6 +19,7 @@ mod sound;
 mod tree;
 mod x11;
 
+mod browser;
 mod clock;
 mod midi;
 mod next;

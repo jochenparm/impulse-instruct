@@ -44,6 +44,7 @@ struct Workspace {
     gallery: gallery::Gallery,
     studio: studio::Studio,
     timeline: timeline::Timeline,
+    browser: browser::Browser,
 }
 
 pub struct Shell {
@@ -80,6 +81,7 @@ impl Shell {
                 gallery: gallery::Gallery::default(),
                 studio: studio::Studio::default(),
                 timeline: timeline::Timeline::default(),
+                browser: browser::Browser::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -146,6 +148,7 @@ impl eframe::App for Shell {
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection = Selection::None;
             self.workspace.timeline = timeline::Timeline::default();
+            self.workspace.browser.reset(&self.workspace.engine);
             self.projects.reset_project();
             self.workspace.studio.reset_project();
             self.ask = Default::default();
@@ -213,7 +216,13 @@ impl eframe::App for Shell {
                     }
                 });
             });
-            layout::show(root, &mut self.window, &mut self.workspace, &view);
+            layout::show(
+                root,
+                &mut self.window,
+                &mut self.workspace,
+                &mut self.projects,
+                &view,
+            );
         }
         if let Some(projects) = projects {
             self.projects.guard_close(root.ctx(), &projects);
