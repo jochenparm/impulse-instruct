@@ -467,25 +467,35 @@ fn project_files(dir: &Path, leftovers: &mut Vec<fs::DirEntry>) -> Result<Files,
     Ok(files)
 }
 
-pub(super) fn duplicate_folder(from: &Path, to: &Path) -> Result<(), String> {
+pub(super) fn duplicate_folder(from: &Path, to: &Path, model: &Files) -> Result<(), String> {
     fn copy_tree(from: &Path, to: &Path, rel: &Path) -> io::Result<()> {
         for entry in fs::read_dir(from.join(rel))? {
             let entry = entry?;
             let next = rel.join(entry.file_name());
+            let name = next
+                .to_str()
+                .ok_or_else(|| io::Error::other("Invalid project filename"))?;
+            // The stage already holds the captured model. Only history and unrelated files come from disk.
             if next.starts_with("local")
-                && next != Path::new("local")
-                && next != Path::new("local/performance.json")
+                || next == Path::new(".git/index")
+                || (next.starts_with(".git") && name.ends_with(".lock"))
+                || project_path(name).unwrap_or(true)
             {
                 continue;
             }
             let ty = entry.file_type()?;
             if ty.is_dir() {
-                fs::create_dir(to.join(&next))?;
+                fs::create_dir_all(to.join(&next))?;
                 copy_tree(from, to, &next)?;
+            } else if to.join(&next).is_dir() || matches!(name, "tracks" | "states") {
+                continue;
             } else if ty.is_file() {
                 let target = to.join(&next);
-                fs::copy(entry.path(), &target)?;
-                fs::File::open(target)?.sync_all()?;
+                let mut src = open_regular(&entry.path())?;
+                let mut dst = fs::File::create_new(target)?;
+                io::copy(&mut src, &mut dst)?;
+                dst.set_permissions(src.metadata()?.permissions())?;
+                dst.sync_all()?;
             } else {
                 return Err(io::Error::other(format!(
                     "Cannot duplicate {}",
@@ -495,5 +505,12 @@ pub(super) fn duplicate_folder(from: &Path, to: &Path) -> Result<(), String> {
         }
         sync_dir(&to.join(rel))
     }
+    for (rel, bytes) in model {
+        let path = checked_file(to, rel)?;
+        fs::create_dir_all(path.parent().expect("project file has a parent"))
+            .map_err(|why| why.to_string())?;
+        atomic_write(&path, bytes).map_err(|why| why.to_string())?;
+    }
+    fs::create_dir_all(to.join("local")).map_err(|why| why.to_string())?;
     copy_tree(from, to, Path::new("")).map_err(|why| why.to_string())
 }

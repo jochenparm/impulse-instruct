@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::file::{Content, decode, valid_name};
@@ -28,7 +28,7 @@ pub(super) struct OpenFolder {
 pub(super) struct Directory {
     root: PathBuf,
     home: PathBuf,
-    unavailable: Option<Listed>,
+    unavailable: Mutex<Option<Listed>>,
 }
 
 fn reason(path: &Path, e: impl std::fmt::Display) -> String {
@@ -42,7 +42,7 @@ impl Directory {
         Ok(Self {
             home,
             root,
-            unavailable: None,
+            unavailable: Mutex::default(),
         })
     }
 
@@ -101,8 +101,14 @@ impl Directory {
                 },
             );
         }
-        if let Some(entry) = &self.unavailable {
+        if let Some(entry) = self
+            .unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             seen.entry(entry.name.clone())
+                .and_modify(|row| row.error.clone_from(&entry.error))
                 .or_insert_with(|| entry.clone());
         }
         Ok(seen.into_values().collect())
@@ -128,7 +134,10 @@ impl Directory {
                 Ok(folder) => Ok(folder),
                 Err(why) => {
                     let notice = format!("Could not open “{name}”. {why}");
-                    self.unavailable = Some(Listed {
+                    *self
+                        .unavailable
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Listed {
                         name,
                         modified: 0,
                         error: Some(why),
@@ -293,7 +302,13 @@ impl Directory {
             } else {
                 format!("{initial_name} {number}")
             };
-            if self.unavailable.as_ref().is_some_and(|p| p.name == name) {
+            if self
+                .unavailable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|p| p.name == name)
+            {
                 continue;
             }
             if super::recovery::file_type(&self.root.join(&name))?.is_none()
@@ -336,27 +351,16 @@ impl Directory {
     pub fn duplicate(
         &self,
         name: &str,
-        copy: impl FnOnce(&Path) -> Result<Content, String>,
+        copy: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<OpenFolder, String> {
         self.available(name)?;
         let stage = super::recovery::staging_dir(&self.root)?;
-        let content = match copy(&stage) {
-            Ok(content) => content,
-            Err(why) => {
-                fs::remove_dir_all(&stage)
-                    .map_err(|e| format!("{why}. Could not remove {}: {e}", stage.display()))?;
-                return Err(why);
-            }
-        };
-        let mut next = Self::read_folder(name, stage.clone(), Some(stage.clone()))?;
-        if next.initial != content {
-            if let Err(why) = next.journal.initialize(&content, "Keep in-memory edits") {
-                Self::discard_stage(&next.journal, &stage)?;
-                return Err(why);
-            }
-            next.initial = content;
+        if let Err(why) = copy(&stage) {
+            fs::remove_dir_all(&stage)
+                .map_err(|e| format!("{why}. Could not remove {}: {e}", stage.display()))?;
+            return Err(why);
         }
-        Ok(next)
+        Self::read_folder(name, stage.clone(), Some(stage))
     }
 
     pub fn rename(&self, folder: &mut OpenFolder, name: &str) -> Result<(), String> {
@@ -433,14 +437,21 @@ impl Handle {
                 None
             } else {
                 let name = &self.0.active.read().unwrap_or_else(|e| e.into_inner()).name;
-                let plugins: std::collections::BTreeSet<_> = snapshot
+                let plugins: Vec<_> = snapshot
                     .unavailable
                     .iter()
-                    .map(|(_, plugin)| plugin.as_str())
+                    .map(|(slot, plugin)| match slot {
+                        crate::engine::supervisor::SlotKey::Instrument { track } => {
+                            format!("{plugin} (track {} instrument)", track.0)
+                        }
+                        crate::engine::supervisor::SlotKey::Insert { insert } => {
+                            format!("{plugin} (insert {})", insert.0)
+                        }
+                    })
                     .collect();
                 Some(format!(
                     "Could not read the current sound in “{name}” for {}. The last known sound is kept where available.",
-                    plugins.into_iter().collect::<Vec<_>>().join(", ")
+                    plugins.join(", ")
                 ))
             };
             *self
@@ -594,6 +605,12 @@ impl Handle {
                 return Err(error);
             }
         };
+        self.0
+            .directory
+            .unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|p| p.name == next.name);
         let mut active = next.clone();
         active.stage = None;
         *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = active;

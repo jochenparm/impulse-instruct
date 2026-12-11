@@ -235,7 +235,7 @@ pub enum Request {
         rev: u64,
         stamp: Option<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
-        reply: Sender<Result<crate::projects::file::Content, String>>,
+        reply: Sender<Result<(), String>>,
     },
     /// Attach the background project journal; never waited on by the conductor.
     AttachJournal(Sender<JournalEvent>),
@@ -993,7 +993,7 @@ impl Handle {
         stamp: Option<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         path: std::path::PathBuf,
-    ) -> Receiver<Result<crate::projects::file::Content, String>> {
+    ) -> Receiver<Result<(), String>> {
         let (reply, result) = bounded(1);
         let _ = self.requests.send(Request::DuplicateProject {
             rev,
