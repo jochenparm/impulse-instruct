@@ -36,6 +36,13 @@ fn picker<'a>(
                 let row = ui.selectable_value(selected, Some(name.to_owned()), name);
                 probe::identify(&row, &format!("{id}.choice.{key}"));
             }
+            let viewport = ui.interact(
+                ui.min_rect().intersect(ui.clip_rect()),
+                ui.make_persistent_id("choices-viewport"),
+                egui::Sense::hover(),
+            );
+            viewport.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollView, true, label));
+            probe::identify(&viewport, &format!("{id}.choices"));
         });
     probe::identify(&pick.response, id);
 }

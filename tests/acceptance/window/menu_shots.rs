@@ -192,7 +192,7 @@ fn fixture_profile(app: &App) {
 
 /// The monitor can select an external port only when ALSA is available. Own
 /// it for the duration of the screenshot, even if other MIDI gear is attached.
-fn fixture_port(app: &App) -> Option<(Seq, String)> {
+fn fixture_port(app: &App) -> Option<(Seq, String, String)> {
     let (status, routes) = app.get("/api/midi/routes");
     assert_eq!(status, 200);
     if routes["client"].is_null() {
@@ -218,7 +218,39 @@ fn fixture_port(app: &App) -> Option<(Seq, String)> {
             .then_some(())
     });
     let address = format!("{}.{}", seq.client_id().unwrap(), port_id);
-    Some((seq, address))
+    Some((seq, address, port))
+}
+
+fn select_monitor_port(app: &App, address: &str, name: &str) {
+    click(app, "studio.monitor.port");
+    let id = format!("studio.monitor.port.choice.{address}");
+    let mut previous = None;
+    let row = app.until(
+        "the fixture port is visible in the open picker",
+        10.0,
+        |app| {
+            let tree = app.tree();
+            let viewport = tree.by_id("studio.monitor.port.choices")?;
+            let [_, top, _, bottom] = viewport.bounds?;
+            let row = tree.by_id(&id)?;
+            let bounds = row.bounds?;
+            if bounds[1] >= top && bounds[3] <= bottom {
+                let last = previous.replace((tree.frame, bounds))?;
+                return (last.0 < tree.frame && last.1 == bounds).then(|| row.clone());
+            }
+            previous = None;
+            if bounds[1] < top {
+                app.scroll_up(viewport);
+            } else {
+                app.scroll_down(viewport);
+            }
+            None
+        },
+    );
+    app.click(&row);
+    app.until("the monitor uses the chosen fixture port", 5.0, |app| {
+        (app.tree().by_id("studio.monitor.port")?.value.as_deref() == Some(name)).then_some(())
+    });
 }
 
 fn devices(app: &App, track: u64, parameter: &ParamInfo) {
@@ -231,9 +263,8 @@ fn devices(app: &App, track: u64, parameter: &ParamInfo) {
     ] {
         menu(app, id, &format!("{id}.off"), name);
     }
-    if let Some((_seq, address)) = &port {
-        click(app, "studio.monitor.port");
-        click(app, &format!("studio.monitor.port.choice.{address}"));
+    if let Some((_seq, address, name)) = &port {
+        select_monitor_port(app, address, name);
         menu(
             app,
             "studio.monitor.profile",
