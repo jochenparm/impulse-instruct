@@ -42,6 +42,18 @@ fn ci_next_stage_room() {
         .into();
     app.click(&app.by_id("view.stage"));
     assert_eq!(app.by_id("stage.current").name(), Some("Jam off"));
+    app.until("Stage disables the three panel controls", 5.0, |a| {
+        let t = a.tree();
+        panels
+            .iter()
+            .all(|(id, _)| t.by_id(id).is_some_and(|node| node.disabled))
+            .then_some(())
+    });
+    for (id, before) in &panels {
+        let control = app.by_id(id);
+        app.click(&control);
+        assert_eq!(app.by_id(id).toggled, *before);
+    }
     let names = ["Intro", "Build", "Drop", "Break", "Outro"];
     let scenes = command(
         &app,
@@ -195,4 +207,21 @@ fn ci_next_stage_room() {
             .all(|(id, enabled)| t.by_id(id).is_some_and(|n| n.toggled == *enabled))
             .then_some(())
     });
+
+    app.click(&app.by_id("view.stage"));
+    command(
+        &app,
+        json!({"cmds":[{"cmd":"stop"},{"cmd":"set_song","slots":[{"scene":1,"bars":8}],"looped":true},
+        {"cmd":"set_tempo_change","tick":3840,"bpm":96.0},{"cmd":"play_song"}]}),
+    );
+    app.until(
+        "Stage and transport both show the audible second-bar tempo",
+        10.0,
+        |a| {
+            let t = a.tree();
+            (t.by_id("transport.tempo.source")?.name()? == "Song 96.0 BPM"
+                && t.by_id("stage.tempo")?.name()? == "96.0 BPM   4/4")
+                .then_some(())
+        },
+    );
 }

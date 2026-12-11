@@ -31,6 +31,22 @@ fn committed<T: Copy + PartialEq>(
     pending.take().filter(|value| *value != current)
 }
 
+/// A following clock owns the tempo; otherwise the audio callback reports
+/// the rate of the song or timeline it is actually playing.
+pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str, f64)> {
+    match view.tempo_source {
+        Some(ClockSource::Midi) => Some(("MIDI", view.effective_bpm)),
+        Some(ClockSource::Link) => Some(("Link", view.effective_bpm)),
+        None if !view.session.project.tempo_changes.is_empty() => handle
+            .shared()
+            .clock
+            .anchor()
+            .filter(|anchor| anchor.rate > 0.0)
+            .map(|anchor| ("Song", anchor.rate * 60.0 / f64::from(PPQ))),
+        None => None,
+    }
+}
+
 impl Transport {
     pub(super) fn show(&mut self, ui: &mut Ui, handle: &Handle, view: &View) {
         let playing = view.session.perf.playing;
@@ -51,17 +67,7 @@ impl Transport {
 
         ui.add_space(tokens::SPACE_SM);
         let tempo = view.session.project.tempo;
-        let source = match view.tempo_source {
-            Some(ClockSource::Midi) => Some(("MIDI", view.effective_bpm)),
-            Some(ClockSource::Link) => Some(("Link", view.effective_bpm)),
-            None if !view.session.project.tempo_changes.is_empty() => handle
-                .shared()
-                .clock
-                .anchor()
-                .filter(|anchor| anchor.rate > 0.0)
-                .map(|anchor| ("Song", anchor.rate * 60.0 / f64::from(PPQ))),
-            None => None,
-        };
+        let source = tempo_source(handle, view);
         if let Some((source, bpm)) = source {
             kit::stat(ui, "Playing at", |ui| {
                 let label = ui.label(format!("{source} {bpm:.1} BPM"));
