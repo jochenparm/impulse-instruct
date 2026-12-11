@@ -16,7 +16,7 @@ use crate::midi::monitor::{Dir, Filter, PortStats, Record, TRACK_CLIENT};
 use crate::midi::router::RouterStatus;
 use crate::model::Project;
 use crate::model::routing::{Kind, Msg};
-use crate::ui::{midi_panel::MidiPanel, probe, theme};
+use crate::ui::{midi_panel::MidiPanel, next::tokens, probe};
 
 /// Records the panel keeps on screen.
 const SHOWN: usize = 500;
@@ -128,6 +128,43 @@ fn port_name(status: &RouterStatus, project: &Project, client: i32, port: i32) -
     found.map_or_else(|| format!("{client}:{port}"), |p| p.name.clone())
 }
 
+fn event_row(
+    r: &Record,
+    status: &RouterStatus,
+    project: &Project,
+) -> (String, &'static str, String, String) {
+    let way = match r.dir {
+        Dir::In => "in",
+        Dir::Out => "out",
+    };
+    let mut message = match r.msg {
+        crate::midi::monitor::Observed::Midi(msg) => describe(&msg),
+        crate::midi::monitor::Observed::SysEx { sysex_bytes } => {
+            use std::fmt::Write as _;
+            let mut raw = format!("SysEx ({sysex_bytes} bytes)");
+            for byte in r.sysex.iter().take(16) {
+                let _ = write!(raw, " {byte:02X}");
+            }
+            if sysex_bytes > 16 && !r.sysex.is_empty() {
+                raw.push_str(" …");
+            }
+            raw
+        }
+    };
+    if let Some(decoded) = &r.decoded {
+        message = format!("{decoded}  ·  {message}");
+    } else if let Some(name) = &r.parameter {
+        message.push_str("  ");
+        message.push_str(name);
+    }
+    (
+        format!("{:.3}", r.at as f64 / 1e9),
+        way,
+        port_name(status, project, r.client, r.port),
+        message,
+    )
+}
+
 impl MonitorPanel {
     fn filter(&self) -> Filter {
         let kinds: Vec<Kind> = KINDS
@@ -177,45 +214,49 @@ impl MonitorPanel {
                 self.shown.pop_front();
             }
         }
-        ScrollArea::vertical()
+        let events = ScrollArea::vertical()
             .id_salt("midi_monitor_log")
             .max_height(240.0)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for r in &self.shown {
-                    let arrow = match r.dir {
-                        Dir::In => "in ",
-                        Dir::Out => "out",
-                    };
-                    let mut message = match r.msg {
-                        crate::midi::monitor::Observed::Midi(msg) => describe(&msg),
-                        crate::midi::monitor::Observed::SysEx { sysex_bytes } => {
-                            use std::fmt::Write as _;
-                            let mut raw = format!("SysEx ({sysex_bytes} bytes)");
-                            for byte in r.sysex.iter().take(16) {
-                                let _ = write!(raw, " {byte:02X}");
-                            }
-                            if sysex_bytes > 16 && !r.sysex.is_empty() {
-                                raw.push_str(" …");
-                            }
-                            raw
+            .stick_to_bottom(true);
+        if matches!(style, MidiPanel::Studio) {
+            events.auto_shrink([false, false]).show(ui, |ui| {
+                Grid::new("studio_monitor_events")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing(egui::vec2(tokens::SPACE_LG, tokens::SPACE_XS))
+                    .show(ui, |ui| {
+                        for (label, id) in [
+                            ("Time (s)", "time"),
+                            ("Direction", "direction"),
+                            ("Port / track", "port"),
+                            ("Message", "message"),
+                        ] {
+                            probe::identify(&ui.strong(label), &format!("monitor.events.{id}"));
                         }
-                    };
-                    if let Some(decoded) = &r.decoded {
-                        message = format!("{decoded}  ·  {message}");
-                    } else if let Some(name) = &r.parameter {
-                        message.push_str("  ");
-                        message.push_str(name);
-                    }
-                    let line = format!(
-                        "{:>9.3}  {arrow}  {:<26} {}",
-                        r.at as f64 / 1e9,
-                        port_name(&status, project, r.client, r.port),
-                        message
-                    );
-                    ui.label(RichText::new(line).monospace().color(theme::FOG));
+                        ui.end_row();
+                        for r in &self.shown {
+                            let (time, way, port, message) = event_row(r, &status, project);
+                            ui.monospace(&time);
+                            ui.label(way);
+                            ui.label(&port);
+                            let full = format!("{time} {way} {port} {message}");
+                            let cell = ui.monospace(&message).accessible_name(full);
+                            probe::identify(&cell, &format!("monitor.event.{}", r.seq));
+                            ui.end_row();
+                        }
+                    });
+                if self.shown.is_empty() {
+                    ui.weak("No matching events");
                 }
             });
+        } else {
+            events.show(ui, |ui| {
+                for r in &self.shown {
+                    let (time, way, port, message) = event_row(r, &status, project);
+                    ui.monospace(format!("{time:>9}  {way:<3}  {port:<26} {message}"));
+                }
+            });
+        }
         if self.counted.is_none_or(|at| at.elapsed() >= STATS_EVERY) {
             self.stats = shared.monitor.stats();
             self.counted = Some(Instant::now());
@@ -259,7 +300,7 @@ impl MonitorPanel {
                     &ui.label(
                         RichText::new(file.display().to_string())
                             .small()
-                            .color(theme::SMOKE),
+                            .color(ui.visuals().weak_text_color()),
                     ),
                     "monitor.capture.path",
                 );
@@ -357,7 +398,7 @@ impl MonitorPanel {
                     true => ui.label(""),
                     false => ui.label(
                         RichText::new(format!("hanging: {}", hanging.join(", ")))
-                            .color(theme::CHALK),
+                            .color(ui.visuals().warn_fg_color),
                     ),
                 };
                 ui.end_row();

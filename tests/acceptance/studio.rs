@@ -20,6 +20,17 @@ fn ci_next_studio_routes_and_devices() {
         .unwrap();
     let click = |id: &str| app.click(&app.by_id(id));
     click("view.studio");
+    for (column, label) in [
+        ("time", "Time (s)"),
+        ("direction", "Direction"),
+        ("port", "Port / track"),
+        ("message", "Message"),
+    ] {
+        assert_eq!(
+            app.by_id(&format!("monitor.events.{column}")).name(),
+            Some(label)
+        );
+    }
     click("monitor.pause");
     app.until("monitor paused", 5.0, |app| {
         (app.tree().by_id("monitor.pause")?.name()? == "Resume").then_some(())
@@ -81,6 +92,14 @@ fn ci_next_studio_routes_and_devices() {
         track["midi_out"].is_null().then_some(())
     });
     click("studio.track-output");
+    // Its closing animation moves the routing card. The first field disappears
+    // when the drawer has stopped laying out its body.
+    app.until("track output drawer closed", 5.0, |app| {
+        app.tree()
+            .by_id("studio.track-output.track")
+            .is_none()
+            .then_some(())
+    });
     let switch = format!("route.{route}.enabled");
     let status = format!("route.{route}.status");
     let rules = format!("route.{route}.rules");
@@ -165,6 +184,36 @@ fn ci_next_studio_routes_and_devices() {
             let tree = app.tree();
             (tree.by_id("studio.audio.auto-frames")?.toggled == Some(false)
                 && tree.by_id("studio.audio.frames")?.value.as_deref() == Some("256"))
+            .then_some(())
+        },
+    );
+    click("studio.audio.output.default");
+    app.until(
+        "System default selected with the existing buffer",
+        5.0,
+        |app| {
+            let t = app.tree();
+            (t.by_id("studio.audio.output.default")?.toggled == Some(true)
+                && t.by_id(&output)?.toggled == Some(false)
+                && t.by_id("studio.audio.frames")?.value.as_deref() == Some("256"))
+            .then_some(())
+        },
+    );
+    click("studio.audio.apply");
+    app.until(
+        "applied System default with the 256-frame buffer preserved",
+        10.0,
+        |app| {
+            let bytes = std::fs::read(app.dir.join("data/settings.json")).ok()?;
+            let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let t = app.tree();
+            (settings.get("audio_device")?.is_null()
+                && settings["frames"] == 256
+                && !t.by_id("studio.audio.apply")?.disabled
+                && t.by_id("studio.audio.output.default")?.toggled == Some(true)
+                && t.by_id("studio.audio.playing")?
+                    .name()?
+                    .contains("256 frames"))
             .then_some(())
         },
     );
