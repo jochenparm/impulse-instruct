@@ -29,6 +29,8 @@ pub struct EngineApi {
     /// For rescans.
     pub helper: PathBuf,
     pub data_dir: PathBuf,
+    /// The scan of the plugin folders, shared with the window.
+    pub rescan: registry::Rescan,
     pub bouncer: Bouncer,
     /// Saving and opening projects by name; `None` in tests without them.
     pub projects: Option<crate::projects::Handle>,
@@ -98,12 +100,12 @@ async fn get_plugins(Extension(engine): Extension<EngineApi>) -> Response {
 
 async fn post_rescan(Extension(engine): Extension<EngineApi>) -> Response {
     let (helper, data_dir) = (engine.helper.clone(), engine.data_dir.clone());
-    match tokio::task::spawn_blocking(move || registry::refresh(&helper, &data_dir)).await {
-        Ok(Ok(entries)) => {
-            let count = entries.len();
-            engine.registry.set(entries);
-            Json(json!({ "plugins": count })).into_response()
-        }
+    let scan = move || {
+        let refresh = || registry::refresh(&helper, &data_dir);
+        engine.rescan.run(&engine.registry, refresh)
+    };
+    match tokio::task::spawn_blocking(scan).await {
+        Ok(Ok(count)) => Json(json!({ "plugins": count })).into_response(),
         Ok(Err(e)) => refused(StatusCode::SERVICE_UNAVAILABLE, e),
         Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
