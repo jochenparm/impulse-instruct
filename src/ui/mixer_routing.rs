@@ -73,33 +73,76 @@ fn bus_pan(ui: &mut Ui, style: MidiPanel, pan: &mut f32) -> Response {
     ui.horizontal(|ui| {
         ui.label("Pan");
         ui.weak("L");
-        let slider = Slider::new(pan, -1.0..=1.0).show_value(false);
+        // A click can still become half of a double-click. Only a drag sets a
+        // pointer value, so Undo of a center reset restores the original pan.
+        let click_pending = ui.input(|input| input.pointer.could_any_button_be_click());
+        let slider = Slider::from_get_set(-1.0..=1.0, |value| {
+            if !click_pending && let Some(value) = value {
+                *pan = value as f32;
+            }
+            f64::from(*pan)
+        })
+        .show_value(false);
         let mut rail = kit::slider(ui, slider, tokens::TEXT)
             .accessible_name("Pan")
-            .on_hover_text("Double-click to center");
+            .on_hover_text("Drag to pan. Double-click to center.");
         ui.weak("R");
-        // A move after a release can leave another rail hovered in the same frame.
-        if *pan != 0.0
-            && rail.hovered()
-            && ui.input(|input| {
-                use egui::{Event, PointerButton::Primary};
-                input.pointer.button_double_clicked(Primary)
-                    && input.raw.events.iter().all(|event| match event {
-                        Event::PointerButton {
-                            pos,
-                            button: Primary,
-                            ..
-                        } => rail.interact_rect.contains(*pos),
-                        _ => true,
-                    })
-            })
-        {
+        if pan_double_click(&rail) && *pan != 0.0 {
             *pan = 0.0;
             rail.mark_changed();
         }
         rail
     })
     .inner
+}
+
+/// Hit-test the two releases. The final hover can come from a later move and
+/// egui also counts nearby clicks on opposite sides of a control boundary.
+fn pan_double_click(rail: &Response) -> bool {
+    use egui::{Event, PointerButton::Primary};
+    let (double, last, prior) = rail.ctx.input(|input| {
+        if !input.pointer.primary_clicked() {
+            return (false, None, None);
+        }
+        let mut releases = input
+            .raw
+            .events
+            .iter()
+            .rev()
+            .filter_map(|event| match event {
+                Event::PointerButton {
+                    pos,
+                    button: Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+        (
+            input.pointer.button_double_clicked(Primary),
+            releases.next(),
+            releases.next(),
+        )
+    });
+    let Some(last) = last else {
+        return false;
+    };
+    let rect = rail
+        .ctx
+        .layer_transform_to_global(rail.layer_id)
+        .unwrap_or_default()
+        * rail.interact_rect;
+    let on_rail = |pos| {
+        rail.enabled() && rect.contains(pos) && rail.ctx.layer_id_at(pos) == Some(rail.layer_id)
+    };
+    let last_here = on_rail(last);
+    let prior_here = prior.map(on_rail);
+    rail.ctx.data_mut(|data| {
+        let previous = data.get_temp_mut_or_default::<bool>(rail.id.with("previous_pan_click"));
+        let reset = double && last_here && prior_here.unwrap_or(*previous);
+        *previous = last_here;
+        reset
+    })
 }
 
 #[derive(Default)]
@@ -211,7 +254,7 @@ impl MixerRouting {
 
     fn buses(&mut self, ui: &mut Ui, seen: &Seen<'_>, project: &Project) {
         for bus in &project.buses {
-            ui.push_id(("bus", bus.id), |ui| self.bus(ui, seen, bus));
+            ui.push_id(("bus", seen.epoch, bus.id), |ui| self.bus(ui, seen, bus));
             ui.separator();
         }
         ui.horizontal(|ui| {
@@ -583,7 +626,7 @@ mod tests {
     fn studio_bus_pan_resets_only_on_a_double_click_inside_its_rail() {
         let ctx = Context::default();
         let mut pan = 0.5;
-        let mut frame = |time, events| {
+        let frame = |pan: &mut f32, time, events| {
             let mut rail = None;
             let mut output = ctx.run_ui(
                 RawInput {
@@ -591,30 +634,52 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| rail = Some(bus_pan(ui, MidiPanel::Studio, &mut pan)),
+                |ui| rail = Some(bus_pan(ui, MidiPanel::Studio, pan)),
             );
             output.textures_delta.clear();
-            (rail.unwrap().rect, pan)
+            rail.unwrap()
         };
-        let (rail, _) = frame(0.0, vec![]);
+        let rail = frame(&mut pan, 0.0, vec![]).rect;
         let inside = rail.center() + vec2(rail.width() * 0.25, 0.0);
         let outside = inside + vec2(0.0, rail.height() + 16.0);
+        let button = |at: Pos2, pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
         let double_click = |at: Pos2| {
             let mut events = vec![Event::PointerMoved(at)];
-            events.extend(
-                [true, false, true, false].map(|pressed| Event::PointerButton {
-                    pos: at,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }),
-            );
+            events.extend([true, false, true, false].map(|pressed| button(at, pressed)));
             events
         };
 
         let mut events = double_click(outside);
         events.push(Event::PointerMoved(inside));
-        assert_eq!(frame(1.0, events).1, 0.5);
-        assert_eq!(frame(2.0, double_click(inside)).1, 0.0);
+        frame(&mut pan, 1.0, events);
+        assert_eq!(pan, 0.5);
+        frame(&mut pan, 2.0, double_click(inside));
+        assert_eq!(pan, 0.0);
+
+        // The mixer stages changed values during a press and commits on release.
+        // Separate frames expose changes that a batched double-click can hide.
+        pan = 0.5;
+        let left = rail.center() - vec2(rail.width() * 0.25, 0.0);
+        let mut pending = None;
+        let mut commits = Vec::new();
+        for (i, pressed) in [true, false, true, false].into_iter().enumerate() {
+            let mut events = vec![Event::PointerMoved(left), button(left, pressed)];
+            if i == 3 {
+                // The reset belongs to the release on the rail, even after moving away.
+                events.push(Event::PointerMoved(outside));
+            }
+            if frame(&mut pan, 3.0 + i as f64 * 0.04, events).changed() {
+                pending = Some(pan);
+            }
+            if !pressed && let Some(value) = pending.take() {
+                commits.push(value);
+            }
+        }
+        assert_eq!(commits, [0.0], "the reset must be one undo step");
     }
 }
