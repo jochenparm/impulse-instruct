@@ -11,20 +11,53 @@ fn ci_next_device_chain() {
         ui: "next",
         ..Opts::default()
     });
-    let strip = json!({"kind":"track","track":0});
+    const DELAY: &str = "clap:kapellmeister.test.delay";
+    const PLAIN: &str = "clap:kapellmeister.test.plain";
     submit(
         &app,
         json!([
             {"cmd":"add_track","name":"Lead"},
-            {"cmd":"set_instrument","track":0,"plugin":SINE},
-            {"cmd":"add_insert","strip":strip,"plugin":"clap:kapellmeister.test.delay"},
-            {"cmd":"add_insert","strip":strip,"plugin":"clap:kapellmeister.test.plain"}
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":DELAY}
         ]),
     );
-    let inserts = &project(&app)["tracks"][0]["inserts"];
-    let delay = inserts[0]["id"].as_u64().unwrap();
-    let plain = inserts[1]["id"].as_u64().unwrap();
+    let delay = project(&app)["tracks"][0]["inserts"][0]["id"]
+        .as_u64()
+        .unwrap();
+    // An instrument dragged to Lead must go there even with Bass selected.
+    app.click(&app.by_id("track.1.select"));
+    app.by_id("track.1.settings");
+    let drag_to = |source: &str, target: &str| {
+        let row = app.by_id(source);
+        let (x, y) = row.center().unwrap();
+        let (tx, ty) = app.by_id(target).center().unwrap();
+        app.drag(&row, tx - x, ty - y);
+    };
+    drag_to(&format!("browser.instruments.{SINE}"), "track.0.select");
+    app.until("the browser instrument lands on Lead", 5.0, |a| {
+        let p = project(a);
+        (p["tracks"][0]["instrument"]["plugin"] == SINE && p["tracks"][1]["instrument"].is_null())
+            .then_some(())
+    });
     app.click(&app.by_id("track.0.select"));
+    app.by_id(&format!("insert.{delay}.card"));
+    app.click(&app.by_id("browser.group.effects"));
+    drag_to(&format!("browser.effects.{PLAIN}"), "device.chain.end");
+    let plain = app.until(
+        "the browser effect is inserted after Lead's delay",
+        5.0,
+        |a| {
+            let p = project(a);
+            let inserts = p["tracks"][0]["inserts"].as_array()?;
+            (inserts.len() == 2
+                && inserts[0]["id"] == delay
+                && inserts[0]["plugin"] == DELAY
+                && inserts[1]["plugin"] == PLAIN
+                && p["tracks"][1]["inserts"].as_array()?.is_empty())
+            .then(|| inserts[1]["id"].as_u64())
+            .flatten()
+        },
+    );
     let instrument = app.by_id("device.0.card").center().unwrap();
     let delay_card = app.by_id(&format!("insert.{delay}.card"));
     let plain_title = app.by_id(&format!("insert.{plain}.title"));
