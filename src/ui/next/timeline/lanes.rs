@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct LaneFrame<'a> {
     pub view: &'a View,
+    pub upcoming: Option<&'a Upcoming>,
     pub handle: &'a Handle,
     pub bar: u32,
     pub grid: u32,
@@ -77,10 +78,7 @@ impl Timeline {
             *selection = Selection::Clip(track.id, id);
             open_detail = true;
         }
-        let future = view
-            .upcoming
-            .as_ref()
-            .and_then(|u| u.project.track(track.id));
+        let future = frame.upcoming.and_then(|u| u.project.track(track.id));
         for &p in &track.timeline {
             let Some(rect) = interval(axis, lane, f64::from(p.start), f64::from(p.end())) else {
                 continue;
@@ -147,7 +145,7 @@ impl Timeline {
                         StrokeKind::Inside,
                     );
                 }
-                if view.upcoming.is_some() && future.is_none_or(|t| !t.timeline.contains(&p)) {
+                if frame.upcoming.is_some() && future.is_none_or(|t| !t.timeline.contains(&p)) {
                     painter.rect_stroke(
                         r,
                         RADIUS_SMALL,
@@ -203,6 +201,12 @@ pub(super) fn preview(
                 p,
                 clip,
                 TRACKS[usize::from(future.color)].1,
+            );
+            marker(
+                ui,
+                &format!("timeline.preview.{}.{}", future.id.0, p.start),
+                &format!("Queued {}", clip.name),
+                r,
             );
             painter.rect_stroke(
                 r,
