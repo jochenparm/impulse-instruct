@@ -111,12 +111,18 @@ pub fn until_sounded_and_quiet(app: &App, what: &str, secs: f64) {
     });
 }
 
-/// Chooses the Producer's first voice in the window.
+/// Chooses the Producer's first voice on its card in the band rail and
+/// lets it speak.
 pub fn choose_voice(app: &App) {
-    app.click(&app.find("Voice off"));
-    app.click(&app.find("marin"));
+    app.click(&app.by_id("band.producer.settings"));
+    app.click(&app.by_id("band.producer.voice"));
+    app.click(&app.by_id("band.producer.voice.marin"));
+    app.click(&app.by_id("band.producer.speaks"));
     app.until("the chosen voice", 5.0, |a| {
-        a.tree().find("Voice: marin").map(|_| ())
+        let tree = a.tree();
+        (tree.by_id("band.producer.speaks")?.toggled == Some(true)
+            && tree.by_id("band.producer.voice")?.value.as_deref() == Some("marin"))
+        .then_some(())
     });
 }
 
