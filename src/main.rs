@@ -35,6 +35,7 @@ struct Args {
     audio_device: Option<String>,
     frames: Option<u32>,
     parallel_chains: bool,
+    ui_test: bool,
 }
 
 const USAGE: &str = "\
@@ -65,6 +66,7 @@ OPTIONS:
   --mock              The Producer never calls a model provider: a keyword
                       stand-in answers (also used when no API key is set)
   --link              Join Ableton Link for tempo and bar-phase sync
+  --ui-test           Serve the window's controls on GET /api/ui/tree (tests)
   -V, --version       Print the version
   -h, --help          Print this help
 
@@ -84,6 +86,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         frames: None,
         mock: false,
         parallel_chains: false,
+        ui_test: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -110,6 +113,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--no-audio" => parsed.no_audio = true,
             "--parallel-chains" => parsed.parallel_chains = true,
             "--mock" => parsed.mock = true,
+            "--ui-test" => parsed.ui_test = true,
             "--link" if kapellmeister::sync::LinkSync::is_supported() => parsed.link = true,
             "--link" => return Err("--link requires a build with the link feature".into()),
             "--audio-device" => parsed.audio_device = Some(value("--audio-device")?.clone()),
@@ -407,6 +411,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    let ui_tree = args.ui_test.then(ui::probe::Latest::default);
+    engine_api.ui_tree = ui_tree.clone();
+
     if projects.autosaves() {
         save_on_quit(projects.clone());
     }
@@ -460,6 +467,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         "Kapellmeister",
         native_options,
         Box::new(move |cc| {
+            if let Some(latest) = ui_tree {
+                ui::probe::install(&cc.egui_ctx, latest);
+            }
             Ok(Box::new(ui::Shell::new(
                 cc, api_addr, handle, engine_api, agent,
             )))

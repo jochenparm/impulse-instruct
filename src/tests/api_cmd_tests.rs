@@ -7,17 +7,18 @@ use crate::api::guard::Guard;
 use crate::command::Session;
 
 async fn serve() -> std::net::SocketAddr {
+    serve_with(Default::default()).await
+}
+
+async fn serve_with(engine: crate::api::EngineApi) -> std::net::SocketAddr {
     let (handle, _clock, _thread) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let guard = Guard::for_host("127.0.0.1".parse().unwrap(), None).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            crate::api::build_router(guard, handle, Default::default()),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, crate::api::build_router(guard, handle, engine))
+            .await
+            .unwrap();
     });
     addr
 }
@@ -199,4 +200,27 @@ async fn inject_and_panic_need_the_midi_thread_and_checked_messages() {
         answer["error"].as_str().unwrap().contains("channel 16"),
         "{answer}"
     );
+}
+
+#[tokio::test]
+async fn the_ui_tree_is_served_only_with_ui_test() {
+    let addr = serve().await;
+    let (status, _) = call(addr, "GET", "/api/ui/tree", "").await;
+    assert_eq!(status, 404, "no --ui-test, no route");
+
+    let latest = crate::ui::probe::Latest::default();
+    let addr = serve_with(crate::api::EngineApi {
+        ui_tree: Some(latest.clone()),
+        ..Default::default()
+    })
+    .await;
+    let (status, _) = call(addr, "GET", "/api/ui/tree", "").await;
+    assert_eq!(status, 503, "no frame yet");
+    *latest.lock().unwrap() = Some(std::sync::Arc::new(crate::ui::probe::Snapshot {
+        frame: 7,
+        ..Default::default()
+    }));
+    let (status, tree) = call(addr, "GET", "/api/ui/tree", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(tree["frame"], 7);
 }

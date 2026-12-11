@@ -60,4 +60,5 @@ mod tool_schema_tests;
 mod transport_helpers_tests;
 mod tts_tests;
 mod turn_tests;
+mod ui_probe_tests;
 mod voice_tests;
