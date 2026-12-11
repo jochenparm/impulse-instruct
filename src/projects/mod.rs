@@ -31,6 +31,8 @@ const PROJECTS: &str = "projects";
 const AUTOSAVE: &str = "autosave.kmproj";
 /// The project that was last thrown away unsaved; import it to have it back.
 const DISCARDED: &str = "discarded.kmproj";
+/// The project an open would throw away, until the open is accepted.
+const DISCARDING: &str = "discarded.next.kmproj";
 /// An autosave that could not be read, kept so that nothing writes over it.
 const UNREADABLE: &str = "autosave.unreadable.kmproj";
 /// Held by the one instance the autosave belongs to.
@@ -50,8 +52,12 @@ pub const SAVED_ELSEWHERE: &str = "was saved elsewhere since it was opened here"
 pub use crate::conductor::RECORDING;
 
 /// Every plugin's state of the project at a revision: the engine's
-/// [`Supervisor::project_states`](crate::engine::supervisor::Supervisor::project_states).
-pub type States = Arc<dyn Fn(u64) -> Result<Vec<Seed>, String> + Send + Sync>;
+/// [`Supervisor::project_states`](crate::engine::supervisor::Supervisor::project_states)
+/// when the flag is set, else its `project_states_last_known` (for recovery).
+pub type States = Arc<dyn Fn(u64, bool) -> Result<Vec<Seed>, String> + Send + Sync>;
+/// How often a plugin's state changed without a command: the engine's
+/// [`Supervisor::state_changes`](crate::engine::supervisor::Supervisor::state_changes).
+pub type Changes = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Which project is open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -59,7 +65,7 @@ pub struct Status {
     /// `None`: it was never saved under a name.
     pub name: Option<String>,
     /// It differs from what its file holds (or, without a file, from an
-    /// empty project).
+    /// empty project), or a plugin's state changed since.
     pub dirty: bool,
     /// A save or an open is under way.
     pub busy: bool,
@@ -80,7 +86,7 @@ pub struct Handle(Arc<Inner>, Option<u64>);
 struct Inner {
     conductor: conductor::Handle,
     home: PathBuf,
-    engine: OnceLock<States>,
+    engine: OnceLock<(States, Changes)>,
     /// One operation at a time: held across files, the plugins and the
     /// conductor on purpose.  None of them calls back into here.
     op: Mutex<()>,
@@ -98,9 +104,12 @@ struct State {
     name: Option<String>,
     /// What the project is compared with for unsaved changes: its file's
     /// project, or an empty one for a new project.  `None` when there is
-    /// nothing it was saved as (an import, or a recovered session whose
-    /// file is gone): then it counts as unsaved.
+    /// nothing it was saved as (an import, or a recovered session with
+    /// unsaved changes): then it counts as unsaved.
     saved: Option<Arc<Project>>,
+    /// The engine's count of plugin state changes when it was saved or
+    /// opened.
+    changes: u64,
     /// A fingerprint of the named file's bytes as this instance last read
     /// or wrote them, so that a save does not write over what another
     /// instance saved there since.
@@ -133,6 +142,8 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 /// What the autosave holds, and the revision it was taken at.
 struct Autosaved {
     rev: u64,
+    /// The count of plugin state changes before its states were captured.
+    changes: u64,
     name: Option<String>,
     unsaved: bool,
     baseline: Option<u64>,
@@ -195,10 +206,12 @@ impl Handle {
         Handle(self.0.clone(), Some(epoch))
     }
 
-    /// Where plugin states come from, once an engine runs.  Without one a
-    /// save keeps the states the project was opened with.
-    pub fn engine(&self, states: States) {
-        let _ = self.0.engine.set(states);
+    /// Where plugin states and the count of their changes come from, once
+    /// an engine runs.  Without one a save keeps the states the project was
+    /// opened with.
+    pub fn engine(&self, states: States, changes: Changes) {
+        self.state().changes = changes();
+        let _ = self.0.engine.set((states, changes));
     }
 
     /// Whether this instance reopens and writes the autosave.
@@ -268,7 +281,8 @@ impl Handle {
             (state.name.as_deref() == Some(name), state.file)
         };
         let path = self.path(name);
-        let (rev, content, _recovery) = self.snapshot_for_recovery()?;
+        let changes = self.changes();
+        let (rev, content, _recovery) = self.snapshot_for_recovery(true)?;
         // Every instance writes the projects folder one save at a time, so
         // that the check below and the write go together.
         let _writers = self.writers()?;
@@ -293,12 +307,13 @@ impl Handle {
             state.name = Some(name.into());
             state.saved = Some(Arc::new(content.project.clone()));
             state.file = Some(fingerprint(&written));
+            state.changes = changes;
             state.judged = None;
         }
         log::info!("projects: saved \"{name}\"");
         // The autosave is what opens at the next start: it must not be
         // older than the file.
-        if let Err(why) = self.write_autosave(rev, content) {
+        if let Err(why) = self.write_autosave(rev, changes, content) {
             log::warn!("projects: no autosave: {why}");
         }
         Ok(name.into())
@@ -350,7 +365,7 @@ impl Handle {
     /// agent and no API call may name a path.
     pub fn export(&self, path: &Path, replace: bool) -> Result<(), String> {
         let _op = self.op()?;
-        let (_, content) = self.snapshot()?;
+        let (_, content) = self.snapshot(true)?;
         self.write(path, &content, Of::default(), replace)
             .map(|_| ())
             .map_err(|e| format!("{} was not written: {e}", path.display()))
@@ -382,7 +397,7 @@ impl Handle {
             return;
         }
         let content = Content::of(&session.project, &session.perf, states);
-        match self.write_autosave(session.project.rev, content) {
+        match self.write_autosave(session.project.rev, self.changes(), content) {
             Ok(_) => *checkpoints += 1,
             Err(why) => log::warn!("projects: no autosave before a plugin starts: {why}"),
         }
@@ -395,8 +410,14 @@ impl Handle {
             return Ok(false);
         }
         let _op = self.op()?;
-        let (rev, content, _recovery) = self.snapshot_for_recovery()?;
-        self.write_autosave(rev, content)
+        let changes = self.changes();
+        let (rev, content, _recovery) = self.snapshot_for_recovery(false)?;
+        self.write_autosave(rev, changes, content)
+    }
+
+    /// The engine's count of plugin state changes; 0 without an engine.
+    fn changes(&self) -> u64 {
+        self.0.engine.get().map_or(0, |(_, changes)| changes())
     }
 
     fn recovery(&self) -> MutexGuard<'_, u64> {
@@ -442,11 +463,16 @@ impl Handle {
     }
 
     /// Whether the project differs from what its file holds.  Plugin
-    /// states are left out: their bytes may differ from one capture to
-    /// the next without anything having changed.
+    /// states count by the engine's count of their changes, not by their
+    /// bytes: those may differ from one capture to the next without
+    /// anything having changed.
     fn dirty(&self, view: &View) -> bool {
+        let changes = self.changes();
         let project = &view.session.project;
         let mut state = self.state();
+        if changes != state.changes {
+            return true;
+        }
         if let Some((_, dirty)) = state.judged.filter(|(rev, _)| *rev == project.rev) {
             return dirty;
         }
@@ -464,10 +490,13 @@ impl Handle {
 
     /// Keep a checkpoint from overtaking this capture on its way to disk. A plugin
     /// can change state without a project edit, so repeat an unordered capture.
-    fn snapshot_for_recovery(&self) -> Result<(u64, Content, MutexGuard<'_, u64>), String> {
+    fn snapshot_for_recovery(
+        &self,
+        strict: bool,
+    ) -> Result<(u64, Content, MutexGuard<'_, u64>), String> {
         for _ in 0..ATTEMPTS {
             let before = *self.recovery();
-            let (rev, content) = self.snapshot()?;
+            let (rev, content) = self.snapshot(strict)?;
             let checkpoints = self.recovery();
             let same_revision = self
                 .state()
@@ -481,14 +510,15 @@ impl Handle {
         Err("plugin states kept changing during capture: save again".into())
     }
 
-    /// The session and every plugin's state, of one revision.
-    fn snapshot(&self) -> Result<(u64, Content), String> {
+    /// The session and every plugin's state, of one revision.  Not
+    /// `strict`: a plugin that does not give its state gives its last one.
+    fn snapshot(&self, strict: bool) -> Result<(u64, Content), String> {
         let mut why = String::new();
         for _ in 0..ATTEMPTS {
             let view = self.0.conductor.view();
             let Session { project, perf } = &view.session;
             let states = match self.0.engine.get() {
-                Some(states) => states(project.rev),
+                Some((states, _)) => states(project.rev, strict),
                 // No plugin runs, so none has changed.
                 None => Ok(view
                     .opened
@@ -537,11 +567,18 @@ impl Handle {
             return Err(RECORDING.into());
         }
         let checked_rev = view.session.project.rev;
-        let discarded = if self.dirty(&view) {
+        let discarding = if self.dirty(&view) {
             if !discard {
                 return Err(UNSAVED.into());
             }
-            Some(self.snapshot())
+            // On disk before the open takes effect, or the open does not.
+            let side = self.0.home.join(DISCARDING);
+            let kept = self.snapshot(false).and_then(|(_, old)| {
+                self.write(&side, &old, Of::default(), true)
+                    .map_err(|e| e.to_string())
+            });
+            kept.map_err(|why| format!("the unsaved project could not be kept: {why}"))?;
+            Some(side)
         } else {
             None
         };
@@ -553,56 +590,63 @@ impl Handle {
             perf: content.perf,
         };
         let _recovery = self.recovery();
+        let changes = self.changes();
         let opened =
             self.0
                 .conductor
                 .open_at_revision(checked_rev, session, content.states, author, label);
         // An enqueued Open can still take effect until the conductor answers.
-        let rev = opened
-            .recv()
-            .map_err(|_| "the conductor did not answer".to_string())??;
+        let answer = opened.recv();
+        if let Some(side) = discarding {
+            let kept = self.0.home.join(DISCARDED);
+            match answer {
+                // A refused open keeps the previous discarded project.
+                Ok(Err(_)) => {
+                    let _ = std::fs::remove_file(side);
+                }
+                _ => match std::fs::rename(&side, &kept) {
+                    Ok(()) => log::info!("projects: the discarded project is {}", kept.display()),
+                    Err(e) => log::warn!(
+                        "projects: the discarded project is {}, not {}: {e}",
+                        side.display(),
+                        kept.display()
+                    ),
+                },
+            }
+        }
+        let rev = answer.map_err(|_| "the conductor did not answer".to_string())??;
         *self.state() = State {
             name,
             saved,
             file,
+            changes,
             due: true,
             ..State::default()
         };
-        // A refused open must also keep the previous discarded project.
-        if let Some(snapshot) = discarded {
-            let kept = self.0.home.join(DISCARDED);
-            let written = snapshot.and_then(|(_, old)| {
-                self.write(&kept, &old, Of::default(), true)
-                    .map_err(|e| e.to_string())
-            });
-            match written {
-                Ok(_) => log::info!("projects: the discarded project is {}", kept.display()),
-                Err(why) => log::warn!("projects: the discarded project was not kept: {why}"),
-            }
-        }
         log::info!("projects: {label}");
         if let Some(content) = recovery {
-            self.write_autosave(rev, content).map_err(|why| {
+            self.write_autosave(rev, changes, content).map_err(|why| {
                 format!("{label} took effect, but the recovery file was not saved: {why}")
             })?;
         }
         Ok(rev)
     }
 
-    /// Write `content` as the autosave unless it is what the autosave holds.
-    fn write_autosave(&self, rev: u64, content: Content) -> Result<bool, String> {
+    /// Write `content`, captured after the count of plugin state changes
+    /// was `changes`, as the autosave unless it is what the autosave holds.
+    fn write_autosave(&self, rev: u64, changes: u64, content: Content) -> Result<bool, String> {
         if self.0.lock.is_none() {
             return Ok(false);
         }
         // A pre-load checkpoint can capture an edit while a named save is in progress.
-        let (rev, content) = match &self.state().autosaved {
-            Some(last) if last.rev > rev => (last.rev, last.content.clone()),
-            _ => (rev, content),
+        let (rev, changes, content) = match &self.state().autosaved {
+            Some(last) if last.rev > rev => (last.rev, last.changes, last.content.clone()),
+            _ => (rev, changes, content),
         };
         let (name, unsaved, baseline) = {
             let state = self.state();
             let unsaved = match &state.saved {
-                Some(saved) => **saved != content.project,
+                Some(saved) => **saved != content.project || changes != state.changes,
                 None => true,
             };
             (state.name.clone(), unsaved, state.file)
@@ -626,6 +670,7 @@ impl Handle {
         let mut state = self.state();
         state.autosaved = Some(Autosaved {
             rev,
+            changes,
             name,
             unsaved,
             baseline,
@@ -696,21 +741,22 @@ impl Handle {
             return log::error!("projects: the conductor did not answer");
         };
         log::info!("projects: {label}");
-        // What the project is compared with: its file as it is now (an
-        // unsaved project's changes are against that), and nothing when it
-        // cannot be read.  Unsaved changes keep the file's fingerprint from
-        // before, so that a plain save does not write over another
-        // instance's since (an autosave without one counts as changed).
-        let (saved, file) = match (&name, unsaved) {
-            (_, false) => (Some(Arc::new(content.project.clone())), file_now),
-            (Some(_), true) => (named.map(|named| Arc::new(named.project)), baseline),
-            (None, true) => (None, None),
+        // What the project is compared with: its file as it is now, and
+        // nothing when it has unsaved changes (they may be a plugin's
+        // alone).  Those keep the file's fingerprint from before, so that a
+        // plain save does not write over another instance's since (an
+        // autosave without one counts as changed).
+        let (saved, file) = if unsaved {
+            (None, baseline)
+        } else {
+            (Some(Arc::new(content.project.clone())), file_now)
         };
         *self.state() = State {
             saved,
             file,
             autosaved: Some(Autosaved {
                 rev,
+                changes: self.changes(),
                 name: name.clone(),
                 unsaved,
                 baseline,
@@ -723,8 +769,9 @@ impl Handle {
 
     /// Whether the autosave thread should write now: something asked for
     /// it, a plugin came or went, or a minute passed since the last look
-    /// and the project changed.
+    /// and the project or a plugin's state changed.
     fn due(&self, minute: bool) -> bool {
+        let changes = self.changes();
         let view = self.0.conductor.view();
         let project = &view.session.project;
         let state = self.state();
@@ -734,7 +781,8 @@ impl Handle {
         if state.due {
             return true;
         }
-        last.rev != project.rev && (minute || slots(&last.content.project) != slots(project))
+        let moved = last.rev != project.rev || last.changes != changes;
+        moved && (minute || slots(&last.content.project) != slots(project))
     }
 }
 
