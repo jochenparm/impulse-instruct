@@ -1,9 +1,8 @@
 //! The piano roll edits the selected note, and the window's locks protect it
 //! and its instrument from other writers.
 
-use super::command;
+use super::{assign_scene_cell, command};
 use crate::app::{App, Opts, SINE};
-use crate::tree::Node;
 use serde_json::{Value, json};
 
 fn track_and_clip(app: &App) -> (u64, u64) {
@@ -80,26 +79,6 @@ fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
     app.shot("piano-roll-note-properties");
 }
 
-fn lock_in_row(app: &App, name: &str) -> Node {
-    let tree = app.tree();
-    let names = tree.named(name);
-    tree.named("lock")
-        .into_iter()
-        .find(|lock| {
-            let Some((x, y)) = lock.center() else {
-                return false;
-            };
-            names.iter().any(|entry| {
-                entry.role == "Button"
-                    && entry.bounds.is_some_and(|[left, top, _, bottom]| {
-                        x < left && (top..=bottom).contains(&y)
-                    })
-            })
-        })
-        .unwrap_or_else(|| panic!("no lock beside {name}"))
-        .clone()
-}
-
 fn assert_locked(app: &App, lock: Value, command: Value, reason: &str) {
     app.until("lock in the project", 5.0, |app| {
         project(app)["locks"]
@@ -120,13 +99,21 @@ fn assert_locked(app: &App, lock: Value, command: Value, reason: &str) {
 #[test]
 #[ignore = "runs the real window and test instrument on the acceptance display"]
 fn ci_04_knob_clip_and_track_locks_refuse_api_edits() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
     let (track, clip) = track_and_clip(&app);
     command(
         &app,
         json!({"cmd":"set_instrument","track":track,"plugin":SINE}),
     );
-    app.click_with(&app.find("gain"), "ctrl");
+    let cell = assign_scene_cell(&app, track, clip);
+    let header = format!("track.{track}.select");
+    app.click(&app.by_id(&header));
+    let gain = app.by_id(&format!("device.{track}.param.1"));
+    assert_eq!(gain.name(), Some("gain"));
+    app.click_with(&gain, "ctrl");
     assert_locked(
         &app,
         json!({"kind":"param","id":{"track":track,"id":1}}),
@@ -134,14 +121,16 @@ fn ci_04_knob_clip_and_track_locks_refuse_api_edits() {
         &format!("parameter 1 on track {track} is locked"),
     );
     // Lock the clip first: a parent track lock would mask a broken clip lock.
-    app.click(&lock_in_row(&app, "Riff"));
+    app.right_click(&app.by_id(&cell));
+    app.click(&app.by_id(&format!("clip.{clip}.lock")));
     assert_locked(
         &app,
         json!({"kind":"clip","id":clip}),
         json!({"cmd":"write_notes","clip":clip,"notes":[]}),
         &format!("clip {clip} is locked: only the user may change it"),
     );
-    app.click(&lock_in_row(&app, "Lead"));
+    app.right_click(&app.by_id(&header));
+    app.click(&app.by_id(&format!("track.{track}.lock")));
     assert_locked(
         &app,
         json!({"kind":"track","id":track}),

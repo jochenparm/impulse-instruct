@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
-use crate::producer::{ask, log_since, project, rev, shows, submit, view};
-use crate::tree::Node;
+use crate::producer::{log_since, project, rev, submit, view};
+use crate::window::assign_scene_cell;
 
 /// The clip the scenario makes (`add_track` 0, then `add_clip` 1).
 const CLIP: u64 = 1;
@@ -21,6 +21,7 @@ fn script() -> Value {
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_04_agent_lock() {
     let app = App::start(Opts {
+        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -38,26 +39,22 @@ fn ci_04_agent_lock() {
         "the script names clip {CLIP}"
     );
 
-    // The clip's own lock, on its row in the selected track's list.
-    app.click(&app.find("Lead"));
-    let lock = app.until("the clip's lock", 10.0, |a| {
-        let tree = a.tree();
-        let clip = tree.all(|n| n.role == "Button" && n.name() == Some("Riff"));
-        let [_, top, _, bottom] = clip.first()?.bounds?;
-        let row = (top + bottom) / 2.0;
-        let on_row = |n: &&Node| n.bounds.is_some_and(|[_, t, _, b]| t <= row && row <= b);
-        tree.named("lock").into_iter().find(on_row).cloned()
-    });
-    app.click(&lock);
+    let cell = assign_scene_cell(&app, 0, CLIP);
+    app.right_click(&app.by_id(&cell));
+    app.click(&app.by_id(&format!("clip.{CLIP}.lock")));
     app.until("the clip to be locked", 5.0, |a| {
-        let locks = view(a)["project"]["locks"].clone();
-        (locks.as_array()?.len() == 1).then_some(())
+        (view(a)["project"]["locks"] == json!([{"kind":"clip","id":CLIP}])).then_some(())
     });
     let (before, since) = (project(&app), rev(&app));
 
-    ask(&app, "add an E above the A in Riff");
+    app.click(&app.by_id("ask.input"));
+    app.type_text("add an E above the A in Riff");
+    app.key("Return");
     app.until("the refusal in the Producer's panel", 20.0, |a| {
-        shows(a, "1 of my changes were refused").then_some(())
+        let tree = a.tree();
+        let reply = tree.by_id("ask.status")?;
+        (reply.role == "Label" && reply.name()?.contains("1 of my changes were refused"))
+            .then_some(())
     });
     assert_eq!(project(&app), before, "the locked clip changed");
     assert_eq!(rev(&app), since);

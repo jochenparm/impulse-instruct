@@ -94,3 +94,15 @@ pub(super) fn screens(app: &App, instrument: &str) {
         menu_shots::menus(app, tab, &param.name);
     }
 }
+
+/// Put a fixture clip in Scenes and return the ID of the cell that selects it.
+pub(super) fn assign_scene_cell(app: &App, track: u64, clip: u64) -> String {
+    let scene = command(app, json!({"cmd":"add_scene","name":"Verse"}))["created"][0]["scene"]
+        .as_u64()
+        .unwrap();
+    command(
+        app,
+        json!({"cmd":"set_scene_clip","scene":scene,"track":track,"clip":clip}),
+    );
+    format!("scenes.cell.{scene}.{track}.select")
+}
