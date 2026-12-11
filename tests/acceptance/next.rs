@@ -101,7 +101,9 @@ fn ci_next_window_state() {
         } else {
             app.click(&app.by_id(&id));
         }
-        assert_eq!(app.by_id(&id).toggled, Some(true), "{id} selected");
+        app.until(&format!("{id} selected"), 10.0, |app| {
+            (app.tree().by_id(&id)?.toggled == Some(true)).then_some(())
+        });
         app.shot(name);
     }
 
@@ -115,18 +117,21 @@ fn ci_next_window_state() {
         assert_eq!(splitter.role, "Splitter");
         let (x, y) = splitter.center().expect("splitter bounds");
         app.drag(&splitter, dx, dy);
-        let (after_x, after_y) = app.by_id(id).center().unwrap();
-        assert!(
-            (after_x - x - dx).abs() <= 2.0 && (after_y - y - dy).abs() <= 2.0,
-            "{id} moved from ({x}, {y}) to ({after_x}, {after_y}) on drag ({dx}, {dy})"
-        );
+        app.until(&format!("{id} at the dragged position"), 10.0, |app| {
+            let (after_x, after_y) = app.tree().by_id(id)?.center()?;
+            ((after_x - x - dx).abs() <= 2.0 && (after_y - y - dy).abs() <= 2.0).then_some(())
+        });
     }
 
     // Capture all three after the last drag: the side panels also change the detail width.
     let expanded = panels.map(|(_, id, _, _)| app.by_id(id).bounds.unwrap());
     for (toggle, splitter, _, _) in panels {
         app.click(&app.by_id(toggle));
-        assert!(app.tree().by_id(splitter).is_none());
+        app.until(&format!("{toggle} closed"), 10.0, |app| {
+            let tree = app.tree();
+            (tree.by_id(toggle)?.toggled == Some(false) && tree.by_id(splitter).is_none())
+                .then_some(())
+        });
     }
     app.restart();
     assert_eq!(
@@ -139,13 +144,16 @@ fn ci_next_window_state() {
         assert!(app.tree().by_id(splitter).is_none());
         app.click(&app.by_id(toggle));
     }
-    for ((_, id, _, _), before) in panels.into_iter().zip(expanded) {
-        let restored = app.by_id(id).bounds.unwrap();
-        for (a, b) in restored.into_iter().zip(before) {
-            assert!(
-                (a - b).abs() <= 2.0,
-                "{id} restored from {before:?} to {restored:?}"
-            );
-        }
+    for ((toggle, id, _, _), before) in panels.into_iter().zip(expanded) {
+        app.until(&format!("{id} restored to {before:?}"), 10.0, |app| {
+            let tree = app.tree();
+            let restored = tree.by_id(id)?.bounds?;
+            (tree.by_id(toggle)?.toggled == Some(true)
+                && restored
+                    .into_iter()
+                    .zip(before)
+                    .all(|(a, b)| (a - b).abs() <= 2.0))
+            .then_some(())
+        });
     }
 }
