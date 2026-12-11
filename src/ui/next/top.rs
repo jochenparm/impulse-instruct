@@ -89,15 +89,12 @@ impl Shell {
     ) {
         let full = ui.available_rect_before_wrap();
         let top = Rect::from_min_size(full.min, vec2(full.width(), t::TOP_ROW_HEIGHT));
-        let width = t::ASK_WIDTH.min(full.width() / 3.0);
-        let ask = Rect::from_center_size(top.center(), vec2(width, t::ASK_HEIGHT));
-        let left = Rect::from_min_max(top.min, pos2(ask.left() - t::SPACE_XL, top.bottom()));
-        let right = Rect::from_min_max(pos2(ask.right() + t::SPACE_XL, top.top()), top.max);
         let second = Rect::from_min_max(pos2(full.left(), top.bottom()), full.max);
         let row = Layout::left_to_right(Align::Center);
         let back = Layout::right_to_left(Align::Center);
 
-        let activity = part(ui, left, row, |ui| {
+        // The tiles and the readout take the width they need; the ask line gets the room between.
+        let left = part(ui, top, row, |ui| {
             let card = ui.scope(|ui| {
                 projects.map(|p| {
                     let status = p.status();
@@ -110,8 +107,25 @@ impl Shell {
             ui.add_space(t::SPACE_LG);
             self.transport.show(ui, &self.workspace.handle, view);
             activity
+        });
+        let (activity, left) = (left.inner, left.response.rect);
+        let right = Rect::from_min_max(pos2(left.right(), top.top()), top.max);
+        let right = part(ui, right, back, |ui| {
+            self.engine_readout(ui);
+            if let Some(activity) = activity {
+                activity.show(ui);
+            }
         })
-        .inner;
+        .response
+        .rect;
+        let room = Rect::from_min_max(
+            pos2(left.right() + t::SPACE_XL, top.top()),
+            pos2(right.left() - t::SPACE_XL, top.bottom()),
+        );
+        let ask = Align2::LEFT_CENTER.align_size_within_rect(
+            vec2(room.width().clamp(0.0, t::ASK_WIDTH), t::ASK_HEIGHT),
+            room,
+        );
         let action = part(ui, ask, row, |ui| {
             ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
                 self.ask.show(ui, &self.workspace)
@@ -126,12 +140,6 @@ impl Shell {
             Some(ask::Action::Save) => self.projects.save(),
             None => {}
         }
-        part(ui, right, back, |ui| {
-            self.engine_readout(ui);
-            if let Some(activity) = activity {
-                activity.show(ui);
-            }
-        });
 
         let tools = part(ui, second, back, |ui| {
             for (id, name, icon, open) in [
