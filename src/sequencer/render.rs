@@ -415,14 +415,24 @@ fn release_changed(
     }
 }
 
-/// Start a note, ending an earlier one of the same pitch on the track first.
-fn note_on(state: &mut RenderState, sounding: Sounding, vel: u8, frame: u32, out: &mut Events) {
+/// Start a note at song tick `tick` of `span`, ending an earlier one of the
+/// same pitch on the track first: at its own end when that comes before
+/// (a short ratchet's repeats can share one block), else on this frame.
+fn note_on(
+    state: &mut RenderState,
+    sounding: Sounding,
+    vel: u8,
+    (span, tick): (&Span, f64),
+    out: &mut Events,
+) {
+    let frame = span.frame_of(tick);
     if let Some(at) = state
         .sounding
         .iter()
         .position(|s| s.track == sounding.track && s.pitch == sounding.pitch)
     {
-        note_off(state, at, frame, out);
+        let end = state.sounding[at].end.min(tick);
+        note_off(state, at, span.frame_of(end), out);
     }
     if state.sounding.len() == MAX_SOUNDING {
         out.dropped += 1;
@@ -498,7 +508,7 @@ fn start_notes(
                             .map_or(f64::INFINITY, |d| launch + f64::from(d)),
                     ),
                 };
-                note_on(state, sounding, note.vel, span.frame_of(tick), out);
+                note_on(state, sounding, note.vel, (span, tick), out);
             }
         }
     }
