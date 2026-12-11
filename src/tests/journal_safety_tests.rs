@@ -981,3 +981,78 @@ fn a_branch_that_cannot_be_read_is_not_taken_for_a_new_one() {
     assert_eq!(reopen_repo(&dir).unwrap().unwrap().rev, 3);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_open_worker_keeps_saving_when_git_disappears_and_resumes_the_whole_history() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("live-git");
+    let repo = root.join("project");
+    let binary = write_script(&root, "project-git", "#!/bin/sh\nexec git \"$@\"\n");
+    let journal = Journal::start_with(
+        repo.clone(),
+        JournalOpts {
+            git_bin: binary.clone(),
+            ..Default::default()
+        },
+    );
+    let (mut session, sounds) = project_with_sound();
+    let mut first = landed(session.clone(), 1, "First");
+    if let JournalEvent::Landed { opened, .. } = &mut first {
+        *opened = Some(sounds.clone());
+    }
+    let tx = journal.sender();
+    tx.send(first).unwrap();
+    journal.flush(Duration::from_secs(8)).unwrap();
+    let parent = git_out(&repo, &["rev-parse", "main"]);
+    std::fs::rename(&binary, root.join("away")).unwrap();
+    for (rev, bpm) in [(2, 151.0), (3, 152.0)] {
+        session.project.tempo.bpm = bpm;
+        tx.send(landed(session.clone(), rev, "Offline")).unwrap();
+        journal.flush(Duration::from_secs(8)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(repo.join("project.json")).unwrap()
+            )
+            .unwrap()["tempo"]["bpm"],
+            bpm
+        );
+    }
+    assert!(!journal.status().history_enabled);
+    std::fs::rename(root.join("away"), &binary).unwrap();
+    wait_until(
+        "Git history to resume in the open project",
+        Duration::from_secs(8),
+        || journal.status().history_enabled,
+    );
+    journal.close(None, Duration::from_secs(8));
+    assert_eq!(git_out(&repo, &["rev-parse", "main^"]), parent);
+    let recovered = reopen_repo(&repo).unwrap().unwrap();
+    assert_eq!(
+        recovered.content,
+        Content::of(&session.project, &session.perf, sounds)
+    );
+}
+
+#[test]
+fn reopening_a_journal_preserves_external_git_locks_and_refuses_shared_storage() {
+    if !have_git() {
+        return;
+    }
+    use crate::projects::git::{Owner, owner};
+    let root = test_dir("git-storage-ownership");
+    let dir = root.join("project");
+    let (session, sounds) = project_with_sound();
+    save_project_step(&dir, Path::new("git"), &session, 1, Some(sounds));
+    let lock = dir.join(".git/index.lock");
+    std::fs::write(&lock, "another writer").unwrap();
+    reopen_repo(&dir).unwrap();
+    assert_eq!(std::fs::read(&lock).unwrap(), b"another writer");
+    for rel in ["commondir", "objects/info/alternates"] {
+        let marker = dir.join(".git").join(rel);
+        std::fs::write(&marker, "shared").unwrap();
+        assert!(matches!(owner(&dir), Owner::Foreign(_)), "accepted {rel}");
+        std::fs::remove_file(marker).unwrap();
+    }
+}

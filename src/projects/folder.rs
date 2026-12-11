@@ -326,23 +326,26 @@ pub fn state_path(slot: SlotKey) -> String {
     }
 }
 
+pub(super) fn file_id(id: &str, path: &str) -> Result<u32, String> {
+    id.parse::<u32>()
+        .ok()
+        .filter(|number| number.to_string() == id)
+        .ok_or_else(|| format!("Invalid numeric ID in {path}"))
+}
+
 fn parse_state_path(path: &str) -> Result<SlotKey, String> {
     let stem = path
         .strip_prefix("states/")
         .and_then(|s| s.strip_suffix(".state"))
         .ok_or_else(|| format!("unexpected state file path: {path}"))?;
     if let Some(id) = stem.strip_prefix("instrument-") {
-        let track: u32 = id
-            .parse()
-            .map_err(|_| format!("invalid instrument state id in {path}"))?;
+        let track = file_id(id, path)?;
         return Ok(SlotKey::Instrument {
             track: TrackId(track),
         });
     }
     if let Some(id) = stem.strip_prefix("insert-") {
-        let insert: u32 = id
-            .parse()
-            .map_err(|_| format!("invalid insert state id in {path}"))?;
+        let insert = file_id(id, path)?;
         return Ok(SlotKey::Insert {
             insert: InsertId(insert),
         });
@@ -456,9 +459,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
         let Some((id_str, tail)) = rest.split_once('/') else {
             return Err(format!("unexpected file in project folder: {path}"));
         };
-        let dir_track_id: u32 = id_str
-            .parse()
-            .map_err(|_| format!("invalid track id in path: {path}"))?;
+        let dir_track_id = file_id(id_str, path)?;
         let track_id = TrackId(dir_track_id);
         if tail == "track.json" {
             let doc: TrackDoc =
@@ -471,9 +472,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
             .strip_prefix("clips/")
             .and_then(|s| s.strip_suffix(".clip"))
         {
-            let file_clip_id: u32 = clip_name
-                .parse()
-                .map_err(|_| format!("invalid clip id in path: {path}"))?;
+            let file_clip_id = file_id(clip_name, path)?;
             let doc: ClipDoc =
                 serde_json::from_slice(bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
             if doc.id != ClipId(file_clip_id) {

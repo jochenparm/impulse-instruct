@@ -280,16 +280,17 @@ fn save_on_quit(projects: kapellmeister::projects::Handle) {
                     _ = int.recv() => 130,
                     _ = term.recv() => 143,
                 };
-                log::info!("signal received: closing the project, then exiting");
                 let budget = std::time::Duration::from_secs(3);
+                let deadline = tokio::time::Instant::now() + budget;
                 let close = tokio::task::spawn_blocking(move || {
+                    log::info!("signal received: closing the project, then exiting");
                     if let Err(why) = projects.close(budget) {
                         log::warn!("projects: {why}");
                     }
                 });
                 tokio::select! {
                     _ = close => {}
-                    _ = tokio::time::sleep(budget) => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
                     _ = int.recv() => {}
                     _ = term.recv() => {}
                 }

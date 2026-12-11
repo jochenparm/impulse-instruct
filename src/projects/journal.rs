@@ -18,6 +18,7 @@ use super::folder::{Files, is_local};
 use super::git::{Fail, Git, Owner, git_supported, loose_objects, owner, probe};
 use super::recovery::{Halt, recover, try_lock_folder, unix_now};
 pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
+use super::sound::SoundUpdate;
 use crate::command::digest::LogEntry;
 use crate::command::{Author, Session};
 use crate::engine::supervisor::{Seed, SettledState};
@@ -25,19 +26,17 @@ use crate::engine::supervisor::{Seed, SettledState};
 /// Plugin states larger than 1 MiB commit only at checkpoints (a save, an
 /// open), before an undo or redo, and at close.
 pub const LARGE_STATE_BYTES: usize = 1024 * 1024;
-/// Default number of loose objects past which `git gc` runs while stopped.
+/// Default number of loose objects past which Git packs objects while stopped.
 pub const DEFAULT_GC_THRESHOLD: u64 = 2000;
 /// Default time one git call may take before it is stopped.
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// More events waiting than this: the edits among them become one commit.
 pub const FOLD_AT: usize = 256;
-/// `git gc` may take this long; it also stops for any new event.
+/// Packing may take this long; it also stops for any new event.
 const GC_TIMEOUT: Duration = Duration::from_secs(600);
 const STATE_POLL: Duration = Duration::from_secs(1);
 /// The longest wait between attempts to read back a folder that failed to.
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// How long a close that timed out waits for the thread to stop its git.
-const CANCEL_GRACE: Duration = Duration::from_millis(200);
 
 /// Events handed to the journal thread without blocking the caller.
 pub enum JournalEvent {
@@ -56,7 +55,7 @@ pub enum JournalEvent {
     StatesAt(u64, Sender<Result<Vec<Seed>, String>>),
     Persist {
         session: Box<Session>,
-        states: Option<Vec<Seed>>,
+        states: SoundUpdate,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
     },
@@ -94,7 +93,7 @@ pub struct JournalStatus {
 #[derive(Clone, Debug)]
 pub struct JournalOpts {
     pub git_bin: PathBuf,
-    /// Loose objects past which `git gc` runs while stopped and idle.
+    /// Loose objects past which Git packs objects while stopped and idle.
     pub gc_threshold: u64,
     pub timestamp: Option<u64>,
     pub git_timeout: Duration,
@@ -185,8 +184,8 @@ impl Journal {
         let spawned = std::thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
-                let _hold_lock = lock;
                 let _done = done_tx;
+                let _hold_lock = lock;
                 worker.run(rx);
             });
         let worker = match spawned {
@@ -285,11 +284,10 @@ impl JournalHandle {
 
     /// Commit what was held back (plugin states over 1 MiB; `last`, the
     /// states of a revision, if the journal is at that revision) and stop
-    /// the thread.  Waits up to `timeout` and a moment more to stop a git
-    /// under way; a journal still busy then is left behind, so exit and
-    /// signals never wait on git.
+    /// the thread. A writer still busy at the deadline keeps its folder lock.
     pub fn close(&self, last: Option<(u64, Vec<Seed>)>, timeout: Duration) {
         if let Err(why) = self.finish(last, timeout) {
+            let _ = self.done.recv_timeout(Duration::from_millis(200));
             log::warn!("project at close: {why}");
         }
     }
@@ -299,6 +297,7 @@ impl JournalHandle {
         last: Option<(u64, Vec<Seed>)>,
         timeout: Duration,
     ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
         let (reply, answer) = bounded(1);
         let result = self
             .tx
@@ -311,9 +310,13 @@ impl JournalHandle {
             });
         if result.is_err() {
             self.cancelled.store(true, Ordering::Release);
-            if self.done.recv_timeout(CANCEL_GRACE) != Err(RecvTimeoutError::Disconnected) {
-                return Err("The project writer is still closing".into());
-            }
+        }
+        if self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            != Err(RecvTimeoutError::Disconnected)
+        {
+            return Err("The project writer is still closing".into());
         }
         if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             worker
@@ -391,6 +394,7 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => break,
                 },
             };
+            self.check_history();
             match ev {
                 JournalEvent::Landed {
                     session,
@@ -445,7 +449,10 @@ impl Worker {
                         super::recovery::rename_new(&self.git.dir, &path)?;
                         self.git.dir = path.clone();
                         self.status.write().unwrap_or_else(|e| e.into_inner()).dir = path;
-                        Ok(())
+                        super::recovery::sync_dir(
+                            self.git.dir.parent().expect("project folder parent"),
+                        )
+                        .map_err(|e| e.to_string())
                     });
                     let _ = reply.send(result);
                 }
@@ -644,6 +651,7 @@ impl Worker {
     }
 
     fn idle(&mut self, rx: &Receiver<JournalEvent>) {
+        self.check_history();
         if !self.recovered && !self.foreign && Instant::now() >= self.retry_at {
             self.try_recover();
         }
@@ -700,7 +708,9 @@ impl Worker {
         if !should_gc(self.playing, loose, self.opts.gc_threshold) {
             return;
         }
-        let cmd = self.git.command(&["gc", "--quiet"]);
+        // Full gc writes the machine name into gc.pid. Packing directly also keeps
+        // unreachable objects available when a pending user edit interrupts maintenance.
+        let cmd = self.git.command(&["repack", "-A", "-d", "-q"]);
         match self.git.call(cmd, None, GC_TIMEOUT, &|| !rx.is_empty()) {
             Ok(_) => {
                 self.status
@@ -710,6 +720,7 @@ impl Worker {
             }
             // It made way: again once idle and stopped.
             Err(Fail::Stopped) => self.gc_due = true,
+            Err(Fail::Unavailable(why)) => self.history_off(why),
             Err(fail) => self.record_outcome(Err(fail)),
         }
     }
@@ -751,7 +762,7 @@ impl Worker {
                 status.stalled = Some(why.clone());
                 status.last_error = Some(why);
             }
-            Err(Fail::Error(why)) => {
+            Err(Fail::Error(why) | Fail::Unavailable(why)) => {
                 log::error!("journal: {why}");
                 status.last_error = Some(why);
             }
@@ -761,7 +772,7 @@ impl Worker {
     fn persist(
         &mut self,
         session: &Session,
-        states: Option<Vec<Seed>>,
+        states: SoundUpdate,
         checkpoint: Option<(String, Author)>,
     ) -> Result<(), String> {
         if !self.writable() {
@@ -772,10 +783,9 @@ impl Worker {
         self.retry_pending()?;
         let rev = session.project.rev;
         self.last_rev = rev;
-        if let Some(states) = states {
-            self.known_states = kept(&session.project, &states);
-        }
-        self.committed_states = self.known_states.clone();
+        let force = !matches!(states, SoundUpdate::BeforeLoad(_));
+        states.apply(&session.project, &mut self.known_states);
+        self.committed_states = pick_states(&self.committed_states, &self.known_states, force);
         self.states_given = true;
         self.last_session = Some(session.clone());
         let content = Content::of(
@@ -799,7 +809,13 @@ impl Worker {
                 .as_deref()
                 .filter(|_| self.history_enabled)
                 .ok_or(super::CHECKPOINT_NEEDS_GIT)?;
-            self.git.checkpoint(&name, oid)?;
+            if let Err(fail) = self.git.checkpoint(&name, oid) {
+                if let Fail::Unavailable(why) = fail {
+                    self.history_off(why);
+                    return Err(super::CHECKPOINT_NEEDS_GIT.into());
+                }
+                return Err(fail.into());
+            }
             self.status
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -816,16 +832,24 @@ impl Worker {
             self.committed_states.clone(),
         );
         let next = super::folder::files(&content)?;
-        let parent = self.head_oid.as_deref();
-        self.head_oid = super::transaction::write(
+        let write = super::transaction::write(
             &self.git,
             self.history_enabled,
             &self.prev_files,
             &next,
-            parent,
+            self.head_oid.as_deref(),
             entry,
             self.opts.timestamp.unwrap_or_else(unix_now),
-        )?;
+        );
+        match write {
+            Ok(head) => self.head_oid = head,
+            // Git first runs after the complete write set has been published.
+            Err(Fail::Unavailable(why)) if self.history_enabled => {
+                self.history_off(why);
+                self.retry_pending()?;
+            }
+            Err(fail) => return Err(fail),
+        }
         self.prev_files = next;
         if self.history_enabled {
             self.gc_due = true;
@@ -837,10 +861,63 @@ impl Worker {
         Ok(())
     }
 
+    fn history_off(&mut self, why: String) {
+        self.history_enabled = false;
+        self.head_oid = None;
+        self.retry_at = Instant::now() + STATE_POLL;
+        let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
+        status.history_enabled = false;
+        status.git_version = None;
+        status.head_oid = None;
+        status.history_off_reason = Some(why);
+    }
+
+    fn check_history(&mut self) {
+        if self.history_enabled || !self.writable() || Instant::now() < self.retry_at {
+            return;
+        }
+        self.retry_at = Instant::now() + STATE_POLL;
+        let Ok(version) = probe(&self.git.bin, self.git.timeout, &|| {
+            self.git.cancelled.load(Ordering::Acquire)
+        }) else {
+            return;
+        };
+        if !git_supported(version) {
+            return;
+        }
+        match recover(&self.git, true) {
+            Ok((snapshot, files)) => {
+                self.prev_files = files;
+                self.head_oid = snapshot.and_then(|s| s.head_oid);
+                self.history_enabled = true;
+                let checkpoints = self.git.checkpoints();
+                self.record_outcome(checkpoints.as_ref().map(|_| ()).map_err(Clone::clone));
+                let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
+                status.history_enabled = true;
+                status.history_off_reason = None;
+                status.git_version = Some(version);
+                if let Ok(names) = checkpoints {
+                    status.checkpoints = names;
+                }
+            }
+            Err(Halt::Foreign(why)) => {
+                self.foreign = true;
+                self.record_outcome(Err(Fail::Error(why)));
+            }
+            Err(Halt::Failed(fail)) => self.record_outcome(Err(fail)),
+        }
+    }
+
     fn retry_pending(&mut self) -> Result<(), Fail> {
         if super::transaction::has_pending(&self.git.dir)? {
-            let (recovered, files) =
-                recover(&self.git, self.history_enabled).map_err(String::from)?;
+            let (recovered, files) = match recover(&self.git, self.history_enabled) {
+                Ok(snapshot) => snapshot,
+                Err(Halt::Failed(Fail::Unavailable(why))) if self.history_enabled => {
+                    self.history_off(why);
+                    recover(&self.git, false).map_err(String::from)?
+                }
+                Err(why) => return Err(String::from(why).into()),
+            };
             self.prev_files = files;
             self.head_oid = recovered.and_then(|r| r.head_oid);
             self.record_outcome(Ok(()));
@@ -959,7 +1036,7 @@ pub fn fold_entries(entries: &[LogEntry]) -> LogEntry {
     }
 }
 
-/// Whether background `git gc` may run now: only while stopped and once
+/// Whether background packing may run now: only while stopped and once
 /// `loose` objects reach `threshold`.
 pub fn should_gc(playing: bool, loose: u64, threshold: u64) -> bool {
     !playing && threshold > 0 && loose >= threshold

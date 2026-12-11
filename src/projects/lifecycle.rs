@@ -21,6 +21,7 @@ pub(super) struct OpenFolder {
     pub journal: JournalHandle,
     pub initial: Content,
     pub label: String,
+    stage: Option<PathBuf>,
 }
 
 pub(super) struct Directory {
@@ -98,11 +99,9 @@ impl Directory {
     }
 
     pub fn startup(&self) -> Result<OpenFolder, String> {
-        let selected = self.home.join("current-project");
-        match fs::read_to_string(&selected) {
-            Ok(name) => return self.open(name.trim_end()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(reason(&selected, e)),
+        self.recover_rename()?;
+        if let Some(name) = self.selection()? {
+            return self.open(&name);
         }
         let entries = self.list()?;
         if let Some(first) = entries.iter().find(|p| self.root.join(&p.name).is_dir()) {
@@ -120,6 +119,59 @@ impl Directory {
         self.create("Untitled", Content::default(), "New project")
     }
 
+    fn selection(&self) -> Result<Option<String>, String> {
+        let path = self.home.join("current-project");
+        match super::recovery::read_regular_limit(&path, 1024) {
+            Ok(bytes) => {
+                let name = std::str::from_utf8(&bytes)
+                    .map_err(|why| reason(&path, why))?
+                    .trim_end();
+                valid_name(name)?;
+                Ok(Some(name.to_owned()))
+            }
+            Err(why) if why.kind() == ErrorKind::NotFound => Ok(None),
+            Err(why) => Err(reason(&path, why)),
+        }
+    }
+
+    fn recover_rename(&self) -> Result<(), String> {
+        let path = self.home.join("pending-project-rename");
+        let bytes = match super::recovery::read_regular_limit(&path, 2048) {
+            Ok(bytes) => bytes,
+            Err(why) if why.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(why) => return Err(reason(&path, why)),
+        };
+        let (old, new): (String, String) =
+            serde_json::from_slice(&bytes).map_err(|why| reason(&path, why))?;
+        valid_name(&old)?;
+        valid_name(&new)?;
+        let folder_exists = |name: &str| match super::recovery::file_type(&self.root.join(name))? {
+            None => Ok(false),
+            Some(kind) if kind.is_dir() => {
+                if let super::git::Owner::Foreign(why) = super::git::owner(&self.root.join(name)) {
+                    return Err(why);
+                }
+                Ok(true)
+            }
+            Some(_) => Err(format!("Invalid project folder {name}")),
+        };
+        let current = match (folder_exists(&old)?, folder_exists(&new)?) {
+            (true, false) => old,
+            (false, true) => new,
+            _ => return Err("Cannot determine which folder owns the interrupted rename".into()),
+        };
+        super::recovery::sync_dir(&self.root).map_err(|why| reason(&self.root, why))?;
+        self.remember(&current)?;
+        self.clear_rename()
+    }
+
+    fn clear_rename(&self) -> Result<(), String> {
+        let path = self.home.join("pending-project-rename");
+        fs::remove_file(&path)
+            .and_then(|()| super::recovery::sync_dir(&self.home))
+            .map_err(|why| reason(&path, why))
+    }
+
     pub fn remember(&self, name: &str) -> Result<(), String> {
         let path = self.home.join("current-project");
         super::recovery::atomic_write(&path, name.as_bytes()).map_err(|e| reason(&path, e))
@@ -129,21 +181,7 @@ impl Directory {
         valid_name(name)?;
         let dst = self.root.join(name);
         match dst.symlink_metadata() {
-            Ok(m) if m.is_dir() => {
-                let journal = Journal::start(dst);
-                journal.flush(WAIT)?;
-                let initial = journal
-                    .recovered()
-                    .ok_or_else(|| format!("Project “{name}” has no saved state"))?
-                    .content
-                    .clone();
-                Ok(OpenFolder {
-                    name: name.to_owned(),
-                    initial,
-                    journal,
-                    label: format!("Open “{name}”"),
-                })
-            }
+            Ok(m) if m.is_dir() => Self::read_folder(name, dst, None),
             Ok(_) => Err(format!("“{name}” is not a project folder")),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let old = self.root.join(format!("{name}.kmproj"));
@@ -156,6 +194,27 @@ impl Directory {
             }
             Err(e) => Err(reason(&dst, e)),
         }
+    }
+
+    fn read_folder(
+        name: &str,
+        path: PathBuf,
+        stage: Option<PathBuf>,
+    ) -> Result<OpenFolder, String> {
+        let journal = Journal::start(path);
+        journal.flush(WAIT)?;
+        let initial = journal
+            .recovered()
+            .ok_or_else(|| format!("Project “{name}” has no saved state"))?
+            .content
+            .clone();
+        Ok(OpenFolder {
+            name: name.to_owned(),
+            initial,
+            journal,
+            label: format!("Open “{name}”"),
+            stage,
+        })
     }
 
     pub fn create(
@@ -194,40 +253,65 @@ impl Directory {
         label: &str,
     ) -> Result<OpenFolder, String> {
         valid_name(name)?;
-        let dst = self.root.join(name);
         let stage = super::recovery::staging_dir(&self.root)?;
         let journal = Journal::start(stage.clone());
         let build = || {
             journal.flush(WAIT)?;
             journal.initialize(&initial, label)?;
-            journal.rename_to(&dst)?;
             Ok(OpenFolder {
                 name: name.to_owned(),
                 journal: journal.clone(),
                 initial,
                 label: label.to_owned(),
+                stage: Some(stage.clone()),
             })
         };
         let result = build();
-        if result.is_err() {
-            journal.close(None, WAIT);
+        if result.is_err() && journal.finish(None, WAIT).is_ok() {
             let _ = fs::remove_dir_all(stage);
         }
         result
     }
 
     pub fn duplicate(&self, folder: &OpenFolder, name: &str) -> Result<OpenFolder, String> {
-        let target = self.root.join(name);
         self.available(name)?;
-        folder.journal.duplicate_to(&target)?;
-        self.open(name)
+        let stage = super::recovery::staging_dir(&self.root)?;
+        if let Err(why) = folder.journal.duplicate_to(&stage) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(why);
+        }
+        Self::read_folder(name, stage.clone(), Some(stage))
     }
 
     pub fn rename(&self, folder: &mut OpenFolder, name: &str) -> Result<(), String> {
+        self.recover_rename()?;
         self.available(name)?;
-        folder.journal.rename_to(&self.root.join(name))?;
+        if self.selection()?.as_deref() != Some(&folder.name) {
+            return Err("The selected project changed before rename".into());
+        }
+        let intent = self.home.join("pending-project-rename");
+        let bytes = serde_json::to_vec(&(&folder.name, name)).map_err(|e| e.to_string())?;
+        super::recovery::atomic_write(&intent, &bytes).map_err(|why| reason(&intent, why))?;
+        let old = self.root.join(&folder.name);
+        let new = self.root.join(name);
+        let result = folder
+            .journal
+            .rename_to(&new)
+            .and_then(|()| self.remember(name));
+        if let Err(why) = result {
+            if folder.journal.status().dir == new
+                && let Err(rollback) = folder.journal.rename_to(&old)
+            {
+                if folder.journal.status().dir == new {
+                    folder.name = name.to_owned();
+                }
+                return Err(format!("{why}. Could not restore the folder: {rollback}"));
+            }
+            self.recover_rename()?;
+            return Err(why);
+        }
         folder.name = name.to_owned();
-        Ok(())
+        self.clear_rename()
     }
 
     fn available(&self, name: &str) -> Result<(), String> {
@@ -281,7 +365,10 @@ impl Handle {
         let (view, mut capture) = self.capture(at, timeout)?;
         let rev = view.session.project.rev;
         let stamp = capture.as_ref().map(|c| (c.engine_instance, c.sequence));
-        let states = capture.as_mut().map(|c| std::mem::take(&mut c.states));
+        use super::sound::SoundUpdate;
+        let states = capture
+            .as_mut()
+            .map_or(SoundUpdate::Stored, SoundUpdate::captured);
         self.0
             .conductor
             .persist_sounds(rev, stamp, states, name.map(|(n, a)| (n.to_owned(), a)))
@@ -341,11 +428,18 @@ impl Handle {
             return Ok(None);
         }
         let stamp = source.as_ref().map(|c| (c.engine_instance, c.sequence));
-        self.0
+        let moved = self
+            .0
             .conductor
             .apply_cursor(request.action, rev, stamp)
             .recv_timeout(WAIT)
-            .map_err(|e| e.to_string())
+            .map_err(|why| why.to_string())?;
+        if moved.is_some()
+            && let Some(source) = source
+        {
+            source.cursor_applied();
+        }
+        Ok(moved)
     }
 
     pub(super) fn install(
@@ -367,25 +461,42 @@ impl Handle {
             .unwrap_or_else(|e| e.into_inner())
             .name
             .clone();
-        // The destination is locked and the outgoing write is durable before the selection moves.
-        self.0.directory.remember(&next.name)?;
-        let result = self
-            .0
-            .conductor
-            .open_folder(
-                rev,
-                session,
-                content.states.clone(),
-                author,
-                &next.label,
-                next.journal.sender(),
-            )
-            .recv()
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(str::to_owned));
-        let new_rev = match result {
+        let new_path = self.0.directory.root.join(&next.name);
+        let install = || {
+            if next.stage.is_some() {
+                if self.0.conductor.view().session.project.rev != rev {
+                    return Err("The project changed while opening".into());
+                }
+                next.journal.rename_to(&new_path)?;
+            }
+            self.0.directory.remember(&next.name)?;
+            self.0
+                .conductor
+                .open_folder(
+                    rev,
+                    session,
+                    content.states.clone(),
+                    author,
+                    &next.label,
+                    next.journal.sender(),
+                )
+                .recv()
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(str::to_owned))
+        };
+        let new_rev = match install() {
             Ok(rev) => rev,
             Err(error) => {
+                if let Some(stage) = &next.stage {
+                    if next.journal.status().dir == new_path {
+                        next.journal.rename_to(stage).map_err(|why| {
+                            format!("{error}. Could not withdraw {}: {why}", next.name)
+                        })?;
+                    }
+                    if next.journal.finish(None, WAIT).is_ok() {
+                        let _ = fs::remove_dir_all(stage);
+                    }
+                }
                 if previous_name != next.name {
                     self.0.directory.remember(&previous_name).map_err(|why| {
                         format!(
@@ -396,7 +507,9 @@ impl Handle {
                 return Err(error);
             }
         };
-        *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        let mut active = next.clone();
+        active.stage = None;
+        *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = active;
         Ok(new_rev)
     }
 }

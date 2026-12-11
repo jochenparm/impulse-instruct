@@ -53,6 +53,8 @@ const CONFIG: [&str; 10] = [
 pub enum Fail {
     /// It refused or could not run; the message says why.
     Error(String),
+    /// The configured Git executable has disappeared or lost execute permission.
+    Unavailable(String),
     /// It did not answer in time and was stopped.
     Stalled(String),
     /// It was stopped because the journal closes or has other work.
@@ -74,7 +76,7 @@ impl From<Fail> for String {
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fail::Error(why) | Fail::Stalled(why) => f.write_str(why),
+            Fail::Error(why) | Fail::Unavailable(why) | Fail::Stalled(why) => f.write_str(why),
             Fail::Stopped => f.write_str("git was stopped"),
         }
     }
@@ -87,6 +89,7 @@ pub fn env(dir: &Path) -> Vec<(&'static str, OsString)> {
     vec![
         ("GIT_DIR", dir.join(".git").into()),
         ("GIT_WORK_TREE", dir.into()),
+        ("GIT_COMMON_DIR", dir.join(".git").into()),
         ("GIT_CONFIG_NOSYSTEM", "1".into()),
         ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
         ("GIT_ATTR_NOSYSTEM", "1".into()),
@@ -157,7 +160,15 @@ fn inspect_owner(dir: &Path) -> Result<Owner, String> {
         }
     };
     if real_dir(&dir.join(".git"))? {
-        for path in ["objects", "refs", "refs/heads", "refs/tags", "info"] {
+        for path in [
+            "objects",
+            "objects/info",
+            "objects/pack",
+            "refs",
+            "refs/heads",
+            "refs/tags",
+            "info",
+        ] {
             real_dir(&dir.join(".git").join(path))?;
         }
         for rel in [
@@ -171,6 +182,15 @@ fn inspect_owner(dir: &Path) -> Result<Owner, String> {
             let path = dir.join(".git").join(rel);
             if file_type(&path)?.is_some_and(|t| !t.is_file()) {
                 return Err(format!("{} is not a regular Git file", path.display()));
+            }
+        }
+        for rel in [
+            "commondir",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+        ] {
+            if file_type(&dir.join(".git").join(rel))?.is_some() {
+                return Err(format!("Project Git storage redirects through {rel}"));
             }
         }
         let marker = dir.join(MARKER);
@@ -362,7 +382,13 @@ impl Git {
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr));
-        let mut child = cmd.spawn().map_err(|e| format!("git cannot run ({e})"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let why = format!("git cannot run ({e})");
+            match e.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => Fail::Unavailable(why),
+                _ => Fail::Error(why),
+            }
+        })?;
         drop(cmd);
         let stop = || self.cancelled.load(Ordering::Acquire) || give_way();
         let result = finish(&mut child, input, Instant::now() + timeout, &stop)?;
@@ -378,7 +404,6 @@ impl Git {
                 )))
             }
             Finished::Killed { timed_out } => {
-                clean_stale_locks(&self.dir)?;
                 if timed_out {
                     Err(Fail::Stalled(format!(
                         "git {what} gave no answer within {} s and was stopped",
@@ -572,26 +597,6 @@ pub fn ensure_exclude(repo: &Path) -> Result<(), String> {
         }
         updated.push_str("/local/\n");
         write_new(&exclude, updated.as_bytes())?;
-    }
-    Ok(())
-}
-
-/// Remove the locks a killed git leaves behind.  Only while no git of the
-/// journal runs: after a kill, or after [`Git::wait_for_orphans`].
-pub(super) fn clean_stale_locks(repo: &Path) -> Result<(), Fail> {
-    for rel in [
-        ".git/index.lock",
-        ".git/HEAD.lock",
-        ".git/config.lock",
-        ".git/refs/heads/main.lock",
-        ".git/packed-refs.lock",
-        ".git/gc.pid",
-    ] {
-        match std::fs::remove_file(repo.join(rel)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {rel}: {e}").into()),
-        }
     }
     Ok(())
 }
