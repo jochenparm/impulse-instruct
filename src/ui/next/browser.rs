@@ -2,6 +2,7 @@
 mod catalog;
 mod detail;
 mod preview;
+mod usage;
 
 use std::{
     sync::Arc,
@@ -22,10 +23,13 @@ use crate::{
     api::engine::EngineApi,
     engine::{preview::Previews, registry},
     library::Job,
-    ui::probe,
+    ui::{bounce::Export, midi_file::Files, probe},
 };
 
 pub(super) struct Browser {
+    files: Files,
+    export: Export,
+    usage: usage::Usage,
     query: String,
     expanded: [bool; 7],
     search_expanded: [bool; 7],
@@ -48,6 +52,9 @@ pub(super) struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            files: Files::default(),
+            export: Export::default(),
+            usage: Default::default(),
             query: String::new(),
             expanded: [true, false, true, false, false, false, false],
             search_expanded: [true; 7],
@@ -152,16 +159,20 @@ impl Browser {
         self.stop(engine);
         self.waveform.clear();
         self.message.clear();
+        if item.0 == Group::Files && item.1 == "midi" {
+            self.files.reveal();
+        }
         self.selected = Some(item);
     }
 
     fn rows(
         &mut self,
         ui: &mut Ui,
-        engine: &EngineApi,
         height: f32,
         project: &crate::model::Project,
-    ) {
+    ) -> Option<(Group, String)> {
+        let mut picked = None;
+        self.usage.refresh(project);
         let catalog = self.catalog.clone();
         let lower = self.query.to_lowercase();
         let words: Vec<_> = lower.split_whitespace().collect();
@@ -224,22 +235,11 @@ impl Browser {
                                 .selected
                                 .as_ref()
                                 .is_some_and(|(g, key)| *g == item.group && *key == item.key);
-                            let mut subtitle = item.description.as_str();
-                            let track_names;
-                            if item.group == Group::Instruments {
-                                track_names = project
-                                    .tracks
-                                    .iter()
-                                    .filter(|t| {
-                                        t.instrument.as_ref().is_some_and(|i| i.plugin == item.key)
-                                    })
-                                    .map(|t| t.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                if !track_names.is_empty() {
-                                    subtitle = &track_names;
-                                }
-                            }
+                            let subtitle = if item.group.plugin() {
+                                self.usage.label(&item.key)
+                            } else {
+                                &item.description
+                            };
                             let response = list_button(
                                 ui,
                                 &item.id(),
@@ -256,12 +256,13 @@ impl Browser {
                                     .dnd_set_drag_payload(DragPayload::Plugin(item.key.clone()));
                             }
                             if response.clicked() {
-                                self.select((item.group, item.key.clone()), engine);
+                                picked = Some((item.group, item.key.clone()));
                             }
                         }
                     }
                 }
             });
+        picked
     }
 }
 
@@ -331,7 +332,7 @@ fn list_button(
             }
             left.min.x += tokens::SPACE_XS;
         }
-        RowStyle::Item { .. } => left.min.x += tokens::SPACE_MD,
+        RowStyle::Item { .. } => left.min.x += tokens::ICON_SIZE + tokens::SPACE_XS,
     }
     if !right.is_empty() {
         let galley = ui.painter().layout_no_wrap(
@@ -347,12 +348,18 @@ fn list_button(
         if matches!(style, RowStyle::Item { .. }) {
             ui.painter().rect(
                 badge,
-                tokens::RADIUS_PILL,
-                tokens::CONTROL,
+                tokens::RADIUS_SMALL,
+                tokens::PANEL,
                 Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
                 egui::StrokeKind::Inside,
             );
         }
+        let suffix = if matches!(style, RowStyle::Group(..)) {
+            "count"
+        } else {
+            "format"
+        };
+        row_label(ui, &r, id, suffix, right, badge);
         let pos = badge.center() - galley.size() / 2.0;
         ui.painter().galley(pos, galley, tokens::TEXT_MUTED);
         left.set_right(badge.left() - tokens::SPACE_XS);
@@ -374,6 +381,9 @@ fn list_button(
             FontId::proportional(tokens::BODY),
             ink,
         );
+        let subtitle_rect =
+            egui::Rect::from_min_max(pos2(left.left(), left.center().y), left.right_bottom());
+        row_label(ui, &r, id, "usage", subtitle, subtitle_rect);
         paint.text(
             left.left_bottom(),
             Align2::LEFT_BOTTOM,
@@ -389,6 +399,24 @@ fn list_button(
     })
 }
 
+fn preview_button(ui: &mut Ui, label: &str, icon: Icon, playing: bool) -> egui::Response {
+    let button = Button::new((icon.text(), label))
+        .selected(playing)
+        .corner_radius(tokens::RADIUS_PILL)
+        .min_size(egui::Vec2::Y * tokens::BUTTON_HEIGHT);
+    let response = ui.add(button).accessible_name(label);
+    probe::identify(&response, "browser.preview");
+    response
+}
+
+// A painted row stays one click/drag target. Its visible secondary text
+// also has real label nodes, so its usage and format can be read separately.
+fn row_label(ui: &Ui, row: &egui::Response, id: &str, suffix: &str, text: &str, rect: egui::Rect) {
+    let label = ui.interact(rect, row.id.with(suffix), Sense::hover());
+    label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, row.enabled(), text));
+    probe::identify(&label, &format!("{id}.{suffix}"));
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     workspace: &mut Workspace,
@@ -402,34 +430,83 @@ pub(super) fn show(
         selection,
         browser,
         studio,
-        timeline,
         ..
     } = workspace;
     browser.read_if_due(engine);
-    let search = egui::Frame::new()
-        .fill(tokens::GROUND)
-        .corner_radius(tokens::RADIUS_PILL)
-        .inner_margin(egui::Margin::symmetric(
-            tokens::SPACE_SM as i8,
-            tokens::SPACE_XS as i8,
-        ))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(Icon::Search.text().color(tokens::TEXT_MUTED));
-                let width = (ui.available_width() - tokens::SPACE_XL).max(tokens::SPACE_MD);
-                let input = ui
-                    .add(
-                        TextEdit::singleline(&mut browser.query)
-                            .id_salt("browser.search")
-                            .hint_text("Search the library")
-                            .frame(egui::Frame::NONE)
-                            .desired_width(width),
-                    )
-                    .accessible_name("Search the library");
-                ui.weak("/");
-                input
-            })
-            .inner
+    let search = ui
+        .horizontal(|ui| {
+            let width =
+                (ui.available_width() - tokens::BUTTON_HEIGHT - ui.spacing().item_spacing.x)
+                    .max(tokens::SPACE_MD);
+            let search = ui
+                .allocate_ui_with_layout(
+                    vec2(width, tokens::BUTTON_HEIGHT),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(tokens::GROUND)
+                            .corner_radius(tokens::RADIUS_PILL)
+                            .inner_margin(egui::Margin::symmetric(
+                                tokens::SPACE_SM as i8,
+                                tokens::SPACE_XS as i8,
+                            ))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(Icon::Search.text().color(tokens::TEXT_MUTED));
+                                    let width = (ui.available_width() - tokens::SPACE_XL)
+                                        .max(tokens::SPACE_MD);
+                                    let input = ui
+                                        .add(
+                                            TextEdit::singleline(&mut browser.query)
+                                                .id_salt("browser.search")
+                                                .hint_text("Search the library")
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(width),
+                                        )
+                                        .accessible_name("Search the library");
+                                    ui.weak("/");
+                                    input
+                                })
+                                .inner
+                            })
+                            .inner
+                    },
+                )
+                .inner;
+            let menu = ui
+                .menu_button(
+                    egui_material_icons::icons::ICON_MORE_HORIZ
+                        .rich_text()
+                        .size(tokens::ICON_SIZE),
+                    |ui| {
+                        if ui
+                            .add_enabled_ui(browser.operation.is_none(), |ui| {
+                                super::kit::button(ui, "browser.rescan", "Rescan plugins")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            ui.close();
+                            let engine = engine.clone();
+                            browser.message = "Scanning plugins…".into();
+                            browser.operation = Some(Job::spawn("rescan plugins", move || {
+                                let count = engine.rescan.run(&engine.registry, || {
+                                    registry::refresh(&engine.helper, &engine.data_dir)
+                                })?;
+                                Ok(format!("{count} plugins"))
+                            }));
+                        }
+                        if super::kit::button(ui, "browser.audio", "Audio setup").clicked() {
+                            ui.close();
+                            studio.open_audio();
+                            state.view = View::Studio;
+                        }
+                    },
+                )
+                .response
+                .accessible_name("Browser menu");
+            probe::identify(&menu, "browser.menu");
+            search
         })
         .inner;
     probe::identify(&search, "browser.search");
@@ -445,10 +522,17 @@ pub(super) fn show(
     }
 
     let project = &view.session.project;
-    // Both scroll areas share the sidebar's top-down layout. Reserve room for
-    // the inspector even when the library contains thousands of entries.
-    let library_height = ui.available_height() * 0.45;
-    browser.rows(ui, engine, library_height, project);
+    // Keep controls under the pointer when the engine publishes a change (for
+    // example, a just-created track gains its destination and Load buttons).
+    // Only opening an editor deliberately gives the inspector more height.
+    let available = (ui.available_height() - ui.spacing().item_spacing.y).max(0.0);
+    let editor = browser.save || matches!(browser.selected, Some((Group::Files, _)));
+    let reserved = if editor {
+        available * 0.6
+    } else {
+        tokens::DETAIL_HEIGHT.min(available * 0.5)
+    };
+    let picked = browser.rows(ui, (available - reserved).max(tokens::ROW_HEIGHT), project);
     ScrollArea::vertical()
         .id_salt("browser.actions")
         .max_height(ui.available_height())
@@ -457,6 +541,7 @@ pub(super) fn show(
                 .fill(tokens::RAISED)
                 .corner_radius(tokens::RADIUS_MEDIUM)
                 .shadow(tokens::CONTROL_SHADOW)
+                .stroke(Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG))
                 .inner_margin(tokens::PANEL_INSET as i8)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -467,10 +552,7 @@ pub(super) fn show(
                         projects,
                         view,
                     }
-                    .show(ui, browser, || {
-                        state.view = View::Timeline;
-                        timeline.open_midi_files();
-                    });
+                    .show(ui, browser);
                     if !browser.message.is_empty() {
                         ui.label(&browser.message);
                     }
@@ -478,28 +560,10 @@ pub(super) fn show(
                         ui.label(why);
                     }
                 });
-            ui.add_space(tokens::SPACE_SM);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled_ui(browser.operation.is_none(), |ui| {
-                        super::kit::button(ui, "browser.rescan", "Rescan plugins")
-                    })
-                    .inner
-                    .clicked()
-                {
-                    let engine = engine.clone();
-                    browser.message = "Scanning plugins…".into();
-                    browser.operation = Some(Job::spawn("rescan plugins", move || {
-                        let count = engine.rescan.run(&engine.registry, || {
-                            registry::refresh(&engine.helper, &engine.data_dir)
-                        })?;
-                        Ok(format!("{count} plugins"))
-                    }));
-                }
-                if super::kit::button(ui, "browser.audio", "Audio setup").clicked() {
-                    studio.open_audio();
-                    state.view = View::Studio;
-                }
-            });
         });
+    if let Some(item) = picked {
+        // The new inspector and the space it occupies must appear together.
+        browser.select(item, engine);
+        ui.ctx().request_repaint();
+    }
 }

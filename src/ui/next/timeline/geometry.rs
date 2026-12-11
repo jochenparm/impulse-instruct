@@ -27,6 +27,10 @@ impl Axis {
         self.first + self.delta(x - self.rect.left())
     }
 
+    pub fn containing_bar(self, x: f32, bar: u32) -> u32 {
+        self.at(x) as u32 / bar * bar
+    }
+
     pub fn delta(self, points: f32) -> f64 {
         f64::from(points / self.rect.width().max(1.0)) * self.span
     }
