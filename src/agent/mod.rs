@@ -170,8 +170,13 @@ pub type Answer = (bool, Vec<Line>);
 
 enum Input {
     Prompt(String, Option<Sender<Answer>>),
-    Jam(bool),
+    Jam(bool, Option<u64>),
     Heat(f32),
+    Section {
+        epoch: u64,
+        start: u32,
+        action: jam::Adjustment,
+    },
     Voice(Option<String>),
     Heard(Recording),
 }
@@ -214,11 +219,23 @@ impl Handle {
 
     /// Start or stop the jam.
     pub fn jam(&self, on: bool) {
-        let _ = self.inputs.send(Input::Jam(on));
+        let _ = self.inputs.send(Input::Jam(on, None));
+    }
+
+    pub(crate) fn jam_in(&self, epoch: u64, on: bool) {
+        let _ = self.inputs.send(Input::Jam(on, Some(epoch)));
     }
 
     pub fn set_heat(&self, heat: f32) {
         let _ = self.inputs.send(Input::Heat(heat.clamp(0.0, 1.0)));
+    }
+
+    pub fn adjust_section(&self, epoch: u64, start: u32, action: jam::Adjustment) {
+        let _ = self.inputs.send(Input::Section {
+            epoch,
+            start,
+            action,
+        });
     }
 
     /// Choose the voice the Producer speaks in; `None` switches speech off.
@@ -970,8 +987,15 @@ impl Leader {
             select! {
                 recv(inbox) -> input => match input {
                     Ok(Input::Prompt(prompt, reply)) => self.prompts.push_back((prompt, reply)),
-                    Ok(Input::Jam(on)) => self.set_jam(on),
+                    Ok(Input::Jam(on, epoch)) => self.set_jam(on, epoch),
                     Ok(Input::Heat(heat)) => self.heat = heat,
+                    Ok(Input::Section { epoch, start, action }) => {
+                        let view = self.conductor.view();
+                        if epoch == self.epoch && epoch == view.epoch() && let Some(jam) = &mut self.jam {
+                            let bar = (self.conductor.clock().1 / f64::from(view.session.project.tempo.bar_ticks())) as u32;
+                            jam.adjust(start, bar, action);
+                        }
+                    }
                     Ok(Input::Voice(voice)) => self.voice = voice,
                     Ok(Input::Heard(clip)) => self.heard(clip),
                     Err(_) => return,
@@ -1264,7 +1288,11 @@ impl Leader {
         });
     }
 
-    fn set_jam(&mut self, on: bool) {
+    fn set_jam(&mut self, on: bool, expected: Option<u64>) {
+        let view = self.conductor.view();
+        if expected.is_some_and(|epoch| epoch != self.epoch || epoch != view.epoch()) {
+            return;
+        }
         if !on {
             if self.jam.take().is_some() {
                 self.say(vec![note("The jam stopped.")]);
@@ -1280,11 +1308,10 @@ impl Leader {
             )]);
             return;
         }
-        let view = self.conductor.view();
         let tempo = view.session.project.tempo;
         let (playing, tick) = self.conductor.clock();
         if !playing {
-            self.conductor.send(Transaction {
+            self.conductor.in_epoch(view.epoch()).send(Transaction {
                 author: Author::Agent(PRODUCER.into()),
                 label: format!("{PRODUCER}: start the jam"),
                 at: At::Now,
@@ -1353,7 +1380,7 @@ impl Leader {
             if launched {
                 jam.due = Arc::new(AtomicU32::new(switch));
             } else {
-                jam.due.store(switch, Ordering::Release);
+                jam.update_due();
             }
         }
     }
@@ -1506,6 +1533,7 @@ impl Leader {
                     if let Some(jam) = self.jam.as_mut() {
                         jam.launching = Some(jam::Launch {
                             scene: scene.id,
+                            start_bar: jam.state.section_start,
                             bar: at_bar,
                             owed: jam.owed().to_vec(),
                             landing: landing.clone(),

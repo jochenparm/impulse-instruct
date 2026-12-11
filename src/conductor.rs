@@ -190,7 +190,7 @@ pub enum Request {
     /// Commit a mixer gesture only while the project still owns its original running insert.
     InsertParamGesture(InsertParamTarget, Transaction, f64),
     /// Reply: the label of the change undone, if any.
-    Undo(Option<Sender<Option<String>>>, Option<u64>),
+    Undo(Option<Sender<Option<String>>>, Option<u64>, Option<u64>),
     Redo(Option<Sender<Option<String>>>, Option<u64>),
     /// Undo or redo until the retained step with this id is the current one.
     /// Reply: its label, if anything moved; a step no longer retained moves nothing.
@@ -824,10 +824,15 @@ impl Handle {
     }
 
     pub fn undo(&self) -> Receiver<Option<String>> {
+        self.undo_when_at(None)
+    }
+
+    /// Undo the step shown on an agent's card, only while that revision is current.
+    pub(crate) fn undo_when_at(&self, revision: Option<u64>) -> Receiver<Option<String>> {
         let (reply, outcome) = bounded(1);
         let _ = self
             .requests
-            .send(Request::Undo(Some(reply), self.edit_epoch));
+            .send(Request::Undo(Some(reply), self.edit_epoch, revision));
         outcome
     }
 
@@ -1120,14 +1125,19 @@ impl Conductor {
                     self.schedule(tx, Some(reply), None, Some(expect));
                 }
             }
-            Request::Undo(reply, epoch) | Request::Redo(reply, epoch)
+            Request::Undo(reply, epoch, _) | Request::Redo(reply, epoch)
                 if epoch.is_some_and(|epoch| epoch != self.epoch()) =>
             {
                 if let Some(reply) = reply {
                     let _ = reply.send(None);
                 }
             }
-            Request::Undo(reply, _) => {
+            Request::Undo(reply, _, Some(rev)) if self.session.project.rev != rev => {
+                if let Some(reply) = reply {
+                    let _ = reply.send(None);
+                }
+            }
+            Request::Undo(reply, _, _) => {
                 let current = self.session.project.clone();
                 let label = self.history.undo(current).map(|entry| {
                     self.restore(entry.state, format!("undo {}", entry.label));

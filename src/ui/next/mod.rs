@@ -50,6 +50,7 @@ struct Workspace {
     timeline: timeline::Timeline,
     browser: browser::Browser,
     devices: detail::Devices,
+    band: band::Band,
 }
 
 fn receive_track_plugin(
@@ -105,6 +106,7 @@ impl Shell {
                 timeline: timeline::Timeline::default(),
                 browser: browser::Browser::default(),
                 devices: Default::default(),
+                band: Default::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -178,6 +180,7 @@ impl eframe::App for Shell {
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
             self.workspace.devices = Default::default();
+            self.workspace.band = Default::default();
             self.projects.reset_project();
             self.workspace.studio.reset_project();
             self.ask = Default::default();
