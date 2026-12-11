@@ -1,64 +1,77 @@
-//! Background git-backed project journal.
+//! Background git-backed project journal, a shadow beside the project files.
 //!
-//! Writes a readable project folder (and commits to `refs/heads/main` through
-//! masked git plumbing when git 2.36 or newer is available) on a dedicated
-//! background thread.  The conductor submits changes without waiting, and git
-//! errors or a full disk never block editing or in-memory undo.
+//! Writes a readable project folder and commits it to `refs/heads/main` of a
+//! repository of its own (see [`super::git`]) on one background thread.  The
+//! conductor hands over changes without waiting; git errors, a git that hangs
+//! or a full disk never block editing, undo, exit or a signal.
 
 use std::collections::BTreeSet;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 
 use super::file::{Content, kept};
-use super::folder::{Files, is_local, read};
+use super::folder::{Files, is_local};
+use super::git::{
+    Fail, Git, MARKER, Owner, ensure_exclude, git_supported, loose_objects, owner, probe,
+};
+use super::recovery::{
+    Halt, atomic_write, prune_empty_parents, recover, try_lock_folder, unix_now, write_local_files,
+};
+pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
 use super::{Changes, States};
 use crate::command::digest::LogEntry;
 use crate::command::{Author, Session};
-use crate::engine::supervisor::{Seed, SlotKey};
+use crate::engine::supervisor::Seed;
 
-/// Minimum system git version required to run plumbing commits.
-pub const MIN_GIT_VERSION: (u32, u32) = (2, 36);
-/// Plugin states larger than 1 MiB commit only at checkpoints, open and close.
+/// Plugin states larger than 1 MiB commit only at checkpoints (a save, an
+/// open), before an undo or redo, and at close.
 pub const LARGE_STATE_BYTES: usize = 1024 * 1024;
-/// Default number of commits between stopped-only `git gc` runs.
-pub const DEFAULT_GC_THRESHOLD: u64 = 500;
+/// Default number of loose objects past which `git gc` runs while stopped.
+pub const DEFAULT_GC_THRESHOLD: u64 = 2000;
+/// Default time one git call may take before it is stopped.
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// More events waiting than this: the edits among them become one commit.
+pub const FOLD_AT: usize = 256;
+/// `git gc` may take this long; it also stops for any new event.
+const GC_TIMEOUT: Duration = Duration::from_secs(600);
 const STATE_POLL: Duration = Duration::from_secs(1);
-
-const LOCK_FILE: &str = "local/journal.lock";
+/// The longest wait between attempts to read back a folder that failed to.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// How long a close that timed out waits for the thread to stop its git.
+const CANCEL_GRACE: Duration = Duration::from_millis(200);
 
 /// Events handed to the journal thread without blocking the caller.
 pub enum JournalEvent {
     Landed {
-        session: Session,
+        session: Box<Session>,
         entry: LogEntry,
         /// `Some` when a whole project replaced the session (`open` / `reopen`).
         opened: Option<Vec<Seed>>,
+        /// An undo or redo.
+        restored: bool,
     },
     Transport {
         playing: bool,
     },
-    SlotState {
-        rev: u64,
-        slot: SlotKey,
-        plugin: String,
-        bytes: Vec<u8>,
-        force: bool,
-    },
+    /// Commit every plugin state, those over 1 MiB too: the states of
+    /// revision `rev` (a save's), used only while the journal is there.
     Checkpoint {
         rev: u64,
         label: String,
-        session: Session,
         states: Vec<Seed>,
     },
     Flush(Sender<Result<(), String>>),
-    Close(Vec<Seed>, Sender<Result<(), String>>),
+    /// A checkpoint labelled "Close session" (with the states of a revision,
+    /// if given), then the thread ends.
+    Close {
+        last: Option<(u64, Vec<Seed>)>,
+        reply: Sender<Result<(), String>>,
+    },
 }
 
 /// What the journal is doing and whether history is active.
@@ -68,28 +81,25 @@ pub struct JournalStatus {
     pub history_enabled: bool,
     pub git_version: Option<(u32, u32)>,
     pub history_off_reason: Option<String>,
+    /// Why the journal writes nothing now: a git that gave no answer (until
+    /// a commit succeeds again), a folder that could not be read back (until
+    /// it can), or a folder that is not the journal's (for this run).
+    pub stalled: Option<String>,
     pub last_error: Option<String>,
     pub head_oid: Option<String>,
     pub committed: u64,
-    pub commits_since_gc: u64,
-}
-
-/// Recovered folder state when reopening an existing journal folder.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Recovered {
-    pub content: Content,
-    pub head_oid: Option<String>,
-    pub rev: u64,
-    pub label: String,
-    pub lines: Vec<String>,
+    /// Loose objects in the repository when last counted.
+    pub loose_objects: u64,
 }
 
 /// Settings for [`Journal::start_with`], mainly for tests.
 #[derive(Clone, Debug)]
 pub struct JournalOpts {
     pub git_bin: PathBuf,
+    /// Loose objects past which `git gc` runs while stopped and idle.
     pub gc_threshold: u64,
     pub timestamp: Option<u64>,
+    pub git_timeout: Duration,
 }
 
 impl Default for JournalOpts {
@@ -98,6 +108,7 @@ impl Default for JournalOpts {
             git_bin: PathBuf::from("git"),
             gc_threshold: DEFAULT_GC_THRESHOLD,
             timestamp: None,
+            git_timeout: DEFAULT_GIT_TIMEOUT,
         }
     }
 }
@@ -107,8 +118,11 @@ impl Default for JournalOpts {
 pub struct JournalHandle {
     tx: Sender<JournalEvent>,
     status: Arc<RwLock<JournalStatus>>,
-    recovered: Option<Arc<Recovered>>,
-    engine: Arc<std::sync::OnceLock<(States, Changes)>>,
+    recovered: Arc<OnceLock<Option<Arc<Recovered>>>>,
+    engine: Arc<OnceLock<(States, Changes)>>,
+    cancelled: Arc<AtomicBool>,
+    /// Disconnected once the thread has ended.
+    done: Receiver<()>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -120,107 +134,86 @@ impl Journal {
         Self::start_with(dir, JournalOpts::default())
     }
 
-    /// Start the background journal on `dir` with explicit options.
+    /// Start the background journal on `dir` with explicit options.  Only
+    /// the folder's owner and its lock are looked at here; git and the
+    /// reading back run on the journal thread.
     pub fn start_with(dir: PathBuf, opts: JournalOpts) -> JournalHandle {
-        let local_dir = dir.join("local");
-        let lock = try_lock_folder(&local_dir, &dir.join(LOCK_FILE));
-        if lock.is_none() {
-            let reason = format!(
+        if let Owner::Foreign(why) = owner(&dir) {
+            log::warn!("journal: {why}; the journal leaves it alone");
+            return dormant_handle(dir, why);
+        }
+        let Some(lock) = try_lock_folder(&dir) else {
+            let why = format!(
                 "{} is used by another instance or cannot be written",
                 dir.display()
             );
-            log::warn!("journal: {reason}; shadow folder is off");
-            return dormant_handle(dir, reason);
-        }
-
-        let probe = probe_git(&opts.git_bin);
-        let (history_enabled, git_version, history_off_reason) = match probe {
-            Ok(ver) if git_supported(ver) => (true, Some(ver), None),
-            Ok(ver) => {
-                let why = format!(
-                    "git {}.{} is older than {}.{}; folder will be written without history",
-                    ver.0, ver.1, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
-                );
-                log::warn!("journal: {why}");
-                (false, Some(ver), Some(why))
-            }
-            Err(why) => {
-                let msg = format!("{why}; folder will be written without history");
-                log::warn!("journal: {msg}");
-                (false, None, Some(msg))
-            }
+            log::warn!("journal: {why}; shadow folder is off");
+            return dormant_handle(dir, why);
         };
-
-        let recovered = match recover_locked(&dir, &opts.git_bin, history_enabled) {
-            Ok(rec) => rec,
-            Err(why) => {
-                log::warn!("journal: could not reopen {}: {why}", dir.display());
-                None
-            }
-        };
-        let initial_head = recovered.as_ref().and_then(|r| r.head_oid.clone());
         let status = Arc::new(RwLock::new(JournalStatus {
             dir: dir.clone(),
-            history_enabled,
-            git_version,
-            history_off_reason,
-            last_error: None,
-            head_oid: initial_head.clone(),
-            committed: 0,
-            commits_since_gc: 0,
+            ..JournalStatus::default()
         }));
-
         let (tx, rx) = unbounded();
-        let initial_files = recovered
-            .as_ref()
-            .and_then(|r| super::folder::files(&r.content).ok())
-            .unwrap_or_default();
-        let initial_states = recovered
-            .as_ref()
-            .map(|r| r.content.states.clone())
-            .unwrap_or_default();
-
-        let status_bg = status.clone();
-        let recovered_arc = recovered.map(Arc::new);
-        let engine = Arc::new(std::sync::OnceLock::new());
-        let engine_bg = engine.clone();
-        let handle = std::thread::Builder::new()
+        let (done_tx, done) = bounded::<()>(0);
+        let recovered = Arc::new(OnceLock::new());
+        let engine = Arc::new(OnceLock::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            git: Git {
+                bin: opts.git_bin.clone(),
+                dir,
+                timeout: opts.git_timeout,
+                cancelled: cancelled.clone(),
+            },
+            opts,
+            history_enabled: false,
+            status: status.clone(),
+            engine: engine.clone(),
+            recovered_cell: recovered.clone(),
+            recovered: false,
+            foreign: false,
+            retry_at: Instant::now(),
+            retry_wait: STATE_POLL,
+            missed: Vec::new(),
+            last_changes: 0,
+            prev_files: Files::new(),
+            dirty_paths: BTreeSet::new(),
+            known_states: Vec::new(),
+            committed_states: Vec::new(),
+            states_given: false,
+            opened_early: false,
+            head_oid: None,
+            repo_ready: false,
+            playing: false,
+            gc_due: true,
+            last_session: None,
+            last_rev: 0,
+            deferred: None,
+        };
+        let spawned = std::thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
                 let _hold_lock = lock;
-                let worker = Worker {
-                    dir,
-                    opts,
-                    history_enabled,
-                    status: status_bg,
-                    engine: engine_bg,
-                    last_changes: 0,
-                    prev_files: initial_files,
-                    dirty_paths: BTreeSet::new(),
-                    last_states: initial_states,
-                    head_oid: initial_head,
-                    repo_ready: false,
-                    playing: false,
-                    commits_since_gc: 0,
-                };
+                let _done = done_tx;
                 worker.run(rx);
-            })
-            .ok();
-
-        if handle.is_none() {
-            log::error!("journal: failed to spawn background thread");
-            return dormant_handle(
-                status.read().unwrap_or_else(|e| e.into_inner()).dir.clone(),
-                "failed to spawn journal thread".into(),
-            );
-        }
-
+            });
+        let worker = match spawned {
+            Ok(worker) => worker,
+            Err(e) => {
+                log::error!("journal: failed to spawn background thread: {e}");
+                let dir = status.read().unwrap_or_else(|e| e.into_inner()).dir.clone();
+                return dormant_handle(dir, "failed to spawn journal thread".into());
+            }
+        };
         JournalHandle {
             tx,
             status,
-            recovered: recovered_arc,
+            recovered,
             engine,
-            worker: Arc::new(Mutex::new(handle)),
+            cancelled,
+            done,
+            worker: Arc::new(Mutex::new(Some(worker))),
         }
     }
 }
@@ -230,8 +223,9 @@ impl JournalHandle {
         self.tx.clone()
     }
 
-    /// Attach plugin state capture (`project_states_last_known` and
-    /// `state_changes`), polled on the journal thread when settled.
+    /// Attach the plugin states the engine last knows (a read that changes
+    /// nothing of the engine's) and the count of their changes, polled on
+    /// the journal thread when it is idle.
     pub fn engine(&self, states: States, changes: Changes) {
         let _ = self.engine.set((states, changes));
     }
@@ -243,319 +237,337 @@ impl JournalHandle {
             .clone()
     }
 
-    /// Snapshot recovered from disk on [`Journal::start`], if any existed.
-    pub fn recovered(&self) -> Option<&Recovered> {
-        self.recovered.as_deref()
+    /// What was read back from the folder, once the journal thread has
+    /// (after a [`flush`](Self::flush), say).
+    pub fn recovered(&self) -> Option<Arc<Recovered>> {
+        self.recovered.get().cloned().flatten()
     }
 
-    /// Submit a non-blocking flush marker and wait up to `timeout` for all
-    /// prior events to finish writing.
+    /// Wait up to `timeout` for every event before this one to be handled;
+    /// the journal's error or stall, if it has one.
     pub fn flush(&self, timeout: Duration) -> Result<(), String> {
         let (reply, rx) = bounded(1);
         if self.tx.send(JournalEvent::Flush(reply)).is_err() {
-            return Ok(());
+            return self.status().stalled.map_or(Ok(()), Err);
         }
         rx.recv_timeout(timeout)
             .map_err(|_| "journal flush timed out".to_string())?
     }
 
-    /// Flush pending events (forcing any held >1 MiB plugin states), and wait
-    /// for the background thread to stop.
-    pub fn close(&self, final_states: Vec<Seed>, timeout: Duration) {
-        let (reply, rx) = bounded(1);
-        if self
-            .tx
-            .send(JournalEvent::Close(final_states, reply))
-            .is_ok()
-        {
-            let _ = rx.recv_timeout(timeout);
+    /// Commit what was held back (plugin states over 1 MiB; `last`, the
+    /// states of a revision, if the journal is at that revision) and stop
+    /// the thread.  Waits up to `timeout` and a moment more to stop a git
+    /// under way; a journal still busy then is left behind, so exit and
+    /// signals never wait on git.
+    pub fn close(&self, last: Option<(u64, Vec<Seed>)>, timeout: Duration) {
+        let (reply, answer) = bounded(1);
+        let answered = self.tx.send(JournalEvent::Close { last, reply }).is_ok()
+            && answer.recv_timeout(timeout).is_ok();
+        if !answered {
+            self.cancelled.store(true, Ordering::Release);
+            if self.done.recv_timeout(CANCEL_GRACE) != Err(RecvTimeoutError::Disconnected) {
+                log::warn!("journal: still busy at close; left behind");
+                return;
+            }
         }
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
         }
     }
 }
 
 fn dormant_handle(dir: PathBuf, reason: String) -> JournalHandle {
     let (tx, _rx) = unbounded();
+    let (_, done) = bounded(0);
     let status = Arc::new(RwLock::new(JournalStatus {
         dir,
-        history_enabled: false,
-        git_version: None,
-        history_off_reason: Some(reason),
-        last_error: None,
-        head_oid: None,
-        committed: 0,
-        commits_since_gc: 0,
+        history_off_reason: Some(reason.clone()),
+        stalled: Some(reason),
+        ..JournalStatus::default()
     }));
     JournalHandle {
         tx,
         status,
-        recovered: None,
-        engine: Arc::new(std::sync::OnceLock::new()),
+        recovered: Arc::new(OnceLock::new()),
+        engine: Arc::new(OnceLock::new()),
+        cancelled: Arc::new(AtomicBool::new(true)),
+        done,
         worker: Arc::new(Mutex::new(None)),
     }
 }
 
-/// Reopen an existing journal folder on disk after an ungraceful exit (`SIGKILL`),
-/// locking `local/journal.lock` for the recovery read.
-pub fn reopen_repo(dir: &Path) -> Result<Option<Recovered>, String> {
-    reopen_repo_with(dir, Path::new("git"))
-}
-
-pub fn reopen_repo_with(dir: &Path, git_bin: &Path) -> Result<Option<Recovered>, String> {
-    let local_dir = dir.join("local");
-    let lock_path = dir.join(LOCK_FILE);
-    // A sibling `fork()`..`exec()` window can briefly duplicate an `O_CLOEXEC`
-    // descriptor before `exec` closes it; retry briefly before concluding locked.
-    let mut lock = None;
-    for attempt in 0..6 {
-        lock = try_lock_folder(&local_dir, &lock_path);
-        if lock.is_some() || attempt == 5 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let _lock = lock.ok_or_else(|| format!("{} is locked by a running instance", dir.display()))?;
-    let history = probe_git(git_bin).is_ok_and(git_supported);
-    recover_locked(dir, git_bin, history)
-}
-
-fn recover_locked(
-    dir: &Path,
-    git_bin: &Path,
-    history_on: bool,
-) -> Result<Option<Recovered>, String> {
-    if !dir.exists() {
-        return Ok(None);
-    }
-    clean_stale_temps(dir);
-    if history_on && dir.join(".git").exists() {
-        clean_stale_git_locks(dir);
-        let has_head = run_git(
-            git_cmd(git_bin, dir, &["rev-parse", "--verify", "--quiet", "HEAD"]),
-            None,
-        )
-        .is_ok();
-        if !has_head {
-            clean_uncommitted_worktree(dir);
-            return Ok(None);
-        }
-        ensure_exclude(dir)?;
-        run_git(
-            git_cmd(git_bin, dir, &["reset", "--hard", "--quiet", "HEAD"]),
-            None,
-        )?;
-        run_git(
-            git_cmd(git_bin, dir, &["clean", "-fdq", "-e", "/local"]),
-            None,
-        )?;
-        let head_raw = run_git(git_cmd(git_bin, dir, &["rev-parse", "HEAD"]), None)?;
-        let head_oid = String::from_utf8_lossy(&head_raw).trim().to_owned();
-        let msg_raw = run_git(
-            git_cmd(git_bin, dir, &["log", "-1", "--format=%B", "HEAD"]),
-            None,
-        )?;
-        let msg = String::from_utf8_lossy(&msg_raw);
-        let (label, lines, rev) = parse_commit_message(&msg).unwrap_or_else(|| {
-            (
-                msg.lines().next().unwrap_or("Recovered").to_owned(),
-                Vec::new(),
-                0,
-            )
-        });
-        let content = load_commit(git_bin, dir, "HEAD")?;
-        return Ok(Some(Recovered {
-            content,
-            head_oid: Some(head_oid),
-            rev,
-            label,
-            lines,
-        }));
-    }
-
-    if dir.join("kapellmeister.json").exists() {
-        let content = load_worktree(dir)?;
-        return Ok(Some(Recovered {
-            content,
-            head_oid: None,
-            rev: 0,
-            label: "Recovered folder".into(),
-            lines: Vec::new(),
-        }));
-    }
-    Ok(None)
-}
-
 struct Worker {
-    dir: PathBuf,
+    git: Git,
     opts: JournalOpts,
     history_enabled: bool,
     status: Arc<RwLock<JournalStatus>>,
-    engine: Arc<std::sync::OnceLock<(States, Changes)>>,
+    engine: Arc<OnceLock<(States, Changes)>>,
+    recovered_cell: Arc<OnceLock<Option<Arc<Recovered>>>>,
+    /// The folder was read back; nothing is written before.
+    recovered: bool,
+    /// The folder is not the journal's: nothing is written this run.
+    foreign: bool,
+    retry_at: Instant,
+    retry_wait: Duration,
+    /// Edits that landed before the folder was read back.
+    missed: Vec<LogEntry>,
     last_changes: u64,
     prev_files: Files,
     dirty_paths: BTreeSet<String>,
-    last_states: Vec<Seed>,
+    /// Every plugin's state as last known.
+    known_states: Vec<Seed>,
+    /// The states the folder holds: large ones lag until a checkpoint.
+    committed_states: Vec<Seed>,
+    /// States came with an event before the folder was read back.
+    states_given: bool,
+    /// A project was opened before the folder was read back.
+    opened_early: bool,
     head_oid: Option<String>,
     repo_ready: bool,
     playing: bool,
-    commits_since_gc: u64,
+    /// Loose objects should be counted when next idle and stopped.
+    gc_due: bool,
+    last_session: Option<Session>,
+    last_rev: u64,
+    /// An event taken from the queue while folding, handled next.
+    deferred: Option<JournalEvent>,
 }
 
 impl Worker {
     fn run(mut self, rx: Receiver<JournalEvent>) {
-        let mut last_session: Option<Session> = None;
-        let mut last_rev = 0u64;
-        loop {
-            let ev = match rx.recv_timeout(STATE_POLL) {
-                Ok(ev) => ev,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    self.poll_settled_states(last_session.as_ref(), last_rev);
-                    continue;
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        self.open();
+        while !self.git.cancelled.load(Ordering::Acquire) {
+            let ev = match self.deferred.take() {
+                Some(ev) => ev,
+                None => match rx.recv_timeout(STATE_POLL) {
+                    Ok(ev) => ev,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.idle(&rx);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
             };
             match ev {
                 JournalEvent::Landed {
                     session,
                     entry,
                     opened,
+                    restored,
                 } => {
-                    self.playing = session.perf.playing;
-                    last_rev = entry.rev;
+                    if opened.is_some() || restored {
+                        // History moves on: what was held back is kept first.
+                        self.commit_all("Keep plugin sounds");
+                    }
                     if let Some(states) = opened {
-                        self.last_states = kept(&session.project, &states);
-                    } else {
-                        self.last_states = kept(&session.project, &self.last_states);
+                        self.known_states = kept(&session.project, &states);
+                        self.committed_states = self.known_states.clone();
+                        self.states_given = true;
+                        self.opened_early |= !self.recovered;
                     }
-                    last_session = Some(session.clone());
-                    let res = self.commit_session(
-                        &session,
-                        &entry.author,
-                        &entry.label,
-                        &entry.lines,
-                        entry.rev,
-                        false,
-                    );
-                    self.record_outcome(res);
-                }
-                JournalEvent::Transport { playing } => {
-                    self.playing = playing;
-                }
-                JournalEvent::SlotState {
-                    rev,
-                    slot,
-                    plugin,
-                    bytes,
-                    force,
-                } => {
-                    if !keep_state(bytes.len(), force) {
-                        continue;
-                    }
-                    let next_states = merge_states(&self.last_states, slot, &plugin, &bytes);
-                    if next_states == self.last_states {
-                        continue;
-                    }
-                    self.last_states = next_states;
-                    last_rev = last_rev.max(rev);
-                    if let Some(session) = &last_session {
-                        let res = self.commit_session(
-                            session,
-                            &Author::User,
-                            "Update plugin sounds",
-                            &["Update plugin sounds".into()],
-                            last_rev,
-                            false,
-                        );
-                        self.record_outcome(res);
-                    }
-                }
-                JournalEvent::Checkpoint {
-                    rev,
-                    label,
-                    session,
-                    states,
-                } => {
                     self.playing = session.perf.playing;
-                    last_rev = rev;
-                    self.last_states = kept(&session.project, &states);
-                    last_session = Some(session.clone());
-                    let res = self.commit_session(
-                        &session,
-                        &Author::User,
-                        &label,
-                        std::slice::from_ref(&label),
-                        rev,
-                        true,
-                    );
-                    self.record_outcome(res);
+                    self.last_rev = entry.rev;
+                    self.last_session = Some(*session);
+                    let mut entries = vec![entry];
+                    if rx.len() >= FOLD_AT {
+                        self.fold(&rx, &mut entries);
+                    }
+                    self.commit_landed(entries);
+                }
+                JournalEvent::Transport { playing } => self.playing = playing,
+                JournalEvent::Checkpoint { rev, label, states } => {
+                    self.take_states(rev, states);
+                    self.commit_all(&label);
                 }
                 JournalEvent::Flush(reply) => {
-                    let err = self
-                        .status
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_error
-                        .clone();
-                    let _ = reply.send(match err {
-                        Some(e) => Err(e),
-                        None => Ok(()),
-                    });
+                    let _ = reply.send(self.outcome());
                 }
-                JournalEvent::Close(final_states, reply) => {
-                    if !final_states.is_empty()
-                        && let Some(session) = &last_session
-                    {
-                        let next_states = kept(&session.project, &final_states);
-                        if next_states != self.last_states {
-                            self.last_states = next_states;
-                            let res = self.commit_session(
-                                session,
-                                &Author::User,
-                                "Close session",
-                                &["Close session".into()],
-                                last_rev,
-                                true,
-                            );
-                            self.record_outcome(res);
-                        }
+                JournalEvent::Close { last, reply } => {
+                    if let Some((rev, states)) = last {
+                        self.take_states(rev, states);
                     }
-                    let err = self
-                        .status
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_error
-                        .clone();
-                    let _ = reply.send(match err {
-                        Some(e) => Err(e),
-                        None => Ok(()),
-                    });
+                    self.commit_all("Close session");
+                    let _ = reply.send(self.outcome());
                     break;
                 }
             }
+            self.maybe_gc(&rx);
+        }
+    }
 
-            if self.history_enabled
-                && rx.is_empty()
-                && should_gc(self.playing, self.commits_since_gc, self.opts.gc_threshold)
-            {
-                if let Err(why) = run_git(
-                    git_cmd(&self.opts.git_bin, &self.dir, &["gc", "--quiet"]),
-                    None,
-                ) {
-                    self.record_outcome(Err(why));
-                } else {
-                    self.commits_since_gc = 0;
+    /// Probe git and read the folder back.
+    fn open(&mut self) {
+        let cancelled = self.git.cancelled.clone();
+        let stop = move || cancelled.load(Ordering::Acquire);
+        let probed = probe(&self.opts.git_bin, self.opts.git_timeout, &stop);
+        let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
+        match probed {
+            Ok(ver) if git_supported(ver) => {
+                self.history_enabled = true;
+                status.git_version = Some(ver);
+            }
+            Ok(ver) => {
+                let why = format!(
+                    "git {}.{} is older than {}.{}; folder will be written without history",
+                    ver.0,
+                    ver.1,
+                    super::git::MIN_GIT_VERSION.0,
+                    super::git::MIN_GIT_VERSION.1
+                );
+                log::warn!("journal: {why}");
+                status.git_version = Some(ver);
+                status.history_off_reason = Some(why);
+            }
+            Err(why) => {
+                let why = format!("{why}; folder will be written without history");
+                log::warn!("journal: {why}");
+                status.history_off_reason = Some(why);
+            }
+        }
+        status.history_enabled = self.history_enabled;
+        drop(status);
+        self.try_recover();
+    }
+
+    fn try_recover(&mut self) {
+        match recover(&self.git, self.history_enabled) {
+            Ok(rec) => self.adopt(rec),
+            Err(Halt::Foreign(why)) => {
+                log::warn!("journal: {why}; the journal leaves it alone");
+                self.foreign = true;
+                self.status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stalled = Some(why);
+            }
+            Err(Halt::Failed(why)) => {
+                let why = format!(
+                    "{} could not be read back ({why}); nothing is written until it can",
+                    self.git.dir.display()
+                );
+                log::warn!("journal: {why}");
+                self.status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stalled = Some(why);
+                self.retry_at = Instant::now() + self.retry_wait;
+                self.retry_wait = (self.retry_wait * 2).min(RETRY_MAX);
+            }
+        }
+    }
+
+    /// Continue from what was read back, then commit what landed meanwhile.
+    fn adopt(&mut self, rec: Option<Recovered>) {
+        if let Some(rec) = &rec {
+            self.prev_files = match super::folder::files(&rec.content) {
+                Ok(files) => files,
+                Err(why) => {
+                    let why = format!("the folder read back cannot be written again: {why}");
                     self.status
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .commits_since_gc = 0;
+                        .stalled = Some(why);
+                    return;
+                }
+            };
+            self.head_oid = rec.head_oid.clone();
+            // What the folder holds, unless a project opened meanwhile.
+            if !self.opened_early {
+                self.committed_states = rec.content.states.clone();
+            }
+            if !self.states_given {
+                self.known_states = rec.content.states.clone();
+            }
+        }
+        self.recovered = true;
+        let _ = self.recovered_cell.set(rec.map(Arc::new));
+        {
+            let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
+            status.stalled = None;
+            status.head_oid = self.head_oid.clone();
+        }
+        let missed = std::mem::take(&mut self.missed);
+        if !missed.is_empty() {
+            self.commit_landed(missed);
+        }
+    }
+
+    /// Take the plain edits waiting behind the first into `entries`; an
+    /// undo, redo, open or any other event ends the fold.
+    fn fold(&mut self, rx: &Receiver<JournalEvent>, entries: &mut Vec<LogEntry>) {
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                JournalEvent::Landed {
+                    session,
+                    entry,
+                    opened: None,
+                    restored: false,
+                } => {
+                    self.playing = session.perf.playing;
+                    self.last_rev = entry.rev;
+                    self.last_session = Some(*session);
+                    entries.push(entry);
+                }
+                JournalEvent::Transport { playing } => self.playing = playing,
+                other => {
+                    self.deferred = Some(other);
+                    break;
                 }
             }
         }
     }
 
-    fn poll_settled_states(&mut self, last_session: Option<&Session>, last_rev: u64) {
+    /// Commit the session with `entries` (folded into one when several).
+    fn commit_landed(&mut self, mut entries: Vec<LogEntry>) {
+        let Some(session) = self.last_session.clone() else {
+            return;
+        };
+        let committed = kept(&session.project, &self.committed_states);
+        self.known_states = kept(&session.project, &self.known_states);
+        self.committed_states = pick_states(&committed, &self.known_states, false);
+        let entry = match entries.len() {
+            1 => entries.remove(0),
+            _ => fold_entries(&entries),
+        };
+        self.commit(&session, &entry);
+    }
+
+    /// The states of revision `rev`, if they are the session's.
+    fn take_states(&mut self, rev: u64, states: Vec<Seed>) {
+        match &self.last_session {
+            Some(session) if rev == self.last_rev => {
+                self.known_states = kept(&session.project, &states);
+                self.states_given = true;
+            }
+            _ => log::info!(
+                "journal: plugin states of revision {rev} ignored at {}",
+                self.last_rev
+            ),
+        }
+    }
+
+    /// Commit every known state, those over 1 MiB included, if any differs.
+    fn commit_all(&mut self, label: &str) {
+        let Some(session) = self.last_session.clone() else {
+            return;
+        };
+        let all = pick_states(&self.committed_states, &self.known_states, true);
+        if all == self.committed_states {
+            return;
+        }
+        self.committed_states = all;
+        self.commit(&session, &own_entry(self.last_rev, label));
+    }
+
+    fn idle(&mut self, rx: &Receiver<JournalEvent>) {
+        if !self.recovered && !self.foreign && Instant::now() >= self.retry_at {
+            self.try_recover();
+        }
+        self.poll_settled_states();
+        self.maybe_gc(rx);
+    }
+
+    fn poll_settled_states(&mut self) {
         let Some((states_fn, changes_fn)) = self.engine.get() else {
             return;
         };
@@ -563,105 +575,137 @@ impl Worker {
         if count == self.last_changes {
             return;
         }
-        let Some(session) = last_session else {
+        let Some(session) = self.last_session.clone() else {
             self.last_changes = count;
             return;
         };
+        // Refused while the engine is at another revision: asked again later.
         let Ok(captured) = states_fn(session.project.rev, false) else {
             return;
         };
         self.last_changes = count;
-        let next_states = kept(&session.project, &captured);
-        let filtered: Vec<Seed> = next_states
-            .iter()
-            .filter(|(slot, _, bytes)| {
-                keep_state(bytes.len(), false)
-                    || self
-                        .prev_files
-                        .contains_key(&super::folder::state_path(*slot))
-            })
-            .cloned()
-            .collect();
-        if filtered == self.last_states {
+        self.known_states = kept(&session.project, &captured);
+        self.states_given = true;
+        let next = pick_states(&self.committed_states, &self.known_states, false);
+        if next == self.committed_states {
             return;
         }
-        self.last_states = filtered;
-        let res = self.commit_session(
-            session,
-            &Author::User,
-            "Update plugin sounds",
-            &["Update plugin sounds".into()],
-            last_rev,
-            false,
-        );
+        self.committed_states = next;
+        self.commit(&session, &own_entry(self.last_rev, "Update plugin sounds"));
+    }
+
+    /// Pack the repository once enough loose objects gathered, only while
+    /// stopped and with nothing waiting; any new event stops it again.
+    fn maybe_gc(&mut self, rx: &Receiver<JournalEvent>) {
+        if !self.gc_due || !self.history_enabled || !self.writable() || self.playing {
+            return;
+        }
+        if !rx.is_empty() {
+            return;
+        }
+        self.gc_due = false;
+        let loose = loose_objects(&self.git.dir);
+        self.status
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .loose_objects = loose;
+        if !should_gc(self.playing, loose, self.opts.gc_threshold) {
+            return;
+        }
+        let cmd = self.git.command(&["gc", "--quiet"]);
+        match self.git.call(cmd, None, GC_TIMEOUT, &|| !rx.is_empty()) {
+            Ok(_) => {
+                self.status
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .loose_objects = loose_objects(&self.git.dir);
+            }
+            // It made way: again once idle and stopped.
+            Err(Fail::Stopped) => self.gc_due = true,
+            Err(fail) => self.record_outcome(Err(fail)),
+        }
+    }
+
+    fn writable(&self) -> bool {
+        self.recovered && !self.foreign
+    }
+
+    fn outcome(&self) -> Result<(), String> {
+        let status = self.status.read().unwrap_or_else(|e| e.into_inner());
+        match (&status.stalled, &status.last_error) {
+            (Some(why), _) | (None, Some(why)) => Err(why.clone()),
+            (None, None) => Ok(()),
+        }
+    }
+
+    fn commit(&mut self, session: &Session, entry: &LogEntry) {
+        if !self.writable() {
+            if !self.foreign {
+                self.missed.push(entry.clone());
+            }
+            return;
+        }
+        let res = self.commit_session(session, entry);
         self.record_outcome(res);
     }
 
-    fn record_outcome(&self, res: Result<(), String>) {
+    fn record_outcome(&self, res: Result<(), Fail>) {
         let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
         match res {
             Ok(()) => {
                 status.last_error = None;
+                status.stalled = None;
                 status.head_oid = self.head_oid.clone();
-                status.commits_since_gc = self.commits_since_gc;
             }
-            Err(why) => {
+            Err(Fail::Stopped) => {}
+            Err(Fail::Stalled(why)) => {
+                log::error!("journal: {why}");
+                status.stalled = Some(why.clone());
+                status.last_error = Some(why);
+            }
+            Err(Fail::Error(why)) => {
                 log::error!("journal: {why}");
                 status.last_error = Some(why);
             }
         }
     }
 
-    fn ensure_repo(&mut self) -> Result<(), String> {
+    fn ensure_repo(&mut self) -> Result<(), Fail> {
         if self.repo_ready {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        let dir = &self.git.dir;
+        std::fs::create_dir_all(dir.join("local"))
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         if self.history_enabled {
-            if !self.dir.join(".git").exists() {
-                run_git(
-                    git_cmd(
-                        &self.opts.git_bin,
-                        &self.dir,
-                        &["init", "--quiet", "-b", "main"],
-                    ),
-                    None,
-                )?;
+            if !dir.join(MARKER).is_file() {
+                if dir.join(".git").symlink_metadata().is_ok() {
+                    return Err(Fail::Error(format!(
+                        "{} holds a repository the journal did not make",
+                        dir.display()
+                    )));
+                }
+                self.git.init()?;
             }
-            ensure_exclude(&self.dir)?;
+            ensure_exclude(dir)?;
         }
         self.repo_ready = true;
         Ok(())
     }
 
-    fn commit_session(
-        &mut self,
-        session: &Session,
-        author: &Author,
-        label: &str,
-        lines: &[String],
-        rev: u64,
-        force_large_states: bool,
-    ) -> Result<(), String> {
+    fn commit_session(&mut self, session: &Session, entry: &LogEntry) -> Result<(), Fail> {
         self.ensure_repo()?;
-        let filtered_states: Vec<Seed> = self
-            .last_states
-            .iter()
-            .filter(|(slot, _, bytes)| {
-                keep_state(bytes.len(), force_large_states)
-                    || self
-                        .prev_files
-                        .contains_key(&super::folder::state_path(*slot))
-            })
-            .cloned()
-            .collect();
-        let content = Content::of(&session.project, &session.perf, filtered_states);
+        let content = Content::of(
+            &session.project,
+            &session.perf,
+            self.committed_states.clone(),
+        );
         let next = super::folder::files(&content)?;
+        let dir = self.git.dir.clone();
 
         let diff = diff_non_local(&self.prev_files, &next);
         for (path, bytes) in diff.writes {
-            let full = self.dir.join(&path);
+            let full = dir.join(&path);
             if let Some(parent) = full.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -671,9 +715,9 @@ impl Worker {
             self.prev_files.insert(path, bytes);
         }
         for path in diff.removals {
-            let full = self.dir.join(&path);
+            let full = dir.join(&path);
             let _ = std::fs::remove_file(&full);
-            prune_empty_parents(&self.dir, &full);
+            prune_empty_parents(&dir, &full);
             self.dirty_paths.insert(path.clone());
             self.prev_files.remove(&path);
         }
@@ -685,59 +729,45 @@ impl Worker {
                 index_paths.push(0);
             }
             if !index_paths.is_empty() {
-                run_git(
-                    git_cmd(
-                        &self.opts.git_bin,
-                        &self.dir,
-                        &["update-index", "--add", "--remove", "-z", "--stdin"],
-                    ),
-                    Some(&index_paths),
+                self.git.feed(
+                    &["update-index", "--add", "--remove", "-z", "--stdin"],
+                    index_paths,
                 )?;
             }
-            let tree_raw = run_git(
-                git_cmd(&self.opts.git_bin, &self.dir, &["write-tree"]),
-                None,
-            )?;
+            let tree_raw = self.git.run(&["write-tree"])?;
             let tree = String::from_utf8_lossy(&tree_raw).trim().to_owned();
 
-            let (name, email) = author_identity(author);
-            let msg = commit_message(label, lines, rev);
-            let mut commit_cmd = git_cmd(&self.opts.git_bin, &self.dir, &["commit-tree", &tree]);
+            let (name, email) = author_identity(&entry.author);
+            let msg = commit_message(&entry.label, &entry.lines, entry.rev);
+            let mut args = vec!["commit-tree", tree.as_str()];
             if let Some(parent) = &self.head_oid {
-                commit_cmd.args(["-p", parent]);
+                args.extend(["-p", parent.as_str()]);
             }
+            args.extend(["-m", msg.as_str()]);
             let ts = self.opts.timestamp.unwrap_or_else(unix_now);
             let date = format!("{ts} +0000");
+            let mut commit_cmd = self.git.command(&args);
             commit_cmd
-                .args(["-m", &msg])
                 .env("GIT_AUTHOR_NAME", &name)
                 .env("GIT_AUTHOR_EMAIL", &email)
                 .env("GIT_AUTHOR_DATE", &date)
-                .env("GIT_COMMITTER_NAME", "Kapellmeister")
-                .env("GIT_COMMITTER_EMAIL", "journal@kapellmeister.invalid")
                 .env("GIT_COMMITTER_DATE", &date);
-            let commit_raw = run_git(commit_cmd, None)?;
+            let commit_raw = self
+                .git
+                .call(commit_cmd, None, self.git.timeout, &|| false)?;
             let commit = String::from_utf8_lossy(&commit_raw).trim().to_owned();
 
-            let mut ref_cmd = git_cmd(
-                &self.opts.git_bin,
-                &self.dir,
-                &["update-ref", "refs/heads/main", &commit],
-            );
-            if let Some(parent) = &self.head_oid {
-                ref_cmd.arg(parent);
-            }
-            run_git(ref_cmd, None)?;
+            self.git.move_main(&commit, self.head_oid.as_deref())?;
             self.head_oid = Some(commit);
             self.dirty_paths.clear();
-            self.commits_since_gc += 1;
+            self.gc_due = true;
             self.status
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .committed += 1;
         }
         // `local/` files stay outside git and update only after a commit succeeds.
-        write_local_files(&self.dir, &self.prev_files, &next)?;
+        write_local_files(&dir, &self.prev_files, &next)?;
         self.prev_files.retain(|k, _| !is_local(k));
         for (k, v) in next {
             if is_local(&k) {
@@ -745,6 +775,16 @@ impl Worker {
             }
         }
         Ok(())
+    }
+}
+
+/// A change the journal makes itself (plugin sounds, a checkpoint).
+fn own_entry(rev: u64, label: &str) -> LogEntry {
+    LogEntry {
+        rev,
+        author: Author::User,
+        label: label.into(),
+        lines: vec![label.into()],
     }
 }
 
@@ -770,20 +810,6 @@ pub fn diff_non_local(prev: &Files, next: &Files) -> FileDiff {
         }
     }
     FileDiff { writes, removals }
-}
-
-/// Parse `"git version X.Y..."` into `(major, minor)`.
-pub fn parse_git_version(output: &str) -> Option<(u32, u32)> {
-    let rest = output.trim().strip_prefix("git version ")?;
-    let mut parts = rest.split(['.', ' ', '-', '\r', '\n']);
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
-    Some((major, minor))
-}
-
-/// Whether `version` meets Kapellmeister's minimum git requirement (`>= 2.36`).
-pub fn git_supported(version: (u32, u32)) -> bool {
-    version >= MIN_GIT_VERSION
 }
 
 /// Synthetic git author name and email for `author`.
@@ -839,294 +865,53 @@ pub fn parse_commit_message(msg: &str) -> Option<(String, Vec<String>, u64)> {
     Some((label, lines, rev))
 }
 
-/// Whether background `git gc` may run now: only while stopped and past `threshold`.
-pub fn should_gc(playing: bool, commits_since_gc: u64, threshold: u64) -> bool {
-    !playing && threshold > 0 && commits_since_gc >= threshold
+/// Several landed edits as one commit's entry: every label with its
+/// revision and author, the last revision, and the author if they share one.
+pub fn fold_entries(entries: &[LogEntry]) -> LogEntry {
+    let first = entries.first().map_or(0, |e| e.rev);
+    let last = entries.last().map_or(0, |e| e.rev);
+    let shared = entries
+        .first()
+        .map(|e| e.author.clone())
+        .filter(|a| entries.iter().all(|e| e.author == *a));
+    LogEntry {
+        rev: last,
+        author: shared.unwrap_or(Author::User),
+        label: format!("{} changes, revisions {first} to {last}", entries.len()),
+        lines: entries
+            .iter()
+            .map(|e| {
+                let who = author_identity(&e.author).0;
+                format!("{}: {} ({who})", e.rev, e.label)
+            })
+            .collect(),
+    }
 }
 
-/// Whether a plugin state of `bytes_len` should be committed now.
+/// Whether background `git gc` may run now: only while stopped and once
+/// `loose` objects reach `threshold`.
+pub fn should_gc(playing: bool, loose: u64, threshold: u64) -> bool {
+    !playing && threshold > 0 && loose >= threshold
+}
+
+/// Whether a plugin state of `bytes_len` may be committed with any change.
 pub fn keep_state(bytes_len: usize, force: bool) -> bool {
     force || bytes_len <= LARGE_STATE_BYTES
 }
 
-/// Replace or insert `slot`'s state into `existing`, keeping slot ordering stable.
-pub fn merge_states(existing: &[Seed], slot: SlotKey, plugin: &str, bytes: &[u8]) -> Vec<Seed> {
-    let mut next: Vec<Seed> = existing
+/// The states to commit: each `known` one, but one over 1 MiB only when
+/// `all` (a checkpoint); until then the `committed` bytes of its slot stay.
+pub fn pick_states(committed: &[Seed], known: &[Seed], all: bool) -> Vec<Seed> {
+    known
         .iter()
-        .filter(|(k, _, _)| *k != slot)
-        .cloned()
-        .collect();
-    next.push((slot, plugin.to_owned(), bytes.to_vec()));
-    next.sort_by_key(|(k, _, _)| *k);
-    next
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn try_lock_folder(local_dir: &Path, lock_path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(local_dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path)
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let temp = path.with_file_name(format!(
-        ".kapellmeister-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::File::create_new(&temp)?;
-    let res = file
-        .write_all(bytes)
-        .and_then(|()| std::fs::rename(&temp, path));
-    if res.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    res
-}
-
-fn write_local_files(dir: &Path, prev: &Files, next: &Files) -> Result<(), String> {
-    for (path, bytes) in next {
-        if is_local(path) && prev.get(path) != Some(bytes) {
-            let full = dir.join(path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        .filter_map(|seed| {
+            if keep_state(seed.2.len(), all) {
+                return Some(seed.clone());
             }
-            atomic_write(&full, bytes).map_err(|e| format!("write {}: {e}", full.display()))?;
-        }
-    }
-    for path in prev.keys() {
-        if is_local(path) && !next.contains_key(path) {
-            let _ = std::fs::remove_file(dir.join(path));
-        }
-    }
-    Ok(())
-}
-
-fn prune_empty_parents(root: &Path, file: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir == root {
-            break;
-        }
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
-}
-
-fn probe_git(git_bin: &Path) -> Result<(u32, u32), String> {
-    let out = Command::new(git_bin)
-        .arg("--version")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("git cannot run ({e})"))?;
-    if !out.status.success() {
-        return Err(format!("git --version exited with {}", out.status));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_git_version(&text).ok_or_else(|| format!("unrecognized git version: {}", text.trim()))
-}
-
-fn git_cmd(git_bin: &Path, repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(git_bin);
-    cmd.arg("-C")
-        .arg(repo)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"])
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("XDG_CONFIG_HOME", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    cmd
-}
-
-fn run_git(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("git failed to start: {e}"))?;
-    if let Some(bytes) = stdin_bytes {
-        let mut stdin = child.stdin.take().ok_or("missing git stdin")?;
-        stdin
-            .write_all(bytes)
-            .map_err(|e| format!("git stdin failed: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("git wait failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git failed ({}): {}", out.status, err.trim()));
-    }
-    Ok(out.stdout)
-}
-
-fn ensure_exclude(repo: &Path) -> Result<(), String> {
-    let exclude = repo.join(".git/info/exclude");
-    if let Some(parent) = exclude.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let current = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !current
-        .lines()
-        .any(|l| l.trim() == "local/" || l.trim() == "/local/")
-    {
-        let mut updated = current;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-        updated.push_str("/local/\n");
-        atomic_write(&exclude, updated.as_bytes()).map_err(|e| format!("exclude: {e}"))?;
-    }
-    Ok(())
-}
-
-fn clean_stale_git_locks(repo: &Path) {
-    for rel in [
-        ".git/index.lock",
-        ".git/HEAD.lock",
-        ".git/refs/heads/main.lock",
-        ".git/packed-refs.lock",
-        ".git/gc.pid",
-    ] {
-        let _ = std::fs::remove_file(repo.join(rel));
-    }
-}
-
-fn clean_stale_temps(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if entry.file_name().to_string_lossy().ends_with(".tmp")
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".kapellmeister-")
-        {
-            let _ = std::fs::remove_file(&p);
-        } else if entry.metadata().is_ok_and(|m| m.is_dir()) && entry.file_name() != ".git" {
-            clean_stale_temps(&p);
-        }
-    }
-}
-
-fn clean_uncommitted_worktree(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == ".git" || name == "local" {
-            continue;
-        }
-        let p = entry.path();
-        if entry.metadata().is_ok_and(|m| m.is_dir()) {
-            let _ = std::fs::remove_dir_all(p);
-        } else {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-fn load_commit(git_bin: &Path, repo: &Path, rev: &str) -> Result<Content, String> {
-    let tree = run_git(git_cmd(git_bin, repo, &["ls-tree", "-r", "-z", rev]), None)?;
-    let mut oids_paths = Vec::new();
-    let mut batch_in = Vec::new();
-    for entry in tree.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let tab = entry
-            .iter()
-            .position(|&b| b == b'\t')
-            .ok_or("malformed ls-tree entry")?;
-        let header = std::str::from_utf8(&entry[..tab]).map_err(|e| e.to_string())?;
-        let path = std::str::from_utf8(&entry[tab + 1..])
-            .map_err(|e| e.to_string())?
-            .to_owned();
-        let oid = header
-            .split_whitespace()
-            .nth(2)
-            .ok_or("missing object id in ls-tree")?;
-        batch_in.extend_from_slice(oid.as_bytes());
-        batch_in.push(b'\n');
-        oids_paths.push(path);
-    }
-
-    let blobs = run_git(
-        git_cmd(git_bin, repo, &["cat-file", "--batch"]),
-        Some(&batch_in),
-    )?;
-    let mut files = Files::new();
-    let mut cursor = 0usize;
-    for path in oids_paths {
-        let nl = blobs[cursor..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .ok_or("truncated cat-file header")?;
-        let hdr = std::str::from_utf8(&blobs[cursor..cursor + nl]).map_err(|e| e.to_string())?;
-        let size: usize = hdr
-            .split_whitespace()
-            .nth(2)
-            .ok_or("missing blob size")?
-            .parse()
-            .map_err(|e| format!("bad blob size: {e}"))?;
-        cursor += nl + 1;
-        let data = blobs[cursor..cursor + size].to_vec();
-        cursor += size + 1;
-        files.insert(path, data);
-    }
-    read(&files)
-}
-
-fn load_worktree(repo: &Path) -> Result<Content, String> {
-    fn collect(root: &Path, cur: &Path, out: &mut Files) -> Result<(), String> {
-        let entries = std::fs::read_dir(cur).map_err(|e| format!("readdir: {e}"))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            let meta = entry.metadata().map_err(|e| format!("stat: {e}"))?;
-            if meta.is_dir() {
-                collect(root, &p, out)?;
-            } else if meta.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-                out.insert(rel, bytes);
-            }
-        }
-        Ok(())
-    }
-    let mut files = Files::new();
-    collect(repo, repo, &mut files)?;
-    read(&files)
+            committed
+                .iter()
+                .find(|(slot, plugin, _)| *slot == seed.0 && *plugin == seed.1)
+                .cloned()
+        })
+        .collect()
 }
