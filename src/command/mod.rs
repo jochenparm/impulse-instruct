@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::routing::{BindingId, Endpoint, Match, RouteId, Rule};
 use crate::model::{
-    Active, AutoPoint, BusId, Clip, ClipId, Cond, InsertId, Instrument, LockTarget, LoopRegion,
-    MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId, Song,
-    SongSlot, SongTransport, StripRef, Tempo, Track, TrackId,
+    Active, AutoPoint, BusId, Clip, ClipId, Cond, DrumName, InsertId, Instrument, LockTarget,
+    LoopRegion, MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId,
+    Song, SongSlot, SongTransport, StripRef, Tempo, Track, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -92,6 +92,35 @@ pub struct NoteSpec {
 pub const BRIEF_MAX: usize = 2000;
 /// The longest style a player may have, in characters.
 pub const STYLE_MAX: usize = 500;
+/// The longest name a drum map gives a pitch, in characters.
+pub const DRUM_NAME_MAX: usize = 40;
+
+/// A drum map as a track keeps it: in pitch order, one name a pitch, each
+/// name trimmed and short enough for a step-grid row.
+pub(crate) fn drum_map(drums: &[DrumName]) -> Result<Vec<DrumName>, String> {
+    let mut map: Vec<DrumName> = Vec::with_capacity(drums.len());
+    for d in drums {
+        let name = d.name.trim();
+        if d.pitch > 127 {
+            return Err(format!("pitch {} is above 127", d.pitch));
+        }
+        if name.is_empty() || name.chars().count() > DRUM_NAME_MAX {
+            return Err(format!(
+                "pitch {} needs a name of 1 to {DRUM_NAME_MAX} characters",
+                d.pitch
+            ));
+        }
+        if map.iter().any(|m| m.pitch == d.pitch) {
+            return Err(format!("pitch {} is named twice", d.pitch));
+        }
+        map.push(DrumName {
+            pitch: d.pitch,
+            name: name.to_string(),
+        });
+    }
+    map.sort_by_key(|d| d.pitch);
+    Ok(map)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -111,6 +140,13 @@ pub enum Command {
     SetRole {
         track: TrackId,
         role: Role,
+    },
+    /// Name the drum sounds of a track's instrument by pitch, such as 36
+    /// "Kick" and 38 "Snare". The list replaces the old one; an empty list
+    /// removes it, and agents then assume the General MIDI drum layout.
+    SetDrumMap {
+        track: TrackId,
+        drums: Vec<DrumName>,
     },
     /// Give a track to a player agent by name, or to nobody.  An agent may
     /// do this only with a track that has no owner or is its own.
@@ -755,6 +791,11 @@ pub fn apply(
         Command::SetRole { track, role } => {
             writable_track(&project, author, *track)?;
             project = edit_track(project, *track, |t| Ok(Track { role: *role, ..t }))?;
+        }
+        Command::SetDrumMap { track, drums } => {
+            writable_track(&project, author, *track)?;
+            let drums = drum_map(drums).map_err(Refusal::Invalid)?;
+            project = edit_track(project, *track, |t| Ok(Track { drums, ..t }))?;
         }
         Command::SetOwner { track, owner } => {
             // The usual check does the work: locked tracks stay as they are,

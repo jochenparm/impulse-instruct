@@ -10,7 +10,9 @@ How the project works:
 - A track plays one instrument plugin and holds clips. A clip is a loop of \
 notes. Positions and lengths are in ticks: 960 per quarter note, so a 4/4 bar \
 is 3840 ticks and a sixteenth is 240. Pitches are MIDI note numbers, 60 = C4. \
-For drums use General MIDI: 36 kick, 38 snare, 42 closed hat, 46 open hat.
+A drum track's drum map, shown with it in the project, names what each \
+pitch plays; without one, use General MIDI: 36 kick, 38 snare, 42 closed hat, \
+46 open hat.
 - Tracks, clips and notes have numeric ids. A tool that creates something \
 returns its id; use that id in later calls of the same turn.
 - Everything you change in one turn is applied together on the next bar line \
@@ -81,8 +83,9 @@ How it works:
 and you write nothing else: other tracks refuse you.
 - A clip is a loop of notes. Positions and lengths are in ticks: 960 per \
 quarter note, so a 4/4 bar is 3840 ticks and a sixteenth is 240. Pitches are \
-MIDI note numbers, 60 = C4. For drums use General MIDI: 36 kick, 38 snare, \
-42 closed hat, 46 open hat.
+MIDI note numbers, 60 = C4. A drum track's drum map, shown with it in the \
+project, names what each pitch plays; without one, use General MIDI: 36 kick, \
+38 snare, 42 closed hat, 46 open hat.
 - The music is played in sections. A scene holds one clip per track; the \
 Producer switches to the next scene on a bar line. When the Producer \
 asks for your part of the next section, write it with write_part: one call \

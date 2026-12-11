@@ -678,3 +678,60 @@ fn note_commands_publish_the_limits_they_enforce() {
     assert_eq!(range(&cond["a"]), (Some(1.0), Some(16.0)));
     assert_eq!(range(&cond["b"]), (Some(1.0), Some(16.0)));
 }
+
+#[test]
+fn a_drum_map_names_pitches_in_order_and_the_agents_read_it() {
+    use crate::command::digest::summarize;
+    use crate::model::DrumName;
+    let set = |drums: &[(u8, &str)]| Command::SetDrumMap {
+        track: TrackId(0),
+        drums: drums
+            .iter()
+            .map(|&(pitch, name)| DrumName {
+                pitch,
+                name: name.into(),
+            })
+            .collect(),
+    };
+    let s = bass();
+    let mapped = run(
+        s.clone(),
+        Author::User,
+        vec![set(&[(42, " Closed hat "), (36, "Kick")])],
+    )
+    .unwrap()
+    .session;
+    let track = &mapped.project.tracks[0];
+    let names: Vec<(u8, &str)> = track
+        .drums
+        .iter()
+        .map(|d| (d.pitch, d.name.as_str()))
+        .collect();
+    assert_eq!(names, [(36, "Kick"), (42, "Closed hat")]);
+    assert_eq!(track.drum_name(42), Some("Closed hat"));
+    assert_eq!(track.drum_name(38), None);
+    let summary = summarize(&mapped.project, &mapped.perf, None);
+    assert!(
+        summary.contains("drum map: 36 Kick, 42 Closed hat"),
+        "{summary}"
+    );
+
+    let long = "x".repeat(41);
+    for bad in [
+        vec![(36, "Kick"), (36, "Kick 2")],
+        vec![(128, "Too high")],
+        vec![(38, "  ")],
+        vec![(38, long.as_str())],
+    ] {
+        assert!(run(s.clone(), Author::User, vec![set(&bad)]).is_err());
+    }
+    let mut unordered = mapped.project.clone();
+    let mut t = crate::model::Track::clone(&unordered.tracks[0]);
+    t.drums.reverse();
+    unordered.tracks[0] = std::sync::Arc::new(t);
+    assert!(crate::command::check::check(&mapped.project).is_ok());
+    assert!(crate::command::check::check(&unordered).is_err());
+
+    let cleared = run(mapped, Author::User, vec![set(&[])]).unwrap().session;
+    assert!(cleared.project.tracks[0].drums.is_empty());
+}

@@ -73,6 +73,16 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetRole { track, role } => {
             format!("set the role of {} to {role:?}", track_name(*track))
         }
+        Command::SetDrumMap { track, drums } if drums.is_empty() => {
+            format!("removed the drum map of {}", track_name(*track))
+        }
+        Command::SetDrumMap { track, drums } => {
+            format!(
+                "named {} drum sounds on {}",
+                drums.len(),
+                track_name(*track)
+            )
+        }
         Command::SetOwner { track, owner } => match owner {
             Some(owner) => format!("gave {} to {owner}", track_name(*track)),
             None => format!("released {}", track_name(*track)),
@@ -483,6 +493,14 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
                 if track.mix.mute { ", muted" } else { "" },
                 if track.mix.solo { ", solo" } else { "" }
             );
+        }
+        if !track.drums.is_empty() {
+            let names: Vec<String> = track
+                .drums
+                .iter()
+                .map(|d| format!("{} {}", d.pitch, d.name))
+                .collect();
+            out += &format!("  drum map: {}\n", names.join(", "));
         }
         let active = perf.active.get(&track.id).map(|a| a.clip);
         for clip in &track.clips {
