@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::command;
+use super::{assign_scene_cell, command};
 use crate::app::{App, Opts, SINE};
 use std::path::PathBuf;
 
@@ -10,37 +10,42 @@ fn get(app: &App, path: &str) -> Value {
     body
 }
 
-fn click(app: &App, label: &str) {
-    app.click(&app.find(label));
-}
-
 #[test]
 #[ignore = "requires virtual display and private sound server"]
 fn ci_11_tempo_change_and_drum_rows() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
     let created = command(&app, json!({"cmd":"add_track","name":"Kit","role":"drums"}));
-    let track = &created["created"][0]["track"];
-    command(
+    let track = created["created"][0]["track"].as_u64().unwrap();
+    let created = command(
         &app,
         json!({"cmd":"add_clip","track":track,"name":"Beat","bars":1,
         "notes":[{"start":0,"pitch":36,"len":240}]}),
     );
-
+    let clip = created["created"][0]["clip"].as_u64().unwrap();
+    let cell = assign_scene_cell(&app, track, clip);
     // The timeline's draft starts at 120 BPM. Make the current song tempo different.
     command(&app, json!({"cmd":"set_tempo","bpm":100}));
-    click(&app, "Timeline");
-    click(&app, "Change tempo there");
+    app.click(&app.by_id("view.timeline"));
+    app.click(&app.by_id("timeline.arrange"));
+    app.click(&app.by_id("timeline.tempo"));
+    app.click(&app.by_id("timeline.tempo.set"));
     app.until("tempo changes at bar two", 5.0, |app| {
         let project = &get(app, "/api/project")["project"];
         (project["tempo"]["bpm"] == 100.0
             && project["tempo_changes"] == json!([{"tick":3840,"bpm":120.0}]))
         .then_some(())
     });
-    app.find("bar 2: 120.0 BPM");
-
-    click(&app, "Steps");
-    app.right_click(&app.find("D2"));
-    click(&app, "Use the General MIDI names");
+    let marker = app.by_id("timeline.tempo.marker.3840");
+    assert_eq!(marker.name(), Some("120.0 BPM"));
+    app.click(&app.by_id("view.scenes"));
+    app.click(&app.by_id(&cell));
+    app.click(&app.by_id(&format!("clip.{clip}.steps")));
+    let row = |pitch| format!("track.{track}.drum.{pitch}.row");
+    app.right_click(&app.by_id(&row(38)));
+    app.click(&app.by_id(&format!("track.{track}.drums.gm")));
     app.until("General MIDI map saved on the kit track", 5.0, |app| {
         let project = get(app, "/api/project");
         let drums = &project["project"]["tracks"][0]["drums"];
@@ -54,8 +59,17 @@ fn ci_11_tempo_change_and_drum_rows() {
             .then_some(())
     });
     // These are the visible row labels after the naming menu has closed.
-    app.find("Bass Drum 1");
-    app.find("Acoustic Snare");
+    app.until(
+        "the named rows are visible with their menu dismissed",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            (tree.by_id(&format!("track.{track}.drums.gm")).is_none()
+                && tree.by_id(&row(36))?.name() == Some("Bass Drum 1")
+                && tree.by_id(&row(38))?.name() == Some("Acoustic Snare"))
+            .then_some(())
+        },
+    );
 }
 
 #[test]
