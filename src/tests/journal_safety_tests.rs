@@ -301,51 +301,65 @@ fn recovery_resuming_after_the_first_ref_move_creates_only_one_commit() {
     if !have_git() {
         return;
     }
-    let root = test_dir("bootstrap-ref");
-    let dir = root.join("project");
-    let (session, states) = project_with_sound();
-    save_project_step(
-        &dir,
-        &root.join("missing-git"),
-        &session,
-        1,
-        Some(states.clone()),
-    );
-    let marker = root.join("moved");
-    let slow = write_script(
-        &root,
-        "pause-after-ref",
-        &format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = for-each-ref ] && [ -f \"$GIT_DIR/refs/heads/main\" ]; then\n    git \"$@\" || exit 1\n    touch '{}'\n    exec sleep 15\n  fi\ndone\nexec git \"$@\"\n",
-            marker.display()
-        ),
-    );
-    let journal = Journal::start_with(
-        dir.clone(),
-        JournalOpts {
-            git_bin: slow,
-            ..Default::default()
-        },
-    );
-    wait_until("the first history ref", Duration::from_secs(5), || {
-        marker.exists()
-    });
-    let first = git_out(&dir, &["rev-parse", "main"]);
-    journal.close(None, Duration::from_millis(100));
-    let sound = dir.join("states/instrument-0.state");
-    let bytes = std::fs::read(&sound).unwrap();
-    std::fs::remove_file(&sound).unwrap();
-    assert!(crate::projects::journal::reopen_repo_with(&dir, &root.join("missing-git")).is_err());
-    assert_eq!(git_out(&dir, &["rev-parse", "main"]), first);
-    std::fs::write(&sound, bytes).unwrap();
-    let recovered = reopen_repo(&dir).unwrap().unwrap();
-    assert_eq!(
-        recovered.content,
-        Content::of(&session.project, &session.perf, states)
-    );
-    assert_eq!(recovered.head_oid.as_deref(), Some(first.trim()));
-    assert_eq!(git_out(&dir, &["rev-list", "--count", "main"]).trim(), "1");
-    std::fs::remove_dir_all(root).unwrap();
+    for remove_brief in [false, true] {
+        let root = test_dir("bootstrap-ref");
+        let dir = root.join("project");
+        let (mut session, states) = project_with_sound();
+        session.project.brief = "First brief".into();
+        save_project_step(
+            &dir,
+            &root.join("missing-git"),
+            &session,
+            1,
+            Some(states.clone()),
+        );
+        let marker = root.join("moved");
+        let slow = write_script(
+            &root,
+            "pause-after-ref",
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = for-each-ref ] && [ -f \"$GIT_DIR/refs/heads/main\" ]; then\n    git \"$@\" || exit 1\n    touch '{}'\n    exec sleep 15\n  fi\ndone\nexec git \"$@\"\n",
+                marker.display()
+            ),
+        );
+        let journal = Journal::start_with(
+            dir.clone(),
+            JournalOpts {
+                git_bin: slow,
+                ..Default::default()
+            },
+        );
+        wait_until("the first history ref", Duration::from_secs(5), || {
+            marker.exists()
+        });
+        let first = git_out(&dir, &["rev-parse", "main"]);
+        journal.close(None, Duration::from_millis(100));
+        let sound = dir.join("states/instrument-0.state");
+        let bytes = std::fs::read(&sound).unwrap();
+        std::fs::remove_file(&sound).unwrap();
+        assert!(
+            crate::projects::journal::reopen_repo_with(&dir, &root.join("missing-git")).is_err()
+        );
+        assert_eq!(git_out(&dir, &["rev-parse", "main"]), first);
+        std::fs::write(&sound, bytes).unwrap();
+        if remove_brief {
+            std::fs::remove_file(dir.join("brief.md")).unwrap();
+            session.project.brief.clear();
+        }
+        let recovered = reopen_repo(&dir).unwrap().unwrap();
+        assert_eq!(
+            recovered.content,
+            Content::of(&session.project, &session.perf, states)
+        );
+        if remove_brief {
+            assert_eq!(recovered.label, "Edited outside");
+            assert_eq!(git_out(&dir, &["rev-parse", "main^"]), first);
+        } else {
+            assert_eq!(recovered.head_oid.as_deref(), Some(first.trim()));
+            assert_eq!(git_out(&dir, &["rev-list", "--count", "main"]).trim(), "1");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -900,7 +914,7 @@ fn a_failed_read_at_start_keeps_the_history_and_waits() {
         let old_head = old_head.trim();
         let project_before = std::fs::read(repo.join("project.json")).unwrap();
 
-        let flag = dir.join("fail-once");
+        let flag = dir.join("refuse-read");
         std::fs::write(&flag, "").unwrap();
         let flaky = write_script(
             &dir,
@@ -909,7 +923,6 @@ fn a_failed_read_at_start_keeps_the_history_and_waits() {
                 "#!/bin/sh
 for arg in \"$@\"; do
   if [ \"$arg\" = \"{failing}\" ] && [ -f '{flag}' ]; then
-    rm -f '{flag}'
     echo 'fatal: could not read' >&2
     exit 128
   fi
@@ -918,6 +931,11 @@ exec git \"$@\"
 ",
                 flag = flag.display()
             ),
+        );
+        wait_until(
+            "the injected Git executable",
+            Duration::from_secs(8),
+            || crate::projects::git::probe(&flaky, Duration::from_secs(2), &|| false).is_ok(),
         );
         let journal = Journal::start_with(
             repo.clone(),
@@ -937,6 +955,7 @@ exec git \"$@\"
             .sender()
             .send(landed(sessions[3].clone(), 4, "After"))
             .unwrap();
+        std::fs::remove_file(flag).unwrap();
         wait_until("the journal to recover", Duration::from_secs(15), || {
             let status = journal.status();
             status.stalled.is_none() && status.committed == 1
@@ -1265,20 +1284,89 @@ fn history_resumption_commits_the_validated_snapshot_when_the_working_file_chang
         r#"#!/bin/sh
 for arg in "$@"; do
     if [ "$arg" = read-tree ] && [ ! -e "$GIT_WORK_TREE/local/changed" ]; then
+        cp "$GIT_WORK_TREE/project.json" "$GIT_WORK_TREE/local/captured-project"
         touch "$GIT_WORK_TREE/local/changed"
         printf 'external unfinished save' > "$GIT_WORK_TREE/project.json"
+    elif [ "$arg" = hash-object ] && [ ! -e "$GIT_WORK_TREE/local/payload-changed" ]; then
+        for stored in "$GIT_WORK_TREE"/local/write-set/[0-9]*; do
+            if cmp -s "$stored" "$GIT_WORK_TREE/local/captured-project"; then
+                printf 'other file contents' > "$GIT_WORK_TREE/local/replacement"
+                mv "$GIT_WORK_TREE/local/replacement" "$stored"
+                touch "$GIT_WORK_TREE/local/payload-changed"
+                break
+            fi
+        done
     fi
 done
 exec git "$@"
 "#,
     );
-    let _ = crate::projects::journal::reopen_repo_with(&dir, &git);
+    wait_until(
+        "the controlled history resumption",
+        Duration::from_secs(10),
+        || {
+            let result = crate::projects::journal::reopen_repo_with(&dir, &git);
+            if dir.join("local/changed").exists() {
+                return true;
+            }
+            assert!(result.is_ok(), "{}", result.unwrap_err());
+            false
+        },
+    );
+    assert!(dir.join("local/payload-changed").is_file());
     assert_eq!(git_out(&dir, &["show", "main:project.json"]), expected);
     assert_eq!(
         std::fs::read_to_string(dir.join("project.json")).unwrap(),
         "external unfinished save"
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_old_pending_write_without_its_git_base_preserves_an_external_deletion() {
+    if !have_git() {
+        return;
+    }
+    let dir = test_dir("unknown-preimage");
+    let mut edits = tempo_sessions(2).into_iter();
+    let journal = Journal::start(dir.clone());
+    journal
+        .sender()
+        .send(landed(edits.next().unwrap(), 1, "Start"))
+        .unwrap();
+    journal.flush(Duration::from_secs(8)).unwrap();
+    std::fs::write(dir.join("score"), "staged").unwrap();
+    git_out(&dir, &["add", "score"]);
+    journal
+        .sender()
+        .send(landed(edits.next().unwrap(), 2, "Pending"))
+        .unwrap();
+    assert!(journal.flush(Duration::from_secs(8)).is_err());
+    journal.close(None, Duration::from_secs(8));
+    let manifest = dir.join("local/write-set/intent.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    old["format"] = 1.into();
+    old.as_object_mut().unwrap().remove("before");
+    std::fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(old["parent"].is_string());
+    // Format 1 had no displaced-file records.
+    for entry in std::fs::read_dir(manifest.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("displaced-")
+        {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let project = dir.join("project.json");
+    std::fs::remove_file(&project).unwrap();
+    assert!(crate::projects::journal::reopen_repo_with(&dir, &dir.join("missing-git")).is_err());
+    assert!(!project.exists());
+    assert!(manifest.is_file());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

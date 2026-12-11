@@ -170,11 +170,12 @@ impl Handle {
         valid_name(name)?;
         let current = self.active();
         if current.name == name {
-            let rev = self.0.conductor.view().session.project.rev;
             if !current.journal.status().reopen_required {
-                return Ok(rev);
+                return Ok(self.0.conductor.view().session.project.rev);
             }
             self.wait_for_take()?;
+            let (view, _source) = self.capture(CaptureAt::Switch, lifecycle::WAIT)?;
+            let rev = view.session.project.rev;
             // Release the suspended writer. Opening the folder acquires its exclusive lock again.
             current.journal.close(None, lifecycle::WAIT);
             return self.install(&self.0.directory.open(name)?, author, Some(rev));
