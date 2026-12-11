@@ -35,7 +35,7 @@ pub struct ProducerPanel {
 pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
-    error: String,
+    pub(super) error: String,
 }
 
 /// The window's hiring form. It needs no model: the band lives in the project.
