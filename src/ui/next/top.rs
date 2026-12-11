@@ -105,14 +105,16 @@ fn split(row: f32, parts: Parts) -> Split {
     split
 }
 
-/// The project card's second line. Busy says only that a save, an open or an
-/// import is under way, not which.
-fn saved(status: &projects::Status) -> &'static str {
-    match (status.busy, status.dirty, status.name.is_some()) {
-        (true, _, _) => "working",
-        (false, true, _) => "unsaved changes",
-        (false, false, true) => "saved",
-        (false, false, false) => "not saved yet",
+/// The project card's second line.
+fn folder_status(status: &projects::Status) -> &'static str {
+    if status.error.is_some() {
+        "storage error"
+    } else if status.busy {
+        "project busy"
+    } else if !status.history_enabled {
+        "history off"
+    } else {
+        "always saved"
     }
 }
 
@@ -148,7 +150,7 @@ fn project_card(ui: &Ui, status: &projects::Status, words: bool) -> (egui::Butto
         );
     });
     let mut job = LayoutJob::default();
-    let name = history::shorten(status.name.as_deref().unwrap_or("Untitled"), NAME_CHARS);
+    let name = history::shorten(&status.name, NAME_CHARS);
     job.append(
         &name,
         0.0,
@@ -156,7 +158,7 @@ fn project_card(ui: &Ui, status: &projects::Status, words: bool) -> (egui::Butto
     );
     job.append("\n", 0.0, egui::TextFormat::default());
     job.append(
-        saved(status),
+        folder_status(status),
         0.0,
         egui::TextFormat::simple(FontId::proportional(t::CAPTION), t::TEXT_MUTED),
     );
@@ -268,7 +270,11 @@ impl Shell {
             Some(ask::Action::Show(next)) => self.window.view = next,
             Some(ask::Action::Undo) => drop(self.workspace.handle.undo()),
             Some(ask::Action::Redo) => drop(self.workspace.handle.redo()),
-            Some(ask::Action::Save) => self.projects.save(),
+            Some(ask::Action::Checkpoint) => {
+                if let Some(projects) = projects {
+                    self.projects.checkpoint(ui.ctx(), projects);
+                }
+            }
             None => {}
         }
 
@@ -473,21 +479,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_card_says_whether_the_project_is_saved() {
-        let status = |name: Option<&str>, dirty, busy| projects::Status {
-            name: name.map(str::to_string),
-            dirty,
-            busy,
+    fn the_card_reports_the_project_folder_status() {
+        let mut status = projects::Status {
+            name: "Night".into(),
+            busy: false,
+            history_enabled: true,
+            history_off_reason: None,
+            checkpoints: Vec::new(),
+            error: None,
         };
-        assert_eq!(saved(&status(Some("Night"), false, false)), "saved");
-        assert_eq!(
-            saved(&status(Some("Night"), true, false)),
-            "unsaved changes"
-        );
-        assert_eq!(saved(&status(None, false, false)), "not saved yet");
-        // Busy may be an open or an import as well as a save.
-        assert_eq!(saved(&status(None, true, true)), "working");
-        assert_eq!(saved(&status(Some("Night"), false, true)), "working");
+        assert_eq!(folder_status(&status), "always saved");
+        status.history_enabled = false;
+        assert_eq!(folder_status(&status), "history off");
+        status.busy = true;
+        assert_eq!(folder_status(&status), "project busy");
+        status.error = Some("disk full".into());
+        assert_eq!(folder_status(&status), "storage error");
     }
 
     /// Widths the top row measures with the reference tracks.

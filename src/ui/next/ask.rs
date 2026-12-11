@@ -30,13 +30,13 @@ pub(super) enum Action {
     Show(View),
     Undo,
     Redo,
-    Save,
+    Checkpoint,
 }
 
 const ACTIONS: [(&str, Action); 7] = [
     ("undo", Action::Undo),
     ("redo", Action::Redo),
-    ("save", Action::Save),
+    ("checkpoint", Action::Checkpoint),
     ("scenes", Action::Show(View::Scenes)),
     ("timeline", Action::Show(View::Timeline)),
     ("stage", Action::Show(View::Stage)),
@@ -528,7 +528,7 @@ mod tests {
         );
         assert_eq!(ask("undo"), Ok(Ask::Action(Action::Undo)));
         assert_eq!(ask("/Stage"), Ok(Ask::Action(Action::Show(View::Stage))));
-        assert_eq!(ask(" save "), Ok(Ask::Action(Action::Save)));
+        assert_eq!(ask(" checkpoint "), Ok(Ask::Action(Action::Checkpoint)));
         for request in [
             "play some jazz",
             "undo the drums",

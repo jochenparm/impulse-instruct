@@ -176,9 +176,19 @@ impl Projects {
         self.worker = self.worker.take().filter(|(_, switches)| *switches);
     }
 
-    /// Save at the next chance, as Ctrl+S does.
-    pub fn save(&mut self) {
-        self.queued = true;
+    pub(super) fn checkpoint(&mut self, ctx: &Context, projects: &Handle) {
+        if self.ready(projects) {
+            let status = projects.status();
+            if status.history_enabled {
+                self.run(ctx, projects, Action::Name(Naming::Checkpoint));
+            } else {
+                self.dialog = Some(Dialog::Error(
+                    status
+                        .history_off_reason
+                        .unwrap_or_else(|| CHECKPOINT_NEEDS_GIT.into()),
+                ));
+            }
+        }
     }
 
     pub fn has_dialog(&self) -> bool {
