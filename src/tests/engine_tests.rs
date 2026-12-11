@@ -33,6 +33,10 @@ const LIMITER_DELAY: usize = 24;
 const SAMPLES_PER_TICK: usize = 25;
 const TRACK: TrackId = TrackId(0);
 
+#[path = "g2_boundary_fallback.rs"]
+mod g2_boundary_fallback;
+#[path = "g2_boundary_params.rs"]
+mod g2_boundary_params;
 #[path = "p14_engine_tests.rs"]
 mod p14;
 #[path = "p17_engine_tests.rs"]
@@ -1211,4 +1215,71 @@ fn stale_device_window_requests_cannot_reach_a_replacement_slot() {
             .slot_reload_for(instrument, new_epoch)
             .is_err()
     );
+}
+
+#[test]
+fn before_load_reports_small_live_states_and_leaves_dormant_bytes_for_boundaries() {
+    use crate::command::Created;
+    use supervisor::{CaptureAt, SlotKey};
+
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let add_insert = |rig: &Rig, strip, plugin: &str| {
+        let added = rig.submit(vec![Command::AddInsert {
+            strip,
+            plugin: plugin.into(),
+            at: None,
+        }]);
+        let [Created::Insert(insert)] = added.created[..] else {
+            panic!("expected an insert")
+        };
+        SlotKey::Insert { insert }
+    };
+    let added = rig.submit(vec![Command::AddTrack {
+        name: "No input".into(),
+        role: None,
+    }]);
+    let [Created::Track(track)] = added.created[..] else {
+        panic!("expected a track")
+    };
+    let dormant = add_insert(&rig, StripRef::Track { track }, DELAY);
+    let large = (dormant, DELAY.into(), vec![0x5a; 1024 * 1024 + 1]);
+    let session = rig.handle.view().session.clone();
+    rig.open(session, vec![large.clone()]);
+    let empty = add_insert(&rig, StripRef::Master, PLAIN);
+    rig.wait_for("the effect with no state to run", |slots| {
+        slots
+            .iter()
+            .any(|s| s.slot == empty && s.state == SlotState::Running)
+    });
+    let sound = sine_state(0.25, 1.0);
+    rig.supervisor.set_state(TRACK, sound.clone()).unwrap();
+    let (send, receive) = crossbeam_channel::bounded(1);
+    rig.supervisor
+        .before_load_with_sequence(move |_, states, _| {
+            send.send(states).unwrap();
+        });
+    add_insert(&rig, StripRef::Master, DELAY);
+    let states = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        states.iter().all(|(key, ..)| *key != dormant),
+        "starting an unrelated effect published the dormant plugin state"
+    );
+    assert!(states.contains(&(SlotKey::Instrument { track: TRACK }, SINE.into(), sound)));
+    assert!(states.contains(&(empty, PLAIN.into(), Vec::new())));
+
+    let view = rig.handle.view();
+    let saved = rig
+        .supervisor
+        .capture_boundary(
+            view.epoch(),
+            view.session.project.rev,
+            CaptureAt::Checkpoint,
+        )
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(saved.states.contains(&large));
 }
