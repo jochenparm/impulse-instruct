@@ -35,16 +35,24 @@ pub fn tier(scenario: &str) -> &str {
     scenario.split('_').next().unwrap_or(scenario)
 }
 
+/// What the session spent, from the Producer panel's line (`... $0.012
+/// of $0.50`).
+pub fn spent_usd(line: &str) -> Option<f64> {
+    let (_, rest) = line.split_once('$')?;
+    rest.split_once(" of $")?.0.parse().ok()
+}
+
 /// One row of `report.md`, under a header the first row writes.
-pub fn row(scenario: &str, passed: bool, seconds: f64) -> String {
+pub fn row(scenario: &str, passed: bool, seconds: f64, spent: Option<f64>) -> String {
     let result = if passed { "passed" } else { "FAILED" };
+    let spent = spent.map_or("?".into(), |usd| format!("${usd:.3}"));
     format!(
-        "| {scenario} | {} | {result} | {seconds:.1} |\n",
+        "| {scenario} | {} | {result} | {seconds:.1} | {spent} |\n",
         tier(scenario)
     )
 }
 
-pub fn append(scenario: &str, passed: bool, seconds: f64) {
+pub fn append(scenario: &str, passed: bool, seconds: f64, spent: Option<f64>) {
     let path = run_dir().join("report.md");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -52,9 +60,10 @@ pub fn append(scenario: &str, passed: bool, seconds: f64) {
         .open(&path)
         .expect("report.md");
     if file.metadata().is_ok_and(|m| m.len() == 0) {
-        let _ = file.write_all(b"| Scenario | Tier | Result | Seconds |\n|---|---|---|---|\n");
+        let _ = file
+            .write_all(b"| Scenario | Tier | Result | Seconds | Spend |\n|---|---|---|---|---|\n");
     }
-    let _ = file.write_all(row(scenario, passed, seconds).as_bytes());
+    let _ = file.write_all(row(scenario, passed, seconds, spent).as_bytes());
 }
 
 #[cfg(test)]
@@ -64,12 +73,24 @@ mod tests {
     #[test]
     fn a_row_names_the_tier_and_the_result() {
         assert_eq!(
-            row("ci_01_sound", true, 12.345),
-            "| ci_01_sound | ci | passed | 12.3 |\n"
+            row("ci_01_sound", true, 12.345, Some(0.0)),
+            "| ci_01_sound | ci | passed | 12.3 | $0.000 |\n"
         );
         assert_eq!(
-            row("billed_05_producer", false, 3.0),
-            "| billed_05_producer | billed | FAILED | 3.0 |\n"
+            row("billed_05_producer", false, 3.0, None),
+            "| billed_05_producer | billed | FAILED | 3.0 | ? |\n"
         );
+    }
+
+    #[test]
+    fn the_spend_is_read_from_the_panel_line() {
+        assert_eq!(spent_usd("gpt-6.1-terra, $0.012 of $0.50"), Some(0.012));
+        assert_eq!(spent_usd("$0.000 of $0.50"), Some(0.0));
+        assert_eq!(
+            spent_usd("script is working ... $0.000 of $0.50"),
+            Some(0.0)
+        );
+        assert_eq!(spent_usd("Track 1"), None);
+        assert_eq!(spent_usd("costs $3"), None);
     }
 }

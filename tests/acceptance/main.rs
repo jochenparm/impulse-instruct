@@ -13,6 +13,7 @@
 mod app;
 mod control;
 mod keyboard;
+mod producer;
 mod report;
 mod sound;
 mod tree;
@@ -24,7 +25,12 @@ mod step00;
 mod step01;
 mod step01_surge;
 mod step02;
+mod step04_agent;
+mod step05;
+mod step06;
+mod step08;
 mod step08_surge;
+mod step09;
 mod step12;
 
 mod window;

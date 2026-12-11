@@ -35,6 +35,10 @@ pub struct Opts {
     /// The session's spending limit in dollars (`budget_usd`; the app
     /// takes 0 as no limit, so a real model needs more).
     pub budget: f64,
+    /// Without a `model`: what the stand-in answers and hears
+    /// (`--mock-script`, the format in `src/llm/mock.rs`) instead of the
+    /// keywords of `--mock`.
+    pub script: Option<Value>,
 }
 
 impl Default for Opts {
@@ -44,6 +48,7 @@ impl Default for Opts {
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,
+            script: None,
         }
     }
 }
@@ -212,6 +217,10 @@ impl App {
             config["roles"] = json!({ "producer": model, "player": model });
         }
         write(&work.join("config.json"), &config.to_string());
+        if let Some(script) = &opts.script {
+            assert!(opts.model.is_none(), "a script stands in for the model");
+            write(&work.join("script.json"), &script.to_string());
+        }
         std::fs::copy(repo.join("styles.json"), work.join("styles.json")).expect("styles.json");
         let opened = dir.join("xdg-open.log");
         let opener = bin.join("xdg-open");
@@ -277,9 +286,10 @@ impl App {
             args.extend(["--osc-port".into(), "0".into()]);
         }
         let mut keys = Vec::new();
-        match &opts.model {
-            None => args.push("--mock".into()),
-            Some(_) => {
+        match (&opts.model, &opts.script) {
+            (None, None) => args.push("--mock".into()),
+            (None, Some(_)) => args.extend(["--mock-script".into(), "script.json".into()]),
+            (Some(_), _) => {
                 for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
                     if let Ok(value) = std::env::var(key) {
                         keys.push((key, value));
@@ -779,6 +789,38 @@ impl App {
         samples
     }
 
+    /// The app's output from now on, until [`App::stop_recording`].
+    pub fn start_recording(&self) -> sound::Recorder {
+        sound::Recorder::start(&self.env)
+    }
+
+    /// What `recorder` heard, mono at [`sound::RATE`]; kept as evidence.
+    pub fn stop_recording(&self, recorder: sound::Recorder) -> Vec<f32> {
+        let samples = recorder.finish();
+        self.last_sound.replace(samples.clone());
+        samples
+    }
+
+    /// Plays mono `samples` at [`sound::RATE`] into the app's microphone
+    /// and returns once they have played.
+    pub fn speak(&self, samples: &[f32]) {
+        sound::play(&self.env, samples);
+    }
+
+    /// The Producer panel's line: the model of its last turn and what the
+    /// session spent (`gpt-6.1-terra, $0.012 of $0.50`).
+    pub fn spend_line(&self) -> Option<String> {
+        let (status, tree) = self.get("/api/ui/tree");
+        let tree: Tree = serde_json::from_value(tree)
+            .ok()
+            .filter(|_| status == 200)?;
+        tree.nodes
+            .iter()
+            .filter_map(Node::name)
+            .find(|name| report::spent_usd(name).is_some())
+            .map(String::from)
+    }
+
     /// Sends `signal` to the app and waits for it to end.
     pub fn stop(&self, signal: Signal) -> ExitStatus {
         let pid = self.pid().expect("the app runs");
@@ -826,6 +868,12 @@ impl Drop for App {
         if !passed {
             self.save_evidence();
         }
+        let running = (self.child.borrow_mut().as_mut())
+            .is_some_and(|app| matches!(app.try_wait(), Ok(None)));
+        let spent = running
+            .then(|| self.spend_line())
+            .flatten()
+            .and_then(|line| report::spent_usd(&line));
         self.kill();
         if let Some(playback) = &mut self.silent_playback {
             let _ = playback.kill();
@@ -834,8 +882,9 @@ impl Drop for App {
         let _ = self.pulse.kill();
         let _ = self.pulse.wait();
         let _ = std::fs::remove_dir_all(&self.runtime);
+        let seconds = self.started.elapsed().as_secs_f64();
         if let Some(scenario) = &self.scenario {
-            report::append(scenario, passed, self.started.elapsed().as_secs_f64());
+            report::append(scenario, passed, seconds, spent);
         }
     }
 }
