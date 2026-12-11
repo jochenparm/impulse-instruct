@@ -21,6 +21,7 @@ mod digest_tests;
 mod engine_tests;
 mod history_tests;
 mod jam_tests;
+mod journal_tests;
 mod library_tests;
 mod limiter_tests;
 mod link_runtime_tests;
