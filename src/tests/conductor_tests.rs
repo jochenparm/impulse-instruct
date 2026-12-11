@@ -720,6 +720,38 @@ fn opening_a_project_replaces_the_session_and_goes_on_counting() {
 }
 
 #[test]
+fn project_wakeup_observes_the_external_open_after_publication() {
+    let (handle, _ports) = started();
+    let handle = std::sync::Arc::new(handle);
+    let reader = std::sync::Arc::downgrade(&handle);
+    let (send, wakes) = crossbeam_channel::unbounded();
+    handle.on_project_opened(move || {
+        let epoch = reader.upgrade().unwrap().view().epoch();
+        send.send(epoch).unwrap();
+    });
+
+    let change = tx(Author::Api, At::Now, vec![Command::SetTempo { bpm: 90.0 }]);
+    let rev = handle
+        .submit(change)
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap()
+        .rev;
+    let open = |expected| {
+        handle
+            .open_at_revision(expected, another_session(), Vec::new(), Author::Api, "Open")
+            .recv_timeout(WAIT)
+            .unwrap()
+    };
+    assert!(open(rev - 1).is_err());
+    assert!(wakes.is_empty());
+
+    let new_epoch = open(rev).unwrap();
+    // open_at_revision replies after the callback returns.
+    assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [new_epoch]);
+}
+
+#[test]
 fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
     let (handle, mut ports) = started();
     handle.user("Play", Command::Play);

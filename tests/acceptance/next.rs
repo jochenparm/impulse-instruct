@@ -54,6 +54,34 @@ fn ci_next_transport_by_id() {
     app.until("Space outside a text field stops playback", 5.0, |app| {
         (!playing(app)).then_some(())
     });
+
+    assert_eq!(app.by_id("ask.input").value.as_deref(), Some("a b"));
+    let old_epoch = app.get("/api/project").1["epoch"].as_u64().unwrap();
+    let (status, reply) = app.post("/api/projects/new", serde_json::json!({"discard": true}));
+    assert_eq!(status, 200, "{reply}");
+    let project = app.get("/api/project").1;
+    let new_epoch = project["epoch"].as_u64().unwrap();
+    assert_ne!(old_epoch, new_epoch);
+    assert_eq!(project["performance"]["playing"], false);
+
+    // Take Play from the frame that cleared the previous project's draft.
+    let play = app.until("the replacement project reaches the window", 5.0, |app| {
+        let tree = app.tree();
+        if tree.by_id("ask.input")?.value.as_deref() != Some("") {
+            return None;
+        }
+        tree.by_id("transport.play").cloned()
+    });
+    app.click(&play);
+    app.until(
+        "the first click plays the replacement project",
+        5.0,
+        |app| {
+            let project = app.get("/api/project").1;
+            (project["epoch"] == new_epoch && project["performance"]["playing"] == true)
+                .then_some(())
+        },
+    );
 }
 
 #[test]
