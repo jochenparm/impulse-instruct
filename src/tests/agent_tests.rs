@@ -423,7 +423,7 @@ fn an_asked_turn_answers_with_its_own_lines_whatever_is_asked_next() {
         assert!(std::time::Instant::now() < deadline, "the second turn");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (landed, lines) = answer.recv_timeout(WAIT).unwrap();
+    let (landed, lines) = answer.answer.recv_timeout(WAIT).unwrap();
     assert!(landed);
     let said: Vec<_> = lines
         .iter()
@@ -431,5 +431,78 @@ fn an_asked_turn_answers_with_its_own_lines_whatever_is_asked_next() {
         .map(|l| l.text.as_str())
         .collect();
     assert_eq!(said, ["First."]);
-    assert!(answer.try_recv().is_err(), "one answer per request");
+    assert!(answer.answer.try_recv().is_err(), "one answer per request");
+}
+
+/// Agents whose Producer takes `replies` in order: request A's first round
+/// is slow and stages 97 BPM, B's stages 99 BPM.
+fn two_requests(handle: &Handle, replies: Vec<crate::llm::mock::Scripted>) -> crate::agent::Handle {
+    crate::agent::spawn_with(
+        handle.clone(),
+        crate::engine::registry::Registry::default(),
+        crate::agent::scripted_models(replies, vec![]),
+        Outside::new(None, "/nonexistent".into()).without_provider(),
+    )
+}
+
+fn slow_97() -> crate::llm::mock::Scripted {
+    crate::llm::mock::Scripted {
+        reply: calls(&[("set_tempo", json!({ "bpm": 97 }))]),
+        delay: Duration::from_millis(500),
+    }
+}
+
+#[test]
+fn stopping_a_waiting_request_leaves_the_running_one_alone() {
+    let handle = conductor();
+    let agents = two_requests(
+        &handle,
+        vec![
+            slow_97(),
+            says("A.").into(),
+            calls(&[("set_tempo", json!({ "bpm": 99 }))]).into(),
+            says("B.").into(),
+        ],
+    );
+    let a = agents.ask("faster");
+    let b = agents.ask("even faster");
+    while !agents.status(|s| s.busy) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    b.cancel.cancel();
+    let (landed, _) = a.answer.recv_timeout(WAIT).unwrap();
+    assert!(landed, "A was stopped by B's Stop");
+    let (landed, lines) = b.answer.recv_timeout(WAIT).unwrap();
+    assert!(!landed);
+    assert_eq!(notes(&lines), ["Cancelled; nothing was changed."]);
+    assert_eq!(handle.view().session.project.tempo.bpm, 97.0);
+    assert!(
+        agents.status(|s| s.lines.iter().all(|l| l.text != "even faster")),
+        "B ran"
+    );
+}
+
+#[test]
+fn stopping_the_running_request_leaves_the_next_one_alone() {
+    let handle = conductor();
+    let agents = two_requests(
+        &handle,
+        vec![
+            slow_97(),
+            calls(&[("set_tempo", json!({ "bpm": 99 }))]).into(),
+            says("B.").into(),
+        ],
+    );
+    let a = agents.ask("faster");
+    let b = agents.ask("even faster");
+    while !agents.status(|s| s.busy) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    a.cancel.cancel();
+    let (landed, lines) = a.answer.recv_timeout(WAIT).unwrap();
+    assert!(!landed);
+    assert_eq!(notes(&lines), ["Cancelled; nothing was changed."]);
+    let (landed, _) = b.answer.recv_timeout(WAIT).unwrap();
+    assert!(landed, "B was stopped by A's Stop");
+    assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
 }

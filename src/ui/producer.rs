@@ -28,6 +28,8 @@ pub struct ProducerPanel {
     brief: String,
     talk: Talk,
     hire: Hire,
+    /// The stop of the last request asked here.
+    asked: Option<agent::Cancel>,
 }
 
 /// One push-to-talk gesture, shared by both windows.
@@ -59,6 +61,7 @@ impl ProducerPanel {
             brief: String::new(),
             talk: Talk::default(),
             hire: Hire::default(),
+            asked: None,
         }
     }
 
@@ -126,9 +129,9 @@ pub fn show(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handl
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let clicked = ui.button(action).clicked();
         if busy && clicked {
-            panel.agent.cancel();
+            panel.asked.iter().for_each(agent::Cancel::cancel);
         } else if !busy && (entered || clicked) && !panel.input.trim().is_empty() {
-            panel.agent.prompt(&panel.input);
+            panel.asked = Some(panel.agent.prompt(&panel.input));
             panel.input.clear();
             field.request_focus();
         }
