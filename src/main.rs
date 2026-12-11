@@ -265,7 +265,10 @@ fn save_on_quit(projects: kapellmeister::projects::Handle) {
                     _ = int.recv() => {}
                     _ = term.recv() => {}
                 }
-                std::process::exit(code);
+                // The window and audio threads are still running. C exit handlers
+                // could tear down libraries those threads are using.
+                // SAFETY: POSIX _exit takes any status and never returns.
+                unsafe { libc::_exit(code) }
             });
         });
     if let Err(why) = spawned {

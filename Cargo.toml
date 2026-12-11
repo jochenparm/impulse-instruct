@@ -42,6 +42,7 @@ rtrb = "0.4"
 # Audio: the output device; the audio thread's core and real-time priority.
 cpal = "0.18"
 rustix = { version = "1", features = ["thread", "process"] }
+libc = "0.2"
 audio_thread_priority = "0.38"
 # The helper protocol and the shared-memory hand-over (the plugin helper
 # `km-host` is a separate binary; see the workspace note below).
