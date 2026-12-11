@@ -29,13 +29,22 @@ fn named(ui: &mut Ui, id: &str, name: &str, draw: impl FnOnce(&mut Ui) -> Respon
 
 fn outline(ui: &Ui, response: &Response, radius: u8) {
     if response.enabled() && (response.has_focus() || response.hovered()) {
+        let mut rect = response.rect;
         let color = if response.has_focus() {
+            // The dark edge remains visible on selected cream controls, the light edge on dark ones.
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(tokens::STROKE_WIDTH, tokens::GROUND),
+                StrokeKind::Inside,
+            );
+            rect = rect.shrink(tokens::STROKE_WIDTH);
             tokens::TEXT
         } else {
             tokens::LINE_STRONG
         };
         ui.painter().rect_stroke(
-            response.rect,
+            rect,
             radius,
             Stroke::new(tokens::STROKE_WIDTH, color),
             StrokeKind::Inside,
@@ -124,13 +133,14 @@ pub fn toggle(ui: &mut Ui, id: &str, name: &str, on: &mut bool) -> Response {
     .on_hover_text(name)
 }
 
-pub fn track_chip(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+pub fn track_chip(ui: &mut Ui, id: &str, name: &str, color: Color32, selected: bool) -> Response {
     let swatch = egui::Atom::paint(Vec2::splat(tokens::SPACE_SM), move |ui, atom| {
         ui.painter()
             .rect_filled(atom.rect, tokens::RADIUS_MARKER, color);
     });
-    let button =
-        Button::new((swatch, name)).min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
+    let button = Button::new((swatch, name))
+        .selected(selected)
+        .min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
     press(ui, id, name, button, tokens::RADIUS_PILL)
 }
 

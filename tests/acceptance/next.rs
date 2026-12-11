@@ -173,6 +173,16 @@ fn ci_next_component_gallery() {
     app.until("the sample transport enters play", 5.0, |app| {
         (app.tree().by_id("gallery.play")?.toggled == Some(true)).then_some(())
     });
+    assert_eq!(app.by_id("gallery.track.0").toggled, Some(true));
+    let lead = app.by_id("gallery.track.8");
+    assert_eq!(lead.toggled, Some(false));
+    app.click(&lead);
+    app.until("the selected colour moves from Kick to Lead", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("gallery.track.0")?.toggled == Some(false)
+            && tree.by_id("gallery.track.8")?.toggled == Some(true))
+        .then_some(())
+    });
     app.shot("soft-machine-gallery");
     app.click(&app.by_id("gallery.close"));
     assert_eq!(app.by_id("view.studio").toggled, Some(true));
