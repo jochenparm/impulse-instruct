@@ -8,6 +8,7 @@ pub mod git;
 pub mod journal;
 mod lifecycle;
 pub mod recovery;
+mod transaction;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,6 +102,17 @@ impl Handle {
 
     pub fn engine(&self, states: States) {
         let _ = self.0.states.set(states);
+    }
+
+    pub fn before_plugin_load(&self, session: &crate::command::Session, states: Vec<Seed>) {
+        if let Ok(Err(reason)) = self
+            .0
+            .conductor
+            .persist_journal(session.project.rev, states, None)
+            .recv_timeout(Duration::from_secs(3))
+        {
+            log::warn!("project before plugin load: {reason}");
+        }
     }
 
     pub fn status(&self) -> Status {

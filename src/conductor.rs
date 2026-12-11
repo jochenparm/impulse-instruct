@@ -201,14 +201,21 @@ pub enum Request {
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
     Open(Box<Session>, Vec<Seed>, Author, String, Sender<u64>),
-    /// The caller checked for unsaved work at this revision before preparing the replacement.
+    /// Replace the session and its folder sink only at the prepared revision.
     OpenAtRevision {
         rev: u64,
         session: Box<Session>,
         states: Vec<Seed>,
         author: Author,
         label: String,
+        journal: Sender<JournalEvent>,
         reply: Sender<Result<u64, &'static str>>,
+    },
+    PersistJournal {
+        rev: u64,
+        states: Vec<Seed>,
+        checkpoint: Option<(String, Author)>,
+        reply: Sender<Result<(), String>>,
     },
     /// Attach the background project journal; never waited on by the conductor.
     AttachJournal(Sender<JournalEvent>),
@@ -902,13 +909,14 @@ impl Handle {
         outcome
     }
 
-    pub(crate) fn open_at_revision(
+    pub(crate) fn open_folder(
         &self,
         rev: u64,
         session: Session,
         states: Vec<Seed>,
         author: Author,
         label: &str,
+        journal: Sender<JournalEvent>,
     ) -> Receiver<Result<u64, &'static str>> {
         let (reply, outcome) = bounded(1);
         let _ = self.requests.send(Request::OpenAtRevision {
@@ -917,9 +925,26 @@ impl Handle {
             states,
             author,
             label: label.into(),
+            journal,
             reply,
         });
         outcome
+    }
+
+    pub(crate) fn persist_journal(
+        &self,
+        rev: u64,
+        states: Vec<Seed>,
+        checkpoint: Option<(String, Author)>,
+    ) -> Receiver<Result<(), String>> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::PersistJournal {
+            rev,
+            states,
+            checkpoint,
+            reply,
+        });
+        result
     }
 
     /// Hand landed edits, undo/redo steps and project openings to the
@@ -1211,6 +1236,7 @@ impl Conductor {
                 states,
                 author,
                 label,
+                journal,
                 reply,
             } => {
                 let result = if self.session.perf.playing && self.session.perf.record.is_some() {
@@ -1220,9 +1246,32 @@ impl Conductor {
                 } else if self.session.project.rev != rev {
                     Err("the project changed while opening: try again")
                 } else {
+                    self.journal = Some(journal);
                     Ok(self.open(*session, states, author, label))
                 };
                 let _ = reply.send(result);
+            }
+            Request::PersistJournal {
+                rev,
+                states,
+                checkpoint,
+                reply,
+            } => {
+                if self.session.project.rev != rev {
+                    let _ = reply.send(Err("The project changed during capture".into()));
+                } else if let Some(tx) = &self.journal {
+                    let event = JournalEvent::Persist {
+                        session: Box::new(self.session.clone()),
+                        states,
+                        checkpoint,
+                        reply: reply.clone(),
+                    };
+                    if tx.send(event).is_err() {
+                        let _ = reply.send(Err("The project writer stopped".into()));
+                    }
+                } else {
+                    let _ = reply.send(Err("There is no open project folder".into()));
+                }
             }
             Request::AttachJournal(tx) => {
                 self.journal = Some(tx);

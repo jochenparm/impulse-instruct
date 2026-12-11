@@ -2,18 +2,20 @@
 //! torn file, and reading it back after a run that was killed, with
 //! whatever that run left unfinished put aside first.
 
-use std::io::Write;
-use std::path::Path;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::file::Content;
 use super::folder::{Files, is_local, read};
-use super::git::{
-    Fail, Git, INIT_PENDING, Owner, clean_stale_locks, ensure_exclude, git_supported, owner, probe,
-};
+use super::git::{Fail, Git, INIT_PENDING, Owner, clean_stale_locks, git_supported, owner, probe};
 use super::journal::{DEFAULT_GIT_TIMEOUT, parse_commit_message};
+use super::transaction::{self, project_path};
+use crate::command::{Author, digest::LogEntry};
 
 const LOCK_FILE: &str = "local/journal.lock";
 
@@ -69,63 +71,92 @@ pub fn reopen_repo_with(dir: &Path, git_bin: &Path) -> Result<Option<Recovered>,
 /// as its files are), after putting aside what a killed run left unfinished.
 pub(super) fn recover(git: &Git, history: bool) -> Result<Option<Recovered>, Halt> {
     let dir = &git.dir;
-    if !dir.exists() {
-        return Ok(None);
+    let ownership = owner(dir);
+    if let Owner::Foreign(why) = ownership {
+        return Err(Halt::Foreign(why));
     }
-    match owner(dir) {
-        Owner::Foreign(why) => return Err(Halt::Foreign(why)),
-        Owner::Unfinished => set_aside_git(dir).map_err(Halt::Failed)?,
-        Owner::Journal => {}
-    }
-    let _ = std::fs::remove_file(dir.join(INIT_PENDING));
-    clean_stale_temps(dir);
-    if history && dir.join(".git").exists() {
-        let failed = |fail: Fail| Halt::Failed(fail.to_string());
-        git.wait_for_orphans().map_err(failed)?;
-        clean_stale_locks(dir);
-        let Some(head) = git.main().map_err(failed)? else {
-            // Made, never committed to: nothing there was ever kept.
-            let _ = std::fs::remove_file(dir.join(".git/index"));
-            clean_uncommitted_worktree(dir);
+    let run = || -> Result<Option<Recovered>, Fail> {
+        git.wait_for_orphans()?;
+        if ownership == Owner::Unfinished {
+            set_aside_git(dir)?;
+        }
+        if file_type(&dir.join(INIT_PENDING))?.is_some() {
+            fs::remove_file(dir.join(INIT_PENDING)).map_err(|e| e.to_string())?;
+        }
+        let existing_git = file_type(&dir.join(".git"))?.is_some();
+        if history && existing_git {
+            clean_stale_locks(dir);
+        }
+        transaction::resume(git, history)?;
+        let disk = project_files(dir)?;
+        if disk.is_empty() && !existing_git {
             return Ok(None);
+        }
+        if disk.is_empty() && (!history || git.main()?.is_none()) {
+            return Ok(None);
+        }
+        // Validate the working folder before considering its differences from Git.
+        let content = read(&disk)?;
+        let offline = match read_regular(&dir.join(transaction::OFFLINE)) {
+            Ok(b) => Some(serde_json::from_slice::<LogEntry>(&b).map_err(|e| e.to_string())?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string().into()),
         };
-        ensure_exclude(dir).map_err(Halt::Failed)?;
-        git.run(&["reset", "--hard", "--quiet", &head])
-            .map_err(failed)?;
-        git.run(&["clean", "-fdq", "-e", "/local"])
-            .map_err(failed)?;
-        let msg_raw = git
-            .run(&["log", "-1", "--format=%B", &head])
-            .map_err(failed)?;
-        let msg = String::from_utf8_lossy(&msg_raw);
-        let (label, lines, rev) = parse_commit_message(&msg).unwrap_or_else(|| {
-            (
-                msg.lines().next().unwrap_or("Recovered").to_owned(),
-                Vec::new(),
-                0,
-            )
-        });
-        let files = git.read_tree(&head).map_err(failed)?;
-        let content = read(&files).map_err(Halt::Failed)?;
-        return Ok(Some(Recovered {
-            content,
-            head_oid: Some(head),
-            rev,
-            label,
-            lines,
-        }));
-    }
-    if dir.join("kapellmeister.json").exists() {
-        let content = load_worktree(dir).map_err(Halt::Failed)?;
-        return Ok(Some(Recovered {
-            content,
-            head_oid: None,
+        let mut entry = offline.clone().unwrap_or_else(|| LogEntry {
             rev: 0,
+            author: Author::User,
             label: "Recovered folder".into(),
             lines: Vec::new(),
-        }));
-    }
-    Ok(None)
+        });
+        let mut head = None;
+        if history {
+            let has_git = file_type(&dir.join(".git"))?.is_some();
+            if has_git {
+                head = git.main()?;
+            }
+            let mut changed = true;
+            if let Some(old) = head.as_deref() {
+                let tree = git.read_tree(old)?;
+                changed = tree.iter().ne(disk.iter().filter(|(p, _)| !is_local(p)));
+                let msg = git.run(&["log", "-1", "--format=%B", old])?;
+                let (label, lines, rev) = parse_commit_message(&String::from_utf8_lossy(&msg))
+                    .ok_or_else(|| "The project commit has no revision".to_owned())?;
+                if offline.is_none() {
+                    entry = LogEntry {
+                        rev,
+                        author: Author::User,
+                        label,
+                        lines,
+                    };
+                }
+            }
+            if changed || offline.is_some() {
+                entry.label = if offline.is_some() || head.is_none() {
+                    "History resumed"
+                } else {
+                    "Edited outside"
+                }
+                .into();
+                entry.rev = entry.rev.saturating_add(1);
+                entry.lines = vec![entry.label.clone()];
+                head = Some(transaction::record_folder(
+                    git,
+                    &disk,
+                    head.as_deref(),
+                    &entry,
+                    unix_now(),
+                )?);
+            }
+        }
+        Ok(Some(Recovered {
+            content,
+            head_oid: head,
+            rev: entry.rev,
+            label: entry.label,
+            lines: entry.lines,
+        }))
+    };
+    run().map_err(|e| Halt::Failed(e.to_string()))
 }
 
 /// Move an unfinished `.git` into `local/`, out of the way of a new one.
@@ -148,6 +179,7 @@ pub(super) fn try_lock_folder(dir: &Path) -> Option<std::fs::File> {
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(LOCK_FILE))
         .ok()?;
     // A process another thread starts holds a copy of every descriptor
@@ -172,30 +204,13 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create_new(&temp)?;
     let res = file
         .write_all(bytes)
-        .and_then(|()| std::fs::rename(&temp, path));
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path))
+        .and_then(|()| sync_dir(path.parent().expect("project file has a parent")));
     if res.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     res
-}
-
-pub(super) fn write_local_files(dir: &Path, prev: &Files, next: &Files) -> Result<(), String> {
-    for (path, bytes) in next {
-        if is_local(path) && prev.get(path) != Some(bytes) {
-            let full = dir.join(path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            }
-            atomic_write(&full, bytes).map_err(|e| format!("write {}: {e}", full.display()))?;
-        }
-    }
-    for path in prev.keys() {
-        if is_local(path) && !next.contains_key(path) {
-            let _ = std::fs::remove_file(dir.join(path));
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn prune_empty_parents(root: &Path, file: &Path) {
@@ -211,67 +226,162 @@ pub(super) fn prune_empty_parents(root: &Path, file: &Path) {
     }
 }
 
-fn clean_stale_temps(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if entry.file_name().to_string_lossy().ends_with(".tmp")
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".kapellmeister-")
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+pub(super) fn file_type(path: &Path) -> Result<Option<fs::FileType>, String> {
+    match path.symlink_metadata() {
+        Ok(m) => Ok(Some(m.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Open only a regular file. O_NONBLOCK also prevents a substituted FIFO from hanging startup.
+pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn checked_file(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !project_path(rel) {
+        return Err(format!("Unexpected project file {rel}"));
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if let Some(t) = file_type(&path)?
+            && if parts.peek().is_some() {
+                !t.is_dir()
+            } else {
+                !t.is_file()
+            }
         {
-            let _ = std::fs::remove_file(&p);
-        } else if entry.metadata().is_ok_and(|m| m.is_dir()) && entry.file_name() != ".git" {
-            clean_stale_temps(&p);
+            return Err(format!("Unexpected file type at {}", path.display()));
+        }
+    }
+    Ok(path)
+}
+
+pub(super) fn staging_dir(parent: &Path) -> Result<PathBuf, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = parent.join(format!(
+            ".kapellmeister-work-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
 }
 
-fn clean_uncommitted_worktree(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == ".git" || name == "local" {
-            continue;
-        }
-        let p = entry.path();
-        if entry.metadata().is_ok_and(|m| m.is_dir()) {
-            let _ = std::fs::remove_dir_all(p);
-        } else {
-            let _ = std::fs::remove_file(p);
-        }
-    }
+pub(super) fn rename_new(old: &Path, new: &Path) -> Result<(), String> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE)
+        .map_err(|e| format!("{}: {e}", new.display()))
 }
 
-fn load_worktree(repo: &Path) -> Result<Content, String> {
+pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
+    if let Owner::Foreign(why) = owner(dir) {
+        return Err(why);
+    }
+    read(&project_files(dir)?).map(|_| ())
+}
+
+pub(super) fn project_files(dir: &Path) -> Result<Files, String> {
     fn collect(root: &Path, cur: &Path, out: &mut Files) -> Result<(), String> {
-        let entries = std::fs::read_dir(cur).map_err(|e| format!("readdir: {e}"))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if entry.file_name() == ".git" {
+        for entry in fs::read_dir(cur).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("walking this project")
+                .to_str()
+                .ok_or("Project file has a non-UTF-8 name")?;
+            if rel == ".git" {
                 continue;
             }
-            let meta = entry.metadata().map_err(|e| format!("stat: {e}"))?;
-            if meta.is_dir() {
-                collect(root, &p, out)?;
-            } else if meta.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-                out.insert(rel, bytes);
+            if rel == "local" {
+                let perf = "local/performance.json";
+                let path = checked_file(root, perf)?;
+                match read_regular(&path) {
+                    Ok(bytes) => {
+                        out.insert(perf.to_owned(), bytes);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+                continue;
+            }
+            let t = entry.file_type().map_err(|e| e.to_string())?;
+            if t.is_symlink() {
+                return Err(format!("Project contains a symbolic link at {rel}"));
+            }
+            if t.is_dir() && (rel == "tracks" || rel == "states" || rel.starts_with("tracks/")) {
+                collect(root, &path, out)?;
+            } else if project_path(rel) {
+                out.insert(
+                    rel.to_owned(),
+                    read_regular(&path).map_err(|e| e.to_string())?,
+                );
             }
         }
         Ok(())
     }
     let mut files = Files::new();
-    collect(repo, repo, &mut files)?;
-    read(&files)
+    collect(dir, dir, &mut files)?;
+    Ok(files)
+}
+
+pub(super) fn duplicate_folder(from: &Path, to: &Path) -> Result<(), String> {
+    fn copy_tree(from: &Path, to: &Path, rel: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(from.join(rel))? {
+            let entry = entry?;
+            let next = rel.join(entry.file_name());
+            if next.starts_with("local")
+                && next != Path::new("local")
+                && next != Path::new("local/performance.json")
+            {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                fs::create_dir(to.join(&next))?;
+                copy_tree(from, to, &next)?;
+            } else if ty.is_file() {
+                fs::copy(entry.path(), to.join(&next))?;
+            } else {
+                return Err(io::Error::other(format!(
+                    "Cannot duplicate {}",
+                    entry.path().display()
+                )));
+            }
+        }
+        sync_dir(&to.join(rel))
+    }
+    let stage = staging_dir(to.parent().expect("project name has a parent"))?;
+    let result = copy_tree(from, &stage, Path::new(""))
+        .map_err(|e| e.to_string())
+        .and_then(|_| rename_new(&stage, to));
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
 }

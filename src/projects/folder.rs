@@ -412,13 +412,8 @@ pub fn files(content: &Content) -> Result<Files, String> {
     Ok(out)
 }
 
-/// Read a project folder back into a validated [`Content`], holding the
-/// project to [`check`].
-pub fn read(files: &Files) -> Result<Content, String> {
-    let meta_bytes = files
-        .get(META_FILE)
-        .ok_or_else(|| format!("missing {META_FILE}"))?;
-    let meta: MetaDoc = serde_json::from_slice(meta_bytes)
+pub(super) fn validate_manifest(bytes: &[u8]) -> Result<(), String> {
+    let meta: MetaDoc = serde_json::from_slice(bytes)
         .map_err(|e| format!("this is not a project folder ({META_FILE}): {e}"))?;
     if meta.format > FORMAT {
         return Err(format!(
@@ -426,6 +421,16 @@ pub fn read(files: &Files) -> Result<Content, String> {
             meta.format
         ));
     }
+    Ok(())
+}
+
+/// Read a project folder back into a validated [`Content`], holding the
+/// project to [`check`].
+pub fn read(files: &Files) -> Result<Content, String> {
+    let meta_bytes = files
+        .get(META_FILE)
+        .ok_or_else(|| format!("missing {META_FILE}"))?;
+    validate_manifest(meta_bytes)?;
     let project_bytes = files
         .get(PROJECT_FILE)
         .ok_or_else(|| format!("missing {PROJECT_FILE}"))?;

@@ -1,0 +1,277 @@
+//! A project write is recoverable before any of its visible files change.
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::folder::{Files, is_local};
+use super::git::{Fail, Git};
+use super::journal::{author_identity, commit_message};
+use super::recovery::{
+    atomic_write, checked_file, file_type, prune_empty_parents, read_regular, rename_new,
+    staging_dir, sync_dir,
+};
+use crate::command::digest::LogEntry;
+
+const PENDING: &str = "local/write-set";
+pub(super) const OFFLINE: &str = "local/offline-revision.json";
+
+#[derive(Serialize, Deserialize)]
+struct Intent {
+    format: u8,
+    parent: Option<String>,
+    entry: LogEntry,
+    timestamp: u64,
+    writes: Vec<String>,
+    removes: Vec<String>,
+    tracked: Vec<String>,
+    full_index: bool,
+}
+
+impl Intent {
+    fn from_files(
+        prev: &Files,
+        next: &Files,
+        parent: Option<&str>,
+        entry: &LogEntry,
+        timestamp: u64,
+        full_index: bool,
+    ) -> Self {
+        Self {
+            format: 1,
+            parent: parent.map(str::to_owned),
+            entry: entry.clone(),
+            timestamp,
+            writes: next
+                .iter()
+                .filter(|(p, b)| prev.get(*p) != Some(*b))
+                .map(|(p, _)| p.clone())
+                .collect(),
+            removes: prev
+                .keys()
+                .filter(|p| !next.contains_key(*p))
+                .cloned()
+                .collect(),
+            tracked: next.keys().filter(|p| !is_local(p)).cloned().collect(),
+            full_index: full_index || parent.is_none(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.format != 1
+            || self.parent.as_ref().is_some_and(|s| {
+                !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            || self
+                .writes
+                .iter()
+                .chain(&self.removes)
+                .chain(&self.tracked)
+                .any(|p| !project_path(p))
+            || self.tracked.iter().any(|p| is_local(p))
+        {
+            return Err("Invalid project write set".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn project_path(path: &str) -> bool {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["kapellmeister.json" | "project.json" | "scenes.json" | "brief.md"]
+        | ["local", "performance.json"] => true,
+        ["tracks", id, "track.json"] => number(id),
+        ["tracks", id, "clips", clip] => {
+            number(id) && clip.strip_suffix(".clip").is_some_and(number)
+        }
+        ["states", state] => state
+            .strip_suffix(".state")
+            .and_then(|s| {
+                s.strip_prefix("instrument-")
+                    .or_else(|| s.strip_prefix("insert-"))
+            })
+            .is_some_and(number),
+        _ => false,
+    }
+}
+
+pub(super) fn write(
+    git: &Git,
+    history: bool,
+    prev: &Files,
+    next: &Files,
+    parent: Option<&str>,
+    entry: &LogEntry,
+    timestamp: u64,
+) -> Result<Option<String>, Fail> {
+    let pending = git.dir.join(PENDING);
+    if file_type(&pending)?.is_some() {
+        return Err("A project write is waiting for recovery".to_owned().into());
+    }
+    let intent = Intent::from_files(prev, next, parent, entry, timestamp, false);
+    intent.validate()?;
+    let stage = staging_dir(&git.dir.join("local"))?;
+    let prepare = || -> Result<(), String> {
+        for (i, p) in intent.writes.iter().enumerate() {
+            atomic_write(&stage.join(i.to_string()), &next[p]).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec(&intent).map_err(|e| e.to_string())?;
+        atomic_write(&stage.join("intent.json"), &bytes).map_err(|e| e.to_string())?;
+        rename_new(&stage, &pending)?;
+        sync_dir(&git.dir.join("local")).map_err(|e| e.to_string())
+    };
+    if let Err(e) = prepare() {
+        let _ = fs::remove_dir_all(stage);
+        return Err(e.into());
+    }
+    finish(git, history, &pending, &intent)
+}
+
+pub(super) fn resume(git: &Git, history: bool) -> Result<(), Fail> {
+    let pending = git.dir.join(PENDING);
+    match file_type(&pending)? {
+        None => return Ok(()),
+        Some(t) if t.is_dir() => {}
+        _ => return Err("Invalid project write-set folder".to_owned().into()),
+    }
+    let bytes = read_regular(&pending.join("intent.json")).map_err(|e| e.to_string())?;
+    let intent: Intent = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    intent.validate()?;
+    finish(git, history, &pending, &intent).map(|_| ())
+}
+
+fn finish(
+    git: &Git,
+    history: bool,
+    pending: &Path,
+    intent: &Intent,
+) -> Result<Option<String>, Fail> {
+    let mut writes = Vec::new();
+    for (i, rel) in intent.writes.iter().enumerate() {
+        let bytes = read_regular(&pending.join(i.to_string())).map_err(|e| e.to_string())?;
+        writes.push((checked_file(&git.dir, rel)?, bytes));
+    }
+    let removes = intent
+        .removes
+        .iter()
+        .map(|p| checked_file(&git.dir, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (path, bytes) in writes {
+        let parent = path.parent().expect("project file has a parent");
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())?;
+    }
+    for path in removes {
+        remove_if_present(&path)?;
+        prune_empty_parents(&git.dir, &path);
+    }
+    let offline = git.dir.join(OFFLINE);
+    let head = if history {
+        if file_type(&git.dir.join(".git"))?.is_none() {
+            git.init()?;
+        }
+        let old = if file_type(&offline)?.is_some() && intent.parent.is_none() {
+            git.main()?
+        } else {
+            intent.parent.clone()
+        };
+        let head = commit_files(git, intent, old.as_deref())?;
+        remove_if_present(&offline)?;
+        Some(head)
+    } else {
+        let bytes = serde_json::to_vec(&intent.entry).map_err(|e| e.to_string())?;
+        atomic_write(&offline, &bytes).map_err(|e| e.to_string())?;
+        None
+    };
+    // Rename first: an interrupted cleanup is never mistaken for a write to replay.
+    let retired = staging_dir(&git.dir.join("local"))?;
+    fs::rename(pending, &retired).map_err(|e| e.to_string())?;
+    sync_dir(&git.dir.join("local")).map_err(|e| e.to_string())?;
+    fs::remove_dir_all(retired).map_err(|e| e.to_string())?;
+    Ok(head)
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            sync_dir(path.parent().expect("project file has a parent")).map_err(|e| e.to_string())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Record a complete, validated working folder without changing its files.
+pub(super) fn record_folder(
+    git: &Git,
+    files: &Files,
+    parent: Option<&str>,
+    entry: &LogEntry,
+    timestamp: u64,
+) -> Result<String, Fail> {
+    let intent = Intent::from_files(files, files, parent, entry, timestamp, true);
+    intent.validate()?;
+    if file_type(&git.dir.join(".git"))?.is_none() {
+        git.init()?;
+    }
+    let result = commit_files(git, &intent, parent)?;
+    remove_if_present(&git.dir.join(OFFLINE))?;
+    Ok(result)
+}
+
+fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<String, Fail> {
+    let mut paths = Vec::new();
+    if intent.full_index || parent.is_none() {
+        git.run(&["read-tree", "--empty"])?;
+        for path in &intent.tracked {
+            paths.extend_from_slice(path.as_bytes());
+            paths.push(0);
+        }
+    } else {
+        git.run(&["read-tree", parent.expect("parent in incremental index")])?;
+        for path in intent
+            .writes
+            .iter()
+            .chain(&intent.removes)
+            .filter(|p| !is_local(p))
+        {
+            paths.extend_from_slice(path.as_bytes());
+            paths.push(0);
+        }
+    }
+    if !paths.is_empty() {
+        git.feed(
+            &["update-index", "--add", "--remove", "-z", "--stdin"],
+            paths,
+        )?;
+    }
+    let tree = oid(git.run(&["write-tree"])?)?;
+    let (name, email) = author_identity(&intent.entry.author);
+    let msg = commit_message(&intent.entry.label, &intent.entry.lines, intent.entry.rev);
+    let mut args = vec!["commit-tree", tree.as_str()];
+    if let Some(old) = parent {
+        args.extend(["-p", old]);
+    }
+    args.extend(["-m", &msg]);
+    let date = format!("{} +0000", intent.timestamp);
+    let mut command = git.command(&args);
+    command
+        .env("GIT_AUTHOR_NAME", name)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date);
+    let new = oid(git.call(command, None, git.timeout, &|| false)?)?;
+    git.move_main(&new, parent)?;
+    Ok(new)
+}
+
+fn oid(bytes: Vec<u8>) -> Result<String, String> {
+    let s = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let oid = s.trim();
+    if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(oid.into())
+    } else {
+        Err("Git returned an invalid object ID".into())
+    }
+}

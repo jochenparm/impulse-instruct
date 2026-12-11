@@ -5,6 +5,8 @@
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, bounded};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use super::folder::Files;
 
@@ -23,7 +26,7 @@ pub const MARKER: &str = ".git/kapellmeister-journal";
 /// Written before `git init` and removed after [`MARKER`]: a `.git` without
 /// the marker is the journal's unfinished one only while this file exists.
 pub const INIT_PENDING: &str = "local/git-init";
-/// Every call's error output.  A call holds a shared lock on it for as long
+/// Every call's error output. A call holds an exclusive lock on it for as long
 /// as git, or anything git starts, runs, also past a killed app.
 const ERRORS: &str = "local/git-errors";
 /// The identity of every call; a commit's author is set per commit.
@@ -124,35 +127,58 @@ pub enum Owner {
 
 /// Whose the folder at `dir` is (see [`Owner`]).
 pub fn owner(dir: &Path) -> Owner {
-    let git = dir.join(".git");
-    if git.symlink_metadata().is_ok() {
-        if dir.join(MARKER).is_file() {
-            return Owner::Journal;
+    inspect_owner(dir).unwrap_or_else(Owner::Foreign)
+}
+
+fn inspect_owner(dir: &Path) -> Result<Owner, String> {
+    use super::recovery::{file_type, read_regular};
+    let real_dir = |path: &Path| match file_type(path)? {
+        None => Ok(false),
+        Some(t) if t.is_dir() => Ok(true),
+        Some(_) => Err(format!("{} is not a project directory", path.display())),
+    };
+    if !real_dir(dir)? {
+        return Ok(Owner::Journal);
+    }
+    real_dir(&dir.join("local"))?;
+    if real_dir(&dir.join(".git"))? {
+        let marker = dir.join(MARKER);
+        if file_type(&marker)?.is_some() {
+            if read_regular(&marker).map_err(|e| e.to_string())? == b"kapellmeister journal\n" {
+                return Ok(Owner::Journal);
+            }
+            return Err(format!("{} is not the journal's marker", marker.display()));
         }
-        if dir.join(INIT_PENDING).is_file() {
-            return Owner::Unfinished;
+        let pending = dir.join(INIT_PENDING);
+        if file_type(&pending)?.is_some()
+            && read_regular(&pending)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            return Ok(Owner::Unfinished);
         }
-        return Owner::Foreign(format!(
+        return Err(format!(
             "{} is a git repository the journal did not make",
             dir.display()
         ));
     }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Owner::Journal,
-        Err(e) => return Owner::Foreign(format!("{} cannot be read: {e}", dir.display())),
-    };
-    if dir.join("kapellmeister.json").is_file() {
-        return Owner::Journal;
+    let manifest = dir.join("kapellmeister.json");
+    if file_type(&manifest)?.is_some() {
+        let bytes = read_regular(&manifest).map_err(|e| e.to_string())?;
+        super::folder::validate_manifest(&bytes)?;
+        return Ok(Owner::Journal);
     }
-    match entries.flatten().find(|e| e.file_name() != "local") {
-        None => Owner::Journal,
-        Some(other) => Owner::Foreign(format!(
-            "{} holds {:?}, which the journal did not write",
-            dir.display(),
-            other.file_name()
-        )),
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() != "local" {
+            return Err(format!(
+                "{} holds {:?}, which the journal did not write",
+                dir.display(),
+                entry.file_name()
+            ));
+        }
     }
+    Ok(Owner::Journal)
 }
 
 /// How a started call ended.
@@ -173,38 +199,36 @@ fn finish(
         // From a thread of its own: git answers while it still reads.
         std::thread::spawn(move || drop(stdin.write_all(&bytes)));
     }
-    let pipe = child.stdout.take();
+    let mut pipe = child.stdout.take().expect("git stdout is piped");
     let (tx, out) = bounded(1);
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        let _ = tx.send(bytes);
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
     });
     let mut stdout = None;
     loop {
         let exited = child
             .try_wait()
             .map_err(|e| Fail::Error(format!("git wait failed: {e}")))?;
-        if let Some(status) = exited {
-            let bytes = stdout.unwrap_or_else(|| {
-                let left = deadline.saturating_duration_since(Instant::now());
-                out.recv_timeout(left).unwrap_or_default()
-            });
-            return Ok(Finished::Exited(status, bytes));
+        if let Some(status) = exited
+            && let Some(bytes) = stdout.take()
+        {
+            return Ok(Finished::Exited(status, bytes?));
         }
         let timed_out = Instant::now() >= deadline;
         if timed_out || stop() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+            child.wait().map_err(|e| format!("git wait failed: {e}"))?;
             return Ok(Finished::Killed { timed_out });
         }
         if stdout.is_none() {
             match out.recv_timeout(SLICE) {
-                Ok(bytes) => stdout = Some(bytes),
+                Ok(bytes) => stdout = Some(bytes.map_err(|e| format!("git output: {e}"))),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => stdout = Some(Vec::new()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    stdout = Some(Err("git output reader stopped".to_owned()));
+                }
             }
         } else {
             // Its output has ended: git is exiting.
@@ -221,7 +245,8 @@ pub fn probe(bin: &Path, timeout: Duration, stop: &dyn Fn() -> bool) -> Result<(
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
-    cmd.env("LC_ALL", "C")
+    cmd.process_group(0)
+        .env("LC_ALL", "C")
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -291,17 +316,22 @@ impl Git {
             .map(|a| a.to_string_lossy().into_owned())
             .unwrap_or_default();
         let errors_path = self.dir.join(ERRORS);
-        let errors = std::fs::File::create(&errors_path)
+        let errors = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&errors_path)
             .map_err(|e| format!("cannot write {}: {e}", errors_path.display()))?;
-        // Shared, so it stays with git (and what git starts) and keeps a
-        // later recovery waiting until they are gone.
-        let _ = errors.try_lock_shared();
+        errors.try_lock().map_err(|e| format!("git is busy: {e}"))?;
+        errors.set_len(0).map_err(|e| format!("git log: {e}"))?;
         let stdin = if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         };
-        cmd.stdin(stdin)
+        cmd.process_group(0)
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::from(errors));
         let mut child = cmd.spawn().map_err(|e| format!("git cannot run ({e})"))?;
@@ -318,7 +348,7 @@ impl Git {
                 )))
             }
             Finished::Killed { timed_out } => {
-                // Reaped: nothing of ours holds git's locks any more.
+                self.wait_for_orphans()?;
                 clean_stale_locks(&self.dir);
                 if timed_out {
                     Err(Fail::Stalled(format!(
@@ -336,15 +366,23 @@ impl Git {
     /// behind (that run killed while git worked) still runs here.
     pub fn wait_for_orphans(&self) -> Result<(), Fail> {
         let path = self.dir.join(ERRORS);
-        let file = match std::fs::File::open(&path) {
+        let file = match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(Fail::Error(format!("cannot open {}: {e}", path.display()))),
         };
         let until = Instant::now() + self.timeout;
         loop {
-            if file.try_lock().is_ok() {
-                return Ok(());
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(Fail::Error(format!("cannot lock {}: {e}", path.display())));
+                }
             }
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(Fail::Stopped);
@@ -525,4 +563,49 @@ pub fn loose_objects(dir: &Path) -> u64 {
         .filter_map(|fan| std::fs::read_dir(fan.path()).ok())
         .map(|objects| objects.count() as u64)
         .sum()
+}
+
+impl Git {
+    pub(super) fn checkpoint(&self, name: &str, head: &str) -> Result<(), Fail> {
+        let mut reference = String::from("refs/tags/checkpoints/");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                reference.push(char::from(byte));
+            } else {
+                use std::fmt::Write;
+                write!(reference, "%{byte:02X}").expect("String write");
+            }
+        }
+        self.run(&["update-ref", &reference, head, &"0".repeat(head.len())])?;
+        Ok(())
+    }
+
+    pub(super) fn checkpoints(&self) -> Result<Vec<String>, Fail> {
+        let raw = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=3)",
+            "refs/tags/checkpoints/",
+        ])?;
+        String::from_utf8(raw)
+            .map_err(|e| e.to_string())?
+            .lines()
+            .map(|name| {
+                let mut out = Vec::new();
+                let mut bytes = name.as_bytes().iter().copied();
+                while let Some(b) = bytes.next() {
+                    if b == b'%' {
+                        let digit = |b: Option<u8>| {
+                            b.and_then(|c| char::from(c).to_digit(16))
+                                .ok_or_else(|| Fail::Error("Invalid checkpoint name in Git".into()))
+                        };
+                        let hi = digit(bytes.next())?;
+                        out.push((16 * hi + digit(bytes.next())?) as u8);
+                    } else {
+                        out.push(b);
+                    }
+                }
+                String::from_utf8(out).map_err(|e| Fail::Error(e.to_string()))
+            })
+            .collect()
+    }
 }
