@@ -49,6 +49,46 @@ pub fn track_with(app: &App, instrument: &str) {
     until_running(app, instrument);
 }
 
+pub fn add_track(app: &App) {
+    app.click(&app.by_id("track.add"));
+    app.until("the window's new track", 10.0, |a| {
+        let (_, view) = a.get("/api/project");
+        (view["project"]["tracks"].as_array()?.len() == 1).then_some(())
+    });
+}
+
+/// Choose the registered instrument in the Browser and load it on track 0.
+pub fn load_instrument(app: &App, instrument: &str) {
+    let (status, plugins) = app.get("/api/plugins");
+    assert_eq!(status, 200, "{plugins}");
+    let mut keys = plugins
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["instrument"] == true && p["name"] == instrument)
+        .map(|p| p["key"].as_str().unwrap());
+    let key = keys
+        .next()
+        .unwrap_or_else(|| panic!("{instrument} is missing: {plugins}"));
+    assert!(
+        keys.next().is_none(),
+        "multiple instruments named {instrument}"
+    );
+    app.click(&app.by_id("track.0.select"));
+    app.click(&app.by_id(&format!("browser.instruments.{key}")));
+    app.click(&app.by_id("browser.load"));
+    until_running(app, instrument);
+}
+
+fn open_editor(app: &App) {
+    let open = app.by_id("device.0.editor");
+    assert_eq!(open.name(), Some("Open editor"));
+    app.click(&open);
+    app.until("the device to show Close editor", 10.0, |a| {
+        (a.tree().by_id("device.0.editor")?.name()? == "Close editor").then_some(())
+    });
+}
+
 /// Waits until a strip plays `instrument`.
 pub fn until_running(app: &App, instrument: &str) {
     app.until(&format!("{instrument} to run"), 60.0, |a| {
@@ -166,10 +206,13 @@ fn one_undo_step(
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_02_plugin_window() {
-    let app = App::start(Opts::default());
-    track_with(&app, "KM Test Sine");
-    app.click(&app.find("Open editor"));
-    app.find("Close editor");
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    add_track(&app);
+    load_instrument(&app, "KM Test Sine");
+    open_editor(&app);
     let win = app.plugin_window("Track 1: KM Test Sine");
     assert_eq!(win.size, (256, 64));
     app.until_painted(&win, (0, 0), win.size);
@@ -212,12 +255,13 @@ pub fn surge_drawn(app: &App, win: &PluginWindow) {
 /// Surge XT in one format: its Global Volume slider dragged 60 pixels left.
 fn surge_window(bundle: &str, shot: &str) {
     let app = App::start(Opts {
+        ui: "next",
         plugins: vec![surge(bundle)],
         ..Opts::default()
     });
-    track_with(&app, "Surge XT");
-    app.click(&app.find("Open editor"));
-    app.find("Close editor");
+    add_track(&app);
+    load_instrument(&app, "Surge XT");
+    open_editor(&app);
     let win = app.plugin_window("Track 1: Surge XT");
     assert_eq!(
         win.size, SURGE_SIZE,

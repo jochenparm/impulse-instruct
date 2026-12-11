@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::app::{App, Opts};
 use crate::sound;
-use crate::step02::track_with;
+use crate::step02::{add_track, load_instrument};
 
 /// The left channel of a 32-bit float stereo WAV file as the export writes
 /// them, and its sample rate.
@@ -46,22 +46,28 @@ fn export_plays_a4(app: &App) {
     let (status, body) = app.post("/api/cmd", place);
     assert_eq!(status, 200, "{body}");
 
-    app.click(&app.find("Timeline"));
+    app.click(&app.by_id("view.timeline"));
     app.until("Timeline to be the open tab", 5.0, |a| {
         a.tree()
-            .find("Timeline")?
+            .by_id("view.timeline")?
             .toggled
             .filter(|&on| on)
             .map(|_| ())
     });
-    app.click(&app.find("Export audio"));
-    app.click(&app.find("Stems (0)"));
-    app.click(&app.find("Track · Track 1"));
-    if app.tree().find("Track · Track 1").is_some() {
+    app.click(&app.by_id("bounce"));
+    let stems = app.by_id("bounce.stems");
+    assert_eq!(stems.name(), Some("Stems (0)"));
+    app.click(&stems);
+    let track = app.by_id("bounce.track.0");
+    assert_eq!(track.name(), Some("Track · Track 1"));
+    app.click(&track);
+    if app.tree().by_id("bounce.track.0").is_some() {
         app.key("Escape");
     }
-    app.find("Stems (1)");
-    app.click(&app.find("Export WAV"));
+    app.until("one stem selected", 5.0, |a| {
+        (a.tree().by_id("bounce.stems")?.name()? == "Stems (1)").then_some(())
+    });
+    app.click(&app.by_id("bounce.start"));
     let done = app.until("the export", 60.0, |a| {
         let (_, status) = a.get("/api/bounce");
         match status["state"].as_str()? {
@@ -72,11 +78,10 @@ fn export_plays_a4(app: &App) {
     });
     app.until("the window to report the export", 10.0, |a| {
         let tree = a.tree();
-        let said = tree.all(|n| {
-            n.name()
-                .is_some_and(|s| s.starts_with("Exported 2 WAV files"))
-        });
-        (!said.is_empty()).then_some(())
+        tree.by_id("bounce.result")?
+            .name()?
+            .starts_with("Exported 2 WAV files")
+            .then_some(())
     });
     app.shot("exported");
 
@@ -105,8 +110,12 @@ fn export_plays_a4(app: &App) {
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_12_export() {
-    let app = App::start(Opts::default());
-    track_with(&app, "KM Test Sine");
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    add_track(&app);
+    load_instrument(&app, "KM Test Sine");
     export_plays_a4(&app);
 }
 
@@ -117,9 +126,11 @@ fn local_12_export_surge() {
     let surge = PathBuf::from(home).join(".clap/Surge XT.clap");
     assert!(surge.exists(), "{} is missing", surge.display());
     let app = App::start(Opts {
+        ui: "next",
         plugins: vec![surge],
         ..Opts::default()
     });
-    track_with(&app, "Surge XT");
+    add_track(&app);
+    load_instrument(&app, "Surge XT");
     export_plays_a4(&app);
 }
