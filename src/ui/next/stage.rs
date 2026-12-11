@@ -174,6 +174,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     if kit::pill(ui, "stage.jam", "Jam", stage.band.jam).clicked() {
                         workspace.agent.jam_in(view.epoch(), !stage.band.jam);
                     }
+                    stage.performer(ui);
                 });
             });
         });
@@ -358,16 +359,33 @@ impl Stage<'_> {
         }
     }
 
+    fn performer(&self, ui: &mut Ui) {
+        let session = &self.view.session;
+        let armed = session.perf.record.and_then(|id| session.project.track(id));
+        let state = armed.map_or_else(
+            || "No track armed".into(),
+            |track| format!("{} armed", track.name),
+        );
+        if ui.available_size_before_wrap().x < t::STAGE_CARD_MIN {
+            ui.end_row();
+        }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_size_before_wrap().x, t::BUTTON_HEIGHT),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let response = ui.add(egui::Label::new(format!("You · {state}")).truncate());
+                probe::identify(&response, "stage.performer");
+            },
+        );
+    }
+
     fn card(&self, ui: &mut Ui, name: &str, activity: Activity, height: f32, warmth: f32) {
         let busy = activity != Activity::Idle;
         let frame = style::panel()
             .fill(t::RAISED.lerp_to_gamma(t::HEAT, warmth * t::STAGE_CARD_TINT))
-            .stroke(Stroke::new(
-                if busy { t::STROKE_WIDTH } else { t::HAIRLINE },
-                if busy { t::AGENT } else { t::LINE },
-            ))
+            .stroke(Stroke::new(t::HAIRLINE, t::LINE))
             .inner_margin(t::SPACE_LG as i8);
-        frame.show(ui, |ui| {
+        let card = frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(height);
             let tracks: Vec<_> = self
@@ -469,7 +487,17 @@ impl Stage<'_> {
                 );
             }
         });
+        if busy {
+            // Paint inside the card so turn transitions cannot move its neighbours or the footer.
+            ui.painter().rect_stroke(
+                card.response.rect - frame.outer_margin,
+                frame.corner_radius,
+                Stroke::new(t::STAGE_WORK_STROKE, t::AGENT),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
+
     fn player_part(&self, ui: &mut Ui, name: &str, tracks: &[&Track], height: f32) {
         let next = self.next_scene();
         let owed = self
