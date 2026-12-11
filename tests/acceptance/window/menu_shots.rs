@@ -34,26 +34,19 @@ fn context(app: &App, trigger: &str, witness: &str, name: &str) {
     popup(app, witness, name, || app.right_click(&app.by_id(trigger)));
 }
 
-fn common(app: &App, track: u64, clip: u64, scene: u64) {
+fn common(app: &App, track: u64, clip: u64, scene: u64, instrument: &str) {
     menu(app, "project.menu", "project.import", "menu-project");
-    for (action, witness, name) in [
-        (
-            "project.open",
-            "project.dialog.dismiss",
-            "panel-open-project",
-        ),
-        (
-            "project.save_as",
-            "project.dialog.name",
-            "panel-save-project-as",
-        ),
-    ] {
-        click(app, "project.menu");
-        click(app, action);
-        shot(app, witness, name);
-        app.key("Escape");
-        gone(app, "project.dialog.dismiss");
-    }
+    click(app, "project.menu");
+    click(app, "project.open");
+    app.find("Open project");
+    shot(app, "project.dialog.dismiss", "panel-open-project");
+    app.key("Escape");
+    gone(app, "project.dialog.dismiss");
+    click(app, "project.menu");
+    click(app, "project.save_as");
+    shot(app, "project.dialog.name", "panel-save-project-as");
+    app.key("Escape");
+    gone(app, "project.dialog.dismiss");
     let track_id = format!("track.{track}.select");
     let cell = format!("scenes.cell.{scene}.{track}.select");
     context(
@@ -72,19 +65,23 @@ fn common(app: &App, track: u64, clip: u64, scene: u64) {
 
     // The device-chain picker now assigns an instrument to the selected track.
     click(app, &track_id);
-    let project = app.get("/api/project").1;
-    let key = project["project"]["tracks"]
+    let (status, plugins) = app.get("/api/plugins");
+    assert_eq!(status, 200);
+    let name = plugins
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["id"] == track)
-        .unwrap()["instrument"]["plugin"]
-        .as_str()
-        .unwrap();
+        .find(|p| p["key"] == instrument)
+        .and_then(|p| p["name"].as_str())
+        .expect("the configured instrument is in the registry");
+    assert_eq!(
+        app.by_id(&format!("device.{track}.card")).name(),
+        Some(name)
+    );
     menu(
         app,
         "device.add",
-        &format!("device.add.{key}"),
+        &format!("device.add.{instrument}"),
         "menu-instrument",
     );
 
@@ -303,10 +300,11 @@ pub(super) fn menus(
     clip: u64,
     scene: u64,
     parameter: &ParamInfo,
+    instrument: &str,
 ) {
     match tab {
         "Piano roll" => {
-            common(app, track, clip, scene);
+            common(app, track, clip, scene, instrument);
             menu(
                 app,
                 &format!("clip.{clip}.view.grid"),

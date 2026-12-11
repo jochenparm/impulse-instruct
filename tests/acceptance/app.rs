@@ -588,13 +588,6 @@ impl App {
         })
     }
 
-    /// The nearest control right of the one named `anchor`.
-    pub fn right_of(&self, anchor: &str) -> Node {
-        self.until(&format!("a control right of {anchor:?}"), 10.0, |a| {
-            a.tree().right_of(anchor).cloned()
-        })
-    }
-
     fn window(&self) -> u32 {
         if let Some(window) = self.window.get() {
             return window;
