@@ -20,6 +20,360 @@ use crate::model::TrackId;
 use crate::projects::file::Content;
 use crate::projects::journal::{Journal, JournalEvent, JournalOpts, reopen_repo};
 
+fn project_with_sound() -> (Session, Vec<crate::engine::supervisor::Seed>) {
+    let setup = tx_by(
+        Author::User,
+        "Keys",
+        vec![
+            Command::AddTrack {
+                name: "Keys".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:keys".into()),
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: Some("Loop".into()),
+                bars: Some(1),
+                notes: None,
+                launch: None,
+            },
+        ],
+    );
+    let mut session = apply_tx(Session::default(), &setup, 0).unwrap().session;
+    let clip = session.project.tracks[0].clips[0].id;
+    session
+        .perf
+        .active
+        .insert(TrackId(0), crate::model::Active { clip, launch: 0 });
+    (
+        session,
+        vec![(
+            SlotKey::Instrument { track: TrackId(0) },
+            "clap:keys".into(),
+            b"my sound".to_vec(),
+        )],
+    )
+}
+
+fn save_project_step(
+    dir: &Path,
+    git: &Path,
+    session: &Session,
+    rev: u64,
+    sounds: Option<Vec<crate::engine::supervisor::Seed>>,
+) {
+    let journal = Journal::start_with(
+        dir.into(),
+        JournalOpts {
+            git_bin: git.into(),
+            ..Default::default()
+        },
+    );
+    let mut event = landed(session.clone(), rev, "Edit");
+    if let JournalEvent::Landed { opened, .. } = &mut event {
+        *opened = sounds;
+    }
+    journal.sender().send(event).unwrap();
+    journal.flush(Duration::from_secs(10)).unwrap();
+    journal.close(None, Duration::from_secs(5));
+}
+
+#[test]
+fn recovery_bootstraps_the_whole_offline_folder_even_with_an_unborn_branch() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("offline-first");
+    for interrupted in [false, true] {
+        let dir = root.join(format!("project-{interrupted}"));
+        let (mut session, states) = project_with_sound();
+        save_project_step(
+            &dir,
+            &root.join("missing-git"),
+            &session,
+            1,
+            Some(states.clone()),
+        );
+        if interrupted {
+            git_out(&dir, &["init", "--quiet", "-b", "main"]);
+            std::fs::write(
+                dir.join(crate::projects::git::MARKER),
+                b"kapellmeister journal\n",
+            )
+            .unwrap();
+        }
+        session.project.tempo.bpm = 117.0;
+        save_project_step(&dir, Path::new("git"), &session, 2, None);
+        let recovered = reopen_repo(&dir).unwrap().unwrap();
+        assert_eq!(
+            recovered.content,
+            Content::of(&session.project, &session.perf, states)
+        );
+        assert_eq!(
+            git_out(&dir, &["show", "main:states/instrument-0.state"]),
+            "my sound"
+        );
+        assert!(git_ok(
+            &dir,
+            &["cat-file", "-e", "main:tracks/0/track.json"]
+        ));
+        assert!(!git_ok(
+            &dir,
+            &["cat-file", "-e", "main:local/performance.json"]
+        ));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_keeps_offline_edits_and_git_ancestry_when_history_returns() {
+    if !have_git() {
+        return;
+    }
+    let dir = test_dir("history-returns");
+    let (mut session, states) = project_with_sound();
+    save_project_step(&dir, Path::new("git"), &session, 1, Some(states.clone()));
+    let before = git_out(&dir, &["rev-parse", "main"]);
+    assert!(dir.join("local/performance.json").is_file());
+    session.project.tempo.bpm = 127.0;
+    session.perf.active.clear();
+    save_project_step(&dir, &dir.join("missing-git"), &session, 2, None);
+    assert!(!dir.join("local/performance.json").exists());
+    let recovered = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(
+        recovered.content,
+        Content::of(&session.project, &session.perf, states)
+    );
+    assert_eq!(recovered.label, "History resumed");
+    let head = recovered.head_oid.unwrap();
+    assert_eq!(git_out(&dir, &["rev-parse", "main^"]).trim(), before.trim());
+    assert_eq!(
+        reopen_repo(&dir).unwrap().unwrap().head_oid.as_deref(),
+        Some(head.as_str())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_leaves_unfinished_init_in_place_while_another_git_holds_its_lock() {
+    let dir = test_dir("busy-init");
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::create_dir(dir.join("local")).unwrap();
+    std::fs::write(dir.join(crate::projects::git::INIT_PENDING), b"").unwrap();
+    let lock = std::fs::File::create(dir.join("local/git-errors")).unwrap();
+    lock.try_lock().unwrap();
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_timeout: Duration::from_millis(100),
+            ..Default::default()
+        },
+    );
+    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    assert!(dir.join(".git/objects").is_dir());
+    assert!(dir.join(crate::projects::git::INIT_PENDING).is_file());
+    journal.close(None, Duration::from_secs(5));
+    drop(lock);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_requires_a_regular_recognized_marker_and_manifest() {
+    use crate::projects::git::{MARKER, Owner, owner};
+    use std::os::unix::fs::symlink;
+    let root = test_dir("ownership");
+    let dir = root.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("kapellmeister.json");
+    std::fs::write(&manifest, b"{}").unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::write(root.join("manifest"), br#"{"format":2}"#).unwrap();
+    symlink(root.join("manifest"), &manifest).unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    let marker = dir.join(MARKER);
+    std::fs::write(&marker, b"another application").unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(root.join("marker"), b"kapellmeister journal\n").unwrap();
+    symlink(root.join("marker"), &marker).unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(&marker, b"kapellmeister journal\n").unwrap();
+    symlink(root.join("manifest"), &manifest).unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    std::fs::remove_file(&manifest).unwrap();
+    symlink(&root, dir.join(".git/refs")).unwrap();
+    assert!(matches!(owner(&dir), Owner::Foreign(_)));
+    assert!(!dir.join("local").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_refuses_a_git_lock_conflict_and_incomplete_output() {
+    use crate::projects::git::{Fail, Git};
+    let root = test_dir("git-deadline");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("local")).unwrap();
+    let bin = write_script(&root, "late-output", "#!/bin/sh\nsleep 1 &\nexit 0\n");
+    let git = Git {
+        dir: repo.clone(),
+        bin,
+        timeout: Duration::from_millis(100),
+        cancelled: Default::default(),
+    };
+    let errors = repo.join("local/git-errors");
+    std::fs::write(&errors, b"other git").unwrap();
+    let lock = std::fs::File::open(&errors).unwrap();
+    lock.try_lock().unwrap();
+    assert!(git.run(&["version"]).is_err());
+    assert_eq!(std::fs::read(&errors).unwrap(), b"other git");
+    let quick = Git {
+        bin: write_script(&root, "quick-git", "#!/bin/sh\nprintf ready\n"),
+        timeout: Duration::from_secs(2),
+        ..git.clone()
+    };
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(lock);
+    });
+    assert_eq!(quick.run(&["version"]).unwrap(), b"ready");
+    release.join().unwrap();
+    assert!(matches!(git.run(&["version"]), Err(Fail::Stalled(_))));
+    let detached_output = write_script(
+        &root,
+        "closed-output",
+        "#!/bin/sh\nsleep 1 >/dev/null 2>&1 &\nexit 0\n",
+    );
+    let git = Git {
+        bin: detached_output,
+        ..git
+    };
+    assert!(matches!(git.run(&["version"]), Err(Fail::Stalled(_))));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_replays_first_write_before_the_manifest_was_installed() {
+    let dir = test_dir("first-write");
+    let missing_git = dir.join("no-such-git");
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: missing_git.clone(),
+            ..Default::default()
+        },
+    );
+    journal.flush(Duration::from_secs(5)).unwrap();
+    let (mut session, states) = project_with_sound();
+    session.project.brief = "Opening bars".into();
+    // The redo log is durable, but installing its files cannot finish.
+    let blocked = dir.join("local/performance.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut event = landed(session.clone(), 1, "First write");
+    if let JournalEvent::Landed { opened, .. } = &mut event {
+        *opened = Some(states.clone());
+    }
+    journal.sender().send(event).unwrap();
+    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    journal.close(None, Duration::from_secs(5));
+    std::fs::remove_dir(blocked).unwrap();
+    std::fs::write(dir.join("brief.md"), b"Opening bars").unwrap();
+    assert!(!dir.join("kapellmeister.json").exists());
+    let recovered = crate::projects::journal::reopen_repo_with(&dir, &missing_git)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered.content,
+        Content::of(&session.project, &session.perf, states)
+    );
+    assert!(!dir.join("local/write-set").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_resuming_after_the_first_ref_move_creates_only_one_commit() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("bootstrap-ref");
+    let dir = root.join("project");
+    let (session, states) = project_with_sound();
+    save_project_step(
+        &dir,
+        &root.join("missing-git"),
+        &session,
+        1,
+        Some(states.clone()),
+    );
+    let marker = root.join("moved");
+    let slow = write_script(
+        &root,
+        "pause-after-ref",
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = update-ref ]; then\n    git \"$@\" || exit 1\n    touch '{}'\n    exec sleep 15\n  fi\ndone\nexec git \"$@\"\n",
+            marker.display()
+        ),
+    );
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: slow,
+            ..Default::default()
+        },
+    );
+    wait_until("the first history ref", Duration::from_secs(5), || {
+        marker.exists()
+    });
+    let first = git_out(&dir, &["rev-parse", "main"]);
+    journal.close(None, Duration::from_millis(100));
+    let sound = dir.join("states/instrument-0.state");
+    let bytes = std::fs::read(&sound).unwrap();
+    std::fs::remove_file(&sound).unwrap();
+    assert!(crate::projects::journal::reopen_repo_with(&dir, &root.join("missing-git")).is_err());
+    assert_eq!(git_out(&dir, &["rev-parse", "main"]), first);
+    std::fs::write(&sound, bytes).unwrap();
+    let recovered = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(
+        recovered.content,
+        Content::of(&session.project, &session.perf, states)
+    );
+    assert_eq!(recovered.head_oid.as_deref(), Some(first.trim()));
+    assert_eq!(git_out(&dir, &["rev-list", "--count", "main"]).trim(), "1");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_preserves_external_edits_and_records_only_a_valid_folder() {
+    if !have_git() {
+        return;
+    }
+    let dir = test_dir("external-edit");
+    let (mut session, states) = project_with_sound();
+    save_project_step(&dir, Path::new("git"), &session, 1, Some(states.clone()));
+    let original = git_out(&dir, &["rev-parse", "main"]);
+    let project = dir.join("project.json");
+    std::fs::write(&project, b"{").unwrap();
+    assert!(reopen_repo(&dir).is_err());
+    assert_eq!(std::fs::read(&project).unwrap(), b"{");
+    assert_eq!(git_out(&dir, &["rev-parse", "main"]), original);
+    session.project.tempo.bpm = 112.0;
+    let content = Content::of(&session.project, &session.perf, states);
+    let edited = &crate::projects::folder::files(&content).unwrap()["project.json"];
+    std::fs::write(&project, edited).unwrap();
+    let recovered = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(recovered.content, content);
+    assert_eq!(recovered.label, "Edited outside");
+    assert_eq!(git_out(&dir, &["rev-parse", "main^"]), original);
+    assert_eq!(&std::fs::read(project).unwrap(), edited);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A repository of someone else's: a commit, a change not committed and a
 /// file not tracked.
 fn foreign_repo(repo: &Path) {
