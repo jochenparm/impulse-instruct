@@ -79,11 +79,12 @@ pub fn find<'a>(ports: impl Iterator<Item = &'a PortInfo> + Clone, name: &str) -
     exact.or_else(by_client).map(PortInfo::addr)
 }
 
-/// A route, by where it is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A saved route, or an input playing the armed track.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
     Studio(RouteId),
     Project(RouteId),
+    Armed(End),
 }
 
 /// One end of a running route: another program's port, one of ours, or a
@@ -149,14 +150,16 @@ pub struct Table {
 impl Table {
     /// The studio's routes, then the project's, against `ports` (other
     /// programs' ports only, so no route can loop through our own) and the
-    /// project's `tracks`.
+    /// project's `tracks`. Unclaimed inputs feed the armed track.
     pub fn compile(
         studio: &[Route],
         project: &[Route],
         ports: &[PortInfo],
         tracks: &[TrackId],
+        armed: Option<TrackId>,
     ) -> Table {
         let mut table = Table::default();
+        let mut claimed = BTreeSet::new();
         let studio = studio.iter().map(|r| (Key::Studio(r.id), r));
         let project = project.iter().map(|r| (Key::Project(r.id), r));
         for (key, route) in studio.chain(project) {
@@ -184,13 +187,20 @@ impl Table {
                 .filter(|(end, _)| end.is_none())
                 .map(|(_, endpoint)| endpoint.clone())
                 .collect();
+            let in_studio = matches!(key, Key::Studio(_));
+            if armed.is_some()
+                && route.enabled
+                && let Some(source) = &from
+            {
+                claimed.insert(source.clone());
+            }
             let live = route.enabled && missing.is_empty();
             if let (true, Some(from), Some(to)) = (live, from, to) {
                 let rules = route.rules.clone();
                 table.live.insert(key, Live { from, to, rules });
             }
             table.routes.push(RouteState {
-                studio: matches!(key, Key::Studio(_)),
+                studio: in_studio,
                 id: route.id,
                 from: route.from.clone(),
                 to: route.to.clone(),
@@ -198,6 +208,23 @@ impl Table {
                 live,
                 missing,
             });
+        }
+        if let Some(track) = armed.filter(|id| tracks.contains(id)) {
+            let inputs = ports
+                .iter()
+                .filter(|p| p.input)
+                .map(|p| End::Port(p.addr()));
+            let virtuals = table.virtuals.iter().cloned().map(End::Virtual);
+            for from in inputs.chain(virtuals).filter(|end| !claimed.contains(end)) {
+                table.live.insert(
+                    Key::Armed(from.clone()),
+                    Live {
+                        from,
+                        to: End::Track(track),
+                        rules: Vec::new(),
+                    },
+                );
+            }
         }
         table
     }
@@ -230,7 +257,7 @@ impl Table {
             produced.clear();
             rules::process(
                 &live.rules,
-                held.entry(*key).or_default(),
+                held.entry(key.clone()).or_default(),
                 msg,
                 &mut produced,
             );

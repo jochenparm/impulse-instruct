@@ -249,6 +249,7 @@ struct Routing {
     /// The conductor's answer to the last take's clip, until it comes.
     landing: Option<Receiver<Result<Done, Refusal>>>,
     table: Table,
+    armed: Option<TrackId>,
     held: BTreeMap<Key, Held>,
     /// Device profile attached to each currently present port.
     profiles: BTreeMap<Addr, Arc<PortProfile>>,
@@ -295,6 +296,7 @@ impl Routing {
             takes: 0,
             landing: None,
             table: Table::default(),
+            armed: None,
             held: BTreeMap::new(),
             subscribed: BTreeSet::new(),
             profiles: BTreeMap::new(),
@@ -322,10 +324,10 @@ impl Routing {
         });
     }
 
-    /// Rebuild before dispatching input or a queued request prepared after an Open.
+    /// Direct incoming notes to the current project and armed track.
     fn current_project(&mut self, output: &Output, handle: &Handle) -> Arc<View> {
         let view = handle.view();
-        if self.epoch != view.epoch() {
+        if self.epoch != view.epoch() || self.armed != view.session.perf.record {
             self.update(output, handle, &view, false);
             self.follow_recording(&view);
         }
@@ -362,11 +364,13 @@ impl Routing {
             && !rebind
             && same_studio
             && self.project == project
+            && self.armed == view.session.perf.record
             && self.tracks == tracks
         {
             return;
         }
-        let next = Table::compile(&studio.routes, project, &self.ports, &tracks);
+        self.armed = view.session.perf.record;
+        let next = Table::compile(&studio.routes, project, &self.ports, &tracks, self.armed);
         let mut ends = Vec::new();
         self.table
             .retire(&next, project_changed, &mut self.held, &mut ends);
@@ -377,7 +381,7 @@ impl Routing {
             {
                 continue;
             }
-            self.send(client, &to, msg);
+            self.deliver(client, &to, msg, Instant::now());
         }
         for name in &next.virtuals {
             if !self.virtuals.contains_key(name) {
@@ -700,7 +704,7 @@ impl Routing {
         self.table
             .retire(&Table::default(), false, &mut self.held, &mut ends);
         for (to, msg) in ends {
-            self.send(client, &to, msg);
+            self.deliver(client, &to, msg, Instant::now());
         }
         let mut quiet: BTreeSet<End> = self.table.targets();
         quiet.extend(self.virtuals.keys().map(|name| End::Virtual(name.clone())));
@@ -794,19 +798,24 @@ impl Routing {
         let mut out = Vec::new();
         self.table.deliver(&mut self.held, origin, msg, &mut out);
         for (to, msg) in out {
-            if let (End::Track(track), Some(take)) = (&to, self.take.as_mut())
-                && take.track == *track
-                && let Some(anchor) = self.shared.clock.anchor()
-            {
-                let tick = anchor.tick_at(when);
-                match msg {
-                    Msg::NoteOn { key, velocity, .. } => take.note_on(tick, key, velocity),
-                    Msg::NoteOff { key, .. } => take.note_off(tick, key),
-                    _ => {}
-                }
-            }
-            self.send(client, &to, msg);
+            self.deliver(client, &to, msg, when);
         }
+    }
+
+    /// Live input and releases from retired routes both belong in the take.
+    fn deliver(&mut self, client: &Client, to: &End, msg: Msg, when: Instant) {
+        if let (End::Track(track), Some(take)) = (to, self.take.as_mut())
+            && take.track == *track
+            && let Some(anchor) = self.shared.clock.anchor()
+        {
+            let tick = anchor.tick_at(when);
+            match msg {
+                Msg::NoteOn { key, velocity, .. } => take.note_on(tick, key, velocity),
+                Msg::NoteOff { key, .. } => take.note_off(tick, key),
+                _ => {}
+            }
+        }
+        self.send(client, to, msg);
     }
 
     /// Follow the take, and say whether one is still on its way into the
@@ -954,7 +963,7 @@ fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
 /// Without a sequencer no route can run: show them all waiting.
 fn publish_offline(shared: &Shared, project: &Project) {
     let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
-    let table = Table::compile(&shared.studio().routes, &project.routes, &[], &tracks);
+    let table = Table::compile(&shared.studio().routes, &project.routes, &[], &tracks, None);
     shared.publish_routing(RouterStatus {
         routes: table.routes,
         ..RouterStatus::default()

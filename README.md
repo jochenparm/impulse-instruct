@@ -34,7 +34,7 @@ The mixer shows stereo peaks after each track and bus fader, and the master afte
 
 Open **MIDI routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them, then use the route list below the matrix to edit the rules.
 
-Open **MIDI monitor** to filter or capture messages, inspect clock jitter and hanging notes, or send a panic. Route a MIDI input to a track to play its instrument live. Arm it to record a new clip on each pass. Use controller learn to bind the next knob you turn to a plugin parameter.
+Open **MIDI monitor** to filter or capture messages, inspect clock jitter and hanging notes, or send a panic. Arm a track to play its instrument from a MIDI input and record a new clip on each pass. If any enabled project or studio route uses that input as its source, its routes determine where it plays. Use controller learn to bind the next knob you turn to a plugin parameter.
 
 In **Timeline**, select a clip, set its start and length in ticks, and choose **Place selected clip**. A placement trims or repeats its clip. Click a placement to move, resize or remove it. **Append section** adds a scene on the first free bar. Set a loop with its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 

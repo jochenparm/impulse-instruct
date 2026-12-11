@@ -68,6 +68,60 @@ fn off(key: u8) -> Msg {
 }
 
 #[test]
+fn arming_routes_only_unclaimed_inputs_and_releases_notes_when_their_route_changes() {
+    use crate::model::TrackId;
+
+    let tracks = [TrackId(3), TrackId(4)];
+    let ports = [keystation(24), synth()];
+    let keys = End::Port(addr(24, 0));
+    let compile = |studio: &[Route], project: &[Route], armed| {
+        Table::compile(studio, project, &ports, &tracks, armed)
+    };
+    let armed = Some(tracks[0]);
+    let mut disabled = route(0, port("Keystation"), port("Synth"), vec![]);
+    disabled.enabled = false;
+    let fallback = compile(&[disabled], &[], armed);
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    fallback.deliver(&mut held, &keys, on(60), &mut out);
+    assert_eq!(out, [(End::Track(tracks[0]), on(60))]);
+    assert_eq!(
+        fallback.sources().into_iter().collect::<Vec<_>>(),
+        [addr(24, 0)]
+    );
+
+    let drop = route(0, port("24:0"), port("Synth"), vec![Action::Drop]);
+    let missing = route(0, port("Keystation"), port("Unplugged synth"), vec![]);
+    for explicit in [
+        compile(&[], &[drop], armed),
+        compile(&[missing], &[], armed),
+    ] {
+        out.clear();
+        explicit.deliver(&mut BTreeMap::new(), &keys, on(60), &mut out);
+        assert!(out.is_empty());
+        fallback.retire(&explicit, false, &mut held.clone(), &mut out);
+        assert_eq!(out, [(End::Track(tracks[0]), off(60))]);
+    }
+    let rearmed = compile(&[], &[], Some(tracks[1]));
+    out.clear();
+    fallback.retire(&rearmed, false, &mut held, &mut out);
+    rearmed.deliver(&mut held, &keys, on(63), &mut out);
+    assert_eq!(
+        out,
+        [
+            (End::Track(tracks[0]), off(60)),
+            (End::Track(tracks[1]), on(63))
+        ]
+    );
+
+    let unplugged = Table::compile(&[], &[], &[], &tracks, Some(tracks[1]));
+    out.clear();
+    rearmed.retire(&unplugged, false, &mut held, &mut out);
+    assert_eq!(out, [(End::Track(tracks[1]), off(63))]);
+    assert!(unplugged.sources().is_empty());
+}
+
+#[test]
 fn a_route_follows_its_port_by_name_through_a_replug() {
     let up = vec![route(
         0,
@@ -75,7 +129,7 @@ fn a_route_follows_its_port_by_name_through_a_replug() {
         port("Synth:Synth In"),
         vec![Action::Transpose { semitones: 12 }],
     )];
-    let table = Table::compile(&up, &[], &[keystation(24), synth()], &[]);
+    let table = Table::compile(&up, &[], &[keystation(24), synth()], &[], None);
     assert!(table.routes[0].live, "{:?}", table.routes);
     assert_eq!(
         table.sources().into_iter().collect::<Vec<_>>(),
@@ -87,7 +141,7 @@ fn a_route_follows_its_port_by_name_through_a_replug() {
     assert_eq!(out, [(End::Port(addr(28, 0)), on(72))]);
 
     // Unplugged and back as another client: the held note ends first.
-    let replugged = Table::compile(&up, &[], &[keystation(32), synth()], &[]);
+    let replugged = Table::compile(&up, &[], &[keystation(32), synth()], &[], None);
     out.clear();
     table.retire(&replugged, false, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(72))]);
@@ -113,7 +167,7 @@ fn a_route_waits_for_missing_ports_while_its_virtual_port_stays() {
     off_route.enabled = false;
     let mut project = routes.to_vec();
     project.push(off_route);
-    let table = Table::compile(&[], &project, &[keystation(24), synth()], &[]);
+    let table = Table::compile(&[], &project, &[keystation(24), synth()], &[], None);
     let state = |id: u32| {
         let r = table.routes.iter().find(|r| r.id == RouteId(id)).unwrap();
         (r.live, r.missing.clone())
@@ -136,7 +190,7 @@ fn one_source_feeds_the_studio_routes_first_then_the_project_s() {
         vec![Action::Channel { channel: 1 }],
     )];
     let project = [route(0, port("Keystation"), virtual_port("Copy"), vec![])];
-    let table = Table::compile(&studio, &project, &[keystation(24), synth()], &[]);
+    let table = Table::compile(&studio, &project, &[keystation(24), synth()], &[], None);
     let mut out = Vec::new();
     let from = End::Port(addr(24, 0));
     table.deliver(&mut BTreeMap::new(), &from, on(64), &mut out);
@@ -158,7 +212,7 @@ fn one_source_feeds_the_studio_routes_first_then_the_project_s() {
 fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     let up = vec![route(0, virtual_port("Keys"), port("Synth"), vec![])];
     let ports = [synth()];
-    let table = Table::compile(&[], &up, &ports, &[]);
+    let table = Table::compile(&[], &up, &ports, &[], None);
     let (mut held, mut out) = (BTreeMap::new(), Vec::new());
     let keys = End::Virtual("Keys".into());
     table.deliver(&mut held, &keys, on(48), &mut out);
@@ -168,7 +222,7 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
         when: Match::default(),
         then: vec![Action::Transpose { semitones: 7 }],
     }];
-    let next = Table::compile(&[], &transposed, &ports, &[]);
+    let next = Table::compile(&[], &transposed, &ports, &[], None);
     out.clear();
     table.retire(&next, false, &mut held, &mut out);
     assert!(out.is_empty(), "the same ends keep their notes");
@@ -179,7 +233,7 @@ fn a_route_that_stops_ends_its_notes_but_new_rules_do_not() {
     next.deliver(&mut held, &keys, on(50), &mut out);
     let mut stopped = transposed.clone();
     stopped[0].enabled = false;
-    let last = Table::compile(&[], &stopped, &ports, &[]);
+    let last = Table::compile(&[], &stopped, &ports, &[], None);
     out.clear();
     next.retire(&last, false, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(57))]);
@@ -202,7 +256,7 @@ fn opening_a_project_releases_project_notes_and_preserves_studio_thru() {
         vec![],
     )];
     let ports = [keystation(24), synth()];
-    let table = Table::compile(&studio, &project, &ports, &[track]);
+    let table = Table::compile(&studio, &project, &ports, &[track], None);
     let from = End::Port(addr(24, 0));
     let mut held = BTreeMap::new();
     let mut out = Vec::new();
@@ -301,7 +355,13 @@ fn a_route_can_end_at_a_track_that_exists_but_not_start_at_one() {
         vec![],
     );
     let ports = [keystation(24)];
-    let table = Table::compile(&[], std::slice::from_ref(&to_track), &ports, &[TrackId(3)]);
+    let table = Table::compile(
+        &[],
+        std::slice::from_ref(&to_track),
+        &ports,
+        &[TrackId(3)],
+        None,
+    );
     let mut out = Vec::new();
     table.deliver(
         &mut BTreeMap::new(),
@@ -310,7 +370,7 @@ fn a_route_can_end_at_a_track_that_exists_but_not_start_at_one() {
         &mut out,
     );
     assert_eq!(out, [(End::Track(TrackId(3)), on(60))]);
-    let gone = Table::compile(&[], std::slice::from_ref(&to_track), &ports, &[]);
+    let gone = Table::compile(&[], std::slice::from_ref(&to_track), &ports, &[], None);
     assert_eq!(
         gone.routes[0].missing,
         [Endpoint::Track { track: TrackId(3) }]
