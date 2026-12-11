@@ -25,10 +25,11 @@ fn part<R>(
     })
 }
 
-/// The project card's second line.
+/// The project card's second line. Busy says only that a save, an open or an
+/// import is under way, not which.
 fn saved(status: &projects::Status) -> &'static str {
     match (status.busy, status.dirty, status.name.is_some()) {
-        (true, _, _) => "saving",
+        (true, _, _) => "working",
         (false, true, _) => "unsaved changes",
         (false, false, true) => "saved",
         (false, false, false) => "not saved yet",
@@ -332,7 +333,9 @@ mod tests {
             "unsaved changes"
         );
         assert_eq!(saved(&status(None, false, false)), "not saved yet");
-        assert_eq!(saved(&status(None, true, true)), "saving");
+        // Busy may be an open or an import as well as a save.
+        assert_eq!(saved(&status(None, true, true)), "working");
+        assert_eq!(saved(&status(Some("Night"), false, true)), "working");
     }
 
     #[test]
