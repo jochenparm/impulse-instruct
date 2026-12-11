@@ -46,7 +46,6 @@ fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
     let note_label = format!("Note {}", note["id"]);
     app.click(&app.find("1/16"));
     app.click(&app.find("Off"));
-    app.click(&app.find(&note_label));
     let painted = app.find(&note_label);
     // One fifth of a 480-tick note falls between the available grid divisions.
     let [left, _, right, _] = painted.bounds.unwrap();

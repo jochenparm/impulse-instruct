@@ -559,9 +559,6 @@ impl PianoRoll {
                 Some(n) => Gesture::Move(n),
                 None => Gesture::Draw,
             };
-            if let Gesture::Move(n) | Gesture::Resize(n) = gesture {
-                self.selected = Some(n.id);
-            }
             self.drag = Some(Drag {
                 from,
                 gesture,
@@ -581,6 +578,11 @@ impl PianoRoll {
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             let drag = self.drag.take()?;
+            // Opening the property row changes the canvas's position and widget ID.
+            // Keep the original canvas until it has received the release.
+            if let Gesture::Move(n) | Gesture::Resize(n) = drag.gesture {
+                self.selected = Some(n.id);
+            }
             return drag.edit(clip, grid.cell(pointer?)?);
         }
         if response.secondary_clicked() {
