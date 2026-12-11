@@ -97,6 +97,26 @@ pub(super) fn marked(
     rect: Rect,
     selected: Option<bool>,
 ) {
+    described(ui, salt, id, label, rect, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        if let Some(selected) = selected {
+            node.set_toggled(if selected {
+                egui::accesskit::Toggled::True
+            } else {
+                egui::accesskit::Toggled::False
+            });
+        }
+    });
+}
+
+pub(super) fn described(
+    ui: &Ui,
+    salt: impl egui::AsIdSalt,
+    id: impl std::fmt::Display,
+    label: impl FnOnce() -> String,
+    rect: Rect,
+    semantics: impl FnOnce(&mut egui::accesskit::Node),
+) {
     let rect = rect.intersect(ui.clip_rect());
     if !ui.is_visible() || !rect.is_positive() {
         return;
@@ -105,20 +125,13 @@ pub(super) fn marked(
         .accesskit_node_builder(ui.make_persistent_id(salt), |node| {
             node.set_author_id(id.to_string());
             node.set_label(label());
-            node.set_role(egui::accesskit::Role::Button);
+            semantics(node);
             node.set_bounds(egui::accesskit::Rect {
                 x0: rect.left().into(),
                 y0: rect.top().into(),
                 x1: rect.right().into(),
                 y1: rect.bottom().into(),
             });
-            if let Some(selected) = selected {
-                node.set_toggled(if selected {
-                    egui::accesskit::Toggled::True
-                } else {
-                    egui::accesskit::Toggled::False
-                });
-            }
         });
 }
 

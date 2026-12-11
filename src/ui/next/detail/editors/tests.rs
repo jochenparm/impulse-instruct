@@ -79,6 +79,8 @@ fn frame_with_preview(
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,
+        agent_preview: false,
+        ghost_notes: &[],
         upcoming,
     };
     let raw = RawInput {
@@ -336,5 +338,46 @@ fn disconnected_parameter_preview_rescales_the_graph_and_names_a_lane_removal() 
             .label
             .as_deref(),
         Some("Prepared change removes this lane")
+    );
+}
+
+#[test]
+fn note_ghosts_follow_published_ids_and_clear_when_the_project_lands() {
+    use super::ghosts::{Change, Ghosts};
+    use std::sync::Arc;
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![note(0, 240, 60), note(480, 240, 62), note(960, 240, 64)],
+        }],
+    );
+    let view = h.view();
+    let audible = view.session.project.clip(ClipId(1)).unwrap().1;
+    let mut prepared = audible.as_ref().clone();
+    let future = Arc::make_mut(&mut prepared.notes);
+    future[1].vel = 42;
+    future.remove(2);
+    let mut new_note = future[0];
+    new_note.id = 4;
+    future.insert(1, new_note); // A different note can occupy exactly the same space.
+
+    let prepared = Arc::new(prepared);
+    let mut ghosts = Ghosts::default();
+    ghosts.update(audible, Some(&prepared));
+    assert!(
+        matches!(ghosts.notes.as_slice(), [(added, Change::Add), (edit, Change::Edit), (removed, Change::Remove)]
+        if added.id == 4 && edit.id == 2 && edit.vel == 42 && removed.id == 3)
+    );
+    ghosts.update(&prepared, Some(&prepared));
+    assert!(!ghosts.clip_changed && ghosts.notes.is_empty());
+    ghosts.update(&prepared, None);
+    assert_eq!(ghosts.notes.len(), prepared.notes.len());
+    assert!(
+        ghosts
+            .notes
+            .iter()
+            .all(|(_, change)| *change == Change::Remove)
     );
 }

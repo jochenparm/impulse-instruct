@@ -129,7 +129,7 @@ impl Steps {
                     painter.rect_stroke(
                         shape,
                         tokens::RADIUS_MARKER,
-                        Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
+                        Stroke::new(tokens::STROKE_WIDTH, ctx.preview_color()),
                         StrokeKind::Inside,
                     );
                 }
