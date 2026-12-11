@@ -2588,7 +2588,7 @@ mod settled_tests {
             Notice::StateDirty,
             Notice::EditorClosed,
         ]);
-        let mut slot = Slot::new(StripRef::Master, "sine", "Sine");
+        let mut slot = Slot::new(StripRef::Master, "sine", "Sine", None);
         slot.helper = Some(helper);
         slot.state = SlotState::Running;
         let seed = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
