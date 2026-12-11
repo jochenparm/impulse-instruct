@@ -22,6 +22,7 @@ pub(crate) mod engine_tests;
 mod history_tests;
 mod history_tree_tests;
 mod jam_tests;
+mod journal_tests;
 mod library_tests;
 mod limiter_tests;
 mod link_runtime_tests;
