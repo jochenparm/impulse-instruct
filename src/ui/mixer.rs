@@ -122,7 +122,7 @@ impl Mixer {
                                     changed = Some(Fader::Gain(gain));
                                 }
                                 ui.label(format!("Gain {:.0}%", gain * 100.0));
-                                if widgets::pan_slider(ui, &mut pan, 104.0) {
+                                if widgets::pan_slider(ui, &mut pan, 104.0).changed() {
                                     changed = Some(Fader::Pan(pan));
                                 }
                                 if let Some(fader) = changed {

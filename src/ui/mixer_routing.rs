@@ -15,7 +15,7 @@ use crate::engine::params::Parameters;
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
-use crate::ui::{theme, widgets};
+use crate::ui::{probe::identified, theme, widgets};
 
 /// A slider being dragged, committed once when it is let go.
 #[derive(Clone, PartialEq)]
@@ -46,6 +46,7 @@ enum Drag {
 
 /// What every part of the panel reads.
 struct Seen<'a> {
+    epoch: u64,
     plugins: &'a [Entry],
     status: &'a [StripInfo],
     supervisor: Option<&'a Supervisor>,
@@ -66,11 +67,12 @@ impl MixerRouting {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        project: &Project,
+        view: &crate::conductor::View,
         selected: Option<TrackId>,
         engine: &EngineApi,
         handle: &Handle,
     ) {
+        let project = &view.session.project;
         let plugins = engine.registry.list();
         let status = engine
             .supervisor
@@ -78,6 +80,7 @@ impl MixerRouting {
             .map(Supervisor::status)
             .unwrap_or_default();
         let seen = Seen {
+            epoch: view.epoch(),
             plugins: &plugins,
             status: &status,
             supervisor: engine.supervisor.as_ref(),
@@ -103,8 +106,8 @@ impl MixerRouting {
             let name = TextEdit::singleline(&mut self.new_bus)
                 .hint_text("Bus name")
                 .desired_width(110.0);
-            ui.add(name);
-            if ui.small_button("+ Bus").clicked() {
+            identified(ui.add(name), "mixer.bus.name");
+            if identified(ui.small_button("+ Bus"), "mixer.bus.add").clicked() {
                 let name = match self.new_bus.trim() {
                     "" => format!("Bus {}", project.buses.len() + 1),
                     typed => typed.to_string(),
@@ -119,7 +122,7 @@ impl MixerRouting {
             _ => project.master.gain,
         };
         let fader = Slider::new(&mut gain, 0.0..=2.0).text("Gain");
-        if ui.add(fader).changed() {
+        if identified(ui.add(fader), "mixer.master.gain").changed() {
             self.drag = Some(Drag::MasterGain(gain));
         }
         self.chain(ui, &seen, StripRef::Master, &project.master.inserts);
@@ -136,12 +139,22 @@ impl MixerRouting {
         if inserts.len() >= MAX_INSERTS {
             return;
         }
-        ComboBox::from_id_salt(("add_insert", strip))
+        let prefix = match strip {
+            StripRef::Track { track } => format!("mixer.track.{}", track.0),
+            StripRef::Bus { bus } => format!("mixer.bus.{}", bus.0),
+            StripRef::Master => "mixer.master".into(),
+        };
+        let menu = ComboBox::from_id_salt(("add_insert", strip))
             .width(ui.available_width().min(200.0))
             .selected_text("+ Effect")
             .show_ui(ui, |ui| {
                 for e in seen.plugins.iter().filter(|e| !e.desc.is_instrument) {
-                    if ui.selectable_label(false, &e.desc.name).clicked() {
+                    if identified(
+                        ui.selectable_label(false, &e.desc.name),
+                        &format!("{prefix}.effect.{}", e.key),
+                    )
+                    .clicked()
+                    {
                         let plugin = e.key.clone();
                         let add = Command::AddInsert {
                             strip,
@@ -152,6 +165,7 @@ impl MixerRouting {
                     }
                 }
             });
+        crate::ui::probe::identify(&menu.response, &format!("{prefix}.insert.add"));
     }
 
     fn insert(&mut self, ui: &mut Ui, seen: &Seen<'_>, at: usize, len: usize, insert: &Insert) {
@@ -159,31 +173,35 @@ impl MixerRouting {
         let entry = seen.plugins.iter().find(|e| e.key == insert.plugin);
         let name = entry.map_or(insert.plugin.as_str(), |e| e.desc.name.as_str());
         let slot = SlotKey::Insert { insert: insert.id };
-        let info = seen.status.iter().find(|i| i.slot == slot);
+        let info = seen
+            .status
+            .iter()
+            .find(|i| i.slot == slot && i.plugin == insert.plugin);
         let running = info.is_some_and(|i| i.state == SlotState::Running);
         let open = self.open == Some(insert.id);
         let id = insert.id;
+        let control = |r, suffix| identified(r, &format!("mixer.insert.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
             widgets::led(ui, running && !insert.bypass);
-            if ui.selectable_label(open, name).clicked() {
+            if control(ui.selectable_label(open, name), "expand").clicked() {
                 self.open = (!open).then_some(id);
             }
-            if at > 0 && ui.small_button("Up").clicked() {
+            if at > 0 && control(ui.small_button("Up"), "up").clicked() {
                 let to = (at - 1) as u32;
                 handle.user("Move insert", Command::MoveInsert { insert: id, to });
             }
-            if at + 1 < len && ui.small_button("Down").clicked() {
+            if at + 1 < len && control(ui.small_button("Down"), "down").clicked() {
                 let to = (at + 1) as u32;
                 handle.user("Move insert", Command::MoveInsert { insert: id, to });
             }
-            if ui.selectable_label(insert.bypass, "Bypass").clicked() {
+            if control(ui.selectable_label(insert.bypass, "Bypass"), "bypass").clicked() {
                 let bypass = !insert.bypass;
                 handle.user(
                     "Bypass insert",
                     Command::BypassInsert { insert: id, bypass },
                 );
             }
-            if ui.small_button("Remove").clicked() {
+            if control(ui.small_button("Remove"), "remove").clicked() {
                 handle.user("Remove insert", Command::RemoveInsert { insert: id });
             }
         });
@@ -203,10 +221,12 @@ impl MixerRouting {
                 ui.horizontal(|ui| {
                     let why = info.message.as_deref().unwrap_or("unavailable");
                     ui.label(RichText::new(why).color(theme::CHALK));
-                    if ui.small_button("Reload").clicked() {
+                    if control(ui.small_button("Reload"), "reload").clicked() {
                         let supervisor = supervisor.clone();
+                        let device = info.clone();
+                        let epoch = seen.epoch;
                         std::thread::spawn(move || {
-                            if let Err(e) = supervisor.slot_reload(slot) {
+                            if let Err(e) = supervisor.slot_reload_for(device, epoch) {
                                 log::warn!("insert: {e}");
                             }
                         });
@@ -224,10 +244,12 @@ impl MixerRouting {
                     if entry.is_some_and(|e| e.desc.has_editor) {
                         let show = !info.editor;
                         let label = if show { "Open editor" } else { "Close editor" };
-                        if ui.small_button(label).clicked() {
+                        if control(ui.small_button(label), "editor").clicked() {
                             let supervisor = supervisor.clone();
+                            let device = info.clone();
+                            let epoch = seen.epoch;
                             std::thread::spawn(move || {
-                                if let Err(e) = supervisor.slot_editor(slot, show) {
+                                if let Err(e) = supervisor.slot_editor_for(device, epoch, show) {
                                     log::warn!("editor: {e}");
                                 }
                             });
@@ -271,7 +293,13 @@ impl MixerRouting {
                     if !p.unit.is_empty() {
                         slider = slider.suffix(format!(" {}", p.unit));
                     }
-                    if ui.add(slider).changed() && bank.preview(p.id, value) {
+                    if identified(
+                        ui.add(slider),
+                        &format!("mixer.insert.{}.param.{}", insert.0, p.id),
+                    )
+                    .changed()
+                        && bank.preview(p.id, value)
+                    {
                         self.drag = Some(Drag::Param {
                             insert,
                             id: p.id,
@@ -295,7 +323,8 @@ impl MixerRouting {
                 ui.horizontal(|ui| {
                     let send = track.sends.iter().find(|s| s.bus == bus.id);
                     let mut on = send.is_some();
-                    if ui.checkbox(&mut on, &bus.name).changed() {
+                    let prefix = format!("mixer.track.{}.send.{}", track.id.0, bus.id.0);
+                    if identified(ui.checkbox(&mut on, &bus.name), &prefix).changed() {
                         let label = if on { "Add send" } else { "Remove send" };
                         let level = on.then_some(1.0);
                         let (track, bus) = (track.id, bus.id);
@@ -313,7 +342,7 @@ impl MixerRouting {
                         _ => send.level,
                     };
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
-                    if ui.add(fader).changed() {
+                    if identified(ui.add(fader), &format!("{prefix}.level")).changed() {
                         self.drag = Some(Drag::Send {
                             track: track.id,
                             bus: bus.id,
@@ -330,10 +359,11 @@ impl MixerRouting {
     fn bus(&mut self, ui: &mut Ui, seen: &Seen<'_>, bus: &Bus) {
         let handle = seen.handle;
         let id = bus.id;
+        let control = |r, suffix| identified(r, &format!("mixer.bus.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
             ui.label(RichText::new(&bus.name).color(theme::HAZE));
             let mute = bus.mix.mute;
-            if ui.selectable_label(mute, "Mute").clicked() {
+            if control(ui.selectable_label(mute, "Mute"), "mute").clicked() {
                 let cmd = Command::SetBusMix {
                     bus: id,
                     gain: None,
@@ -342,7 +372,7 @@ impl MixerRouting {
                 };
                 handle.user("Mute bus", cmd);
             }
-            if ui.small_button("Remove").clicked() {
+            if control(ui.small_button("Remove"), "remove").clicked() {
                 handle.user("Remove bus", Command::RemoveBus { bus: id });
             }
         });
@@ -352,13 +382,15 @@ impl MixerRouting {
             Some(Drag::BusPan { bus, pan: p }) if bus == id => pan = p,
             _ => {}
         }
-        if ui
-            .add(Slider::new(&mut gain, 0.0..=2.0).text("Gain"))
-            .changed()
+        if control(
+            ui.add(Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
+            "gain",
+        )
+        .changed()
         {
             self.drag = Some(Drag::BusGain { bus: id, gain });
         }
-        if widgets::pan_slider(ui, &mut pan, 104.0) {
+        if control(widgets::pan_slider(ui, &mut pan, 104.0), "pan").changed() {
             self.drag = Some(Drag::BusPan { bus: id, pan });
         }
         self.chain(ui, seen, StripRef::Bus { bus: id }, &bus.inserts);

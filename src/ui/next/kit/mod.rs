@@ -16,7 +16,7 @@ use egui::{
 };
 use icon::Icon;
 pub use keycap::keycap;
-pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob};
+pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob, stereo_levels};
 pub use stat::stat;
 
 /// Give the widget a stable egui identity as well as a public accessibility id.

@@ -3,9 +3,9 @@
 
 use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
-/// Draw a compact pan slider. Returns true if the value changed.
+/// Draw a compact pan slider. Reports changes in its response.
 /// `width`: total width in pixels. `pan`: mutable reference to -1.0..+1.0.
-pub fn pan_slider(ui: &mut Ui, pan: &mut f32, width: f32) -> bool {
+pub fn pan_slider(ui: &mut Ui, pan: &mut f32, width: f32) -> egui::Response {
     let height = 14.0;
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
     let changed = if resp.dragged() {
@@ -79,5 +79,5 @@ pub fn pan_slider(ui: &mut Ui, pan: &mut f32, width: f32) -> bool {
         Color32::from_gray(45),
     );
 
-    changed
+    resp
 }
