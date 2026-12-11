@@ -127,6 +127,7 @@ pub const STAGE_PREVIEW_SHARE: f32 = 0.39;
 pub const STAGE_WARMTH: f32 = 0.30;
 pub const STAGE_BREATH: f32 = 0.07;
 pub const STAGE_CARD_TINT: f32 = 0.14;
+pub const STAGE_WORK_STROKE: f32 = 2.5;
 
 pub const HAIRLINE: f32 = 1.0;
 pub const STROKE_WIDTH: f32 = 2.0;

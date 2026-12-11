@@ -42,6 +42,12 @@ fn ci_next_stage_room() {
         .into();
     app.click(&app.by_id("view.stage"));
     assert_eq!(app.by_id("stage.current").name(), Some("Jam off"));
+    assert!(
+        app.by_id("stage.performer")
+            .name()
+            .unwrap()
+            .ends_with("No track armed")
+    );
     app.until("Stage disables the three panel controls", 5.0, |a| {
         let t = a.tree();
         panels
@@ -110,6 +116,17 @@ fn ci_next_stage_room() {
             );
         }
     }
+    let voice = command(&app, json!({"cmd":"add_track","name":"Voice"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    command(&app, json!({"cmd":"record","track":voice}));
+    app.until("Stage shows the armed Voice track on the right", 5.0, |a| {
+        let t = a.tree();
+        let performer = t.by_id("stage.performer")?;
+        (performer.name()?.ends_with("Voice armed")
+            && performer.center()?.0 > t.by_id("stage.jam")?.center()?.0)
+            .then_some(())
+    });
     command(&app, json!({"cmd":"launch_scene","scene":1}));
     app.until(
         "all five instruments and player cards have reached the Stage",
