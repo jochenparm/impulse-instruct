@@ -1080,16 +1080,20 @@ impl Slot {
         })
     }
 
-    fn set_editor(&mut self, open: bool, title: String) -> Result<(), String> {
-        if open {
-            match self.request(Request::OpenEditor { title }, &[])?.0 {
-                Reply::EditorOpened { .. } => {}
-                other => return Err(format!("unexpected reply: {other:?}")),
-            }
-        } else {
-            self.request(Request::CloseEditor, &[])?;
+    fn open_editor(&mut self, title: String, restored: bool) -> Result<(), String> {
+        match self
+            .request(Request::OpenEditor { title, restored }, &[])?
+            .0
+        {
+            Reply::EditorOpened { .. } => self.editor = true,
+            other => return Err(format!("unexpected reply: {other:?}")),
         }
-        self.editor = open;
+        Ok(())
+    }
+
+    fn close_editor(&mut self) -> Result<(), String> {
+        self.request(Request::CloseEditor, &[])?;
+        self.editor = false;
         Ok(())
     }
 
@@ -2268,7 +2272,13 @@ impl State {
                     .slots
                     .get_mut(&key)
                     .ok_or_else(|| not_found(key))
-                    .and_then(|slot| slot.set_editor(open, title));
+                    .and_then(|slot| {
+                        if open {
+                            slot.open_editor(title, false)
+                        } else {
+                            slot.close_editor()
+                        }
+                    });
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Reload(key, _, reply) => {
@@ -2415,7 +2425,7 @@ impl State {
                 if let Some(slot) = self.slots.get_mut(&key)
                     && slot.helper_instance == instance
                     && slot.belongs_to(&view.session.project, key)
-                    && let Err(why) = slot.set_editor(true, title)
+                    && let Err(why) = slot.open_editor(title, true)
                 {
                     log::warn!("engine: could not reopen {}: {why}", slot.name);
                 }
@@ -2451,8 +2461,10 @@ impl State {
             });
             for (key, slot) in &mut self.slots {
                 if slot.editor {
-                    slot.set_editor(false, String::new())?;
+                    // A helper can close the window and then fail its final flush.
+                    // Return that editor to the source if the handoff is canceled.
                     seal.editors.push((*key, slot.helper_instance));
+                    slot.close_editor()?;
                 }
             }
             hold = Some(guard);

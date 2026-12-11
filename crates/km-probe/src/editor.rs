@@ -107,6 +107,7 @@ fn open(options: &Options, screen: &Screen, index: usize) -> Result<Editor, Stri
         .request(
             Request::OpenEditor {
                 title: title.clone(),
+                restored: false,
             },
             &[],
         )
@@ -197,7 +198,13 @@ pub fn run(options: &Options) -> Result<(), String> {
             .map_err(|e| format!("close {round}: {e}"))?;
         let title = first.title.clone();
         helper
-            .request(Request::OpenEditor { title }, &[])
+            .request(
+                Request::OpenEditor {
+                    title,
+                    restored: false,
+                },
+                &[],
+            )
             .map_err(|e| format!("reopen {round}: {e}"))?;
     }
     println!("open/close: {OPEN_CLOSE_ROUNDS} rounds, helper alive");

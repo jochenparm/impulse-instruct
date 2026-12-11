@@ -313,10 +313,10 @@ impl Helper {
                 }
                 plain(Reply::Ok)
             }
-            Request::OpenEditor { title } => {
+            Request::OpenEditor { title, restored } => {
                 self.loaded()?;
                 self.close_editor();
-                let mut window = EditorWindow::open(&title)?;
+                let mut window = EditorWindow::open(&title, restored)?;
                 let (width, height) = self.loaded()?.open_editor(window.id())?;
                 window.show(width, height)?;
                 self.window = Some(window);

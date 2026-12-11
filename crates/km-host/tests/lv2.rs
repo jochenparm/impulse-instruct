@@ -380,6 +380,7 @@ fn the_editor_opens_paints_and_survives_reopening() {
     let open = |rig: &mut Rig| {
         let open = Request::OpenEditor {
             title: title.clone(),
+            restored: false,
         };
         match rig.helper.request(open, &[]) {
             Ok((Reply::EditorOpened { width, height }, _)) => (width, height),
@@ -488,6 +489,7 @@ fn a_busy_helper_reloads_and_quits_cleanly() {
         assert!(matches!(ask(activate), Reply::Activated { .. }));
         let open = Request::OpenEditor {
             title: "km-lv2-quit".into(),
+            restored: false,
         };
         assert!(matches!(ask(open), Reply::EditorOpened { .. }));
     }
