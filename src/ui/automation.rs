@@ -255,6 +255,10 @@ impl Lane {
         Some(choice)
     }
 
+    pub(super) fn selected_tick(&self) -> Option<u32> {
+        self.selected
+    }
+
     pub(super) fn target(&self) -> Option<ParamTarget> {
         self.active.map(|(_, target)| target)
     }

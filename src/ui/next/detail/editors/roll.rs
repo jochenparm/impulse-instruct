@@ -1,6 +1,6 @@
 use super::{
     Axis, ClipView, Viewport, control,
-    time::{Rows, marked},
+    time::{Rows, marked, primary_press},
     tokens,
 };
 use crate::{
@@ -14,7 +14,7 @@ use egui::{
     Align2, DragValue, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
-use std::collections::BTreeSet;
+use std::{cell::Cell, collections::BTreeSet};
 
 enum Motion {
     Notes(Drag),
@@ -26,7 +26,7 @@ pub(super) struct Roll {
     selected: BTreeSet<u32>,
     motion: Option<Motion>,
     pending: Option<(Field, f64)>,
-    drawn: Option<(u32, Receiver<Result<Done, Refusal>>)>,
+    drawn: Option<Receiver<Result<Done, Refusal>>>,
 }
 
 fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
@@ -36,6 +36,24 @@ fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
         .x(rows.area, note.start.saturating_add(note.len))
         .min(r.right());
     r.is_positive().then_some(r)
+}
+
+fn resize_handle(axis: Axis, note: &Note, visible: Rect) -> Option<Rect> {
+    let end = f64::from(note.start.saturating_add(note.len));
+    if end > axis.first + axis.span {
+        return None;
+    }
+    let mut handle = visible;
+    handle.min.x = visible.right() - tokens::SPACE_SM.min(visible.width() / 3.0);
+    Some(handle)
+}
+
+fn still_editable(drag: &Drag, clip: &Clip) -> bool {
+    drag.from.0 < clip.len
+        && match drag.gesture {
+            Gesture::Draw => true,
+            Gesture::Move(n) | Gesture::Resize(n) => n.start < clip.len && clip.notes.contains(&n),
+        }
 }
 
 fn box_notes(clip: &Clip, rows: &Rows, axis: Axis, selection: Rect) -> BTreeSet<u32> {
@@ -75,13 +93,9 @@ impl Roll {
         snap: u32,
     ) {
         let clip = ctx.clip;
-        if let Some((id, reply)) = &self.drawn
-            && let Ok(result) = reply.try_recv()
+        if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
-            if result.is_ok() {
-                self.selected = BTreeSet::from([*id]);
-            }
-            self.drawn = None;
+            self.motion = None;
         }
         if !self.selected.is_empty() {
             self.selected = clip
@@ -90,6 +104,16 @@ impl Roll {
                 .filter(|n| self.selected.contains(&n.id))
                 .map(|n| n.id)
                 .collect();
+        }
+        if let Some(reply) = &self.drawn
+            && let Ok(result) = reply.try_recv()
+        {
+            if let Ok(done) = result
+                && let Some(id) = done.added_note
+            {
+                self.selected = BTreeSet::from([id]);
+            }
+            self.drawn = None;
         }
         let height = (ui.available_height() - tokens::ROW_HEIGHT).max(tokens::ROW_HEIGHT);
         let (outer, response) =
@@ -144,18 +168,14 @@ impl Roll {
             })
         };
         let cell = |pos: Pos2| (axis.tick(rect, pos.x, clip.len), rows.pitch(pos));
-        let (pressed, released, origin, mods) = ui.input(|i| {
+        let (released, mods) = ui.input(|i| {
             (
-                i.pointer.button_pressed(PointerButton::Primary),
                 i.pointer.button_released(PointerButton::Primary),
-                i.pointer.press_origin(),
                 i.modifiers,
             )
         });
-        if pressed
-            && (response.is_pointer_button_down_on() || response.clicked())
-            && let Some(p) = origin.filter(|p| rect.contains(*p))
-        {
+        if let Some(p) = primary_press(&response).filter(|p| rect.contains(*p)) {
+            self.drawn = None;
             self.pending = None;
             self.motion = if mods.shift {
                 Some(Motion::Box(p))
@@ -169,8 +189,8 @@ impl Roll {
                     if !self.selected.contains(&n.id) {
                         self.selected = BTreeSet::from([n.id]);
                     }
-                    let edge = tokens::SPACE_SM.min(r.width() / 3.0);
-                    let gesture = if p.x >= r.right() - edge {
+                    let gesture = if resize_handle(axis, &n, r).is_some_and(|edge| edge.contains(p))
+                    {
                         Gesture::Resize(n)
                     } else {
                         Gesture::Move(n)
@@ -249,18 +269,18 @@ impl Roll {
                 r,
                 Some(selected),
             );
-            let mut end = r;
-            end.min.x = (r.right() - tokens::SPACE_SM.min(r.width() / 3.0)).max(r.left());
-            marked(
-                ui,
-                (note_id, "resize"),
-                format_args!("clip.{clip_id}.note.{note_id}.resize"),
-                || format!("Resize note {}", n.id),
-                end,
-                None,
-            );
             let mut body = r;
-            body.max.x = end.left();
+            if let Some(end) = resize_handle(axis, n, r) {
+                marked(
+                    ui,
+                    (note_id, "resize"),
+                    format_args!("clip.{clip_id}.note.{note_id}.resize"),
+                    || format!("Resize note {}", n.id),
+                    end,
+                    None,
+                );
+                body.max.x = end.left();
+            }
             marked(
                 ui,
                 (note_id, "move"),
@@ -376,7 +396,7 @@ impl Roll {
                                     label: "Draw note".into(),
                                     cmds: vec![cmd],
                                 });
-                                self.drawn = Some((clip.next_note, reply));
+                                self.drawn = Some(reply);
                             } else if !matches!(
                                 cmd,
                                 Command::MoveNotes {
@@ -454,16 +474,25 @@ impl Roll {
                             .map_or(original, |(_, v)| v);
                         ui.label(label);
                         let pending = self.pending.is_some_and(|(f, _)| f == field);
+                        let parsed_mixed = Cell::new(false);
                         let mut widget = DragValue::new(&mut value)
                             .range(min..=max)
+                            .clamp_existing_to_range(false)
                             .speed(speed)
                             .fixed_decimals(0)
                             .update_while_editing(false);
                         if mixed && !pending {
-                            widget = widget.custom_formatter(|_, _| "Mixed".into());
+                            widget = widget
+                                .custom_formatter(|_, _| "Mixed".into())
+                                .custom_parser(|text| {
+                                    let entered =
+                                        text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                                    parsed_mixed.set(entered.is_some());
+                                    entered
+                                });
                         }
                         let r = control(ui.add(widget), &format!("{prefix}.{key}"), label);
-                        if r.changed() {
+                        if r.changed() || parsed_mixed.get() {
                             self.pending = Some((field, value));
                         }
                         if !r.dragged() && self.pending.is_some_and(|(f, _)| f == field) {

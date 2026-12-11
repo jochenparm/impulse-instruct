@@ -1,9 +1,43 @@
 use super::{ClipView, Viewport, control, time::marked, tokens};
 use crate::{
-    model::{AutoPoint, PPQ},
+    model::{AutoPoint, Clip, PPQ, ParamTarget},
     ui::{automation::Lane, instrument::plain_value},
 };
 use egui::{Pos2, Rect, Sense, Stroke, Ui, pos2};
+
+#[derive(Debug, PartialEq)]
+enum Preview<'a> {
+    Unchanged,
+    Points(&'a [AutoPoint]),
+    Removed,
+}
+
+fn preview<'a>(
+    upcoming: Option<&'a Clip>,
+    target: Option<ParamTarget>,
+    points: &[AutoPoint],
+) -> Preview<'a> {
+    let (Some(clip), Some(target)) = (upcoming, target) else {
+        return Preview::Unchanged;
+    };
+    match clip.automation.iter().find(|lane| lane.target == target) {
+        Some(lane) if lane.points != points => Preview::Points(&lane.points),
+        None if !points.is_empty() => Preview::Removed,
+        _ => Preview::Unchanged,
+    }
+}
+fn fallback_range(points: &[AutoPoint], preview: &Preview<'_>) -> (f64, f64) {
+    let prepared = match preview {
+        Preview::Points(p) => *p,
+        _ => &[],
+    };
+    points
+        .iter()
+        .chain(prepared)
+        .fold((0.0_f64, 1.0_f64), |(lo, hi), p| {
+            (lo.min(p.value), hi.max(p.value))
+        })
+}
 
 #[derive(Default)]
 pub(super) struct Automation {
@@ -15,6 +49,11 @@ impl Automation {
             return;
         };
         let info = info.as_ref();
+        let preview = preview(ctx.upcoming, self.lane.target(), points);
+        if matches!(preview, Preview::Removed) {
+            let removal = ui.colored_label(tokens::AGENT_TEXT, "Prepared change removes this lane");
+            crate::ui::probe::identify(&removal, &ctx.id("automation.preview.remove"));
+        }
         let size = ui.available_size();
         let (outer, response) = ui.allocate_exact_size(size, Sense::click());
         let area = outer.shrink(tokens::SPACE_XS);
@@ -28,14 +67,7 @@ impl Automation {
             "Automation value lane",
         )
         .on_hover_text("Click to place or select a point, then apply.");
-        let (min, max) = info.map_or_else(
-            || {
-                points.iter().fold((0.0_f64, 1.0_f64), |(lo, hi), p| {
-                    (lo.min(p.value), hi.max(p.value))
-                })
-            },
-            |p| (p.min, p.max),
-        );
+        let (min, max) = info.map_or_else(|| fallback_range(points, &preview), |p| (p.min, p.max));
         let position = |p: AutoPoint| {
             pos2(
                 axis.x(area, p.tick),
@@ -61,28 +93,30 @@ impl Automation {
             }
         };
         draw(points, ctx.color);
-        if let Some(target) = self.lane.target()
-            && let Some(lane) = ctx
-                .upcoming
-                .and_then(|clip| clip.automation.iter().find(|l| l.target == target))
-            && points != lane.points
-        {
-            draw(&lane.points, tokens::AGENT);
+        if let Preview::Points(prepared) = preview {
+            draw(prepared, tokens::AGENT);
         }
-        let draft = self.lane.draft();
         for p in points {
             let at = position(*p);
             if !area.contains(at) {
                 continue;
             }
+            let selected = self.lane.selected_tick() == Some(p.tick);
             painter.circle_filled(at, tokens::SPACE_XS, ctx.color);
+            if selected {
+                painter.circle_stroke(
+                    at,
+                    tokens::SPACE_SM,
+                    Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+                );
+            }
             marked(
                 ui,
                 ("automation.point", p.tick),
                 format_args!("clip.{}.automation.point.{}", ctx.clip.id.0, p.tick),
                 || format!("Point at {}", p.tick),
                 Rect::from_center_size(at, egui::Vec2::splat(tokens::SPACE_MD)),
-                Some(draft == *p),
+                Some(selected),
             );
         }
         if response.clicked()
@@ -110,12 +144,72 @@ impl Automation {
                 );
             }
         }
-        let selected: Pos2 = position(self.lane.draft());
-        painter.circle_stroke(
-            selected,
-            tokens::SPACE_SM,
-            Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
-        );
+        let draft = self.lane.draft();
+        if self
+            .lane
+            .selected_tick()
+            .and_then(|tick| points.iter().find(|p| p.tick == tick))
+            != Some(&draft)
+        {
+            let at: Pos2 = position(draft);
+            painter.circle_stroke(
+                at,
+                tokens::SPACE_XS,
+                Stroke::new(tokens::HAIRLINE, tokens::TEXT_MUTED),
+            );
+        }
         ctx.playhead(ui, area, axis);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{self, ClipId};
+    #[test]
+    fn fallback_range_includes_prepared_values_and_removed_lanes_are_explicit() {
+        let target = ParamTarget {
+            insert: None,
+            id: 17,
+        };
+        let points = [
+            AutoPoint {
+                tick: 0,
+                value: 0.0,
+            },
+            AutoPoint {
+                tick: 480,
+                value: 1.0,
+            },
+        ];
+        let mut clip = Clip {
+            id: ClipId(1),
+            name: "Answer".into(),
+            len: 3840,
+            next_note: 1,
+            notes: Default::default(),
+            automation: vec![],
+        };
+        assert_eq!(
+            preview(Some(&clip), Some(target), &points),
+            Preview::Removed
+        );
+        assert_eq!(preview(None, Some(target), &points), Preview::Unchanged);
+        clip.automation.push(model::Automation {
+            target,
+            points: vec![
+                AutoPoint {
+                    tick: 0,
+                    value: 5.0,
+                },
+                AutoPoint {
+                    tick: 480,
+                    value: 10.0,
+                },
+            ],
+        });
+        let change = preview(Some(&clip), Some(target), &points);
+        assert_eq!(change, Preview::Points(&clip.automation[0].points));
+        assert_eq!(fallback_range(&points, &change), (0.0, 10.0));
     }
 }

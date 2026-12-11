@@ -1,0 +1,340 @@
+use super::*;
+use crate::{
+    command::{NoteSpec, Session},
+    conductor::{ClockPorts, Done, View},
+    ui::probe,
+};
+use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, pos2, vec2};
+use std::time::Duration;
+
+fn transact(handle: &Handle, cmds: Vec<Command>) -> Done {
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Edit clip".into(),
+            cmds,
+        })
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap()
+}
+
+fn setup() -> (Handle, ClockPorts) {
+    let (h, ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    transact(
+        &h,
+        vec![
+            Command::AddTrack {
+                name: "Keys".into(),
+                role: None,
+            },
+            Command::AddClip {
+                track: TrackId(0),
+                name: None,
+                bars: Some(2),
+                notes: None,
+                launch: None,
+            },
+        ],
+    );
+    (h, ports)
+}
+
+fn note(start: u32, len: u32, pitch: u8) -> NoteSpec {
+    NoteSpec {
+        start,
+        len,
+        pitch,
+        vel: None,
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }
+}
+
+fn frame(
+    context: &Context,
+    editors: &mut Editors,
+    handle: &Handle,
+    view: &View,
+    events: Vec<Event>,
+) -> probe::Snapshot {
+    frame_with_preview(context, editors, handle, view, events, None)
+}
+
+fn frame_with_preview(
+    context: &Context,
+    editors: &mut Editors,
+    handle: &Handle,
+    view: &View,
+    events: Vec<Event>,
+    upcoming: Option<&Clip>,
+) -> probe::Snapshot {
+    let (track, clip) = view.session.project.clip(ClipId(1)).unwrap();
+    let data = ClipView {
+        clip,
+        track,
+        bar: 3840,
+        handle,
+        color: tokens::TRACKS[0].1,
+        playhead: None,
+        upcoming,
+    };
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0))),
+        events,
+        ..Default::default()
+    };
+    let mut output = context.run_ui(raw, |ui| {
+        let mut zoom = 1.0;
+        match editors.mode {
+            Mode::Roll => editors
+                .roll
+                .show(ui, &data, &mut editors.viewport, &mut zoom, SIXTEENTH),
+            Mode::Steps => editors
+                .steps
+                .show(ui, &data, &mut editors.viewport, &mut zoom),
+            Mode::Automation => {
+                editors
+                    .automation
+                    .show(ui, &data, &mut editors.viewport, &mut zoom)
+            }
+        }
+    });
+    output.textures_delta.clear();
+    let update = output.platform_output.accesskit_update.unwrap();
+    probe::snapshot(0, 1.0, &update)
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn click(pos: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        pointer(pos, true),
+        pointer(pos, false),
+    ]
+}
+
+fn node<'a>(tree: &'a probe::Snapshot, id: &str) -> &'a probe::Node {
+    tree.nodes
+        .iter()
+        .find(|n| n.id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("missing {id}"))
+}
+
+#[test]
+fn same_frame_clicks_draw_their_own_note_and_paint_a_step() {
+    let (h, _ports) = setup();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    let stale = h.view();
+    frame(&ctx, &mut editors, &h, &stale, vec![]);
+    let other = transact(
+        &h,
+        vec![Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![note(0, 240, 64)],
+        }],
+    );
+    assert_eq!(other.added_note, Some(1));
+    // The operator drew against a frame published before the other writer's AddNotes.
+    frame(&ctx, &mut editors, &h, &stale, click(pos2(340.0, 120.0)));
+    transact(&h, vec![Command::Stop]);
+    let current = h.view();
+    assert_eq!(
+        current
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .len(),
+        2
+    );
+    let tree = frame(&ctx, &mut editors, &h, &current, vec![]);
+    assert_eq!(node(&tree, "clip.1.note.1.select").toggled, Some(false));
+    assert_eq!(node(&tree, "clip.1.note.2.select").toggled, Some(true));
+    editors.mode = Mode::Steps;
+    let tree = frame(&ctx, &mut editors, &h, &current, vec![]);
+    let [l, t, r, b] = node(&tree, "clip.1.step.2.55").bounds.unwrap();
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &current,
+        click(pos2((l + r) as f32 / 2.0, (t + b) as f32 / 2.0)),
+    );
+    transact(&h, vec![Command::Stop]);
+    assert!(
+        h.view()
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .iter()
+            .any(|n| n.start == 480 && n.pitch == 55)
+    );
+}
+
+#[test]
+fn hidden_note_end_has_no_handle_and_a_removed_resize_target_cancels_the_drag() {
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![note(0, 4800, 60), note(1440, 480, 64)],
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    let current = h.view();
+    let tree = frame(&ctx, &mut editors, &h, &current, vec![]);
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|n| n.id.as_deref() != Some("clip.1.note.1.resize"))
+    );
+    let [_, t, r, b] = node(&tree, "clip.1.note.1.move").bounds.unwrap();
+    let p = pos2(r as f32 - 2.0, (t + b) as f32 / 2.0);
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &current,
+        vec![Event::PointerMoved(p), pointer(p, true)],
+    );
+    let moved = p - vec2(90.0, 20.0);
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &current,
+        vec![Event::PointerMoved(moved)],
+    );
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &current,
+        vec![pointer(moved, false)],
+    );
+    transact(&h, vec![Command::Stop]);
+    let updated = h.view();
+    let moved_note = &updated.session.project.clip(ClipId(1)).unwrap().1.notes[0];
+    assert!(
+        moved_note.pitch > 60,
+        "the visible right edge moves the note"
+    );
+    assert_eq!(
+        moved_note.len, 4800,
+        "moving a clipped note preserves its hidden tail"
+    );
+    let tree = frame(&ctx, &mut editors, &h, &updated, vec![]);
+    let [l, t, r, b] = node(&tree, "clip.1.note.2.resize").bounds.unwrap();
+    let p = pos2((l + r) as f32 / 2.0, (t + b) as f32 / 2.0);
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &updated,
+        vec![Event::PointerMoved(p), pointer(p, true)],
+    );
+    transact(
+        &h,
+        vec![Command::SetClipLength {
+            clip: ClipId(1),
+            len: 960,
+        }],
+    );
+    let shrunk = h.view();
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &shrunk,
+        vec![Event::PointerMoved(moved)],
+    );
+    frame(&ctx, &mut editors, &h, &shrunk, vec![pointer(moved, false)]);
+    transact(&h, vec![Command::Stop]);
+    assert_eq!(
+        h.view()
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn disconnected_parameter_preview_rescales_the_graph_and_names_a_lane_removal() {
+    use crate::model::{AutoPoint, ParamTarget};
+    let (h, _ports) = setup();
+    let target = ParamTarget {
+        insert: None,
+        id: 17,
+    };
+    let points = |a, b| {
+        vec![
+            AutoPoint {
+                tick: 480,
+                value: a,
+            },
+            AutoPoint {
+                tick: 960,
+                value: b,
+            },
+        ]
+    };
+    transact(
+        &h,
+        vec![Command::SetAutomation {
+            clip: ClipId(1),
+            target,
+            points: points(0.0, 1.0),
+        }],
+    );
+    let current = h.view();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors {
+        mode: Mode::Automation,
+        ..Default::default()
+    };
+    let baseline = frame(&ctx, &mut editors, &h, &current, vec![]);
+    let top_of_mark =
+        |tree: &probe::Snapshot| node(tree, "clip.1.automation.point.960").bounds.unwrap()[1];
+    let mut prepared = Clip::clone(current.session.project.clip(ClipId(1)).unwrap().1);
+    prepared.automation[0].points = points(5.0, 10.0);
+    let scaled = frame_with_preview(&ctx, &mut editors, &h, &current, vec![], Some(&prepared));
+    assert!(
+        top_of_mark(&scaled) > top_of_mark(&baseline) + 100.0,
+        "the current value 1 moves down to make room for the preview values"
+    );
+    prepared.automation.clear();
+    let removed = frame_with_preview(&ctx, &mut editors, &h, &current, vec![], Some(&prepared));
+    assert_eq!(
+        node(&removed, "clip.1.automation.preview.remove")
+            .label
+            .as_deref(),
+        Some("Prepared change removes this lane")
+    );
+}

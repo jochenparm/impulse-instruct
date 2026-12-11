@@ -22,7 +22,7 @@ fn ci_next_clip_editors() {
     let id = command(
         &app,
         json!({"cmd":"add_clip","track":track,"name":"Answer","bars":2,"notes":[
-        {"start":480,"len":480,"pitch":60,"vel":96},{"start":1440,"len":480,"pitch":62,"vel":70}]}),
+        {"start":480,"len":480,"pitch":60,"vel":80},{"start":1440,"len":480,"pitch":62,"vel":100}]}),
     )["created"][0]["clip"]
         .as_u64()
         .unwrap();
@@ -53,11 +53,11 @@ fn ci_next_clip_editors() {
     let velocity = app.by_id("notes.selection.velocity");
     app.click(&velocity);
     app.key("ctrl+a");
-    app.type_text("83");
+    app.type_text("80");
     app.key("Return");
     app.until("both selected velocities change together", 5.0, |app| {
         let p = clip(app);
-        (p["notes"].as_array()?.len() == 2 && p["notes"].as_array()?.iter().all(|n| n["vel"] == 83))
+        (p["notes"].as_array()?.len() == 2 && p["notes"].as_array()?.iter().all(|n| n["vel"] == 80))
             .then_some(())
     });
     let mut selected = select(&notes[0]);
@@ -91,6 +91,29 @@ fn ci_next_clip_editors() {
     app.shot("clip-steps");
 
     app.click(&app.by_id(&key("automation")));
+    let first_point = key("automation.point.480");
+    assert_eq!(app.by_id(&first_point).toggled, Some(true));
+    let value = app.by_id(&key("automation.point.value"));
+    app.click(&value);
+    app.key("ctrl+a");
+    app.type_text("0.3");
+    app.key("Return");
+    assert_eq!(
+        app.by_id(&first_point).toggled,
+        Some(true),
+        "an unapplied value keeps the point selected"
+    );
+    app.click(&app.by_id(&key("automation.point.select")));
+    app.click(&app.by_id(&key("automation.point.select.1440")));
+    let second_point = key("automation.point.1440");
+    assert_eq!(app.by_id(&second_point).toggled, Some(true));
+    app.click(&app.by_id(&key("automation.point.select")));
+    app.click(&app.by_id(&key("automation.point.new")));
+    assert_eq!(
+        app.by_id(&second_point).toggled,
+        Some(false),
+        "a new point can share its draft coordinates with an existing point"
+    );
     app.click(&app.by_id(&key("automation.graph")));
     app.click(&app.by_id(&key("automation.point.apply")));
     app.until(

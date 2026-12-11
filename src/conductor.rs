@@ -60,6 +60,8 @@ pub const IDS_MOVED: &str = "the project changed while this was prepared, so not
 pub struct Done {
     pub rev: u64,
     pub created: Vec<Created>,
+    /// ID allocated by a single-note AddNotes transaction on its committed project.
+    pub(crate) added_note: Option<u32>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
 }
@@ -1506,6 +1508,14 @@ impl Conductor {
             }
             Done {
                 rev: self.session.project.rev,
+                added_note: match tx.cmds.as_slice() {
+                    [Command::AddNotes { clip, notes }] if notes.len() == 1 => self
+                        .session
+                        .project
+                        .clip(*clip)
+                        .map(|(_, c)| c.next_note - 1),
+                    _ => None,
+                },
                 created: applied.created,
                 landing_bar: bar,
             }

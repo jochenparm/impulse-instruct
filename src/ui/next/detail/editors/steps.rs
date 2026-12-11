@@ -1,6 +1,6 @@
 use super::{
     ClipView, Viewport,
-    time::{Rows, marked},
+    time::{Rows, marked, primary_press},
     tokens,
 };
 use crate::{
@@ -59,18 +59,13 @@ impl Steps {
                 rows.pitch(pos),
             )
         };
-        let (pressed, released, origin, current) = ui.input(|i| {
+        let (released, current) = ui.input(|i| {
             (
-                i.pointer.button_pressed(PointerButton::Primary),
                 i.pointer.button_released(PointerButton::Primary),
-                i.pointer.press_origin(),
                 i.pointer.interact_pos(),
             )
         });
-        if pressed
-            && (response.is_pointer_button_down_on() || response.clicked())
-            && let Some(p) = origin.filter(|p| area.contains(*p))
-        {
+        if let Some(p) = primary_press(&response).filter(|p| area.contains(*p)) {
             let at = cell(p);
             self.brush = Some(!on.contains(&at));
             self.previous = Some(at);

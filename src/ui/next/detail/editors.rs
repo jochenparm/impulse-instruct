@@ -258,3 +258,6 @@ pub(super) fn show(
         }
     });
 }
+
+#[cfg(test)]
+mod tests;
