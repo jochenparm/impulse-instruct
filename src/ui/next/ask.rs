@@ -8,7 +8,7 @@ use egui::{
 };
 use serde_json::{Map, Value};
 
-use crate::agent::{Answer, Who};
+use crate::agent::{Answer, Asked, Who};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::Done;
@@ -213,7 +213,7 @@ pub(super) struct Line {
     error: String,
     sent: Option<Receiver<Result<Done, Refusal>>>,
     /// The last request from this line, until its turn ends.
-    asked: Option<Receiver<Answer>>,
+    asked: Option<Asked>,
     /// How that turn ended.
     answer: Option<String>,
     /// Where the suggestions were last frame, so a click on one keeps them open.
@@ -269,7 +269,7 @@ impl Line {
                     if cap {
                         kit::keycap(ui, KEYS);
                     }
-                    if self.asked.is_some()
+                    if let Some(asked) = &self.asked
                         && kit::icon_button(
                             ui,
                             "ask.cancel",
@@ -279,7 +279,7 @@ impl Line {
                         )
                         .clicked()
                     {
-                        space.agent.cancel();
+                        asked.cancel.cancel();
                     }
                     self.status(ui, level);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -369,7 +369,7 @@ impl Line {
     /// Keep how the last request's turn ended once it has.
     fn answered(&mut self) {
         let Some(asked) = &self.asked else { return };
-        match asked.try_recv() {
+        match asked.answer.try_recv() {
             Ok(answer) => self.answer = Some(outcome(&answer)),
             Err(TryRecvError::Disconnected) => {
                 self.answer = Some("The request was not answered".into());
@@ -633,7 +633,10 @@ mod tests {
             self.line.text = text.into();
             self.line.run(Ok(Ask::Producer(text.into())), &self.space);
             let (release, held) = crossbeam_channel::bounded(1);
-            self.line.asked = Some(held);
+            self.line.asked = Some(Asked {
+                answer: held,
+                cancel: Default::default(),
+            });
             release
         }
 

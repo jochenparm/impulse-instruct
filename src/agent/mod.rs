@@ -170,8 +170,37 @@ impl Status {
 /// to change), and what it said.
 pub type Answer = (bool, Vec<Line>);
 
+/// One request's own stop: set while the request waits, it never runs; set
+/// while it runs, nothing of it lands.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// A request on its way to the Producer: how its turn ends, and its stop.
+#[derive(Debug)]
+pub struct Asked {
+    pub answer: Receiver<Answer>,
+    pub cancel: Cancel,
+}
+
+/// A prompt waiting for the Producer, with its stop and where to answer.
+struct Queued {
+    prompt: String,
+    reply: Option<Sender<Answer>>,
+    cancel: Cancel,
+}
+
 enum Input {
-    Prompt(String, Option<Sender<Answer>>),
+    Prompt(Queued),
     Jam(bool, Option<u64>),
     Heat(f32),
     Section {
@@ -188,35 +217,33 @@ enum Input {
 pub struct Handle {
     inputs: Sender<Input>,
     status: Arc<Mutex<Status>>,
-    cancel: Arc<AtomicBool>,
 }
 
 impl Handle {
-    /// Ask the Producer for something.  Prompts are served one at a time.
-    pub fn prompt(&self, text: &str) {
-        if !text.trim().is_empty() {
-            let _ = self
-                .inputs
-                .send(Input::Prompt(text.trim().to_string(), None));
-        }
+    /// Ask the Producer for something.  Prompts are served one at a time;
+    /// the stop returned is this prompt's alone.
+    pub fn prompt(&self, text: &str) -> Cancel {
+        self.queue(text, None)
     }
 
     /// Ask the Producer and hear how that turn ended, whatever else is asked
     /// meanwhile. Nothing arrives if the request is dropped unanswered.
-    pub fn ask(&self, text: &str) -> Receiver<Answer> {
+    pub fn ask(&self, text: &str) -> Asked {
         let (reply, answer) = crossbeam_channel::bounded(1);
-        if !text.trim().is_empty() {
-            let _ = self
-                .inputs
-                .send(Input::Prompt(text.trim().to_string(), Some(reply)));
-        }
-        answer
+        let cancel = self.queue(text, Some(reply));
+        Asked { answer, cancel }
     }
 
-    /// Stop the Producer's running prompt turn after its current round;
-    /// nothing of it is applied.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+    fn queue(&self, text: &str, reply: Option<Sender<Answer>>) -> Cancel {
+        let cancel = Cancel::default();
+        if !text.trim().is_empty() {
+            let _ = self.inputs.send(Input::Prompt(Queued {
+                prompt: text.trim().to_string(),
+                reply,
+                cancel: cancel.clone(),
+            }));
+        }
+        cancel
     }
 
     /// Start or stop the jam.
@@ -935,7 +962,6 @@ pub fn spawn_with(
             heat: 0.5,
             ..Status::default()
         })),
-        cancel: Arc::default(),
     };
     let (done, finished) = unbounded();
     let epoch = conductor.view().epoch();
@@ -952,7 +978,6 @@ pub fn spawn_with(
         moved_rev: 0,
         scanned: Instant::now(),
         status: handle.status.clone(),
-        cancel: handle.cancel.clone(),
         done,
         memory: Some(Memory::default()),
         prompts: VecDeque::new(),
@@ -989,11 +1014,10 @@ struct Leader {
     moved_rev: u64,
     scanned: Instant,
     status: Arc<Mutex<Status>>,
-    cancel: Arc<AtomicBool>,
     done: Sender<Finished>,
     /// The Producer's memory; away while its prompt turn runs.
     memory: Option<Memory>,
-    prompts: VecDeque<(String, Option<Sender<Answer>>)>,
+    prompts: VecDeque<Queued>,
     /// A track appears while a sound job runs; later jobs on that track wait their turn.
     sound_jobs: BTreeMap<TrackId, VecDeque<SoundJob>>,
     heat: f32,
@@ -1011,7 +1035,7 @@ impl Leader {
         loop {
             select! {
                 recv(inbox) -> input => match input {
-                    Ok(Input::Prompt(prompt, reply)) => self.prompts.push_back((prompt, reply)),
+                    Ok(Input::Prompt(queued)) => self.prompts.push_back(queued),
                     Ok(Input::Jam(on, epoch)) => self.set_jam(on, epoch),
                     Ok(Input::Heat(heat)) => self.heat = heat,
                     Ok(Input::Section { epoch, start, action }) => {
@@ -1053,7 +1077,7 @@ impl Leader {
         // stays.
         let before = self.prompts.len();
         self.prompts
-            .retain(|(prompt, _)| !prompt.ends_with(voice::SPOKEN));
+            .retain(|queued| !queued.prompt.ends_with(voice::SPOKEN));
         if self.prompts.len() < before {
             self.say(vec![note(
                 "What you said was for the project before; say it again.",
@@ -1273,16 +1297,29 @@ impl Leader {
 
     /// Start the next waiting prompt if the Producer is free.
     fn next_prompt(&mut self) {
+        // A prompt stopped while it waited never runs.
+        self.prompts.retain(|queued| {
+            let stopped = queued.cancel.cancelled();
+            if let Some(reply) = queued.reply.as_ref().filter(|_| stopped) {
+                let _ = reply.send((false, vec![note(CANCELLED)]));
+            }
+            !stopped
+        });
         if self.prompts.is_empty() || self.producer_busy() || self.turns >= MAX_TURNS {
             return;
         }
-        let (Some((prompt, reply)), Some(mut memory)) =
-            (self.prompts.pop_front(), self.memory.take())
+        let (
+            Some(Queued {
+                prompt,
+                reply,
+                cancel,
+            }),
+            Some(mut memory),
+        ) = (self.prompts.pop_front(), self.memory.take())
         else {
             return;
         };
         let mut model = (self.models)(Role::Producer, PRODUCER);
-        self.cancel.store(false, Ordering::Relaxed);
         let name = model.name.clone();
         let asked = prompt.strip_suffix(voice::SPOKEN).unwrap_or(&prompt);
         let mut lines = vec![Line {
@@ -1297,7 +1334,7 @@ impl Leader {
             s.lines.extend(lines);
             s.begin(PRODUCER, Activity::Answering)
         });
-        let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
+        let conductor = self.conductor.clone();
         let (plugins, outside, epoch) = (plugins(&self.registry), self.outside.clone(), self.epoch);
         self.start(move || {
             let turn = (
@@ -1306,7 +1343,7 @@ impl Leader {
                 &outside,
                 &mut memory,
                 &prompt[..],
-                &*cancel,
+                &*cancel.0,
             );
             let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &listening);
             Finished::Prompt(outcome, memory, reply)
@@ -1801,7 +1838,11 @@ impl Leader {
                     }
                     Ok(words) if words.is_empty() => Err("Heard no words.".into()),
                     Ok(words) => {
-                        self.prompts.push_back((words + voice::SPOKEN, None));
+                        self.prompts.push_back(Queued {
+                            prompt: words + voice::SPOKEN,
+                            reply: None,
+                            cancel: Cancel::default(),
+                        });
                         Ok(())
                     }
                     Err(why) => Err(format!("Could not hear you: {why}.")),
