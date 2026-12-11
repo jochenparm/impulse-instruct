@@ -556,3 +556,21 @@ fn a_state_loaded_on_request_counts_as_a_change_and_an_opened_one_does_not() {
     rig.sync();
     assert_eq!(rig.supervisor.state_changes(), loaded);
 }
+
+#[test]
+fn a_reported_change_counts_once_settled_and_only_when_the_state_differs() {
+    use crate::engine::supervisor::reported_change_counts as counts;
+    use std::time::Duration;
+    let (old, new) = (&b"old"[..], &b"new"[..]);
+    let (settling, settled) = (Duration::from_secs(1), Duration::from_secs(5));
+    // Long after a load, or never loaded by the supervisor: a new state counts.
+    assert!(counts(Some(settled), Some(old), new));
+    assert!(counts(None, Some(old), new));
+    assert!(counts(None, None, new), "a first state");
+    // The same bytes, or nothing, again: a plugin that only says so.
+    assert!(!counts(Some(settled), Some(old), old));
+    assert!(!counts(None, None, &[]));
+    // Settling after a load, whatever it writes back.
+    assert!(!counts(Some(settling), Some(old), new));
+    assert!(!counts(Some(Duration::ZERO), None, new));
+}
