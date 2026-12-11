@@ -9,17 +9,24 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
+use cpal::{
+    BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
+};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
 use serde::{Deserialize, Serialize};
 
 use super::Engine;
+use super::meter::EngineStats;
 
 /// Frames per callback asked of a sound card opened directly unless set
 /// otherwise.
@@ -299,7 +306,7 @@ impl Prepared {
 }
 
 /// What is playing.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AudioInfo {
     pub device: DeviceInfo,
     pub sample_rate: u32,
@@ -312,122 +319,277 @@ pub struct AudioInfo {
 
 /// An open output stream; dropping it stops the sound.
 pub struct Output {
-    _stream: cpal::Stream,
+    // First: the callbacks have stopped before the engine goes with `slot`.
+    stream: cpal::Stream,
     pub info: AudioInfo,
     /// Keeps the cores awake for parallel chains while it is open.
     pub awake: Option<File>,
+    slot: Arc<Slot<Engine>>,
+    /// The turn of `stream` in `slot`.
+    turn: u32,
+    stats: Arc<EngineStats>,
+    errors: Option<mpsc::Sender<String>>,
+}
+
+/// The output device `wanted` names, or the system's default.
+fn find_device(wanted: Option<&str>) -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    match wanted {
+        None => host
+            .default_output_device()
+            .ok_or_else(|| "no audio output device".into()),
+        Some(wanted) => host
+            .output_devices()
+            .map_err(|e| format!("cannot list audio devices: {e}"))?
+            .find(|d| names_device(&device_info(d), wanted))
+            .ok_or_else(|| format!("no audio output device {wanted}")),
+    }
+}
+
+/// Ask `device` something on a thread of its own, giving up after
+/// [`PROBE_TIMEOUT`]: an unwell PipeWire can hang there.
+fn probe<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    device: &cpal::Device,
+    ask: impl FnOnce(cpal::Device) -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    let name = device.to_string();
+    let (tx, rx) = mpsc::channel();
+    let device = device.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(ask(device).map_err(|e| e.to_string()));
+    });
+    match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(answer) => answer.map_err(|e| format!("{name}: {e}")),
+        Err(_) => Err(format!(
+            "{name} did not answer within {} s; is the audio server running?",
+            PROBE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// [`BufferSize::Fixed`] `frames` if `offered` allows it, else the
+/// device's own.
+fn buffer_size(name: &str, offered: &SupportedBufferSize, frames: u32) -> BufferSize {
+    match offered {
+        SupportedBufferSize::Range { min, max } if !(*min..=*max).contains(&frames) => {
+            log::warn!("audio: {name} takes {min}..={max} frames, not {frames}");
+            BufferSize::Default
+        }
+        _ => BufferSize::Fixed(frames),
+    }
 }
 
 /// Find the output device (`wanted`, or the default) and settle its
 /// format: 32-bit float at the device's own rate, `frames` per callback (or
 /// what suits the device, [`default_frames`]) if the device allows it.
 pub fn prepare(wanted: Option<&str>, frames: Option<u32>) -> Result<Prepared, String> {
-    let host = cpal::default_host();
-    let device = match wanted {
-        None => host
-            .default_output_device()
-            .ok_or("no audio output device")?,
-        Some(wanted) => host
-            .output_devices()
-            .map_err(|e| format!("cannot list audio devices: {e}"))?
-            .find(|d| names_device(&device_info(d), wanted))
-            .ok_or_else(|| format!("no audio output device {wanted}"))?,
-    };
+    let device = find_device(wanted)?;
     let info = device_info(&device);
     let frames = frames.unwrap_or_else(|| default_frames(&info));
-    let device_name = info.name.clone();
-    let (tx, rx) = mpsc::channel();
-    let probe = device.clone();
-    std::thread::spawn(move || {
-        let _ = tx.send(probe.default_output_config());
-    });
-    let supported = match rx.recv_timeout(PROBE_TIMEOUT) {
-        Ok(Ok(supported)) => supported,
-        Ok(Err(e)) => return Err(format!("{device_name}: {e}")),
-        Err(_) => {
-            return Err(format!(
-                "{device_name} did not answer within {} s; is the audio server running?",
-                PROBE_TIMEOUT.as_secs()
-            ));
-        }
-    };
+    let supported = probe(&device, |d| d.default_output_config())?;
     if supported.sample_format() != SampleFormat::F32 {
         log::info!(
-            "audio: {device_name} prefers {:?}; asking for 32-bit float",
+            "audio: {} prefers {:?}; asking for 32-bit float",
+            info.name,
             supported.sample_format()
         );
     }
-    let buffer_size = match supported.buffer_size() {
-        SupportedBufferSize::Range { min, max } if !(*min..=*max).contains(&frames) => {
-            log::warn!("audio: {device_name} takes {min}..={max} frames, not {frames}");
-            BufferSize::Default
-        }
-        _ => BufferSize::Fixed(frames),
-    };
     Ok(Prepared {
-        device,
         config: StreamConfig {
             channels: supported.channels().max(1),
             sample_rate: supported.sample_rate(),
-            buffer_size,
+            buffer_size: buffer_size(&info.name, supported.buffer_size(), frames),
         },
+        device,
         info,
     })
 }
 
-/// Start playing `engine` on the prepared device.  On failure the engine
-/// comes back if the callback never took it, so the caller can fall back
-/// to the clock.
-pub fn start(
+/// Why a device cannot take the engine over now.
+#[derive(Debug, PartialEq)]
+pub enum Unready {
+    /// It does not play at the engine's rate: only from the next start on.
+    Rate(String),
+    Failed(String),
+}
+
+/// The channel count and buffer sizes a device offers at `rate`, its own
+/// channel count (`channels`) and 32-bit float first; `None` when it does
+/// not play at `rate`.
+pub fn offered_at(
+    offered: &[SupportedStreamConfigRange],
+    rate: u32,
+    channels: u16,
+) -> Option<(u16, SupportedBufferSize)> {
+    offered
+        .iter()
+        .filter(|r| (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate))
+        .max_by_key(|r| {
+            (
+                r.channels() == channels,
+                r.sample_format() == SampleFormat::F32,
+            )
+        })
+        .map(|r| (r.channels().max(1), *r.buffer_size()))
+}
+
+/// [`prepare`] for a device that takes over a running engine: at the
+/// engine's `rate`.
+fn prepare_at(wanted: Option<&str>, frames: Option<u32>, rate: u32) -> Result<Prepared, Unready> {
+    let device = find_device(wanted).map_err(Unready::Failed)?;
+    let info = device_info(&device);
+    let own = probe(&device, |d| d.default_output_config()).map_err(Unready::Failed)?;
+    let offered: Vec<SupportedStreamConfigRange> = probe(&device, |d| {
+        d.supported_output_configs().map(Iterator::collect)
+    })
+    .map_err(Unready::Failed)?;
+    let Some((channels, buffers)) = offered_at(&offered, rate, own.channels()) else {
+        return Err(Unready::Rate(format!(
+            "{} does not play at {rate} Hz, the rate the plugins run at",
+            info.name
+        )));
+    };
+    let frames = frames.unwrap_or_else(|| default_frames(&info));
+    Ok(Prepared {
+        config: StreamConfig {
+            channels,
+            sample_rate: rate,
+            buffer_size: buffer_size(&info.name, &buffers, frames),
+        },
+        device,
+        info,
+    })
+}
+
+/// The engine between blocks.  A stream's callback borrows it for the
+/// block it renders, if it is that stream's turn; a stream whose turn has
+/// passed plays silence and leaves it alone.  No lock: a borrow swaps the
+/// engine out and gives it back.
+pub(crate) struct Slot<E> {
+    engine: AtomicPtr<E>,
+    /// The stream that renders, by the number it was opened with.
+    turn: AtomicU32,
+    /// Shared between threads as a `Mutex<E>` would be.
+    _owns: PhantomData<Mutex<E>>,
+}
+
+impl<E> Slot<E> {
+    pub(crate) fn new(engine: E, turn: u32) -> Self {
+        Slot {
+            engine: AtomicPtr::new(Box::into_raw(Box::new(engine))),
+            turn: AtomicU32::new(turn),
+            _owns: PhantomData,
+        }
+    }
+
+    /// The engine for one block of the stream of `turn`: `None` when it is
+    /// another stream's turn, or while a callback still has it.
+    pub(crate) fn borrow(&self, turn: u32) -> Option<Borrowed<'_, E>> {
+        if self.turn.load(Ordering::Acquire) != turn {
+            return None;
+        }
+        let engine = self.engine.swap(ptr::null_mut(), Ordering::AcqRel);
+        Some(Borrowed {
+            slot: self,
+            engine: NonNull::new(engine)?,
+        })
+    }
+
+    /// The stream of `turn` renders from its next block on.
+    pub(crate) fn hand_to(&self, turn: u32) {
+        self.turn.store(turn, Ordering::Release);
+    }
+
+    /// The engine back for good, when no stream renders it any more.
+    pub(crate) fn take(&self) -> Option<Box<E>> {
+        let engine = NonNull::new(self.engine.swap(ptr::null_mut(), Ordering::AcqRel))?;
+        // SAFETY: a pointer in the slot came from `Box::into_raw` in `new`
+        // and is not lent: a borrow swaps it out and puts it back whole.
+        Some(unsafe { Box::from_raw(engine.as_ptr()) })
+    }
+}
+
+impl<E> Drop for Slot<E> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// The engine, lent to one callback until this is dropped.
+pub(crate) struct Borrowed<'a, E> {
+    slot: &'a Slot<E>,
+    engine: NonNull<E>,
+}
+
+impl<E> Deref for Borrowed<'_, E> {
+    type Target = E;
+    fn deref(&self) -> &E {
+        // SAFETY: swapped out of the slot, so no one else reaches it.
+        unsafe { self.engine.as_ref() }
+    }
+}
+
+impl<E> DerefMut for Borrowed<'_, E> {
+    fn deref_mut(&mut self) -> &mut E {
+        // SAFETY: as in `deref`.
+        unsafe { self.engine.as_mut() }
+    }
+}
+
+impl<E> Drop for Borrowed<'_, E> {
+    fn drop(&mut self) {
+        self.slot
+            .engine
+            .store(self.engine.as_ptr(), Ordering::Release);
+    }
+}
+
+/// A stream on the prepared device that renders the engine in `slot` while
+/// it is turn `turn`, and plays silence otherwise.  Also whether its
+/// callback has run yet.
+fn open(
     prepared: Prepared,
-    engine: Engine,
+    slot: Arc<Slot<Engine>>,
+    turn: u32,
     cpu: Option<u16>,
-) -> Result<Output, (String, Option<Box<Engine>>)> {
+    stats: Arc<EngineStats>,
+    errors: Option<mpsc::Sender<String>>,
+) -> Result<(cpal::Stream, AudioInfo, Arc<AtomicBool>), String> {
     let Prepared {
         device,
         config,
         info: device_info,
     } = prepared;
     let name = device_info.name.clone();
-    // The callback takes the engine on its first call (the only lock it
-    // ever takes); until then it stays here to be taken back.
-    let handoff = Arc::new(Mutex::new(Some(engine)));
-    let take_back = || handoff.lock().ok().and_then(|mut e| e.take()).map(Box::new);
-    let cell = handoff.clone();
-    let mut engine: Option<Engine> = None;
     let channels = usize::from(config.channels);
     let frames = match config.buffer_size {
         BufferSize::Fixed(frames) => Some(frames),
         BufferSize::Default => None,
     };
     let sample_rate = config.sample_rate;
-    let stats = handoff
-        .lock()
-        .ok()
-        .and_then(|e| e.as_ref().map(Engine::stats));
-    let errors = error_log();
+    let called = Arc::new(AtomicBool::new(false));
+    let calls = called.clone();
+    let (mut realtime, mut reported) = (None, false);
     let built = device.build_output_stream(
         config,
         move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
-            if engine.is_none() {
-                engine = cell.lock().ok().and_then(|mut e| e.take());
-                let realtime = settle_thread(cpu, out.len() / channels, sample_rate);
-                if let Some(engine) = &engine {
-                    engine.report_realtime(realtime);
-                }
-            }
-            let Some(engine) = engine.as_mut() else {
+            let realtime = *realtime
+                .get_or_insert_with(|| settle_thread(cpu, out.len() / channels, sample_rate));
+            calls.store(true, Ordering::Release);
+            let Some(mut engine) = slot.borrow(turn) else {
                 out.fill(0.0);
                 return;
             };
+            if !reported {
+                engine.report_realtime(realtime);
+                reported = true;
+            }
             let at = info.timestamp();
             let latency = at.playback.saturating_duration_since(at.callback);
             engine.process(out, channels, latency);
         },
         move |e| {
-            if let Some(stats) = &stats {
-                stats.device_error();
-            }
+            stats.device_error();
             match &errors {
                 Some(errors) => {
                     let _ = errors.send(e.to_string());
@@ -437,14 +599,10 @@ pub fn start(
         },
         Some(PROBE_TIMEOUT),
     );
-    let stream = match built {
-        Ok(stream) => stream,
-        Err(e) => return Err((format!("cannot open {name}: {e}"), take_back())),
-    };
-    if let Err(e) = stream.play() {
-        drop(stream);
-        return Err((format!("cannot start {name}: {e}"), take_back()));
-    }
+    let stream = built.map_err(|e| format!("cannot open {name}: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("cannot start {name}: {e}"))?;
     let info = AudioInfo {
         device: device_info,
         sample_rate,
@@ -453,19 +611,181 @@ pub fn start(
         cpu,
         chains: Chains::default(),
     };
+    Ok((stream, info, called))
+}
+
+fn log_playing(info: &AudioInfo) {
     log::info!(
         "audio: {} ({}) at {} Hz, {} frames per callback{}",
         info.device.name,
         info.device.id,
         info.sample_rate,
-        frames.map_or_else(|| "default".into(), |f| f.to_string()),
-        cpu.map_or_else(String::new, |c| format!(", core {c}"))
+        info.frames
+            .map_or_else(|| "default".into(), |f| f.to_string()),
+        info.cpu.map_or_else(String::new, |c| format!(", core {c}"))
     );
-    Ok(Output {
-        _stream: stream,
-        info,
-        awake: None,
-    })
+}
+
+/// Start playing `engine` on the prepared device.  On failure the engine
+/// comes back, so the caller can fall back to the clock.
+pub fn start(
+    prepared: Prepared,
+    engine: Engine,
+    cpu: Option<u16>,
+) -> Result<Output, (String, Option<Box<Engine>>)> {
+    let stats = engine.stats();
+    let slot = Arc::new(Slot::new(engine, 0));
+    let errors = error_log();
+    let opened = open(
+        prepared,
+        slot.clone(),
+        0,
+        cpu,
+        stats.clone(),
+        errors.clone(),
+    );
+    match opened {
+        Ok((stream, info, _)) => {
+            log_playing(&info);
+            Ok(Output {
+                stream,
+                info,
+                awake: None,
+                slot,
+                turn: 0,
+                stats,
+                errors,
+            })
+        }
+        // The stream is closed: no callback has the engine.
+        Err(why) => Err((why, slot.take())),
+    }
+}
+
+/// How long a device may take to call back the first time: through ALSA's
+/// pulse plugin to an idle PulseAudio sink that is about two seconds.
+const STARTS: Duration = Duration::from_secs(5);
+
+/// What plays the engine, shared by the API and the window: which device,
+/// and moving the engine to another one while it plays.
+#[derive(Clone, Default)]
+pub struct Audio(Arc<Playing>);
+
+#[derive(Default)]
+struct Playing {
+    /// Held by a switch from start to end, so that switches take turns.
+    output: Mutex<Option<Output>>,
+    /// What plays, for readers who must not wait for a switch.
+    info: RwLock<Option<AudioInfo>>,
+}
+
+/// How a switch went.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "switched", rename_all = "snake_case")]
+pub enum Switched {
+    /// The engine plays there now.
+    Now { audio: AudioInfo },
+    /// The device is kept for the next start: it cannot take over now.
+    NextStart { why: String },
+}
+
+impl Audio {
+    pub fn new(output: Output) -> Audio {
+        let info = RwLock::new(Some(output.info.clone()));
+        Audio(Arc::new(Playing {
+            output: Mutex::new(Some(output)),
+            info,
+        }))
+    }
+
+    /// What plays; `None` without a device.
+    pub fn info(&self) -> Option<AudioInfo> {
+        self.0
+            .info
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Move the engine to the device `wanted` names (the system's default
+    /// for `None`), at `frames` per callback (what suits the device for
+    /// `None`), and keep that choice in the settings in `data_dir`.  The
+    /// new stream has called back before the old one stops; until then
+    /// anything that goes wrong leaves the old one playing.  A device that
+    /// does not play at the engine's rate is kept for the next start.
+    /// Takes up to some seconds: not for the window's thread.
+    pub fn switch(
+        &self,
+        wanted: Option<&str>,
+        frames: Option<u32>,
+        data_dir: &Path,
+    ) -> Result<Switched, String> {
+        let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(old) = output.as_mut() else {
+            save_device(data_dir, wanted, frames)?;
+            let why = "no audio device plays now".into();
+            return Ok(Switched::NextStart { why });
+        };
+        let prepared = match prepare_at(wanted, frames, old.info.sample_rate) {
+            Ok(prepared) => prepared,
+            Err(Unready::Rate(why)) => {
+                save_device(data_dir, wanted, frames)?;
+                return Ok(Switched::NextStart { why });
+            }
+            Err(Unready::Failed(why)) => return Err(why),
+        };
+        let turn = old.turn.wrapping_add(1);
+        let (slot, stats, errors) = (old.slot.clone(), old.stats.clone(), old.errors.clone());
+        let (stream, info, called) = open(prepared, slot, turn, old.info.cpu, stats, errors)?;
+        let deadline = Instant::now() + STARTS;
+        while !called.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return Err(format!("{} did not start playing", info.device.name));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        old.slot.hand_to(turn);
+        drop(std::mem::replace(&mut old.stream, stream));
+        old.turn = turn;
+        old.info = AudioInfo {
+            chains: old.info.chains.clone(),
+            ..info
+        };
+        let info = old.info.clone();
+        *self.0.info.write().unwrap_or_else(PoisonError::into_inner) = Some(info.clone());
+        log_playing(&info);
+        if let Err(why) = save_device(data_dir, wanted, frames) {
+            log::warn!("audio: {why}");
+        }
+        Ok(Switched::Now { audio: info })
+    }
+}
+
+/// Keep `device` and `frames` as the output for the next start in the
+/// settings in `data_dir`, and the rest of the file as it is.  A file that
+/// is not settings is left alone.
+pub fn save_device(
+    data_dir: &Path,
+    device: Option<&str>,
+    frames: Option<u32>,
+) -> Result<(), String> {
+    let path = data_dir.join(SETTINGS_FILE);
+    let unreadable =
+        |why: String| format!("{}: {why}; the audio device was not kept", path.display());
+    let mut settings = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(serde_json::Value::Object(settings)) => settings,
+            Ok(_) => return Err(unreadable("not settings".into())),
+            Err(e) => return Err(unreadable(e.to_string())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    settings.insert("audio_device".into(), device.into());
+    settings.insert("frames".into(), frames.into());
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(data_dir).map_err(|e| unreadable(e.to_string()))?;
+    crate::paths::write_file(&path, &bytes, true).map_err(|e| unreadable(e.to_string()))
 }
 
 /// One log line per burst of the same stream error: the first at once, and

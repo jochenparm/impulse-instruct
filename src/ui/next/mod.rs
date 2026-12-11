@@ -163,7 +163,7 @@ impl eframe::App for Shell {
                     self.ask.show(ui, &self.workspace)
                 });
                 history::show(ui, &self.workspace.handle, &view);
-                let audio = self.workspace.engine.audio.as_ref().map_or_else(
+                let audio = self.workspace.engine.audio.info().map_or_else(
                     || "Audio off".into(),
                     |a| {
                         let frames = a.frames.map_or_else(|| "auto".into(), |n| n.to_string());
