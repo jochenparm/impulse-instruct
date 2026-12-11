@@ -46,6 +46,9 @@ use crate::model::{BusId, Insert, InsertId, Project, StripRef, TrackId};
 pub const STUCK: Duration = Duration::from_millis(500);
 /// A plugin's state is captured once it has been quiet this long.
 pub const QUIET: Duration = Duration::from_secs(2);
+/// What a plugin reports this soon after the supervisor gave it a state or
+/// started it is the plugin settling, not a change.
+const SETTLING: Duration = Duration::from_secs(5);
 /// How often the supervisor looks at the project and its helpers.
 const TICK: Duration = Duration::from_millis(20);
 /// Longest a request to a helper may take, loading a big plugin included.
@@ -415,10 +418,12 @@ impl Supervisor {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// How often a plugin's state changed without a command: a patch
-    /// picked in its own window, a state or preset loaded on request.  Not
-    /// what the supervisor loads itself (a project opened, a plugin
-    /// started from its saved state).
+    /// How often a plugin's state changed without a command: a state or
+    /// preset loaded on request, at once; a change the plugin reported (a
+    /// patch picked in its own window) once it has been quiet for [`QUIET`],
+    /// if its state then differs from the last one known.  Not what the
+    /// supervisor loads itself (a project opened, a plugin started from its
+    /// saved state), nor what a plugin reports while it settles after that.
     pub fn state_changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
     }
@@ -740,6 +745,8 @@ struct Slot {
     saved: Option<Vec<u8>>,
     /// When the plugin last reported a change not captured yet.
     dirty_since: Option<Instant>,
+    /// When the supervisor last gave the plugin a state or started it.
+    loaded_at: Option<Instant>,
     parameters: Arc<Parameters>,
     applied: BTreeMap<u32, f64>,
     gestures: Gestures,
@@ -762,6 +769,7 @@ impl Slot {
             realtime: false,
             saved: None,
             dirty_since: None,
+            loaded_at: None,
             parameters: Arc::default(),
             applied: BTreeMap::new(),
             gestures: Gestures::default(),
@@ -849,18 +857,18 @@ impl Slot {
         self.dirty_since = None;
         Ok(state)
     }
+}
 
-    /// Forget that the plugin said its state changed while it took the one
-    /// the supervisor gave it: that is no change of the project.  The
-    /// helper sends what a load made the plugin say before it answers the
-    /// next request, so call this after one more (the parameters).
-    fn loaded(&mut self) {
-        if let Some(helper) = self.helper.as_mut() {
-            helper
-                .notices
-                .retain(|n| !matches!(n, Notice::StateDirty | Notice::ParamsChanged));
-        }
-    }
+/// Whether a plugin's state `captured` after it reported a change, that
+/// change reported `since_load` after the supervisor last gave it a state or
+/// started it, is a change of the project: not while it settles, and not
+/// when the state is what it was `before`.
+pub(crate) fn reported_change_counts(
+    since_load: Option<Duration>,
+    before: Option<&[u8]>,
+    captured: &[u8],
+) -> bool {
+    since_load.is_none_or(|since| since >= SETTLING) && before.unwrap_or_default() != captured
 }
 
 /// Every slot the project names and its plugin's key, whether it runs or
@@ -1089,12 +1097,12 @@ impl State {
                         Ok(_) => {
                             slot.saved = Some(state.to_vec());
                             slot.dirty_since = None;
+                            slot.loaded_at = Some(Instant::now());
                             slot.applied.clear();
                             // A knob turned in its window before is no edit
                             // of this project.
                             slot.gestures = Gestures::default();
                             slot.refresh_parameters();
-                            slot.loaded();
                             true
                         }
                         Err(why) => {
@@ -1297,9 +1305,9 @@ impl State {
                 slot.stage = Some(stage);
                 slot.latency = latency;
                 slot.realtime = realtime;
+                slot.loaded_at = Some(Instant::now());
                 slot.applied.clear();
                 slot.refresh_parameters();
-                slot.loaded();
             }
             Err(why) => slot.down(SlotState::Failed, &why),
         }
@@ -1427,9 +1435,6 @@ impl State {
                     Notice::EditorResized { .. } => {}
                 }
             }
-            if slot.dirty_since == Some(now) {
-                self.changes.fetch_add(1, Ordering::AcqRel);
-            }
             slot.gestures.finish(now, closed, &mut completed);
             for (id, before, value) in completed {
                 let Some(p) = slot.parameters.get(id) else {
@@ -1454,11 +1459,14 @@ impl State {
             if refresh {
                 slot.refresh_parameters();
             }
-            if slot
-                .dirty_since
-                .is_some_and(|since| since.elapsed() >= QUIET)
-            {
-                let _ = slot.capture();
+            if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET) {
+                let before = slot.saved.clone();
+                let since_load = slot.loaded_at.map(|at| since.saturating_duration_since(at));
+                if let Ok(state) = slot.capture()
+                    && reported_change_counts(since_load, before.as_deref(), &state)
+                {
+                    self.changes.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
         for strip in rebuild {
