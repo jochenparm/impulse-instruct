@@ -189,3 +189,131 @@ fn ci_next_track_colour_and_unassigned_clips() {
         },
     );
 }
+
+#[test]
+#[ignore = "queues a live scene reassignment on a virtual display: scripts/acceptance.sh"]
+fn ci_next_scene_reassignment_keeps_the_landed_clip() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let made = submit(
+        &app,
+        json!([
+            {"cmd":"set_tempo","bpm":40}, {"cmd":"set_meter","num":8,"den":4},
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Pulse","launch":false,"notes":[{"start":0,"len":480,"pitch":60}]},
+            {"cmd":"add_clip","track":0,"name":"Answer","launch":false,"notes":[{"start":0,"len":240,"pitch":64},{"start":960,"len":240,"pitch":72}]},
+            {"cmd":"add_track","name":"Drums"},
+            {"cmd":"add_clip","track":3,"name":"Fill","launch":false},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","scene":5,"track":0,"clip":1},
+            {"cmd":"set_scene_clip","scene":5,"track":3,"clip":4}
+        ]),
+    );
+    assert_eq!(
+        made,
+        [
+            json!({"track":0}),
+            json!({"clip":1}),
+            json!({"clip":2}),
+            json!({"track":3}),
+            json!({"clip":4}),
+            json!({"scene":5})
+        ]
+    );
+
+    // Lock a different clip and queue its launch in the same transaction:
+    // an API caller cannot replace a locked clip assignment.
+    app.right_click(&app.by_id("scenes.cell.5.3.select"));
+    app.click(&app.by_id("clip.4.lock"));
+    app.until("Fill is locked", 5.0, |app| {
+        (app.tree().by_id("scenes.cell.5.3.select")?.value.as_deref() == Some("Locked"))
+            .then_some(())
+    });
+    app.click(&app.by_id("transport.play"));
+    let http = app.http.clone();
+    let url = app.url("/api/cmd");
+    std::thread::scope(|scope| {
+        let request = scope.spawn(move || {
+            let tx = json!({"at":"next_bar","cmds":[
+                {"cmd":"set_scene_clip","scene":5,"track":0,"clip":2},
+                {"cmd":"launch_clip","clip":4}
+            ]});
+            let reply = http
+                .post(url)
+                .config()
+                .timeout_global(Some(std::time::Duration::from_secs(18)))
+                .build()
+                .send_json(tx)
+                .expect("queue the replacement and launch");
+            assert_eq!(reply.status(), 200);
+        });
+        let tree = app.until("the conductor publishes both queued changes", 6.0, |app| {
+            let tree = app.tree();
+            tree.by_id("scenes.upcoming")?;
+            Some(tree)
+        });
+        let body = tree.by_id("scenes.cell.5.0.select").unwrap();
+        assert_eq!(
+            body.name(),
+            Some("Verse · Keys · Pulse"),
+            "the live cell must still name its actual target"
+        );
+        let launch = tree.by_id("scenes.cell.5.0.launch").unwrap();
+        assert_eq!(launch.name(), Some("Launch Pulse"));
+        let mini = tree.by_id("scenes.cell.5.0.miniature").unwrap();
+        assert_eq!(mini.name(), Some("Notes in Pulse"));
+        assert_eq!(mini.role, "Image");
+        assert_eq!(
+            mini.value
+                .as_deref()
+                .and_then(|v| v.split_whitespace().next()),
+            Some("1")
+        );
+        let preview = tree.by_id("scenes.cell.5.0.preview").unwrap();
+        assert_eq!(preview.role, "Label");
+        assert_eq!(preview.name(), Some("Verse · Keys · Answer"));
+        assert!(preview.value.as_deref().unwrap().contains("in "));
+        let [pl, pt, pr, pb] = preview.bounds.unwrap();
+        for live in [body, launch, mini] {
+            let [l, t, r, b] = live.bounds.unwrap();
+            assert!(
+                r <= pl || pr <= l || b <= pt || pb <= t,
+                "prepared and live bounds overlap: {live:?}"
+            );
+        }
+        let fill = tree
+            .by_id("scenes.cell.5.3.select")
+            .unwrap()
+            .value
+            .as_deref()
+            .unwrap();
+        assert!(
+            fill.to_lowercase().contains("locked") && fill.contains("in "),
+            "{fill}"
+        );
+        assert_eq!(
+            tree.by_id("scenes.cell.5.3.locked").unwrap().name(),
+            Some("Locked")
+        );
+        app.click(body);
+        app.until(
+            "selecting the live body opens Pulse in Detail",
+            4.0,
+            |app| app.tree().by_id("clip.1.steps").cloned(),
+        );
+        assert_eq!(view(&app)["project"]["scenes"][0]["clips"]["0"], 1);
+        app.shot("landed-and-prepared-clips");
+        request.join().unwrap();
+    });
+    app.until("Answer takes over only after landing", 16.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("scenes.cell.5.0.preview").is_none()
+            && tree.by_id("scenes.cell.5.0.select")?.name()? == "Verse · Keys · Answer"
+            && tree.by_id("scenes.cell.5.0.launch")?.name()? == "Launch Answer"
+            && tree.by_id("scenes.cell.5.0.miniature")?.name()? == "Notes in Answer")
+            .then_some(())
+    });
+    assert_eq!(view(&app)["project"]["scenes"][0]["clips"]["0"], 2);
+}
