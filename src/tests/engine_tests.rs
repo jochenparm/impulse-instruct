@@ -905,3 +905,69 @@ fn modulation_of_instrument_and_insert_is_audible_on_their_own_sample_frames() {
         );
     }
 }
+
+#[test]
+fn a_sound_servers_bridge_gets_256_frames_and_a_card_128() {
+    use crate::engine::device::{AudioSettings, DeviceInfo, default_frames};
+    let device = |id: &str, name: &str| DeviceInfo {
+        id: id.into(),
+        name: name.into(),
+    };
+    for bridge in [
+        device("alsa:pulse", "PulseAudio Sound Server"),
+        device("alsa:pipewire", "PipeWire Sound Server"),
+        device(
+            "alsa:default",
+            "Playback/recording through the PulseAudio sound server",
+        ),
+        device(
+            "alsa:default",
+            "Default ALSA Output (currently PipeWire Media Server)",
+        ),
+    ] {
+        assert_eq!(default_frames(&bridge), 256, "{bridge:?}");
+    }
+    for card in [
+        device("alsa:hw:CARD=PCH,DEV=0", "HDA Intel PCH, ALC289 Analog"),
+        device("alsa:default", "Default Audio Device"),
+    ] {
+        assert_eq!(default_frames(&card), 128, "{card:?}");
+    }
+    // A saved setting still decides; without one the device does.
+    let saved: AudioSettings = serde_json::from_str(r#"{"frames": 128}"#).unwrap();
+    assert_eq!(saved.frames, Some(128));
+    let unset: AudioSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(unset.frames, None);
+}
+
+#[test]
+fn a_burst_of_one_stream_error_is_logged_once_with_its_count() {
+    use std::time::{Duration, Instant};
+
+    use crate::engine::device::Burst;
+
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let eio = "ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'";
+    let mut burst = Burst::default();
+    assert_eq!(burst.error("underrun".into(), at(0)), ["underrun"]);
+    // Another error: the underrun came once, so nothing more to say of it.
+    assert_eq!(burst.error(eio.into(), at(1)), [eio]);
+    for i in 0..1183 {
+        assert!(burst.error(eio.into(), at(1 + i / 40)).is_empty());
+    }
+    let last = at(1 + 1182 / 40);
+    assert_eq!(burst.ends(), Some(last + Duration::from_secs(1)));
+    assert_eq!(burst.close(), Some(format!("{eio} (1183 more times)")));
+    assert_eq!(burst.close(), None);
+    assert_eq!(burst.ends(), None);
+    // More than a second apart, the same error is news again.
+    assert_eq!(burst.error("underrun".into(), at(5_000)), ["underrun"]);
+    assert_eq!(burst.error("underrun".into(), at(6_500)), ["underrun"]);
+    // Another error ends a burst, saying first how many more came.
+    assert!(burst.error("underrun".into(), at(6_600)).is_empty());
+    assert_eq!(
+        burst.error(eio.into(), at(6_700)),
+        ["underrun (once more)", eio]
+    );
+}
