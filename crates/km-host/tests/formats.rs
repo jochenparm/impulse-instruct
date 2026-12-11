@@ -503,26 +503,27 @@ fn find_window(conn: &impl Connection, parent: Window, title: &[u8], depth: u32)
             .ok()?
             .reply()
             .ok()?;
+        let class = conn
+            .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+            .ok()?
+            .reply()
+            .ok()?;
         match depth {
-            _ if name.value == title => Some(window),
+            _ if name.value == title && class.value == b"kapellmeister\0Kapellmeister\0" => {
+                Some(window)
+            }
             0 => None,
             _ => find_window(conn, window, title, depth - 1),
         }
     })
 }
 
-#[test]
-#[ignore = "needs a display: scripts/with-xvfb.sh cargo test -p km-host --test formats -- --ignored"]
-fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
-    assert!(
-        std::env::var_os("WAYLAND_DISPLAY").is_none(),
-        "run this under scripts/with-xvfb.sh, not on the desktop"
-    );
-    let (mut helper, desc) = Plugin::Clap.load();
-    assert!(desc.has_editor);
-    let title = format!("km-host editor test {}", std::process::id());
+fn open_sine_editor(
+    helper: &mut HelperClient,
+    title: &str,
+) -> (x11rb::rust_connection::RustConnection, Window, Window) {
     let request = Request::OpenEditor {
-        title: title.clone(),
+        title: title.into(),
         restored: false,
     };
     match helper.request(request, &[]) {
@@ -531,21 +532,38 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
     }
     let (conn, screen) = x11rb::connect(None).expect("X display");
     let root = conn.setup().roots[screen].root;
-    let window = find_window(&conn, root, title.as_bytes(), 3).expect("the helper's window");
-    let children = conn.query_tree(window).unwrap().reply().unwrap().children;
-    let editor = *children.first().expect("the editor's window");
-    let viewable = || {
-        let attributes = conn.get_window_attributes(editor).unwrap().reply().unwrap();
-        attributes.map_state == MapState::VIEWABLE
-    };
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !viewable() {
-        assert!(Instant::now() < deadline, "the editor is not shown");
-    }
+    // Openbox may add input-only children while managing the client. The
+    // gain control is the visible child listening for the entire drag.
+    let drag = EventMask::EXPOSURE
+        | EventMask::BUTTON_PRESS
+        | EventMask::BUTTON_RELEASE
+        | EventMask::BUTTON1_MOTION;
+    let editor = loop {
+        if let Some(host) = find_window(&conn, root, title.as_bytes(), 3) {
+            let children = conn.query_tree(host).unwrap().reply().unwrap().children;
+            if let Some(editor) = children.into_iter().find(|&child| {
+                conn.get_window_attributes(child)
+                    .unwrap()
+                    .reply()
+                    .is_ok_and(|a| {
+                        a.map_state == MapState::VIEWABLE && a.all_event_masks.contains(drag)
+                    })
+            }) {
+                break editor;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "embedded gain control in {title:?} is not viewable"
+        );
+    };
 
-    // A press at x 4, a drag through 100 to 192 and the release there, sent
-    // to the editor's window as the display sends them.
-    let at = |response_type, x| ButtonPressEvent {
+    (conn, root, editor)
+}
+
+fn sine_button(root: Window, editor: Window, response_type: u8, x: i16) -> ButtonPressEvent {
+    ButtonPressEvent {
         response_type,
         detail: 1,
         sequence: 0,
@@ -559,7 +577,23 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
         event_y: 32,
         state: KeyButMask::default(),
         same_screen: true,
-    };
+    }
+}
+
+#[test]
+#[ignore = "needs a display: scripts/with-xvfb.sh cargo test -p km-host --test formats -- --ignored"]
+fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
+    assert!(
+        std::env::var_os("WAYLAND_DISPLAY").is_none(),
+        "run this under scripts/with-xvfb.sh, not on the desktop"
+    );
+    let (mut helper, desc) = Plugin::Clap.load();
+    assert!(desc.has_editor);
+    let title = format!("km-host editor test {}", std::process::id());
+    let (conn, root, editor) = open_sine_editor(&mut helper, &title);
+
+    // A press at x 4, a drag through 100 to 192 and the release there, sent
+    // to the editor's window as the display sends them.
     let moved = |x| MotionNotifyEvent {
         response_type: MOTION_NOTIFY_EVENT,
         detail: Motion::NORMAL,
@@ -576,12 +610,22 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
         same_screen: true,
     };
     let none = EventMask::NO_EVENT;
-    conn.send_event(false, editor, none, at(BUTTON_PRESS_EVENT, 4))
-        .unwrap();
+    conn.send_event(
+        false,
+        editor,
+        none,
+        sine_button(root, editor, BUTTON_PRESS_EVENT, 4),
+    )
+    .unwrap();
     conn.send_event(false, editor, none, moved(100)).unwrap();
     conn.send_event(false, editor, none, moved(192)).unwrap();
-    conn.send_event(false, editor, none, at(BUTTON_RELEASE_EVENT, 192))
-        .unwrap();
+    conn.send_event(
+        false,
+        editor,
+        none,
+        sine_button(root, editor, BUTTON_RELEASE_EVENT, 192),
+    )
+    .unwrap();
     conn.flush().unwrap();
 
     let gain = Plugin::Clap.param(0);
@@ -643,4 +687,83 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
     );
     helper.request(Request::CloseEditor, &[]).unwrap();
     assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
+}
+
+#[test]
+#[ignore = "needs the private display from scripts/with-xvfb.sh"]
+fn a_clap_replacement_keeps_native_edits_with_their_sound() {
+    assert_eq!(std::env::var("KM_XVFB").as_deref(), Ok("1"));
+    let mut s = Session::start(Plugin::Clap, 128);
+    let known = s.helper.request(Request::GetState, &[]).unwrap().1;
+    let preset = presets(&mut s.helper)[0].id.clone();
+    let title = format!("CLAP replacement {}", std::process::id());
+    let (conn, root, editor) = open_sine_editor(&mut s.helper, &title);
+    let replace = [
+        (Request::SetState, known.as_slice(), true),
+        (Request::LoadPreset { id: preset }, &[], true),
+        (Request::SetState, b"invalid".as_slice(), false),
+    ];
+    for (request, blob, success) in replace {
+        for kind in [BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT] {
+            conn.send_event(
+                false,
+                editor,
+                EventMask::NO_EVENT,
+                sine_button(root, editor, kind, 192),
+            )
+            .unwrap();
+        }
+        conn.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while params(&mut s.helper)[0].value != 0.75 {
+            assert!(
+                Instant::now() < deadline,
+                "source edit did not reach the plugin"
+            );
+        }
+        // The helper has serviced the real editor, but the device has not
+        // supplied a block to carry its Begin/Value/End yet.
+        s.helper.notices.clear();
+        let preset = matches!(request, Request::LoadPreset { .. });
+        assert_eq!(s.helper.request(request, blob).is_ok(), success);
+        let at_reply = s.helper.notices.len();
+        s.run(&[]);
+        // The helper serves the plugin at the beginning of each IPC turn.
+        for _ in 0..2 {
+            s.helper.request(Request::Ping, &[]).unwrap();
+        }
+        let source_value = Notice::ParamEdit {
+            id: Plugin::Clap.param(0),
+            edit: Edit::Value(0.75),
+        };
+        if success {
+            assert!(
+                !s.helper
+                    .notices
+                    .iter()
+                    .skip(at_reply)
+                    .any(|n| n == &source_value),
+                "old gain crossed the replacement reply"
+            );
+            if preset {
+                assert!(
+                    s.helper
+                        .notices
+                        .iter()
+                        .skip(at_reply)
+                        .any(|n| matches!(n, Notice::ParamsChanged)),
+                    "new preset rescan was lost"
+                );
+            }
+        } else {
+            assert!(
+                s.helper.notices.contains(&source_value),
+                "failed replacement lost its source value"
+            );
+            assert!(s.helper.notices.contains(&Notice::ParamEdit {
+                id: Plugin::Clap.param(0),
+                edit: Edit::End
+            }));
+        }
+    }
 }
