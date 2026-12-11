@@ -95,9 +95,20 @@ The Producer and players can look up hardware controls by name with `list_device
 
 To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/network-midi.md).
 
-## Not yet built
+## Known limits
 
-Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
+Kapellmeister is at 0.9. What it does not do:
+
+- Tracks hold MIDI: there are no audio tracks and no audio recording.
+- There is no CV output, no MPE or per-note expression output and no MIDI 2.0.
+- Plugins that only process MIDI are not hosted, and sends are after the fader only.
+- An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
+- Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
+- Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
+- A second instance on the same data folder neither reopens the last session nor autosaves.
+- Agents remember nothing from one project to the next.
+- Projects, sessions and API routes of version 0.8 and earlier are not read.
+- Claude (Anthropic) models: their adapter is written from the API documentation and has not been used against the live service.
 
 ## Build and run
 
