@@ -994,3 +994,179 @@ fn studio_learn_uses_the_displayed_epoch_and_plugin_slot_when_the_first_cc_arriv
         "the removed insert must not bind the instrument with the same parameter id"
     );
 }
+
+fn publish_level(h: &Handle, track: TrackId, plugin: &str) {
+    let bank = crate::engine::params::Parameters::new(
+        plugin.into(),
+        vec![km_ipc::wire::ParamInfo {
+            id: 7,
+            name: "Level".into(),
+            max: 1.0,
+            automatable: true,
+            ..Default::default()
+        }],
+    );
+    h.shared()
+        .publish_controls(std::iter::once((track, bank.into())));
+}
+
+#[test]
+fn guarded_device_edit_preserves_the_other_instrument_until_the_bar() {
+    use crate::{
+        midi::router::LearnTarget,
+        model::{
+            Instrument, ModTarget, Modulation, Modulator, ParamTarget, Role, Track,
+            routing::{Endpoint, Match},
+        },
+    };
+    let track = TrackId(0);
+    let target = ModTarget::Param {
+        insert: None,
+        id: 7,
+    };
+    let mut a = Track::new(track, "Lead".into(), Role::Lead);
+    a.instrument = Some(Instrument {
+        plugin: "A".into(),
+        params: Default::default(),
+    });
+    let mut session = Session::default();
+    session.project.next_id = 1;
+    session.project.tracks.push(a.into());
+    let original = Modulator {
+        max: 0.5,
+        ..Default::default()
+    };
+    session.project.modulators.push(Modulation {
+        track,
+        target,
+        modulator: original.clone(),
+    });
+    session.perf.playing = true;
+    let (h, _ports, _) = spawn(session, Box::new(|_| true));
+    publish_level(&h, track, "B");
+    h.shared().clock.set(true, 3648.0);
+    let replacement = Modulator {
+        min: 0.25,
+        ..Default::default()
+    };
+    let done = h
+        .submit(tx(
+            Author::Api,
+            At::NextBar,
+            vec![
+                Command::SetInstrument {
+                    track,
+                    plugin: Some("B".into()),
+                },
+                Command::SetModulator {
+                    track,
+                    target,
+                    modulator: Some(replacement.clone()),
+                },
+            ],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.landing_bar, Some(3840));
+    let view = h.view();
+    assert_eq!(view.project_at(3648.0).modulators[0].modulator, original);
+    assert_eq!(view.project_at(3840.0).modulators[0].modulator, replacement);
+    let param = ParamTarget {
+        insert: None,
+        id: 7,
+    };
+    let armed = LearnTarget::capture(&view.session.project, track, param).unwrap();
+    h.bind_learned(
+        view.epoch(),
+        armed,
+        Endpoint::Port {
+            name: "Controller".into(),
+        },
+        Match::default(),
+    );
+    let edit = tx(
+        Author::User,
+        At::Now,
+        vec![Command::SetModulator {
+            track,
+            target,
+            modulator: None,
+        }],
+    );
+    h.submit_device_edit(view.epoch(), track, None, Some("B".into()), edit)
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let view = h.view();
+    assert_eq!(
+        view.project_at(3648.0).modulators,
+        vec![Modulation {
+            track,
+            target,
+            modulator: original
+        }]
+    );
+    let after_bar = view.project_at(3840.0);
+    assert!(after_bar.modulators.is_empty());
+    assert_eq!(after_bar.bindings.len(), 1);
+    assert_eq!(after_bar.bindings[0].target, param);
+    assert!(
+        view.project_at(3648.0).bindings.is_empty(),
+        "A must not inherit the controller learned for B"
+    );
+}
+
+#[test]
+fn locks_and_remove_from_a_previous_device_refuse_the_replacement() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let instrument = |plugin: &str| Command::SetInstrument {
+        track,
+        plugin: Some(plugin.into()),
+    };
+    let apply = |cmd| {
+        h.submit(tx(Author::User, At::Now, vec![cmd]))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    apply(instrument("A"));
+    let displayed = h.view();
+    let owner = displayed
+        .session
+        .project
+        .track(track)
+        .unwrap()
+        .parameter_plugin(None);
+    apply(instrument("B"));
+    publish_level(&h, track, "B");
+    let lock = LockTarget::Param { track, id: 7 };
+    for locked in [false, true] {
+        if locked {
+            apply(Command::Lock { target: lock });
+        }
+        let current = h.view();
+        for cmd in [
+            if locked {
+                Command::Unlock { target: lock }
+            } else {
+                Command::Lock { target: lock }
+            },
+            Command::SetInstrument {
+                track,
+                plugin: None,
+            },
+        ] {
+            let tx = tx(Author::User, At::Now, vec![cmd]);
+            let result = h
+                .submit_device_edit(displayed.epoch(), track, None, owner.map(str::to_owned), tx)
+                .recv_timeout(WAIT)
+                .unwrap();
+            assert!(
+                matches!(result,Err(Refusal::Invalid(reason)) if reason.contains("device owning"))
+            );
+        }
+        assert_eq!(h.view().session.project, current.session.project);
+    }
+}

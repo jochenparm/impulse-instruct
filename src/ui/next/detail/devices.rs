@@ -71,6 +71,22 @@ struct Chain<'a> {
     color: Color32,
 }
 
+impl Chain<'_> {
+    fn edit_device(&self, device: &Device, gesture: Gesture) {
+        let insert = match device.place {
+            Place::Instrument(_) => None,
+            Place::Insert(id) => Some(id),
+        };
+        drop(self.handle.submit_device_edit(
+            self.view.epoch(),
+            self.track.id,
+            insert,
+            Some(device.plugin.clone()),
+            gesture.transaction(),
+        ));
+    }
+}
+
 fn controls(handle: &Handle, d: &Device) -> Option<Arc<Parameters>> {
     match d.place {
         Place::Instrument(track) => handle.shared().controls(track, &d.plugin),
@@ -360,10 +376,11 @@ fn header(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, 
                 }
             }
             if kit::button(ui, &format!("{name}.remove"), "Remove device").clicked() {
-                submit(
-                    chain.handle,
-                    devices::remove(&chain.view.session.project, &chain.engine.registry, d),
-                );
+                if let Some(gesture) =
+                    devices::remove(&chain.view.session.project, &chain.engine.registry, d)
+                {
+                    chain.edit_device(d, gesture);
+                }
                 ui.close();
             }
         });

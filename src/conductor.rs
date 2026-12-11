@@ -810,6 +810,15 @@ impl Handle {
     }
 }
 
+#[derive(Default)]
+struct CommitOptions<'a> {
+    bar: Option<u64>,
+    gesture_start: Option<f64>,
+    expect: Option<&'a [Created]>,
+    from_tick: Option<u64>,
+    owns_device: Option<&'a dyn Fn(&Project) -> bool>,
+}
+
 struct BarSwitch {
     tick: u64,
     before: Session,
@@ -970,7 +979,7 @@ impl Conductor {
                 from,
                 when,
             } => {
-                if epoch == self.epoch() && target.matches(&self.session.project) {
+                if epoch == self.epoch() {
                     let bind = Command::Bind {
                         from,
                         when,
@@ -983,7 +992,7 @@ impl Conductor {
                         at: At::Now,
                         cmds: vec![bind],
                     };
-                    self.schedule(tx, None, None, None);
+                    self.commit_for_device(tx, None, |project| target.matches(project));
                 }
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
@@ -1000,19 +1009,11 @@ impl Conductor {
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    if tx.at != At::Now
-                        || !self
-                            .session
-                            .project
+                    self.commit_for_device(tx, Some(reply), |project| {
+                        project
                             .track(track)
                             .is_some_and(|t| t.parameter_plugin(insert) == plugin.as_deref())
-                    {
-                        let _ = reply.send(Err(Refusal::Invalid(
-                            "The device owning this parameter changed".into(),
-                        )));
-                    } else {
-                        self.schedule(tx, Some(reply), None, None);
-                    }
+                    });
                 }
             }
             Request::TxExpecting(tx, reply, expect, epoch) => {
@@ -1181,7 +1182,15 @@ impl Conductor {
             self.pending_bar = Some(self.bar_target(tick).0);
             self.publish();
         } else {
-            self.commit(tx, reply, None, gesture_start, expect, None);
+            self.commit(
+                tx,
+                reply,
+                CommitOptions {
+                    gesture_start,
+                    expect: expect.as_deref(),
+                    ..Default::default()
+                },
+            );
         }
     }
 
@@ -1214,7 +1223,14 @@ impl Conductor {
             at: At::Now,
             cmds: vec![cmd],
         };
-        self.commit(tx, None, None, None, None, from_tick);
+        self.commit(
+            tx,
+            None,
+            CommitOptions {
+                from_tick,
+                ..Default::default()
+            },
+        );
     }
 
     fn effective_bpm(&self) -> f64 {
@@ -1274,7 +1290,15 @@ impl Conductor {
             None
         };
         while let Some((tx, reply, expect)) = self.pending.pop_front() {
-            self.commit(tx, reply, target, None, expect, None);
+            self.commit(
+                tx,
+                reply,
+                CommitOptions {
+                    bar: target,
+                    expect: expect.as_deref(),
+                    ..Default::default()
+                },
+            );
         }
         self.pending_bar = None;
     }
@@ -1471,27 +1495,46 @@ impl Conductor {
         Ok((before, applied))
     }
 
-    /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
-    /// or `None` for now.  With `expect`, the transaction must create
-    /// exactly that, or nothing of it is applied.
-    fn commit(
+    /// Keep a device gesture on its captured plugin, both in the current project
+    /// and in the still-audible snapshot before a scheduled bar line.
+    fn commit_for_device(
         &mut self,
         tx: Transaction,
         reply: Option<Reply>,
-        bar: Option<u64>,
-        gesture_start: Option<f64>,
-        expect: Option<Vec<Created>>,
-        from_tick: Option<u64>,
+        owns_device: impl Fn(&Project) -> bool,
     ) {
+        if tx.at != At::Now || !owns_device(&self.session.project) {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(Refusal::Invalid(
+                    "The device owning this parameter changed".into(),
+                )));
+            }
+            return;
+        }
+        self.commit(
+            tx,
+            reply,
+            CommitOptions {
+                owns_device: Some(&owns_device),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
+    /// or `None` for now.  With `expect`, the transaction must create
+    /// exactly that, or nothing of it is applied.
+    fn commit(&mut self, tx: Transaction, reply: Option<Reply>, options: CommitOptions<'_>) {
+        let CommitOptions {
+            bar,
+            gesture_start,
+            expect,
+            from_tick,
+            owns_device,
+        } = options;
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
-        let result = self.prepare(
-            &self.session,
-            &tx,
-            at_tick,
-            gesture_start,
-            expect.as_deref(),
-        );
+        let result = self.prepare(&self.session, &tx, at_tick, gesture_start, expect);
         let outcome = result.map(|(before, applied)| {
             let mut session = applied.session;
             if from_tick.is_none()
@@ -1544,6 +1587,7 @@ impl Conductor {
             } else if !self.session.perf.playing {
                 self.before_bar = None;
             } else if let Some(switch) = &mut self.before_bar
+                && owns_device.is_none_or(|owns| owns(&switch.before.project))
                 && let Ok(applied) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.
