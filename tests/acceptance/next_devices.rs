@@ -41,6 +41,24 @@ fn ci_next_device_chain() {
     });
     app.click(&app.by_id("track.0.select"));
     app.by_id(&format!("insert.{delay}.card"));
+    app.click(&app.by_id("view.timeline"));
+    app.until("Timeline is showing Lead's device chain", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("view.timeline")?.toggled == Some(true) && t.by_id("track.0.settings").is_some())
+            .then_some(())
+    });
+    drag_to(&format!("browser.instruments.{SINE}"), "track.1.select");
+    app.until(
+        "the Timeline drop loads Bass while Lead stays selected",
+        5.0,
+        |a| {
+            let p = project(a);
+            (p["tracks"][1]["instrument"]["plugin"] == SINE
+                && p["tracks"][0]["instrument"]["plugin"] == SINE
+                && a.tree().by_id("track.0.settings").is_some())
+            .then_some(())
+        },
+    );
     app.click(&app.by_id("browser.group.effects"));
     drag_to(&format!("browser.effects.{PLAIN}"), "device.chain.end");
     let plain = app.until(
