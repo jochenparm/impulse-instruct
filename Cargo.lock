@@ -2046,6 +2046,7 @@ dependencies = [
  "km-test-plugin",
  "log",
  "midly",
+ "png",
  "rfd",
  "rmcp",
  "rosc",
@@ -2060,6 +2061,7 @@ dependencies = [
  "tower",
  "tungstenite",
  "ureq",
+ "x11rb",
 ]
 
 [[package]]

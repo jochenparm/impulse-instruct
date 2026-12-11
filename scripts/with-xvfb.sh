@@ -46,5 +46,7 @@ xvfb-run -a -f "$authority" -s '-screen 0 1920x1080x24' bash -eu -c '
     sleep 0.1
   done
 
+  # The acceptance suite sends synthetic input only where this is set.
+  export KM_XVFB=1
   "$@"
 ' with-xvfb "$@" 3>&2
