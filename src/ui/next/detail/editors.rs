@@ -223,6 +223,27 @@ pub(super) fn show(
                             editors.mode = mode;
                         }
                     }
+                    // Ahead of the view controls: they wrap, the badge's group cannot.
+                    if let Some(u) = upcoming {
+                        let authors = u
+                            .authors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let bar = 1 + u.landing_bar / u64::from(ctx.bar);
+                        let remaining = crate::ui::next::preview::countdown(
+                            u.landing_bar.saturating_sub(tick as u64),
+                            ctx.bar,
+                            project.tempo.num,
+                        );
+                        let label = format!("{authors} · bar {bar} · in {remaining}");
+                        if ctx.agent_preview {
+                            kit::agent_badge(ui, &ctx.id("upcoming"), &label);
+                        } else {
+                            probe::identify(&ui.label(label), &ctx.id("upcoming"));
+                        }
+                    }
                     let (page, range) = if editors.mode == Mode::Steps {
                         ("steps.page", "steps.range")
                     } else {
@@ -281,26 +302,6 @@ pub(super) fn show(
                         "Time zoom",
                     )
                     .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
-                    if let Some(u) = upcoming {
-                        let authors = u
-                            .authors
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let bar = 1 + u.landing_bar / u64::from(ctx.bar);
-                        let remaining = crate::ui::next::preview::countdown(
-                            u.landing_bar.saturating_sub(tick as u64),
-                            ctx.bar,
-                            project.tempo.num,
-                        );
-                        let label = format!("{authors} · bar {bar} · in {remaining}");
-                        if ctx.agent_preview {
-                            kit::agent_badge(ui, &ctx.id("upcoming"), &label);
-                        } else {
-                            probe::identify(&ui.label(label), &ctx.id("upcoming"));
-                        }
-                    }
                 });
                 match editors.mode {
                     Mode::Roll => {
