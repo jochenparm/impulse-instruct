@@ -12,6 +12,9 @@ const TRACK: u64 = 0;
 const SCENE_B: u64 = 3;
 const SCENE_C: u64 = 4;
 const PLAYER: &str = "Drummer";
+/// Each section's scene and the pitch of the one note the scripted player
+/// writes for it.
+const PARTS: [(u64, u64); 2] = [(SCENE_B, 36), (SCENE_C, 38)];
 
 fn script() -> Value {
     let plan = |scene: u64, task: &str| {
@@ -19,18 +22,47 @@ fn script() -> Value {
             "scene": scene, "briefs": [{ "player": PLAYER, "task": task }],
         }]] })
     };
-    let part = |name: &str, pitch: u8| {
+    let part = |name: &str, pitch: u64| {
         let note = json!({ "start": 0, "len": 480, "pitch": pitch });
         json!({ "calls": [["write_part", {
             "track": TRACK, "name": name, "bars": 1, "notes": [note],
         }]] })
     };
+    let [(b, b_pitch), (c, c_pitch)] = PARTS;
     json!({
-        "producer": [plan(SCENE_B, "Half time."), { "text": "Next: B." },
-                     plan(SCENE_C, "Fills."), { "text": "Next: C." }],
-        "player": [part("B part", 36), { "text": "Done." },
-                   part("C part", 38), { "text": "Done." }],
+        "producer": [plan(b, "Half time."), { "text": "Next: B." },
+                     plan(c, "Fills."), { "text": "Next: C." }],
+        "player": [part("B part", b_pitch), { "text": "Done." },
+                   part("C part", c_pitch), { "text": "Done." }],
     })
+}
+
+/// The section of `scene` plays what the scripted player wrote for it: the
+/// clip in the scene's cell for its track holds exactly the one note at
+/// `pitch`, and that clip is the one playing on the track.
+fn plays_part(app: &App, (scene, pitch): (u64, u64)) {
+    let now = view(app);
+    let project = &now["project"];
+    let cells = (project["scenes"].as_array().into_iter().flatten())
+        .find(|s| s["id"] == scene)
+        .map(|s| s["clips"].clone())
+        .unwrap_or_else(|| panic!("no scene {scene}: {project:#}"));
+    let cell = &cells[TRACK.to_string()];
+    let clip = (project["tracks"][TRACK as usize]["clips"]
+        .as_array()
+        .into_iter()
+        .flatten())
+    .find(|c| c["id"] == *cell)
+    .unwrap_or_else(|| panic!("scene {scene} has no clip of track {TRACK}: {cells}"));
+    let notes: Vec<(u64, u64, u64)> = (clip["notes"].as_array().into_iter().flatten())
+        .map(|n| {
+            let field = |f: &str| n[f].as_u64().unwrap_or(u64::MAX);
+            (field("start"), field("len"), field("pitch"))
+        })
+        .collect();
+    assert_eq!(notes, [(0, 480, pitch)], "scene {scene}'s part: {clip:#}");
+    let playing = &now["performance"]["active"][TRACK.to_string()]["clip"];
+    assert_eq!(playing, cell, "scene {scene} switched to another clip");
 }
 
 /// The latest tick a clip was launched on, of those playing.
@@ -44,7 +76,8 @@ fn last_launch(app: &App) -> Option<u64> {
 }
 
 /// The scenario on any model; `secs` is how long both sections may take.
-fn jam(app: &App, secs: f64) {
+/// With `parts`, each section must play the part written for it.
+fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
     // Fast, so that a section lasts its shortest, half a minute.
     let made = submit(
         app,
@@ -120,6 +153,9 @@ fn jam(app: &App, secs: f64) {
             "section {section} began at tick {tick}, not on a bar line"
         );
         launched.push(tick);
+        if let Some(parts) = parts {
+            plays_part(app, parts[section - 1]);
+        }
     }
     assert!(launched[0] < launched[1], "{launched:?}");
     app.shot("jam");
@@ -139,14 +175,15 @@ fn ci_06_jam() {
         script: Some(script()),
         ..Opts::default()
     });
-    jam(&app, 90.0);
+    jam(&app, 90.0, Some(PARTS));
 }
 
 #[test]
 #[ignore = "bills a jam of two sections: scripts/acceptance.sh --billed"]
 fn billed_06_jam() {
     let app = App::start(billed(0.23));
-    jam(&app, 300.0);
+    // A real band chooses its own scenes and notes.
+    jam(&app, 300.0, None);
     // A jam names no model in the panel; what it spent shows it was real.
     let line = app.spend_line().unwrap_or_default();
     let spent = crate::report::spent_usd(&line).unwrap_or_default();

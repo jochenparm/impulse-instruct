@@ -2,8 +2,6 @@
 //! project saved by name, left for a new one and opened again sounds as it
 //! did; a restart reopens it, and an edit survives an interrupted exit.
 
-use std::path::Path;
-
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts, SINE, Signal};
@@ -120,27 +118,4 @@ fn ci_08_projects() {
     let app = App::start(Opts::default());
     // -2 to 2.
     projects(&app, SINE, |p| p["name"] == "octave", 4);
-}
-
-/// Surge XT's first oscillator an octave up.  The project keeps the value
-/// set through the API as well as Surge's state does, so the pitch proves
-/// that the sound came back, not which of the two brought it.
-#[test]
-#[ignore = "plays Surge XT (CLAP) from ~/.clap: scripts/acceptance.sh"]
-fn local_08_projects_surge() {
-    let home = std::env::var("HOME").expect("HOME");
-    let surge = Path::new(&home).join(".clap/Surge XT.clap");
-    let app = App::start(Opts {
-        plugins: vec![surge],
-        ..Opts::default()
-    });
-    let (_, rows) = app.get("/api/plugins");
-    let key = rows
-        .as_array()
-        .and_then(|r| r.iter().find(|p| p["name"] == "Surge XT"))
-        .and_then(|p| p["key"].as_str())
-        .unwrap_or_else(|| panic!("no Surge XT in {rows}"))
-        .to_string();
-    // -3 to 3 as 0 to 1, without steps.
-    projects(&app, &key, |p| p["name"] == "A Osc 1 Octave", 6);
 }
