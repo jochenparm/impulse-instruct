@@ -189,16 +189,28 @@ struct LearnBody {
 /// Bind the next controller to arrive to a parameter (`{"track", "target":
 /// {"insert", "id"}}`), or stop waiting for one (`{}`).
 async fn post_learn(State(handle): State<Handle>, Json(body): Json<LearnBody>) -> Response {
+    let view = handle.view();
     let target = match (body.track, body.target) {
-        (Some(track), Some(target)) => Some((track, target)),
+        (Some(track), Some(param)) => {
+            let Some(target) =
+                crate::midi::router::LearnTarget::capture(&view.session.project, track, param)
+            else {
+                return refused(
+                    StatusCode::BAD_REQUEST,
+                    "there is no plugin in the selected slot",
+                );
+            };
+            Some(target)
+        }
         (None, None) => None,
         _ => {
             let why = "name both a track and a target, or neither to stop learning";
             return refused(StatusCode::BAD_REQUEST, why);
         }
     };
-    match handle.learn_controller(target) {
-        Ok(()) => Json(json!({ "learning": target.is_some() })).into_response(),
+    let learning = target.is_some();
+    match handle.in_epoch(view.epoch()).learn_controller(target) {
+        Ok(()) => Json(json!({ "learning": learning })).into_response(),
         Err(why) => refused(StatusCode::SERVICE_UNAVAILABLE, why),
     }
 }

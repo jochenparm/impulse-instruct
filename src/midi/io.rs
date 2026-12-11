@@ -17,7 +17,7 @@ use super::clock_sync::{Follower, Motion, Sender as ClockSender};
 use super::device_monitor::PortProfile;
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
-use super::router::{End, Key, PortInfo, RouterStatus, Table, VirtualPort};
+use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
@@ -208,7 +208,7 @@ pub enum MidiRequest {
     /// parameter of the track's instrument or insert; `None` stops waiting.
     Learn {
         epoch: u64,
-        target: Option<(TrackId, ParamTarget)>,
+        target: Option<LearnTarget>,
     },
 }
 
@@ -240,7 +240,7 @@ struct Routing {
     /// The project's bindings, resolved, and the parameter waiting for one.
     riding: Vec<Riding>,
     bindings: Vec<Binding>,
-    learning: Option<(u64, TrackId, ParamTarget)>,
+    learning: Option<(u64, LearnTarget)>,
     /// What is being recorded, and where the song was last heard.
     epoch: u64,
     take: Option<Take>,
@@ -347,9 +347,15 @@ impl Routing {
             self.take = None;
             self.takes = 0;
             self.take_end = 0.0;
-            self.learning = self.learning.filter(|(epoch, _, _)| *epoch == self.epoch);
         }
         let project = &view.session.project;
+        let expired = self
+            .learning
+            .as_ref()
+            .is_some_and(|(epoch, target)| *epoch != view.epoch() || !target.matches(project));
+        if expired {
+            self.learning = None;
+        }
         let whole = project;
         let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
         let (project, tracks) = (&project.routes[..], tracks);
@@ -361,6 +367,7 @@ impl Routing {
         let rebind = self.bindings != whole.bindings;
         if !ports_changed
             && !project_changed
+            && !expired
             && !rebind
             && same_studio
             && self.project == project
@@ -462,7 +469,7 @@ impl Routing {
         self.tracks = tracks;
         shared.publish_routing(RouterStatus {
             client: Some(client.client()),
-            learning: self.learning,
+            learning: self.learning.clone(),
             ports: self.ports.clone(),
             virtual_ports: self
                 .virtuals
@@ -655,12 +662,17 @@ impl Routing {
             }
             MidiRequest::Panic => self.panic(client, sounding),
             MidiRequest::Learn { epoch, target } => {
-                if handle.view().epoch() == epoch {
-                    self.learning = target.map(|(track, param)| (epoch, track, param));
+                let view = handle.view();
+                if view.epoch() == epoch
+                    && target
+                        .as_ref()
+                        .is_none_or(|t| t.matches(&view.session.project))
+                {
+                    self.learning = target.map(|target| (epoch, target));
                     self.subscribe(client);
                     let shared = handle.shared();
                     let mut status = (*shared.routing()).clone();
-                    status.learning = self.learning;
+                    status.learning.clone_from(&self.learning);
                     shared.publish_routing(status);
                 }
             }
@@ -740,26 +752,14 @@ impl Routing {
     /// What arrived rides the parameters bound to it; while learning, the
     /// first controller binds.
     fn ride(&mut self, origin: &End, msg: Msg) {
-        if let Some((epoch, track, target)) = self.learning
+        if self.learning.is_some()
             && let Some(when) = learned(&msg)
             && let Some(from) = self.endpoint(origin)
+            && let Some((epoch, target)) = self.learning.take()
         {
-            self.learning = None;
             // The next update subscribes to what the binding needs only.
             self.rescan = true;
-            let bind = Command::Bind {
-                from,
-                when,
-                track,
-                target,
-            };
-            let tx = Transaction {
-                author: Author::User,
-                label: "Learn".into(),
-                at: At::Now,
-                cmds: vec![bind],
-            };
-            drop(self.handle.submit_in(epoch, tx));
+            self.handle.bind_learned(epoch, target, from, when);
             return;
         }
         let Some(amount) = msg.amount() else {

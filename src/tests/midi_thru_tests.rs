@@ -552,7 +552,14 @@ fn midi_thru_learns_a_controller_and_rides_its_parameter() {
         shared
             .midi(MidiRequest::Learn {
                 epoch,
-                target: Some((TrackId(0), target)),
+                target: Some(
+                    crate::midi::router::LearnTarget::capture(
+                        &handle.view().session.project,
+                        TrackId(0),
+                        target,
+                    )
+                    .unwrap(),
+                ),
             })
             .unwrap();
     };

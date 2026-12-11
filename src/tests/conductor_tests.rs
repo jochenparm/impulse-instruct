@@ -880,30 +880,117 @@ fn opening_waits_until_the_last_take_is_written() {
 }
 
 #[test]
-fn studio_learn_keeps_the_epoch_of_the_view_that_sent_it() {
+fn studio_learn_uses_the_displayed_epoch_and_plugin_slot_when_the_first_cc_arrives() {
     use crate::{
-        midi::{io::MidiRequest, router::RouterStatus},
-        model::ParamTarget,
+        midi::{
+            io::MidiRequest,
+            router::{LearnTarget, RouterStatus},
+        },
+        model::{
+            InsertId, ParamTarget, StripRef,
+            routing::{Endpoint, Match},
+        },
     };
     let (handle, _ports) = started();
+    let track = TrackId(0);
+    let insert = InsertId(2);
+    let instrument = ParamTarget {
+        insert: None,
+        id: 7,
+    };
+    let effect = ParamTarget {
+        insert: Some(insert),
+        id: 7,
+    };
+    let change = |cmds| {
+        handle
+            .submit(tx(Author::User, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    change(vec![
+        Command::SetInstrument {
+            track,
+            plugin: Some("clap:original".into()),
+        },
+        Command::AddInsert {
+            strip: StripRef::Track { track },
+            plugin: "clap:effect".into(),
+            at: None,
+        },
+    ]);
+    let displayed = handle.view();
+    let capture = |param| LearnTarget::capture(&displayed.session.project, track, param).unwrap();
     let inbox = handle.shared().take_midi_inbox().unwrap();
     handle.shared().publish_routing(RouterStatus {
         client: Some(1),
         ..RouterStatus::default()
     });
-    let target = Some((
-        TrackId(0),
-        ParamTarget {
-            insert: None,
-            id: 2,
-        },
-    ));
-    let previous = handle.in_epoch(42);
-    previous.learn_controller(target).unwrap();
-    previous.learn_controller(None).unwrap();
-    for expected in [target, None] {
-        assert!(
-            matches!(inbox.try_recv(), Ok(MidiRequest::Learn { epoch: 42, target }) if target == expected)
-        );
-    }
+    let old = handle.in_epoch(42);
+    old.learn_controller(Some(capture(effect))).unwrap();
+    old.learn_controller(None).unwrap();
+    assert_eq!(
+        inbox.try_recv().unwrap(),
+        MidiRequest::Learn {
+            epoch: 42,
+            target: Some(capture(effect))
+        }
+    );
+    assert_eq!(
+        inbox.try_recv().unwrap(),
+        MidiRequest::Learn {
+            epoch: 42,
+            target: None
+        }
+    );
+
+    let arm = |param| {
+        let target = capture(param);
+        handle.learn_controller(Some(target.clone())).unwrap();
+        let MidiRequest::Learn {
+            epoch,
+            target: Some(armed),
+        } = inbox.try_recv().unwrap()
+        else {
+            panic!("expected MIDI learn")
+        };
+        assert_eq!(target, armed);
+        (epoch, armed)
+    };
+    let first_cc = |(epoch, armed)| {
+        let from = Endpoint::Port {
+            name: "Controller".into(),
+        };
+        handle.bind_learned(epoch, armed, from, Match::default());
+        // A FIFO barrier for the conductor's consumption of the controller message.
+        assert_eq!(handle.redo().recv_timeout(WAIT).unwrap(), None);
+    };
+    let original = arm(instrument);
+    let insert_target = arm(effect);
+    change(vec![Command::SetInstrument {
+        track,
+        plugin: Some("clap:replacement".into()),
+    }]);
+    first_cc(original);
+    assert!(
+        handle.view().session.project.bindings.is_empty(),
+        "a replacement must not receive the old parameter assignment"
+    );
+    first_cc(insert_target);
+    let bound = handle.view();
+    assert_eq!(bound.session.project.bindings.len(), 1);
+    assert_eq!(
+        bound.session.project.bindings[0].target, effect,
+        "the instrument replacement leaves the selected insert intact"
+    );
+    let removed = arm(effect);
+    change(vec![Command::RemoveInsert { insert }]);
+    let remaining = handle.view().session.project.bindings.len();
+    first_cc(removed);
+    assert_eq!(
+        handle.view().session.project.bindings.len(),
+        remaining,
+        "the removed insert must not bind the instrument with the same parameter id"
+    );
 }

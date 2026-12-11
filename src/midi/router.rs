@@ -10,7 +10,7 @@ use serde::Serialize;
 use super::rules::{self, Held};
 use super::seq::Addr;
 use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
-use crate::model::{ParamTarget, TrackId};
+use crate::model::{ParamTarget, Project, TrackId};
 
 /// The sequencer client name of `rtpmidid`: its ports are network sessions.
 pub const RTPMIDID: &str = "rtpmidid";
@@ -126,6 +126,41 @@ pub struct VirtualPort {
     pub port: i32,
 }
 
+/// The exact plugin slot and parameter displayed when controller learning was armed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnTarget {
+    pub track: TrackId,
+    pub param: ParamTarget,
+    plugin: String,
+}
+
+impl LearnTarget {
+    fn slot_plugin(project: &Project, track: TrackId, param: ParamTarget) -> Option<&str> {
+        let t = project.track(track)?;
+        match param.insert {
+            Some(id) => t
+                .inserts
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.plugin.as_str()),
+            None => t.instrument.as_ref().map(|i| i.plugin.as_str()),
+        }
+    }
+
+    pub fn capture(project: &Project, track: TrackId, param: ParamTarget) -> Option<Self> {
+        let plugin = Self::slot_plugin(project, track, param)?.to_owned();
+        Some(Self {
+            track,
+            param,
+            plugin,
+        })
+    }
+
+    pub(crate) fn matches(&self, project: &Project) -> bool {
+        Self::slot_plugin(project, self.track, self.param) == Some(self.plugin.as_str())
+    }
+}
+
 /// What the MIDI thread publishes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct RouterStatus {
@@ -133,7 +168,7 @@ pub struct RouterStatus {
     pub client: Option<i32>,
     /// Pending controller assignment, scoped to the displayed project epoch.
     #[serde(skip)]
-    pub learning: Option<(u64, TrackId, ParamTarget)>,
+    pub learning: Option<(u64, LearnTarget)>,
     /// Other programs' ports.
     pub ports: Vec<PortInfo>,
     /// Kapellmeister's own ports that routes name.

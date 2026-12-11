@@ -1,6 +1,7 @@
 //! Pair incoming controllers with writable parameters on this project's plugins.
 use crate::{
     conductor::{Handle, View},
+    midi::router::LearnTarget,
     model::{ParamTarget, TrackId},
     ui::{modulators::parameter_banks, next::kit, probe},
 };
@@ -19,15 +20,15 @@ impl Learn {
         let project = &view.session.project;
         let shared = handle.shared();
         let routing = shared.routing();
-        if let Some((epoch, track, target)) = routing.learning
-            && epoch == view.epoch()
+        if let Some((epoch, target)) = &routing.learning
+            && *epoch == view.epoch()
         {
             let name = project
-                .track(track)
-                .map_or_else(|| track.to_string(), |t| t.name.clone());
+                .track(target.track)
+                .map_or_else(|| target.track.to_string(), |t| t.name.clone());
             ui.label(format!(
                 "Move a controller to bind {name} · parameter {}",
-                target.id
+                target.param.id
             ));
             if kit::button(ui, "studio.learn.cancel", "Cancel learning").clicked() {
                 self.error = handle.learn_controller(None).err().unwrap_or_default();
@@ -75,7 +76,15 @@ impl Learn {
                     .show_ui(ui, |ui| {
                         for (target, slot, param) in parameters() {
                             let name = format!("{slot} · {}", param.name);
-                            ui.selectable_value(&mut self.target, Some(target), name);
+                            let row = ui.selectable_value(&mut self.target, Some(target), name);
+                            let slot_id = match target.insert {
+                                Some(insert) => format!("insert.{}", insert.0),
+                                None => "instrument".to_owned(),
+                            };
+                            probe::identify(
+                                &row,
+                                &format!("studio.learn.parameter.{slot_id}.{}", target.id),
+                            );
                         }
                     });
                 probe::identify(&pick.response, "studio.learn.parameter");
@@ -84,9 +93,13 @@ impl Learn {
                         kit::button(ui, "studio.learn.start", "Learn controller")
                     })
                     .inner;
-                if learn.clicked() {
+                if learn.clicked()
+                    && let Some(target) = self
+                        .target
+                        .and_then(|t| LearnTarget::capture(project, track.id, t))
+                {
                     self.error = handle
-                        .learn_controller(self.target.map(|t| (track.id, t)))
+                        .learn_controller(Some(target))
                         .err()
                         .unwrap_or_default();
                 }
