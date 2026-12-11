@@ -71,6 +71,8 @@ const PLUGIN_START: Duration = Duration::from_secs(15);
 const SCAN: Duration = Duration::from_secs(1);
 /// What a stopped request says.
 const CANCELLED: &str = "Cancelled; nothing was changed.";
+/// What a spoken request says once another project is open.
+const BEFORE: &str = "What you said was for the project before; say it again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -1079,9 +1081,7 @@ impl Leader {
         self.prompts
             .retain(|queued| !queued.prompt.ends_with(voice::SPOKEN));
         if self.prompts.len() < before {
-            self.say(vec![note(
-                "What you said was for the project before; say it again.",
-            )]);
+            self.say(vec![note(BEFORE)]);
         }
         if self.jam.take().is_some() {
             self.say(vec![note("The jam stopped: another project is open.")]);
@@ -1832,10 +1832,11 @@ impl Leader {
             Finished::Note(lines) => self.say(lines),
             Finished::Heard(epoch, words, heard) => {
                 self.update(|s| s.hearing = false);
+                // Another project may be open though this thread has not
+                // followed it yet: the conductor's is the one that counts.
+                let open = self.conductor.view().epoch();
                 let outcome = match words {
-                    Ok(_) if epoch != self.epoch => {
-                        Err("What you said was for the project before; say it again.".into())
-                    }
+                    Ok(_) if epoch != self.epoch || epoch != open => Err(BEFORE.into()),
                     Ok(words) if words.is_empty() => Err("Heard no words.".into()),
                     Ok(words) => {
                         self.prompts.push_back(Queued {
