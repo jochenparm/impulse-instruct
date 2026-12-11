@@ -11,12 +11,17 @@ use crate::conductor::{Handle, View};
 #[derive(Default)]
 pub(super) struct Files {
     path: String,
+    reveal: bool,
     replace: bool,
     result: Option<Receiver<Result<String, String>>>,
     message: String,
 }
 
 impl Files {
+    pub fn reveal(&mut self) {
+        self.reveal = true;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, handle: &Handle, view: &Arc<View>) {
         if let Some(rx) = &self.result {
             match rx.try_recv() {
@@ -31,7 +36,8 @@ impl Files {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let panel = ui.collapsing("MIDI file", |ui| {
+        let header = egui::CollapsingHeader::new("MIDI file").open(self.reveal.then_some(true));
+        let panel = header.show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let path = ui
                     .add(
@@ -61,6 +67,13 @@ impl Files {
             }
         });
         identify(&panel.header_response, "midi-file");
+        if self.reveal && panel.fully_open() {
+            panel.header_response.scroll_to_me_animation(
+                Some(egui::Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+            self.reveal = false;
+        }
     }
 
     fn start(&mut self, handle: Handle, view: Arc<View>, import: bool) {

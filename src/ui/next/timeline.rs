@@ -400,6 +400,10 @@ fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
 }
 
 impl Timeline {
+    pub(super) fn open_midi_files(&mut self) {
+        self.files.reveal();
+    }
+
     fn overview(&mut self, ui: &mut Ui, axis: Axis, project: &Project) {
         let (r, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), ROW_HEIGHT),
