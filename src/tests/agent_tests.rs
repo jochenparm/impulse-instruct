@@ -245,6 +245,50 @@ fn a_failed_turn_says_why_and_applies_nothing() {
 }
 
 #[test]
+fn a_stop_while_the_last_reply_is_on_its_way_lands_nothing() {
+    use crate::llm::mock::{Script, ScriptBackend};
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+
+    let handle = conductor();
+    // The tempo is staged in the first round; the final words take a while.
+    let script = Script::parse(
+        r#"{"producer":[{"calls":[["set_tempo",{"bpm":97}]]},{"text":"97 it is.","delay_ms":700}]}"#,
+    )
+    .unwrap();
+    let replies = Arc::new(Mutex::new(script.producer.into_iter().collect()));
+    let mut backend = ScriptBackend(replies.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let cancel = cancel.clone();
+        // Stop once the second reply has been taken, while it is still coming.
+        std::thread::spawn(move || {
+            while !replies.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cancel.store(true, Ordering::Release);
+        })
+    };
+    let outcome = prompt_turn(
+        &mut backend,
+        &handle,
+        &[],
+        &Outside::new(None, "/nonexistent".into()),
+        &mut Memory::default(),
+        "a little faster, please",
+        &cancel,
+    );
+    stop.join().unwrap();
+    assert!(!outcome.applied);
+    assert_eq!(
+        outcome.lines.last().map(|l| l.text.as_str()),
+        Some("Cancelled; nothing was changed.")
+    );
+    let view = handle.view();
+    assert_eq!(view.session.project.tempo.bpm, 120.0);
+    assert_eq!(view.undo, None, "no undo step");
+}
+
+#[test]
 fn the_next_turn_is_told_what_the_user_changed_and_what_was_said() {
     let handle = conductor();
     let mut memory = Memory::default();

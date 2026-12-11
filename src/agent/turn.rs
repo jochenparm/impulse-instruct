@@ -4,7 +4,8 @@
 //! commands that copy accepted.  Whoever ran the turn sends them to the
 //! conductor as one transaction, so a turn is one undo step and lands
 //! together.  A turn that was cut off, declined, cancelled or lost its
-//! backend hands back no commands: half a change is worse than none.
+//! backend hands back no commands: half a change is worse than none.  A
+//! cancel counts before every round and again once each round returns.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -121,7 +122,7 @@ pub fn run_turn(
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
     let end = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             break TurnEnd::Cancelled;
         }
         if left().is_some_and(|t| t < MARGIN + LEAD) {
@@ -137,7 +138,12 @@ pub fn run_turn(
             items: &items,
             max_output_tokens: limits.max_output_tokens,
         };
-        let reply = match backend.round(&request) {
+        let reply = backend.round(&request);
+        // A stop while the model answered wins over whatever it answered.
+        if cancel.load(Ordering::Acquire) {
+            break TurnEnd::Cancelled;
+        }
+        let reply = match reply {
             Ok(reply) => reply,
             Err(err) => break TurnEnd::Failed(err),
         };

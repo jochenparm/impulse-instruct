@@ -179,6 +179,47 @@ fn ci_next_ask_cancel() {
 
 #[test]
 #[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_ask_stop_while_the_last_reply_comes() {
+    let app = App::start(Opts {
+        ui: "next",
+        // The change is staged in the first round; the last words are slow.
+        script: Some(json!({ "producer": [
+            { "calls": [["set_tempo", { "bpm": 97 }]] },
+            { "text": "97 it is.", "delay_ms": 7123 },
+        ] })),
+        ..Opts::default()
+    });
+    let before = project(&app)["undo"].clone();
+    focus_line(&app);
+    app.type_text("a little faster, please\n");
+    // The stand-in logs as it starts to wait for the second reply.
+    app.until("the last reply to be on its way", 10.0, |app| {
+        let log = std::fs::read_to_string(app.dir.join("app.log")).ok()?;
+        log.contains("script: the next reply comes in 7123 ms")
+            .then_some(())
+    });
+    let cancel = app.until("the stop control while the request runs", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("ask.status")?.name()? == "The Producer is working").then_some(())?;
+        tree.by_id("ask.cancel").cloned()
+    });
+    assert_eq!(tempo(&app), Some(120.0), "the change is only staged");
+    app.click(&cancel);
+    let outcome = app.until("the stopped request to end", 15.0, |app| {
+        let tree = app.tree();
+        if tree.by_id("ask.cancel").is_some() {
+            return None;
+        }
+        tree.by_id("ask.status")?.name().map(str::to_owned)
+    });
+    assert_eq!(outcome, "Cancelled; nothing was changed.");
+    assert_eq!(tempo(&app), Some(120.0));
+    assert_eq!(project(&app)["undo"], before, "a step landed");
+    app.shot("stopped");
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
 fn ci_next_history_steps() {
     let app = App::start(Opts {
         ui: "next",

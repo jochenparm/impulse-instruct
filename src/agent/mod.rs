@@ -69,6 +69,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 const PLUGIN_START: Duration = Duration::from_secs(15);
 /// How often the band leader looks for plugins it does not know.
 const SCAN: Duration = Duration::from_secs(1);
+/// What a stopped request says.
+const CANCELLED: &str = "Cancelled; nothing was changed.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -592,12 +594,22 @@ pub fn take_turn(
         )),
         TurnEnd::CutOff => lines.push(note("The answer was cut off; nothing was changed.")),
         TurnEnd::Declined => lines.push(note("The model declined; nothing was changed.")),
-        TurnEnd::Cancelled => lines.push(note("Cancelled; nothing was changed.")),
+        TurnEnd::Cancelled => lines.push(note(CANCELLED)),
         TurnEnd::Failed(err) => lines.push(note(format!(
             "The turn failed: {err}. Nothing was changed."
         ))),
     }
     let has_device = turn.effects.iter().any(|e| matches!(e, Effect::Device(_)));
+    // A stop after the last round still comes before anything lands.
+    let stopped = || cancel.load(Ordering::Acquire);
+    if ended_well && stopped() {
+        lines.push(note(CANCELLED));
+        return Outcome {
+            lines,
+            epoch,
+            ..Outcome::default()
+        };
+    }
     if conductor.view().epoch() != epoch {
         lines.push(note(format!("Not applied: {}.", conductor::REPLACED)));
         return Outcome {
@@ -655,6 +667,14 @@ pub fn take_turn(
                 *id = new as u32;
             }
         }
+        if stopped() {
+            lines.push(note(CANCELLED));
+            return Outcome {
+                lines,
+                epoch,
+                ..Outcome::default()
+            };
+        }
         let tx = Transaction {
             author: author.clone(),
             label: job.label.clone(),
@@ -692,7 +712,7 @@ pub fn take_turn(
                     conductor.wait_for_audible_bar(bar, COMMIT_WAIT)
                 });
                 if let Err(why) = ready.and_then(|()| {
-                    if cancel.load(Ordering::Acquire) {
+                    if stopped() {
                         Err("turn cancelled".into())
                     } else {
                         Ok(())
