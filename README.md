@@ -38,6 +38,8 @@ Open **MIDI monitor** to filter or capture messages, inspect clock jitter and ha
 
 In **Timeline**, select a clip, set its start and length in ticks, and choose **Place selected clip**. A placement trims or repeats its clip. Click a placement to move, resize or remove it. **Append section** adds a scene on the first free bar. Set a loop with its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 
+A song can change tempo on the way: in **Timeline**, choose a bar and a tempo and **Change tempo there**, or remove a change with its ×. The changes count bars from the start of whatever song plays, the song chain or the timeline, and the transport shows the song's tempo beside the project's while they apply. Each loop pass starts again at the tempo of its first bar. Clips launched outside a song keep the project's tempo, and while MIDI clock or Link peers set the tempo, the song follows them instead. Exported MIDI files carry the changes. Agents and the API set them with `set_tempo_change`.
+
 In **Timeline**, open **Export audio** to write a stereo master WAV. Choose a tick range or the end of the arrangement, set the sample rate and tail, and select any track or bus stems. **Export WAV** runs in the background and shows the destination when it finishes. Each export gets its own folder under `~/.kapellmeister/exports/`.
 
 Open **MIDI file** in the timeline to import or export a `.mid` file. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
@@ -97,7 +99,7 @@ To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/networ
 
 Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
 
-- A drum map per track (agents assume the General MIDI drum layout) and tempo changes inside a song.
+- A drum map per track (agents assume the General MIDI drum layout).
 
 ## Build and run
 

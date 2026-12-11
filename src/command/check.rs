@@ -16,6 +16,17 @@ use crate::model::{Clip, Insert, MAX_INSERTS, Note, Project, StripMix, Tempo, Tr
 pub fn check(project: &Project) -> Result<(), String> {
     ids(project)?;
     tempo(&project.tempo)?;
+    let mut last = 0;
+    for change in &project.tempo_changes {
+        if change.tick <= last || !(20.0..=400.0).contains(&change.bpm) {
+            return Err(format!(
+                "tempo changes come after the start, one a tick, in order, at 20 to 400 BPM: \
+                 not {} BPM at tick {}",
+                change.bpm, change.tick
+            ));
+        }
+        last = change.tick;
+    }
     for track in &project.tracks {
         self::track(project, track).map_err(|why| format!("{}: {why}", track.id))?;
     }

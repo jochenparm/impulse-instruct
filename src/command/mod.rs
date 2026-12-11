@@ -321,6 +321,16 @@ pub enum Command {
     SetTempo {
         bpm: f64,
     },
+    /// From song position `tick` on (960 ticks per quarter note, counted from
+    /// the start of the song chain, or of the timeline while it plays), play
+    /// at `bpm`; null removes the change at that tick. Before the first
+    /// change the project's tempo holds. Clips launched outside a song keep
+    /// the project's tempo.
+    SetTempoChange {
+        #[schemars(range(min = 1))]
+        tick: u32,
+        bpm: Option<f64>,
+    },
     SetMeter {
         num: u8,
         den: u8,
@@ -1012,6 +1022,36 @@ pub fn apply(
                     ..c.clone()
                 })
             })?;
+        }
+        Command::SetTempoChange { tick, bpm } => {
+            if *tick == 0 {
+                return invalid(
+                    "a tempo change starts after the song's start: set_tempo sets the tempo there",
+                );
+            }
+            let at = project.tempo_changes.partition_point(|c| c.tick < *tick);
+            let here = project
+                .tempo_changes
+                .get(at)
+                .filter(|c| c.tick == *tick)
+                .is_some();
+            match bpm {
+                Some(bpm) if !(20.0..=400.0).contains(bpm) => {
+                    return invalid(format!("tempo {bpm} is outside 20..=400 BPM"));
+                }
+                Some(bpm) if here => project.tempo_changes[at].bpm = *bpm,
+                Some(bpm) => project.tempo_changes.insert(
+                    at,
+                    crate::model::TempoChange {
+                        tick: *tick,
+                        bpm: *bpm,
+                    },
+                ),
+                None if here => {
+                    project.tempo_changes.remove(at);
+                }
+                None => return invalid(format!("there is no tempo change at tick {tick}")),
+            }
         }
         Command::SetTempo { bpm } => {
             if !(20.0..=400.0).contains(bpm) {

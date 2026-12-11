@@ -123,6 +123,16 @@ impl SongPlay {
         self.cycle(tick).map(|(_, within)| within)
     }
 
+    /// Where song tick `tick` falls in the song (a fractional position),
+    /// and for a looped song the song tick at which that pass ends.
+    pub fn place(&self, tick: f64) -> Option<(f64, Option<f64>)> {
+        let whole = tick.max(0.0).floor();
+        let (base, within) = self.cycle(whole as u64)?;
+        let position = within as f64 + (tick.max(0.0) - whole);
+        let ends = (self.looped && within < self.length).then(|| (base + self.length) as f64);
+        Some((position, ends))
+    }
+
     pub(super) fn wraps_at(&self, tick: u64) -> bool {
         self.looped
             && tick >= self.start + self.length

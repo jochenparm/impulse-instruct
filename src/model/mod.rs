@@ -262,6 +262,22 @@ pub struct Tempo {
     pub swing: f32,
 }
 
+/// A tempo from a point of the song on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TempoChange {
+    /// Song position in ticks (960 per quarter note): of the song chain, or
+    /// of the timeline while it plays.
+    pub tick: u32,
+    pub bpm: f64,
+}
+
+/// The tempo at song position `tick`: the last of `changes` (in order of
+/// their ticks) at or before it, else `base`.
+pub fn tempo_at(changes: &[TempoChange], base: f64, tick: f64) -> f64 {
+    let count = changes.partition_point(|c| f64::from(c.tick) <= tick);
+    count.checked_sub(1).map_or(base, |i| changes[i].bpm)
+}
+
 impl Default for Tempo {
     fn default() -> Self {
         Tempo {
@@ -330,6 +346,10 @@ pub struct Project {
     pub bindings: Vec<routing::Binding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modulators: Vec<Modulation>,
+    /// Where a playing song (the chain or the timeline) changes tempo, in
+    /// order of their ticks; before the first, `tempo` holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tempo_changes: Vec<TempoChange>,
     /// The id the next track, clip, scene, insert, bus or route gets.
     pub next_id: u32,
     /// Bumped once by every change.

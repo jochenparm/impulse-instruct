@@ -182,6 +182,15 @@ impl Shell {
                     ui.label(format!("{name} {:.1} BPM", view.effective_bpm));
                     ui.separator();
                     ui.label("Project");
+                } else if !view.session.project.tempo_changes.is_empty()
+                    && let Some(anchor) =
+                        self.handle.shared().clock.anchor().filter(|a| a.rate > 0.0)
+                {
+                    // The song's own tempo, where it changes on the way.
+                    let now = anchor.rate * 60.0 / f64::from(crate::model::PPQ);
+                    ui.label(format!("Song {now:.1} BPM"));
+                    ui.separator();
+                    ui.label("Project");
                 }
                 let mut bpm = self.tempo_drag.unwrap_or(tempo.bpm);
                 let edit = ui.add(

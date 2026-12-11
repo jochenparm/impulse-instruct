@@ -347,3 +347,112 @@ fn smpte_and_nonstandard_metrical_sources_keep_original_times_after_a_rename() {
         assert_eq!(musical(&original), musical(&rewritten));
     }
 }
+
+#[test]
+fn the_song_changes_tempo_where_it_says_on_the_sample() {
+    // 120 BPM is one tick a sample at 1920 Hz: half as fast from tick 200,
+    // twice as fast from tick 550.
+    let mut s = edit(
+        placed(),
+        json!({"cmd":"set_tempo_change","tick":550,"bpm":240.0}),
+    );
+    s = edit(s, json!({"cmd":"set_tempo_change","tick":200,"bpm":60.0}));
+    let ticks: Vec<u32> = s.project.tempo_changes.iter().map(|c| c.tick).collect();
+    assert_eq!(ticks, [200, 550]);
+    s = edit(s, json!({"cmd":"play"}));
+    let on = |pitch| EventKind::NoteOn { pitch, vel: 100 };
+    let off = |pitch| EventKind::NoteOff { pitch };
+    for block in [64, 127, 256, 1024] {
+        assert_eq!(
+            rendered(&s, block, 1400),
+            [(100, on(42)), (400, off(42)), (800, on(50)), (950, off(50))],
+            "block {block}"
+        );
+    }
+}
+
+#[test]
+fn a_looped_song_starts_each_pass_at_its_own_tempo() {
+    let mut s = edit(
+        placed(),
+        json!({"cmd":"set_tempo_change","tick":200,"bpm":60.0}),
+    );
+    s = edit(
+        s,
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":600}}),
+    );
+    s = edit(s, json!({"cmd":"play"}));
+    // A pass is 200 samples at 120 BPM and 400 ticks at 60: 1000 samples.
+    let on = |pitch| EventKind::NoteOn { pitch, vel: 100 };
+    for block in [64, 333, 1024] {
+        let starts: Vec<u32> = rendered(&s, block, 2200)
+            .into_iter()
+            .filter(|(_, kind)| *kind == on(42))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(starts, [100, 1100, 2100], "block {block}");
+    }
+}
+
+#[test]
+fn tempo_changes_are_set_replaced_and_removed_by_tick() {
+    let s = edit(
+        placed(),
+        json!({"cmd":"set_tempo_change","tick":960,"bpm":90.0}),
+    );
+    let s = edit(s, json!({"cmd":"set_tempo_change","tick":960,"bpm":100.0}));
+    assert_eq!(s.project.tempo_changes.len(), 1);
+    assert_eq!(s.project.tempo_changes[0].bpm, 100.0);
+    for refused in [
+        json!({"cmd":"set_tempo_change","tick":0,"bpm":90.0}),
+        json!({"cmd":"set_tempo_change","tick":10,"bpm":500.0}),
+        json!({"cmd":"set_tempo_change","tick":20,"bpm":null}),
+    ] {
+        let cmd = serde_json::from_value(refused.clone()).unwrap();
+        assert!(
+            apply(s.clone(), &cmd, &Author::User, 0).is_err(),
+            "{refused}"
+        );
+    }
+    let s = edit(s, json!({"cmd":"set_tempo_change","tick":960,"bpm":null}));
+    assert!(s.project.tempo_changes.is_empty());
+
+    // A project file holds them in order and in range.
+    let mut project = placed().project;
+    project.tempo_changes = vec![
+        crate::model::TempoChange {
+            tick: 960,
+            bpm: 90.0,
+        },
+        crate::model::TempoChange {
+            tick: 480,
+            bpm: 100.0,
+        },
+    ];
+    assert!(crate::command::check::check(&project).is_err());
+}
+
+#[test]
+fn an_exported_timeline_carries_its_tempo_changes() {
+    let s = edit(
+        placed(),
+        json!({"cmd":"set_tempo_change","tick":480,"bpm":60.0}),
+    );
+    let bytes = file::export(&s.project).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let mut tempos = Vec::new();
+    for track in &smf.tracks {
+        let mut at = 0u32;
+        for event in track {
+            at += event.delta.as_int();
+            if let TrackEventKind::Meta(MetaMessage::Tempo(us)) = event.kind {
+                tempos.push((at, us.as_int()));
+            }
+        }
+    }
+    let ppq = match smf.header.timing {
+        midly::Timing::Metrical(ppq) => u32::from(ppq.as_int()),
+        midly::Timing::Timecode(..) => panic!("metrical expected"),
+    };
+    assert_eq!(tempos, [(0, 500_000), (480 * ppq / 960, 1_000_000)]);
+}
