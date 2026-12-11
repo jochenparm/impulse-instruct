@@ -93,7 +93,8 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
     app.type_text(&format!("{NAME}\n"));
     app.until("the project saved by name", 10.0, |a| {
         let now = current(a);
-        (now["name"] == NAME && now["dirty"] == false).then_some(())
+        (now["name"] == NAME && now["dirty"] == false && window_shows(a, "Button", "Lead"))
+            .then_some(())
     });
 
     app.key("ctrl+n");
