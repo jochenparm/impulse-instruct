@@ -117,6 +117,83 @@ fn action(ui: &Ui, rect: Rect, id: &str, label: &str, selected: bool) -> Respons
     named(r, id)
 }
 
+fn readout(ui: &Ui, rect: Rect, id: &str, role: Role, label: &str, value: &str) -> Response {
+    let r = ui.interact(rect, ui.make_persistent_id(id), Sense::hover());
+    r.widget_info(|| WidgetInfo::labeled(role, true, label));
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        node.set_label(label);
+        node.set_value(value);
+    });
+    named(r, id)
+}
+
+/// Leave room for adjacent badges and expose an elided title on hover.
+fn paint_title(ui: &Ui, rect: Rect, top: f32, text: &str, size: f32, color: Color32, r: &Response) {
+    let painter = ui.painter_at(rect);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        FontId::proportional(size),
+        color,
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.max_width = rect.width();
+    let galley = painter.layout_job(job);
+    if galley.elided {
+        r.clone().on_hover_text(text);
+    }
+    let pos = pos2(rect.left(), top - galley.size().y * 0.5);
+    painter.galley(pos, galley, color);
+}
+
+fn badge(ui: &Ui, title: &mut Rect, y: f32, text: String, color: Color32, pill: bool) -> Rect {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::monospace(t::CAPTION), color);
+    let right = pos2(title.right(), y);
+    let badge = Rect::from_center_size(
+        right - egui::Vec2::X * (galley.size().x * 0.5 + t::SPACE_XS),
+        galley.size() + egui::Vec2::X * (t::SPACE_XS * 2.0),
+    );
+    if pill {
+        ui.painter().rect_filled(badge, t::RADIUS_PILL, t::CONTROL);
+    }
+    ui.painter()
+        .galley(badge.center() - galley.size() * 0.5, galley, color);
+    title.max.x = (badge.left() - t::SPACE_XS).max(title.left());
+    badge
+}
+
+fn miniature(ui: &Ui, rect: Rect, id: &str, clip: &Arc<Clip>, cache: &mut Cache, color: Color32) {
+    readout(
+        ui,
+        rect,
+        id,
+        Role::Image,
+        &format!("Notes in {}", clip.name),
+        &format!(
+            "{} {}",
+            clip.notes.len(),
+            if clip.notes.len() == 1 {
+                "note"
+            } else {
+                "notes"
+            }
+        ),
+    );
+    for &(x, end, y) in cache.miniature(clip) {
+        let a = pos2(
+            rect.left() + x * rect.width(),
+            rect.top() + y * rect.height(),
+        );
+        let b = pos2(
+            (rect.left() + end * rect.width()).max(a.x + t::STROKE_WIDTH),
+            a.y,
+        );
+        ui.painter()
+            .line_segment([a, b], Stroke::new(t::STROKE_WIDTH, color));
+    }
+}
+
 fn triangle(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
     let c = rect.center();
     let w = t::SPACE_XS;
@@ -182,7 +259,88 @@ pub(super) fn draw(
         .and_then(|_| cache.previews.get(&(scene.id, track.id)))
         .cloned();
     let change = prepared.as_ref();
-    let display = change.map_or(current, |c| c.as_ref());
+    let display = if future {
+        change.and_then(Option::as_ref)
+    } else {
+        current
+    };
+    // A proposed assignment shares a grid cell with the landed clip, but has
+    // its own read-only area. The landed miniature and controls keep their clip.
+    let mut rect = rect;
+    let replacement = !future && change.is_some();
+    if let Some(pending) = change.filter(|_| replacement)
+        && let Some(at) = &frame.queued_at
+    {
+        let bar = rect.with_min_y(if current.is_some() {
+            rect.bottom() - t::SPACE_XL
+        } else {
+            rect.top() + t::SPACE_LG
+        });
+        rect.max.y = bar.top();
+        let name = pending
+            .as_ref()
+            .map_or("Leave playing", |c| c.name.as_str());
+        let label = format!("{} · {} · {name}", scene.name, track.name);
+        let author = if cache.authors.is_empty() {
+            "Prepared"
+        } else {
+            &cache.authors
+        };
+        let details = format!("{author} · {at}");
+        let node = readout(
+            &ui,
+            bar,
+            &format!("{id}.preview"),
+            Role::Label,
+            &label,
+            &details,
+        );
+        let agent = !cache.authors.is_empty();
+        let ink = color(track);
+        let text = if agent { t::AGENT_TEXT } else { t::TEXT };
+        let outline = if agent { t::AGENT } else { ink };
+        ui.painter().rect_filled(bar, t::RADIUS_SMALL, t::CONTROL);
+        ui.painter().rect_stroke(
+            bar,
+            t::RADIUS_SMALL,
+            Stroke::new(t::HAIRLINE, outline),
+            StrokeKind::Inside,
+        );
+        let mut title = bar.shrink2(egui::Vec2::X * t::SPACE_XS);
+        let line = bar.top() + t::SPACE_SM;
+        if agent {
+            ui.painter().circle_filled(
+                pos2(title.left() + t::SPACE_XS, line),
+                t::STROKE_WIDTH,
+                outline,
+            );
+            title.min.x += t::SPACE_SM;
+        }
+        badge(&ui, &mut title, line, at.remaining.clone(), text, false);
+        paint_title(
+            &ui,
+            title,
+            line,
+            &format!("Next · {name}"),
+            t::CAPTION,
+            text,
+            &node,
+        );
+        if let Some(clip) = pending {
+            let mini = Rect::from_min_max(
+                bar.left_top() + vec2(t::SPACE_SM, t::SPACE_LG),
+                bar.right_bottom() - vec2(t::SPACE_SM, t::SPACE_XS),
+            );
+            miniature(
+                &ui,
+                mini,
+                &format!("{id}.preview.miniature"),
+                clip,
+                cache,
+                ink,
+            );
+        }
+    }
     let active = frame
         .view
         .active_at(track.id, frame.tick)
@@ -193,11 +351,18 @@ pub(super) fn draw(
             .get(&track.id)
             .is_some_and(|a| Some(a.clip) == id_clip && a.launch == u.landing_bar)
     });
-    let next = frame.sections.as_ref().filter(|s| s.next == Some(scene.id));
+    let next = frame
+        .sections
+        .as_ref()
+        .filter(|s| !replacement && s.next == Some(scene.id));
     let owner = track.owner.as_deref();
     let owed = next.filter(|s| owner.is_some_and(|n| s.owed.iter().any(|a| a == n)));
     let bar = frame.bar();
-    let message = if let Some(at) = frame.queued_at.as_ref().filter(|_| change.is_some()) {
+    let message = if let Some(at) = frame
+        .queued_at
+        .as_ref()
+        .filter(|_| future && change.is_some())
+    {
         let label = if cache.authors.is_empty() {
             "Prepared"
         } else {
@@ -227,7 +392,7 @@ pub(super) fn draw(
     let locked = frame.project.is_locked(LockTarget::Track(track.id))
         || id_clip.is_some_and(|c| frame.project.is_locked(LockTarget::Clip(c)));
     let ink = color(track);
-    let agent = (change.is_some() && !cache.authors.is_empty()) || next.is_some();
+    let agent = (future && change.is_some() && !cache.authors.is_empty()) || next.is_some();
     let accent = if agent { t::AGENT } else { ink };
     let fill = if display.is_none() {
         t::GROUND
@@ -274,9 +439,13 @@ pub(super) fn draw(
     };
     r.ctx.accesskit_node_builder(r.id, |node| {
         node.set_label(&label);
-        node.set_value(state);
+        if locked && !message.is_empty() {
+            node.set_value(format!("{state} · Locked"));
+        } else {
+            node.set_value(state);
+        }
     });
-    if selected || r.has_focus() || queued.is_some() || change.is_some() {
+    if selected || r.has_focus() || queued.is_some() || (future && change.is_some()) {
         ui.painter().rect_stroke(
             rect,
             t::RADIUS_MEDIUM,
@@ -293,7 +462,7 @@ pub(super) fn draw(
     } else if owed.is_some() {
         dashed(&ui, rect, accent);
     }
-    let when = if change.is_some() || queued.is_some() {
+    let when = if (future && change.is_some()) || queued.is_some() {
         frame.queued_at.as_ref()
     } else {
         frame
@@ -308,8 +477,6 @@ pub(super) fn draw(
     let top = rect.top() + t::SPACE_MD;
     let badge_text = if let Some(at) = when {
         Some(at.remaining.clone())
-    } else if locked {
-        Some("locked".to_owned())
     } else if let (Some(a), Some(c)) = (active, current) {
         Some(format!(
             "{}/{}",
@@ -319,38 +486,23 @@ pub(super) fn draw(
     } else {
         None
     };
-    if let Some(badge) = badge_text {
+    if let Some(text) = badge_text {
         let color = if agent { t::AGENT_TEXT } else { t::TEXT_MUTED };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(badge, FontId::monospace(t::CAPTION), color);
-        let right = pos2(title.right(), top);
-        let badge = Rect::from_center_size(
-            right - egui::Vec2::X * (galley.size().x * 0.5 + t::SPACE_XS),
-            galley.size() + egui::Vec2::X * (t::SPACE_XS * 2.0),
+        badge(&ui, &mut title, top, text, color, when.is_some());
+    }
+    if locked {
+        let lock = badge(&ui, &mut title, top, "locked".into(), t::TEXT_MUTED, false);
+        readout(
+            &ui,
+            lock,
+            &format!("{id}.locked"),
+            Role::Label,
+            "Locked",
+            "Locked",
         );
-        if when.is_some() {
-            ui.painter().rect_filled(badge, t::RADIUS_PILL, t::CONTROL);
-        }
-        ui.painter()
-            .galley(badge.center() - galley.size() * 0.5, galley, color);
-        title.max.x = (badge.left() - t::SPACE_XS).max(title.left());
     }
     if display.is_some() {
-        let painter = ui.painter_at(title);
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            name.to_owned(),
-            FontId::proportional(t::BODY),
-            t::TEXT,
-        );
-        job.wrap.max_rows = 1;
-        job.wrap.max_width = title.width();
-        let galley = painter.layout_job(job);
-        if galley.elided {
-            r.clone().on_hover_text(name);
-        }
-        let pos = pos2(title.left(), top - galley.size().y * 0.5);
-        painter.galley(pos, galley, t::TEXT);
+        paint_title(&ui, title, top, name, t::BODY, t::TEXT, &r);
     } else if owed.is_some() {
         ui.painter().text(
             rect.center(),
@@ -364,22 +516,16 @@ pub(super) fn draw(
             .circle_filled(rect.center(), t::STROKE_WIDTH, t::LINE_STRONG);
     }
     if let Some(clip) = display {
+        let (top, bottom) = if replacement {
+            (t::SPACE_LG + t::SPACE_XS, t::SPACE_XS)
+        } else {
+            (t::SPACE_XL, t::SPACE_SM)
+        };
         let mini = Rect::from_min_max(
-            rect.left_top() + vec2(t::SPACE_SM, t::SPACE_XL),
-            rect.right_bottom() - egui::Vec2::splat(t::SPACE_SM),
+            rect.left_top() + vec2(t::SPACE_SM, top),
+            rect.right_bottom() - vec2(t::SPACE_SM, bottom),
         );
-        for &(x, end, y) in cache.miniature(clip) {
-            let a = pos2(
-                mini.left() + x * mini.width(),
-                mini.top() + y * mini.height(),
-            );
-            let b = pos2(
-                (mini.left() + end * mini.width()).max(a.x + t::STROKE_WIDTH),
-                a.y,
-            );
-            ui.painter()
-                .line_segment([a, b], Stroke::new(t::STROKE_WIDTH, ink));
-        }
+        miniature(&ui, mini, &format!("{id}.miniature"), clip, cache, ink);
     }
     if let (Some(a), Some(c)) = (active, current) {
         let progress = ((frame.tick - a.launch) % u64::from(c.len)) as f32 / c.len as f32;
