@@ -90,8 +90,8 @@ jobs:
             libxkbcommon-x11-0
           skip=()
           if [[ ! -e /dev/snd/seq ]]; then
-            echo "Skipping ci_10 (MIDI): this runner has no ALSA sequencer."
-            skip=(--skip ci_10)
+            echo "Skipping ci_10 and ci_14 (MIDI): this runner has no ALSA sequencer."
+            skip=(--skip ci_10 --skip ci_14)
           fi
           ./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_ "${skip[@]}"
 

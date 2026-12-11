@@ -17,6 +17,7 @@ mod sound;
 mod tree;
 mod x11;
 
+mod clock;
 mod midi;
 mod step00;
 mod step01;

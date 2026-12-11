@@ -45,8 +45,8 @@ fi
 
 skip=()
 if [[ ! -e /dev/snd/seq ]]; then
-  echo "Skipping ci_10 (MIDI): this machine has no ALSA sequencer. The full local run requires one."
-  skip=(--skip ci_10)
+  echo "Skipping ci_10 and ci_14 (MIDI): this machine has no ALSA sequencer. The full local run requires one."
+  skip=(--skip ci_10 --skip ci_14)
 fi
 
 status=0
