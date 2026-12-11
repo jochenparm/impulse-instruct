@@ -22,5 +22,7 @@ mod clock;
 mod midi;
 mod step00;
 mod step01;
+mod step02;
+mod step12;
 
 mod window;

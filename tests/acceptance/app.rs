@@ -100,6 +100,13 @@ impl Drop for Held<'_> {
     }
 }
 
+/// A plugin's own window: where it is on the screen and how large.
+pub struct PluginWindow {
+    pub id: u32,
+    pub origin: (i32, i32),
+    pub size: (u16, u16),
+}
+
 fn private_dir(path: &Path) {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -689,6 +696,75 @@ impl App {
         self.wait_frames(self.frame());
         let path = self.dir.join(format!("{name}.png"));
         self.display.screenshot(self.window(), &path);
+        path
+    }
+
+    /// A plugin's own window, titled `<strip>: <plugin>`, once it is shown.
+    pub fn plugin_window(&self, title: &str) -> PluginWindow {
+        let id = self.until(&format!("the window {title:?}"), 30.0, |a| {
+            a.display.window_titled(title)
+        });
+        PluginWindow {
+            id,
+            origin: self.display.origin(id),
+            size: self.display.size(id),
+        }
+    }
+
+    /// Waits until the plugin has painted the `width` by `height` pixels at
+    /// `x`, `y` of its window: they show more than one colour.
+    pub fn until_painted(
+        &self,
+        win: &PluginWindow,
+        (x, y): (i32, i32),
+        (width, height): (u16, u16),
+    ) {
+        let (left, top) = win.origin;
+        self.until("the plugin's window to be painted", 30.0, |a| {
+            (a.display.colours(left + x, top + y, width, height) > 1).then_some(())
+        });
+    }
+
+    /// The colour at `x`, `y` of a plugin's window.
+    pub fn pixel_of(&self, win: &PluginWindow, (x, y): (i32, i32)) -> [u8; 3] {
+        self.display.pixel(win.origin.0 + x, win.origin.1 + y)
+    }
+
+    /// Brings a plugin's window to the front; a key for the app, such as
+    /// Ctrl+Z, puts the app's window over it.
+    pub fn raise(&self, win: &PluginWindow) {
+        self.until("the plugin's window in front", 10.0, |a| {
+            a.display.activate(win.id).then_some(())
+        });
+    }
+
+    /// Drags in a plugin's window from `from` by `by`, in its pixels, in
+    /// steps the display has taken in before the next. The plugin draws no
+    /// frames into the tree: wait for the drag's effect afterwards.
+    pub fn drag_in(&self, win: &PluginWindow, from: (i32, i32), by: (i32, i32)) {
+        const STEPS: i32 = 5;
+        self.raise(win);
+        let (x, y) = (win.origin.0 + from.0, win.origin.1 + from.1);
+        self.display.motion(x, y);
+        self.display.sync();
+        self.display.button(1, true);
+        self.display.sync();
+        for step in 1..=STEPS {
+            self.display
+                .motion(x + by.0 * step / STEPS, y + by.1 * step / STEPS);
+            self.display.sync();
+        }
+        self.display.button(1, false);
+        self.display.sync();
+    }
+
+    /// A plugin's window, in front and painted, as `<name>.png` in the
+    /// scenario's folder.
+    pub fn shot_of(&self, win: &PluginWindow, name: &str) -> PathBuf {
+        self.raise(win);
+        self.until_painted(win, (0, 0), win.size);
+        let path = self.dir.join(format!("{name}.png"));
+        self.display.screenshot(win.id, &path);
         path
     }
 
