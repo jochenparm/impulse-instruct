@@ -27,24 +27,22 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    fn cc_value(project: &Project, track: TrackId, target: ModTarget) -> Modulator {
-        project
+    pub(super) fn cc(track: &Track, project: &Project, controller: u8) -> Self {
+        let target = ModTarget::Cc { controller };
+        let saved = project
             .modulators
             .iter()
-            .find(|m| m.track == track && m.target == target)
-            .map(|m| m.modulator.clone())
-            .unwrap_or_else(|| Modulator {
-                min: 0.0,
-                max: 127.0,
-                ..Default::default()
-            })
-    }
-    pub(super) fn cc(track: &Track, project: &Project) -> Self {
-        let target = ModTarget::Cc { controller: 1 };
-        let m = Self::cc_value(project, track.id, target);
+            .find(|m| m.track == track.id && m.target == target)
+            .map(|m| m.modulator.clone());
+        let value = saved.clone().unwrap_or_else(|| Modulator {
+            min: 0.0,
+            max: 127.0,
+            ..Default::default()
+        });
         Self {
             cc_picker: true,
-            ..Self::saved(track, target, "MIDI CC".into(), m)
+            seen: Some(saved),
+            ..Self::saved(track, target, "MIDI CC".into(), value)
         }
     }
     pub(super) fn saved(track: &Track, target: ModTarget, name: String, value: Modulator) -> Self {
@@ -94,13 +92,6 @@ impl Edit {
             *seen = saved.cloned();
         }
         true
-    }
-
-    /// Start again from what is saved for a newly chosen target.
-    fn retarget(&mut self, value: Modulator) {
-        self.taken = value.clone();
-        self.value = value;
-        self.seen = None;
     }
 }
 
@@ -158,11 +149,7 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
                     );
                     identify(&control, "modulator.target.cc", "Controller");
                     if control.changed() {
-                        edit.retarget(Edit::cc_value(
-                            &chain.view.session.project,
-                            edit.track,
-                            edit.target,
-                        ));
+                        *edit = Edit::cc(chain.track, &chain.view.session.project, *controller);
                     }
                 }
                 if chain.track.midi_out.is_none() {
@@ -253,11 +240,13 @@ mod tests {
             target: ModTarget::Cc { controller: 1 },
             modulator: saved.clone(),
         });
-        assert_eq!(Edit::cc(&t, &project).value, saved);
-        assert_eq!(
-            Edit::cc_value(&project, t.id, ModTarget::Cc { controller: 2 }).max,
-            127.0
+        let mut edit = Edit::cc(&t, &project, 1);
+        assert_eq!(edit.value, saved);
+        assert!(
+            !edit.refresh(None),
+            "a removal before the next frame closes the new selection"
         );
+        assert_eq!(Edit::cc(&t, &project, 2).value.max, 127.0);
     }
 
     #[test]
@@ -293,7 +282,7 @@ mod tests {
     #[test]
     fn removing_a_saved_modulator_closes_only_its_clean_editor() {
         let track = Track::new(TrackId(0), "Keys".into(), Role::Other);
-        let mut edit = Edit::cc(&track, &Project::default());
+        let mut edit = Edit::cc(&track, &Project::default(), 1);
         assert!(
             edit.refresh(None),
             "a new unsaved modulator can still be edited"
