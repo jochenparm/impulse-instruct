@@ -1022,3 +1022,27 @@ fn a_newly_started_take_rolls_back_the_duplicate_and_reopens_the_source() {
     assert_eq!(restored.status().name, "Untitled");
     restored.close(WAIT).unwrap();
 }
+
+#[test]
+fn an_unwritable_home_does_not_publish_a_refused_project_next_to_its_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = test_dir("folder-unwritable-selector");
+    let (_, projects) = start(&home);
+    let initial = std::fs::metadata(&home).unwrap().permissions();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = home.join("write-probe");
+    if std::fs::File::create_new(&probe).is_ok() {
+        std::fs::set_permissions(&home, initial).unwrap();
+        std::fs::remove_file(probe).unwrap();
+        return;
+    }
+    let result = projects.duplicate("Attempt", Author::User);
+    std::fs::set_permissions(&home, initial).unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(home.join("current-project")).unwrap(),
+        "Untitled"
+    );
+    assert!(!home.join("projects/Attempt").exists());
+    projects.close(WAIT).unwrap();
+}

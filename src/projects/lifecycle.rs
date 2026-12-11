@@ -527,11 +527,20 @@ impl Handle {
             Ok(rev) => rev,
             Err(error) => {
                 if changing_selection && previous_name != next.name {
-                    self.0.directory.remember(&previous_name).map_err(|why| {
-                        format!(
-                            "{error}. Could not restore the selection of {previous_name}: {why}"
-                        )
-                    })?;
+                    let directory = &self.0.directory;
+                    match directory.selection() {
+                        Ok(Some(selected)) if selected == previous_name => {}
+                        Ok(Some(selected)) if selected != next.name => {
+                            return Err(format!(
+                                "{error}. The current selection changed to {selected}"
+                            ));
+                        }
+                        _ => directory.remember(&previous_name).map_err(|why| {
+                            format!(
+                                "{error}. Could not restore the selection of {previous_name}: {why}"
+                            )
+                        })?,
+                    }
                 }
                 if let Some(stage) = &next.stage {
                     if next.journal.status().dir == new_path {
