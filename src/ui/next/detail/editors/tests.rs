@@ -82,6 +82,7 @@ fn frame_with_preview(
         agent_preview: false,
         ghost_notes: &[],
         upcoming,
+        crowded: false,
     };
     let raw = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0))),

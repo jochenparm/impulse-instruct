@@ -36,6 +36,8 @@ pub(in crate::ui::next) struct Editors {
     roll: roll::Roll,
     steps: steps::Steps,
     automation: automation::Automation,
+    /// Last frame's editor was taller than the panel, so the panel scrolls.
+    crowded: bool,
 }
 
 impl Default for Editors {
@@ -49,6 +51,7 @@ impl Default for Editors {
             roll: Default::default(),
             steps: Default::default(),
             automation: Default::default(),
+            crowded: false,
         }
     }
 }
@@ -63,6 +66,8 @@ struct ClipView<'a> {
     upcoming: Option<&'a Clip>,
     ghost_notes: &'a [(crate::model::Note, ghosts::Change)],
     agent_preview: bool,
+    /// The panel scrolls with the vertical wheel; the canvases leave it alone.
+    crowded: bool,
 }
 
 impl ClipView<'_> {
@@ -183,115 +188,131 @@ pub(super) fn show(
             .is_some_and(|u| u.authors.iter().any(|a| matches!(a, Author::Agent(_)))),
         ghost_notes: &editors.ghosts.notes,
         upcoming: upcoming.and(after.map(AsRef::as_ref)),
+        crowded: editors.crowded,
     };
     let viewport = &mut editors.viewport;
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            super::tabs(ui, selection, view, track, tick);
-            ui.strong(&clip.name);
-            super::note(ui, &track.name);
-            for (mode, label, suffix) in [
-                (Mode::Roll, "Piano roll", "roll"),
-                (Mode::Steps, "Steps", "steps"),
-                (Mode::Automation, "Automation", "automation"),
-            ] {
-                if kit::pill(ui, &ctx.id(suffix), label, editors.mode == mode).clicked()
-                    && editors.mode != mode
-                {
-                    editors.roll.cancel_gesture();
-                    editors.steps.cancel_gesture();
-                    editors.mode = mode;
-                }
-            }
-            let (page, range) = if editors.mode == Mode::Steps {
-                ("steps.page", "steps.range")
-            } else {
-                ("view.bar", "view.range")
-            };
-            let mut bar = 1 + (viewport.first as u32) / ctx.bar;
-            if control(
-                ui.add(
-                    egui::DragValue::new(&mut bar)
-                        .prefix("Bar ")
-                        .range(1..=clip.len.div_ceil(ctx.bar)),
-                ),
-                &ctx.id(page),
-                "First bar",
-            )
-            .changed()
-            {
-                viewport.first = f64::from((bar - 1) * ctx.bar);
-            }
-            if editors.mode != Mode::Automation {
-                control(
-                    ui.add(
-                        egui::DragValue::new(&mut viewport.low)
-                            .prefix("Lowest key ")
-                            .range(0..=127),
-                    ),
-                    &ctx.id(range),
-                    "Lowest key",
-                );
-            }
-            if editors.mode == Mode::Roll {
-                let name = GRIDS.into_iter().find(|(_, n)| n == grid).unwrap().0;
-                let combo = egui::ComboBox::from_id_salt("snap")
-                    .selected_text(format!("Grid {name}"))
-                    .show_ui(ui, |ui| {
-                        for (n, ticks) in GRIDS {
-                            control(
-                                ui.selectable_value(grid, ticks, n),
-                                &ctx.id(&format!("view.grid.{ticks}")),
-                                n,
-                            );
+        // A short panel scrolls, so the canvas keeps its minimum and the inspector stays reachable.
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("clip.scroll")
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: ctx.crowded,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    super::tabs(ui, selection, view, track, tick);
+                    ui.strong(&clip.name);
+                    super::note(ui, &track.name);
+                    for (mode, label, suffix) in [
+                        (Mode::Roll, "Piano roll", "roll"),
+                        (Mode::Steps, "Steps", "steps"),
+                        (Mode::Automation, "Automation", "automation"),
+                    ] {
+                        if kit::pill(ui, &ctx.id(suffix), label, editors.mode == mode).clicked()
+                            && editors.mode != mode
+                        {
+                            editors.roll.cancel_gesture();
+                            editors.steps.cancel_gesture();
+                            editors.mode = mode;
                         }
-                    });
-                control(combo.response, &ctx.id("view.grid"), "Snap grid");
-            }
-            let zoom = &mut state.roll_zoom;
-            control(
-                ui.add(
-                    egui::DragValue::new(zoom)
-                        .speed(0.02)
-                        .range(crate::ui::next::state::ZOOM)
-                        .prefix("Zoom ")
-                        .suffix("×"),
-                ),
-                &ctx.id("view.zoom"),
-                "Time zoom",
-            )
-            .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
-            if let Some(u) = upcoming {
-                let authors = u
-                    .authors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let bar = 1 + u.landing_bar / u64::from(ctx.bar);
-                let remaining = crate::ui::next::preview::countdown(
-                    u.landing_bar.saturating_sub(tick as u64),
-                    ctx.bar,
-                    project.tempo.num,
-                );
-                let label = format!("{authors} · bar {bar} · in {remaining}");
-                if ctx.agent_preview {
-                    kit::agent_badge(ui, &ctx.id("upcoming"), &label);
-                } else {
-                    probe::identify(&ui.label(label), &ctx.id("upcoming"));
+                    }
+                    let (page, range) = if editors.mode == Mode::Steps {
+                        ("steps.page", "steps.range")
+                    } else {
+                        ("view.bar", "view.range")
+                    };
+                    let mut bar = 1 + (viewport.first as u32) / ctx.bar;
+                    if control(
+                        ui.add(
+                            egui::DragValue::new(&mut bar)
+                                .prefix("Bar ")
+                                .range(1..=clip.len.div_ceil(ctx.bar)),
+                        ),
+                        &ctx.id(page),
+                        "First bar",
+                    )
+                    .changed()
+                    {
+                        viewport.first = f64::from((bar - 1) * ctx.bar);
+                    }
+                    if editors.mode != Mode::Automation {
+                        control(
+                            ui.add(
+                                egui::DragValue::new(&mut viewport.low)
+                                    .prefix("Lowest key ")
+                                    .range(0..=127),
+                            ),
+                            &ctx.id(range),
+                            "Lowest key",
+                        );
+                    }
+                    if editors.mode == Mode::Roll {
+                        let name = GRIDS.into_iter().find(|(_, n)| n == grid).unwrap().0;
+                        let combo = egui::ComboBox::from_id_salt("snap")
+                            .selected_text(format!("Grid {name}"))
+                            .show_ui(ui, |ui| {
+                                for (n, ticks) in GRIDS {
+                                    control(
+                                        ui.selectable_value(grid, ticks, n),
+                                        &ctx.id(&format!("view.grid.{ticks}")),
+                                        n,
+                                    );
+                                }
+                            });
+                        control(combo.response, &ctx.id("view.grid"), "Snap grid");
+                    }
+                    let zoom = &mut state.roll_zoom;
+                    control(
+                        ui.add(
+                            egui::DragValue::new(zoom)
+                                .speed(0.02)
+                                .range(crate::ui::next::state::ZOOM)
+                                .prefix("Zoom ")
+                                .suffix("×"),
+                        ),
+                        &ctx.id("view.zoom"),
+                        "Time zoom",
+                    )
+                    .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
+                    if let Some(u) = upcoming {
+                        let authors = u
+                            .authors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let bar = 1 + u.landing_bar / u64::from(ctx.bar);
+                        let remaining = crate::ui::next::preview::countdown(
+                            u.landing_bar.saturating_sub(tick as u64),
+                            ctx.bar,
+                            project.tempo.num,
+                        );
+                        let label = format!("{authors} · bar {bar} · in {remaining}");
+                        if ctx.agent_preview {
+                            kit::agent_badge(ui, &ctx.id("upcoming"), &label);
+                        } else {
+                            probe::identify(&ui.label(label), &ctx.id("upcoming"));
+                        }
+                    }
+                });
+                match editors.mode {
+                    Mode::Roll => {
+                        editors
+                            .roll
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid)
+                    }
+                    Mode::Steps => editors.steps.show(ui, &ctx, viewport, &mut state.roll_zoom),
+                    Mode::Automation => {
+                        editors
+                            .automation
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom)
+                    }
                 }
-            }
-        });
-        match editors.mode {
-            Mode::Roll => editors
-                .roll
-                .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid),
-            Mode::Steps => editors.steps.show(ui, &ctx, viewport, &mut state.roll_zoom),
-            Mode::Automation => editors
-                .automation
-                .show(ui, &ctx, viewport, &mut state.roll_zoom),
-        }
+            });
+        editors.crowded = scroll.content_size.y > scroll.inner_rect.height().ceil();
     });
 }
 

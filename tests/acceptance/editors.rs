@@ -51,6 +51,7 @@ fn ci_next_clip_editors() {
         ui: "next",
         ..Opts::default()
     });
+    let (_, screen_height) = app.fullscreen();
     let track = keys_track(&app);
     let first = open_clip(&app, track, "Question", "Verse");
     command(
@@ -199,6 +200,44 @@ fn ci_next_clip_editors() {
         },
     );
     assert_eq!(by_id(&clips_on(&app, track), first), &untouched_clip);
+
+    // At the smallest Detail height the panel scrolls to the selection's last field.
+    let every = "notes.selection.condition.period";
+    app.by_id(every);
+    app.drag(
+        &app.by_id("panel.detail.resize"),
+        0.0,
+        f64::from(screen_height),
+    );
+    let bottom = f64::from(screen_height) / app.tree().pixels_per_point;
+    app.until("the Detail at its minimum height", 5.0, |app| {
+        let top = app.tree().by_id("panel.detail.resize")?.bounds?[1];
+        (bottom - top < 110.0).then_some(())
+    });
+    let header = app.by_id(&key("roll"));
+    for _ in 0..3 {
+        app.scroll_down(&header);
+    }
+    let field = app.until("the last note field inside the Detail", 5.0, |app| {
+        let tree = app.tree();
+        let top = tree.by_id("panel.detail.resize")?.bounds?[3];
+        let field = tree.by_id(every)?;
+        let [_, field_top, _, field_bottom] = field.bounds?;
+        (top <= field_top && field_bottom <= bottom).then(|| field.clone())
+    });
+    app.click(&field);
+    app.key("ctrl+a");
+    app.type_text("4");
+    app.key("Return");
+    app.until("both selected notes play every fourth pass", 5.0, |app| {
+        let p = selected_clip(app);
+        let ids = [&notes[0]["id"], &notes[1]["id"]];
+        let every_fourth = p["notes"]
+            .as_array()?
+            .iter()
+            .filter(|n| ids.contains(&&n["id"]) && n["cond"]["b"] == 4);
+        (every_fourth.count() == 2).then_some(())
+    });
 }
 
 #[test]
