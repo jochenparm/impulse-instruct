@@ -200,6 +200,19 @@ impl Helper {
         }
     }
 
+    /// Deliver the accepted prefix even if the plugin overflowed the edit ring:
+    /// on a refused handoff those edits still belong to the source.
+    fn finish_editor_edits(&mut self, closing: bool) -> Result<(), String> {
+        let Some(backend) = &mut self.backend else {
+            return Ok(());
+        };
+        let finished = backend.finish_editor_edits();
+        if closing || !matches!(finished, Ok(false)) {
+            self.serve_plugin();
+        }
+        finished.map(|_| ())
+    }
+
     fn deactivate(&mut self) {
         // `stop` is `None` if the plugin panicked on the audio thread; then
         // there is no processor to hand back.
@@ -306,9 +319,7 @@ impl Helper {
             }
             Request::GetState => {
                 // A window can also close itself, without a CloseEditor request.
-                if self.loaded()?.finish_editor_edits()? {
-                    self.serve_plugin();
-                }
+                self.finish_editor_edits(false)?;
                 Ok((Reply::State, self.loaded()?.state()?))
             }
             Request::SetState => {
@@ -330,10 +341,7 @@ impl Helper {
             }
             Request::CloseEditor => {
                 self.close_editor();
-                if let Some(backend) = &mut self.backend {
-                    backend.finish_editor_edits()?;
-                    self.serve_plugin();
-                }
+                self.finish_editor_edits(true)?;
                 plain(Reply::Ok)
             }
             Request::Presets => {
