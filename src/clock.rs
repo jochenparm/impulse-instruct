@@ -23,7 +23,7 @@ pub const BLOCK: u32 = 128;
 /// How far ahead of real time blocks are rendered.
 pub const LOOKAHEAD: Duration = Duration::from_millis(20);
 /// Note events one block can produce at most.
-const EVENTS: usize = 1024;
+pub(crate) const EVENTS: usize = 1024;
 
 /// A note event and the moment it should sound.
 #[derive(Clone, Copy, Debug, PartialEq)]
