@@ -82,17 +82,32 @@ pub fn until_sounded_and_quiet(app: &App, what: &str, secs: f64) {
     });
 }
 
-/// Chooses the Producer's first voice on its card in the band rail and
-/// lets it speak.
+/// The checkout's `config.json`, as the app is given it.
+fn config() -> Value {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(repo.join("config.json")).expect("config.json"))
+        .expect("config.json is JSON")
+}
+
+/// Chooses a configured voice other than the first, which the card offers
+/// when none is chosen, on the Producer's card in the band rail and lets
+/// it speak; then waits for a later frame in which that voice is the one
+/// in use.
 pub fn choose_voice(app: &App) {
+    let config = config();
+    let voice = config["tts_voices"][1]
+        .as_str()
+        .expect("a second configured voice");
     app.click(&app.by_id("band.producer.settings"));
     app.click(&app.by_id("band.producer.voice"));
-    app.click(&app.by_id("band.producer.voice.marin"));
+    app.click(&app.by_id(&format!("band.producer.voice.{voice}")));
     app.click(&app.by_id("band.producer.speaks"));
-    app.until("the chosen voice", 5.0, |a| {
+    let chosen = app.tree().frame;
+    app.until("the chosen voice in use", 5.0, |a| {
         let tree = a.tree();
-        (tree.by_id("band.producer.speaks")?.toggled == Some(true)
-            && tree.by_id("band.producer.voice")?.value.as_deref() == Some("marin"))
+        (tree.frame > chosen
+            && tree.by_id("band.producer.speaks")?.toggled == Some(true)
+            && tree.by_id("band.producer.voice")?.value.as_deref() == Some(voice))
         .then_some(())
     });
 }
@@ -101,11 +116,7 @@ pub fn choose_voice(app: &App) {
 /// spending limit of `budget` dollars.  The billed scenarios run in a
 /// process each; their limits add up to $0.50.
 pub fn billed(budget: f64) -> Opts {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let config: Value = serde_json::from_str(
-        &std::fs::read_to_string(repo.join("config.json")).expect("config.json"),
-    )
-    .expect("config.json is JSON");
+    let config = config();
     let model = config["roles"]["producer"]
         .as_str()
         .expect("a Producer model");
