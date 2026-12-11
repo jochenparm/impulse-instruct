@@ -70,14 +70,19 @@ pub enum At {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NoteSpec {
     pub start: u32,
+    #[schemars(range(min = 1))]
     pub len: u32,
     /// MIDI note number, 0..=127 (60 = C4).
+    #[schemars(range(max = 127))]
     pub pitch: u8,
     /// MIDI velocity 1..=127; default 100.
+    #[schemars(range(min = 1, max = 127))]
     pub vel: Option<u8>,
     /// Chance of playing on each pass, 0..=1; default 1.
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub prob: Option<f32>,
     /// Repeats within the note, 1..=8; default 1.
+    #[schemars(range(min = 1, max = 8))]
     pub ratchet: Option<u8>,
     /// Plays on the a-th of every b passes; default 1:1 (every pass).
     pub cond: Option<Cond>,
@@ -299,12 +304,16 @@ pub enum Command {
         clip: ClipId,
         ids: Vec<u32>,
         /// Length in ticks, at least 1.
+        #[schemars(range(min = 1))]
         len: Option<u32>,
         /// MIDI velocity 1..=127.
+        #[schemars(range(min = 1, max = 127))]
         vel: Option<u8>,
         /// Chance of playing on each pass, 0..=1.
+        #[schemars(range(min = 0.0, max = 1.0))]
         prob: Option<f32>,
         /// Repeats within the note, 1..=8.
+        #[schemars(range(min = 1, max = 8))]
         ratchet: Option<u8>,
         /// Plays on the a-th of every b passes.
         cond: Option<Cond>,
