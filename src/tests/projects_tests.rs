@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::command::{Author, Command, Session};
 use crate::conductor::{Handle as Conductor, spawn};
-use crate::projects::{Handle, UNSAVED};
+use crate::projects::{Handle, TAKE_PENDING, UNSAVED};
 
 const WAIT: Duration = Duration::from_secs(2);
 
@@ -622,6 +622,43 @@ fn a_discarded_project_is_kept_before_the_open_takes_effect() {
     assert_eq!(discarded.project.tracks[0].name, "Bass");
     assert_eq!(discarded.states, patch, "with the last known patch");
     assert!(!data.join("discarded.next.kmproj").exists());
+}
+
+#[test]
+fn an_open_waits_a_moment_for_a_take_that_just_ended() {
+    let data = home("take-pending");
+    let conductor = conductor();
+    let projects = Handle::start(conductor.clone(), data.clone());
+    projects.save_as("Empty", false).unwrap();
+    let pending = &conductor.shared().take_pending;
+    pending.store(true, Ordering::Release);
+    let refused = projects.open("Empty", false, Author::User).unwrap_err();
+    assert_eq!(
+        refused, TAKE_PENDING,
+        "a take that never lands holds it off"
+    );
+
+    // The MIDI thread lands the take, then says it is done.
+    let land = |name: &'static str| {
+        let midi = conductor.clone();
+        pending.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            add_track(&midi, name);
+            midi.shared().take_pending.store(false, Ordering::Release);
+        })
+    };
+    let landing = land("Take 1");
+    let refused = projects.open("Empty", false, Author::User).unwrap_err();
+    assert_eq!(refused, UNSAVED, "the take is judged with the project");
+    landing.join().unwrap();
+    let landing = land("Take 2");
+    projects.open("Empty", true, Author::User).unwrap();
+    landing.join().unwrap();
+    assert!(conductor.view().session.project.tracks.is_empty());
+    let discarded = recovered(&data, "discarded.kmproj").content;
+    let names: Vec<_> = discarded.project.tracks.iter().map(|t| &t.name).collect();
+    assert_eq!(names, ["Take 1", "Take 2"]);
 }
 
 // ─── the Producer's project tools ─────────────────────────────────────────────

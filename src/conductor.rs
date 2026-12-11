@@ -70,6 +70,9 @@ pub const REPLACED: &str = "another project was opened, so nothing was applied";
 /// Why an interactive project replacement must wait for the take to end.
 pub const RECORDING: &str = "a take is being recorded: stop the song first";
 
+/// Why a project replacement must wait for a take that ended to land.
+pub const TAKE_PENDING: &str = "the last take is still being written: try again";
+
 /// The last time the whole project was replaced: the revision it got, and
 /// every plugin's state that came with it.  The engine gives each plugin
 /// its state when it sees a new one.
@@ -325,6 +328,9 @@ pub struct Shared {
     routing: RwLock<Arc<RouterStatus>>,
     /// Every MIDI message the MIDI thread takes in or sends out.
     pub monitor: Monitor,
+    /// Set by the MIDI thread from a take's start until the conductor has
+    /// answered for its clip: until then no other project may open.
+    pub(crate) take_pending: AtomicBool,
     midi_requests: Sender<MidiRequest>,
     /// Taken by the MIDI thread: where notes routed to tracks go.
     live_in: std::sync::Mutex<Option<Producer<OutEvent>>>,
@@ -753,6 +759,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         studio_file: RwLock::default(),
         routing: RwLock::default(),
         monitor: Monitor::default(),
+        take_pending: AtomicBool::new(false),
         midi_requests,
         live_in: std::sync::Mutex::new(Some(live_in)),
         midi_inbox: std::sync::Mutex::new(Some(midi_inbox)),
@@ -910,6 +917,8 @@ impl Conductor {
             } => {
                 let result = if self.session.perf.playing && self.session.perf.record.is_some() {
                     Err(RECORDING)
+                } else if self.shared.take_pending.load(Ordering::Acquire) {
+                    Err(TAKE_PENDING)
                 } else if self.session.project.rev != rev {
                     Err("the project changed while opening: try again")
                 } else {
