@@ -1,0 +1,173 @@
+name: Test strength
+
+on:
+  schedule:
+    - cron: '17 2 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: main-test-strength
+  cancel-in-progress: false
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  inventory:
+    name: Inventory workspace mutations
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.inventory.outputs.matrix }}
+    steps:
+      - name: Require main for baseline measurements
+        run: test "$GITHUB_REF" = refs/heads/main
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the baseline comparison
+        run: python3 .github/ci/test-strength-report.py
+      - name: Install the mutation tool
+        run: cargo install --locked --version 27.1.0 --root "$RUNNER_TEMP/mutation-tool" cargo-mutants
+      - name: List mutants and size the shards
+        id: inventory
+        run: |
+          export PATH="$RUNNER_TEMP/mutation-tool/bin:$PATH"
+          python3 .github/ci/mutation-baseline.py inventory "$RUNNER_TEMP/mutation-inputs"
+          cp "$RUNNER_TEMP/mutation-tool/bin/cargo-mutants" "$RUNNER_TEMP/mutation-inputs/"
+          echo "matrix=$(jq -c . "$RUNNER_TEMP/mutation-inputs/matrix.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutation-inputs
+          path: ${{ runner.temp }}/mutation-inputs
+          if-no-files-found: error
+
+  coverage:
+    name: Measure product branch coverage
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - &deps
+        name: Install workspace and window dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libdbus-1-dev liblilv-dev lv2-dev pkg-config \
+            xvfb xauth openbox x11-utils pulseaudio pulseaudio-utils libasound2-plugins \
+            libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libegl-mesa0 acl
+      - name: Install the coverage toolchain
+        run: |
+          rustup toolchain install nightly-2026-12-11 --profile minimal --component llvm-tools-preview
+          cargo install --locked --version 0.9.4 cargo-llvm-cov
+      - name: Enable the sequencer when the runner kernel provides it
+        run: |
+          if [[ ! -e /dev/snd/seq ]] && ! sudo modprobe snd-seq; then
+            if sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+              sudo modprobe snd-seq || echo '::notice::Hosted kernel has no ALSA sequencer'
+            fi
+          fi
+          if [[ -e /dev/snd/seq ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/snd/seq
+            [[ -c /dev/snd/seq && -r /dev/snd/seq && -w /dev/snd/seq ]]
+          fi
+      - name: Collect and export the branch counters
+        run: .github/ci/branch-coverage.sh "$RUNNER_TEMP/product-branches.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: product-branches
+          path: ${{ runner.temp }}/product-branches.json
+          if-no-files-found: error
+
+  mutations:
+    name: Mutations ${{ matrix.config }} ${{ matrix.shard }}
+    needs: inventory
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.inventory.outputs.matrix) }}
+    steps:
+      - *checkout
+      - *deps
+      - &inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: mutation-inputs
+          path: ${{ runner.temp }}/mutation-inputs
+      - name: Run the pristine suite and mutation shard
+        env:
+          MUTATION_CONFIG: ${{ matrix.config }}
+          MUTATION_SHARD: ${{ matrix.shard }}
+        run: |
+          chmod +x "$RUNNER_TEMP/mutation-inputs/cargo-mutants"
+          export PATH="$RUNNER_TEMP/mutation-inputs:$PATH"
+          python3 .github/ci/mutation-baseline.py shard "$RUNNER_TEMP/result" \
+            "$RUNNER_TEMP/mutation-inputs" "$MUTATION_CONFIG" "$MUTATION_SHARD"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: mutation-logs-${{ matrix.config }}-${{ matrix.index }}
+          path: |
+            ${{ runner.temp }}/result/*.log
+            ${{ runner.temp }}/result/mutants.out
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: outcome-${{ matrix.config }}-${{ matrix.index }}
+          path: ${{ runner.temp }}/result/shard.json
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    name: Compare with the last accepted main baseline
+    needs: [inventory, coverage, mutations]
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *inputs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: outcome-*-*
+          path: ${{ runner.temp }}/shards
+      - uses: actions/download-artifact@v4
+        with:
+          name: product-branches
+          path: ${{ runner.temp }}/coverage
+      - name: Confirm every mutant has a result
+        run: |
+          python3 .github/ci/mutation-baseline.py combine "$RUNNER_TEMP/measurement" \
+            "$RUNNER_TEMP/mutation-inputs" "$RUNNER_TEMP"/shards/*/shard.json
+      - name: Fetch the previous successful run's baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/strength.yml/runs?branch=main&status=success&per_page=100" \
+            --jq '.workflow_runs[].id' > "$RUNNER_TEMP/strength-run-ids"
+          previous=$(awk -v current="$GITHUB_RUN_ID" '$1 < current { print; exit }' "$RUNNER_TEMP/strength-run-ids")
+          if [[ -n "$previous" ]]; then
+            gh run download "$previous" --name strength-baseline --dir "$RUNNER_TEMP/previous"
+            test -s "$RUNNER_TEMP/previous/baseline.json"
+            echo "PREVIOUS_BASELINE=$RUNNER_TEMP/previous/baseline.json" >> "$GITHUB_ENV"
+          fi
+      - name: Compare measured branch and mutation coverage
+        run: |
+          python3 .github/ci/strength-report.py "$RUNNER_TEMP/coverage/product-branches.json" \
+            "$RUNNER_TEMP/measurement/mutations.json" "$RUNNER_TEMP/measurement/baseline.json" ${PREVIOUS_BASELINE:+"$PREVIOUS_BASELINE"}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: strength-baseline
+          path: |
+            ${{ runner.temp }}/measurement/baseline.json
+            ${{ runner.temp }}/measurement/mutations.json
+          if-no-files-found: error
+          retention-days: 90
