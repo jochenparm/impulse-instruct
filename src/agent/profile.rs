@@ -23,6 +23,8 @@ pub const CHUNK: usize = 800;
 const WANTED: usize = 40;
 /// The group for parameters the user moved that no profile mentioned.
 pub const MOVED: &str = "Moved by you";
+/// Who a model is asked for to write a profile.
+pub const WRITER: &str = "Profile writer";
 const TOOL: &str = "write_profile";
 const SYSTEM: &str = "You are shown every parameter of an audio plugin as the plugin reports it: \
 id, group, name, range, steps, default. Choose the parameters a producer reaches for first when \

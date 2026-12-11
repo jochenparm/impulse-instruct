@@ -1,9 +1,13 @@
 //! A stand-in model: scripted for tests, keyword-driven for `--mock` and for
-//! running without an API key.  It makes no network call and costs nothing,
-//! but goes through the same turn loop, tools and conductor as a real model.
+//! running without an API key, or answering from a file with
+//! `--mock-script` ([`Script`]).  It makes no network call and costs
+//! nothing, but goes through the same turn loop, tools and conductor as a
+//! real model.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::context::REQUEST;
@@ -61,6 +65,101 @@ pub fn says(text: &str) -> Reply {
         calls: Vec::new(),
         stop: Stop::End,
         raw: Value::Null,
+    }
+}
+
+/// What every agent answers with `--mock-script <file>`, and what the user
+/// said aloud.  The file:
+///
+/// ```json
+/// {
+///   "producer": [
+///     { "calls": [["set_tempo", { "bpm": 97 }], ["say", { "text": "97 it is." }]] },
+///     { "text": "Done." }
+///   ],
+///   "player": [],
+///   "heard": ["set the tempo to 97"]
+/// }
+/// ```
+///
+/// A reply with `calls` (tool name and arguments) has them run and is
+/// followed by the next reply; one without ends the turn with its `text`.
+/// Every Producer turn (a prompt or a jam plan) takes the next `producer`
+/// replies, every player's turn the next `player` ones.  Once a list is used
+/// up, a turn ends at once, saying how many of its last calls were refused.
+/// Each clip the user speaks is heard as the next of `heard`, unless it is
+/// silent.  All fields are optional.
+#[derive(Debug, Default)]
+pub struct Script {
+    pub producer: Vec<Reply>,
+    pub player: Vec<Reply>,
+    pub heard: Vec<String>,
+}
+
+impl Script {
+    /// The script in `json`, or why it is none.
+    pub fn parse(json: &str) -> Result<Script, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Step {
+            #[serde(default)]
+            text: String,
+            #[serde(default)]
+            calls: Vec<(String, Value)>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            #[serde(default)]
+            producer: Vec<Step>,
+            #[serde(default)]
+            player: Vec<Step>,
+            #[serde(default)]
+            heard: Vec<String>,
+        }
+        let file: File =
+            serde_json::from_str(json).map_err(|e| format!("not a stand-in script: {e}"))?;
+        let reply = |step: Step| {
+            let named: Vec<(&str, Value)> = step
+                .calls
+                .iter()
+                .map(|(name, args)| (name.as_str(), args.clone()))
+                .collect();
+            let reply = if named.is_empty() {
+                says("")
+            } else {
+                calls(&named)
+            };
+            Reply {
+                text: step.text,
+                ..reply
+            }
+        };
+        Ok(Script {
+            producer: file.producer.into_iter().map(reply).collect(),
+            player: file.player.into_iter().map(reply).collect(),
+            heard: file.heard,
+        })
+    }
+
+    /// The script in the file at `path`.
+    pub fn load(path: &str) -> Result<Script, String> {
+        let json = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        Script::parse(&json).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// A turn's model on a list of scripted replies it shares with the other
+/// turns of its role.
+pub struct ScriptBackend(pub Arc<Mutex<VecDeque<Reply>>>);
+
+impl ChatBackend for ScriptBackend {
+    fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
+        let next = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        Ok(next.unwrap_or_else(|| match request.items.last() {
+            Some(Item::Results(_)) => keyword_reply(request.items),
+            _ => says("(script) The script has no reply left."),
+        }))
     }
 }
 

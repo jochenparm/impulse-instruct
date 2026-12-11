@@ -13,6 +13,7 @@ cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
 cargo test --workspace surge_xt -- --ignored   # Surge XT plays A4 through the engine
 ./scripts/run-tests.sh --plugins      # local Surge XT suites on a virtual display
 cargo run -- --mock                  # the Producer never calls a provider (a keyword stand-in answers)
+cargo run -- --mock-script f.json    # every agent answers from a file, nothing billed (src/llm/mock.rs)
 cargo run -- device-profile "Name" chart.txt   # a hardware profile from MIDI documentation (billed, no window)
 cargo test live_ -- --ignored        # billed live checks, need a key (one Producer turn: a few cents)
 cargo test midi_loopback -- --ignored   # note timing over the ALSA Midi Through port
@@ -87,7 +88,7 @@ Linux only.
 | `src/agent/device_profile.rs`, `src/midi/device.rs` | Hardware profiles: `write_device_profile` has a model extract named CC, NRPN and SysEx parameters from MIDI documentation (always unreviewed), `from_file` is the `device-profile` command; `DeviceProfile`, `load_profile`, `encode_param` (pure) in `midi/device.rs`. |
 | `src/llm/chat.rs` | The tool-calling conversation: `ChatBackend::round`, and the pure request bodies and reply parsing for both wire formats (OpenAI Responses, Anthropic Messages). |
 | `src/llm/backend.rs` | The HTTPS backend behind `ChatBackend`: one retry, error taxonomy, what a call cost and the session's spend. Everything but `post` is pure. |
-| `src/llm/mock.rs` | A stand-in model: scripted for tests, keyword-driven for `--mock` and for running without a key. |
+| `src/llm/mock.rs` | A stand-in model: scripted for tests, keyword-driven for `--mock` and for running without a key. `Script` (`--mock-script <file>`, JSON): `producer` and `player`, each a list of replies `{"text", "calls": [[tool, args], ...]}` the turns of that role take in order (a reply without calls ends its turn; a used-up list ends a turn at once), and `heard`, what each spoken clip that is not silent said. With it the jam may start, a spoken line is a half-second 880 Hz tone (`voice::tone`), a silent clip is refused (`voice::hear_scripted`), no provider is called and profiles are not written. |
 | `src/llm/tool_schema.rs` | Strict tool schemas derived from Rust types (schemars) for the Responses API. |
 | `src/llm/tts.rs` | Speech through the Realtime API (WebSocket). |
 | `src/llm/styles.rs` | The style catalogue from `styles.json`: per genre a tempo, key, line-up of tracks and effects, brief and a starting bar; `Style::sheet` and `StyleCatalog::find` are what the `find_styles` tool answers. |
