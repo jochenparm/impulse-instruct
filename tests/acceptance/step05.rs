@@ -7,9 +7,18 @@ use serde_json::{Value, json};
 use crate::app::{App, Opts};
 use crate::producer::{BAR, ask, assert_real_model, billed, log_since, project, rev, submit, view};
 
+/// The kick on every beat the script writes: start, length, pitch, velocity.
+const KICKS: [(u64, u64, u64, u64); 4] = [
+    (0, 240, 36, 110),
+    (960, 240, 36, 110),
+    (1920, 240, 36, 110),
+    (2880, 240, 36, 110),
+];
+
 fn script() -> Value {
-    let kicks: Vec<Value> = (0..4)
-        .map(|beat| json!({ "start": beat * 960, "len": 240, "pitch": 36, "vel": 110 }))
+    let kicks: Vec<Value> = KICKS
+        .iter()
+        .map(|&(start, len, pitch, vel)| json!({ "start": start, "len": len, "pitch": pitch, "vel": vel }))
         .collect();
     json!({ "producer": [
         { "calls": [
@@ -20,8 +29,58 @@ fn script() -> Value {
     ] })
 }
 
-/// The scenario on any model; `secs` is how long its turn may take.
-fn producer_turn(app: &App, request: &str, secs: f64) {
+/// A clip's notes as (start, length, pitch, velocity), in order.
+fn notes(clip: &Value) -> Vec<(u64, u64, u64, u64)> {
+    let field = |n: &Value, f: &str| n[f].as_u64().unwrap_or(u64::MAX);
+    let mut notes: Vec<_> = (clip["notes"].as_array().into_iter().flatten())
+        .map(|n| {
+            (
+                field(n, "start"),
+                field(n, "len"),
+                field(n, "pitch"),
+                field(n, "vel"),
+            )
+        })
+        .collect();
+    notes.sort_unstable();
+    notes
+}
+
+/// Exactly what the script wrote: one drum track whose one clip holds the
+/// four kicks and nothing else.
+fn as_scripted(new: &[Value]) {
+    let [drums] = new else {
+        panic!("one new track, not {new:#?}")
+    };
+    assert_eq!(drums["role"], "drums", "{drums:#}");
+    let [clip] = drums["clips"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        panic!("one clip, not {drums:#}")
+    };
+    assert_eq!(notes(clip), KICKS, "{clip:#}");
+}
+
+/// What a real model may write for a four-on-the-floor kick: a drum track
+/// with a clip of at least four notes at one pitch.
+fn a_kick(new: &[Value]) {
+    let four_at_one_pitch = |clip: &Value| {
+        let pitches: Vec<u64> = notes(clip).iter().map(|n| n.2).collect();
+        pitches
+            .iter()
+            .any(|p| pitches.iter().filter(|q| *q == p).count() >= 4)
+    };
+    let kick = |t: &&Value| {
+        t["role"] == "drums" && (t["clips"].as_array().into_iter().flatten()).any(four_at_one_pitch)
+    };
+    assert!(new.iter().any(|t| kick(&t)), "no kick in {new:#?}");
+}
+
+/// The scenario on any model; `secs` is how long its turn may take, and
+/// `wrote` checks the tracks it added.
+fn producer_turn(app: &App, request: &str, secs: f64, wrote: fn(&[Value])) {
     let made = submit(
         app,
         json!([{ "cmd": "add_track", "name": "Bass", "role": "bass" }]),
@@ -52,16 +111,8 @@ fn producer_turn(app: &App, request: &str, secs: f64) {
     assert!(label.starts_with("Producer: "), "{label}");
     let now = view(app);
     assert_eq!(now["undo"].as_str(), Some(label), "one undo step");
-    let new: Vec<&Value> = now["project"]["tracks"].as_array().unwrap()[1..]
-        .iter()
-        .collect();
-    let notes = |t: &&Value| {
-        t["clips"].as_array().is_some_and(|c| {
-            c.iter()
-                .any(|c| c["notes"].as_array().is_some_and(|n| !n.is_empty()))
-        })
-    };
-    assert!(new.iter().any(notes), "no notes in {new:#?}");
+    let new = &now["project"]["tracks"].as_array().unwrap()[1..];
+    wrote(new);
     // Applied where it lands: a clip it launched starts on that bar line.
     let launched: Vec<u64> = new
         .iter()
@@ -88,7 +139,12 @@ fn ci_05_producer() {
         script: Some(script()),
         ..Opts::default()
     });
-    producer_turn(&app, "add a drum track with a four-on-the-floor kick", 20.0);
+    producer_turn(
+        &app,
+        "add a drum track with a four-on-the-floor kick",
+        20.0,
+        as_scripted,
+    );
 }
 
 #[test]
@@ -99,6 +155,7 @@ fn billed_05_producer() {
         &app,
         "Add a drum track with a four-on-the-floor kick and launch it.",
         180.0,
+        a_kick,
     );
     assert_real_model(&app);
 }
