@@ -2,7 +2,7 @@
 
 use crate::{
     agent,
-    command::{BRIEF_MAX, Command},
+    command::{At, Author, BRIEF_MAX, Command, Refusal, Transaction},
     conductor, config,
     llm::backend::session_spent_usd,
     ui::{
@@ -16,7 +16,7 @@ use crate::{
 pub(super) struct Settings {
     open: bool,
     voice: Option<String>,
-    brief: Option<String>,
+    brief: Option<BriefDraft>,
 }
 
 pub(super) fn show(
@@ -87,35 +87,197 @@ pub(super) fn show(
         probe::identify(&ui.small(format!("Spent {spent}")), "band.producer.spend");
     });
     ui.label(egui::RichText::new("Project brief").color(tokens::TEXT_MUTED));
+    let saved = &view.session.project.brief;
     if let Some(draft) = &mut settings.brief {
-        let field = ui.add(
-            egui::TextEdit::multiline(draft)
-                .char_limit(BRIEF_MAX)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
-        );
-        probe::identify(
-            &field.accessible_name("Project brief"),
-            "band.producer.brief",
-        );
-        ui.horizontal(|ui| {
-            if kit::button(ui, "band.producer.brief.save", "Apply").clicked() {
-                if let Some(text) = settings.brief.take()
-                    && text.trim() != view.session.project.brief
-                {
-                    handle.user("Edit the brief", Command::SetBrief { text });
-                }
-            } else if kit::button(ui, "band.producer.brief.cancel", "Cancel").clicked() {
-                settings.brief = None;
-            }
-        });
+        if draft.refresh(saved) || draft.editor(ui, saved, handle, view.epoch()) {
+            settings.brief = None;
+        }
     } else {
-        let saved = &view.session.project.brief;
         if !saved.is_empty() {
             probe::identify(&ui.label(saved), "band.producer.brief");
         }
         if kit::button(ui, "band.producer.brief.edit", "Edit brief").clicked() {
-            settings.brief = Some(saved.clone());
+            settings.brief = Some(BriefDraft::new(saved));
         }
+    }
+}
+
+struct BriefDraft {
+    original: String,
+    text: String,
+    pending: Option<crossbeam_channel::Receiver<Result<conductor::Done, Refusal>>>,
+    error: Option<String>,
+}
+
+impl BriefDraft {
+    fn new(saved: &str) -> Self {
+        Self {
+            original: saved.to_owned(),
+            text: saved.to_owned(),
+            pending: None,
+            error: None,
+        }
+    }
+
+    /// Keep a clean draft current. Only close an edited draft when the conductor confirms it.
+    fn refresh(&mut self, saved: &str) -> bool {
+        if let Some(reply) = &self.pending {
+            match reply.try_recv() {
+                Ok(Ok(_)) => return true,
+                Ok(Err(err)) => self.error = Some(err.to_string()),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.error = Some("The conductor closed before confirming the brief.".into());
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            }
+            self.pending = None;
+        }
+        if self.original != saved && self.text == self.original {
+            *self = Self::new(saved);
+        }
+        false
+    }
+
+    fn keep(&mut self, saved: &str) {
+        self.original = saved.to_owned();
+        self.error = None;
+    }
+
+    fn apply(&mut self, handle: &conductor::Handle, epoch: u64) {
+        self.error = None;
+        let expected = self.original.clone();
+        let tx = Transaction {
+            author: Author::User,
+            label: "Edit the brief".into(),
+            at: At::Now,
+            cmds: vec![Command::SetBrief {
+                text: self.text.clone(),
+            }],
+        };
+        self.pending = Some(handle.submit_checked(
+            epoch,
+            tx,
+            "The project brief changed before the edit was applied.",
+            move |project| project.brief == expected,
+        ));
+    }
+
+    fn editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        saved: &str,
+        handle: &conductor::Handle,
+        epoch: u64,
+    ) -> bool {
+        ui.add_enabled_ui(self.pending.is_none(), |ui| {
+            let field = ui.add(
+                egui::TextEdit::multiline(&mut self.text)
+                    .char_limit(BRIEF_MAX)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            probe::identify(
+                &field.accessible_name("Project brief"),
+                "band.producer.brief",
+            );
+            if let Some(error) = &self.error {
+                probe::identify(
+                    &ui.colored_label(tokens::METER_HOT, error),
+                    "band.producer.brief.error",
+                );
+            }
+            let conflict = saved != self.original && self.text.trim() != saved;
+            if conflict {
+                let message = if saved.is_empty() {
+                    "The saved brief was cleared.".to_owned()
+                } else {
+                    format!("The saved brief changed to: {saved}")
+                };
+                probe::identify(&ui.label(message), "band.producer.brief.conflict");
+                ui.horizontal_wrapped(|ui| {
+                    if kit::button(ui, "band.producer.brief.reload", "Use saved brief").clicked() {
+                        *self = Self::new(saved);
+                    }
+                    if kit::button(ui, "band.producer.brief.keep", "Keep my draft").clicked() {
+                        self.keep(saved);
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                let apply = ui
+                    .add_enabled_ui(!conflict, |ui| {
+                        kit::button(ui, "band.producer.brief.save", "Apply")
+                    })
+                    .inner;
+                if apply.clicked() {
+                    if self.text.trim() == saved {
+                        return true;
+                    }
+                    self.apply(handle, epoch);
+                }
+                kit::button(ui, "band.producer.brief.cancel", "Cancel").clicked()
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn brief_follows_external_edits_until_touched_and_keeps_rejected_text() {
+        let (handle, _ports, _) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let wait = Duration::from_secs(2);
+        let write = |saved: &str| {
+            handle
+                .submit(Transaction {
+                    author: Author::Api,
+                    label: "External edit".into(),
+                    at: At::Now,
+                    cmds: vec![Command::SetBrief { text: saved.into() }],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+        };
+        let outcome = |draft: &BriefDraft| {
+            let mut select = crossbeam_channel::Select::new();
+            select.recv(draft.pending.as_ref().unwrap());
+            select
+                .ready_timeout(wait)
+                .expect("conductor processed the brief");
+        };
+        let mut draft = BriefDraft::new("");
+        write("More bass");
+        assert!(!draft.refresh(&handle.view().session.project.brief));
+        assert_eq!(draft.text, "More bass");
+        draft.text = "More bass and brass".into();
+
+        // Another writer wins after our frame but before the checked transaction.
+        write("Keep it sparse");
+        let external = handle.view();
+        draft.apply(&handle, external.epoch());
+        outcome(&draft);
+        assert!(!draft.refresh(&handle.view().session.project.brief));
+        assert!(
+            draft
+                .error
+                .as_ref()
+                .is_some_and(|s| s.contains("brief changed"))
+        );
+        assert_eq!(draft.original, "More bass");
+        assert_eq!(draft.text, "More bass and brass");
+        assert_eq!(handle.view().history_cursor, external.history_cursor);
+        assert_eq!(handle.view().session.project.brief, "Keep it sparse");
+
+        draft.keep("Keep it sparse");
+        draft.apply(&handle, external.epoch());
+        outcome(&draft);
+        assert!(draft.refresh(&handle.view().session.project.brief));
+        assert_eq!(handle.view().session.project.brief, "More bass and brass");
     }
 }
