@@ -120,7 +120,7 @@ impl Panel {
             ui.label("No matching parameters");
         }
         // Four knobs per row, with the full plugin list virtualized.
-        egui::ScrollArea::vertical()
+        let grid = egui::ScrollArea::vertical()
             .id_salt((&base, "params"))
             .max_height(tokens::KNOB_SIZE * 4.0)
             .show_rows(
@@ -138,6 +138,15 @@ impl Panel {
                     }
                 },
             );
+        let viewport = ui.interact(
+            grid.inner_rect.intersect(ui.clip_rect()),
+            grid.id.with("viewport"),
+            egui::Sense::hover(),
+        );
+        viewport.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ScrollView, true, "Parameter grid")
+        });
+        crate::ui::probe::identify(&viewport, &format!("{base}.parameters.viewport"));
     }
 
     fn parameter(

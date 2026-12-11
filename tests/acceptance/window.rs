@@ -13,7 +13,7 @@ pub(super) fn command(app: &App, command: Value) -> Value {
     reply
 }
 
-pub(super) fn screens(app: &App, instrument: &str) {
+pub(super) fn screens(app: &App, instrument: &str) -> (String, u64) {
     let track = command(app, json!({"cmd":"add_track","name":"Lead"}))["created"][0]["track"]
         .as_u64()
         .unwrap();
@@ -67,32 +67,80 @@ pub(super) fn screens(app: &App, instrument: &str) {
         "points":[{"tick":0,"value":param.min},{"tick":960,"value":param.max}]}),
     );
 
-    for (i, (tab, content, slug)) in [
-        ("Piano roll", "Grid", "piano-roll"),
-        ("Steps", "C4 step 1", "steps"),
-        ("Automation", "Point at 960", "automation"),
-        ("Scenes & song", "+ Scene to chain", "scenes-song"),
-        ("Timeline", "Change tempo there", "timeline"),
-        ("MIDI monitor", "Panic", "midi-monitor"),
-        ("Mixer routing", "+ Bus", "mixer-routing"),
-        ("MIDI routing", "Project routes", "midi-routing"),
-        ("Devices", "Reload profiles", "devices"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        app.click(&app.find(tab));
-        app.until(&format!("{tab} is open"), 5.0, |app| {
-            let tree = app.tree();
-            tree.find(content)?;
-            tree.find(tab)?.toggled.filter(|on| *on)
-        });
-        if tab == "Timeline" {
-            app.find(&format!("Clip {clip} at 0"));
+    let cell = format!("scenes.cell.{scene}.{track}.select");
+    let roll = format!("clip.{clip}.roll");
+    let steps = format!("clip.{clip}.steps");
+    let automation = format!("clip.{clip}.automation");
+    let snap = format!("clip.{clip}.view.grid");
+    let first_step = format!("clip.{clip}.step.0.60");
+    let point = format!("clip.{clip}.automation.point.960");
+    let placement = format!("timeline.placement.{track}.0");
+
+    let pages: [(&str, &str, &[&str], &str); 9] = [
+        (
+            "Piano roll",
+            "piano-roll",
+            &["view.scenes", &cell, &roll],
+            &snap,
+        ),
+        (
+            "Steps",
+            "steps",
+            &["view.scenes", &cell, &steps],
+            &first_step,
+        ),
+        (
+            "Automation",
+            "automation",
+            &["view.scenes", &cell, &automation],
+            &point,
+        ),
+        (
+            "Scenes & song",
+            "scenes-song",
+            &["view.scenes"],
+            "song.chain",
+        ),
+        ("Timeline", "timeline", &["view.timeline"], &placement),
+        (
+            "MIDI monitor",
+            "midi-monitor",
+            &["view.studio", "studio.monitor"],
+            "midi.panic",
+        ),
+        (
+            "Mixer routing",
+            "mixer-routing",
+            &["view.studio", "studio.mixer"],
+            "mixer.bus.add",
+        ),
+        (
+            "MIDI routing",
+            "midi-routing",
+            &["view.studio", "studio.routing"],
+            "studio.routing.scope.project",
+        ),
+        (
+            "Devices",
+            "devices",
+            &["view.studio", "studio.devices"],
+            "studio.profiles.reload",
+        ),
+    ];
+    for (i, (name, slug, path, content)) in pages.into_iter().enumerate() {
+        for id in path {
+            app.click(&app.by_id(id));
         }
+        let selected = path.last().unwrap();
+        app.until(&format!("{name} is open"), 5.0, |app| {
+            let tree = app.tree();
+            tree.by_id(content)?.bounds?;
+            tree.by_id(selected)?.toggled.filter(|on| *on)
+        });
         app.shot(&format!("tab-{i}-{slug}"));
-        menu_shots::menus(app, tab, &param.name);
+        menu_shots::menus(app, name, track, clip, scene, &param);
     }
+    (cell, clip)
 }
 
 /// Put a fixture clip in Scenes and return the ID of the cell that selects it.
