@@ -104,7 +104,22 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     let plugin = [json!("clap:synth"), json!("clap:other"), Value::Null];
     let den = [2, 4, 8][rng.next(3) as usize];
     let locking = ["lock", "unlock"][rng.next(2) as usize];
-    let modulator = json!({ "shape": "saw", "period_ticks": 960, "min": 0.0, "max": 1.0 });
+    // Every shape; an empty step list or a level outside 0..=1 now and then is refused.
+    let shapes = [
+        "sine", "triangle", "square", "saw", "random", "step", "envelope",
+    ];
+    let shape = shapes[rng.next(7) as usize];
+    let levels = [json!([0.0, 0.5, 1.0]), json!([]), json!([0.25, 1.5])];
+    let mut modulator = json!({ "shape": shape, "period_ticks": 960, "min": 0.0, "max": 1.0 });
+    match shape {
+        "random" => modulator["seed"] = json!(rng.next(100)),
+        "step" => modulator["steps"] = rng.of(&levels).clone(),
+        "envelope" => {
+            modulator["envelope"] = json!({ "attack_ticks": rng.next(480), "decay_ticks": rng.next(480),
+                "sustain": f64::from(rng.next(6)) / 4.0 - 0.25, "release_ticks": rng.next(480) });
+        }
+        _ => {}
+    }
     // A gain in 0..=2 and a pan in -1..=1.
     let (gain, pan) = (
         f64::from(rng.next(5)) / 2.0,
