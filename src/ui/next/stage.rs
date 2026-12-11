@@ -1,7 +1,616 @@
-//! The current jam and its upcoming section.
+//! Full-width performance view of the conductor clock and the band leader's published state.
 
-use super::Workspace;
+use egui::{
+    Align, Color32, Direction, Frame, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
+};
 
-pub(super) fn show(ui: &mut egui::Ui, _workspace: &mut Workspace) {
-    ui.heading("Jam");
+use super::{Workspace, kit, style, tokens as t};
+use crate::{
+    agent::{self, Activity, PRODUCER, jam::Sections},
+    command::Author,
+    conductor::View,
+    engine::supervisor::{Level, ListenPoint},
+    model::{Clip, Project, Scene, Track},
+    ui::probe,
+};
+
+struct Band {
+    jam: bool,
+    heat: f32,
+    section: String,
+    sections: Option<Sections>,
+    agents: Vec<(String, Activity)>,
+}
+
+struct Stage<'a> {
+    band: Band,
+    view: &'a View,
+    project: &'a Project,
+    tick: u64,
+    playing: bool,
+    levels: Vec<Level>,
+}
+
+pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
+    let (playing, tick) = workspace.handle.clock();
+    let project = view.project_at(tick);
+    let band = workspace.agent.status(|s| Band {
+        jam: s.jam,
+        heat: s.heat,
+        section: s.section.clone(),
+        sections: s.sections.clone(),
+        agents: std::iter::once(PRODUCER.to_owned())
+            .chain(s.players.iter().filter(|name| *name != PRODUCER).cloned())
+            .map(|name| {
+                let activity = s.activity(&name);
+                (name, activity)
+            })
+            .collect(),
+    });
+    let stage = Stage {
+        band,
+        view,
+        project,
+        tick: tick as u64,
+        playing,
+        levels: workspace
+            .engine
+            .supervisor
+            .as_ref()
+            .map(|s| s.levels())
+            .unwrap_or_default(),
+    };
+    let room = ui.available_rect_before_wrap();
+    let height = room.height();
+    let warmth = warmth(
+        stage.band.heat,
+        stage.playing && stage.band.jam,
+        ui.input(|i| i.time),
+    );
+    let mut mesh = egui::Mesh::default();
+    let glow = t::GROUND.lerp_to_gamma(t::HEAT, warmth);
+    for (point, color) in [
+        (room.left_top(), t::GROUND),
+        (room.right_top(), t::GROUND),
+        (room.left_bottom(), glow),
+        (room.right_bottom(), glow),
+    ] {
+        mesh.colored_vertex(point, color);
+    }
+    mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+    ui.painter().add(mesh);
+
+    egui::ScrollArea::vertical()
+        .id_salt("stage.room")
+        .show(ui, |ui| {
+            Frame::new().inner_margin(t::SPACE_XL as i8).show(ui, |ui| {
+                let width = ui.available_width();
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Body,
+                    egui::FontId::proportional(t::STAGE_BODY),
+                );
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Monospace,
+                    egui::FontId::monospace(t::STAGE_BODY),
+                );
+                ui.spacing_mut().item_spacing = vec2(t::SPACE_LG, t::SPACE_SM);
+                if width >= t::STAGE_HERO_MIN {
+                    ui.columns(3, |cols| {
+                        stage.current(&mut cols[0]);
+                        stage.clock(&mut cols[1]);
+                        cols[2].with_layout(Layout::top_down(Align::RIGHT), |ui| stage.next(ui));
+                    });
+                } else {
+                    stage.current(ui);
+                    stage.clock(ui);
+                    stage.next(ui);
+                }
+                ui.add_space(t::SPACE_LG);
+                let across =
+                    ((width + t::SPACE_LG) / (t::STAGE_CARD_MIN + t::SPACE_LG)).floor() as usize;
+                let across = across.clamp(1, stage.band.agents.len());
+                let card_height = if stage.band.agents.len() == across {
+                    (height - t::STAGE_VERTICAL_CHROME)
+                        .clamp(t::STAGE_CARD_SHORT, t::STAGE_CARD_TALL)
+                } else {
+                    t::STAGE_CARD_SHORT
+                };
+                for row in stage.band.agents.chunks(across) {
+                    ui.columns(across, |cols| {
+                        for ((name, activity), ui) in row.iter().zip(cols) {
+                            ui.push_id(name, |ui| {
+                                stage.card(ui, name, *activity, card_height, warmth)
+                            });
+                        }
+                    });
+                }
+                ui.add_space(t::SPACE_MD);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Heat");
+                    let mut pct = stage.band.heat * 100.0;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = t::STAGE_HEAT_LENGTH;
+                        ui.visuals_mut().selection.bg_fill = t::HEAT;
+                        let response = ui.add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .integer()
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        probe::identify(
+                            &response.clone().accessible_name("Jam heat"),
+                            "stage.heat",
+                        );
+                        let value = ui.add(
+                            egui::DragValue::new(&mut pct)
+                                .range(0.0..=100.0)
+                                .fixed_decimals(0)
+                                .suffix("%")
+                                .update_while_editing(false),
+                        );
+                        probe::identify(
+                            &value.clone().accessible_name("Jam heat percent"),
+                            "stage.heat.value",
+                        );
+                        if response.changed() || value.changed() {
+                            workspace.agent.set_heat(pct / 100.0);
+                        }
+                    });
+                    stage.ribbon(ui);
+                    if kit::pill(ui, "stage.jam", "Jam", stage.band.jam).clicked() {
+                        workspace.agent.jam(!stage.band.jam);
+                    }
+                });
+            });
+        });
+}
+
+/// At zero heat the room is neutral. During a jam the accent breathes faster and further as heat rises.
+fn warmth(heat: f32, running: bool, time: f64) -> f32 {
+    let phase = time * std::f64::consts::TAU * f64::from(heat) / f64::from(t::PULSE_SECONDS);
+    let pulse = if running {
+        phase.sin() as f32 * heat
+    } else {
+        0.0
+    };
+    heat * (t::STAGE_WARMTH + t::STAGE_BREATH * pulse)
+}
+
+fn named(ui: &mut Ui, id: &str, text: RichText) {
+    probe::identify(&ui.label(text), id);
+}
+
+fn scene_name<'a>(scene: Option<&'a Scene>, fallback: &'a str) -> &'a str {
+    scene.map_or(fallback, |s| s.name.as_str())
+}
+
+impl Stage<'_> {
+    fn current_scene(&self) -> Option<&Scene> {
+        self.project.scene(self.band.sections.as_ref()?.current?)
+    }
+
+    fn next_scene(&self) -> Option<&Scene> {
+        self.project.scene(self.band.sections.as_ref()?.next?)
+    }
+
+    fn bar(&self) -> u64 {
+        self.tick / u64::from(self.project.tempo.bar_ticks())
+    }
+
+    fn countdown(&self) -> String {
+        match &self.band.sections {
+            Some(_) if self.band.heat == 0.0 => "Heat at zero · section parked".into(),
+            Some(s) => {
+                let left = u64::from(s.switch_bar).saturating_sub(self.bar());
+                let unit = if left == 1 { "bar" } else { "bars" };
+                format!("in {left} {unit}, at bar {}", u64::from(s.switch_bar) + 1)
+            }
+            None => "Jam stopped".into(),
+        }
+    }
+
+    fn current(&self, ui: &mut Ui) {
+        ui.weak("Now playing");
+        let text = scene_name(
+            self.current_scene(),
+            if self.band.jam {
+                "Live clips"
+            } else {
+                "Jam off"
+            },
+        );
+        named(
+            ui,
+            "stage.current",
+            RichText::new(text).size(t::DISPLAY).strong(),
+        );
+        if self.band.jam {
+            let tempo = self.project.tempo;
+            let beat = (self.tick % u64::from(tempo.bar_ticks())) * u64::from(tempo.num)
+                / u64::from(tempo.bar_ticks());
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), t::SPACE_LG), Sense::hover());
+            let beats = usize::from(tempo.num);
+            for n in 0..beats {
+                let l = egui::lerp(rect.x_range(), n as f32 / beats as f32);
+                let r = egui::lerp(rect.x_range(), (n + 1) as f32 / beats as f32) - t::SPACE_XS;
+                if r > l {
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(pos2(l, rect.top()), pos2(r, rect.bottom())),
+                        t::RADIUS_SMALL,
+                        if n as u64 <= beat {
+                            t::TEXT
+                        } else {
+                            t::CONTROL
+                        },
+                    );
+                }
+            }
+            named(
+                ui,
+                "stage.progress",
+                RichText::new(&self.band.section).monospace(),
+            );
+        }
+    }
+
+    fn clock(&self, ui: &mut Ui) {
+        let tempo = self.project.tempo;
+        let bar_ticks = u64::from(tempo.bar_ticks());
+        let beat = (self.tick % bar_ticks) * u64::from(tempo.num) / bar_ticks + 1;
+        style::panel()
+            .inner_margin(t::SPACE_MD as i8)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    named(
+                        ui,
+                        "stage.position",
+                        RichText::new(format!("{}.{}", self.bar() + 1, beat))
+                            .monospace()
+                            .size(t::NUMERAL_DISPLAY),
+                    );
+                    named(
+                        ui,
+                        "stage.tempo",
+                        RichText::new(format!(
+                            "{:.1} BPM   {}/{}",
+                            self.view.effective_bpm, tempo.num, tempo.den
+                        ))
+                        .monospace(),
+                    );
+                    ui.weak(if self.playing {
+                        "Transport playing"
+                    } else {
+                        "Transport stopped"
+                    });
+                });
+            });
+    }
+
+    fn next(&self, ui: &mut Ui) {
+        ui.weak("Next");
+        named(
+            ui,
+            "stage.next",
+            RichText::new(scene_name(self.next_scene(), "—"))
+                .size(t::DISPLAY)
+                .color(t::TEXT_MUTED)
+                .strong(),
+        );
+        named(
+            ui,
+            "stage.countdown",
+            RichText::new(self.countdown()).monospace(),
+        );
+        if self.next_scene().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                for (name, _) in &self.band.agents {
+                    if name != PRODUCER {
+                        badge(
+                            ui,
+                            &format!("{name} {}", self.delivery(name)),
+                            t::AGENT_TEXT,
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    fn delivery(&self, name: &str) -> &'static str {
+        if self
+            .band
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.owed.iter().any(|who| who == name))
+        {
+            "owes a part"
+        } else if self
+            .next_scene()
+            .is_some_and(|scene| agent::jam::composed(self.project, scene.id, name))
+        {
+            "ready"
+        } else {
+            "no part"
+        }
+    }
+
+    fn ribbon(&self, ui: &mut Ui) {
+        for scene in &self.project.scenes {
+            let current = self.current_scene().is_some_and(|s| s.id == scene.id);
+            let next = self.next_scene().is_some_and(|s| s.id == scene.id);
+            let (fg, bg) = if current {
+                (t::GROUND, t::TEXT)
+            } else {
+                (t::TEXT, t::PANEL)
+            };
+            Frame::new()
+                .corner_radius(t::RADIUS_PILL)
+                .fill(bg)
+                .stroke(Stroke::new(t::HAIRLINE, if next { t::AGENT } else { bg }))
+                .inner_margin(egui::Margin::symmetric(
+                    t::SPACE_LG as i8,
+                    t::SPACE_XS as i8,
+                ))
+                .show(ui, |ui| {
+                    ui.colored_label(fg, &scene.name);
+                });
+        }
+    }
+
+    fn card(&self, ui: &mut Ui, name: &str, activity: Activity, height: f32, warmth: f32) {
+        let busy = activity != Activity::Idle;
+        let frame = style::panel()
+            .fill(t::RAISED.lerp_to_gamma(t::HEAT, warmth * t::STAGE_CARD_TINT))
+            .stroke(Stroke::new(
+                if busy { t::STROKE_WIDTH } else { t::HAIRLINE },
+                if busy { t::AGENT } else { t::LINE },
+            ))
+            .inner_margin(t::SPACE_LG as i8);
+        frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(height);
+            let tracks: Vec<_> = self
+                .project
+                .tracks
+                .iter()
+                .filter(|tr| tr.owner.as_deref() == Some(name))
+                .map(AsRef::as_ref)
+                .collect();
+            ui.horizontal(|ui| {
+                Frame::new()
+                    .fill(t::CONTROL)
+                    .corner_radius(t::RADIUS_PILL)
+                    .inner_margin(t::SPACE_MD as i8)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(name.chars().next().unwrap_or_default().to_string())
+                                .strong(),
+                        );
+                    });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(name).strong().size(t::HEADING));
+                    ui.weak(if name == PRODUCER {
+                        "Leads the band".to_owned()
+                    } else {
+                        tracks
+                            .iter()
+                            .map(|tr| tr.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    });
+                });
+            });
+            let work = match activity {
+                Activity::Idle => "Idle",
+                Activity::Answering => "Answering",
+                Activity::Planning => "Planning",
+                Activity::Composing => "Writing",
+                Activity::Touching => "Adjusting",
+                Activity::Listening => "Listening",
+            };
+            named(
+                ui,
+                &format!("stage.agent.{name}.activity"),
+                RichText::new(work)
+                    .strong()
+                    .color(if busy { t::AGENT_TEXT } else { t::TEXT }),
+            );
+            let next = self.next_scene();
+            if name == PRODUCER {
+                ui.weak("Section plan");
+                Frame::new()
+                    .fill(t::PANEL)
+                    .corner_radius(t::RADIUS_MEDIUM)
+                    .inner_margin(t::SPACE_MD as i8)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(height * t::STAGE_PREVIEW_SHARE);
+                        ui.label("Up next");
+                        ui.label(
+                            RichText::new(scene_name(next, "No scene planned")).size(t::HEADING),
+                        );
+                        if next.is_some() {
+                            ui.monospace(self.countdown());
+                        }
+                    });
+            } else {
+                self.player_part(ui, name, &tracks, height * t::STAGE_PREVIEW_SHARE);
+                for tr in &tracks {
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, &tr.name, track_color(tr));
+                        if let Some(level) = self
+                            .levels
+                            .iter()
+                            .find(|m| m.point == ListenPoint::Track(tr.id))
+                        {
+                            let peak = level.level[0].max(level.level[1]);
+                            kit::meter(
+                                ui,
+                                &format!("stage.track.{}.level", tr.id.0),
+                                &format!("{} level", tr.name),
+                                Direction::LeftToRight,
+                                peak,
+                            );
+                            ui.monospace(if peak > 0.0 {
+                                format!("{:.1} dB", 20.0 * peak.log10())
+                            } else {
+                                "−∞ dB".into()
+                            });
+                        }
+                    });
+                }
+            }
+            if let Some(entry) = self
+                .view
+                .log
+                .iter()
+                .rev()
+                .find(|entry| matches!(&entry.author,Author::Agent(who) if who==name))
+            {
+                ui.weak(format!("Last change · {}", entry.label));
+            }
+        });
+    }
+    fn player_part(&self, ui: &mut Ui, name: &str, tracks: &[&Track], height: f32) {
+        let next = self.next_scene();
+        let owed = self
+            .band
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.owed.iter().any(|who| who == name));
+        let prepared =
+            next.is_some_and(|scene| tracks.iter().any(|t| scene.clips.contains_key(&t.id)));
+        if let Some(scene) = next {
+            named(
+                ui,
+                &format!("stage.agent.{name}.delivery"),
+                RichText::new(format!("{} · {}", scene.name, self.delivery(name)))
+                    .color(t::AGENT_TEXT),
+            );
+        }
+        let parts: Vec<_> = tracks
+            .iter()
+            .filter_map(|&track| {
+                let id = if prepared || owed {
+                    *next?.clips.get(&track.id)?
+                } else {
+                    self.view.active_at(track.id, self.tick)?.clip
+                };
+                let clip = track.clips.iter().find(|c| c.id == id)?;
+                Some((track, clip.as_ref()))
+            })
+            .collect();
+        Frame::new()
+            .fill(t::PANEL)
+            .corner_radius(t::RADIUS_MEDIUM)
+            .inner_margin(t::SPACE_MD as i8)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(if prepared {
+                        "Next part"
+                    } else if owed {
+                        "Waiting for part"
+                    } else {
+                        "Playing clips"
+                    });
+                    if let Some(s) = &self.band.sections
+                        && (owed || prepared)
+                    {
+                        let when = if self.band.heat == 0.0 {
+                            "Section parked".into()
+                        } else {
+                            format!(
+                                "{} bar {}",
+                                if owed { "Due by" } else { "Lands at" },
+                                u64::from(s.switch_bar) + 1
+                            )
+                        };
+                        named(
+                            ui,
+                            &format!("stage.agent.{name}.landing"),
+                            RichText::new(when).small().color(t::AGENT_TEXT),
+                        );
+                    }
+                });
+                notes(ui, &parts, height);
+            });
+    }
+}
+
+fn badge(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(t::CONTROL)
+        .corner_radius(t::RADIUS_PILL)
+        .inner_margin(egui::Margin::symmetric(
+            t::SPACE_SM as i8,
+            t::SPACE_XS as i8,
+        ))
+        .show(ui, |ui| {
+            ui.colored_label(color, text);
+        });
+}
+
+fn track_color(track: &Track) -> Color32 {
+    t::TRACKS[usize::from(track.color) % t::TRACKS.len()].1
+}
+
+/// Miniature piano rolls use the clip's actual timing and pitch, with one lane per track.
+fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
+    if parts.is_empty() {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), height),
+            Layout::centered_and_justified(Direction::TopDown),
+            |ui| {
+                ui.weak("No clip");
+            },
+        );
+        return;
+    }
+    let lane = height / parts.len() as f32;
+    for &(track, clip) in parts {
+        ui.label(RichText::new(&clip.name).color(track_color(track)).small());
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(
+                ui.available_width(),
+                (lane - t::BODY - t::SPACE_SM).max(t::SPACE_LG),
+            ),
+            Sense::hover(),
+        );
+        let min = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
+        let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
+        for n in clip.notes.iter() {
+            let pitch = f32::from(n.pitch - min + 1) / (f32::from(max - min) + 2.0);
+            let x = |tick: u32| {
+                egui::lerp(
+                    rect.x_range(),
+                    (tick as f32 / clip.len.max(1) as f32).clamp(0.0, 1.0),
+                )
+            };
+            let x0 = x(n.start);
+            let x1 = x(n.start.saturating_add(n.len))
+                .max(x0 + t::HAIRLINE)
+                .min(rect.right());
+            let y = rect.bottom() - pitch * rect.height();
+            ui.painter().rect_filled(
+                Rect::from_min_max(pos2(x0, y), pos2(x1, y + t::SPACE_XS)),
+                t::RADIUS_MARKER,
+                track_color(track),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zero_heat_is_neutral_and_a_stopped_jam_does_not_pulse() {
+        assert_eq!(warmth(0.0, true, 9.0), 0.0);
+        assert_eq!(warmth(0.8, false, 0.0), warmth(0.8, false, 9.0));
+        assert!(warmth(0.8, true, 0.5) > warmth(0.8, true, 1.5));
+        assert!(warmth(0.8, true, 1.5) > warmth(0.2, true, 0.5));
+    }
 }
