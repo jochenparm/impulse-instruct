@@ -20,6 +20,10 @@ pub(super) struct Edit {
     name: String,
     plugin: Option<String>,
     value: Modulator,
+    /// The draft as taken from the project; while `value` still equals it, the draft is clean.
+    taken: Modulator,
+    /// The saved modulator when the draft was last compared, once the window has shown it.
+    seen: Option<Option<Modulator>>,
 }
 
 impl Edit {
@@ -50,6 +54,8 @@ impl Edit {
             cc_picker: false,
             name,
             plugin: None,
+            taken: value.clone(),
+            seen: None,
             value,
         }
     }
@@ -70,8 +76,32 @@ impl Edit {
             cc_picker: false,
             name,
             plugin: Some(device.plugin.clone()),
+            taken: value.clone(),
+            seen: None,
             value,
         }
+    }
+
+    /// Take another writer's change to the same target, unless the user has edited the draft.
+    fn refresh(&mut self, saved: Option<&Modulator>) {
+        let seen = self.seen.get_or_insert_with(|| saved.cloned());
+        if seen.as_ref() == saved {
+            return;
+        }
+        if self.value == self.taken
+            && let Some(now) = saved
+        {
+            self.value = now.clone();
+            self.taken = now.clone();
+        }
+        *seen = saved.cloned();
+    }
+
+    /// Start again from what is saved for a newly chosen target.
+    fn retarget(&mut self, value: Modulator) {
+        self.taken = value.clone();
+        self.value = value;
+        self.seen = None;
     }
 }
 
@@ -101,6 +131,16 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
         *draft = None;
         return;
     }
+    edit.refresh(
+        chain
+            .view
+            .session
+            .project
+            .modulators
+            .iter()
+            .find(|m| m.track == edit.track && m.target == edit.target)
+            .map(|m| &m.modulator),
+    );
     let mut open = true;
     let mut applied = false;
     egui::Window::new(format!("Modulation · {}", edit.name))
@@ -117,8 +157,11 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
                     );
                     identify(&control, "modulator.target.cc", "Controller");
                     if control.changed() {
-                        edit.value =
-                            Edit::cc_value(&chain.view.session.project, edit.track, edit.target);
+                        edit.retarget(Edit::cc_value(
+                            &chain.view.session.project,
+                            edit.track,
+                            edit.target,
+                        ));
                     }
                 }
                 if chain.track.midi_out.is_none() {
@@ -213,6 +256,36 @@ mod tests {
         assert_eq!(
             Edit::cc_value(&project, t.id, ModTarget::Cc { controller: 2 }).max,
             127.0
+        );
+    }
+
+    #[test]
+    fn a_clean_draft_follows_another_writer_and_an_edited_one_stays() {
+        let t = Track::new(TrackId(0), "Keys".into(), Role::Other);
+        let saved = Modulator::default();
+        let mut edit = Edit::saved(&t, ModTarget::Cc { controller: 1 }, "CC".into(), saved);
+        edit.refresh(Some(&Modulator::default()));
+        let theirs = Modulator {
+            min: 0.25,
+            ..Default::default()
+        };
+        edit.refresh(Some(&theirs));
+        assert_eq!(
+            edit.value, theirs,
+            "a clean draft takes the new saved value"
+        );
+        edit.value.max = 0.5;
+        let again = Modulator {
+            min: 0.75,
+            ..Default::default()
+        };
+        edit.refresh(Some(&again));
+        assert_eq!(edit.value.max, 0.5, "the user's edit is kept");
+        assert_eq!(edit.value.min, 0.25);
+        edit.refresh(None);
+        assert_eq!(
+            edit.value.max, 0.5,
+            "a removal leaves the draft to apply again"
         );
     }
 
