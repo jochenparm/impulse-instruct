@@ -73,7 +73,7 @@ fn take_notes(state: &Value, track: i64) -> Option<&Vec<Value>> {
 }
 
 fn play_and_record(opts: Opts, instrument: &str) {
-    let app = App::start(opts);
+    let app = App::start(Opts { ui: "next", ..opts });
     let armed = cmd(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
         .as_i64()
         .unwrap();
@@ -92,9 +92,9 @@ fn play_and_record(opts: Opts, instrument: &str) {
             .then_some(())
     });
 
-    app.click(&app.find("MIDI monitor"));
-    app.click(&app.find("Record: off"));
-    app.click(&app.near("Keys", "Off"));
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("midi.record-arm"));
+    app.click(&app.by_id(&format!("midi.record-arm.{armed}")));
     app.until("track armed while stopped", 5.0, |app| {
         let perf = &get(app, "/api/project")["performance"];
         (perf["record"] == armed && perf["playing"] == false).then_some(())
@@ -127,17 +127,19 @@ fn play_and_record(opts: Opts, instrument: &str) {
     assert!((hz - 440.0).abs() < 5.0, "live A4 was {hz} Hz");
     wait_for_release(&app, &keyboard, 69, 100);
 
-    app.click(&app.find("PLAY"));
+    app.click(&app.by_id("transport.play"));
     // The conductor can accept Play before the audio callback starts the clock.
     app.until("PLAY lit and transport past the first tick", 5.0, |app| {
         let tree = app.tree();
-        (tree.find("PLAY")?.toggled == Some(true) && tree.find("1.1.000").is_none()).then_some(())
+        (tree.by_id("transport.play")?.toggled == Some(true)
+            && tree.by_id("transport.position")?.name()? != "1.1.000")
+            .then_some(())
     });
     for (pitch, velocity) in [(61, 87), (64, 101)] {
         keyboard.note_to(receiver, pitch, velocity, 250);
         wait_for_release(&app, &keyboard, pitch, velocity);
     }
-    app.click(&app.find("STOP"));
+    app.click(&app.by_id("transport.stop"));
     let notes = app.until("recorded take", 5.0, |app| {
         let state = get(app, "/api/project");
         if state["performance"]["playing"] != false {
@@ -161,7 +163,7 @@ fn play_and_record(opts: Opts, instrument: &str) {
     assert!(notes[0]["start"].as_u64().unwrap() < notes[1]["start"].as_u64().unwrap());
 
     // Read the incoming rows in the real monitor. The outgoing rows name the track.
-    app.click(&app.find("In"));
+    app.click(&app.by_id("monitor.filter.direction.in"));
     app.until("incoming notes visible in the monitor", 5.0, |app| {
         let tree = app.tree();
         let labels: Vec<_> = tree
