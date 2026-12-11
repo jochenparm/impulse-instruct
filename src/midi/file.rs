@@ -616,6 +616,7 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
         .map(|bytes| Parsed::read(bytes))
         .collect::<Result<_, _>>()?;
     if let [file] = parsed.as_slice()
+        && project.tempo_changes.is_empty()
         && untouched(project, project.midi_files[0].first_id, file)
     {
         return Ok(raw.into_iter().next().unwrap());
@@ -656,6 +657,16 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
     if edits.tempo {
         master.push((
             0,
+            0,
+            TrackEventKind::Meta(MetaMessage::Tempo(micros.into())),
+        ));
+    }
+    // Where the timeline changes tempo.
+    for change in &project.tempo_changes {
+        let micros = (60_000_000.0 / change.bpm).round().clamp(1.0, 16_777_215.0) as u32;
+        let at = INTERNAL.map(scale, u64::from(change.tick))?;
+        master.push((
+            at,
             0,
             TrackEventKind::Meta(MetaMessage::Tempo(micros.into())),
         ));

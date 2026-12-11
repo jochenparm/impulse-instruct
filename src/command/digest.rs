@@ -329,6 +329,15 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             )
         }
         Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
+        Command::SetTempoChange {
+            tick,
+            bpm: Some(bpm),
+        } => {
+            format!("set the tempo to {bpm} BPM from tick {tick} of the song")
+        }
+        Command::SetTempoChange { tick, bpm: None } => {
+            format!("removed the tempo change at tick {tick} of the song")
+        }
         Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
         Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),
         Command::SetBrief { text } if text.trim().is_empty() => "cleared the brief".into(),

@@ -33,6 +33,8 @@ pub(super) struct Timeline {
     files: super::midi_file::Files,
     export: super::bounce::Export,
     section_bars: u16,
+    tempo_bar: u32,
+    tempo_bpm: f64,
 }
 
 impl Default for Timeline {
@@ -48,6 +50,8 @@ impl Default for Timeline {
             files: Default::default(),
             export: Default::default(),
             section_bars: 1,
+            tempo_bar: 2,
+            tempo_bpm: 120.0,
         }
     }
 }
@@ -120,6 +124,47 @@ impl Timeline {
                         }),
                     },
                 );
+            }
+        });
+        // Where the song changes tempo.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tempo from bar");
+            ui.add(DragValue::new(&mut self.tempo_bar).range(2..=(u32::MAX / bar).max(2)));
+            ui.add(
+                DragValue::new(&mut self.tempo_bpm)
+                    .range(20.0..=400.0)
+                    .speed(0.25)
+                    .fixed_decimals(1)
+                    .suffix(" BPM"),
+            );
+            if ui.button("Change tempo there").clicked() {
+                handle.user(
+                    "Set tempo change",
+                    Command::SetTempoChange {
+                        tick: (self.tempo_bar - 1).saturating_mul(bar),
+                        bpm: Some(self.tempo_bpm),
+                    },
+                );
+            }
+            for change in &project.tempo_changes {
+                let at = match change.tick % bar {
+                    0 => format!("bar {}", change.tick / bar + 1),
+                    _ => format!("tick {}", change.tick),
+                };
+                ui.label(format!("{at}: {:.1} BPM", change.bpm));
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Remove this tempo change")
+                    .clicked()
+                {
+                    handle.user(
+                        "Remove tempo change",
+                        Command::SetTempoChange {
+                            tick: change.tick,
+                            bpm: None,
+                        },
+                    );
+                }
             }
         });
         let selected = self.selected.and_then(|(id, start)| {

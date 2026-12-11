@@ -1418,7 +1418,9 @@ impl Conductor {
             let mut snap = compile_playback(&session.project, &session.perf, switch_at);
             snap.epoch = self.opened.as_ref().map_or(0, |o| o.rev);
             if let Some((_, bpm)) = self.tempo_source {
+                // An outside clock sets the tempo, the song's changes too.
                 snap.tempo.bpm = bpm;
+                snap.tempo_changes = Arc::default();
             }
             snap
         };

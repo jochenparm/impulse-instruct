@@ -129,7 +129,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         let began = Instant::now();
         let start = state.sample();
         let start_tick = state.tick();
-        let bpm = snap.tempo.bpm;
+        let bpm = crate::sequencer::render::bpm_at(snap, start_tick);
         let was_playing = state.playing;
         let switched = render_with_live(
             snap,

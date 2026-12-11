@@ -36,7 +36,7 @@ use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
 use crate::model::{PPQ, bar_ticks};
-use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, render_with_live};
+use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, bpm_at, render_with_live};
 
 /// Share of a block's period the engine waits for the chains.
 pub const DEADLINE: f64 = 0.85;
@@ -311,6 +311,9 @@ impl Engine {
         let start_tick = self.state.tick();
         let start_sample = self.state.sample();
         let tempo = cur.tempo;
+        // The tempo this block starts at: the playing song's, if it has
+        // changes.
+        let bpm = bpm_at(cur, start_tick);
         // Switching retires the current snapshot: only with room to do so.
         let next = match self.clock.retire.slots() {
             0 => None,
@@ -335,7 +338,7 @@ impl Engine {
         // MIDI leaves as late as the plugins' sound does.
         let heard = heard + Duration::from_secs_f64(self.plan.latency as f64 / sr);
         let rate = match was_playing {
-            true => tempo.bpm * f64::from(PPQ) / 60.0,
+            true => bpm * f64::from(PPQ) / 60.0,
             false => 0.0,
         };
         self.shared.clock.set_anchor(Anchor {
@@ -356,7 +359,7 @@ impl Engine {
             },
             frames: frames as u32,
             sample_pos: start_sample as i64,
-            tempo: tempo.bpm,
+            tempo: bpm,
             beat: start_tick / f64::from(PPQ),
             bar_beat: bar_index * bar / f64::from(PPQ),
             bar: bar_index as i32,
