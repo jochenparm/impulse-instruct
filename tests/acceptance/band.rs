@@ -152,4 +152,32 @@ fn ci_next_band_rail() {
             .then_some(())
         },
     );
+    let mut owners = Vec::new();
+    for index in 0..10 {
+        let (status, made) = app.post(
+            "/api/cmd",
+            json!({"cmd":"add_track","name":format!("Part {index}")}),
+        );
+        assert_eq!(status, 200, "{made}");
+        let id = made["created"][0]["track"].as_u64().unwrap();
+        owners.push(json!({"cmd":"set_owner","track":id,"owner":format!("Player {index}")}));
+    }
+    submit(&app, json!(owners));
+    let (member, footer) = app.until("the band overflows above visible jam controls", 5.0, |a| {
+        let t = a.tree();
+        let card = t.by_id("band.agent.Player 0.name")?;
+        let foot = t.by_id("band.jam.hold")?.bounds?;
+        // A visible first player and footer bracket the independently scrolling region.
+        (card.bounds?[3] < foot[1] && foot[3] <= 1080.0).then(|| (card.clone(), foot))
+    });
+    let y = member.bounds.unwrap()[1];
+    app.scroll_down(&member);
+    app.until("scrolling players keeps the Jam card in place", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("band.agent.Player 0.name")
+            .and_then(|n| n.bounds)
+            .is_none_or(|r| r[1] < y)
+            && t.by_id("band.jam.hold")?.bounds? == footer)
+            .then_some(())
+    });
 }

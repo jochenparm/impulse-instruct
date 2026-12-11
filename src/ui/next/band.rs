@@ -44,6 +44,12 @@ impl Band {
                 .collect();
             (members, s.jam, s.heat, s.sections.clone())
         });
+        egui::Panel::bottom("band.session")
+            .frame(Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                session::show(ui, handle, agent, view, running, heat, sections.as_ref());
+            });
         ScrollArea::vertical()
             .id_salt("band.rail")
             .auto_shrink([false, false])
@@ -127,7 +133,6 @@ impl Band {
                         });
                     });
                 }
-                session::show(ui, handle, agent, view, running, heat, sections.as_ref());
             });
     }
 }
