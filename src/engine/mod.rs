@@ -180,8 +180,6 @@ impl Engine {
         self
     }
 
-    /// Give every block `timeout`, whatever its length: offline, a block
-    /// waits for its plugins rather than keep a period.
     /// Start every track's chain, then every bus's, before waiting for
     /// them, instead of one after another (for helpers on other cores).
     pub fn with_parallel_chains(mut self, parallel: bool) -> Engine {
@@ -189,6 +187,8 @@ impl Engine {
         self
     }
 
+    /// Give every block `timeout`, whatever its length: offline, a block
+    /// waits for its plugins rather than keep a period.
     pub fn with_timeout(mut self, timeout: Duration) -> Engine {
         self.timeout = Some(timeout);
         self

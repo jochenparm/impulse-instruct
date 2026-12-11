@@ -1,7 +1,8 @@
-use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::theme;
 use crate::audio::lin_to_db;
+use crate::engine::device::Chains;
 use crate::engine::meter::EngineLine;
 use crate::engine::supervisor::{Level, SlotState, StripInfo};
 
@@ -97,7 +98,12 @@ pub(super) fn stereo(ui: &mut Ui, name: &str, level: Option<&Level>) {
     });
 }
 
-pub(super) fn engine_line(ui: &mut Ui, line: EngineLine, slots: &[StripInfo]) {
+pub(super) fn engine_line(
+    ui: &mut Ui,
+    line: EngineLine,
+    slots: &[StripInfo],
+    chains: Option<&Chains>,
+) {
     ui.label(format!("Audio load {:.0}%", line.load * 100.0))
         .on_hover_ui(|ui| {
             ui.label(format!(
@@ -128,6 +134,25 @@ pub(super) fn engine_line(ui: &mut Ui, line: EngineLine, slots: &[StripInfo]) {
         });
     ui.label(format!("Limiter {:.1} dB", line.limiter_db))
         .on_hover_text("Gain applied by the master safety limiter");
+    match chains {
+        Some(Chains {
+            refused: Some(why), ..
+        }) => {
+            ui.label(RichText::new("Parallel chains off").color(theme::CHALK))
+                .on_hover_text(format!(
+                    "Asked for, but every chain runs on one core: {why}"
+                ));
+        }
+        Some(Chains { cores, .. }) if !cores.is_empty() => {
+            let list: Vec<String> = cores.iter().map(u16::to_string).collect();
+            ui.label(format!("Chains on {} cores", cores.len()))
+                .on_hover_text(format!(
+                    "Plugin chains run side by side on cores {}",
+                    list.join(", ")
+                ));
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
