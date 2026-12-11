@@ -447,6 +447,32 @@ fn a_clip_that_cannot_be_heard_says_why() {
     assert!((offline.speak)(TrackId(0), silence, None).is_err());
 }
 
+#[test]
+fn a_clip_heard_once_another_project_is_open_is_refused_not_asked() {
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    let opener = conductor.clone();
+    let outside = Outside {
+        // Another project opens while the clip is made into words.
+        hear: Arc::new(move |_| {
+            let opened = opener.open(Session::default(), vec![], Author::Api, "Open");
+            opened.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok("set the tempo to 97".into())
+        }),
+        ..Outside::new(None, "/nonexistent".into()).without_provider()
+    };
+    let agents = agent::spawn_with(conductor, Registry::default(), scripted(speaks), outside);
+    let heard = agents.hear(clip(1.0));
+    let why = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        why,
+        Err("What you said was for the project before; say it again.".into())
+    );
+    assert!(
+        agents.status(|s| s.lines.iter().all(|l| l.who != agent::Who::You)),
+        "the Producer was asked"
+    );
+}
+
 // ─── against the real services ────────────────────────────────────────────────
 
 /// One line there and back: the speech model says it, the transcription
