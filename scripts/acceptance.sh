@@ -34,9 +34,10 @@ cargo build --test acceptance
 
 # The local_ scenarios play Surge XT in all three formats.
 if cargo test --test acceptance -- --ignored --list local_ | grep -q '::local_'; then
-  for bundle in "$HOME/.clap/Surge XT.clap" "$HOME/.vst3/Surge XT.vst3" "$HOME/.lv2/Surge XT.lv2"; do
+  for bundle in "$HOME/.clap/Surge XT.clap" "$HOME/.vst3/Surge XT.vst3" "$HOME/.lv2/Surge XT.lv2" \
+    "$HOME/.clap/Surge XT Effects.clap"; do
     if [[ ! -e "$bundle" ]]; then
-      echo "Missing $bundle: the local_ scenarios need Surge XT." >&2
+      echo "Missing $bundle: the local_ scenarios need Surge XT and its effects." >&2
       exit 1
     fi
   done
@@ -60,7 +61,8 @@ if command -v montage >/dev/null; then
   sheet=()
   for shot in "$run"/*/*.png; do
     scenario=$(basename "$(dirname "$shot")")
-    sheet+=(-label "$scenario/$(basename "$shot" .png)" "$shot")
+    # Shrunk as it is read: a hundred full-size screenshots exhaust montage.
+    sheet+=('(' -label "$scenario/$(basename "$shot" .png)" "$shot" -thumbnail 480x270 ')')
   done
   if (( ${#sheet[@]} )); then
     montage "${sheet[@]}" -tile 4x -geometry 480x270+4+4 "$run/contact-sheet.png"
