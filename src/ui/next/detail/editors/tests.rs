@@ -382,3 +382,40 @@ fn note_ghosts_follow_published_ids_and_clear_when_the_project_lands() {
             .all(|(_, change)| *change == Change::Remove)
     );
 }
+
+#[test]
+fn a_step_names_its_velocity_and_chance() {
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::AddNotes {
+            clip: ClipId(1),
+            notes: vec![
+                NoteSpec {
+                    vel: Some(64),
+                    prob: Some(0.5),
+                    ..note(240, 240, 55)
+                },
+                // A later note in the same sixteenth does not hide the first.
+                note(300, 120, 55),
+            ],
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors {
+        mode: Mode::Steps,
+        ..Default::default()
+    };
+    let tree = frame(&ctx, &mut editors, &h, &h.view(), vec![]);
+    let step = node(&tree, "clip.1.step.1.55");
+    assert_eq!(step.toggled, Some(true));
+    assert_eq!(
+        step.label.as_deref(),
+        Some("G3 step 2, velocity 64, chance 50 %")
+    );
+    assert_eq!(
+        node(&tree, "clip.1.step.2.55").label.as_deref(),
+        Some("G3 step 3")
+    );
+}

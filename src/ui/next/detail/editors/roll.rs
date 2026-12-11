@@ -45,7 +45,7 @@ pub(super) fn black(pitch: u8) -> bool {
 }
 
 /// Louder notes are brighter: velocity 1 is a third of the way from the ground.
-fn shade(color: egui::Color32, vel: u8) -> egui::Color32 {
+pub(super) fn shade(color: egui::Color32, vel: u8) -> egui::Color32 {
     tokens::GROUND.lerp_to_gamma(color, 0.35 + 0.65 * f32::from(vel) / 127.0)
 }
 
