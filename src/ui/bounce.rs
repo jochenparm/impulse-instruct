@@ -161,10 +161,11 @@ impl Export {
                     seconds,
                     ..
                 } => {
-                    ui.label(format!(
+                    let result = ui.label(format!(
                         "Exported {} WAV files ({seconds:.2} s)",
                         files.len()
                     ));
+                    identify(&result, "bounce.result");
                     ui.label(folder.display().to_string());
                 }
                 Status::Failed { error, .. } => {
