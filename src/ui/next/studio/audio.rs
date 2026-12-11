@@ -77,7 +77,6 @@ impl Setup {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, engine: &EngineApi) {
-        ui.heading("Audio output");
         let active = engine.audio.info();
         let playing = active.as_ref().map_or_else(
             || "Audio is off".to_owned(),
@@ -89,7 +88,10 @@ impl Setup {
                 )
             },
         );
-        probe::identify(&ui.label(playing), "studio.audio.playing");
+        super::card(ui, |ui| {
+            ui.heading("Audio output");
+            probe::identify(&ui.monospace(playing), "studio.audio.playing");
+        });
 
         if self.draft.revision.is_none() && self.job.is_none() {
             self.refresh();
@@ -118,73 +120,81 @@ impl Setup {
         self.draft.sync(&engine.audio, &engine.data_dir);
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             let settings = &mut self.draft.settings;
-            probe::identify(&ui.label("Preferred output"), "studio.audio.output");
-            ScrollArea::vertical()
-                .id_salt("studio.outputs")
-                .max_height(tokens::BUTTON_HEIGHT * 4.0)
-                .show(ui, |ui| {
-                    if kit::pill(
-                        ui,
-                        "studio.audio.output.default",
-                        "System default",
-                        settings.audio_device.is_none(),
-                    )
-                    .clicked()
+            super::pair(
+                ui,
+                |ui| {
+                    probe::identify(&ui.heading("Preferred output"), "studio.audio.output");
+                    ScrollArea::vertical()
+                        .id_salt("studio.outputs")
+                        .max_height(tokens::BUTTON_HEIGHT * 4.0)
+                        .show(ui, |ui| {
+                            if kit::pill(
+                                ui,
+                                "studio.audio.output.default",
+                                "System default",
+                                settings.audio_device.is_none(),
+                            )
+                            .clicked()
+                            {
+                                settings.audio_device = None;
+                            }
+                            for d in &self.outputs {
+                                let selected = settings
+                                    .audio_device
+                                    .as_ref()
+                                    .is_some_and(|id| device::names_device(d, id));
+                                if kit::pill(
+                                    ui,
+                                    &format!("studio.audio.output.{}", d.id),
+                                    &d.name,
+                                    selected,
+                                )
+                                .on_hover_text(&d.id)
+                                .clicked()
+                                {
+                                    settings.audio_device = Some(d.id.clone());
+                                }
+                            }
+                        });
+                    if let Some(id) = &settings.audio_device
+                        && self.job.is_none()
+                        && !self.outputs.iter().any(|d| device::names_device(d, id))
                     {
-                        settings.audio_device = None;
+                        ui.label(format!("Saved output unavailable: {id}"));
                     }
-                    for d in &self.outputs {
-                        let selected = settings
-                            .audio_device
-                            .as_ref()
-                            .is_some_and(|id| device::names_device(d, id));
-                        if kit::pill(
-                            ui,
-                            &format!("studio.audio.output.{}", d.id),
-                            &d.name,
-                            selected,
-                        )
-                        .on_hover_text(&d.id)
-                        .clicked()
-                        {
-                            settings.audio_device = Some(d.id.clone());
-                        }
-                    }
-                });
-            if let Some(id) = &settings.audio_device
-                && self.job.is_none()
-                && !self.outputs.iter().any(|d| device::names_device(d, id))
-            {
-                ui.label(format!("Saved output unavailable: {id}"));
-            }
-            let mut automatic = settings.frames.is_none();
-            if probe::identified(
-                ui.checkbox(&mut automatic, "Automatic buffer size"),
-                "studio.audio.auto-frames",
-            )
-            .changed()
-            {
-                settings.frames = if automatic {
-                    None
-                } else {
-                    Some(
-                        active
-                            .as_ref()
-                            .and_then(|a| a.frames)
-                            .unwrap_or(device::DEFAULT_FRAMES),
+                },
+                |ui| {
+                    ui.heading("Buffer size");
+                    let mut automatic = settings.frames.is_none();
+                    if probe::identified(
+                        ui.checkbox(&mut automatic, "Automatic buffer size"),
+                        "studio.audio.auto-frames",
                     )
-                };
-            }
-            if let Some(frames) = &mut settings.frames {
-                ui.horizontal(|ui| {
-                    ui.label("Frames per callback");
-                    let field = ui.add(DragValue::new(frames).range(device::FRAMES));
-                    probe::identify(
-                        &field.accessible_name("Frames per callback"),
-                        "studio.audio.frames",
-                    );
-                });
-            }
+                    .changed()
+                    {
+                        settings.frames = if automatic {
+                            None
+                        } else {
+                            Some(
+                                active
+                                    .as_ref()
+                                    .and_then(|a| a.frames)
+                                    .unwrap_or(device::DEFAULT_FRAMES),
+                            )
+                        };
+                    }
+                    if let Some(frames) = &mut settings.frames {
+                        ui.horizontal(|ui| {
+                            ui.label("Frames per callback");
+                            let field = ui.add(DragValue::new(frames).range(device::FRAMES));
+                            probe::identify(
+                                &field.accessible_name("Frames per callback"),
+                                "studio.audio.frames",
+                            );
+                        });
+                    }
+                },
+            );
             let (apply, refresh) = ui
                 .horizontal_wrapped(|ui| {
                     (

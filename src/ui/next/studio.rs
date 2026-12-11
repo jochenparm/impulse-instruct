@@ -48,11 +48,6 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
     let studio = &mut workspace.studio;
     ui.horizontal_wrapped(|ui| {
         ui.heading("Studio");
-        if kit::button(ui, "studio.gallery", "Component gallery").clicked() {
-            workspace.gallery.open = true;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
         for (page, id, label) in [
             (Page::Monitor, "studio.monitor", "Monitor"),
             (Page::Routing, "studio.routing", "Routing"),
@@ -64,31 +59,45 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                 studio.page = page;
             }
         }
+        if kit::button(ui, "studio.gallery", "Component gallery").clicked() {
+            workspace.gallery.open = true;
+        }
     });
     ui.add_space(tokens::SPACE_SM);
     let handle = &workspace.handle;
     ScrollArea::both()
         .id_salt(("studio-content", studio.page as u8))
         .show(ui, |ui| {
-            style::panel().show(ui, |ui| match studio.page {
-                Page::Monitor => {
+            ui.spacing_mut().item_spacing.y = tokens::SPACE_SM;
+            match studio.page {
+                Page::Monitor => card(ui, |ui| {
                     studio
                         .monitor
-                        .panel(ui, &view.session.project, handle, MidiPanel::Studio)
-                }
-                Page::Routing => {
-                    let panel = egui::CollapsingHeader::new("Track MIDI output").show(ui, |ui| {
-                        studio.output.show(ui, &view.session.project, handle)
-                    });
-                    crate::ui::probe::identify(&panel.header_response, "studio.track-output");
-                    studio
-                        .routing
                         .panel(ui, &view.session.project, handle, MidiPanel::Studio);
+                }),
+                Page::Routing => {
+                    card(ui, |ui| {
+                        let group = egui::CollapsingHeader::new("Track MIDI output")
+                            .show(ui, |ui| {
+                                studio.output.show(ui, &view.session.project, handle)
+                            });
+                        crate::ui::probe::identify(&group.header_response, "studio.track-output");
+                    });
+                    card(ui, |ui| {
+                        studio
+                            .routing
+                            .panel(ui, &view.session.project, handle, MidiPanel::Studio);
+                    });
                 }
                 Page::Devices => {
-                    studio.learn.show(ui, handle, view);
-                    ui.separator();
-                    studio.devices.show_midi(ui, handle, MidiPanel::Studio);
+                    pair(
+                        ui,
+                        |ui| studio.learn.show(ui, handle, view),
+                        |ui| studio.devices.clock(ui, handle, MidiPanel::Studio),
+                    );
+                    card(ui, |ui| {
+                        studio.devices.parameters(ui, handle, MidiPanel::Studio)
+                    });
                 }
                 Page::Mixer => mixer::show(
                     ui,
@@ -99,6 +108,28 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                     handle,
                 ),
                 Page::Audio => studio.audio.show(ui, &workspace.engine),
-            });
+            }
         });
+}
+
+fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    style::panel()
+        .inner_margin(tokens::SPACE_LG as i8)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+/// Keep related settings side by side while the center can fit two device cards.
+fn pair(ui: &mut Ui, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut Ui)) {
+    if ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP {
+        ui.columns(2, |cols| {
+            card(&mut cols[0], first);
+            card(&mut cols[1], second);
+        });
+    } else {
+        card(ui, first);
+        card(ui, second);
+    }
 }
