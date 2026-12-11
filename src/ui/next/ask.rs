@@ -265,8 +265,20 @@ impl Line {
             }
         }
         let focused = ui.memory(|m| m.has_focus(id));
-        let submit = ui.is_enabled() && focused && ui.input(|i| i.key_pressed(Key::Enter));
-        let always_ask = ui.input(|i| i.modifiers.shift);
+        // Shift as the Return itself came: it may be let go in the same frame.
+        let enter = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(modifiers.shift),
+                _ => None,
+            })
+        });
+        let submit = ui.is_enabled() && focused && enter.is_some();
+        let always_ask = enter == Some(true);
         let mut action = None;
         // The key cap is a hint: it shows only once the line has its minimum without it.
         let cap = ui.available_width() - t::ASK_MIN_WIDTH
@@ -709,6 +721,34 @@ mod tests {
             reply
         }
 
+        /// Return pressed in the focused line with `modifiers` held, all of
+        /// them let go again by the end of that frame.
+        fn press_return(&mut self, modifiers: Modifiers) {
+            let Self {
+                line, space, ctx, ..
+            } = self;
+            let mut draw = |events| {
+                let raw = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    line.show(ui, space);
+                });
+                out.textures_delta.clear();
+            };
+            draw(vec![]);
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("ask.input")));
+            let key = |pressed| egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            draw(vec![key(true), key(false)]);
+        }
+
         /// What the line shows in a frame: its error or its status.
         fn shown(&mut self) -> Option<String> {
             self.shown_as().map(|(_, label)| label)
@@ -890,6 +930,20 @@ mod tests {
         assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
         reply.send(said("Brighter it is.")).unwrap();
         assert_eq!(held.shown().as_deref(), Some("Brighter it is."));
+    }
+
+    #[test]
+    fn shift_on_the_return_itself_asks_the_producer_even_for_a_command() {
+        let mut held = Held::new();
+        held.line.text = "play".into();
+        held.press_return(Modifiers::SHIFT);
+        assert!(held.line.asked.is_some(), "the Producer was not asked");
+        assert!(held.line.sent.is_none(), "the command ran");
+        // Without Shift the same words run as the command.
+        let mut held = Held::new();
+        held.line.text = "play".into();
+        held.press_return(Modifiers::NONE);
+        assert!(held.line.sent.is_some() && held.line.asked.is_none());
     }
 
     #[test]
