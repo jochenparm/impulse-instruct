@@ -1,5 +1,5 @@
 //! Enumerate and switch outputs off the event thread; the engine owns the handoff.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 use crate::{
@@ -25,7 +25,7 @@ pub(super) struct Setup {
     message: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Draft {
     settings: AudioSettings,
     saved: AudioSettings,
@@ -61,6 +61,19 @@ impl Setup {
     fn refresh(&mut self) {
         self.message = "Looking for audio outputs…".into();
         self.job = Some(thread::spawn(|| Ok(Update::Outputs(device::devices()))));
+    }
+
+    fn apply(&mut self, audio: Audio, dir: PathBuf) {
+        let mut draft = self.draft.clone();
+        self.message = "Changing audio output…".into();
+        self.job = Some(thread::spawn(move || {
+            audio
+                .switch_with(&dir, || {
+                    draft.sync(&audio, &dir);
+                    (draft.settings.audio_device, draft.settings.frames)
+                })
+                .map(Update::Switched)
+        }));
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, engine: &EngineApi) {
@@ -181,16 +194,7 @@ impl Setup {
                 })
                 .inner;
             if apply {
-                let audio = engine.audio.clone();
-                let dir = engine.data_dir.clone();
-                let wanted = settings.audio_device.clone();
-                let frames = settings.frames;
-                self.message = "Changing audio output…".into();
-                self.job = Some(thread::spawn(move || {
-                    audio
-                        .switch(wanted.as_deref(), frames, &dir)
-                        .map(Update::Switched)
-                }));
+                self.apply(engine.audio.clone(), engine.data_dir.clone());
             } else if refresh {
                 self.draft.revision = None;
                 self.refresh();
@@ -205,6 +209,49 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_applies_its_buffer_edit_after_an_in_flight_api_output_switch() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let dir =
+            std::env::temp_dir().join(format!("km-studio-audio-queue-{}", std::process::id()));
+        let audio = Audio::default();
+        audio.switch(Some("A"), Some(256), &dir).unwrap();
+        let mut studio = Setup::default();
+        studio.draft.sync(&audio, &dir);
+
+        // The API is inside the switch lock but has not saved B yet.
+        let (locked, preparing) = sync_channel(0);
+        let (submitted, proceed) = sync_channel(0);
+        thread::scope(|scope| {
+            let api_audio = &audio;
+            let api_dir = &dir;
+            let api = scope.spawn(move || {
+                api_audio
+                    .switch_with(api_dir, || {
+                        locked.send(()).unwrap();
+                        proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                        (Some("B".into()), Some(512))
+                    })
+                    .unwrap()
+            });
+            preparing.recv_timeout(Duration::from_secs(5)).unwrap();
+            studio.draft.sync(&audio, &dir);
+            assert_eq!(studio.draft.settings.audio_device.as_deref(), Some("A"));
+            assert_eq!(studio.draft.settings.frames, Some(256));
+            studio.draft.settings.frames = Some(128);
+            studio.apply(audio.clone(), dir.clone());
+            submitted.send(()).unwrap();
+            api.join().unwrap();
+            studio.job.take().unwrap().join().unwrap().unwrap();
+        });
+        let saved = device::load_settings(&dir);
+        assert_eq!(saved.audio_device.as_deref(), Some("B"));
+        assert_eq!(saved.frames, Some(128));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn studio_draft_follows_external_audio_switches_and_keeps_unapplied_fields() {
