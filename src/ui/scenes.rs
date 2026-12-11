@@ -76,7 +76,7 @@ impl Scenes {
                                 .clips
                                 .iter()
                                 .find(|c| Some(c.id) == current)
-                                .map_or("—", |c| c.name.as_str());
+                                .map_or("-", |c| c.name.as_str());
                             ComboBox::from_id_salt((scene.id, t.id))
                                 .width(95.0)
                                 .selected_text(name)
