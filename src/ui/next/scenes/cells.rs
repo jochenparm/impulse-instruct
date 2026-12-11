@@ -338,13 +338,19 @@ pub(super) fn draw(
     }
     if display.is_some() {
         let painter = ui.painter_at(title);
-        painter.text(
-            pos2(title.left(), top),
-            Align2::LEFT_CENTER,
-            name,
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            name.to_owned(),
             FontId::proportional(t::BODY),
             t::TEXT,
         );
+        job.wrap.max_rows = 1;
+        job.wrap.max_width = title.width().max(0.0);
+        let galley = painter.layout_job(job);
+        if galley.elided {
+            r.clone().on_hover_text(name);
+        }
+        let pos = pos2(title.left(), top - galley.size().y * 0.5);
+        painter.galley(pos, galley, t::TEXT);
     } else if owed.is_some() {
         ui.painter().text(
             rect.center(),
@@ -515,13 +521,15 @@ pub(super) fn upcoming_scene(ui: &mut Ui, rect: Rect, scene: &Scene, when: &Land
     );
 }
 
+/// Returns whether this row has a pending scene to outline across its tracks.
 pub(super) fn scene_label(
     ui: &mut Ui,
     rect: Rect,
     scene: &Scene,
     frame: &Frame,
     rename: &mut Option<(SceneId, String)>,
-) {
+    next: bool,
+) -> bool {
     let slot = frame.current_slot();
     let current_scene = frame
         .sections
@@ -541,10 +549,6 @@ pub(super) fn scene_label(
             },
             |id| id == scene.id,
         );
-    let next = frame
-        .sections
-        .as_ref()
-        .is_some_and(|s| s.next == Some(scene.id));
     let queued = frame.view.upcoming.as_ref().is_some_and(|u| {
         u.landing_bar > frame.tick
             && !scene.clips.is_empty()
@@ -740,6 +744,7 @@ pub(super) fn scene_label(
             }
         });
     }
+    next || queued
 }
 
 #[cfg(test)]
