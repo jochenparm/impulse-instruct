@@ -53,12 +53,14 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(
+        ctx: egui::Context,
         api: Option<String>,
         handle: conductor::Handle,
         engine: EngineApi,
         agent: agent::Handle,
     ) -> Self {
         let window = WindowState::load(&engine.data_dir);
+        handle.on_project_opened(move || ctx.request_repaint());
         let epoch = handle.view().epoch();
         Self {
             workspace: Workspace {

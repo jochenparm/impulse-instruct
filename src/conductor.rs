@@ -110,6 +110,11 @@ pub enum ClockSource {
 }
 
 pub enum Request {
+    /// Install a window wakeup for whole-project changes.
+    OnProjectOpened {
+        seen_epoch: u64,
+        wake: Box<dyn Fn() + Send>,
+    },
     ExternalTempo(ClockSource, Option<f64>),
     ExternalTransport {
         source: ClockSource,
@@ -693,6 +698,15 @@ impl Handle {
         outcome
     }
 
+    /// Replace the window wakeup called after each newly opened project is
+    /// published. It runs on the conductor thread and should return promptly.
+    pub fn on_project_opened(&self, wake: impl Fn() + Send + 'static) {
+        let _ = self.requests.send(Request::OnProjectOpened {
+            seen_epoch: self.view().epoch(),
+            wake: Box::new(wake),
+        });
+    }
+
     /// Replace the whole session with `session` (a project that was opened,
     /// or a new one) and give every plugin of `states` its saved state.
     ///
@@ -747,6 +761,7 @@ struct Conductor {
     /// The still-audible state while a bar-line snapshot is in flight.
     before_bar: Option<BarSwitch>,
     requests: Receiver<Request>,
+    project_wakeup: Option<Box<dyn Fn() + Send>>,
     shared: Arc<Shared>,
     session: Session,
     opened: Option<Arc<Opened>>,
@@ -798,6 +813,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         song: None,
         before_bar: None,
         requests,
+        project_wakeup: None,
         shared,
         last_rev: session.project.rev,
         session,
@@ -923,6 +939,14 @@ impl Conductor {
                     let _ = reply.send(label);
                 }
             }
+            Request::OnProjectOpened { seen_epoch, wake } => {
+                // An open may have been queued before this registration and
+                // published after the caller last read the view.
+                if seen_epoch != self.epoch() {
+                    wake();
+                }
+                self.project_wakeup = Some(wake);
+            }
             Request::Open(session, states, author, label, reply) => {
                 let _ = reply.send(self.open(*session, states, author, label));
             }
@@ -1020,6 +1044,9 @@ impl Conductor {
         // Routed live notes can be driving envelopes even with the transport stopped.
         self.unsent.push_back(ClockMsg::Stop);
         self.publish();
+        if let Some(wake) = &self.project_wakeup {
+            wake();
+        }
         self.last_rev
     }
 

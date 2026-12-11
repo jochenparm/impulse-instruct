@@ -508,7 +508,13 @@ fn run(args: Args) -> anyhow::Result<()> {
                 Window::Classic => {
                     Box::new(ui::Shell::new(cc, api_addr, handle, engine_api, agent))
                 }
-                Window::Next => Box::new(ui::next::Shell::new(api_addr, handle, engine_api, agent)),
+                Window::Next => Box::new(ui::next::Shell::new(
+                    cc.egui_ctx.clone(),
+                    api_addr,
+                    handle,
+                    engine_api,
+                    agent,
+                )),
             };
             // After the window's theme, which sets the styles the probe changes.
             if let Some(latest) = ui_tree {
