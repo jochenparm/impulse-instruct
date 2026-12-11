@@ -122,6 +122,24 @@ pub(super) fn marked(
         });
 }
 
+/// A short click can finish between two UI passes, clearing pointer.press_origin.
+pub(super) fn primary_press(response: &Response) -> Option<Pos2> {
+    if !response.is_pointer_button_down_on() && !response.clicked_by(egui::PointerButton::Primary) {
+        return None;
+    }
+    response.ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 pub(super) struct Rows {
     pub area: Rect,
     pub count: u8,
