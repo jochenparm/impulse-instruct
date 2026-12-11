@@ -183,8 +183,13 @@ impl Browser {
         ScrollArea::vertical()
             .id_salt("browser.library")
             .max_height(height)
+            .min_scrolled_height(tokens::ROW_HEIGHT)
             .auto_shrink([false, false])
-            .show_rows(ui, tokens::ROW_HEIGHT, rows.len(), |ui, range| {
+            .show_rows(ui, tokens::ROW_HEIGHT, rows.len().max(1), |ui, range| {
+                if rows.is_empty() {
+                    ui.weak("No matches");
+                    return;
+                }
                 for row in &rows[range] {
                     match row {
                         Row::Section(group, count, expanded) => {
@@ -252,9 +257,6 @@ impl Browser {
                     }
                 }
             });
-        if rows.is_empty() {
-            ui.weak("No matches");
-        }
     }
 }
 
@@ -437,66 +439,58 @@ pub(super) fn show(
 
     let view = handle.view();
     let project = &view.session.project;
-    let max_height = ui.available_height() * 0.55;
-    egui::Panel::bottom("browser.inspector")
-        .frame(egui::Frame::NONE)
-        .show_separator_line(false)
+    // Both scroll areas share the sidebar's top-down layout. Reserve room for
+    // the inspector even when the library contains thousands of entries.
+    let library_height = ui.available_height() * 0.45;
+    browser.rows(ui, engine, library_height, project);
+    ScrollArea::vertical()
+        .id_salt("browser.actions")
+        .max_height(ui.available_height())
         .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("browser.actions")
-                .max_height(max_height)
+            egui::Frame::new()
+                .fill(tokens::RAISED)
+                .corner_radius(tokens::RADIUS_MEDIUM)
+                .shadow(tokens::CONTROL_SHADOW)
+                .inner_margin(tokens::PANEL_INSET as i8)
                 .show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(tokens::RAISED)
-                        .corner_radius(tokens::RADIUS_MEDIUM)
-                        .shadow(tokens::CONTROL_SHADOW)
-                        .inner_margin(tokens::PANEL_INSET as i8)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            detail::Details {
-                                engine,
-                                handle,
-                                selection,
-                                projects,
-                                view: &view,
-                            }
-                            .show(ui, browser);
-                            if !browser.message.is_empty() {
-                                ui.label(&browser.message);
-                            }
-                            if let Some(why) = &browser.catalog.error {
-                                ui.label(why);
-                            }
-                        });
-                    ui.add_space(tokens::SPACE_SM);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled_ui(browser.operation.is_none(), |ui| {
-                                super::kit::button(ui, "browser.rescan", "Rescan plugins")
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            let engine = engine.clone();
-                            browser.message = "Scanning plugins…".into();
-                            browser.operation = Some(Job::spawn("rescan plugins", move || {
-                                let count = engine.rescan.run(&engine.registry, || {
-                                    registry::refresh(&engine.helper, &engine.data_dir)
-                                })?;
-                                Ok(format!("{count} plugins"))
-                            }));
-                        }
-                        if super::kit::button(ui, "browser.audio", "Audio setup").clicked() {
-                            studio.open_audio();
-                            state.view = View::Studio;
-                        }
-                    });
+                    ui.set_min_width(ui.available_width());
+                    detail::Details {
+                        engine,
+                        handle,
+                        selection,
+                        projects,
+                        view: &view,
+                    }
+                    .show(ui, browser);
+                    if !browser.message.is_empty() {
+                        ui.label(&browser.message);
+                    }
+                    if let Some(why) = &browser.catalog.error {
+                        ui.label(why);
+                    }
                 });
+            ui.add_space(tokens::SPACE_SM);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled_ui(browser.operation.is_none(), |ui| {
+                        super::kit::button(ui, "browser.rescan", "Rescan plugins")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    let engine = engine.clone();
+                    browser.message = "Scanning plugins…".into();
+                    browser.operation = Some(Job::spawn("rescan plugins", move || {
+                        let count = engine.rescan.run(&engine.registry, || {
+                            registry::refresh(&engine.helper, &engine.data_dir)
+                        })?;
+                        Ok(format!("{count} plugins"))
+                    }));
+                }
+                if super::kit::button(ui, "browser.audio", "Audio setup").clicked() {
+                    studio.open_audio();
+                    state.view = View::Studio;
+                }
+            });
         });
-    browser.rows(
-        ui,
-        engine,
-        ui.available_height().max(tokens::ROW_HEIGHT),
-        project,
-    );
 }
