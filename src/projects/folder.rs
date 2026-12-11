@@ -74,6 +74,11 @@ struct ProjectDoc {
 struct TrackDoc {
     id: TrackId,
     name: String,
+    #[serde(
+        default = "crate::model::track_color::missing",
+        deserialize_with = "crate::model::track_color::read"
+    )]
+    color: u8,
     role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
@@ -241,6 +246,7 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     let mut first = true;
     push_field(&mut out, &mut first, "id", &track.id)?;
     push_field(&mut out, &mut first, "name", &track.name)?;
+    push_field(&mut out, &mut first, "color", &track.color)?;
     push_field(&mut out, &mut first, "role", &track.role)?;
     if let Some(owner) = &track.owner {
         push_field(&mut out, &mut first, "owner", owner)?;
@@ -460,7 +466,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
             return Err(format!("clips for missing {track_id}"));
         }
     }
-    let assembled_tracks: Vec<Arc<Track>> = tracks
+    let mut assembled_tracks: Vec<Arc<Track>> = tracks
         .into_iter()
         .map(|(track_id, doc)| {
             let track_clips: Vec<Arc<Clip>> = clips
@@ -472,6 +478,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
             Arc::new(Track {
                 id: doc.id,
                 name: doc.name,
+                color: doc.color,
                 role: doc.role,
                 owner: doc.owner,
                 instrument: doc.instrument,
@@ -485,6 +492,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
             })
         })
         .collect();
+    crate::model::track_color::fill_missing(&mut assembled_tracks);
 
     let project = Project {
         tempo: project_doc.tempo,
