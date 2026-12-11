@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(25);
 const START_SECS: f64 = 90.0;
 
 pub struct Opts {
+    /// Start a loopback OSC listener on a kernel-assigned port.
+    pub osc: bool,
     /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
     pub plugins: Vec<PathBuf>,
     /// Every agent's model (`config.json`'s `roles`); `None` is the stand-in
@@ -38,6 +40,7 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            osc: false,
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,
@@ -75,7 +78,7 @@ pub struct App {
     child: RefCell<Option<Child>>,
     display: Display,
     window: Cell<Option<u32>>,
-    http: ureq::Agent,
+    pub(super) http: ureq::Agent,
     last_sound: RefCell<Vec<f32>>,
     started: Instant,
 }
@@ -263,6 +266,9 @@ impl App {
             .expect("a free port")
             .port();
         args.push(port.to_string());
+        if opts.osc {
+            args.extend(["--osc-port".into(), "0".into()]);
+        }
         let mut keys = Vec::new();
         match &opts.model {
             None => args.push("--mock".into()),
@@ -494,7 +500,7 @@ impl App {
         }
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 

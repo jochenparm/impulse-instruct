@@ -11,6 +11,7 @@
 //! tree, the recorded sound and the project).
 
 mod app;
+mod control;
 mod keyboard;
 mod report;
 mod sound;
