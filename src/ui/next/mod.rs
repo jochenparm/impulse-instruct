@@ -226,7 +226,6 @@ impl eframe::App for Shell {
             self.workspace.devices.finish(root, &self.workspace.handle);
         }
         if let Some(projects) = projects {
-            self.projects.guard_close(root.ctx(), &projects);
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }
         if !root.input(|i| i.pointer.any_down()) {
