@@ -80,14 +80,20 @@ fn full_content(byte: u8) -> Content {
 
 #[test]
 fn an_unreadable_remembered_project_starts_empty_and_stays_listed() {
-    for missing in [true, false] {
+    for name in ["Untitled", "Broken", "Damaged"] {
         let home = test_dir("remembered-project-fallback");
         let root = home.join("projects");
         std::fs::create_dir(&root).unwrap();
-        let name = if missing { "Untitled" } else { "Broken" };
-        let legacy = root.join(format!("{name}.kmproj"));
-        if !missing {
-            std::fs::write(&legacy, b"unreadable project").unwrap();
+        let original = match name {
+            "Broken" => Some(root.join("Broken.kmproj")),
+            "Damaged" => {
+                std::fs::create_dir(root.join(name)).unwrap();
+                Some(root.join(name).join("kapellmeister.json"))
+            }
+            _ => None,
+        };
+        if let Some(path) = &original {
+            std::fs::write(path, b"unreadable project").unwrap();
         }
         std::fs::write(home.join("current-project"), name).unwrap();
         let (conductor, projects) = start(&home);
@@ -103,9 +109,9 @@ fn an_unreadable_remembered_project_starts_empty_and_stays_listed() {
                 .iter()
                 .any(|p| p.name == name && p.error.is_some())
         );
-        assert!(!root.join(name).exists());
-        if !missing {
-            assert_eq!(std::fs::read(legacy).unwrap(), b"unreadable project");
+        assert_eq!(root.join(name).is_dir(), name == "Damaged");
+        if let Some(path) = original {
+            assert_eq!(std::fs::read(path).unwrap(), b"unreadable project");
         }
         add(&conductor, "Recovered session");
         projects.close(WAIT).unwrap();
@@ -141,11 +147,23 @@ fn a_malformed_remembered_name_can_start_a_new_project() {
 #[test]
 fn cursor_moves_while_a_checkpoint_is_stuck() {
     use crate::engine::supervisor::CaptureAt;
+    if !have_git() {
+        return;
+    }
     let home = test_dir("cursor-without-writer");
     let (conductor, projects) = start(&home);
+    projects
+        .checkpoint("Before the stall", Author::User)
+        .unwrap();
+    let local = home.join("projects/Untitled/local");
+    let git_guard = std::fs::File::open(local.join("git-errors")).unwrap();
+    git_guard.lock().unwrap();
     add(&conductor, "First");
     let first = conductor.view().history.last().unwrap().id;
     add(&conductor, "Second");
+    super::journal_tests::wait_until("writer is inside the Git transaction", WAIT, || {
+        local.join("write-set/intent.json").is_file()
+    });
     let (arrived, waiting) = crossbeam_channel::bounded(1);
     let (release, stalled) = crossbeam_channel::bounded::<()>(0);
     capture_with(&projects, move |_, at| {
@@ -167,6 +185,7 @@ fn cursor_moves_while_a_checkpoint_is_stuck() {
         conductor.go_to(first).recv_timeout(quick)?.expect("Go To");
         Ok::<_, crossbeam_channel::RecvTimeoutError>(())
     })();
+    drop(git_guard);
     drop(release);
     assert!(checkpoint.join().unwrap().is_err());
     moves.expect("history waits for a checkpoint or plugin");
