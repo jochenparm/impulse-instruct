@@ -56,6 +56,7 @@ fn ci_next_transport_by_id() {
     });
 
     assert_eq!(app.by_id("ask.input").value.as_deref(), Some("a b"));
+    let play_bounds = app.by_id("transport.play").bounds;
     let old_epoch = app.get("/api/project").1["epoch"].as_u64().unwrap();
     let (status, reply) = app.post("/api/projects/new", serde_json::json!({"discard": true}));
     assert_eq!(status, 200, "{reply}");
@@ -72,6 +73,7 @@ fn ci_next_transport_by_id() {
         }
         tree.by_id("transport.play").cloned()
     });
+    assert_eq!(play.bounds, play_bounds, "project activity moved Play");
     app.click(&play);
     app.until(
         "the first click plays the replacement project",
