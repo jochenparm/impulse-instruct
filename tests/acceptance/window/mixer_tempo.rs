@@ -124,6 +124,22 @@ fn mixer(opts: Opts, effect: &str) {
             .then(|| bus["id"].as_u64())
             .flatten()
     });
+    let bus_pan = |a: &App| get(a, "/api/project")["project"]["buses"][0]["mix"]["pan"].as_f64();
+    assert_eq!(bus_pan(&app), Some(0.0));
+    let mut pan = app.by_id(&format!("mixer.bus.{bus}.pan"));
+    let [left, top, right, bottom] = pan.bounds.unwrap();
+    let width = right - left;
+    app.drag(&pan, width * 0.25, 0.0);
+    app.until("the bus pans right", 5.0, |a| {
+        (bus_pan(a)? > 0.25).then_some(())
+    });
+    // Double-click the same off-center point, so clicking the center cannot pass by accident.
+    let x = left + width * 0.75;
+    pan.bounds = Some([x, top, x, bottom]);
+    app.double_click(&pan);
+    app.until("double-click restores the bus pan to center", 5.0, |a| {
+        (bus_pan(a)? == 0.0).then_some(())
+    });
     click(&format!("mixer.track.{track}.send.{bus}"));
     click(&format!("mixer.bus.{bus}.insert.add"));
     let entry = format!("mixer.bus.{bus}.effect.{effect_key}");

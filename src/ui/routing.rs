@@ -16,7 +16,7 @@ use crate::midi::seq::Addr;
 use crate::midi::studio;
 use crate::model::Project;
 use crate::model::routing::{Endpoint, Route, RouteId, Rule};
-use crate::ui::{midi_panel::MidiPanel, probe, widgets};
+use crate::ui::{midi_panel::MidiPanel, probe};
 
 /// What a row or column stands for.
 #[derive(Clone, PartialEq)]
@@ -344,7 +344,7 @@ impl Routing {
             None => "starting".to_string(),
         };
         ui.horizontal_wrapped(|ui| {
-            widgets::led(ui, state.is_some_and(|s| s.live));
+            style.activity_light(ui, state.is_some_and(|s| s.live));
             ui.label(format!("{} → {}", route.from.label(), route.to.label()));
             probe::identify(
                 &ui.label(

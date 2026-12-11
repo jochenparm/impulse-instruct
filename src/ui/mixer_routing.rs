@@ -15,6 +15,7 @@ use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
 use crate::ui::{
+    midi_panel::MidiPanel,
     next::{kit, tokens},
     probe::identified,
     widgets,
@@ -53,7 +54,46 @@ struct Seen<'a> {
     status: &'a [StripInfo],
     supervisor: Option<&'a Supervisor>,
     handle: &'a Handle,
-    gain_slider: fn(&mut Ui, Slider<'_>) -> Response,
+    style: MidiPanel,
+}
+
+impl Seen<'_> {
+    fn slider(&self, ui: &mut Ui, slider: Slider<'_>) -> Response {
+        match self.style {
+            MidiPanel::Classic => ui.add(slider),
+            MidiPanel::Studio => kit::slider(ui, slider, tokens::TEXT),
+        }
+    }
+
+    fn pan_slider(&self, ui: &mut Ui, pan: &mut f32) -> Response {
+        match self.style {
+            MidiPanel::Classic => widgets::pan_slider(ui, pan, 104.0),
+            MidiPanel::Studio => {
+                ui.horizontal(|ui| {
+                    ui.label("Pan");
+                    ui.weak("L");
+                    let slider = Slider::new(pan, -1.0..=1.0).show_value(false);
+                    let mut rail = kit::slider(ui, slider, tokens::TEXT)
+                        .accessible_name("Pan")
+                        .on_hover_text("Double-click to center");
+                    ui.weak("R");
+                    // egui's slider senses drags. A double click on its rail recenters the bus.
+                    if *pan != 0.0
+                        && rail.hovered()
+                        && ui.input(|i| {
+                            i.pointer
+                                .button_double_clicked(egui::PointerButton::Primary)
+                        })
+                    {
+                        *pan = 0.0;
+                        rail.mark_changed();
+                    }
+                    rail
+                })
+                .inner
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -115,10 +155,10 @@ impl MixerRouting {
             status: &status,
             supervisor: engine.supervisor.as_ref(),
             handle,
-            gain_slider: if card.is_some() {
-                |ui, slider| kit::slider(ui, slider, tokens::TEXT)
+            style: if card.is_some() {
+                MidiPanel::Studio
             } else {
-                |ui, slider| ui.add(slider)
+                MidiPanel::Classic
             },
         };
         let track = selected.and_then(|id| project.track(id)).map(AsRef::as_ref);
@@ -190,7 +230,7 @@ impl MixerRouting {
             _ => project.master.gain,
         };
         let fader = Slider::new(&mut gain, 0.0..=2.0).text("Gain");
-        if identified((seen.gain_slider)(ui, fader), "mixer.master.gain").changed() {
+        if identified(seen.slider(ui, fader), "mixer.master.gain").changed() {
             self.drag = Some(Drag::MasterGain(gain));
         }
         self.chain(ui, seen, StripRef::Master, &project.master.inserts);
@@ -257,7 +297,7 @@ impl MixerRouting {
         let id = insert.id;
         let control = |r, suffix| identified(r, &format!("mixer.insert.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
-            widgets::led(ui, running && !insert.bypass);
+            seen.style.activity_light(ui, running && !insert.bypass);
             if control(ui.selectable_label(open, name), "expand").clicked() {
                 self.open = (!open).then_some(id);
             }
@@ -433,9 +473,7 @@ impl MixerRouting {
                         _ => send.level,
                     };
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
-                    if identified((seen.gain_slider)(ui, fader), &format!("{prefix}.level"))
-                        .changed()
-                    {
+                    if identified(seen.slider(ui, fader), &format!("{prefix}.level")).changed() {
                         self.drag = Some(Drag::Send {
                             track: track.id,
                             bus: bus.id,
@@ -476,14 +514,14 @@ impl MixerRouting {
             _ => {}
         }
         if control(
-            (seen.gain_slider)(ui, Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
+            seen.slider(ui, Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
             "gain",
         )
         .changed()
         {
             self.drag = Some(Drag::BusGain { bus: id, gain });
         }
-        if control(widgets::pan_slider(ui, &mut pan, 104.0), "pan").changed() {
+        if control(seen.pan_slider(ui, &mut pan), "pan").changed() {
             self.drag = Some(Drag::BusPan { bus: id, pan });
         }
         self.chain(ui, seen, StripRef::Bus { bus: id }, &bus.inserts);

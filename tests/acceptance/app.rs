@@ -639,6 +639,20 @@ impl App {
         self.press(node, 1);
     }
 
+    pub fn double_click(&self, node: &Node) {
+        self.focus();
+        let tree = self.tree();
+        let (x, y) = self.screen(node, tree.pixels_per_point);
+        self.display.motion(x, y);
+        // Queue both clicks before waiting: a slow redraw can exceed the double-click interval.
+        for _ in 0..2 {
+            self.display.button(1, true);
+            self.display.button(1, false);
+        }
+        self.display.sync();
+        self.wait_frames(tree.frame);
+    }
+
     pub fn right_click(&self, node: &Node) {
         self.press(node, 3);
     }
