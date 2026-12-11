@@ -24,7 +24,7 @@ Select a track to choose its instrument, open its native editor or search its pa
 
 In the **Piano roll**, click to add a note or select one. Drag to draw, drag a note to move it, or drag its right edge to change its length. **Grid** snaps from quarters down to thirty-seconds, triplets included; **Off** places notes to the tick. The selected note's row sets its length, velocity, probability, ratchet and condition: the pass it plays on out of every so many passes of the clip. Dragging one of these values is one undo step. A light line along a note's bottom shows its velocity, a dimmed note may skip a pass and marks inside a note show its repeats. Right-click a note to remove it.
 
-Use **Steps** to paint sixteenth notes into the selected clip. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
+Use **Steps** to paint sixteenth notes into the selected clip. On a drum track a row shows what its pitch plays, as the track's drum map names it; right-click a row's name to name that pitch, or to give a track without names the General MIDI ones. Agents read the same names. In **Scenes & song**, assign one clip per track to a scene and launch the row on the next bar. Empty cells leave their tracks playing. Add scenes to the song chain, set each slot's length in bars, and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
 
 In **Automation**, choose an instrument or insert parameter for the selected clip. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
@@ -98,8 +98,6 @@ To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/networ
 ## Not yet built
 
 Kapellmeister is at 0.9: the following is missing, and 1.0 waits for it.
-
-- Drum names in the step grid, and naming a drum track's pitches from the window. Agents and the API already set and read a track's drum map.
 
 ## Build and run
 

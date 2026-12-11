@@ -1,21 +1,98 @@
 use std::collections::BTreeMap;
 
-use egui::{DragValue, ScrollArea, Ui};
+use egui::{DragValue, ScrollArea, Sense, Ui};
 
 use super::{theme, widgets};
 use crate::command::digest::note_name;
-use crate::command::{At, Author, Command, NoteSpec, Transaction};
+use crate::command::{At, Author, Command, DRUM_NAME_MAX, NoteSpec, Transaction};
 use crate::conductor::Handle;
-use crate::model::{Clip, ClipId, SIXTEENTH};
+use crate::model::{Clip, ClipId, DrumName, SIXTEENTH, Track};
 
 const COLS: usize = 16;
 const ROWS: usize = 12;
+
+/// The General MIDI percussion names, 35 to 81.
+const GENERAL_MIDI: [&str; 47] = [
+    "Acoustic Bass Drum",
+    "Bass Drum 1",
+    "Side Stick",
+    "Acoustic Snare",
+    "Hand Clap",
+    "Electric Snare",
+    "Low Floor Tom",
+    "Closed Hi-Hat",
+    "High Floor Tom",
+    "Pedal Hi-Hat",
+    "Low Tom",
+    "Open Hi-Hat",
+    "Low-Mid Tom",
+    "Hi-Mid Tom",
+    "Crash Cymbal 1",
+    "High Tom",
+    "Ride Cymbal 1",
+    "Chinese Cymbal",
+    "Ride Bell",
+    "Tambourine",
+    "Splash Cymbal",
+    "Cowbell",
+    "Crash Cymbal 2",
+    "Vibraslap",
+    "Ride Cymbal 2",
+    "Hi Bongo",
+    "Low Bongo",
+    "Mute Hi Conga",
+    "Open Hi Conga",
+    "Low Conga",
+    "High Timbale",
+    "Low Timbale",
+    "High Agogo",
+    "Low Agogo",
+    "Cabasa",
+    "Maracas",
+    "Short Whistle",
+    "Long Whistle",
+    "Short Guiro",
+    "Long Guiro",
+    "Claves",
+    "Hi Wood Block",
+    "Low Wood Block",
+    "Mute Cuica",
+    "Open Cuica",
+    "Mute Triangle",
+    "Open Triangle",
+];
+
+/// A drum map naming the General MIDI percussion.
+pub(crate) fn general_midi() -> Vec<DrumName> {
+    (35..)
+        .zip(GENERAL_MIDI)
+        .map(|(pitch, name)| DrumName {
+            pitch,
+            name: name.into(),
+        })
+        .collect()
+}
+
+/// `drums` with `pitch` named `name`, or without its name when `name` is blank.
+pub(crate) fn renamed(drums: &[DrumName], pitch: u8, name: &str) -> Vec<DrumName> {
+    let mut map: Vec<DrumName> = drums.iter().filter(|d| d.pitch != pitch).cloned().collect();
+    let name = name.trim();
+    if !name.is_empty() {
+        map.push(DrumName {
+            pitch,
+            name: name.into(),
+        });
+    }
+    map
+}
 
 pub(crate) struct Steps {
     page: u32,
     low: u8,
     clip: Option<ClipId>,
     paint: BTreeMap<(u32, u8), bool>,
+    /// The pitch being named and the name as typed.
+    naming: Option<(u8, String)>,
 }
 
 impl Default for Steps {
@@ -25,6 +102,7 @@ impl Default for Steps {
             low: 48,
             clip: None,
             paint: BTreeMap::new(),
+            naming: None,
         }
     }
 }
@@ -74,7 +152,81 @@ pub(crate) fn edit_cells(clip: &Clip, cells: &BTreeMap<(u32, u8), bool>) -> Vec<
 }
 
 impl Steps {
-    pub fn show(&mut self, ui: &mut Ui, clip: &Clip, playhead: Option<u32>, handle: &Handle) {
+    /// A row's label: the drum map's name for its pitch, else the note name.
+    /// Its menu names the pitch.
+    fn row_label(
+        &mut self,
+        ui: &mut Ui,
+        track: &Track,
+        pitch: u8,
+        size: [f32; 2],
+        handle: &Handle,
+    ) {
+        let note = format!("{} ({pitch})", note_name(pitch));
+        let text = track
+            .drum_name(pitch)
+            .map_or_else(|| note_name(pitch), str::to_string);
+        let label = ui
+            .add_sized(
+                size,
+                egui::Label::new(text).truncate().sense(Sense::click()),
+            )
+            .on_hover_text(format!("{note}. Right-click to name it."));
+        let set = |drums: Vec<DrumName>, label: &str| {
+            handle.user(
+                label,
+                Command::SetDrumMap {
+                    track: track.id,
+                    drums,
+                },
+            );
+        };
+        // Typing a name clicks inside the menu: only a click outside closes it.
+        let menu = egui::Popup::context_menu(&label)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let shown = menu.show(|ui| {
+            // Another row's unfinished name is not this pitch's.
+            if self.naming.as_ref().is_none_or(|(p, _)| *p != pitch) {
+                let current = track.drum_name(pitch).unwrap_or_default().to_string();
+                self.naming = Some((pitch, current));
+            }
+            let Some((_, name)) = self.naming.as_mut() else {
+                return;
+            };
+            ui.label(format!("Name {note}"));
+            let field = ui.add(
+                egui::TextEdit::singleline(name)
+                    .char_limit(DRUM_NAME_MAX)
+                    .hint_text("Kick, Snare, Closed hat ..."),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Name").clicked() || entered {
+                set(renamed(&track.drums, pitch, name), "Name a drum");
+                ui.close();
+            }
+            if track.drum_name(pitch).is_some() && ui.button("Remove the name").clicked() {
+                set(renamed(&track.drums, pitch, ""), "Name a drum");
+                ui.close();
+            }
+            if track.drums.is_empty() && ui.button("Use the General MIDI names").clicked() {
+                set(general_midi(), "Name the General MIDI drums");
+                ui.close();
+            }
+        });
+        // A menu that is gone forgets what was typed in it.
+        if shown.is_none() && self.naming.as_ref().is_some_and(|(p, _)| *p == pitch) {
+            self.naming = None;
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        track: &Track,
+        clip: &Clip,
+        playhead: Option<u32>,
+        handle: &Handle,
+    ) {
         if self.clip != Some(clip.id) {
             self.clip = Some(clip.id);
             self.page = 0;
@@ -111,13 +263,16 @@ impl Steps {
                 visible[usize::from(row)][col as usize] = Some(n);
             }
         }
-        let size = ((ui.available_width() - 47.0) / COLS as f32 - 3.0).clamp(15.0, 40.0);
+        // Drum names need a wider column than note names.
+        let label_width = if track.drums.is_empty() { 40.0 } else { 110.0 };
+        let size =
+            ((ui.available_width() - label_width - 7.0) / COLS as f32 - 3.0).clamp(15.0, 40.0);
         ScrollArea::both().id_salt("step_grid").show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
             for row in (0..ROWS).rev() {
                 let pitch = self.low + row as u8;
                 ui.horizontal(|ui| {
-                    ui.add_sized([40.0, size], egui::Label::new(note_name(pitch)));
+                    self.row_label(ui, track, pitch, [label_width, size], handle);
                     for (col, &note) in visible[row].iter().enumerate() {
                         let step = first + col as u32;
                         if step >= steps {
