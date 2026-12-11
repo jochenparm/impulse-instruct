@@ -107,6 +107,7 @@ fn ci_next_window_state() {
         app.shot(name);
     }
 
+    app.click(&app.by_id("view.timeline"));
     let panels = [
         ("layout.panel.browser", "panel.browser.resize", 44.0, 0.0),
         ("layout.panel.band", "panel.band.resize", -36.0, 0.0),
@@ -135,7 +136,7 @@ fn ci_next_window_state() {
     }
     app.restart();
     assert_eq!(
-        app.by_id("view.studio").toggled,
+        app.by_id("view.timeline").toggled,
         Some(true),
         "restored view"
     );

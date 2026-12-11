@@ -4,6 +4,88 @@ use super::keyboard::Keyboard;
 use serde_json::json;
 
 #[test]
+#[ignore = "opens the Studio mixer on the private display"]
+fn ci_next_studio_full_height() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let screen = app.fullscreen();
+    let click = |id: &str| app.click(&app.by_id(id));
+    let mut setup: Vec<_> = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"]
+        .iter()
+        .map(|name| json!({"cmd":"add_track","name":name}))
+        .collect();
+    setup.push(json!({"cmd":"add_bus","name":"Echo"}));
+    let created = crate::producer::submit(&app, json!(setup));
+    let bass = created[2]["track"].as_u64().unwrap();
+    let echo = created[6]["bus"].as_u64().unwrap();
+    crate::producer::submit(
+        &app,
+        json!([
+            {"cmd":"set_track_color","track":bass,"color":7},
+            {"cmd":"set_send","track":bass,"bus":echo,"level":0.5},
+            {"cmd":"add_insert","strip":{"kind":"bus","bus":echo},"plugin":"clap:kapellmeister.test.delay"}
+        ]),
+    );
+    click(&format!("track.{bass}.select"));
+    let divider = app.by_id("panel.detail.resize");
+    let (_, original) = divider.center().unwrap();
+    app.drag(&divider, 0.0, -160.0);
+    let saved = app.until("expanded Detail divider", 5.0, |a| {
+        let (_, y) = a.tree().by_id("panel.detail.resize")?.center()?;
+        (y < original - 100.0).then_some(y)
+    });
+    click("view.studio");
+    app.until("Studio occupies the space reserved for Detail", 5.0, |a| {
+        let tree = a.tree();
+        let toggle = tree.by_id("layout.panel.detail")?;
+        (tree.by_id("view.studio")?.toggled == Some(true)
+            && toggle.disabled
+            && toggle.toggled == Some(true)
+            && tree.by_id("panel.detail.resize").is_none()
+            && tree.by_id("panel.browser.resize").is_some()
+            && tree.by_id("panel.band.resize").is_some())
+        .then_some(())
+    });
+    click("studio.mixer");
+    let bottom = app.by_id("mixer.master.insert.add");
+    let [_, top, _, end] = bottom.bounds.unwrap();
+    assert!(
+        top > saved && end * app.tree().pixels_per_point <= f64::from(screen.1),
+        "Master effect picker occupies the released workspace: {top}..{end}, divider {saved}"
+    );
+    app.click(&bottom);
+    app.by_id("mixer.master.effect.clap:kapellmeister.test.delay");
+    app.key("Escape");
+    app.shot("studio-full-height");
+    click("view.timeline");
+    app.until("Timeline restores the same open Detail size", 5.0, |a| {
+        let t = a.tree();
+        let (_, y) = t.by_id("panel.detail.resize")?.center()?;
+        (t.by_id("view.timeline")?.toggled == Some(true)
+            && t.by_id("layout.panel.detail")?.toggled == Some(true)
+            && (y - saved).abs() <= 1.0)
+            .then_some(())
+    });
+    click("layout.panel.detail");
+    click("view.studio");
+    app.by_id("studio.mixer");
+    click("view.scenes");
+    app.until(
+        "a closed Detail stays closed on return to Scenes",
+        5.0,
+        |a| {
+            let t = a.tree();
+            (t.by_id("view.scenes")?.toggled == Some(true)
+                && t.by_id("layout.panel.detail")?.toggled == Some(false)
+                && t.by_id("panel.detail.resize").is_none())
+            .then_some(())
+        },
+    );
+}
+
+#[test]
 #[ignore = "drives Studio on a virtual display: scripts/acceptance.sh"]
 fn ci_next_studio_routes_and_devices() {
     let app = App::start(Opts {
