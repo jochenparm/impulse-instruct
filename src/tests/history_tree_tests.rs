@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::command::Author;
-use crate::history_tree::{HistoryTree, Refusal, StepInfo};
+use crate::history_tree::{HistoryTree, RecordError, Refusal, StepInfo, StepRecord};
 
 type Tree = HistoryTree<&'static str>;
 
@@ -321,9 +321,135 @@ fn steps_tell_readers_the_line_the_branches_and_the_snapshots() {
         rev: 9,
         on_line: false,
         branches: 0,
+        last_child: None,
         has_snapshot: false,
     };
     assert_eq!(steps[2], expected);
+    assert_eq!(steps[1].last_child, Some(c));
+}
+
+/// What a journal saves of a tree whose snapshots are its labels.
+fn saved(tree: &HistoryTree<String>) -> Vec<StepRecord<String>> {
+    let record = |s: &StepInfo| StepRecord {
+        id: s.id,
+        parent: s.parent,
+        author: s.author.clone(),
+        label: s.label.clone(),
+        rev: s.rev,
+        last_child: s.last_child,
+        snapshot: s.has_snapshot.then(|| s.label.clone()),
+    };
+    tree.steps().iter().map(record).collect()
+}
+
+#[test]
+fn a_rebuilt_tree_has_the_line_cursor_and_redo_it_was_saved_with() {
+    let mut tree = HistoryTree::new("open", 1, "open".to_string(), true);
+    let mut edit = |name: &str| tree.push(Author::Api, name, 2, name.to_string());
+    let [a, b, c] = ["a", "b", "c"].map(&mut edit);
+    tree.go_to(a).unwrap();
+    let d = tree.push(Author::Mcp, "d", 3, "d".to_string());
+    tree.go_to(b).unwrap();
+    tree.evict(2);
+    // The line root a b c with the cursor at b, d beside b; a is evicted.
+    let mut rebuilt = HistoryTree::from_records(saved(&tree), tree.cursor(), true).unwrap();
+    assert_eq!(rebuilt.steps(), tree.steps());
+    assert_eq!((rebuilt.cursor(), rebuilt.line()), (b, tree.line()));
+    assert_eq!(rebuilt.redo(), Ok((c, &"c".to_string())));
+    assert_eq!(rebuilt.undo().map(|(id, _)| id), Ok(b));
+    assert_eq!(rebuilt.undo(), Err(Refusal::Evicted(a)));
+    assert!(rebuilt.push(Author::User, "e", 4, "e".to_string()) > d);
+}
+
+/// A saved step whose snapshot is its id.
+fn record(id: u64, parent: Option<u64>, last_child: Option<u64>) -> StepRecord<u64> {
+    StepRecord {
+        id,
+        parent,
+        author: Author::User,
+        label: String::new(),
+        rev: 0,
+        last_child,
+        snapshot: Some(id),
+    }
+}
+
+#[test]
+fn a_rebuild_points_the_line_at_the_cursor_and_fills_a_missing_last_child() {
+    let records = [
+        (0, None),
+        (1, Some(0)),
+        (2, Some(1)),
+        (3, Some(1)),
+        (4, Some(3)),
+        (5, Some(3)),
+    ]
+    .map(|(id, parent)| record(id, parent, None));
+    let mut tree = HistoryTree::from_records(records.to_vec(), 2, false).unwrap();
+    assert_eq!(
+        tree.line(),
+        [0, 1, 2],
+        "towards the cursor, not the newest child 3"
+    );
+    tree.go_to(3).unwrap();
+    assert_eq!(tree.redo(), Ok((5, &5)), "the newest child");
+}
+
+#[test]
+fn a_rebuild_numbers_new_steps_above_every_saved_id() {
+    let records = vec![record(0, None, None), record(7, Some(0), None)];
+    let mut tree = HistoryTree::from_records(records, 7, true).unwrap();
+    assert!(tree.push(Author::User, "next", 1, 8) > 7);
+}
+
+#[test]
+fn records_that_do_not_make_one_tree_are_refused() {
+    let root = record(0, None, None);
+    let cases = [
+        (vec![], 0, RecordError::Roots(0)),
+        (
+            vec![root.clone(), record(1, None, None)],
+            0,
+            RecordError::Roots(2),
+        ),
+        (
+            vec![
+                root.clone(),
+                record(1, Some(0), None),
+                record(1, Some(0), None),
+            ],
+            0,
+            RecordError::DuplicateId(1),
+        ),
+        (
+            vec![root.clone(), record(1, Some(9), None)],
+            0,
+            RecordError::UnknownParent(1),
+        ),
+        (
+            vec![
+                root.clone(),
+                record(1, Some(2), None),
+                record(2, Some(1), None),
+            ],
+            0,
+            RecordError::Cycle(1),
+        ),
+        (vec![root.clone()], 9, RecordError::UnknownCursor(9)),
+        (
+            vec![
+                record(0, None, Some(2)),
+                record(1, Some(0), None),
+                record(2, Some(1), None),
+            ],
+            0,
+            RecordError::BadLastChild(0),
+        ),
+    ];
+    for (records, cursor, refusal) in cases {
+        let rebuilt = HistoryTree::from_records(records, cursor, true);
+        assert_eq!(rebuilt.err(), Some(refusal), "{refusal:?}");
+    }
 }
 
 /// A small xorshift, so every run takes the same sequence.
