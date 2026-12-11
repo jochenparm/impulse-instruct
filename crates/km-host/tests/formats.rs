@@ -16,7 +16,14 @@ use std::time::{Duration, Instant};
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
 use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, Transport};
-use km_ipc::wire::{Format, ParamInfo, PluginDesc, Preset, Reply, Request};
+use km_ipc::wire::{Edit, Format, Notice, ParamInfo, PluginDesc, Preset, Reply, Request};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ButtonPressEvent, ConnectionExt as _,
+    EventMask, ImageFormat, KeyButMask, MOTION_NOTIFY_EVENT, MapState, Motion, MotionNotifyEvent,
+    Window,
+};
+use x11rb::{CURRENT_TIME, NONE};
 
 const RATE: u32 = 48_000;
 
@@ -225,7 +232,7 @@ fn load_reports_the_descriptor() {
         assert_eq!(desc.id, plugin.id(), "{plugin:?}");
         assert_eq!(desc.name, "KM Test Sine", "{plugin:?}");
         assert!(desc.is_instrument, "{plugin:?}");
-        assert!(!desc.has_editor, "{plugin:?}");
+        assert_eq!(desc.has_editor, plugin == Plugin::Clap, "{plugin:?}");
     }
 }
 
@@ -466,7 +473,8 @@ fn an_inactive_split_vst3_refuses_a_program_without_changing_either_half() {
 
 #[test]
 fn open_editor_without_a_gui_is_refused_not_fatal() {
-    for &plugin in ALL {
+    // The CLAP form has an editor; see the display test below.
+    for &plugin in ALL.iter().filter(|&&p| p != Plugin::Clap) {
         let (mut helper, _) = plugin.load();
         let title = "no editor".into();
         assert!(
@@ -476,4 +484,128 @@ fn open_editor_without_a_gui_is_refused_not_fatal() {
         assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
         assert_eq!(params(&mut helper).len(), 2, "{plugin:?}");
     }
+}
+
+/// The window named `title` among the descendants of `parent`.
+fn find_window(conn: &impl Connection, parent: Window, title: &[u8], depth: u32) -> Option<Window> {
+    let children = conn.query_tree(parent).ok()?.reply().ok()?.children;
+    children.into_iter().find_map(|window| {
+        let name = conn
+            .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)
+            .ok()?
+            .reply()
+            .ok()?;
+        match depth {
+            _ if name.value == title => Some(window),
+            0 => None,
+            _ => find_window(conn, window, title, depth - 1),
+        }
+    })
+}
+
+#[test]
+#[ignore = "needs a display: scripts/with-xvfb.sh cargo test -p km-host --test formats -- --ignored"]
+fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
+    assert!(
+        std::env::var_os("WAYLAND_DISPLAY").is_none(),
+        "run this under scripts/with-xvfb.sh, not on the desktop"
+    );
+    let (mut helper, desc) = Plugin::Clap.load();
+    assert!(desc.has_editor);
+    let title = format!("km-host editor test {}", std::process::id());
+    let request = Request::OpenEditor {
+        title: title.clone(),
+    };
+    match helper.request(request, &[]) {
+        Ok((Reply::EditorOpened { width, height }, _)) => assert_eq!((width, height), (256, 64)),
+        other => panic!("unexpected reply to OpenEditor: {other:?}"),
+    }
+    let (conn, screen) = x11rb::connect(None).expect("X display");
+    let root = conn.setup().roots[screen].root;
+    let window = find_window(&conn, root, title.as_bytes(), 3).expect("the helper's window");
+    let children = conn.query_tree(window).unwrap().reply().unwrap().children;
+    let editor = *children.first().expect("the editor's window");
+    let viewable = || {
+        let attributes = conn.get_window_attributes(editor).unwrap().reply().unwrap();
+        attributes.map_state == MapState::VIEWABLE
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !viewable() {
+        assert!(Instant::now() < deadline, "the editor is not shown");
+    }
+
+    // A press at x 4, a drag through 100 to 192 and the release there, sent
+    // to the editor's window as the display sends them.
+    let at = |response_type, x| ButtonPressEvent {
+        response_type,
+        detail: 1,
+        sequence: 0,
+        time: CURRENT_TIME,
+        root,
+        event: editor,
+        child: NONE,
+        root_x: x,
+        root_y: 32,
+        event_x: x,
+        event_y: 32,
+        state: KeyButMask::default(),
+        same_screen: true,
+    };
+    let moved = |x| MotionNotifyEvent {
+        response_type: MOTION_NOTIFY_EVENT,
+        detail: Motion::NORMAL,
+        sequence: 0,
+        time: CURRENT_TIME,
+        root,
+        event: editor,
+        child: NONE,
+        root_x: x,
+        root_y: 32,
+        event_x: x,
+        event_y: 32,
+        state: KeyButMask::BUTTON1,
+        same_screen: true,
+    };
+    let none = EventMask::NO_EVENT;
+    conn.send_event(false, editor, none, at(BUTTON_PRESS_EVENT, 4))
+        .unwrap();
+    conn.send_event(false, editor, none, moved(100)).unwrap();
+    conn.send_event(false, editor, none, moved(192)).unwrap();
+    conn.send_event(false, editor, none, at(BUTTON_RELEASE_EVENT, 192))
+        .unwrap();
+    conn.flush().unwrap();
+
+    let gain = Plugin::Clap.param(0);
+    let edits = |helper: &HelperClient| -> Vec<Edit> {
+        let notices = helper.notices.iter();
+        notices
+            .filter_map(|n| match n {
+                Notice::ParamEdit { id, edit } if *id == gain => Some(*edit),
+                _ => None,
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !edits(&helper).contains(&Edit::End) {
+        assert!(Instant::now() < deadline, "no end: {:?}", helper.notices);
+        assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
+    }
+    let values = [4.0, 100.0, 192.0].map(|x| Edit::Value(x / 256.0));
+    assert_eq!(
+        edits(&helper),
+        [&[Edit::Begin][..], &values, &[Edit::End]].concat()
+    );
+    assert_eq!(params(&mut helper)[0].value, 0.75);
+    // The bar is as wide as the gain: at 0.5 it ended at x 128, at 0.75 it
+    // reaches past x 150 but not x 220.
+    let shade = |x: i16| {
+        let image = conn.get_image(ImageFormat::Z_PIXMAP, editor, x, 32, 1, 1, !0);
+        image.unwrap().reply().unwrap().data[0]
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shade(150) <= shade(220) {
+        assert!(Instant::now() < deadline, "the bar is not drawn for 0.75");
+    }
+    helper.request(Request::CloseEditor, &[]).unwrap();
+    assert_eq!(helper.request(Request::Ping, &[]).unwrap().0, Reply::Pong);
 }

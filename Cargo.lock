@@ -2126,7 +2126,9 @@ dependencies = [
  "clack-extensions",
  "clack-plugin",
  "lv2-sys",
+ "rtrb",
  "vst3",
+ "x11rb",
 ]
 
 [[package]]

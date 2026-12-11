@@ -11,7 +11,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 clack-plugin = "0.2"
-clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "latency", "note-ports", "params", "preset-discovery", "state"] }
+clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "gui", "latency", "note-ports", "params", "posix-fd", "preset-discovery", "state", "timer"] }
 # The VST3 interfaces (implemented here, as a plugin) and the LV2 C structs.
 vst3 = "0.3"
 lv2-sys = "2"
+# The CLAP editor: an X11 window, and its gestures on their way to the audio thread.
+x11rb = "0.13"
+rtrb = "0.4"

@@ -6,6 +6,9 @@
 //! parameters are `gain` (0..1, default 0.5) and `octave` (-2..2, whole
 //! numbers); its state is their values.
 //!
+//! As CLAP it has an editor: a window that is a slider for `gain`, in
+//! which a drag is one gesture (see `editor.rs`).
+//!
 //! As CLAP it also holds KM Test Delay, an effect that delays its input by
 //! a fixed 100 frames and says so, for the delay compensation tests.
 //!
@@ -15,6 +18,7 @@
 
 mod clap;
 mod delay;
+mod editor;
 mod lv2;
 mod synth;
 mod vst3;
