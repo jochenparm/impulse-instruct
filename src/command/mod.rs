@@ -240,6 +240,13 @@ pub enum Command {
         bus: BusId,
         level: Option<f32>,
     },
+    /// Adjust the level of a send that is still connected at apply time.
+    #[schemars(skip)]
+    SetSendLevel {
+        track: TrackId,
+        bus: BusId,
+        level: f32,
+    },
     /// The master's gain, linear 0..=2.
     SetMasterGain {
         gain: f32,
@@ -1374,6 +1381,7 @@ pub fn apply(
         | Command::RenameBus { .. }
         | Command::SetBusMix { .. }
         | Command::SetSend { .. }
+        | Command::SetSendLevel { .. }
         | Command::SetMasterGain { .. }
         | Command::SetModulator { .. }
         | Command::SetAutomation { .. } => {

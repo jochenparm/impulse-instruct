@@ -412,8 +412,7 @@ impl MixerRouting {
         };
         match drag {
             Drag::Send { track, bus, level } => {
-                let level = Some(level);
-                handle.user("Set send", Command::SetSend { track, bus, level });
+                handle.user("Set send", Command::SetSendLevel { track, bus, level });
             }
             Drag::BusGain { bus, gain } => handle.user("Set bus gain", mix(bus, Some(gain), None)),
             Drag::BusPan { bus, pan } => handle.user("Set bus pan", mix(bus, None, Some(pan))),

@@ -179,6 +179,11 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 bus_name(*bus)
             ),
         },
+        Command::SetSendLevel { track, bus, level } => format!(
+            "set the send from {} to {} to {level:.2}",
+            track_name(*track),
+            bus_name(*bus)
+        ),
         Command::SetMasterGain { gain } => format!("set the master gain to {gain:.2}"),
         Command::SetModulator {
             track,

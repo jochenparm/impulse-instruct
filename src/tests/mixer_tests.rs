@@ -195,6 +195,61 @@ fn sends_need_their_bus_and_go_with_it() {
 }
 
 #[test]
+fn releasing_a_send_fader_cannot_reconnect_a_removed_send() {
+    let bus = BusId(2);
+    let route = |level| Command::SetSend {
+        track: TRACK,
+        bus,
+        level,
+    };
+    let connected = user(
+        session(),
+        vec![
+            Command::AddBus {
+                name: "Verb".into(),
+            },
+            route(Some(1.0)),
+        ],
+    )
+    .session;
+    let release = Command::SetSendLevel {
+        track: TRACK,
+        bus,
+        level: 0.25,
+    };
+
+    // If the fader wins, the later disconnect still removes the route.
+    let adjusted = user(connected.clone(), vec![release.clone()]).session;
+    assert_eq!(adjusted.project.track(TRACK).unwrap().sends[0].level, 0.25);
+    let disconnect = |s| run(s, Author::Api, vec![route(None)]).unwrap().session;
+    let removed_after_fader = disconnect(adjusted);
+    assert!(
+        removed_after_fader
+            .project
+            .track(TRACK)
+            .unwrap()
+            .sends
+            .is_empty()
+    );
+
+    // A release already submitted when the other writer wins must be refused.
+    let removed = disconnect(connected);
+    assert!(
+        matches!(
+            run(removed.clone(), Author::User, vec![release]),
+            Err(Refusal::Invalid(_))
+        ),
+        "the fader reconnected the removed send"
+    );
+    // The checkbox remains free to explicitly reconnect it.
+    let reconnected = user(removed, vec![route(Some(1.0))]).session;
+    assert_eq!(
+        reconnected.project.track(TRACK).unwrap().sends[0].level,
+        1.0
+    );
+}
+
+#[test]
 fn the_master_gain_is_checked() {
     let s = user(session(), vec![Command::SetMasterGain { gain: 0.5 }]).session;
     assert_eq!(s.project.master.gain, 0.5);
