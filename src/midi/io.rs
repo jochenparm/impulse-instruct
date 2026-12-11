@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, TryRecvError};
 use rtrb::{Consumer, Producer};
 
 use super::clock_sync::{Follower, Motion, Sender as ClockSender};
@@ -19,8 +21,8 @@ use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
-use crate::command::{At, Author, Command, Transaction};
-use crate::conductor::{ClockSource, Handle, Shared, View};
+use crate::command::{At, Author, Command, Refusal, Transaction};
+use crate::conductor::{ClockSource, Done, Handle, Shared, View};
 use crate::model::ParamTarget;
 use crate::model::routing::{Binding, Endpoint, Kind, Match, Msg, Range, Route};
 use crate::model::{Project, TrackId};
@@ -243,6 +245,8 @@ struct Routing {
     take: Option<Take>,
     take_end: f64,
     takes: u32,
+    /// The conductor's answer to the last take's clip, until it comes.
+    landing: Option<Receiver<Result<Done, Refusal>>>,
     table: Table,
     held: BTreeMap<Key, Held>,
     /// The ports our input port takes MIDI from.
@@ -258,6 +262,13 @@ struct Routing {
     tracks: Vec<TrackId>,
     /// Ports came or went since the last scan.
     rescan: bool,
+}
+
+impl Drop for Routing {
+    /// A take this thread will never finish must not hold off an open.
+    fn drop(&mut self) {
+        self.shared.take_pending.store(false, Ordering::Release);
+    }
 }
 
 impl Routing {
@@ -279,6 +290,7 @@ impl Routing {
             take: None,
             take_end: 0.0,
             takes: 0,
+            landing: None,
             table: Table::default(),
             held: BTreeMap::new(),
             subscribed: BTreeSet::new(),
@@ -769,9 +781,20 @@ impl Routing {
         }
     }
 
+    /// Follow the take, and say whether one is still on its way into the
+    /// project: recorded, or sent and not yet answered for.
+    fn follow_recording(&mut self, view: &View) {
+        self.follow_take(view);
+        // Applied, refused or never to come: either way the take is done.
+        let waiting = |answer: &Receiver<_>| matches!(answer.try_recv(), Err(TryRecvError::Empty));
+        self.landing = self.landing.take().filter(waiting);
+        let pending = self.take.is_some() || self.landing.is_some();
+        self.shared.take_pending.store(pending, Ordering::Release);
+    }
+
     /// Start a take when the song plays with a track armed, and turn it
     /// into a clip when the song stops or the arming changes.
-    fn follow_recording(&mut self, view: &View) {
+    fn follow_take(&mut self, view: &View) {
         let playing = view.session.perf.playing;
         let recording = view.session.perf.record.filter(|_| playing);
         if let Some(anchor) = self.shared.clock.anchor().filter(|_| playing) {
@@ -798,7 +821,7 @@ impl Routing {
                     at: At::Now,
                     cmds: vec![add],
                 };
-                drop(self.handle.submit_in(self.epoch, tx));
+                self.landing = Some(self.handle.submit_in(self.epoch, tx));
             }
         }
         self.take = recording.map(Take::new);

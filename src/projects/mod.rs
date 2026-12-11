@@ -44,12 +44,16 @@ const EVERY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(1);
 /// How often a save asks the plugins again when the project moved on.
 const ATTEMPTS: usize = 3;
+/// How long an open waits for a take that just ended to land, and how
+/// often it looks: the MIDI thread finishes a take within milliseconds.
+const LANDING: Duration = Duration::from_secs(1);
+const LOOK: Duration = Duration::from_millis(5);
 
 /// Why a project with unsaved changes is not replaced.
 pub const UNSAVED: &str = "the project has unsaved changes: save it first";
 /// Part of the refusal to save over a file another instance saved since.
 pub const SAVED_ELSEWHERE: &str = "was saved elsewhere since it was opened here";
-pub use crate::conductor::RECORDING;
+pub use crate::conductor::{RECORDING, TAKE_PENDING};
 
 /// Every plugin's state of the project at a revision: the engine's
 /// [`Supervisor::project_states`](crate::engine::supervisor::Supervisor::project_states)
@@ -550,6 +554,27 @@ impl Handle {
         Ok(bytes)
     }
 
+    /// The session once a take that just ended has landed in it, so that it
+    /// is judged with the take; after [`LANDING`] the conductor refuses with
+    /// [`TAKE_PENDING`].  A take still being recorded is not waited for.
+    fn landed(&self) -> Arc<View> {
+        let until = Instant::now() + LANDING;
+        loop {
+            let view = self.0.conductor.view();
+            let recording = view.session.perf.playing && view.session.perf.record.is_some();
+            let pending = self
+                .0
+                .conductor
+                .shared()
+                .take_pending
+                .load(Ordering::Acquire);
+            if recording || !pending || Instant::now() >= until {
+                return view;
+            }
+            std::thread::sleep(LOOK);
+        }
+    }
+
     /// Make `content` the session.
     #[allow(clippy::too_many_arguments)]
     fn replace(
@@ -562,7 +587,7 @@ impl Handle {
         author: Author,
         label: &str,
     ) -> Result<u64, String> {
-        let view = self.0.conductor.view();
+        let view = self.landed();
         if view.session.perf.playing && view.session.perf.record.is_some() {
             return Err(RECORDING.into());
         }

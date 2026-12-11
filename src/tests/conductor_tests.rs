@@ -727,3 +727,22 @@ fn what_was_prepared_for_a_project_that_went_is_refused() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn opening_waits_until_the_last_take_is_written() {
+    use std::sync::atomic::Ordering;
+    let (handle, _ports) = started();
+    let rev = handle.view().session.project.rev;
+    let open = || {
+        let session = another_session();
+        let opened = handle.open_at_revision(rev, session, Vec::new(), Author::User, "Open");
+        opened.recv_timeout(WAIT).unwrap()
+    };
+    let pending = &handle.shared().take_pending;
+    pending.store(true, Ordering::Release);
+    assert_eq!(open(), Err(crate::conductor::TAKE_PENDING));
+    assert_eq!(handle.view().session.project.tracks[0].name, "Bass");
+    pending.store(false, Ordering::Release);
+    assert_eq!(open(), Ok(rev + 1));
+    assert_eq!(handle.view().session.project.tracks[0].name, "Lead");
+}

@@ -430,7 +430,24 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         shared.midi(play(msg, ms)).unwrap();
     }
     std::thread::sleep(Duration::from_millis(50));
-    submit(vec![Command::Stop]);
+    let pending = || {
+        shared
+            .take_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    assert!(pending(), "the take holds notes");
+    // Stop, and open another project before the MIDI thread can look:
+    // the open waits for the take.  A stop leaves the revision as it is.
+    let rev = handle.view().session.project.rev;
+    handle.send(Transaction {
+        author: Author::User,
+        label: "record".into(),
+        at: At::Now,
+        cmds: vec![Command::Stop],
+    });
+    let open = handle.open_at_revision(rev, Session::default(), Vec::new(), Author::Api, "Open");
+    let refused = open.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(refused, Err(crate::conductor::TAKE_PENDING));
 
     let until = Instant::now() + Duration::from_secs(2);
     let clip = loop {
@@ -449,6 +466,10 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         .collect();
     assert_eq!(notes, [(960, 480, 60, 100), (1_920, 240, 64, 100)]);
     assert_eq!(clip.len, 3_840, "one bar");
+    while pending() {
+        assert!(Instant::now() < until, "the landed take stayed pending");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
