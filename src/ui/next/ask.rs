@@ -12,7 +12,10 @@ use crate::agent::{Answer, Asked, Who};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::Done;
-use crate::ui::{probe, producer::Talk};
+use crate::ui::{
+    probe,
+    producer::{Heard, Talk},
+};
 
 use super::{Selection, Workspace, kit, kit::icon::Icon, state::View, tokens as t};
 
@@ -212,7 +215,9 @@ pub(super) struct Line {
     talk: Talk,
     error: String,
     sent: Option<Receiver<Result<Done, Refusal>>>,
-    /// The last request from this line, until its turn ends.
+    /// The last clip handed over, until it is heard or refused.
+    heard: Option<Heard>,
+    /// The last request from this line, typed or spoken, until its turn ends.
     asked: Option<Asked>,
     /// How that turn ended.
     answer: Option<String>,
@@ -236,11 +241,14 @@ impl Line {
             }
         }
         self.answered();
-        // How the last clip handed over went: a refusal shows as a mistake
-        // does, a clip heard as a request is the newer outcome.
-        if let Some(Ok(heard)) = self.talk.heard.as_ref().map(Receiver::try_recv) {
-            self.talk.heard = None;
-            self.error = heard.err().unwrap_or_default();
+        // How the last clip handed over went: heard, it is the request the
+        // line follows; refused, the reason shows as a mistake does.
+        if let Some(Ok(heard)) = self.heard.as_ref().map(Receiver::try_recv) {
+            self.heard = None;
+            match heard {
+                Ok(asked) => self.asked = Some(asked),
+                Err(why) => self.error = why,
+            }
         }
         let focused = ui.memory(|m| m.has_focus(id));
         let submit = ui.is_enabled() && focused && ui.input(|i| i.key_pressed(Key::Enter));
@@ -265,7 +273,10 @@ impl Line {
                         .fill(t::CONTROL)
                         .corner_radius(t::RADIUS_PILL)
                         .min_size(Vec2::splat(t::BUTTON_HEIGHT));
-                    let level = self.talk.press(ui, &space.agent, mic);
+                    let (level, clip) = self.talk.press(ui, &space.agent, mic);
+                    if let Some(heard) = clip {
+                        self.hand_over(heard);
+                    }
                     if cap {
                         kit::keycap(ui, KEYS);
                     }
@@ -404,19 +415,31 @@ impl Line {
         });
     }
 
+    /// Only the newest submission's outcome is shown, typed or spoken, so
+    /// each one first drops what the last left, also an outcome still to
+    /// come. A microphone error or a refused clip belongs to its talk attempt
+    /// and goes the same way.
+    fn retire(&mut self) {
+        self.talk.error.clear();
+        self.heard = None;
+        self.error.clear();
+        self.sent = None;
+        self.asked = None;
+        self.answer = None;
+    }
+
+    /// A clip handed over is the newest submission.
+    fn hand_over(&mut self, heard: Heard) {
+        self.retire();
+        self.heard = Some(heard);
+    }
+
     fn run(&mut self, ask: Result<Ask, String>, space: &Workspace) -> Option<Action> {
-        // Only the newest submission's outcome is shown, so each one first drops
-        // what the last left, also one that ends here. A view switch changes only
-        // what the window shows, as its tab does, so it leaves the line as it is.
-        // A microphone error or a refused clip belongs to its talk attempt
-        // and goes the same way.
+        // A view switch changes only what the window shows, as its tab does,
+        // so it leaves the line as it is; anything else, also one that ends
+        // here, is the newest submission.
         if !matches!(ask, Ok(Ask::Action(Action::Show(_)))) {
-            self.talk.error.clear();
-            self.talk.heard = None;
-            self.error.clear();
-            self.sent = None;
-            self.asked = None;
-            self.answer = None;
+            self.retire();
         }
         let action = match ask {
             Err(why) => {
@@ -640,6 +663,24 @@ mod tests {
             release
         }
 
+        /// A clip handed over; the test decides how it is heard.
+        fn clip(&mut self) -> crossbeam_channel::Sender<Result<Asked, String>> {
+            let (hear, heard) = crossbeam_channel::bounded(1);
+            self.line.hand_over(heard);
+            hear
+        }
+
+        /// A clip handed over and heard as a request, whose answer the test sends.
+        fn spoken(&mut self) -> crossbeam_channel::Sender<Answer> {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            let asked = Asked {
+                answer,
+                cancel: Default::default(),
+            };
+            self.clip().send(Ok(asked)).unwrap();
+            reply
+        }
+
         /// What the line shows in a frame: its error or its status.
         fn shown(&mut self) -> Option<String> {
             self.shown_as().map(|(_, label)| label)
@@ -722,33 +763,61 @@ mod tests {
         assert_eq!(held.shown(), Some(why.to_string()));
     }
 
+    const SILENT: &str = "Could not hear you: the clip is silent.";
+
     #[test]
     fn a_refused_clip_says_why_until_another_outcome() {
         let mut held = Held::new();
-        let why = "Could not hear you: the clip is silent.";
-        let (refuse, heard) = crossbeam_channel::bounded(1);
-        held.line.talk.heard = Some(heard);
-        refuse.send(Err(why.into())).unwrap();
-        assert_eq!(held.shown_as(), Some(("ask.error".into(), why.into())));
+        held.clip().send(Err(SILENT.into())).unwrap();
+        assert_eq!(held.shown_as(), Some(("ask.error".into(), SILENT.into())));
         let answer = held.request("make it darker");
         assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
         answer.send(said("Darker it is.")).unwrap();
         assert_eq!(held.shown().as_deref(), Some("Darker it is."));
 
         // A clip refused only after a typed submission does not cover it.
-        let (late, heard) = crossbeam_channel::bounded(1);
-        held.line.talk.heard = Some(heard);
+        let late = held.clip();
         let refusal = held.command("/remove_track track=999");
-        let _ = late.send(Err(why.into()));
+        let _ = late.send(Err(SILENT.into()));
         let no_track = Refusal::NoTrack(crate::model::TrackId(999));
         refusal.send(Err(no_track.clone())).unwrap();
         assert_eq!(held.shown(), Some(no_track.to_string()));
+    }
 
-        // A clip heard as a request is the newer outcome: the mistake goes.
-        let (hear, heard) = crossbeam_channel::bounded(1);
-        held.line.talk.heard = Some(heard);
-        hear.send(Ok(())).unwrap();
-        assert_eq!(held.shown(), None);
+    #[test]
+    fn a_newer_clip_retires_what_was_shown() {
+        let mut held = Held::new();
+        let answer = held.request("make it darker");
+        answer.send(said("Darker it is.")).unwrap();
+        assert_eq!(held.shown().as_deref(), Some("Darker it is."));
+        held.clip().send(Err(SILENT.into())).unwrap();
+        assert_eq!(held.shown().as_deref(), Some(SILENT));
+        // Heard as a request, the clip is followed like a typed one.
+        let reply = held.spoken();
+        assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+        reply.send(said("Brighter it is.")).unwrap();
+        assert_eq!(
+            held.shown_as(),
+            Some(("ask.status".into(), "Brighter it is.".into()))
+        );
+    }
+
+    #[test]
+    fn a_clip_handed_over_drops_what_older_submissions_still_send() {
+        let mut held = Held::new();
+        // A typed command's late refusal never covers the clip's.
+        let refusal = held.command("/remove_track track=999");
+        held.clip().send(Err(SILENT.into())).unwrap();
+        assert_eq!(held.shown().as_deref(), Some(SILENT));
+        let _ = refusal.send(Err(Refusal::NoTrack(crate::model::TrackId(999))));
+        assert_eq!(held.shown().as_deref(), Some(SILENT));
+        // Nor does a typed request's late answer stay once a clip is heard.
+        let answer = held.request("make it darker");
+        let reply = held.spoken();
+        let _ = answer.send(said("Darker it is."));
+        assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+        reply.send(said("Brighter it is.")).unwrap();
+        assert_eq!(held.shown().as_deref(), Some("Brighter it is."));
     }
 
     #[test]

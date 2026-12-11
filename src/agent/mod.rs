@@ -211,7 +211,7 @@ enum Input {
         action: jam::Adjustment,
     },
     Voice(Option<String>),
-    Heard(Recording, Sender<Result<(), String>>),
+    Heard(Recording, Sender<Result<Asked, String>>),
 }
 
 /// How everyone else reaches the agents.
@@ -275,10 +275,11 @@ impl Handle {
     }
 
     /// What the user said while holding the talk key: it is transcribed and
-    /// becomes a prompt. The receiver hears how that went: done once the
-    /// prompt is queued, else why not, as the note in the Producer's lines.
-    /// Nothing arrives for a clip too short to be meant.
-    pub fn hear(&self, clip: Recording) -> Receiver<Result<(), String>> {
+    /// becomes a prompt. The receiver hears how that went: once the prompt
+    /// is queued, that request (how its turn ends, and its stop), else why
+    /// not, as the note in the Producer's lines. Nothing arrives for a clip
+    /// too short to be meant.
+    pub fn hear(&self, clip: Recording) -> Receiver<Result<Asked, String>> {
         let (heard, outcome) = crossbeam_channel::bounded(1);
         let _ = self.inputs.send(Input::Heard(clip, heard));
         outcome
@@ -921,7 +922,7 @@ enum Finished {
     Note(Vec<Line>),
     /// What the user said, in words, while the project of the epoch was
     /// open, and where to say whether it became a request.
-    Heard(u64, Result<String, String>, Sender<Result<(), String>>),
+    Heard(u64, Result<String, String>, Sender<Result<Asked, String>>),
     Sound(TrackId, Line),
 }
 
@@ -1268,7 +1269,7 @@ impl Leader {
 
     /// What the user said while holding the talk key is made into words on
     /// a thread of its own.
-    fn heard(&mut self, clip: Recording, heard: Sender<Result<(), String>>) {
+    fn heard(&mut self, clip: Recording, heard: Sender<Result<Asked, String>>) {
         let seconds = clip.samples.len() as f32 / clip.sample_rate.max(1) as f32;
         if seconds < voice::SHORTEST_CLIP {
             return;
@@ -1839,12 +1840,14 @@ impl Leader {
                     Ok(_) if epoch != self.epoch || epoch != open => Err(BEFORE.into()),
                     Ok(words) if words.is_empty() => Err("Heard no words.".into()),
                     Ok(words) => {
+                        let (reply, answer) = crossbeam_channel::bounded(1);
+                        let cancel = Cancel::default();
                         self.prompts.push_back(Queued {
                             prompt: words + voice::SPOKEN,
-                            reply: None,
-                            cancel: Cancel::default(),
+                            reply: Some(reply),
+                            cancel: cancel.clone(),
                         });
-                        Ok(())
+                        Ok(Asked { answer, cancel })
                     }
                     Err(why) => Err(format!("Could not hear you: {why}.")),
                 };
