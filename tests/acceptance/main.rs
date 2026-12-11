@@ -30,6 +30,7 @@ mod next_devices;
 mod next_top;
 mod scene_previews;
 mod scenes;
+mod stage;
 mod step00;
 mod step01;
 mod step01_surge;
