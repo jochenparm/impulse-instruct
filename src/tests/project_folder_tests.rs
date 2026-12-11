@@ -1,0 +1,272 @@
+// ─── tests/project_folder_tests.rs ──────────────────────────────────────────
+// Project folder layout (src/projects/folder.rs): round-trip, stable diffs on
+// renames and single-record edits, and `command::check` enforcement on read.
+
+use serde_json::{Value, json};
+
+use super::project_file_tests::full;
+use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
+use crate::engine::supervisor::{Seed, SlotKey};
+use crate::model::{InsertId, ParamTarget, TrackId};
+use crate::projects::file::Content;
+use crate::projects::folder::{FORMAT, Files, files, is_local, read, state_path};
+
+fn states() -> Vec<Seed> {
+    vec![
+        (
+            SlotKey::Instrument { track: TrackId(0) },
+            "clap:test.synth".into(),
+            vec![0, 255, 7, 0],
+        ),
+        (
+            SlotKey::Insert {
+                insert: InsertId(5),
+            },
+            "clap:fx".into(),
+            Vec::new(),
+        ),
+    ]
+}
+
+fn content() -> Content {
+    let session = full();
+    Content::of(&session.project, &session.perf, states())
+}
+
+#[test]
+fn a_project_folder_reads_back_exactly_what_was_written() {
+    let content = content();
+    let map = files(&content).unwrap();
+    assert_eq!(read(&map).unwrap(), content);
+    let meta: Value = serde_json::from_slice(&map["kapellmeister.json"]).unwrap();
+    assert_eq!(meta["format"], FORMAT);
+    assert!(map.contains_key("project.json"));
+    assert!(map.contains_key("scenes.json"));
+    assert_eq!(map["brief.md"], b"Dub techno.");
+    assert!(map.contains_key("tracks/0/track.json"));
+    assert!(map.contains_key("tracks/0/clips/1.clip"));
+    assert_eq!(map["states/instrument-0.state"], vec![0, 255, 7, 0]);
+    assert!(map["states/insert-5.state"].is_empty());
+    assert!(map.contains_key("local/performance.json"));
+    assert!(is_local("local/performance.json"));
+    assert!(!is_local("project.json"));
+
+    let empty = Content::default();
+    let empty_map = files(&empty).unwrap();
+    assert!(!empty_map.contains_key("brief.md"));
+    assert!(!empty_map.contains_key("local/performance.json"));
+    assert_eq!(read(&empty_map).unwrap(), empty);
+}
+
+#[test]
+fn one_note_per_line_and_renames_touch_only_their_own_file() {
+    let session = full();
+    let initial = files(&Content::of(&session.project, &session.perf, states())).unwrap();
+    let clip_text = std::str::from_utf8(&initial["tracks/0/clips/1.clip"]).unwrap();
+    // Two notes -> two distinct single-line note records inside `"notes"`.
+    let note_lines = clip_text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("{\"id\":"))
+        .count();
+    assert_eq!(note_lines, 2, "{clip_text}");
+
+    // Renaming a track or clip keeps all file paths identical and changes only one file.
+    let rename = Transaction {
+        author: Author::User,
+        label: "rename".into(),
+        at: At::Now,
+        cmds: vec![Command::RenameTrack {
+            track: TrackId(0),
+            name: "Sub Bass".into(),
+        }],
+    };
+    let renamed_session = apply_tx(session.clone(), &rename, 0).unwrap().session;
+    let renamed = files(&Content::of(
+        &renamed_session.project,
+        &renamed_session.perf,
+        states(),
+    ))
+    .unwrap();
+    let changed_keys: Vec<_> = renamed
+        .iter()
+        .filter(|(k, v)| initial.get(*k) != Some(*v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        initial.keys().collect::<Vec<_>>(),
+        renamed.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(changed_keys, ["tracks/0/track.json"]);
+
+    // Editing an automation point leaves everything else byte-identical.
+    let auto = Transaction {
+        author: Author::User,
+        label: "auto".into(),
+        at: At::Now,
+        cmds: vec![Command::SetAutomation {
+            clip: crate::model::ClipId(1),
+            target: ParamTarget {
+                insert: None,
+                id: 1,
+            },
+            points: serde_json::from_value(json!([
+                { "tick": 0, "value": 0.1 },
+                { "tick": 960, "value": 0.42 }
+            ]))
+            .unwrap(),
+        }],
+    };
+    let auto_session = apply_tx(session, &auto, 0).unwrap().session;
+    let after_auto = files(&Content::of(
+        &auto_session.project,
+        &auto_session.perf,
+        states(),
+    ))
+    .unwrap();
+    let changed_auto: Vec<_> = after_auto
+        .iter()
+        .filter(|(k, v)| initial.get(*k) != Some(*v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(changed_auto, ["tracks/0/clips/1.clip"]);
+}
+
+#[test]
+fn a_folder_that_is_newer_mismatched_or_breaks_a_rule_is_refused() {
+    let base = files(&content()).unwrap();
+
+    let mut newer = base.clone();
+    newer.insert(
+        "kapellmeister.json".into(),
+        format!("{{\"format\":{},\"app\":\"99.0\"}}\n", FORMAT + 1).into_bytes(),
+    );
+    assert!(read(&newer).unwrap_err().contains("newer Kapellmeister"));
+
+    let mut missing_meta = base.clone();
+    missing_meta.remove("kapellmeister.json");
+    assert!(
+        read(&missing_meta)
+            .unwrap_err()
+            .contains("missing kapellmeister.json")
+    );
+
+    let mut id_mismatch = base.clone();
+    let wrong_track = std::str::from_utf8(&base["tracks/0/track.json"])
+        .unwrap()
+        .replace("\"id\": 0", "\"id\": 9");
+    id_mismatch.insert("tracks/0/track.json".into(), wrong_track.into_bytes());
+    assert!(read(&id_mismatch).unwrap_err().contains("holds track 9"));
+
+    let mut broken_rule = base.clone();
+    let bad_clip = std::str::from_utf8(&base["tracks/0/clips/1.clip"])
+        .unwrap()
+        .replace("\"len\": 3840", "\"len\": 0");
+    broken_rule.insert("tracks/0/clips/1.clip".into(), bad_clip.into_bytes());
+    assert!(read(&broken_rule).unwrap_err().contains("it has no length"));
+
+    let mut orphan_clip = Files::from_iter(base);
+    orphan_clip.remove("tracks/0/track.json");
+    assert!(read(&orphan_clip).unwrap_err().contains("missing track 0"));
+}
+
+#[test]
+fn state_paths_match_slot_keys_and_fuzz_round_trips() {
+    assert_eq!(
+        state_path(SlotKey::Instrument { track: TrackId(3) }),
+        "states/instrument-3.state"
+    );
+    assert_eq!(
+        state_path(SlotKey::Insert {
+            insert: InsertId(12)
+        }),
+        "states/insert-12.state"
+    );
+
+    // Build a varied session through several commands and verify exact round-trip.
+    let cmds = json!([
+        { "cmd": "add_track", "name": "Drums", "role": "drums" },
+        { "cmd": "set_drum_map", "track": 0, "drums": [
+            { "pitch": 36, "name": "Kick" },
+            { "pitch": 38, "name": "Snare" }
+        ] },
+        { "cmd": "add_clip", "track": 0, "bars": 2, "notes": [
+            { "start": 0, "len": 240, "pitch": 36, "vel": 120 },
+            { "start": 480, "len": 240, "pitch": 38, "vel": 95, "ratchet": 3 }
+        ] },
+        { "cmd": "set_tempo_change", "tick": 1920, "bpm": 135.5 },
+        { "cmd": "set_swing", "swing": 0.35 },
+        { "cmd": "set_meter", "num": 7, "den": 8 }
+    ]);
+    let tx = Transaction {
+        author: Author::Agent("Producer".into()),
+        label: "groove".into(),
+        at: At::Now,
+        cmds: serde_json::from_value(cmds).unwrap(),
+    };
+    let session = apply_tx(Session::default(), &tx, 0).unwrap().session;
+    let c = Content::of(&session.project, &session.perf, Vec::new());
+    assert_eq!(read(&files(&c).unwrap()).unwrap(), c);
+}
+
+#[test]
+fn random_edits_round_trip_through_the_folder_layout() {
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut session = full();
+    for step in 0..120u32 {
+        let track = session.project.tracks[0].id;
+        let clip = session.project.tracks[0].clips[0].id;
+        let cmd = match step % 6 {
+            0 => Command::SetMix {
+                track,
+                gain: Some(((next() % 10) as f32) / 5.0),
+                pan: Some(((next() % 10) as f32) / 5.0 - 1.0),
+                mute: None,
+                solo: None,
+            },
+            1 => Command::AddNotes {
+                clip,
+                notes: vec![crate::command::NoteSpec {
+                    start: ((next() % 16) as u32) * 240,
+                    len: 240,
+                    pitch: 36 + (next() % 48) as u8,
+                    vel: Some(1 + (next() % 127) as u8),
+                    prob: Some(0.75),
+                    ratchet: Some(1 + (next() % 4) as u8),
+                    cond: None,
+                }],
+            },
+            2 => Command::SetParam {
+                track,
+                plugin: "clap:test.synth".into(),
+                id: 1,
+                value: ((next() % 100) as f64) / 100.0,
+            },
+            3 => Command::SetTempo {
+                bpm: 80.0 + (next() % 80) as f64,
+            },
+            4 => Command::SetBrief {
+                text: format!("Step {step} brief"),
+            },
+            _ => Command::RenameClip {
+                clip,
+                name: format!("Clip {step}"),
+            },
+        };
+        let tx = Transaction {
+            author: Author::User,
+            label: format!("step {step}"),
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        session = apply_tx(session, &tx, 0).unwrap().session;
+        let c = Content::of(&session.project, &session.perf, states());
+        let map = files(&c).unwrap();
+        assert_eq!(read(&map).unwrap(), c, "step {step}");
+    }
+}

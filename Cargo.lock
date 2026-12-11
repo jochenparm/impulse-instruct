@@ -2120,6 +2120,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "km-probe-journal"
+version = "0.1.0"
+dependencies = [
+ "audio_thread_priority",
+ "kapellmeister",
+ "km-ipc",
+ "rustix 1.1.6",
+ "serde_json",
+]
+
+[[package]]
 name = "km-test-plugin"
 version = "0.1.0"
 dependencies = [
