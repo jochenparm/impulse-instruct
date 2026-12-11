@@ -151,10 +151,12 @@ sudo apt install --no-install-recommends xvfb openbox xauth x11-utils \
 
 ```bash
 ./scripts/acceptance.sh             # ci_ and local_; --billed adds billed_
-./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_
+./scripts/acceptance.sh --ci-only
 ```
 
-Each run writes `target/acceptance/<UTC stamp>/`: `report.md` with a row per
+The launcher runs two scenarios at a time by default, each in a separate process
+on its own virtual display. Pass `--jobs 1` for a serial run or `--jobs N` to
+set the parallelism. Each run writes `target/acceptance/<UTC stamp>-<unique suffix>/`: `report.md` with a row per
 scenario, and a folder per scenario with the app's log and screenshots, and
 after a failure the UI tree, the project and the last recording.
 `scripts/acceptance.sh` adds a contact sheet of every screenshot when

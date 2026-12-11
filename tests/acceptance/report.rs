@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 pub fn run_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("KM_ACCEPTANCE_RUN_DIR") {
+            return PathBuf::from(dir);
+        }
         let stamp = std::process::Command::new("date")
             .args(["-u", "+%Y%m%dT%H%M%SZ"])
             .output()
@@ -23,8 +26,11 @@ pub fn run_dir() -> &'static Path {
     })
 }
 
-/// The running scenario's name (libtest names the thread after the test).
+/// The artifact name assigned by the launcher or, under Cargo, the test thread.
 pub fn scenario_name() -> String {
+    if let Ok(name) = std::env::var("KM_ACCEPTANCE_CASE_ID") {
+        return name;
+    }
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("unnamed");
     name.rsplit("::").next().unwrap_or(name).to_owned()
@@ -59,7 +65,8 @@ pub fn append(scenario: &str, passed: bool, seconds: f64, spent: Option<f64>) {
         .append(true)
         .open(&path)
         .expect("report.md");
-    if file.metadata().is_ok_and(|m| m.len() == 0) {
+    file.lock().expect("lock the shared report");
+    if file.metadata().expect("report metadata").len() == 0 {
         let _ = file
             .write_all(b"| Scenario | Tier | Result | Seconds | Spend |\n|---|---|---|---|---|\n");
     }

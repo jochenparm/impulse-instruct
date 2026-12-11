@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Run the selected libtest scenarios once, each on its own X display."""
+
+import argparse
+import asyncio
+from collections import Counter
+import datetime
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def shard(value):
+    try:
+        index, count = map(int, value.split("/"))
+        if 1 <= index <= count:
+            return index, count
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected I/M, with 1 <= I <= M")
+
+
+def contact_sheet(run):
+    shots = sorted(run.glob("*/*.png"))
+    if not shots or not shutil.which("montage"):
+        return
+    command = ["montage"]
+    for shot in shots:
+        command += ["(", "-label", f"{shot.parent.name}/{shot.stem}", str(shot),
+                    "-thumbnail", "480x270", ")"]
+    sheet = run / "contact-sheet.png"
+    subprocess.run([*command, "-tile", "4x", "-geometry", "480x270+4+4", str(sheet)], check=True)
+    print(f"Contact sheet: {sheet}")
+
+
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="Cargo acceptance test executable")
+    parser.add_argument("--tier", action="append", choices=["ci", "local", "billed"], help="repeat to combine tiers (default: ci)")
+    parser.add_argument("--jobs", type=int, default=2, help="maximum concurrent scenarios (default: 2; 1 for serial)")
+    parser.add_argument("--shard", type=shard, default=(1, 1), metavar="I/M", help="take every Mth test, starting at I (1-based)")
+    parser.add_argument("--contact-sheet", action="store_true", help="make a montage of the screenshots")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    binary = args.binary.resolve(strict=True)
+    tiers = args.tier or ["ci"]
+    listing = subprocess.check_output([binary, "--list", "--ignored", "--format", "terse"], text=True)
+    eligible = sorted(line.removesuffix(": test") for line in listing.splitlines()
+                      if line.endswith(": test") and line.rsplit("::", 1)[-1].split("_", 1)[0] in tiers)
+    # Libtest permits two modules to use the same test name. Keep the usual
+    # short artifact names unless the module is needed to distinguish them.
+    leaf_counts = Counter(name.rsplit("::", 1)[-1] for name in eligible)
+    artifacts = {}
+    for name in eligible:
+        module, _, leaf = name.rpartition("::")
+        artifacts[name] = leaf if leaf_counts[leaf] == 1 else f"{leaf}--{module.replace('::', '--')}"
+    index, count = args.shard
+    cases = eligible[index - 1::count]
+    if not cases:
+        parser.error("no scenarios in the selected tiers and shard")
+
+    root = binary.parents[2] / "acceptance"
+    root.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=root))
+    report = run / "report.md"
+    report.write_text("| Scenario | Tier | Result | Seconds | Spend |\n|---|---|---|---|---|\n")
+    print(f"Report: {report}", flush=True)
+    env = dict(os.environ, KM_ACCEPTANCE_RUN_DIR=str(run))
+    slots = asyncio.Semaphore(args.jobs)
+    wrapper = Path(__file__).with_name("with-xvfb.sh").resolve()
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+
+    async def execute(name):
+        async with slots:
+            log = run / (artifacts[name] + ".log")
+            start = time.monotonic()
+            with log.open("wb") as stream:
+                child = await asyncio.create_subprocess_exec(
+                    wrapper, binary, "--ignored", "--exact", name, "--nocapture", "--color", "never",
+                    stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                    env=dict(env, KM_ACCEPTANCE_CASE_ID=artifacts[name]),
+                )
+                try:
+                    code = await child.wait()
+                except asyncio.CancelledError:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        await asyncio.wait_for(child.wait(), 4)
+                    except asyncio.TimeoutError:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        await child.wait()
+                    raise
+            # A zero-match libtest filter also exits successfully.
+            if code == 0:
+                with log.open("rb") as stream:
+                    ran_one = any(line.startswith(b"test result: ok. 1 passed; 0 failed; 0 ignored;")
+                                  for line in stream)
+                if not ran_one:
+                    with log.open("a") as stream:
+                        print("libtest did not report one passing scenario", file=stream)
+                    code = 1
+            elapsed = time.monotonic() - start
+            print(f"{'FAILED' if code else 'passed'} {name} ({elapsed:.1f} s)", flush=True)
+            if code:
+                print(log.read_text(errors="replace"), flush=True)
+            return name, code, elapsed
+
+    results = await asyncio.gather(*(execute(name) for name in cases))
+    # Keep the app's timing and spend, but record the process verdict even if a
+    # scenario fails before constructing its app or after dropping it.
+    lines = report.read_text().splitlines()
+    rows = {line.split("|")[1].strip(): line for line in lines[2:]}
+    with report.open("w") as stream:
+        print(*lines[:2], sep="\n", file=stream)
+        for name, code, elapsed in results:
+            leaf = artifacts[name]
+            row = rows.get(leaf)
+            if row is None:
+                result = "FAILED" if code else "passed"
+                row = f"| {leaf} | {leaf.split('_', 1)[0]} | {result} | {elapsed:.1f} | ? |"
+            elif code:
+                row = row.replace("| passed |", "| FAILED |")
+            print(row, file=stream)
+    if args.contact_sheet:
+        contact_sheet(run)
+    return int(any(code for _, code, _ in results))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        sys.exit(130)
