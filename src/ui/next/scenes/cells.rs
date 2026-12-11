@@ -134,7 +134,7 @@ fn triangle(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
     }
 }
 
-fn dashed(ui: &Ui, rect: Rect, color: Color32) {
+pub(super) fn dashed(ui: &Ui, rect: Rect, color: Color32) {
     let r = rect.shrink(t::HAIRLINE);
     ui.painter().extend(Shape::dashed_line(
         &[
@@ -208,7 +208,7 @@ pub(super) fn draw(
         format!("Queued · {at}")
     } else if let Some(at) = frame.section_at.as_ref().filter(|_| next.is_some()) {
         if owed.is_some() {
-            format!("{} owed · {at}", owner.unwrap_or("Part"))
+            format!("{} owes this · {at}", owner.unwrap_or("Player"))
         } else if display.is_some() {
             format!("Ready · {at}")
         } else {
@@ -238,10 +238,7 @@ pub(super) fn draw(
     let mut body = rect;
     let name = display.map_or("Empty", |c| c.name.as_str());
     if let Some(c) = current {
-        let play = Rect::from_min_max(
-            rect.min,
-            pos2(rect.left() + t::BUTTON_HEIGHT, rect.bottom()),
-        );
+        let play = Rect::from_min_max(rect.min, pos2(rect.left() + t::SPACE_XL, rect.bottom()));
         let r = action(
             &ui,
             play,
@@ -249,7 +246,8 @@ pub(super) fn draw(
             &format!("Launch {}", c.name),
             active.is_some(),
         );
-        triangle(&ui, play, ink, active.is_some());
+        let glyph = play.with_max_y(rect.top() + t::SPACE_XL);
+        triangle(&ui, glyph, ink, active.is_some());
         if r.clicked() {
             frame.launch("Launch clip", Command::LaunchClip { clip: c.id });
         }
@@ -295,63 +293,74 @@ pub(super) fn draw(
     } else if owed.is_some() {
         dashed(&ui, rect, accent);
     }
-    if agent && change.is_some() {
-        let point = rect.right_top() + vec2(-t::SPACE_SM, t::SPACE_SM);
-        ui.painter().circle_filled(point, t::SPACE_XS, t::AGENT);
-    } else if next.is_some() && owed.is_none() && display.is_some() {
-        let point = rect.right_top() + vec2(-t::SPACE_MD, t::SPACE_SM);
-        ui.painter().add(Shape::line(
-            vec![
-                point + vec2(-t::SPACE_XS, 0.0),
-                point + vec2(0.0, t::SPACE_XS),
-                point + vec2(t::SPACE_SM, -t::SPACE_XS),
-            ],
-            Stroke::new(t::STROKE_WIDTH, t::AGENT_TEXT),
-        ));
+    let when = if change.is_some() || queued.is_some() {
+        frame.queued_at.as_ref()
+    } else {
+        frame
+            .section_at
+            .as_ref()
+            .filter(|_| next.is_some() && display.is_some())
+    };
+    let mut title = rect.shrink2(egui::Vec2::X * t::SPACE_SM);
+    if current.is_some() {
+        title.min.x = body.left();
+    }
+    let top = rect.top() + t::SPACE_MD;
+    let badge_text = if let Some(at) = when {
+        Some(at.remaining.clone())
+    } else if locked {
+        Some("locked".to_owned())
+    } else if let (Some(a), Some(c)) = (active, current) {
+        Some(format!(
+            "{}/{}",
+            (frame.tick - a.launch) % u64::from(c.len) / bar + 1,
+            u64::from(c.len).div_ceil(bar)
+        ))
+    } else {
+        None
+    };
+    if let Some(badge) = badge_text {
+        let color = if agent { t::AGENT_TEXT } else { t::TEXT_MUTED };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(badge, FontId::monospace(t::CAPTION), color);
+        let right = pos2(title.right(), top);
+        let badge = Rect::from_center_size(
+            right - egui::Vec2::X * (galley.size().x * 0.5 + t::SPACE_XS),
+            galley.size() + egui::Vec2::X * (t::SPACE_XS * 2.0),
+        );
+        if when.is_some() {
+            ui.painter().rect_filled(badge, t::RADIUS_PILL, t::CONTROL);
+        }
+        ui.painter()
+            .galley(badge.center() - galley.size() * 0.5, galley, color);
+        title.max.x = badge.left() - t::SPACE_XS;
     }
     if display.is_some() {
-        let text = if locked {
-            format!("{name} · Locked")
-        } else {
-            name.to_owned()
-        };
-        ui.painter().text(
-            body.left_top() + vec2(t::SPACE_XS, t::SPACE_XS),
-            Align2::LEFT_TOP,
-            text,
+        let painter = ui.painter_at(title);
+        painter.text(
+            pos2(title.left(), top),
+            Align2::LEFT_CENTER,
+            name,
             FontId::proportional(t::BODY),
             t::TEXT,
         );
-    } else if message.is_empty() {
-        let marker = Rect::from_center_size(rect.center(), egui::Vec2::splat(t::SPACE_SM));
-        ui.painter().rect_stroke(
-            marker,
-            t::RADIUS_MARKER,
-            Stroke::new(t::HAIRLINE, t::LINE_STRONG),
-            StrokeKind::Inside,
-        );
-    }
-    if !message.is_empty() {
+    } else if owed.is_some() {
         ui.painter().text(
-            body.left_bottom() + vec2(t::SPACE_XS, -t::SPACE_XS),
-            Align2::LEFT_BOTTOM,
-            &message,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{} owes this", owner.unwrap_or("Player")),
             FontId::proportional(t::CAPTION),
-            if agent { t::AGENT_TEXT } else { t::TEXT_MUTED },
+            t::AGENT_TEXT,
         );
+    } else if change.is_none() {
+        ui.painter()
+            .circle_filled(rect.center(), t::STROKE_WIDTH, t::LINE_STRONG);
     }
     if let Some(clip) = display {
         let mini = Rect::from_min_max(
-            pos2(body.left() + t::SPACE_XS, body.top() + t::SPACE_XL),
-            pos2(
-                body.right() - t::SPACE_SM,
-                body.bottom()
-                    - if message.is_empty() {
-                        t::SPACE_SM
-                    } else {
-                        t::SPACE_LG
-                    },
-            ),
+            rect.left_top() + vec2(t::SPACE_SM, t::SPACE_XL),
+            rect.right_bottom() - egui::Vec2::splat(t::SPACE_SM),
         );
         for &(x, end, y) in cache.miniature(clip) {
             let a = pos2(
@@ -504,7 +513,6 @@ pub(super) fn upcoming_scene(ui: &mut Ui, rect: Rect, scene: &Scene, when: &Land
         FontId::proportional(t::CAPTION),
         if agent { t::AGENT_TEXT } else { t::TEXT_MUTED },
     );
-    dashed(ui, rect, if agent { t::AGENT } else { t::TEXT_MUTED });
 }
 
 pub(super) fn scene_label(
@@ -559,7 +567,13 @@ pub(super) fn scene_label(
         &format!("Launch {}", scene.name),
         playing,
     );
-    triangle(ui, play, t::TEXT, playing);
+    let circle = Rect::from_center_size(play.center(), egui::Vec2::splat(t::SPACE_XL));
+    ui.painter().circle_filled(
+        circle.center(),
+        circle.width() * 0.5,
+        if playing { t::TEXT } else { t::CONTROL },
+    );
+    triangle(ui, circle, if playing { t::GROUND } else { t::TEXT }, true);
     if response.clicked() {
         frame.launch("Launch scene", Command::LaunchScene { scene: scene.id });
     }
@@ -679,8 +693,15 @@ pub(super) fn scene_label(
                 .accesskit_node_builder(r.id, |n| n.set_value(format!("{kind} · {at}")));
             format!("{kind} · {}", at.remaining)
         } else {
-            let prefix = if playing { "Playing · " } else { "" };
-            format!("{prefix}{bars} bar{}", if bars == 1 { "" } else { "s" })
+            if playing {
+                let position = (frame.tick.saturating_sub(start) / bar) % bars + 1;
+                r.ctx.accesskit_node_builder(r.id, |n| {
+                    n.set_value(format!("Playing · {position} / {bars}"))
+                });
+                format!("{position} / {bars}")
+            } else {
+                format!("{bars} bar{}", if bars == 1 { "" } else { "s" })
+            }
         };
         p.text(
             body.left_bottom() + vec2(t::SPACE_XS, -t::SPACE_SM),
@@ -689,9 +710,6 @@ pub(super) fn scene_label(
             FontId::proportional(t::CAPTION),
             if next { t::AGENT_TEXT } else { t::TEXT_MUTED },
         );
-        if next || queued {
-            dashed(ui, rect, if next { t::AGENT } else { t::TEXT_MUTED });
-        }
         if playing {
             let length = bars * frame.bar();
             let frac = (frame.tick.saturating_sub(start) % length) as f32 / length as f32;
@@ -700,7 +718,7 @@ pub(super) fn scene_label(
                     body.left_bottom(),
                     pos2(body.left() + body.width() * frac, body.bottom()),
                 ],
-                Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED),
+                Stroke::new(t::STROKE_WIDTH, t::TEXT),
             );
         }
         egui::Popup::menu(&r).show(|ui| {

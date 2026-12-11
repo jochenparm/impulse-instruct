@@ -224,6 +224,15 @@ pub(super) fn show(
         Landing::new(at, tick, &project.tempo)
     });
     let handle = &workspace.handle;
+    let add_track = || {
+        handle.user(
+            "Add track",
+            Command::AddTrack {
+                name: format!("Track {}", project.tracks.len() + 1),
+                role: None,
+            },
+        );
+    };
     ui.horizontal_wrapped(|ui| {
         let q = if state.immediate { "Now" } else { "Next bar" };
         let picker = egui::ComboBox::from_id_salt("clip.quantization")
@@ -247,13 +256,7 @@ pub(super) fn show(
             );
         }
         if kit::button(ui, "track.add", "Add track").clicked() {
-            handle.user(
-                "Add track",
-                Command::AddTrack {
-                    name: format!("Track {}", project.tracks.len() + 1),
-                    role: None,
-                },
-            );
+            add_track();
         }
         let song = ui.menu_button("Song chain", |ui| {
             song::menu(ui, project, frame_view, playing, tick, handle)
@@ -296,7 +299,7 @@ pub(super) fn show(
     let split = avail.left() + label_width;
     let top = (avail.top() + t::SPACE_XXL).min(avail.bottom());
     // On small windows keep a row accessible. Strips scroll internally if needed.
-    let strip_height = (t::METER_LENGTH + t::ROW_HEIGHT * 3.0 + t::SPACE_XXXL)
+    let strip_height = t::SCENE_STRIP_HEIGHT
         .min((avail.bottom() - top - t::CLIP_HEIGHT - t::SPACE_SM).max(t::ROW_HEIGHT));
     let bottom = (avail.bottom() - strip_height).max(top);
     let body = Rect::from_min_max(pos2(split, top), pos2(avail.right(), bottom));
@@ -315,7 +318,7 @@ pub(super) fn show(
         pending.map(|_| state.cache.future_columns.as_slice()),
     );
     let n = columns.len();
-    let pitch = t::CLIP_WIDTH.max(body.width() / n.max(1) as f32);
+    let pitch = t::SCENE_TRACK_WIDTH + t::SPACE_XS;
     let row = t::CLIP_HEIGHT + t::SPACE_XS;
     let mut content = child(ui, "cells", body, body);
     let mut select = None;
@@ -324,7 +327,7 @@ pub(super) fn show(
         .auto_shrink([false, false])
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
-            ui.set_min_size(vec2(pitch * n as f32, row * rows.len() as f32));
+            ui.set_min_size(vec2(pitch * (n + 1) as f32, row * rows.len() as f32));
             let tracks = visible(viewport.left(), viewport.width(), pitch, n);
             let visible_rows = visible(viewport.top(), viewport.height(), row, rows.len());
             for ri in visible_rows.clone() {
@@ -370,7 +373,29 @@ pub(super) fn show(
         } else {
             cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename);
         }
+        let proposed = ri >= project.scenes.len();
+        let up_next = frame
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.next == Some(scene.id));
+        if proposed || up_next {
+            let full = rect.with_max_x(
+                (origin.x + pitch * n as f32 - t::SPACE_XS).clamp(rect.right(), avail.right()),
+            );
+            let clip = Rect::from_min_max(labels.min, body.max);
+            let band = child(ui, ("proposal", scene.id), full, clip);
+            let agent = up_next || !state.cache.authors.is_empty();
+            cells::dashed(&band, full, if agent { t::AGENT } else { t::TEXT_MUTED });
+        }
     }
+    let corner = Rect::from_min_max(avail.min, pos2(split - t::SPACE_XS, top));
+    ui.painter_at(corner).text(
+        corner.left_center() + egui::Vec2::X * t::SPACE_SM,
+        egui::Align2::LEFT_CENTER,
+        "Scenes",
+        egui::FontId::proportional(t::CAPTION),
+        t::TEXT_MUTED,
+    );
     let footer = Rect::from_min_max(pos2(avail.left(), bottom), avail.max);
     let levels = workspace
         .engine
@@ -389,6 +414,26 @@ pub(super) fn show(
         &mut state.edits,
     );
     let right = Rect::from_min_max(pos2(split, avail.top()), avail.max);
+    let tile_x = origin.x + n as f32 * pitch;
+    let tile_rect = Rect::from_min_max(
+        pos2(tile_x, avail.top()),
+        pos2(tile_x + t::SCENE_TRACK_WIDTH, top - t::SPACE_XS),
+    );
+    if right.intersects(tile_rect) {
+        let mut tile_ui = child(ui, "add track tile", tile_rect, right);
+        let tile = named(
+            tile_ui.put(
+                tile_rect,
+                egui::Button::new("+  Add track")
+                    .corner_radius(t::RADIUS_INNER)
+                    .fill(t::PANEL),
+            ),
+            "scenes.track.add",
+        );
+        if tile.clicked() {
+            add_track();
+        }
+    }
     for ti in tracks {
         let track = &columns[ti];
         let x = origin.x + ti as f32 * pitch;
@@ -405,16 +450,9 @@ pub(super) fn show(
             );
             continue;
         }
-        let chip = kit::track_chip(
-            &mut header,
-            &format!("track.{}.select", track.id.0),
-            &track.name,
-            color(track),
-            matches!(workspace.selection,Selection::Track(id)|Selection::Clip(id,_) if id==track.id),
-        );
-        let chip = chip.interact(egui::Sense::click_and_drag());
-        chip.dnd_set_drag_payload(DragPayload::Track(track.id));
-        chip.context_menu(|ui| track_menu::show(ui, &frame, track, &mut select));
+        let selected = matches!(workspace.selection,Selection::Track(id)|Selection::Clip(id,_) if id==track.id);
+        let head = heading.with_max_y(top - t::SPACE_XS);
+        let chip = track_header(&header, head, track, selected, &frame, &mut select);
         super::receive_track_plugin(&chip, project, track.id, &workspace.engine, handle);
         if chip.clicked() {
             select = Some(Selection::Track(track.id));
@@ -434,6 +472,14 @@ pub(super) fn show(
         ) {
             select = Some(Selection::Track(track.id));
         }
+        if selected {
+            ui.painter_at(right).rect_stroke(
+                rect,
+                t::RADIUS_INNER,
+                egui::Stroke::new(t::HAIRLINE, t::TEXT_MUTED),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
     if let Some(selected) = select {
         workspace.selection = selected;
@@ -445,6 +491,91 @@ pub(super) fn show(
     }
     ui.advance_cursor_after_rect(avail);
     ui.data_mut(|d| d.insert_temp(id, state));
+}
+
+fn track_header(
+    header: &Ui,
+    head: Rect,
+    track: &Track,
+    selected: bool,
+    frame: &Frame,
+    select: &mut Option<Selection>,
+) -> Response {
+    let id = format!("track.{}.select", track.id.0);
+    let chip = named(
+        header.interact(
+            head,
+            header.make_persistent_id(&id),
+            egui::Sense::click_and_drag(),
+        ),
+        &id,
+    );
+    chip.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &track.name)
+    });
+    let p = header.painter_at(head);
+    if selected {
+        p.add(t::CONTROL_SHADOW.as_shape(head, t::RADIUS_INNER));
+    }
+    p.rect_filled(
+        head,
+        t::RADIUS_INNER,
+        if selected { t::CONTROL } else { t::RAISED },
+    );
+    if chip.has_focus() || selected {
+        p.rect_stroke(
+            head,
+            t::RADIUS_INNER,
+            egui::Stroke::new(t::HAIRLINE, if selected { color(track) } else { t::TEXT }),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let swatch = Rect::from_center_size(
+        pos2(head.left() + t::SPACE_LG, head.center().y),
+        egui::Vec2::splat(t::SPACE_MD),
+    );
+    p.rect_filled(swatch, t::RADIUS_MARKER, color(track));
+    let menu_rect = Rect::from_min_max(
+        pos2(head.right() - t::SPACE_XL, head.top()),
+        head.right_bottom(),
+    );
+    let title = Rect::from_min_max(
+        pos2(swatch.right() + t::SPACE_SM, head.top()),
+        menu_rect.left_bottom(),
+    );
+    p.with_clip_rect(p.clip_rect().intersect(title)).text(
+        title.left_center(),
+        egui::Align2::LEFT_CENTER,
+        &track.name,
+        egui::FontId::proportional(t::BODY),
+        t::TEXT,
+    );
+    chip.dnd_set_drag_payload(DragPayload::Track(track.id));
+    chip.context_menu(|ui| track_menu::show(ui, frame, track, select));
+    let menu_id = format!("track.{}.menu", track.id.0);
+    let menu = named(
+        header.interact(
+            menu_rect,
+            header.make_persistent_id(&menu_id),
+            egui::Sense::click(),
+        ),
+        &menu_id,
+    );
+    menu.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} menu", track.name))
+    });
+    let popup = egui::Popup::menu(&menu);
+    if header.rect_contains_pointer(head) || menu.has_focus() || popup.is_open() {
+        p.text(
+            menu_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "⋯",
+            egui::FontId::proportional(t::BODY),
+            t::TEXT,
+        );
+    }
+    popup.show(|ui| track_menu::show(ui, frame, track, select));
+    chip
 }
 
 #[cfg(test)]

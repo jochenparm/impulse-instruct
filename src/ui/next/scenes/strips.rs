@@ -1,9 +1,10 @@
+use super::kit::icon::Icon;
 use super::*;
 use crate::{
     api::EngineApi,
     engine::supervisor::{Level, ListenPoint},
 };
-use egui::{Direction, RichText, Stroke};
+use egui::RichText;
 
 #[derive(Clone)]
 struct Drag {
@@ -56,91 +57,53 @@ impl Edits {
         r.changed().then_some(v)
     }
 }
-fn gain_text(gain: f32) -> String {
-    if gain > 0.0 {
-        format!("{:.1}", crate::audio::lin_to_db(gain))
-    } else {
-        "−∞".into()
-    }
-}
-fn fraction(gain: f32) -> f32 {
-    ((crate::audio::lin_to_db(gain) + 60.0) / 60.0).clamp(0.0, 1.0)
-}
-
-fn stereo(ui: &mut Ui, id: &str, name: &str, level: Option<&Level>) {
-    let mut bounds = Rect::NOTHING;
-    for (side, suffix) in ["L", "R"].into_iter().enumerate() {
-        let text = level.map_or_else(
-            || format!("{name} {suffix}: no audio meter available"),
-            |l| {
-                format!(
-                    "{name} {suffix}: {} dBFS, held {} dBFS",
-                    gain_text(l.level[side]),
-                    gain_text(l.held[side])
-                )
-            },
-        );
-        let signal = level.map_or(0.0, |l| fraction(l.level[side]));
-        let r = kit::meter(
+fn owner_card(
+    ui: &mut Ui,
+    owner: Rect,
+    id: &str,
+    track: Option<&Track>,
+    f: &Frame,
+    accent: Color32,
+) {
+    ui.painter().rect_filled(owner, t::RADIUS_INNER, t::PANEL);
+    let owner_inner = owner.shrink2(egui::Vec2::X * t::SPACE_XS);
+    let mut card = child(ui, "owner card", owner_inner, owner);
+    card.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = t::SPACE_SM;
+        let who = track.map_or("Master", |tr| tr.owner.as_deref().unwrap_or("You"));
+        let agent = track.is_some_and(|tr| tr.owner.is_some());
+        kit::avatar(
             ui,
-            &format!("{id}.level.{suffix}"),
-            &text,
-            Direction::BottomUp,
-            signal,
+            &format!("{id}.avatar"),
+            who,
+            if agent { t::AGENT } else { accent },
         );
-        if let Some(l) = level
-            && l.held[side] > 0.0
-        {
-            let y = r.rect.bottom() - r.rect.height() * fraction(l.held[side]);
-            ui.painter().line_segment(
-                [pos2(r.rect.left(), y), pos2(r.rect.right(), y)],
-                Stroke::new(
-                    t::STROKE_WIDTH,
-                    if l.held[side] > 1.0 {
-                        t::METER_CLIP
-                    } else {
-                        t::TEXT
-                    },
-                ),
-            );
-        }
-        if signal > 0.0 {
-            ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
-        }
-        bounds = bounds.union(r.rect);
-        r.on_hover_text(text);
-    }
-    let id = format!("{id}.level");
-    let pair = ui.interact(bounds, ui.make_persistent_id(&id), egui::Sense::hover());
-    pair.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Meter,
-            pair.enabled(),
-            format!("{name} stereo level"),
-        )
+        let activity = if agent {
+            f.owners.get(who).map_or("idle", String::as_str)
+        } else if track.is_none() {
+            "as heard"
+        } else {
+            "Manual"
+        };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let title =
+                ui.add(egui::Label::new(RichText::new(who).size(t::BODY).strong()).truncate());
+            let label = format!("{who} · {activity}");
+            let r = named(title.accessible_name(&label), &format!("{id}.owner"));
+            r.ctx.accesskit_node_builder(r.id, |n| n.set_label(label));
+            let active = agent && activity != "idle";
+            let mut ink = if active { t::AGENT_TEXT } else { t::TEXT_MUTED };
+            if active && ui.style().animation_time > 0.0 {
+                let time = ui.input(|i| i.time) as f32;
+                let pulse = (time / t::PULSE_SECONDS * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+                ink =
+                    ink.gamma_multiply(t::PULSE_MIN_OPACITY + pulse * (1.0 - t::PULSE_MIN_OPACITY));
+                ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
+            }
+            ui.label(RichText::new(activity).size(t::CAPTION).color(ink));
+        });
     });
-    probe::identify(&pair, &id);
-    pair.ctx.accesskit_node_builder(pair.id, |node| {
-        node.set_value(level.map_or_else(
-            || "No audio meter available for this strip.".into(),
-            |l| {
-                format!(
-                    "L {} dBFS, held {} dBFS · R {} dBFS, held {} dBFS",
-                    gain_text(l.level[0]),
-                    gain_text(l.held[0]),
-                    gain_text(l.level[1]),
-                    gain_text(l.held[1])
-                )
-            },
-        ));
-    });
-}
-
-fn switch(ui: &mut Ui, id: &str, short: &str, label: &str, on: bool) -> bool {
-    let response = ui
-        .selectable_label(on, RichText::new(short).strong())
-        .accessible_name(label);
-    named(response, id).on_hover_text(label).clicked()
 }
 
 pub(super) fn show(
@@ -174,108 +137,133 @@ pub(super) fn show(
     );
     let level = levels.iter().find(|l| l.point == point);
     let mut selected = false;
-    ui.painter().rect_filled(rect, t::RADIUS_MEDIUM, t::PANEL);
+    let surface = super::super::style::inner_card().shadow(t::CONTROL_SHADOW);
+    ui.painter()
+        .add(surface.paint(rect - surface.total_margin()));
     let inner = rect.shrink(t::SPACE_XS);
     let mut panel = child(ui, "controls", inner, inner);
     let output = ScrollArea::vertical()
         .id_salt("mixer-controls")
         .auto_shrink([false, false])
         .show(&mut panel, |ui| {
-            ui.spacing_mut().item_spacing = vec2(t::SPACE_XS, t::SPACE_XS);
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), t::SPACE_XL),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    if let Some(tr) = track {
-                        if let Some(owner) = tr.owner.as_deref() {
-                            let activity = f.owners.get(owner).map_or("idle", String::as_str);
-                            if activity != "idle" {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(t::SPACE_SM),
-                                    egui::Sense::hover(),
-                                );
-                                let opacity = if ui.style().animation_time > 0.0 {
-                                    let phase = ui
-                                        .input(|i| i.time)
-                                        .rem_euclid(f64::from(t::PULSE_SECONDS))
-                                        as f32
-                                        / t::PULSE_SECONDS;
-                                    ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
-                                    t::PULSE_MIN_OPACITY
-                                        + (1.0 - t::PULSE_MIN_OPACITY)
-                                            * (1.0 + (std::f32::consts::TAU * phase).cos())
-                                            * 0.5
-                                } else {
-                                    1.0
-                                };
-                                ui.painter().circle_filled(
-                                    dot.center(),
-                                    t::SPACE_XS,
-                                    t::AGENT.gamma_multiply(opacity),
-                                );
-                            }
-                            kit::agent_badge(
-                                ui,
-                                &format!("{id}.owner"),
-                                &format!("{owner} · {activity}"),
-                            );
-                        } else {
-                            ui.weak("Unassigned");
+            let gap = t::SPACE_XS;
+            // Compact title and pan rows sit inside the strip's scroll viewport.
+            ui.spacing_mut().interact_size.y = t::SPACE_XL;
+            ui.spacing_mut().button_padding.y = t::STROKE_WIDTH;
+            // Keep each control in the same row for every channel. At very small
+            // heights the column can scroll without collapsing a control.
+            let rows = t::SPACE_XXXL + t::SPACE_XL * 2.0 + t::BUTTON_HEIGHT + gap * 4.0;
+            let height = inner
+                .height()
+                .max(rows + t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
+            let (area, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+            let owner = Rect::from_min_size(area.min, vec2(area.width(), t::SPACE_XXXL));
+            owner_card(ui, owner, &id, track, f, accent);
+            let title = area.with_min_y(area.bottom() - t::SPACE_XL);
+            let buttons = title
+                .translate(-egui::Vec2::Y * (t::BUTTON_HEIGHT + gap))
+                .with_max_y(title.top() - gap);
+            let pan = buttons
+                .translate(-egui::Vec2::Y * (t::SPACE_XL + gap))
+                .with_max_y(buttons.top() - gap);
+            let level_rect = area
+                .with_min_y(owner.bottom() + gap)
+                .with_max_y(pan.top() - gap);
+            let mut controls = child(ui, "level controls", level_rect, level_rect);
+            let gain_id = format!("{id}.gain");
+            let g = controls
+                .with_layout(Layout::top_down(Align::Center), |ui| {
+                    edits.adjust(ui, &gain_id, gain * 0.5, |ui, value| {
+                        kit::channel_level(
+                            ui,
+                            &id,
+                            name,
+                            value,
+                            accent,
+                            level.map(|l| (l.level, l.held)),
+                        )
+                    })
+                })
+                .inner;
+            if level.is_some_and(|l| l.level.iter().any(|&v| v > 0.0)) {
+                ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
+            }
+            if let Some(g) = g {
+                f.handle.user(
+                    "Adjust gain",
+                    track.map_or(Command::SetMasterGain { gain: g * 2.0 }, |tr| {
+                        Command::SetMix {
+                            track: tr.id,
+                            gain: Some(g * 2.0),
+                            pan: None,
+                            mute: None,
+                            solo: None,
                         }
-                    } else {
-                        ui.strong("Master");
-                    }
-                },
-            );
-            ui.horizontal_top(|ui| {
-                let control = format!("{id}.gain");
-                let change = edits.adjust(ui, &control, gain * 0.5, |ui, v| {
-                    kit::fader(ui, &control, &format!("{name} gain"), v)
-                });
-                if let Some(g) = change {
+                    }),
+                );
+            }
+            if let Some(tr) = track {
+                let mut row = child(ui, "pan", pan, pan);
+                row.spacing_mut().interact_size.y = t::PAN_THUMB_SIZE;
+                row.spacing_mut().slider_rail_height = t::SPACE_XS;
+                row.visuals_mut().widgets.inactive.bg_fill = t::GROUND;
+                let control = format!("{id}.pan");
+                let p = row
+                    .with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let prefix =
+                            ui.label(RichText::new("Pan").size(t::CAPTION).color(t::TEXT_MUTED));
+                        ui.spacing_mut().slider_width =
+                            (pan.right() - prefix.rect.right() - t::SPACE_XXXL - gap * 2.0)
+                                .max(t::SPACE_XL);
+                        let mut signed = tr.mix.pan;
+                        let change = edits.adjust(ui, &control, signed, |ui, v| {
+                            let r = ui.add(
+                                egui::Slider::new(v, -1.0..=1.0)
+                                    .show_value(false)
+                                    .trailing_fill(false)
+                                    .handle_shape(egui::style::HandleShape::Circle),
+                            );
+                            signed = *v;
+                            named(r.accessible_name("Pan"), &control)
+                        });
+                        let value = if signed.abs() < 0.005 {
+                            "C".to_owned()
+                        } else {
+                            format!(
+                                "{}{:.0}",
+                                if signed < 0.0 { "L" } else { "R" },
+                                signed.abs() * 100.0
+                            )
+                        };
+                        ui.label(RichText::new(value).monospace().size(t::CAPTION));
+                        change
+                    })
+                    .inner;
+                if let Some(p) = p {
                     f.handle.user(
-                        "Adjust gain",
-                        track.map_or(Command::SetMasterGain { gain: g * 2.0 }, |tr| {
-                            Command::SetMix {
-                                track: tr.id,
-                                gain: Some(g * 2.0),
-                                pan: None,
-                                mute: None,
-                                solo: None,
-                            }
-                        }),
+                        "Adjust pan",
+                        Command::SetMix {
+                            track: tr.id,
+                            gain: None,
+                            pan: Some(p),
+                            mute: None,
+                            solo: None,
+                        },
                     );
                 }
-                stereo(ui, &id, name, level);
-                if let Some(tr) = track {
-                    let control = format!("{id}.pan");
-                    let p = edits.adjust(ui, &control, (tr.mix.pan + 1.0) * 0.5, |ui, v| {
-                        kit::knob(ui, &control, "Pan", v, accent)
-                    });
-                    if let Some(p) = p {
-                        f.handle.user(
-                            "Adjust pan",
-                            Command::SetMix {
-                                track: tr.id,
-                                gain: None,
-                                pan: Some(p * 2.0 - 1.0),
-                                mute: None,
-                                solo: None,
-                            },
-                        );
-                    }
-                }
-            });
-            ui.monospace(format!("{} dB", gain_text(gain)));
-            if let Some(tr) = track {
-                ui.horizontal(|ui| {
-                    if switch(
+                let mut controls = child(ui, "channel switches", buttons, buttons);
+                controls.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if kit::icon_button(
                         ui,
                         &format!("{id}.mute"),
-                        "M",
                         &format!("Mute {name}"),
+                        Icon::Mute,
                         tr.mix.mute,
-                    ) {
+                    )
+                    .clicked()
+                    {
                         f.handle.user(
                             "Mute track",
                             Command::SetMix {
@@ -287,13 +275,15 @@ pub(super) fn show(
                             },
                         );
                     }
-                    if switch(
+                    if kit::icon_button(
                         ui,
                         &format!("{id}.solo"),
-                        "S",
                         &format!("Solo {name}"),
+                        Icon::Solo,
                         tr.mix.solo,
-                    ) {
+                    )
+                    .clicked()
+                    {
                         f.handle.user(
                             "Solo track",
                             Command::SetMix {
@@ -306,7 +296,15 @@ pub(super) fn show(
                         );
                     }
                     let armed = f.view.session.perf.record == Some(tr.id);
-                    if switch(ui, &format!("{id}.arm"), "R", &format!("Arm {name}"), armed) {
+                    if kit::icon_button(
+                        ui,
+                        &format!("{id}.arm"),
+                        &format!("Arm {name}"),
+                        Icon::Arm,
+                        armed,
+                    )
+                    .clicked()
+                    {
                         f.handle.user(
                             "Arm recording",
                             Command::Record {
@@ -315,17 +313,29 @@ pub(super) fn show(
                         );
                     }
                 });
-                let select = ui.add_sized(
-                    vec2(ui.available_width(), t::ROW_HEIGHT),
-                    egui::Button::new(RichText::new(name).color(t::GROUND)).fill(accent),
+                let select = ui.put(
+                    title,
+                    egui::Button::new(RichText::new(name).color(t::GROUND).strong())
+                        .corner_radius(t::RADIUS_PILL)
+                        .fill(accent),
                 );
                 selected = named(select, &format!("{id}.select")).clicked();
             } else {
                 if let Some(stats) = &engine.stats {
-                    ui.label(format!("Limiter {:.1} dB", stats.line().limiter_db));
+                    ui.put(
+                        pan,
+                        egui::Label::new(format!("Limiter {:.1} dB", stats.line().limiter_db)),
+                    );
                 }
                 if let Some(s) = &engine.supervisor
-                    && named(ui.small_button("Reset peaks"), "mixer.peaks.reset").clicked()
+                    && named(
+                        ui.put(
+                            title,
+                            egui::Button::new("Reset peaks").corner_radius(t::RADIUS_PILL),
+                        ),
+                        "mixer.peaks.reset",
+                    )
+                    .clicked()
                 {
                     s.reset_levels();
                 }
