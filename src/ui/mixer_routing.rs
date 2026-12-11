@@ -6,11 +6,14 @@
 //! slider is heard (or shown) at once and becomes one undoable command when
 //! it is let go; everything else is a command at once.
 
+use std::sync::Arc;
+
+use crossbeam_channel::Receiver;
 use egui::{ComboBox, Frame, Response, RichText, ScrollArea, Slider, TextEdit, Ui};
 
 use crate::api::EngineApi;
-use crate::command::Command;
-use crate::conductor::{Handle, InsertParamTarget};
+use crate::command::{At, Author, Command, Refusal, Transaction};
+use crate::conductor::{Done, Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
@@ -28,13 +31,10 @@ enum Drag {
         bus: BusId,
         level: f32,
     },
-    BusGain {
-        bus: BusId,
-        gain: f32,
-    },
-    BusPan {
-        bus: BusId,
-        pan: f32,
+    Bus {
+        epoch: u64,
+        target: Arc<Bus>,
+        edit: Option<BusLevel>,
     },
     MasterGain(f32),
     /// A parameter is heard while it moves: `before` is where it started.
@@ -45,6 +45,42 @@ enum Drag {
         before: f64,
         value: f64,
     },
+}
+
+#[derive(Clone, Copy)]
+enum BusLevel {
+    Gain(f32),
+    Pan(f32),
+}
+
+impl BusLevel {
+    fn submit(self, handle: &Handle, epoch: u64, bus: Arc<Bus>) -> Receiver<Result<Done, Refusal>> {
+        let (label, gain, pan) = match self {
+            Self::Gain(value) => ("Set bus gain", Some(value), None),
+            Self::Pan(value) => ("Set bus pan", None, Some(value)),
+        };
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: label.into(),
+            cmds: vec![Command::SetBusMix {
+                bus: bus.id,
+                gain,
+                pan,
+                mute: None,
+            }],
+        };
+        handle.submit_checked(
+            epoch,
+            tx,
+            "The bus owning this control changed",
+            move |project| {
+                project
+                    .bus(bus.id)
+                    .is_some_and(|live| Arc::ptr_eq(&live.allocation, &bus.allocation))
+            },
+        )
+    }
 }
 
 /// What every part of the panel reads.
@@ -257,7 +293,10 @@ impl MixerRouting {
 
     fn buses(&mut self, ui: &mut Ui, seen: &Seen<'_>, project: &Project) {
         for bus in &project.buses {
-            ui.push_id(("bus", seen.epoch, bus.id), |ui| self.bus(ui, seen, bus));
+            ui.push_id(
+                ("bus", seen.epoch, bus.id, Arc::as_ptr(&bus.allocation)),
+                |ui| self.bus(ui, seen, bus),
+            );
             ui.separator();
         }
         ui.horizontal(|ui| {
@@ -543,7 +582,7 @@ impl MixerRouting {
     }
 
     /// A bus: its fader, pan and mute, and its inserts.
-    fn bus(&mut self, ui: &mut Ui, seen: &Seen<'_>, bus: &Bus) {
+    fn bus(&mut self, ui: &mut Ui, seen: &Seen<'_>, bus: &Arc<Bus>) {
         let handle = seen.handle;
         let id = bus.id;
         let control = |r, suffix| identified(r, &format!("mixer.bus.{}.{suffix}", id.0));
@@ -564,21 +603,43 @@ impl MixerRouting {
             }
         });
         let (mut gain, mut pan) = (bus.mix.gain, bus.mix.pan);
-        match self.drag {
-            Some(Drag::BusGain { bus, gain: g }) if bus == id => gain = g,
-            Some(Drag::BusPan { bus, pan: p }) if bus == id => pan = p,
-            _ => {}
+        let held = match &self.drag {
+            Some(Drag::Bus {
+                target,
+                edit,
+                epoch,
+            }) if *epoch == seen.epoch && Arc::ptr_eq(&target.allocation, &bus.allocation) => {
+                Some(*edit)
+            }
+            _ => None,
+        };
+        match held.flatten() {
+            Some(BusLevel::Gain(value)) => gain = value,
+            Some(BusLevel::Pan(value)) => pan = value,
+            None => {}
         }
-        if control(
+        let gain_rail = control(
             seen.slider(ui, Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
             "gain",
-        )
-        .changed()
+        );
+        let pan_rail = control(bus_pan(ui, seen.style, &mut pan), "pan");
+        let edit = if gain_rail.changed() {
+            Some(BusLevel::Gain(gain))
+        } else if pan_rail.changed() {
+            Some(BusLevel::Pan(pan))
+        } else {
+            None
+        };
+        // Claim the pointer before the first movement can be reported on a replacement bus.
+        let pressed = gain_rail.is_pointer_button_down_on() || pan_rail.is_pointer_button_down_on();
+        if (self.drag.is_none() && pressed)
+            || (edit.is_some() && (self.drag.is_none() || held.is_some()))
         {
-            self.drag = Some(Drag::BusGain { bus: id, gain });
-        }
-        if control(bus_pan(ui, seen.style, &mut pan), "pan").changed() {
-            self.drag = Some(Drag::BusPan { bus: id, pan });
+            self.drag = Some(Drag::Bus {
+                epoch: seen.epoch,
+                target: bus.clone(),
+                edit,
+            });
         }
         self.chain(ui, seen, StripRef::Bus { bus: id }, &bus.inserts);
     }
@@ -591,18 +652,19 @@ impl MixerRouting {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        let mix = |bus, gain, pan| Command::SetBusMix {
-            bus,
-            gain,
-            pan,
-            mute: None,
-        };
         match drag {
             Drag::Send { track, bus, level } => {
                 handle.user("Set send", Command::SetSendLevel { track, bus, level });
             }
-            Drag::BusGain { bus, gain } => handle.user("Set bus gain", mix(bus, Some(gain), None)),
-            Drag::BusPan { bus, pan } => handle.user("Set bus pan", mix(bus, None, Some(pan))),
+            Drag::Bus {
+                epoch,
+                target,
+                edit,
+            } => {
+                if let Some(edit) = edit {
+                    edit.submit(handle, epoch, target);
+                }
+            }
             Drag::MasterGain(gain) => {
                 handle.user("Set master gain", Command::SetMasterGain { gain })
             }
@@ -624,6 +686,70 @@ impl MixerRouting {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
+
+    #[test]
+    fn a_released_bus_fader_only_edits_the_bus_that_owned_the_gesture() {
+        let wait = std::time::Duration::from_secs(2);
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Default::default(), Box::new(|_| true));
+        let add = || {
+            handle
+                .submit(Transaction {
+                    author: Author::Api,
+                    at: At::Now,
+                    label: "Create bus".into(),
+                    cmds: vec![Command::AddBus {
+                        name: "Return".into(),
+                    }],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+            handle.view().session.project.buses[0].clone()
+        };
+        let original = add();
+        let epoch = handle.view().epoch();
+        handle.undo().recv_timeout(wait).unwrap().unwrap();
+        let replacement = add();
+        assert_eq!(
+            original, replacement,
+            "even an identical bus is a new allocation"
+        );
+        let before = handle.view();
+        for level in [BusLevel::Gain(1.7), BusLevel::Pan(0.5)] {
+            assert!(
+                level
+                    .submit(&handle, epoch, original.clone())
+                    .recv_timeout(wait)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        let after = handle.view();
+        assert_eq!(after.history_cursor, before.history_cursor);
+        assert_eq!(after.session.project.rev, before.session.project.rev);
+        assert_eq!(after.session.project.buses[0].mix, replacement.mix);
+
+        // A rename clones the bus but keeps its allocation.
+        handle.user(
+            "Rename",
+            Command::RenameBus {
+                bus: replacement.id,
+                name: "FX".into(),
+            },
+        );
+        for level in [BusLevel::Gain(1.7), BusLevel::Pan(0.5)] {
+            level
+                .submit(&handle, epoch, replacement.clone())
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+        }
+        let view = handle.view();
+        assert_eq!(view.session.project.buses[0].name, "FX");
+        assert_eq!(view.session.project.buses[0].mix.gain, 1.7);
+        assert_eq!(view.session.project.buses[0].mix.pan, 0.5);
+    }
 
     #[test]
     fn studio_bus_pan_resets_only_on_a_double_click_inside_its_rail() {

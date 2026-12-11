@@ -1725,13 +1725,23 @@ impl Conductor {
                 && let Ok(mut replay) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.
-                // The same AddInsert applied to both snapshots creates one plugin instance.
+                // An insert or bus created in both snapshots has one runtime identity.
                 for (actual, earlier) in applied.created.iter().zip(&replay.created) {
                     if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
                         && let Some((_, _, insert)) = self.session.project.insert(*id)
                         && let Some(slot) = replay.session.project.insert_mut(*earlier)
                     {
                         slot.allocation = insert.allocation.clone();
+                    } else if let (Created::Bus(id), Created::Bus(earlier)) = (actual, earlier)
+                        && let Some(bus) = self.session.project.bus(*id)
+                        && let Some(before) = replay
+                            .session
+                            .project
+                            .buses
+                            .iter_mut()
+                            .find(|b| b.id == *earlier)
+                    {
+                        Arc::make_mut(before).allocation = bus.allocation.clone();
                     }
                 }
                 switch.before = replay.session;

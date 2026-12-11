@@ -85,6 +85,9 @@ pub struct Send {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bus {
     pub id: BusId,
+    /// A gesture follows this allocation through edits, even when Undo reuses the bus id.
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
     pub name: String,
     #[serde(default)]
     pub inserts: Vec<Insert>,
