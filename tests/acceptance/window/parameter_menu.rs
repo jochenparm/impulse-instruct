@@ -60,11 +60,13 @@ fn local_00_scroll_modulator_parameters() {
     // The full list is virtualized. An offscreen knob may have no node yet.
     assert!(tree.by_id(&target).is_none_or(|n| !fits(n, viewport)));
 
+    let mut scrolled = false;
     let knob = app.until("scroll A Osc 1 Octave fully into view", 30.0, |app| {
         let tree = app.tree();
         let viewport = tree.by_id(&grid)?;
         let bounds = viewport.bounds?;
-        if let Some(knob) = tree.by_id(&target)
+        if scrolled
+            && let Some(knob) = tree.by_id(&target)
             && fits(knob, bounds)
         {
             assert_eq!(knob.name(), Some("A Osc 1 Octave"));
@@ -88,6 +90,7 @@ fn local_00_scroll_modulator_parameters() {
                     (prior < frame.frame && last == y && y < old_y).then_some(())
                 })
         });
+        scrolled = true;
         None
     });
     app.right_click(&knob);

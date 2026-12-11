@@ -138,7 +138,7 @@ pub(super) fn screens(app: &App, instrument: &str) -> (String, u64) {
             tree.by_id(selected)?.toggled.filter(|on| *on)
         });
         app.shot(&format!("tab-{i}-{slug}"));
-        menu_shots::menus(app, name, track, clip, scene, &param);
+        menu_shots::menus(app, name, track, clip, scene, &param, instrument);
     }
     (cell, clip)
 }
