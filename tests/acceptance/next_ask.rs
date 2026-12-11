@@ -134,6 +134,51 @@ fn ci_next_ask_producer() {
 
 #[test]
 #[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_ask_cancel() {
+    let app = App::start(Opts {
+        ui: "next",
+        // The stand-in takes its time over the change, as a slow model would;
+        // a stop counts between rounds, so the turn ends once that reply is in.
+        script: Some(json!({ "producer": [
+            { "calls": [["set_tempo", { "bpm": 97 }]], "delay_ms": 5000 },
+            { "text": "97 it is." },
+        ] })),
+        ..Opts::default()
+    });
+    // At the least window, too, a running request can be stopped.
+    app.resize(800, 500);
+    let before = project(&app)["undo"].clone();
+    focus_line(&app);
+    app.type_text("a little faster, please\n");
+    let cancel = app.until("the stop control while the request runs", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("ask.status")?.name()? == "The Producer is working").then_some(())?;
+        tree.by_id("ask.cancel").cloned()
+    });
+    let [left, top, right, bottom] = cancel.bounds.unwrap();
+    let field = app.by_id("ask.input").bounds.unwrap();
+    assert!(
+        left >= field[2] && right <= 800.0 && right - left >= 34.0 && bottom - top >= 34.0,
+        "the stop control at {:?}, the field to {}",
+        cancel.bounds,
+        field[2]
+    );
+    app.shot("working-800");
+    app.click(&cancel);
+    app.until("the line says the request was cancelled", 15.0, |app| {
+        (label_of(app, "ask.status")? == "Cancelled; nothing was changed.").then_some(())
+    });
+    assert_eq!(tempo(&app), Some(120.0));
+    assert_eq!(project(&app)["undo"], before, "a step landed");
+    assert!(
+        app.tree().by_id("ask.cancel").is_none(),
+        "the stop control outlives its request"
+    );
+    app.shot("cancelled-800");
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
 fn ci_next_history_steps() {
     let app = App::start(Opts {
         ui: "next",

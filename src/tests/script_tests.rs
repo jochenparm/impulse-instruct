@@ -29,7 +29,8 @@ fn a_script_gives_each_role_its_replies_and_what_was_heard() {
         }"#,
     )
     .unwrap();
-    let [faster, done] = &script.producer[..] else {
+    let replies: Vec<_> = script.producer.iter().map(|s| &s.reply).collect();
+    let [faster, done] = &replies[..] else {
         panic!("{:?}", script.producer)
     };
     assert_eq!(
@@ -88,6 +89,31 @@ fn turns_share_the_list_and_a_used_up_one_ends_a_turn_with_the_refusals() {
     };
     let results = [Item::User("x".into()), Item::Results(vec![refused])];
     assert!(text(&mut first, &results).contains("1 of my changes were refused"));
+}
+
+#[test]
+fn a_delayed_reply_comes_once_its_time_has_passed() {
+    let script = Script::parse(
+        r#"{ "producer": [{ "text": "slow", "delay_ms": 150 }, { "text": "quick" }] }"#,
+    )
+    .unwrap();
+    let delays: Vec<_> = script.producer.iter().map(|s| s.delay).collect();
+    assert_eq!(delays, [Duration::from_millis(150), Duration::ZERO]);
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from(script.producer)));
+    let mut model = ScriptBackend(shared);
+    let opening = [Item::User("make a beat".into())];
+    let asked = Instant::now();
+    assert_eq!(model.round(&request_after(&opening)).unwrap().text, "slow");
+    let took = asked.elapsed();
+    assert!(took >= Duration::from_millis(150), "{took:?}");
+    assert_eq!(model.round(&request_after(&opening)).unwrap().text, "quick");
+    // A delay is a whole number of milliseconds.
+    for broken in [
+        r#"{ "player": [{ "delay_ms": -1 }] }"#,
+        r#"{ "player": [{ "delay_ms": "1s" }] }"#,
+    ] {
+        assert!(Script::parse(broken).is_err(), "{broken}");
+    }
 }
 
 fn clip(samples: Vec<f32>) -> Recording {

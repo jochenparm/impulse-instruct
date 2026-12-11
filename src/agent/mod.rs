@@ -38,8 +38,8 @@ use crate::engine::params::Parameters;
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{ListenPoint, Supervisor};
 use crate::llm::backend::{HttpBackend, session_spent_usd, within_budget};
-use crate::llm::chat::{ChatBackend, Reply};
-use crate::llm::mock::{MockBackend, Script, ScriptBackend};
+use crate::llm::chat::ChatBackend;
+use crate::llm::mock::{MockBackend, Script, ScriptBackend, Scripted};
 use crate::model::{SceneId, TrackId};
 use crate::paths;
 
@@ -320,8 +320,8 @@ pub fn models(mock: bool) -> Models {
 /// Models that answer from a script ([`Script`]): each turn of a role takes
 /// that role's next replies.  They may plan and play, so the jam starts on
 /// them.  Profiles are not scripted: their writer gets the keyword mock.
-pub fn scripted_models(producer: Vec<Reply>, player: Vec<Reply>) -> Models {
-    let shared = |replies: Vec<Reply>| Arc::new(Mutex::new(VecDeque::from(replies)));
+pub fn scripted_models(producer: Vec<Scripted>, player: Vec<Scripted>) -> Models {
+    let shared = |replies: Vec<Scripted>| Arc::new(Mutex::new(VecDeque::from(replies)));
     let (producer, player, mock) = (shared(producer), shared(player), models(true));
     Arc::new(move |role, agent| {
         if agent == profile::WRITER {
