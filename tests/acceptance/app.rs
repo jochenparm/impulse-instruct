@@ -58,7 +58,8 @@ pub fn test_plugin() -> PathBuf {
 }
 
 pub struct App {
-    scenario: String,
+    // Only the primary app writes the scenario's report row.
+    scenario: Option<String>,
     /// This scenario's folder: logs, screenshots, evidence.
     pub dir: PathBuf,
     /// Sockets need a short path: the sound server's and the runtime folder.
@@ -122,6 +123,29 @@ impl App {
     /// The app on its own sound server, folders and port, ready to play and
     /// to be clicked. Refuses to run outside `scripts/with-xvfb.sh`.
     pub fn start(opts: Opts) -> App {
+        let scenario = report::scenario_name();
+        let dir = report::run_dir().join(&scenario);
+        Self::start_in(opts, dir, Some(scenario))
+    }
+
+    /// A second app in this scenario. Its sibling folder keeps both windows'
+    /// screenshots visible to the runner's contact sheet.
+    pub fn peer(&self, opts: Opts) -> App {
+        let peer = Self::start_in(opts, self.dir.with_extension("peer"), None);
+        for (app, lower) in [(self, false), (&peer, true)] {
+            let win = app.window();
+            app.display.place_in_half(win, lower);
+            app.until("both app windows to be visible", 5.0, |a| {
+                a.display.fits_half(win, lower).then_some(())
+            });
+        }
+        for app in [self, &peer] {
+            app.wait_frames(app.frame());
+        }
+        peer
+    }
+
+    fn start_in(opts: Opts, dir: PathBuf, scenario: Option<String>) -> App {
         assert_eq!(
             std::env::var("KM_XVFB").as_deref(),
             Ok("1"),
@@ -137,8 +161,6 @@ impl App {
             binary.with_file_name("km-host").exists(),
             "the plugin helper is missing: run `cargo build -p km-host` first"
         );
-        let scenario = report::scenario_name();
-        let dir = report::run_dir().join(&scenario);
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let runtime = std::env::temp_dir().join(format!(
             "km-acceptance-{}-{}",
@@ -487,6 +509,11 @@ impl App {
         Self::answer(self.http.post(self.url(path)).send_json(body))
     }
 
+    /// The status and body of `PUT path` with `body`.
+    pub fn put(&self, path: &str, body: Value) -> (u16, Value) {
+        Self::answer(self.http.put(self.url(path)).send_json(body))
+    }
+
     /// The window's controls as its latest frame drew them.
     pub fn tree(&self) -> Tree {
         let (status, body) = self.get("/api/ui/tree");
@@ -547,8 +574,8 @@ impl App {
         )
     }
 
-    /// Focus the window, for keys.
-    fn focus(&self) {
+    /// Raise this app's window before switching input between two running apps.
+    pub fn focus(&self) {
         let window = self.window();
         self.until("the window to have the focus", 10.0, |a| {
             a.display.activate(window).then_some(())
@@ -717,7 +744,9 @@ impl Drop for App {
         let _ = self.pulse.kill();
         let _ = self.pulse.wait();
         let _ = std::fs::remove_dir_all(&self.runtime);
-        report::append(&self.scenario, passed, self.started.elapsed().as_secs_f64());
+        if let Some(scenario) = &self.scenario {
+            report::append(scenario, passed, self.started.elapsed().as_secs_f64());
+        }
     }
 }
 

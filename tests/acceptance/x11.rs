@@ -111,12 +111,7 @@ impl Display {
         if self.cardinal(self.root, active, AtomEnum::WINDOW) == Some(win) {
             return true;
         }
-        let event = ClientMessageEvent::new(32, win, active, [2, 0, 0, 0, 0]);
-        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
-        self.conn
-            .send_event(false, self.root, mask, event)
-            .expect("send _NET_ACTIVE_WINDOW");
-        self.sync();
+        self.wm_request(win, active, [2, 0, 0, 0, 0]);
         false
     }
 
@@ -262,11 +257,49 @@ impl Display {
             self.atom("_NET_WM_STATE_MAXIMIZED_VERT"),
             self.atom("_NET_WM_STATE_MAXIMIZED_HORZ"),
         );
-        let event = ClientMessageEvent::new(32, win, state, [1, vert, horz, 1, 0]);
+        self.wm_request(win, state, [1, vert, horz, 1, 0]);
+    }
+
+    fn half(&self, lower: bool) -> (u32, u32) {
+        let height = u32::from(self.conn.setup().roots[0].height_in_pixels) / 2;
+        (if lower { height } else { 0 }, height)
+    }
+
+    /// Keep both transport bars at full width so both apps repaint on Xvfb.
+    pub fn place_in_half(&self, win: Window, lower: bool) {
+        let (y, half) = self.half(lower);
+        let vertical = self.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+        self.wm_request(win, self.atom("_NET_WM_STATE"), [0, vertical, 0, 2, 0]);
+        // Openbox changes the title bar and borders as it restores the window.
+        // Leave room for them without reading the old, maximized frame extents.
+        let client_height = half * 9 / 10;
+        // NorthWestGravity, Y and height supplied, source = pager (EWMH).
+        let flags = 1 | (1 << 9) | (1 << 11) | (2 << 12);
+        self.wm_request(
+            win,
+            self.atom("_NET_MOVERESIZE_WINDOW"),
+            [flags, 0, y, 0, client_height],
+        );
+    }
+
+    pub fn fits_half(&self, win: Window, lower: bool) -> bool {
+        let (y, half) = self.half(lower);
+        let geometry = self
+            .conn
+            .get_geometry(win)
+            .expect("get geometry")
+            .reply()
+            .expect("window geometry");
+        let (_, top) = self.origin(win);
+        top >= y as i32 && top + i32::from(geometry.height) <= (y + half) as i32
+    }
+
+    fn wm_request(&self, win: Window, kind: u32, data: [u32; 5]) {
+        let event = ClientMessageEvent::new(32, win, kind, data);
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
         self.conn
             .send_event(false, self.root, mask, event)
-            .expect("send _NET_WM_STATE");
+            .expect("send window manager request");
         self.sync();
     }
 }
