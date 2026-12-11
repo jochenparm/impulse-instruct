@@ -104,7 +104,8 @@ impl From<Reply> for Scripted {
 /// followed by the next reply; one without ends the turn with its `text`.
 /// A reply with `delay_ms` is given that many milliseconds after it is asked
 /// for, as a slow model would answer, so a running turn can be watched or
-/// cancelled; without it, at once.  Every Producer turn (a prompt or a jam
+/// cancelled (the log says "script: the next reply comes in N ms" as it
+/// starts waiting); without it, at once.  Every Producer turn (a prompt or a jam
 /// plan) takes the next `producer` replies, every player's turn the next
 /// `player` ones.  Once a list is used up, a turn ends at once, saying how
 /// many of its last calls were refused.  Each clip the user speaks is heard
@@ -183,6 +184,10 @@ impl ChatBackend for ScriptBackend {
         let next = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         Ok(match next {
             Some(Scripted { reply, delay }) => {
+                if !delay.is_zero() {
+                    // A scenario waits for this line to act while the reply is on its way.
+                    log::info!("script: the next reply comes in {} ms", delay.as_millis());
+                }
                 std::thread::sleep(delay);
                 reply
             }
