@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use egui::{CentralPanel, Frame, Margin, Panel, RichText, ScrollArea};
 
-use crate::command::Command;
 use crate::command::digest::position;
+use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::Handle;
 use crate::console;
 
@@ -491,7 +491,18 @@ impl eframe::App for Shell {
                         } else if let Some(cmd) =
                             self.roll.show(ui, clip, session.project.tempo, playhead)
                         {
-                            self.handle.user("Edit piano roll", cmd);
+                            if matches!(cmd, Command::AddNotes { .. }) {
+                                // The clip numbers its notes in order: the new one is next_note.
+                                let reply = self.handle.submit(Transaction {
+                                    author: Author::User,
+                                    label: "Edit piano roll".into(),
+                                    at: At::Now,
+                                    cmds: vec![cmd],
+                                });
+                                self.roll.select_when_landed(clip.next_note, reply);
+                            } else {
+                                self.handle.user("Edit piano roll", cmd);
+                            }
                         }
                     } else {
                         self.tracks.editor(ui, &session.project);

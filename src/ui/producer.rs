@@ -261,7 +261,7 @@ fn band(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
                 .map(|t| t.name.as_str())
                 .collect();
             if ui
-                .small_button("Dismiss")
+                .add_enabled(hire.sent.is_none(), egui::Button::new("Dismiss").small())
                 .on_hover_text("The player gives its tracks back and its style is forgotten.")
                 .clicked()
                 && let Some(mut tx) = jam::release(project, player)
@@ -290,11 +290,15 @@ fn band(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
             );
             for track in &project.tracks {
                 let mut give = hire.tracks.contains(&track.id);
-                let label = match &track.owner {
-                    Some(owner) => format!("{} (now {owner})", track.name),
-                    None => track.name.clone(),
+                // A player's track is given away by dismissing that player first.
+                let (label, free) = match &track.owner {
+                    Some(owner) => (format!("{} ({owner}'s)", track.name), false),
+                    None => (track.name.clone(), true),
                 };
-                if ui.checkbox(&mut give, label).changed() {
+                if ui
+                    .add_enabled(free, egui::Checkbox::new(&mut give, label))
+                    .changed()
+                {
                     if give {
                         hire.tracks.insert(track.id);
                     } else {
@@ -302,7 +306,8 @@ fn band(ui: &mut Ui, panel: &mut ProducerPanel, conductor: &conductor::Handle) {
                     }
                 }
             }
-            hire.tracks.retain(|id| project.track(*id).is_some());
+            hire.tracks
+                .retain(|id| project.track(*id).is_some_and(|t| t.owner.is_none()));
             ui.add(
                 TextEdit::singleline(&mut hire.style)
                     .hint_text("How the player plays (optional)")

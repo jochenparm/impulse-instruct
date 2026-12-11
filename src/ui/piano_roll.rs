@@ -3,7 +3,10 @@ use std::ops::RangeInclusive;
 
 use egui::{Align2, DragValue, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2};
 
-use crate::command::{Command, NoteSpec, digest::note_name};
+use crossbeam_channel::Receiver;
+
+use crate::command::{Command, NoteSpec, Refusal, digest::note_name};
+use crate::conductor::Done;
 use crate::model::{Clip, ClipId, Cond, Note, PPQ, SIXTEENTH, Tempo};
 use crate::ui::theme;
 
@@ -244,6 +247,8 @@ pub(crate) struct PianoRoll {
     selected: Option<u32>,
     /// A control being dragged: note ID, control and value.
     pending: Option<(u32, Field, f64)>,
+    /// A drawn note's expected ID, selected once the conductor has taken it.
+    drawn: Option<(u32, Receiver<Result<Done, Refusal>>)>,
 }
 
 impl Default for PianoRoll {
@@ -256,11 +261,17 @@ impl Default for PianoRoll {
             grid: SIXTEENTH,
             selected: None,
             pending: None,
+            drawn: None,
         }
     }
 }
 
 impl PianoRoll {
+    /// Select the note `id` that `reply`'s transaction writes, once it has landed.
+    pub(crate) fn select_when_landed(&mut self, id: u32, reply: Receiver<Result<Done, Refusal>>) {
+        self.drawn = Some((id, reply));
+    }
+
     /// The selected note's controls; at most one of them sends a command per frame.
     fn note_controls(&mut self, ui: &mut Ui, clip: ClipId, note: &Note) -> Option<Command> {
         let id = note.id;
@@ -324,6 +335,15 @@ impl PianoRoll {
             self.drag = None;
             self.selected = None;
             self.pending = None;
+            self.drawn = None;
+        }
+        if let Some((id, reply)) = &self.drawn
+            && let Ok(outcome) = reply.try_recv()
+        {
+            if outcome.is_ok() {
+                self.selected = Some(*id);
+            }
+            self.drawn = None;
         }
         let bar_ticks = tempo.bar_ticks();
         let bars = clip.len.div_ceil(bar_ticks).max(1);
@@ -560,12 +580,7 @@ impl PianoRoll {
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             let drag = self.drag.take()?;
-            let edit = drag.edit(clip, grid.cell(pointer?)?);
-            // The clip numbers its notes in order, so the new note's ID is known now.
-            if matches!(edit, Some(Command::AddNotes { .. })) {
-                self.selected = Some(clip.next_note);
-            }
-            return edit;
+            return drag.edit(clip, grid.cell(pointer?)?);
         }
         if response.secondary_clicked() {
             let removed = hit(pointer?)?;
@@ -585,7 +600,6 @@ impl PianoRoll {
                 return None;
             }
             let from = grid.cell(p)?;
-            self.selected = Some(clip.next_note);
             return Drag {
                 from,
                 gesture: Gesture::Draw,
