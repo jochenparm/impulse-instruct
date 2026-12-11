@@ -5,7 +5,7 @@ use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use egui::{Context, Key, KeyboardShortcut, Modifiers, Ui};
 
 use crate::command::Author;
-use crate::projects::{Handle, Listed, UNSAVED, file};
+use crate::projects::{Handle, Listed, SAVED_ELSEWHERE, UNSAVED, file};
 
 #[derive(Clone)]
 enum Action {
@@ -33,6 +33,8 @@ enum Dialog {
         action: Action,
     },
     Error(String),
+    /// Closing would lose unsaved work that no autosave keeps.
+    Quit,
 }
 
 enum Next {
@@ -59,7 +61,8 @@ impl Action {
                 return Self::Name.run(projects, false);
             }
             Self::Save => {
-                projects.save()?;
+                let name = projects.status().name.unwrap_or_default();
+                return Self::SaveAs(name).replacing(projects.save(), confirmed);
             }
             Self::SaveAs(name) => {
                 if !confirmed
@@ -72,7 +75,8 @@ impl Action {
                         action: self,
                     }));
                 }
-                projects.save_as(name, confirmed)?;
+                let saved = projects.save_as(name, confirmed);
+                return self.replacing(saved, confirmed);
             }
             Self::PickImport => {
                 return Ok(dialog("Import project")
@@ -118,6 +122,24 @@ impl Action {
         Ok(Next::Done)
     }
 
+    /// A save another instance's save of the same name stopped: offer to
+    /// replace that file, which the refusal said can be done.
+    fn replacing(self, result: Result<String, String>, confirmed: bool) -> Result<Next, String> {
+        match (result, &self) {
+            (Err(why), Self::SaveAs(name)) if !confirmed && why.contains(SAVED_ELSEWHERE) => {
+                Ok(Next::Show(Dialog::Confirm {
+                    prompt: format!(
+                        "“{name}” was saved by another Kapellmeister since it was opened here. \
+                         Replace that file with this project?"
+                    ),
+                    button: "Replace",
+                    action: self,
+                }))
+            }
+            (result, _) => result.map(|_| Next::Done),
+        }
+    }
+
     fn after_switch(&self, result: Result<u64, String>, target: &str) -> Result<Next, String> {
         match result {
             Ok(_) => Ok(Next::Done),
@@ -134,15 +156,22 @@ impl Action {
 #[derive(Default)]
 pub(super) struct Projects {
     dialog: Option<Dialog>,
-    worker: Option<Receiver<Result<Next, String>>>,
+    /// The action running, and whether it puts another project in place.
+    worker: Option<(Receiver<Result<Next, String>>, bool)>,
     title: String,
+    /// A save asked for while the autosave was writing: it runs next.
+    queued: bool,
+    /// The user chose to close without saving.
+    leaving: bool,
 }
 
 impl Projects {
     pub fn reset_project(&mut self) {
         self.dialog = None;
-        // A native picker may still return a path for the previous project.
-        self.worker = None;
+        // A native picker may still return a path for the previous project,
+        // but what an open, new or import says belongs to the project it made.
+        self.worker = self.worker.take().filter(|(_, switches)| *switches);
+        self.queued = false;
     }
 
     pub fn has_dialog(&self) -> bool {
@@ -151,7 +180,8 @@ impl Projects {
 
     fn run(&mut self, ctx: &Context, projects: &Handle, action: Action, confirmed: bool) {
         let (tx, rx) = bounded(1);
-        self.worker = Some(rx);
+        let switches = matches!(action, Action::New | Action::Open(_) | Action::Import(_));
+        self.worker = Some((rx, switches));
         self.dialog = None;
         let projects = projects.clone();
         let ctx = ctx.clone();
@@ -162,7 +192,7 @@ impl Projects {
     }
 
     fn poll(&mut self, ctx: &Context, projects: &Handle) {
-        let Some(rx) = &self.worker else { return };
+        let Some((rx, _)) = &self.worker else { return };
         let next = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
@@ -183,7 +213,7 @@ impl Projects {
         let status = projects.status();
         let name = status.name.as_deref().unwrap_or("Untitled");
         let mark = if status.dirty { " *" } else { "" };
-        let title = format!("{name}{mark} — Kapellmeister");
+        let title = format!("{name}{mark} - Kapellmeister");
         if self.title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -200,7 +230,21 @@ impl Projects {
         ];
         let ready = !status.busy && self.worker.is_none() && self.dialog.is_none();
         let mut selected = None;
-        if ready && !ctx.text_edit_focused() {
+        // Ctrl+S while the autosave writes: save as soon as it is done.
+        let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        if status.busy
+            && self.worker.is_none()
+            && self.dialog.is_none()
+            && !ctx.text_edit_focused()
+            && !ctx.input(|i| i.modifiers.shift)
+            && ctx.input_mut(|i| i.consume_shortcut(&save))
+        {
+            self.queued = true;
+        }
+        if ready && std::mem::take(&mut self.queued) {
+            selected = Some(Action::Save);
+        }
+        if ready && selected.is_none() && !ctx.text_edit_focused() {
             // egui matches shortcuts with extra Shift too: consume Save as before Save.
             selected = entries.iter().rev().find_map(|(_, key, action)| {
                 key.filter(|key| ctx.input_mut(|i| i.consume_shortcut(key)))
@@ -226,6 +270,19 @@ impl Projects {
         }
         if self.worker.is_some() || status.busy {
             ui.spinner();
+        }
+        if self.queued {
+            ui.label("Saving after the autosave");
+        }
+    }
+
+    /// Without the autosave of this instance, unsaved work would go with the
+    /// window: ask first.
+    pub fn guard_close(&mut self, ctx: &Context, projects: &Handle) {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if asked && !self.leaving && !projects.autosaves() && projects.status().dirty {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::Quit);
         }
     }
 
@@ -288,6 +345,17 @@ impl Projects {
                     Dialog::Error(why) => {
                         ui.heading("Project");
                         ui.label(why.as_str());
+                    }
+                    Dialog::Quit => {
+                        ui.label(
+                            "Another Kapellmeister keeps the autosave, so this one does not. \
+                             Close without saving the changes?",
+                        );
+                        if ui.button("Close without saving").clicked() {
+                            self.leaving = true;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.close();
+                        }
                     }
                 }
                 let dismiss = if matches!(dialog, Dialog::Error(_)) {
