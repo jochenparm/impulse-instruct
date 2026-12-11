@@ -1,11 +1,12 @@
 //! The window's controls as `GET /api/ui/tree` lists them, and how a test
-//! finds one: by name, near another, or right of another.
+//! finds one by stable identifier, name or relative position.
 
 use serde::Deserialize;
 
 /// One node of the tree (`src/ui/probe.rs`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Node {
+    pub id: Option<String>,
     pub role: String,
     pub label: Option<String>,
     pub value: Option<String>,
@@ -19,6 +20,7 @@ pub struct Node {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Tree {
     pub frame: u64,
+    pub focused: Option<usize>,
     pub pixels_per_point: f64,
     pub nodes: Vec<Node>,
 }
@@ -48,6 +50,14 @@ impl Tree {
     /// Every node named `name`, in reading order.
     pub fn named(&self, name: &str) -> Vec<&Node> {
         self.all(|n| n.name() == Some(name))
+    }
+
+    /// An identifier must select one control, even when two labels are identical.
+    pub fn by_id(&self, id: &str) -> Option<&Node> {
+        let mut matches = self.nodes.iter().filter(|n| n.id.as_deref() == Some(id));
+        let node = matches.next()?;
+        assert!(matches.next().is_none(), "duplicate UI id {id:?}");
+        Some(node)
     }
 
     /// The first node named `name` that has bounds.
@@ -103,6 +113,7 @@ mod tests {
     fn tree() -> Tree {
         Tree {
             frame: 1,
+            focused: None,
             pixels_per_point: 1.0,
             nodes: vec![
                 node("Label", Some("Lead"), Some("Lead"), [0.0, 0.0, 40.0, 20.0]),
@@ -141,6 +152,15 @@ mod tests {
             Some("ComboBox")
         );
         assert_eq!(tree.find("Nothing"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate UI id")]
+    fn duplicate_ids_are_ambiguous_even_with_different_labels() {
+        let mut tree = tree();
+        tree.nodes[0].id = Some("track.name".into());
+        tree.nodes[1].id = Some("track.name".into());
+        tree.by_id("track.name");
     }
 
     #[test]

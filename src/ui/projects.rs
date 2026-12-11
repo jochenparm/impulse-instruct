@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use egui::{Context, Key, KeyboardShortcut, Modifiers, Ui};
 
+use super::probe;
 use crate::command::Author;
 use crate::projects::{Handle, Listed, SAVED_ELSEWHERE, UNSAVED, file};
 
@@ -221,12 +222,12 @@ impl Projects {
         let shortcut = |key| Some(KeyboardShortcut::new(Modifiers::COMMAND, key));
         let save_as = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         let entries = [
-            ("New", shortcut(Key::N), Action::New),
-            ("Open…", shortcut(Key::O), Action::List),
-            ("Save", shortcut(Key::S), Action::Save),
-            ("Save as…", Some(save_as), Action::Name),
-            ("Export copy…", None, Action::PickExport),
-            ("Import…", None, Action::PickImport),
+            ("project.new", "New", shortcut(Key::N), Action::New),
+            ("project.open", "Open…", shortcut(Key::O), Action::List),
+            ("project.save", "Save", shortcut(Key::S), Action::Save),
+            ("project.save_as", "Save as…", Some(save_as), Action::Name),
+            ("project.export", "Export copy…", None, Action::PickExport),
+            ("project.import", "Import…", None, Action::PickImport),
         ];
         let ready = !status.busy && self.worker.is_none() && self.dialog.is_none();
         let mut selected = None;
@@ -246,24 +247,27 @@ impl Projects {
         }
         if ready && selected.is_none() && !ctx.text_edit_focused() {
             // egui matches shortcuts with extra Shift too: consume Save as before Save.
-            selected = entries.iter().rev().find_map(|(_, key, action)| {
+            selected = entries.iter().rev().find_map(|(_, _, key, action)| {
                 key.filter(|key| ctx.input_mut(|i| i.consume_shortcut(key)))
                     .map(|_| action.clone())
             });
         }
         ui.add_enabled_ui(ready, |ui| {
-            ui.menu_button("Project", |ui| {
-                for (label, key, action) in entries {
+            let menu = ui.menu_button("Project", |ui| {
+                for (id, label, key, action) in entries {
                     let mut button = egui::Button::new(label);
                     if let Some(key) = key {
                         button = button.shortcut_text(ui.ctx().format_shortcut(&key));
                     }
-                    if ui.add(button).clicked() {
+                    let response = ui.add(button);
+                    probe::identify(&response, id);
+                    if response.clicked() {
                         selected = Some(action);
                         ui.close();
                     }
                 }
             });
+            probe::identify(&menu.response, "project.menu");
         });
         if let Some(action) = selected {
             self.run(ui.ctx(), projects, action, false);
@@ -304,7 +308,12 @@ impl Projects {
                             .max_height(280.0)
                             .show(ui, |ui| {
                                 for entry in entries {
-                                    if ui.button(&entry.name).clicked() {
+                                    let button = ui.button(&entry.name);
+                                    probe::identify(
+                                        &button,
+                                        &format!("project.dialog.open.{}", entry.name),
+                                    );
+                                    if button.clicked() {
                                         selected = Some((Action::Open(entry.name.clone()), false));
                                     }
                                 }
@@ -314,6 +323,7 @@ impl Projects {
                         ui.heading("Save project as");
                         let field =
                             ui.add(egui::TextEdit::singleline(name).hint_text("Project name"));
+                        probe::identify(&field, "project.dialog.name");
                         if std::mem::take(focus) {
                             field.request_focus();
                         }
@@ -324,11 +334,9 @@ impl Projects {
                             ui.label(why);
                         }
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if ui
-                            .add_enabled(valid.is_ok(), egui::Button::new("Save"))
-                            .clicked()
-                            || (enter && valid.is_ok())
-                        {
+                        let save = ui.add_enabled(valid.is_ok(), egui::Button::new("Save"));
+                        probe::identify(&save, "project.dialog.save");
+                        if save.clicked() || (enter && valid.is_ok()) {
                             selected = Some((Action::SaveAs(name.clone()), false));
                         }
                     }
@@ -338,7 +346,9 @@ impl Projects {
                         action,
                     } => {
                         ui.label(prompt.as_str());
-                        if ui.button(*button).clicked() {
+                        let confirm = ui.button(*button);
+                        probe::identify(&confirm, "project.dialog.confirm");
+                        if confirm.clicked() {
                             selected = Some((action.clone(), true));
                         }
                     }
@@ -351,7 +361,9 @@ impl Projects {
                             "Another Kapellmeister keeps the autosave, so this one does not. \
                              Close without saving the changes?",
                         );
-                        if ui.button("Close without saving").clicked() {
+                        let close = ui.button("Close without saving");
+                        probe::identify(&close, "project.dialog.close_without_saving");
+                        if close.clicked() {
                             self.leaving = true;
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             ui.close();
@@ -363,7 +375,9 @@ impl Projects {
                 } else {
                     "Cancel"
                 };
-                if ui.button(dismiss).clicked() {
+                let dismiss = ui.button(dismiss);
+                probe::identify(&dismiss, "project.dialog.dismiss");
+                if dismiss.clicked() {
                     ui.close();
                 }
                 selected

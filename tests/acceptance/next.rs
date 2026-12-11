@@ -1,0 +1,117 @@
+//! Next-shell transport and the ask line's text focus.
+use crate::app::{App, Opts};
+
+fn playing(app: &App) -> bool {
+    app.get("/api/project").1["performance"]["playing"]
+        .as_bool()
+        .expect("project transport state")
+}
+
+fn ask_has_focus(app: &App) -> bool {
+    let tree = app.tree();
+    tree.focused
+        .and_then(|index| tree.nodes.get(index))
+        .and_then(|node| node.id.as_deref())
+        == Some("ask.input")
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_transport_by_id() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let play = app.by_id("transport.play");
+    assert_eq!(play.role, "Button");
+    assert!(!playing(&app));
+    app.click(&play);
+    app.until("the project transport starts", 5.0, |app| {
+        playing(app).then_some(())
+    });
+    let position = app.by_id("transport.position");
+    let start = position.name().expect("displayed playhead position");
+    app.until("the playhead advances", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("transport.position")?.name()? != start).then_some(())
+    });
+
+    app.key("ctrl+k");
+    app.until("the ask line has keyboard focus", 5.0, |app| {
+        ask_has_focus(app).then_some(())
+    });
+    app.type_text("a b");
+    app.until("Space enters text in the ask line", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("ask.input")?.value.as_deref() == Some("a b")).then_some(())
+    });
+    assert!(playing(&app), "Space in the ask line stopped playback");
+    app.key("Escape");
+    app.until("the ask line releases focus", 5.0, |app| {
+        (!ask_has_focus(app)).then_some(())
+    });
+    app.key("Space");
+    app.until("Space outside a text field stops playback", 5.0, |app| {
+        (!playing(app)).then_some(())
+    });
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_window_state() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    assert_eq!(app.by_id("view.scenes").toggled, Some(true));
+    for name in ["timeline", "scenes", "stage", "studio"] {
+        let id = format!("view.{name}");
+        app.click(&app.by_id(&id));
+        assert_eq!(app.by_id(&id).toggled, Some(true), "{id} selected");
+        app.shot(name);
+    }
+
+    let panels = [
+        ("layout.panel.browser", "panel.browser.resize", 44.0, 0.0),
+        ("layout.panel.band", "panel.band.resize", -36.0, 0.0),
+        ("layout.panel.detail", "panel.detail.resize", 0.0, -48.0),
+    ];
+    for (_, id, dx, dy) in panels {
+        let splitter = app.by_id(id);
+        assert_eq!(splitter.role, "Splitter");
+        let (x, y) = splitter.center().expect("splitter bounds");
+        app.drag(&splitter, dx, dy);
+        let (after_x, after_y) = app.by_id(id).center().unwrap();
+        assert!(
+            (after_x - x - dx).abs() <= 2.0 && (after_y - y - dy).abs() <= 2.0,
+            "{id} moved from ({x}, {y}) to ({after_x}, {after_y}) on drag ({dx}, {dy})"
+        );
+    }
+
+    // Capture all three after the last drag: the side panels also change the detail width.
+    let expanded = panels.map(|(_, id, _, _)| app.by_id(id).bounds.unwrap());
+    for (toggle, splitter, _, _) in panels {
+        app.click(&app.by_id(toggle));
+        assert!(app.tree().by_id(splitter).is_none());
+    }
+    app.restart();
+    assert_eq!(
+        app.by_id("view.studio").toggled,
+        Some(true),
+        "restored view"
+    );
+    for (toggle, splitter, _, _) in panels {
+        assert_eq!(app.by_id(toggle).toggled, Some(false), "{toggle} restored");
+        assert!(app.tree().by_id(splitter).is_none());
+        app.click(&app.by_id(toggle));
+    }
+    for ((_, id, _, _), before) in panels.into_iter().zip(expanded) {
+        let restored = app.by_id(id).bounds.unwrap();
+        for (a, b) in restored.into_iter().zip(before) {
+            assert!(
+                (a - b).abs() <= 2.0,
+                "{id} restored from {before:?} to {restored:?}"
+            );
+        }
+    }
+}

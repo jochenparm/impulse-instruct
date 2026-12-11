@@ -27,6 +27,8 @@ const START_SECS: f64 = 90.0;
 pub struct Opts {
     /// Start a loopback OSC listener on a kernel-assigned port.
     pub osc: bool,
+    /// Shell to launch with `--ui` (`classic` or `next`).
+    pub ui: &'static str,
     /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
     pub plugins: Vec<PathBuf>,
     /// Every agent's model (`config.json`'s `roles`); `None` is the stand-in
@@ -45,6 +47,7 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             osc: false,
+            ui: "classic",
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,
@@ -268,6 +271,8 @@ impl App {
         // callback for about two seconds.
         let mut args = vec![
             "--ui-test",
+            "--ui",
+            opts.ui,
             "--audio-device",
             "pulse",
             "--frames",
@@ -566,6 +571,13 @@ impl App {
     pub fn find(&self, name: &str) -> Node {
         self.until(&format!("a control named {name:?}"), 10.0, |a| {
             a.tree().find(name).cloned()
+        })
+    }
+
+    /// The bounded control with this stable identifier.
+    pub fn by_id(&self, id: &str) -> Node {
+        self.until(&format!("a control with id {id:?}"), 10.0, |a| {
+            a.tree().by_id(id).filter(|n| n.bounds.is_some()).cloned()
         })
     }
 

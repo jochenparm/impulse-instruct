@@ -22,7 +22,15 @@ use kapellmeister::{agent, api, banner, clock, conductor, console, midi, paths, 
 /// Default HTTP API port.  Override with `--port <N>`.
 const DEFAULT_API_PORT: u16 = 8765;
 
+#[derive(Clone, Copy, Default)]
+enum Window {
+    #[default]
+    Classic,
+    Next,
+}
+
 struct Args {
+    ui: Window,
     no_api: bool,
     port: u16,
     osc_port: Option<u16>,
@@ -71,6 +79,7 @@ OPTIONS:
                       clips are heard as its lines; no provider is called
                       (tests; the format is in src/llm/mock.rs)
   --link              Join Ableton Link for tempo and bar-phase sync
+  --ui <classic|next> Choose the window (default: classic)
   --ui-test           Serve the window's controls on GET /api/ui/tree (tests)
   -V, --version       Print the version
   -h, --help          Print this help
@@ -80,6 +89,7 @@ Audio settings can also live in ~/.kapellmeister/settings.json
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
+        ui: Window::default(),
         no_api: false,
         port: DEFAULT_API_PORT,
         osc_port: None,
@@ -119,6 +129,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--no-audio" => parsed.no_audio = true,
             "--parallel-chains" => parsed.parallel_chains = true,
             "--mock" => parsed.mock = true,
+            "--ui" => {
+                parsed.ui = match value("--ui")?.as_str() {
+                    "classic" => Window::Classic,
+                    "next" => Window::Next,
+                    other => return Err(format!("unknown --ui {other}; choose classic or next")),
+                }
+            }
             "--mock-script" => parsed.mock_script = Some(value("--mock-script")?.clone()),
             "--ui-test" => parsed.ui_test = true,
             "--link" if kapellmeister::sync::LinkSync::is_supported() => parsed.link = true,
@@ -487,12 +504,17 @@ fn run(args: Args) -> anyhow::Result<()> {
         "Kapellmeister",
         native_options,
         Box::new(move |cc| {
-            let shell = ui::Shell::new(cc, api_addr, handle, engine_api, agent);
+            let shell: Box<dyn eframe::App> = match args.ui {
+                Window::Classic => {
+                    Box::new(ui::Shell::new(cc, api_addr, handle, engine_api, agent))
+                }
+                Window::Next => Box::new(ui::next::Shell::new(api_addr, handle, engine_api, agent)),
+            };
             // After the window's theme, which sets the styles the probe changes.
             if let Some(latest) = ui_tree {
                 ui::probe::install(&cc.egui_ctx, latest);
             }
-            Ok(Box::new(shell))
+            Ok(shell)
         }),
     );
     log::info!("window closed");
@@ -501,4 +523,25 @@ fn run(args: Args) -> anyhow::Result<()> {
         log::warn!("projects: no autosave at exit: {why}");
     }
     ran.map_err(|e| anyhow::anyhow!("UI error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Window, parse_args};
+
+    #[test]
+    fn window_choice_defaults_to_classic_and_rejects_unknown_shells() {
+        let parse = |args: &[&str]| {
+            parse_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+                .map(|options| options.ui)
+        };
+        assert!(matches!(parse(&[]), Ok(Window::Classic)));
+        assert!(matches!(parse(&["--ui", "classic"]), Ok(Window::Classic)));
+        assert!(matches!(
+            parse(&["--ui", "next", "--mock"]),
+            Ok(Window::Next)
+        ));
+        assert!(parse(&["--ui"]).is_err());
+        assert!(parse(&["--ui", "studio"]).is_err());
+    }
 }

@@ -8,6 +8,8 @@ Kapellmeister is a Linux MIDI sequencer and plugin host. Write notes in a piano 
 
 The Producer and its players can compose alongside you. Give the Producer a musical direction in the side panel, or run with `--mock` to try the workflow locally. An agent's edits land together at a bar line, carry its name and can be undone in one step. Lock a part or parameter to keep it under your control.
 
+Start with `--ui next` to try the new window frame. Space starts or stops playback outside text fields, Tab switches between Scenes and Timeline, and Ctrl+K focuses the ask line. The frame remembers its view and panels in `window.json` in the data folder. The classic window remains the default during the transition.
+
 Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The original built-in synthesizer is available at [v0.8.0](https://github.com/jochenparm/impulse-instruct/tree/v0.8.0).
 
 ## Projects

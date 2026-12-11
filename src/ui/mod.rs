@@ -14,6 +14,7 @@ mod mixer;
 pub mod mixer_routing;
 mod modulators;
 pub mod monitor;
+pub mod next;
 pub(crate) mod piano_roll;
 pub mod probe;
 pub mod producer;
