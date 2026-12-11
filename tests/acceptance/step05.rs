@@ -1,11 +1,13 @@
-//! Step 5: a request typed to the Producer lands while the song plays, on
-//! the next bar line, as one undo step that Ctrl+Z in the window takes
-//! back whole.
+//! Step 5: a request typed on the new window's ask line lands while the
+//! song plays, on the next bar line, as one undo step that Ctrl+Z in the
+//! window takes back whole.
 
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
-use crate::producer::{BAR, ask, assert_real_model, billed, log_since, project, rev, submit, view};
+use crate::producer::{
+    BAR, ask_next, assert_real_model, billed, log_since, project, rev, submit, view,
+};
 
 /// The kick on every beat the script writes: start, length, pitch, velocity.
 const KICKS: [(u64, u64, u64, u64); 4] = [
@@ -86,14 +88,14 @@ fn producer_turn(app: &App, request: &str, secs: f64, wrote: fn(&[Value])) {
         json!([{ "cmd": "add_track", "name": "Bass", "role": "bass" }]),
     );
     assert_eq!(made.len(), 1, "{made:?}");
-    app.click(&app.find("PLAY"));
+    app.click(&app.by_id("transport.play"));
     app.until("the song to play", 5.0, |a| {
         view(a)["performance"]["playing"].as_bool().filter(|&p| p)
     });
     let (before, since) = (project(app), rev(app));
     let tracks = |a: &App| view(a)["project"]["tracks"].as_array().map(Vec::len);
 
-    ask(app, request);
+    ask_next(app, request);
     app.until("the Producer's tracks", secs, |a| {
         tracks(a).filter(|&n| n > 1).map(|_| ())
     });
@@ -133,9 +135,10 @@ fn producer_turn(app: &App, request: &str, secs: f64, wrote: fn(&[Value])) {
 }
 
 #[test]
-#[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
 fn ci_05_producer() {
     let app = App::start(Opts {
+        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -150,7 +153,10 @@ fn ci_05_producer() {
 #[test]
 #[ignore = "bills a real Producer turn: scripts/acceptance.sh --billed"]
 fn billed_05_producer() {
-    let app = App::start(billed(0.12));
+    let app = App::start(Opts {
+        ui: "next",
+        ..billed(0.12)
+    });
     producer_turn(
         &app,
         "Add a drum track with a four-on-the-floor kick and launch it.",
