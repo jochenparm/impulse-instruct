@@ -1,19 +1,260 @@
-//! Piano roll, step and automation editors for the selected clip.
+//! Detail views use one clip, one time viewport and the same conductor actions as Classic.
+mod automation;
+mod roll;
+mod steps;
+mod time;
 
 use super::{WindowState, Workspace};
-use crate::model::{ClipId, TrackId};
+use crate::{
+    command::{At, Author, Command, Transaction},
+    conductor::Handle,
+    model::{Clip, ClipId, SIXTEENTH, Track, TrackId},
+    ui::{
+        next::{kit, tokens},
+        piano_roll::GRIDS,
+        probe,
+    },
+};
+use egui::{Color32, Rect, Stroke, Ui};
+use time::{Axis, Viewport};
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    #[default]
+    Roll,
+    Steps,
+    Automation,
+}
+
+pub(in crate::ui::next) struct Editors {
+    active: Option<(u64, ClipId)>,
+    mode: Mode,
+    viewport: Viewport,
+    grid: u32,
+    roll: roll::Roll,
+    steps: steps::Steps,
+    automation: automation::Automation,
+}
+
+impl Default for Editors {
+    fn default() -> Self {
+        Self {
+            active: None,
+            mode: Mode::Roll,
+            viewport: Viewport::new(48),
+            grid: SIXTEENTH,
+            roll: Default::default(),
+            steps: Default::default(),
+            automation: Default::default(),
+        }
+    }
+}
+
+struct ClipView<'a> {
+    clip: &'a Clip,
+    track: &'a Track,
+    handle: &'a Handle,
+    bar: u32,
+    color: Color32,
+    playhead: Option<u32>,
+    upcoming: Option<&'a Clip>,
+}
+
+impl ClipView<'_> {
+    fn id(&self, suffix: &str) -> String {
+        format!("clip.{}.{}", self.clip.id.0, suffix)
+    }
+
+    fn send(&self, label: &str, cmds: Vec<Command>) {
+        if !cmds.is_empty() {
+            self.handle.send(Transaction {
+                at: At::Now,
+                author: Author::User,
+                label: label.into(),
+                cmds,
+            });
+        }
+    }
+
+    fn grid_lines(&self, ui: &Ui, area: Rect, axis: Axis, grid: u32) {
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
+        let divisions = axis.span * f64::from(tokens::SPACE_SM / area.width());
+        let hop = (divisions / f64::from(grid)).ceil().max(1.0) as u32 * grid;
+        let end = (axis.first + axis.span).ceil() as u32;
+        for tick in ((axis.first as u32).div_ceil(hop) * hop..end).step_by(hop as usize) {
+            let ink = if tick.is_multiple_of(self.bar) {
+                tokens::TEXT_MUTED
+            } else if tick.is_multiple_of(crate::model::PPQ) {
+                tokens::LINE_STRONG
+            } else {
+                tokens::LINE
+            };
+            painter.vline(
+                axis.x(area, tick),
+                area.y_range(),
+                Stroke::new(tokens::HAIRLINE, ink),
+            );
+        }
+    }
+
+    fn playhead(&self, ui: &Ui, rect: Rect, axis: Axis) {
+        if let Some(tick) = self.playhead {
+            ui.painter_at(rect).vline(
+                axis.x(rect, tick),
+                rect.y_range(),
+                Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+            );
+        }
+    }
+}
+
+fn control(response: egui::Response, id: &str, name: &str) -> egui::Response {
+    let response = response.accessible_name(name);
+    probe::identify(&response, id);
+    response
+}
 
 pub(super) fn show(
-    ui: &mut egui::Ui,
-    _state: &mut WindowState,
+    ui: &mut Ui,
+    state: &mut WindowState,
     workspace: &mut Workspace,
-    track: TrackId,
-    clip: ClipId,
+    track_id: TrackId,
+    clip_id: ClipId,
 ) {
     let view = workspace.handle.view();
-    if let Some((owner, clip)) = view.session.project.clip(clip)
-        && owner.id == track
-    {
-        ui.heading(&clip.name);
+    let (playing, tick) = workspace.handle.clock();
+    let project = view.project_at(tick);
+    let Some((track, clip)) = project.clip(clip_id).filter(|(t, _)| t.id == track_id) else {
+        return;
+    };
+    let playhead = view
+        .active_at(track_id, tick.max(0.0) as u64)
+        .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
+        .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len)) as u32);
+    let upcoming = view
+        .upcoming
+        .as_ref()
+        .and_then(|u| u.project.clip(clip_id).map(|(_, c)| (u, c)))
+        .filter(|(_, c)| *c != clip);
+    let ctx = ClipView {
+        clip,
+        track,
+        bar: project.tempo.bar_ticks(),
+        handle: &workspace.handle,
+        color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
+        playhead,
+        upcoming: upcoming.map(|(_, c)| c.as_ref()),
+    };
+    let editors = &mut workspace.editors;
+    if editors.active != Some((view.epoch(), clip_id)) {
+        *editors = Editors {
+            active: Some((view.epoch(), clip_id)),
+            mode: editors.mode,
+            grid: editors.grid,
+            viewport: Viewport::new(clip.notes.first().map_or(48, |n| n.pitch.saturating_sub(3))),
+            ..Default::default()
+        };
     }
+    let viewport = &mut editors.viewport;
+    let grid = &mut editors.grid;
+    ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&clip.name);
+            for (mode, label, suffix) in [
+                (Mode::Roll, "Piano roll", "roll"),
+                (Mode::Steps, "Steps", "steps"),
+                (Mode::Automation, "Automation", "automation"),
+            ] {
+                if kit::pill(ui, &ctx.id(suffix), label, editors.mode == mode).clicked()
+                    && editors.mode != mode
+                {
+                    editors.roll.cancel_gesture();
+                    editors.steps.cancel_gesture();
+                    editors.mode = mode;
+                }
+            }
+            if let Some((u, _)) = upcoming {
+                let authors = u
+                    .authors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.colored_label(
+                    tokens::AGENT_TEXT,
+                    format!("{authors} · bar {}", 1 + u.landing_bar / u64::from(ctx.bar)),
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let (page, range) = if editors.mode == Mode::Steps {
+                ("steps.page", "steps.range")
+            } else {
+                ("view.bar", "view.range")
+            };
+            let mut bar = 1 + (viewport.first as u32) / ctx.bar;
+            if control(
+                ui.add(
+                    egui::DragValue::new(&mut bar)
+                        .prefix("Bar ")
+                        .range(1..=clip.len.div_ceil(ctx.bar)),
+                ),
+                &ctx.id(page),
+                "First bar",
+            )
+            .changed()
+            {
+                viewport.first = f64::from((bar - 1) * ctx.bar);
+            }
+            if editors.mode != Mode::Automation {
+                control(
+                    ui.add(
+                        egui::DragValue::new(&mut viewport.low)
+                            .prefix("Lowest key ")
+                            .range(0..=127),
+                    ),
+                    &ctx.id(range),
+                    "Lowest key",
+                );
+            }
+            if editors.mode == Mode::Roll {
+                let name = GRIDS.into_iter().find(|(_, n)| n == grid).unwrap().0;
+                let combo = egui::ComboBox::from_id_salt("snap")
+                    .selected_text(format!("Grid {name}"))
+                    .show_ui(ui, |ui| {
+                        for (n, ticks) in GRIDS {
+                            control(
+                                ui.selectable_value(grid, ticks, n),
+                                &ctx.id(&format!("view.grid.{ticks}")),
+                                n,
+                            );
+                        }
+                    });
+                control(combo.response, &ctx.id("view.grid"), "Snap grid");
+            }
+            let zoom = &mut state.roll_zoom;
+            control(
+                ui.add(
+                    egui::DragValue::new(zoom)
+                        .speed(0.02)
+                        .range(crate::ui::next::state::ZOOM)
+                        .prefix("Zoom ")
+                        .suffix("×"),
+                ),
+                &ctx.id("view.zoom"),
+                "Time zoom",
+            )
+            .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
+        });
+        match editors.mode {
+            Mode::Roll => editors
+                .roll
+                .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid),
+            Mode::Steps => editors.steps.show(ui, &ctx, viewport, &mut state.roll_zoom),
+            Mode::Automation => editors
+                .automation
+                .show(ui, &ctx, viewport, &mut state.roll_zoom),
+        }
+    });
 }

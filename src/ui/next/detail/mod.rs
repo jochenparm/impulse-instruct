@@ -2,6 +2,7 @@
 
 mod devices;
 mod editors;
+pub(super) use editors::Editors;
 
 use super::{Selection, Workspace, state::WindowState};
 

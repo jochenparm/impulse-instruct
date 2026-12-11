@@ -154,7 +154,7 @@ pub(crate) fn edit_cells(clip: &Clip, cells: &BTreeMap<(u32, u8), bool>) -> Vec<
 impl Steps {
     /// A row's label: the drum map's name for its pitch, else the note name.
     /// Its menu names the pitch.
-    fn row_label(
+    pub(crate) fn row_label(
         &mut self,
         ui: &mut Ui,
         track: &Track,
@@ -172,6 +172,8 @@ impl Steps {
                 egui::Label::new(text).truncate().sense(Sense::click()),
             )
             .on_hover_text(format!("{note}. Right-click to name it."));
+        let id = format!("track.{}.drum.{pitch}", track.id.0);
+        super::probe::identify(&label, &format!("{id}.row"));
         let set = |drums: Vec<DrumName>, label: &str| {
             handle.user(
                 label,
@@ -200,15 +202,26 @@ impl Steps {
                     .hint_text("Kick, Snare, Closed hat ..."),
             );
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Name").clicked() || entered {
+            super::probe::identify(&field, &format!("{id}.text"));
+            let apply = ui.button("Name");
+            super::probe::identify(&apply, &format!("{id}.name"));
+            if apply.clicked() || entered {
                 set(renamed(&track.drums, pitch, name), "Name a drum");
                 ui.close();
             }
-            if track.drum_name(pitch).is_some() && ui.button("Remove the name").clicked() {
+            if track.drum_name(pitch).is_some() && {
+                let remove = ui.button("Remove the name");
+                super::probe::identify(&remove, &format!("{id}.remove"));
+                remove.clicked()
+            } {
                 set(renamed(&track.drums, pitch, ""), "Name a drum");
                 ui.close();
             }
-            if track.drums.is_empty() && ui.button("Use the General MIDI names").clicked() {
+            if track.drums.is_empty() && {
+                let gm = ui.button("Use the General MIDI names");
+                super::probe::identify(&gm, &format!("track.{}.drums.gm", track.id.0));
+                gm.clicked()
+            } {
                 set(general_midi(), "Name the General MIDI drums");
                 ui.close();
             }

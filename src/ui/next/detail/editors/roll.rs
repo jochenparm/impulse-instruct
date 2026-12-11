@@ -1,0 +1,547 @@
+use super::{
+    Axis, ClipView, Viewport, control,
+    time::{Rows, marked},
+    tokens,
+};
+use crate::{
+    command::{At, Author, Command, Refusal, Transaction, digest::note_name},
+    conductor::Done,
+    model::{Clip, Note},
+    ui::piano_roll::{Drag, Field, Gesture, note_edit},
+};
+use crossbeam_channel::Receiver;
+use egui::{
+    Align2, DragValue, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
+use std::collections::BTreeSet;
+
+enum Motion {
+    Notes(Drag),
+    Box(Pos2),
+}
+
+#[derive(Default)]
+pub(super) struct Roll {
+    selected: BTreeSet<u32>,
+    motion: Option<Motion>,
+    pending: Option<(Field, f64)>,
+    drawn: Option<(u32, Receiver<Result<Done, Refusal>>)>,
+}
+
+fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
+    let mut r = rows.rect(note.pitch)?;
+    r.min.x = axis.x(rows.area, note.start).max(r.left());
+    r.max.x = axis
+        .x(rows.area, note.start.saturating_add(note.len))
+        .min(r.right());
+    r.is_positive().then_some(r)
+}
+
+fn box_notes(clip: &Clip, rows: &Rows, axis: Axis, selection: Rect) -> BTreeSet<u32> {
+    clip.notes
+        .iter()
+        .filter(|n| note_rect(rows, axis, n).is_some_and(|r| r.intersects(selection)))
+        .map(|n| n.id)
+        .collect()
+}
+
+fn movement(
+    clip: &Clip,
+    selected: &BTreeSet<u32>,
+    mut ticks: i64,
+    mut semitones: i32,
+) -> (i64, i32) {
+    for n in clip.notes.iter().filter(|n| selected.contains(&n.id)) {
+        ticks = ticks.clamp(
+            -i64::from(n.start),
+            i64::from(clip.len - 1) - i64::from(n.start),
+        );
+        semitones = semitones.clamp(-i32::from(n.pitch), 127 - i32::from(n.pitch));
+    }
+    (ticks, semitones)
+}
+
+impl Roll {
+    pub fn cancel_gesture(&mut self) {
+        self.motion = None;
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &ClipView<'_>,
+        view: &mut Viewport,
+        zoom: &mut f32,
+        snap: u32,
+    ) {
+        let clip = ctx.clip;
+        if let Some((id, reply)) = &self.drawn
+            && let Ok(result) = reply.try_recv()
+        {
+            if result.is_ok() {
+                self.selected = BTreeSet::from([*id]);
+            }
+            self.drawn = None;
+        }
+        if !self.selected.is_empty() {
+            self.selected = clip
+                .notes
+                .iter()
+                .filter(|n| self.selected.contains(&n.id))
+                .map(|n| n.id)
+                .collect();
+        }
+        let height = (ui.available_height() - tokens::ROW_HEIGHT).max(tokens::ROW_HEIGHT);
+        let (outer, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        let keys = tokens::SPACE_XXXL.min(outer.width() / 4.0);
+        let velocity_height = tokens::SPACE_XL.min(outer.height() / 4.0);
+        let rect = Rect::from_min_max(
+            pos2(outer.left() + keys, outer.top()),
+            pos2(outer.right(), outer.bottom() - velocity_height),
+        );
+        if !rect.is_positive() {
+            return;
+        }
+        let axis = view.navigate(&response, rect, ctx, zoom, true);
+        let rows = Rows::new(rect, view.low);
+        view.low = rows.low;
+        control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
+            "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
+        );
+        let painter = ui.painter_at(outer);
+        ctx.grid_lines(ui, rect, axis, snap);
+        for p in (rows.low..=rows.low + rows.count - 1).rev() {
+            let r = rows.rect(p).unwrap();
+            painter.hline(
+                rect.x_range(),
+                r.top(),
+                Stroke::new(tokens::HAIRLINE, tokens::LINE),
+            );
+            painter.text(
+                pos2(rect.left() - tokens::SPACE_XS, r.center().y),
+                Align2::RIGHT_CENTER,
+                note_name(p),
+                FontId::monospace(tokens::CAPTION),
+                tokens::TEXT_MUTED,
+            );
+        }
+        let velocity = Rect::from_min_max(pos2(rect.left(), rect.bottom()), outer.max);
+        painter.rect_filled(velocity, tokens::RADIUS_MARKER, tokens::PANEL);
+        painter.text(
+            pos2(rect.left() - tokens::SPACE_XS, velocity.center().y),
+            Align2::RIGHT_CENTER,
+            "Vel",
+            FontId::monospace(tokens::CAPTION),
+            tokens::TEXT_MUTED,
+        );
+        let position = ui.input(|i| i.pointer.interact_pos());
+        let hit = |pos: Pos2| {
+            clip.notes.iter().rev().find_map(|n| {
+                note_rect(&rows, axis, n)
+                    .filter(|r| r.contains(pos))
+                    .map(|r| (*n, r))
+            })
+        };
+        let cell = |pos: Pos2| (axis.tick(rect, pos.x, clip.len), rows.pitch(pos));
+        let (pressed, released, origin, mods) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.button_released(PointerButton::Primary),
+                i.pointer.press_origin(),
+                i.modifiers,
+            )
+        });
+        if pressed
+            && (response.is_pointer_button_down_on() || response.clicked())
+            && let Some(p) = origin.filter(|p| rect.contains(*p))
+        {
+            self.pending = None;
+            self.motion = if mods.shift {
+                Some(Motion::Box(p))
+            } else if let Some((n, r)) = hit(p) {
+                if mods.command {
+                    if !self.selected.remove(&n.id) {
+                        self.selected.insert(n.id);
+                    }
+                    None
+                } else {
+                    if !self.selected.contains(&n.id) {
+                        self.selected = BTreeSet::from([n.id]);
+                    }
+                    let edge = tokens::SPACE_SM.min(r.width() / 3.0);
+                    let gesture = if p.x >= r.right() - edge {
+                        Gesture::Resize(n)
+                    } else {
+                        Gesture::Move(n)
+                    };
+                    Some(Motion::Notes(Drag {
+                        from: cell(p),
+                        gesture,
+                        grid: snap,
+                    }))
+                }
+            } else {
+                self.selected.clear();
+                Some(Motion::Notes(Drag {
+                    from: cell(p),
+                    gesture: Gesture::Draw,
+                    grid: snap,
+                }))
+            };
+        }
+        if response.secondary_clicked()
+            && let Some((n, _)) = position.and_then(hit)
+        {
+            ctx.handle.user(
+                "Remove note",
+                Command::RemoveNotes {
+                    clip: clip.id,
+                    ids: vec![n.id],
+                },
+            );
+        }
+        if !self.selected.is_empty()
+            && !ui.ctx().text_edit_focused()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete))
+        {
+            ctx.handle.user(
+                "Remove selected notes",
+                Command::RemoveNotes {
+                    clip: clip.id,
+                    ids: self.selected.iter().copied().collect(),
+                },
+            );
+        }
+
+        for n in clip.notes.iter() {
+            let Some(r) = note_rect(&rows, axis, n) else {
+                continue;
+            };
+            let selected = self.selected.contains(&n.id);
+            let shape = r.shrink2(vec2(
+                tokens::HAIRLINE.min(r.width() / 4.0),
+                tokens::HAIRLINE,
+            ));
+            painter.rect_filled(shape, tokens::RADIUS_MARKER, ctx.color);
+            if selected {
+                painter.rect_stroke(
+                    shape,
+                    tokens::RADIUS_MARKER,
+                    Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+                    StrokeKind::Inside,
+                );
+            }
+            let top = velocity.bottom() - f32::from(n.vel) / 127.0 * velocity.height();
+            painter.vline(
+                r.left() + tokens::HAIRLINE,
+                top..=velocity.bottom(),
+                Stroke::new(tokens::STROKE_WIDTH, ctx.color),
+            );
+            let clip_id = clip.id.0;
+            let note_id = n.id;
+            marked(
+                ui,
+                (note_id, "select"),
+                format_args!("clip.{clip_id}.note.{note_id}.select"),
+                || format!("Note {}", n.id),
+                r,
+                Some(selected),
+            );
+            let mut end = r;
+            end.min.x = (r.right() - tokens::SPACE_SM.min(r.width() / 3.0)).max(r.left());
+            marked(
+                ui,
+                (note_id, "resize"),
+                format_args!("clip.{clip_id}.note.{note_id}.resize"),
+                || format!("Resize note {}", n.id),
+                end,
+                None,
+            );
+            let mut body = r;
+            body.max.x = end.left();
+            marked(
+                ui,
+                (note_id, "move"),
+                format_args!("clip.{clip_id}.note.{note_id}.move"),
+                || format!("Move note {}", n.id),
+                body,
+                None,
+            );
+            marked(
+                ui,
+                (note_id, "remove"),
+                format_args!("clip.{clip_id}.note.{note_id}.remove"),
+                || format!("Right-click to remove note {}", n.id),
+                body,
+                None,
+            );
+        }
+        if let Some(upcoming) = ctx.upcoming {
+            for n in upcoming.notes.iter().filter(|n| {
+                let first = clip.notes.partition_point(|old| old.start < n.start);
+                !clip.notes[first..]
+                    .iter()
+                    .take_while(|old| old.start == n.start)
+                    .any(|old| old == *n)
+            }) {
+                if let Some(r) = note_rect(&rows, axis, n) {
+                    painter.rect_stroke(
+                        r,
+                        tokens::RADIUS_MARKER,
+                        Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        ctx.playhead(ui, rect, axis);
+        if let (Some(motion), Some(p)) = (&self.motion, position) {
+            match motion {
+                Motion::Box(start) => {
+                    let border = Rect::from_two_pos(*start, rect.clamp(p));
+                    painter.rect_stroke(
+                        border,
+                        tokens::RADIUS_MARKER,
+                        Stroke::new(tokens::HAIRLINE, tokens::TEXT),
+                        StrokeKind::Inside,
+                    );
+                    if released {
+                        self.selected = box_notes(clip, &rows, axis, border);
+                    }
+                }
+                Motion::Notes(drag) => {
+                    if let Some(mut cmd) = drag.edit(clip, cell(rect.clamp(p))) {
+                        let mut preview = None;
+                        match &mut cmd {
+                            Command::MoveNotes {
+                                ids,
+                                ticks,
+                                semitones,
+                                ..
+                            } => {
+                                *ids = self.selected.iter().copied().collect();
+                                (*ticks, *semitones) =
+                                    movement(clip, &self.selected, *ticks, *semitones);
+                                for n in clip.notes.iter().filter(|n| self.selected.contains(&n.id))
+                                {
+                                    let moved = Note {
+                                        start: (i64::from(n.start) + *ticks) as u32,
+                                        pitch: (i32::from(n.pitch) + *semitones) as u8,
+                                        ..*n
+                                    };
+                                    if let Some(r) = note_rect(&rows, axis, &moved) {
+                                        painter.rect_stroke(
+                                            r,
+                                            tokens::RADIUS_MARKER,
+                                            Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                            }
+                            Command::EditNotes { len: Some(len), .. } => {
+                                if let Gesture::Resize(n) = drag.gesture {
+                                    preview = Some((n.start, *len, n.pitch));
+                                }
+                            }
+                            Command::AddNotes { notes, .. } => {
+                                preview = Some((notes[0].start, notes[0].len, notes[0].pitch))
+                            }
+                            _ => {}
+                        }
+                        if let Some((start, len, pitch)) = preview
+                            && let Some(row) = rows.rect(pitch)
+                        {
+                            let r = Rect::from_min_max(
+                                pos2(axis.x(rect, start), row.top()),
+                                pos2(axis.x(rect, start + len), row.bottom()),
+                            )
+                            .intersect(rect);
+                            painter.rect_stroke(
+                                r,
+                                tokens::RADIUS_MARKER,
+                                Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if released
+                            && (matches!(drag.gesture, Gesture::Draw) || response.drag_stopped())
+                        {
+                            if matches!(cmd, Command::AddNotes { .. }) {
+                                let reply = ctx.handle.submit(Transaction {
+                                    author: Author::User,
+                                    at: At::Now,
+                                    label: "Draw note".into(),
+                                    cmds: vec![cmd],
+                                });
+                                self.drawn = Some((clip.next_note, reply));
+                            } else if !matches!(
+                                cmd,
+                                Command::MoveNotes {
+                                    ticks: 0,
+                                    semitones: 0,
+                                    ..
+                                }
+                            ) {
+                                ctx.handle.user("Edit piano roll", cmd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if released || !ui.input(|i| i.pointer.primary_down()) {
+            self.motion = None;
+        }
+        self.inspector(ui, ctx);
+    }
+
+    fn inspector(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
+        let notes: Vec<_> = ctx
+            .clip
+            .notes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .collect();
+        let Some(first) = notes.first() else {
+            ui.weak("Shift+drag to select notes");
+            return;
+        };
+        egui::ScrollArea::horizontal()
+            .id_salt("notes.inspector")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (prefix, label) = if notes.len() == 1 {
+                        (format!("note.{}", first.id), note_name(first.pitch))
+                    } else {
+                        ("notes.selection".into(), format!("{} notes", notes.len()))
+                    };
+                    control(
+                        ui.strong(label),
+                        &ctx.id("note.selection"),
+                        "Selected notes",
+                    );
+                    for (field, key, label, min, max, speed) in [
+                        (Field::Vel, "velocity", "Vel", 1.0, 127.0, 0.5),
+                        (Field::Len, "length", "Length", 1.0, 1e6, 8.0),
+                        (Field::Prob, "probability", "Chance %", 0.0, 100.0, 0.5),
+                        (Field::Ratchet, "ratchet", "Ratchet", 1.0, 8.0, 0.05),
+                        (
+                            Field::Pass,
+                            "condition.pass",
+                            "Pass",
+                            1.0,
+                            f64::from(notes.iter().map(|n| n.cond.b).min().unwrap()),
+                            0.05,
+                        ),
+                        (Field::Every, "condition.period", "Every", 1.0, 16.0, 0.05),
+                    ] {
+                        let read = |n: &Note| match field {
+                            Field::Len => f64::from(n.len),
+                            Field::Vel => f64::from(n.vel),
+                            Field::Prob => (f64::from(n.prob) * 100.0).round(),
+                            Field::Ratchet => f64::from(n.ratchet),
+                            Field::Pass => f64::from(n.cond.a),
+                            Field::Every => f64::from(n.cond.b),
+                        };
+                        let original = read(first);
+                        let mixed = notes.iter().any(|n| read(n) != original);
+                        let mut value = self
+                            .pending
+                            .filter(|(f, _)| *f == field)
+                            .map_or(original, |(_, v)| v);
+                        ui.label(label);
+                        let pending = self.pending.is_some_and(|(f, _)| f == field);
+                        let mut widget = DragValue::new(&mut value)
+                            .range(min..=max)
+                            .speed(speed)
+                            .fixed_decimals(0)
+                            .update_while_editing(false);
+                        if mixed && !pending {
+                            widget = widget.custom_formatter(|_, _| "Mixed".into());
+                        }
+                        let r = control(ui.add(widget), &format!("{prefix}.{key}"), label);
+                        if r.changed() {
+                            self.pending = Some((field, value));
+                        }
+                        if !r.dragged() && self.pending.is_some_and(|(f, _)| f == field) {
+                            self.pending = None;
+                            let changed: Vec<_> =
+                                notes.iter().copied().filter(|n| read(n) != value).collect();
+                            let cmds = if matches!(field, Field::Pass | Field::Every) {
+                                // Each note keeps the other half of its own pass condition.
+                                changed
+                                    .into_iter()
+                                    .map(|n| note_edit(ctx.clip.id, n, field, value))
+                                    .collect()
+                            } else if let Some(first) = changed.first() {
+                                let mut edit = note_edit(ctx.clip.id, first, field, value);
+                                if let Command::EditNotes { ids, .. } = &mut edit {
+                                    *ids = changed.into_iter().map(|n| n.id).collect();
+                                }
+                                vec![edit]
+                            } else {
+                                Vec::new()
+                            };
+                            ctx.send("Edit selected notes", cmds);
+                        }
+                    }
+                })
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ClipId, Cond};
+    #[test]
+    fn box_selects_partial_intersections_and_the_group_stays_in_range() {
+        let note = Note {
+            id: 1,
+            start: 240,
+            len: 480,
+            pitch: 61,
+            vel: 96,
+            prob: 1.0,
+            ratchet: 1,
+            cond: Cond::ALWAYS,
+        };
+        let clip = Clip {
+            id: ClipId(1),
+            name: "Answer".into(),
+            len: 1920,
+            next_note: 4,
+            automation: vec![],
+            notes: vec![
+                note,
+                Note {
+                    id: 2,
+                    start: 1200,
+                    pitch: 63,
+                    ..note
+                },
+                Note {
+                    id: 3,
+                    start: 1680,
+                    pitch: 60,
+                    ..note
+                },
+            ]
+            .into(),
+        };
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(192.0, 64.0));
+        let axis = Axis::new(0.0, 1.0, 1920, 1920);
+        let rows = Rows::new(rect, 60);
+        let selected = box_notes(
+            &clip,
+            &rows,
+            axis,
+            Rect::from_two_pos(pos2(48.0, 42.0), pos2(132.0, 9.0)),
+        );
+        assert_eq!(selected, BTreeSet::from([1, 2]));
+        assert_eq!(movement(&clip, &selected, -9000, 900), (-240, 64));
+    }
+}

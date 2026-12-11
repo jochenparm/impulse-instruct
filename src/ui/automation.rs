@@ -63,6 +63,22 @@ impl Lane {
         playhead: Option<u32>,
         handle: &Handle,
     ) {
+        let Some((points, info)) = self.controls(ui, track, clip, handle) else {
+            return;
+        };
+        ui.weak("Click to place or select a point, then apply.");
+        self.graph(ui, clip.len.max(1), points, info.as_ref(), playhead);
+    }
+
+    /// Keep target discovery, selection and parameter-domain edits identical in both windows.
+    pub(super) fn controls<'a>(
+        &mut self,
+        ui: &mut Ui,
+        track: &Track,
+        clip: &'a Clip,
+        handle: &Handle,
+    ) -> Option<(&'a [AutoPoint], Option<ParamInfo>)> {
+        let id = |suffix: &str| format!("clip.{}.automation.{suffix}", clip.id.0);
         let shared = handle.shared();
         let instrument = track
             .instrument
@@ -79,7 +95,7 @@ impl Lane {
         let Some(target) = self.choose_target(ui, clip, &banks) else {
             self.active = None;
             ui.label("Load an instrument or insert with automatable parameters to start a lane.");
-            return;
+            return None;
         };
         let info = parameter(&banks, target);
         let points = clip
@@ -102,20 +118,23 @@ impl Lane {
             .filter(|s| points.iter().any(|p| p.tick == *s));
         ui.horizontal_wrapped(|ui| {
             let previous = self.selected;
-            ComboBox::from_id_salt("automation_point")
+            let selector = ComboBox::from_id_salt("automation_point")
                 .selected_text(
                     previous.map_or_else(|| "New point".into(), |t| format!("Point {t}")),
                 )
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.selected, None, "New point");
+                    let new = ui.selectable_value(&mut self.selected, None, "New point");
+                    super::probe::identify(&new, &id("point.new"));
                     for p in points {
-                        ui.selectable_value(
+                        let entry = ui.selectable_value(
                             &mut self.selected,
                             Some(p.tick),
                             format!("{} · {}", p.tick, p.value),
                         );
+                        super::probe::identify(&entry, &id(&format!("point.select.{}", p.tick)));
                     }
                 });
+            super::probe::identify(&selector.response, &id("point.select"));
             if previous != self.selected
                 && let Some(p) = points.iter().find(|p| Some(p.tick) == self.selected)
             {
@@ -123,7 +142,10 @@ impl Lane {
                 self.value = p.value;
             }
             ui.label("Tick");
-            ui.add(DragValue::new(&mut self.tick).range(0..=length - 1));
+            let tick = ui
+                .add(DragValue::new(&mut self.tick).range(0..=length - 1))
+                .accessible_name("Tick");
+            super::probe::identify(&tick, &id("point.tick"));
             ui.label("Value");
             let mut field = DragValue::new(&mut self.value).speed(0.01);
             if let Some(p) = info {
@@ -132,12 +154,14 @@ impl Lane {
                     field = field.suffix(format!(" {}", p.unit));
                 }
             }
-            ui.add(field);
-            let add = ui.button("Apply point").clicked();
-            let remove = ui
-                .add_enabled(self.selected.is_some(), egui::Button::new("Remove point"))
-                .clicked();
-            if add || remove {
+            let value = ui.add(field).accessible_name("Value");
+            super::probe::identify(&value, &id("point.value"));
+            let apply = ui.button("Apply point");
+            super::probe::identify(&apply, &id("point.apply"));
+            let add = apply.clicked();
+            let remove = ui.add_enabled(self.selected.is_some(), egui::Button::new("Remove point"));
+            super::probe::identify(&remove, &id("point.remove"));
+            if add || remove.clicked() {
                 if let Some(p) = info
                     && p.steps > 0
                 {
@@ -161,8 +185,7 @@ impl Lane {
                 self.selected = new.map(|p| p.tick);
             }
         });
-        ui.weak("Click to place or select a point, then apply.");
-        self.graph(ui, length, points, info, playhead);
+        Some((points, info.cloned()))
     }
 
     fn choose_target(&mut self, ui: &mut Ui, clip: &Clip, banks: &[Bank]) -> Option<ParamTarget> {
@@ -187,17 +210,28 @@ impl Lane {
                 })
             });
         let mut choice = previous?;
-        ComboBox::from_id_salt(("automation_parameter", clip.id))
+        let selector = ComboBox::from_id_salt(("automation_parameter", clip.id))
             .width(ui.available_width())
             .truncate()
             .selected_text(label(choice, parameter(banks, choice)))
             .show_ui(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find a parameter"));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter).hint_text("Find a parameter"),
+                );
+                super::probe::identify(&field, "automation.parameter.search");
                 let filter = self.filter.to_lowercase();
+                let entry_id = |target: ParamTarget| {
+                    let slot = target
+                        .insert
+                        .map_or_else(|| "instrument".to_owned(), |id| format!("insert.{}", id.0));
+                    format!("clip.{}.automation.target.{slot}.{}", clip.id.0, target.id)
+                };
                 for a in &clip.automation {
                     let name = label(a.target, parameter(banks, a.target));
                     if name.to_lowercase().contains(&filter) {
-                        ui.selectable_value(&mut choice, a.target, format!("{name} (lane)"));
+                        let entry =
+                            ui.selectable_value(&mut choice, a.target, format!("{name} (lane)"));
+                        super::probe::identify(&entry, &entry_id(a.target));
                     }
                 }
                 for (slot, bank) in banks {
@@ -208,12 +242,34 @@ impl Lane {
                         };
                         let name = label(target, Some(p));
                         if saved(target).is_none() && name.to_lowercase().contains(&filter) {
-                            ui.selectable_value(&mut choice, target, name);
+                            let entry = ui.selectable_value(&mut choice, target, name);
+                            super::probe::identify(&entry, &entry_id(target));
                         }
                     }
                 }
             });
+        super::probe::identify(
+            &selector.response,
+            &format!("clip.{}.automation.target", clip.id.0),
+        );
         Some(choice)
+    }
+
+    pub(super) fn target(&self) -> Option<ParamTarget> {
+        self.active.map(|(_, target)| target)
+    }
+
+    pub(super) fn draft(&self) -> AutoPoint {
+        AutoPoint {
+            tick: self.tick,
+            value: self.value,
+        }
+    }
+
+    pub(super) fn place(&mut self, point: AutoPoint, existing: bool) {
+        self.tick = point.tick;
+        self.value = point.value;
+        self.selected = existing.then_some(point.tick);
     }
 
     fn graph(
