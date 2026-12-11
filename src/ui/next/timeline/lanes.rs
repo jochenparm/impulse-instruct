@@ -55,7 +55,7 @@ impl Timeline {
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
         {
-            self.cursor = (axis.at(pos.x) as u32) / bar * bar;
+            self.cursor = axis.containing_bar(pos.x, bar);
             self.selected = None;
             *selection = Selection::Track(track.id);
             open_detail = true;
@@ -151,7 +151,7 @@ impl Timeline {
                 {
                     painter.rect_stroke(
                         r,
-                        RADIUS_SMALL,
+                        RADIUS_MEDIUM,
                         Stroke::new(STROKE_WIDTH, TEXT),
                         StrokeKind::Inside,
                     );
@@ -159,7 +159,7 @@ impl Timeline {
                 if frame.upcoming.is_some() && future.is_none_or(|t| !t.timeline.contains(&p)) {
                     painter.rect_stroke(
                         r,
-                        RADIUS_SMALL,
+                        RADIUS_MEDIUM,
                         Stroke::new(STROKE_WIDTH, frame.preview_color(track)),
                         StrokeKind::Inside,
                     );
@@ -186,6 +186,52 @@ impl Timeline {
         }
         open_detail
     }
+}
+
+pub(super) fn track_header(ui: &Ui, rect: Rect, track: &Track, selected: bool, button: &Response) {
+    let card = rect.shrink2(vec2(SPACE_XS, HAIRLINE));
+    let paint = ui.painter_at(card);
+    let fill = if selected || button.hovered() {
+        CONTROL
+    } else {
+        RAISED
+    };
+    paint.rect_filled(card, RADIUS_SMALL, fill);
+    if button.has_focus() {
+        paint.rect_stroke(
+            card,
+            RADIUS_SMALL,
+            Stroke::new(STROKE_WIDTH, TEXT),
+            StrokeKind::Inside,
+        );
+    }
+    let top = card.top() + SPACE_SM;
+    let swatch = Rect::from_min_size(
+        pos2(card.left() + SPACE_SM, top + HAIRLINE),
+        egui::Vec2::splat(SPACE_MD),
+    );
+    paint.rect_filled(swatch, RADIUS_MARKER, TRACKS[usize::from(track.color)].1);
+    let name = Rect::from_min_max(
+        pos2(swatch.right() + SPACE_XS, top),
+        pos2(card.right() - SPACE_XS, card.center().y),
+    );
+    label(&paint, name, &track.name, TEXT);
+    let clips = track.clips.len();
+    let caption = track
+        .owner
+        .clone()
+        .unwrap_or_else(|| format!("{clips} clip{}", if clips == 1 { "" } else { "s" }));
+    let detail = Rect::from_min_max(
+        name.left_bottom(),
+        pos2(name.right(), card.bottom() - SPACE_XS),
+    );
+    paint.text(
+        detail.left_center() + egui::Vec2::X * SPACE_XS,
+        Align2::LEFT_CENTER,
+        caption,
+        FontId::proportional(CAPTION),
+        TEXT_MUTED,
+    );
 }
 
 fn resize_grip(visible: Rect, end: f32) -> Option<Rect> {
@@ -230,7 +276,7 @@ pub(super) fn preview(
             );
             painter.rect_stroke(
                 r,
-                RADIUS_SMALL,
+                RADIUS_MEDIUM,
                 Stroke::new(STROKE_WIDTH, color),
                 StrokeKind::Inside,
             );
@@ -246,10 +292,15 @@ fn clip_block(
     clip: &Clip,
     color: egui::Color32,
 ) {
+    painter.add(CONTROL_SHADOW.as_shape(r, RADIUS_MEDIUM));
     let paint = painter.with_clip_rect(painter.clip_rect().intersect(r));
-    paint.rect_filled(r, RADIUS_SMALL, RAISED.lerp_to_gamma(color, 0.32));
-    let stripe = Rect::from_min_max(r.min, pos2(r.left() + SPACE_XS, r.bottom()));
-    paint.rect_filled(stripe, RADIUS_MARKER, color);
+    paint.rect_filled(r, RADIUS_MEDIUM, RAISED.lerp_to_gamma(color, 0.24));
+    paint.rect_stroke(
+        r,
+        RADIUS_MEDIUM,
+        Stroke::new(HAIRLINE, RAISED.lerp_to_gamma(color, 0.54)),
+        StrokeKind::Inside,
+    );
     let mut name_rect = r.shrink2(egui::Vec2::X * SPACE_XS);
     name_rect.max.y = name_rect.center().y;
     label(&paint, name_rect, &clip.name, TEXT);

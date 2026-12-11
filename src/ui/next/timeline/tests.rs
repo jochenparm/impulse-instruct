@@ -141,3 +141,114 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         assert_eq!(landed.history_cursor, before.history_cursor + 1);
     }
 }
+
+#[test]
+fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
+    use crate::{command::Session, conductor};
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let project = Project::default();
+    let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 34.0));
+    let bar = project.tempo.bar_ticks();
+    let axis = Axis::new(0.0, 1.0, bar, r);
+    let at = pos2(axis.x(0.75 * f64::from(bar)), r.center().y);
+    let mut timeline = Timeline {
+        cursor: bar * 2,
+        ..Timeline::default()
+    };
+    let ctx = egui::Context::default();
+    let mouse = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    for events in [
+        vec![],
+        vec![egui::Event::PointerMoved(at), mouse(true)],
+        vec![mouse(false)],
+    ] {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| timeline.ruler(ui, axis, r, &project, &handle),
+        )
+        .textures_delta
+        .clear();
+    }
+    assert_eq!(timeline.cursor, 0);
+}
+
+#[test]
+fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let (handle, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let submit = |at, cmds| {
+        handle.submit(Transaction {
+            author: Author::Api,
+            at,
+            label: "Edit".into(),
+            cmds: serde_json::from_value(cmds).unwrap(),
+        })
+    };
+    let timeout = Duration::from_secs(2);
+    submit(
+        At::Now,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Pulse","launch":true},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960}
+        ]),
+    )
+    .recv_timeout(timeout)
+    .unwrap()
+    .unwrap();
+    let initial = handle.view();
+    let bass = TrackId(0);
+    let placed = initial.session.project.tracks[0].timeline[0];
+    let selection = Selection::Clip(bass, placed.clip);
+    let mut timeline = Timeline {
+        selected: Some((bass, placed)),
+        ..Timeline::default()
+    };
+
+    // The conductor prepares the next bar before the playhead actually crosses it.
+    handle.shared().clock.set(true, 3648.0);
+    let done = submit(
+        At::NextBar,
+        json!([
+            {"cmd":"remove_placement","track":0,"start":0},
+            {"cmd":"remove_clip","clip":1},
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":2,"name":"Arpeggio"}
+        ]),
+    )
+    .recv_timeout(timeout)
+    .unwrap()
+    .unwrap();
+    let landing = done.landing_bar.unwrap();
+    let view = handle.view();
+    assert_eq!(landing, 3840);
+    assert_eq!(view.session.project.tracks.len(), 2);
+
+    for (tick, landed) in [(3839.9, false), (3840.0, true)] {
+        let project = timeline.displayed_project(&view, tick, selection);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            timeline.placements(ui, &handle, project, selection)
+        });
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let visible = |id| tree.nodes.iter().any(|(_, n)| n.author_id() == Some(id));
+        assert_eq!(visible("timeline.clips.2"), landed);
+        assert_eq!(visible("timeline.placement.place"), !landed);
+        assert_eq!(visible("timeline.placement.edit"), !landed);
+        assert_eq!(visible("timeline.placement.remove"), !landed);
+        assert_eq!(timeline.selected.is_some(), !landed);
+    }
+}

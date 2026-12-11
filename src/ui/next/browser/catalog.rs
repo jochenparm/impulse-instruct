@@ -179,6 +179,7 @@ pub(super) fn read(engine: &EngineApi, previous: Option<&Arc<Catalog>>) -> Arc<C
         ("import", "Import project…", "kmproj"),
         ("export", "Export project copy…", "kmproj"),
         ("midi", "MIDI files", "mid"),
+        ("audio", "Audio export", "wav"),
     ] {
         items.push(Item::new(
             Group::Files,

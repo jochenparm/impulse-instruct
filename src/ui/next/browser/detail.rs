@@ -30,7 +30,7 @@ pub(super) struct Details<'a> {
 }
 
 impl Details<'_> {
-    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser, open_midi: impl FnOnce()) {
+    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser) {
         let catalog = browser.catalog.clone();
         let item = catalog.items.iter().find(|row| {
             browser
@@ -40,38 +40,72 @@ impl Details<'_> {
         });
         let project = &self.view.session.project;
         if let Some(item) = item {
-            ui.label(RichText::new(&item.name).strong());
+            ui.horizontal_wrapped(|ui| {
+                let name = ui.label(RichText::new(&item.name).strong());
+                probe::identify(&name, "browser.inspector.name");
+                if !item.format.is_empty() {
+                    let badge = egui::Frame::new()
+                        .stroke(Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG))
+                        .corner_radius(tokens::RADIUS_SMALL)
+                        .inner_margin(egui::Margin::symmetric(
+                            tokens::SPACE_XS as i8,
+                            tokens::HAIRLINE as i8,
+                        ))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&item.format)
+                                    .monospace()
+                                    .small()
+                                    .color(tokens::TEXT_MUTED),
+                            )
+                        });
+                    probe::identify(&badge.inner, "browser.inspector.format");
+                }
+            });
             if !item.description.is_empty() {
-                ui.weak(&item.description);
+                probe::identify(&ui.weak(&item.description), "browser.inspector.description");
+            }
+            if matches!(item.group, Group::Sounds | Group::Presets) {
+                self.waveform(ui, browser);
             }
             if !item.tags.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    for tag in &item.tags {
-                        egui::Frame::new()
-                            .fill(tokens::CONTROL)
-                            .corner_radius(tokens::RADIUS_PILL)
-                            .inner_margin(egui::Margin::symmetric(
-                                tokens::SPACE_SM as i8,
-                                tokens::HAIRLINE as i8,
-                            ))
-                            .show(ui, |ui| {
-                                ui.small(tag);
-                            });
+                    for (i, tag) in item.tags.iter().enumerate() {
+                        let padding = vec2(tokens::SPACE_SM, tokens::SPACE_XS) * 2.0;
+                        let text = egui::WidgetText::from(RichText::new(tag).small()).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            (ui.max_rect().width() - padding.x).max(0.0),
+                            egui::TextStyle::Small,
+                        );
+                        let (rect, response) =
+                            ui.allocate_exact_size(text.size() + padding, Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, tokens::RADIUS_PILL, tokens::CONTROL);
+                        ui.painter()
+                            .galley(rect.center() - text.size() * 0.5, text, tokens::TEXT);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Label, response.enabled(), tag)
+                        });
+                        probe::identify(&response, &format!("browser.inspector.tag.{i}"));
                     }
                 });
             }
             match item.group {
                 Group::Files if item.key == "midi" => {
-                    if kit::button(ui, "browser.file.open", "Open in Timeline").clicked() {
-                        open_midi();
-                    }
+                    ui.spacing_mut().text_edit_width = ui.available_width();
+                    browser.files.show(ui, self.handle, self.view);
+                    return;
+                }
+                Group::Files if item.key == "audio" => {
+                    ui.spacing_mut().text_edit_width = ui.available_width();
+                    browser.export.show(ui, &self.view.session, self.engine);
                     return;
                 }
                 Group::Projects | Group::Files => {
                     self.file(ui, item);
                     return;
                 }
-                Group::Sounds | Group::Presets => self.audition(ui, browser, item),
                 Group::Styles => {
                     if let Some(style) = StyleCatalog::get().find_by_id(&item.key) {
                         ui.label(&style.brief);
@@ -83,6 +117,9 @@ impl Details<'_> {
         let track = target(ui, project, self.selection);
         let busy = browser.operation.is_some() || browser.loading.is_some();
         let Some(track) = track else {
+            if let Some(item) = item.filter(|i| matches!(i.group, Group::Sounds | Group::Presets)) {
+                self.audition(ui, browser, item);
+            }
             if kit::button(ui, "browser.track.add", "Add track").clicked() {
                 self.command(
                     browser,
@@ -99,13 +136,17 @@ impl Details<'_> {
             match item.group {
                 Group::Sounds | Group::Presets => {
                     let label = format!("Load on {}", track.name);
-                    if ui
-                        .add_enabled_ui(!busy && self.engine.supervisor.is_some(), |ui| {
-                            kit::button(ui, "browser.load", &label)
+                    let load = ui
+                        .horizontal_wrapped(|ui| {
+                            self.audition(ui, browser, item);
+                            ui.add_enabled_ui(!busy && self.engine.supervisor.is_some(), |ui| {
+                                kit::button(ui, "browser.load", &label)
+                            })
+                            .inner
+                            .clicked()
                         })
-                        .inner
-                        .clicked()
-                    {
+                        .inner;
+                    if load {
                         select_loaded_track(self.selection, track.id);
                         browser.message = format!("Loading {}…", item.name);
                         browser.loading = Some(library::load(
@@ -176,9 +217,7 @@ impl Details<'_> {
             }
         }
         if let Some(instrument) = &track.instrument {
-            if kit::pill(ui, "browser.save.form", "Keep sound…", browser.save).clicked() {
-                browser.save = !browser.save;
-            }
+            let toggle = kit::pill(ui, "browser.save.form", "Keep sound…", browser.save).clicked();
             if browser.save {
                 for (id, name, value) in [
                     ("browser.save.name", "Sound name", &mut browser.name),
@@ -224,6 +263,10 @@ impl Details<'_> {
                     self.save(browser, track.id, sound);
                 }
             }
+            if toggle {
+                browser.save = !browser.save;
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -265,7 +308,7 @@ impl Details<'_> {
         }));
     }
 
-    fn audition(&self, ui: &mut Ui, browser: &mut Browser, item: &Item) {
+    fn waveform(&self, ui: &mut Ui, browser: &Browser) {
         if !browser.waveform.is_empty() {
             let (rect, response) = ui.allocate_exact_size(
                 vec2(ui.available_width(), tokens::ROW_HEIGHT),
@@ -297,6 +340,9 @@ impl Details<'_> {
                 );
             }
         }
+    }
+
+    fn audition(&self, ui: &mut Ui, browser: &mut Browser, item: &Item) {
         let preparing = matches!(browser.rendering, Render::Preparing(_));
         let stopping = matches!(browser.rendering, Render::Discarding(_));
         let playing = preparing || browser.preview_playing();
@@ -304,36 +350,32 @@ impl Details<'_> {
         let enabled = !stopping && (playing || (rate.is_some() && self.engine.previews.is_some()));
         let label = if playing { "Stop preview" } else { "Preview" };
         let icon = if playing { Icon::Stop } else { Icon::Play };
-        ui.horizontal(|ui| {
-            let button = ui
-                .add_enabled_ui(enabled, |ui| {
-                    kit::icon_button(ui, "browser.preview", label, icon, playing)
-                })
-                .inner;
-            if button.clicked() {
-                if playing {
-                    browser.stop(self.engine);
-                } else if let Some(rate) = rate {
-                    browser.message.clear();
-                    browser.rendering.start(|| {
-                        library::preview(
-                            &self.engine.registry,
-                            &self.engine.helper,
-                            &self.engine.data_dir,
-                            &item.key,
-                            rate,
-                        )
-                    });
-                }
+        let button = ui
+            .add_enabled_ui(enabled, |ui| {
+                super::preview_button(ui, label, icon, playing)
+            })
+            .inner;
+        if button.clicked() {
+            if playing {
+                browser.stop(self.engine);
+            } else if let Some(rate) = rate {
+                browser.message.clear();
+                browser.rendering.start(|| {
+                    library::preview(
+                        &self.engine.registry,
+                        &self.engine.helper,
+                        &self.engine.data_dir,
+                        &item.key,
+                        rate,
+                    )
+                });
             }
-            ui.label(if stopping {
-                "Waiting for previous preview…"
-            } else if preparing {
-                "Preparing preview…"
-            } else {
-                label
-            });
-        });
+        }
+        if stopping {
+            ui.weak("Waiting for previous preview…");
+        } else if preparing {
+            ui.weak("Preparing preview…");
+        }
     }
 
     fn file(&mut self, ui: &mut Ui, item: &Item) {

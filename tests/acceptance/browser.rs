@@ -20,8 +20,18 @@ fn ci_next_browser_sound_library() {
         ui: "next",
         ..Opts::default()
     });
+    const DELAY: &str = "clap:kapellmeister.test.delay";
+    let label = |id: &str, name: &str| {
+        app.until(&format!("{id} shows {name}"), 8.0, |a| {
+            (a.tree().by_id(id)?.name()? == name).then_some(())
+        })
+    };
+    let sine = format!("browser.instruments.{SINE}");
     search(&app, "test sine");
-    app.click(&app.by_id(&format!("browser.instruments.{SINE}")));
+    label(&format!("{sine}.usage"), "Not in use");
+    label(&format!("{sine}.format"), "CLAP");
+    app.click(&app.by_id(&sine));
+    label("browser.inspector.name", "KM Test Sine");
     app.click(&app.by_id("browser.track.add"));
     app.click(&app.by_id("browser.load"));
     app.until("KM Test Sine running on the destination track", 30.0, |a| {
@@ -33,6 +43,21 @@ fn ci_next_browser_sound_library() {
             .then_some(())
     });
 
+    crate::producer::submit(
+        &app,
+        serde_json::json!([
+            {"cmd":"rename_track","track":0,"name":"Bass"},
+            {"cmd":"set_track_color","track":0,"color":7},
+            {"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":DELAY},
+            {"cmd":"add_insert","strip":{"kind":"master"},"plugin":DELAY}
+        ]),
+    );
+    label(&format!("{sine}.usage"), "on Bass");
+    search(&app, "test delay");
+    let delay = format!("browser.effects.{DELAY}");
+    label(&format!("{delay}.usage"), "on Bass, Master");
+    label(&format!("{delay}.format"), "CLAP");
+
     search(&app, "quiet");
     let preset = app.until("Quiet in the browser's indexed presets", 30.0, |a| {
         a.tree().nodes.into_iter().find(|n| {
@@ -43,6 +68,7 @@ fn ci_next_browser_sound_library() {
         })
     });
     app.click(&preset);
+    label("browser.inspector.name", "Quiet");
     let recorder = app.start_recording();
     app.click(&app.by_id("browser.preview"));
     app.by_id("browser.waveform");
@@ -60,20 +86,21 @@ fn ci_next_browser_sound_library() {
     });
     app.click(&app.by_id("browser.save.form"));
     app.click(&app.by_id("browser.save.name"));
-    app.type_text("Private sine");
+    app.type_text("Round sub");
     app.click(&app.by_id("browser.save.tags"));
-    app.type_text("soft");
+    app.type_text("dark, warm, round, low end");
     app.click(&app.by_id("browser.save"));
-    search(&app, "private soft");
+    search(&app, "round warm");
     let kept = app.until("the new sound with its user tag", 10.0, |a| {
         a.tree().nodes.into_iter().find(|n| {
-            n.name() == Some("Private sine")
+            n.name() == Some("Round sub")
                 && n.id
                     .as_deref()
                     .is_some_and(|id| id.starts_with("browser.sounds."))
         })
     });
     app.click(&kept);
+    label("browser.inspector.name", "Round sub");
     let (param, _, _) = step02::live_and_assumed(&app, "gain").expect("live gain");
     let (status, reply) = app.post(
         "/api/cmd",
@@ -91,11 +118,25 @@ fn ci_next_browser_sound_library() {
         let (_, v, _) = step02::live_and_assumed(a, "gain")?;
         step02::same(v, 0.25).then_some(())
     });
-    app.click(&app.by_id("browser.save.form"));
+    if app.tree().by_id("browser.save.name").is_some() {
+        app.click(&app.by_id("browser.save.form"));
+    }
+    app.until("the keep fields close", 5.0, |a| {
+        a.tree().by_id("browser.save.name").is_none().then_some(())
+    });
     app.click(&app.by_id("browser.preview"));
     app.by_id("browser.waveform");
     search(&app, "");
+    app.click(&app.by_id("browser.group.effects"));
+    label("browser.inspector.name", "Round sub");
+    label("browser.inspector.format", "CLAP");
+    label("browser.inspector.tag.0", "dark");
+    label("browser.preview", "Preview");
+    label("browser.load", "Load on Bass");
     app.shot("browser-sound");
+    assert!(app.tree().by_id("browser.audio").is_none());
+    app.click(&app.by_id("browser.menu"));
+    app.by_id("browser.rescan");
     app.click(&app.by_id("browser.audio"));
     app.until(
         "Audio setup opens the active output in Studio",
@@ -121,30 +162,23 @@ fn ci_next_browser_midi_files() {
         .collect();
     crate::window::command(&app, serde_json::json!({"cmds":tracks}));
     search(&app, "MIDI files");
-    app.click(&app.by_id("browser.files.midi"));
-    let open = || app.click(&app.by_id("browser.file.open"));
+    let open = || app.click(&app.by_id("browser.files.midi"));
     let path = |expected: Option<&str>| {
         app.until(
-            &format!("one visible Timeline MIDI file panel, expected path {expected:?}"),
+            &format!("one visible Browser MIDI file panel, expected path {expected:?}"),
             10.0,
             |app| {
                 let tree = app.tree();
-                let tab = tree.by_id("view.timeline")?;
-                if tab.toggled != Some(true) {
-                    return None;
-                }
-                let top = tab.bounds?[3];
-                let bottom = tree.by_id("panel.detail.resize")?.bounds?[1];
-                // by_id rejects duplicate controls. Check the visible viewport too:
-                // this arrangement puts the panel below twelve track lanes.
+                let right = tree.by_id("panel.browser.resize")?.bounds?[2];
+                // Each file control remains in the Browser, regardless of the center view.
                 for id in [
                     "midi-file",
                     "midi-file.path",
                     "midi-file.import",
                     "midi-file.export",
                 ] {
-                    let [_, y, _, end] = tree.by_id(id)?.bounds?;
-                    if y < top || end > bottom {
+                    let [left, _, end, _] = tree.by_id(id)?.bounds?;
+                    if left < 0.0 || end > right {
                         return None;
                     }
                 }
@@ -172,7 +206,7 @@ fn ci_next_browser_midi_files() {
     app.key("End");
     app.type_text("d");
     path(Some("phrase.mid"));
-    app.click(&app.by_id("view.scenes"));
+    app.click(&app.by_id("view.timeline"));
     open();
     path(Some("phrase.mid"));
     app.shot("browser-midi-files");
