@@ -222,10 +222,19 @@ impl App {
             ("GTK_USE_PORTAL", "0".into()),
             ("JACK_NO_START_SERVER", "1".into()),
         ];
-        let mut args = vec!["--ui-test", "--audio-device", "pulse", "--port"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>();
+        // 256 frames: at 128 every underrun of ALSA's pulse plugin stalls the
+        // callback for about two seconds.
+        let mut args = vec![
+            "--ui-test",
+            "--audio-device",
+            "pulse",
+            "--frames",
+            "256",
+            "--port",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("a free port")
@@ -329,8 +338,15 @@ impl App {
             "the audio device did not open; see {}",
             self.dir.join("app.log").display()
         );
-        self.until("the audio callback", START_SECS, |a| {
-            (a.get("/api/meters").1["engine"]["blocks"].as_u64() > Some(0)).then_some(())
+        // The sound server asks for a few blocks when the stream opens and
+        // then for none for up to two seconds; the clock stands still in
+        // between.  Only a run of blocks says the callback is steady.
+        let blocks = |a: &Self| a.get("/api/meters").1["engine"]["blocks"].as_u64();
+        let first = self.until("the audio callback", START_SECS, |a| {
+            blocks(a).filter(|n| *n > 0)
+        });
+        self.until("a steady audio callback", START_SECS, |a| {
+            (blocks(a)? >= first + 50).then_some(())
         });
         let links: Vec<String> = ["clap", "vst3", "lv2"]
             .iter()

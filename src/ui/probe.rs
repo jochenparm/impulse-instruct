@@ -118,7 +118,7 @@ pub fn mark(
     rect: egui::Rect,
 ) {
     let rect = rect.intersect(ui.clip_rect());
-    if !rect.is_positive() {
+    if !ui.is_visible() || !rect.is_positive() {
         return;
     }
     ui.ctx()
