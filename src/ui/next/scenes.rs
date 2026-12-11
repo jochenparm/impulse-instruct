@@ -3,6 +3,7 @@
 mod cells;
 mod song;
 mod strips;
+mod track_menu;
 
 use super::{
     Selection, Workspace, kit,
@@ -413,38 +414,7 @@ pub(super) fn show(
         );
         let chip = chip.interact(egui::Sense::click_and_drag());
         chip.dnd_set_drag_payload(DragPayload::Track(track.id));
-        chip.context_menu(|ui| {
-            if named(
-                ui.button("Add clip"),
-                &format!("track.{}.clip.add", track.id.0),
-            )
-            .clicked()
-            {
-                frame.create_clip(track, None);
-                ui.close();
-            }
-            cells::lock(
-                ui,
-                &frame,
-                crate::model::LockTarget::Track(track.id),
-                &format!("track.{}.lock", track.id.0),
-            );
-            for clip in &track.clips {
-                if named(ui.button(&clip.name), &format!("clip.{}.select", clip.id.0)).clicked() {
-                    select = Some(Selection::Clip(track.id, clip.id));
-                    ui.close();
-                }
-            }
-            if named(
-                ui.button("Remove track"),
-                &format!("track.{}.remove", track.id.0),
-            )
-            .clicked()
-            {
-                handle.user("Remove track", Command::RemoveTrack { track: track.id });
-                ui.close();
-            }
-        });
+        chip.context_menu(|ui| track_menu::show(ui, &frame, track, &mut select));
         super::receive_track_plugin(&chip, project, track.id, &workspace.engine, handle);
         if chip.clicked() {
             select = Some(Selection::Track(track.id));

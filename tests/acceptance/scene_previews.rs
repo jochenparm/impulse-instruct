@@ -101,3 +101,91 @@ fn ci_next_scene_proposal() {
         json!({"kind":"agent","name":"Producer"})
     );
 }
+
+#[test]
+#[ignore = "drives the track menu in a private window: scripts/acceptance.sh"]
+fn ci_next_track_colour_and_unassigned_clips() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let made = submit(
+        &app,
+        json!([
+            {"cmd":"set_tempo","bpm":60},
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Intro","launch":false},
+            {"cmd":"add_clip","track":0,"name":"Outro","launch":false}
+        ]),
+    );
+    assert_eq!(
+        made,
+        [json!({"track":0}), json!({"clip":1}), json!({"clip":2})]
+    );
+    let menu = || app.right_click(&app.by_id("track.0.select"));
+    let click = |id: &str| app.click(&app.by_id(id));
+    menu();
+    click("track.0.color");
+    let jade = app.by_id("track.0.color.6");
+    assert_eq!(jade.name(), Some("Jade"));
+    app.click(&jade);
+    app.until("the track uses Jade", 5.0, |a| {
+        (view(a)["project"]["tracks"][0]["color"] == 6).then_some(())
+    });
+    menu();
+    click("clip.1.select");
+    app.by_id("clip.1.roll");
+    menu();
+    click("clip.1.lock");
+    app.until("the unassigned Intro is locked", 5.0, |a| {
+        (view(a)["project"]["locks"] == json!([{"kind":"clip","id":1}])).then_some(())
+    });
+    let (status, _) = app.post("/api/cmd", json!({"cmd":"remove_clip","clip":1}));
+    assert_eq!(status, 409);
+    menu();
+    assert_eq!(app.by_id("clip.1.lock").name(), Some("Unlock"));
+    click("clip.1.lock");
+    app.until("Intro is unlocked", 5.0, |a| {
+        view(a)["project"]["locks"]
+            .as_array()?
+            .is_empty()
+            .then_some(())
+    });
+    menu();
+    click("clip.1.launch");
+    let playing = |a: &App, id: u64| {
+        let p = view(a);
+        p["performance"]["playing"] == true && p["performance"]["active"]["0"]["clip"] == id
+    };
+    app.until("launching Intro starts playback", 5.0, |a| {
+        playing(a, 1).then_some(())
+    });
+    menu();
+    click("clip.2.launch");
+    app.until(
+        "Outro waits for the next bar while Intro is active",
+        5.0,
+        |a| {
+            (a.tree().by_id("scenes.upcoming")?.name()?.contains("bar 2") && playing(a, 1))
+                .then_some(())
+        },
+    );
+    app.until("Outro lands on the bar", 8.0, |a| {
+        playing(a, 2).then_some(())
+    });
+    click("transport.stop");
+    menu();
+    click("clip.1.remove");
+    app.until(
+        "deleting Intro retains the other unassigned clip",
+        5.0,
+        |a| {
+            let p = view(a);
+            let clips = p["project"]["tracks"][0]["clips"].as_array()?;
+            (p["project"]["scenes"].as_array()?.is_empty()
+                && clips.len() == 1
+                && clips[0]["id"] == 2)
+                .then_some(())
+        },
+    );
+}
