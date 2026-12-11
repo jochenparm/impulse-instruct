@@ -643,6 +643,7 @@ mod tests {
             browser: Default::default(),
             editors: Default::default(),
             devices: Default::default(),
+            band: Default::default(),
         };
         let mut window = WindowState::default();
         let ctx = egui::Context::default();

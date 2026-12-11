@@ -192,3 +192,46 @@ fn replacing_redo_after_undo_to_the_depth_limit_keeps_the_parent() {
     assert_eq!(h.current_index(), 1);
     assert!(!h.can_redo());
 }
+
+#[test]
+fn undoing_an_agent_card_cannot_take_back_a_later_edit() {
+    use crate::{
+        command::{At, Command, Session, Transaction},
+        conductor,
+    };
+    use std::time::Duration;
+    let (handle, _, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let edit = |author, label: &str, bpm| {
+        handle
+            .submit(Transaction {
+                author,
+                label: label.into(),
+                at: At::Now,
+                cmds: vec![Command::SetTempo { bpm }],
+            })
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap()
+            .rev
+    };
+    let revision = edit(Author::Agent("Producer".into()), "Slow down", 105.0);
+    edit(Author::User, "Speed up", 125.0);
+    assert_eq!(
+        handle
+            .undo_when_at(Some(revision))
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap(),
+        None
+    );
+    assert_eq!(handle.view().session.project.tempo.bpm, 125.0);
+    let current = handle.view().session.project.rev;
+    assert_eq!(
+        handle
+            .undo_when_at(Some(current))
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .as_deref(),
+        Some("Speed up")
+    );
+    assert_eq!(handle.view().session.project.tempo.bpm, 105.0);
+}

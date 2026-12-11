@@ -6,7 +6,7 @@ use std::{ops::RangeInclusive, sync::Arc};
 use egui::{CentralPanel, Panel, Ui};
 
 use super::{
-    Workspace, band, browser, detail, kit, scenes, stage,
+    Workspace, browser, detail, kit, scenes, stage,
     state::{BAND_WIDTH, BROWSER_WIDTH, DETAIL_HEIGHT, View, WindowState},
     studio, style, timeline,
 };
@@ -42,7 +42,9 @@ pub(super) fn show(
             .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
-                band::show(ui, workspace);
+                workspace
+                    .band
+                    .show(ui, &workspace.handle, &workspace.agent, frame_view);
             });
         state.band_width = response.response.rect.width();
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");

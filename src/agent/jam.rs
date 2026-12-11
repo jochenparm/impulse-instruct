@@ -21,10 +21,21 @@ use super::schedule::{JamState, Next};
 /// dollars: the jam stops while this much is still left of the budget.
 pub const SECTION_RESERVE_USD: f64 = 0.02;
 
+/// A change to the section presently sounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    Extend,
+    Hold(bool),
+}
+
 /// The current section and the one that will follow, if a scene is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sections {
     pub current: Option<SceneId>,
+    pub start_bar: u32,
+    pub held: bool,
+    /// A launch already sent to the conductor can no longer be postponed.
+    pub can_adjust: bool,
     pub next: Option<SceneId>,
     /// Absolute bar, counted from zero, where the next section starts.
     pub switch_bar: u32,
@@ -35,6 +46,7 @@ pub struct Sections {
 #[derive(Debug)]
 pub(super) struct Launch {
     pub scene: SceneId,
+    pub start_bar: u32,
     pub bar: u32,
     pub owed: Vec<String>,
     /// Filled when the conductor answers: the actual tick, or None on refusal.
@@ -61,6 +73,40 @@ pub struct Jam {
 }
 
 impl Jam {
+    pub(super) fn adjust(&mut self, start: u32, bar: u32, action: Adjustment) {
+        if self.launching.is_some() || self.state.section_start != start {
+            return;
+        }
+        let state = &mut self.state;
+        match action {
+            Adjustment::Extend if !state.held => {
+                state.section_bars = state.section_bars.saturating_add(4);
+            }
+            Adjustment::Hold(hold) if state.held != hold => {
+                state.held = hold;
+                if !hold {
+                    // Give a late release a real future boundary.
+                    state.section_bars = state
+                        .section_bars
+                        .max(bar.saturating_sub(start).saturating_add(1));
+                }
+            }
+            _ => return,
+        }
+        self.update_due();
+    }
+
+    pub(super) fn update_due(&self) {
+        self.due.store(
+            if self.state.held {
+                u32::MAX
+            } else {
+                self.state.switch_bar()
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
     pub(super) fn owed(&self) -> &[String] {
         match &self.state.next {
             Next::Planned { owed } => owed,
@@ -84,6 +130,9 @@ impl Jam {
                     };
                     return Sections {
                         current: self.current_scene,
+                        start_bar: launch.start_bar,
+                        held: false,
+                        can_adjust: false,
                         next: Some(launch.scene),
                         switch_bar,
                         owed: launch
@@ -99,6 +148,9 @@ impl Jam {
         }
         Sections {
             current: self.current_scene,
+            start_bar: self.state.section_start,
+            held: self.state.held,
+            can_adjust: self.launching.is_none(),
             next: self.next_scene,
             switch_bar: self.state.switch_bar(),
             owed: self.owed().to_vec(),

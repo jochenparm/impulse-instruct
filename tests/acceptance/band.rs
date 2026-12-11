@@ -1,0 +1,155 @@
+//! Exercise the next shell's band rail with the scripted, unbilled Producer and player.
+use serde_json::json;
+
+use crate::{
+    app::{App, Opts},
+    producer::{submit, view},
+};
+
+#[test]
+#[ignore = "opens a real window on the virtual display"]
+fn ci_next_band_rail() {
+    // IDs after the setup transaction: Drums 0, pulse 1, Verse 2 and Chorus 3.
+    let script = json!({
+        "producer": [
+            {"calls":[["set_tempo",{"bpm":97}]]}, {"text":"I chose ninety-seven."},
+            {"calls":[["plan_section",{"scene":3,"briefs":[{"player":"Drummer","task":"Write a backbeat."}]}]]},
+            {"text":"The chorus is next."}
+        ],
+        "player": [
+            {"calls":[["write_part",{"track":0,"name":"Backbeat","bars":1,
+                "notes":[{"start":0,"len":480,"pitch":38}]}]]}, {"text":"Backbeat ready."}
+        ]
+    });
+    let app = App::start(Opts {
+        ui: "next",
+        script: Some(script),
+        ..Opts::default()
+    });
+    let click = |id: &str| app.click(&app.by_id(id));
+    let text_is = |id: &str, text: &str| {
+        app.until(&format!("{id} shows {text}"), 10.0, |a| {
+            (a.tree().by_id(id)?.name()? == text).then_some(())
+        })
+    };
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Drums","role":"drums"},
+            {"cmd":"add_clip","track":0,"name":"Pulse","bars":1,"launch":true},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","scene":2,"track":0,"clip":1},
+            {"cmd":"add_scene","name":"Chorus"}
+        ]),
+    );
+
+    click("band.hire");
+    click("band.hire.name");
+    app.type_text("Drummer");
+    click("band.hire.track.0");
+    click("band.hire.style");
+    app.type_text("dry backbeat");
+    click("band.hire.submit");
+    app.until("the track and playing style belong to Drummer", 5.0, |a| {
+        let project = &view(a)["project"];
+        (project["tracks"][0]["owner"] == "Drummer"
+            && project["styles"]["Drummer"] == "dry backbeat")
+            .then_some(())
+    });
+    text_is("band.agent.Drummer.track.0", "Drums");
+    text_is("band.agent.Drummer.activity", "Idle");
+
+    click("band.producer.settings");
+    click("band.producer.brief.edit");
+    click("band.producer.brief");
+    app.type_text("Keep the chorus spare.");
+    click("band.producer.brief.save");
+    app.until("brief saved in the project", 5.0, |a| {
+        (view(a)["project"]["brief"] == "Keep the chorus spare.").then_some(())
+    });
+    click("band.producer.voice");
+    click("band.producer.voice.cedar");
+    click("band.producer.speaks");
+    app.until("speech enabled", 5.0, |a| {
+        (a.tree().by_id("band.producer.speaks")?.toggled == Some(true)).then_some(())
+    });
+    click("band.producer.speaks");
+    app.until("speech disabled", 5.0, |a| {
+        (a.tree().by_id("band.producer.speaks")?.toggled == Some(false)).then_some(())
+    });
+    click("band.producer.settings");
+
+    let original = view(&app)["project"]["tempo"]["bpm"].clone();
+    click("ask.input");
+    app.type_text("Choose a tempo for this arrangement");
+    app.key("Return");
+    app.until("Producer's tempo edit", 10.0, |a| {
+        (view(a)["project"]["tempo"]["bpm"] == 97.0).then_some(())
+    });
+    text_is("band.agent.Producer.line", "I chose ninety-seven.");
+    app.by_id("band.agent.Producer.change");
+    click("band.agent.Producer.undo");
+    app.until("the Producer card undid that tempo edit", 5.0, |a| {
+        (view(a)["project"]["tempo"]["bpm"] == original).then_some(())
+    });
+
+    // A positive heat below the touch threshold lets the scripted player compose
+    // its next part without scheduling an unrelated turn to alter this section.
+    app.drag(&app.by_id("band.heat"), -40.0, 0.0);
+    app.until("heat set between 1 and 30 percent", 5.0, |a| {
+        let tree = a.tree();
+        let percent = tree
+            .by_id("band.heat.value")?
+            .name()?
+            .strip_suffix(" %")?
+            .parse::<u32>()
+            .ok()?;
+        (1..=30).contains(&percent).then_some(())
+    });
+    text_is("band.jam.state", "Stopped");
+    click("band.jam");
+    text_is("band.jam.state", "Running");
+    // The cards change height while the stand-in writes and publishes its part.
+    // Wait for that real edit before aiming at the section controls below them.
+    text_is("band.agent.Drummer.line", "Backbeat ready.");
+    text_is("band.jam.current", "Verse");
+    text_is("band.jam.next", "Chorus");
+    text_is("band.jam.owed", "All parts ready");
+    let landing = app.by_id("band.jam.landing");
+    let first = landing
+        .name()
+        .unwrap()
+        .strip_prefix("At bar ")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    click("band.jam.extend");
+    text_is("band.jam.landing", &format!("At bar {}", first + 4));
+    click("band.jam.hold");
+    app.until("section held and extension disabled", 5.0, |a| {
+        let tree = a.tree();
+        (tree.by_id("band.jam.hold")?.toggled == Some(true)
+            && tree.by_id("band.jam.extend")?.disabled
+            && tree.by_id("band.jam.landing")?.name()? == "Held")
+            .then_some(())
+    });
+    app.shot("band-held");
+    click("band.jam.hold");
+    app.until("section released", 5.0, |a| {
+        (a.tree().by_id("band.jam.hold")?.toggled == Some(false)).then_some(())
+    });
+    click("band.jam");
+    text_is("band.jam.state", "Stopped");
+    click("band.agent.Drummer.dismiss");
+    app.until(
+        "player returned the track and its style was removed",
+        5.0,
+        |a| {
+            let state = view(a);
+            (state["project"]["tracks"][0]["owner"].is_null()
+                && state["project"]["styles"]["Drummer"].is_null()
+                && a.tree().by_id("band.agent.Drummer.name").is_none())
+            .then_some(())
+        },
+    );
+}

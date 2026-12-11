@@ -10,6 +10,7 @@ fn a_partial_launch_stays_next_until_its_confirmed_bar() {
         current_scene: Some(a),
         launching: Some(Launch {
             scene: b,
+            start_bar: 0,
             bar: 8,
             owed: vec!["Bassist".into()],
             landing: landing.clone(),
@@ -43,6 +44,7 @@ fn a_refused_launch_keeps_the_current_section_and_reveals_the_new_plan() {
         next_scene: Some(SceneId(3)),
         launching: Some(Launch {
             scene: SceneId(2),
+            start_bar: 0,
             bar: 8,
             owed: Vec::new(),
             landing: Arc::new(OnceLock::from(None)),
@@ -77,4 +79,44 @@ fn finishing_a_newer_turn_reveals_any_older_one_still_running() {
     assert_eq!(status.activity(PRODUCER), Activity::Planning);
     drop(plan);
     assert_eq!(status.activity(PRODUCER), Activity::Idle);
+}
+
+#[test]
+fn holding_a_section_keeps_its_parts_pending_until_release() {
+    use crate::agent::jam::Adjustment;
+    use crate::agent::schedule::{Directive, Guards, JamClock, schedule};
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let mut jam = Jam {
+        state: JamState {
+            section_start: 4,
+            section_bars: 8,
+            next: Next::Ready,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    jam.adjust(0, 5, Adjustment::Extend);
+    assert_eq!(jam.state.switch_bar(), 12);
+    jam.adjust(4, 5, Adjustment::Extend);
+    assert_eq!(jam.state.switch_bar(), 16);
+    jam.adjust(4, 5, Adjustment::Hold(true));
+    let clock = JamClock {
+        bar: 17,
+        bpm: 120.0,
+        beats_per_bar: 4,
+    };
+    let guards = Guards {
+        affordable: true,
+        failures: 0,
+        since_failure: Duration::MAX,
+    };
+    assert!(schedule(&clock, &jam.state, 0.1, &[], &guards).is_empty());
+    assert_eq!(jam.due.load(Ordering::Acquire), u32::MAX);
+    jam.adjust(4, 17, Adjustment::Hold(false));
+    assert_eq!(
+        schedule(&clock, &jam.state, 0.1, &[], &guards),
+        [Directive::Launch { at_bar: 18 }]
+    );
+    assert_eq!(jam.due.load(Ordering::Acquire), 18);
 }

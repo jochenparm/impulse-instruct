@@ -59,6 +59,8 @@ pub struct JamState {
     pub section_start: u32,
     /// Its length, extensions included.
     pub section_bars: u32,
+    /// Keep playing this section while the band prepares the next one.
+    pub held: bool,
     pub next: Next,
     /// Turns that are running: agent name and what it is doing.
     pub in_flight: Vec<(String, Work)>,
@@ -71,7 +73,7 @@ pub struct JamState {
 impl JamState {
     /// The bar line the playing section ends on.
     pub fn switch_bar(&self) -> u32 {
-        self.section_start + self.section_bars
+        self.section_start.saturating_add(self.section_bars)
     }
 
     fn busy(&self, agent: &str) -> bool {
@@ -180,7 +182,7 @@ pub fn schedule(
     let mut out = Vec::new();
 
     // Switching and extending cost nothing, so a back-off never delays them.
-    if last_bar {
+    if last_bar && !jam.held {
         match &jam.next {
             Next::Ready => out.push(Directive::Launch {
                 at_bar: (clock.bar + 1).max(switch),
