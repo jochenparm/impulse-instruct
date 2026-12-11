@@ -39,6 +39,7 @@ mod music_tests;
 mod piano_roll_tests;
 mod profile_tests;
 mod project_file_tests;
+mod project_folder_tests;
 mod project_fuzz_tests;
 mod projects_tests;
 mod recording_tests;
