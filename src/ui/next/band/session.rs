@@ -107,13 +107,10 @@ pub(super) fn show(
             ui.label("Heat");
             ui.spacing_mut().slider_width = (ui.available_width() - tokens::SPACE_XXXL)
                 .clamp(tokens::SPACE_XL, tokens::METER_LENGTH);
-            let response = ui
-                .add(
-                    egui::Slider::new(&mut percent, 0.0..=100.0)
-                        .step_by(1.0)
-                        .show_value(false),
-                )
-                .accessible_name("Heat");
+            let slider = egui::Slider::new(&mut percent, 0.0..=100.0)
+                .step_by(1.0)
+                .show_value(false);
+            let response = kit::slider(ui, slider, tokens::HEAT).accessible_name("Heat");
             probe::identify(&response, "band.heat");
             if response.changed() && handle.view().epoch() == view.epoch() {
                 agent.set_heat(percent / 100.0);

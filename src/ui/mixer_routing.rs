@@ -6,7 +6,7 @@
 //! slider is heard (or shown) at once and becomes one undoable command when
 //! it is let go; everything else is a command at once.
 
-use egui::{ComboBox, Frame, RichText, ScrollArea, Slider, TextEdit, Ui};
+use egui::{ComboBox, Frame, Response, RichText, ScrollArea, Slider, TextEdit, Ui};
 
 use crate::api::EngineApi;
 use crate::command::Command;
@@ -14,7 +14,11 @@ use crate::conductor::{Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
-use crate::ui::{next::tokens, probe::identified, widgets};
+use crate::ui::{
+    next::{kit, tokens},
+    probe::identified,
+    widgets,
+};
 
 /// A slider being dragged, committed once when it is let go.
 enum Drag {
@@ -49,6 +53,7 @@ struct Seen<'a> {
     status: &'a [StripInfo],
     supervisor: Option<&'a Supervisor>,
     handle: &'a Handle,
+    gain_slider: fn(&mut Ui, Slider<'_>) -> Response,
 }
 
 #[derive(Default)]
@@ -110,6 +115,11 @@ impl MixerRouting {
             status: &status,
             supervisor: engine.supervisor.as_ref(),
             handle,
+            gain_slider: if card.is_some() {
+                |ui, slider| kit::slider(ui, slider, tokens::TEXT)
+            } else {
+                |ui, slider| ui.add(slider)
+            },
         };
         let track = selected.and_then(|id| project.track(id)).map(AsRef::as_ref);
         if card.is_some()
@@ -149,9 +159,7 @@ impl MixerRouting {
                     &track.inserts,
                 )
             });
-            section(ui, card, "Sends", |ui| {
-                self.sends(ui, project, track, seen.handle)
-            });
+            section(ui, card, "Sends", |ui| self.sends(ui, project, track, seen));
         }
     }
 
@@ -182,7 +190,7 @@ impl MixerRouting {
             _ => project.master.gain,
         };
         let fader = Slider::new(&mut gain, 0.0..=2.0).text("Gain");
-        if identified(ui.add(fader), "mixer.master.gain").changed() {
+        if identified((seen.gain_slider)(ui, fader), "mixer.master.gain").changed() {
             self.drag = Some(Drag::MasterGain(gain));
         }
         self.chain(ui, seen, StripRef::Master, &project.master.inserts);
@@ -395,7 +403,7 @@ impl MixerRouting {
     }
 
     /// The selected track's send to every bus, after its fader.
-    fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Track, handle: &Handle) {
+    fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Track, seen: &Seen<'_>) {
         if project.buses.is_empty() {
             ui.label(RichText::new("No buses.").color(ui.visuals().weak_text_color()));
             return;
@@ -410,7 +418,8 @@ impl MixerRouting {
                         let label = if on { "Add send" } else { "Remove send" };
                         let level = on.then_some(1.0);
                         let (track, bus) = (track.id, bus.id);
-                        handle.user(label, Command::SetSend { track, bus, level });
+                        seen.handle
+                            .user(label, Command::SetSend { track, bus, level });
                     }
                     let Some(send) = send else {
                         return;
@@ -424,7 +433,9 @@ impl MixerRouting {
                         _ => send.level,
                     };
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
-                    if identified(ui.add(fader), &format!("{prefix}.level")).changed() {
+                    if identified((seen.gain_slider)(ui, fader), &format!("{prefix}.level"))
+                        .changed()
+                    {
                         self.drag = Some(Drag::Send {
                             track: track.id,
                             bus: bus.id,
@@ -465,7 +476,7 @@ impl MixerRouting {
             _ => {}
         }
         if control(
-            ui.add(Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
+            (seen.gain_slider)(ui, Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
             "gain",
         )
         .changed()
