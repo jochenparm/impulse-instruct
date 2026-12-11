@@ -3,7 +3,7 @@ use std::sync::Arc;
 use egui::{ComboBox, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use super::{
-    Browser,
+    Browser, Render,
     catalog::{Group, Item},
 };
 use crate::{
@@ -291,9 +291,11 @@ impl Details<'_> {
                 );
             }
         }
-        let playing = browser.rendering.is_some() || browser.playing_until.is_some();
+        let preparing = matches!(browser.rendering, Render::Preparing(_));
+        let stopping = matches!(browser.rendering, Render::Discarding(_));
+        let playing = preparing || browser.playing_until.is_some();
         let rate = self.engine.audio.info().map(|info| info.sample_rate);
-        let enabled = rate.is_some() && self.engine.previews.is_some();
+        let enabled = !stopping && (playing || (rate.is_some() && self.engine.previews.is_some()));
         let label = if playing { "Stop preview" } else { "Preview" };
         let icon = if playing { Icon::Stop } else { Icon::Play };
         ui.horizontal(|ui| {
@@ -307,16 +309,20 @@ impl Details<'_> {
                     browser.stop(self.engine);
                 } else if let Some(rate) = rate {
                     browser.message.clear();
-                    browser.rendering = Some(library::preview(
-                        &self.engine.registry,
-                        &self.engine.helper,
-                        &self.engine.data_dir,
-                        &item.key,
-                        rate,
-                    ));
+                    browser.rendering.start(|| {
+                        library::preview(
+                            &self.engine.registry,
+                            &self.engine.helper,
+                            &self.engine.data_dir,
+                            &item.key,
+                            rate,
+                        )
+                    });
                 }
             }
-            ui.label(if browser.rendering.is_some() {
+            ui.label(if stopping {
+                "Waiting for previous preview…"
+            } else if preparing {
                 "Preparing preview…"
             } else {
                 label

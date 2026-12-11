@@ -1,6 +1,7 @@
 //! The shared library on the left of the window.
 mod catalog;
 mod detail;
+mod preview;
 
 use std::{
     sync::Arc,
@@ -10,6 +11,7 @@ use std::{
 use egui::{Align2, Button, FontId, Key, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 
 use self::catalog::{Catalog, Group, Item};
+use self::preview::Render;
 use super::kit::icon::Icon;
 use super::{
     Projects, Workspace,
@@ -18,8 +20,8 @@ use super::{
 };
 use crate::{
     api::engine::EngineApi,
-    engine::registry,
-    library::{Job, Preview},
+    engine::{preview::Previews, registry},
+    library::Job,
     ui::probe,
 };
 
@@ -33,7 +35,7 @@ pub(super) struct Browser {
     next_read: Option<Instant>,
     operation: Option<Job<String>>,
     loading: Option<Job>,
-    rendering: Option<Job<Preview>>,
+    rendering: Render,
     midi: crate::ui::midi_file::Files,
     waveform: Vec<f32>,
     playing_until: Option<Instant>,
@@ -54,7 +56,7 @@ impl Default for Browser {
             reading: None,
             next_read: None,
             operation: None,
-            rendering: None,
+            rendering: Render::Idle,
             loading: None,
             midi: Default::default(),
             waveform: Vec::new(),
@@ -70,11 +72,14 @@ impl Default for Browser {
 impl Browser {
     pub(super) fn reset(&mut self, engine: &EngineApi) {
         self.stop(engine);
-        *self = Self::default();
+        *self = Self {
+            rendering: std::mem::take(&mut self.rendering),
+            ..Self::default()
+        };
     }
 
     fn stop(&mut self, engine: &EngineApi) {
-        self.rendering = None;
+        self.rendering.cancel();
         if self.playing_until.take().is_some()
             && let Some(sink) = &engine.previews
             && let Err(why) = sink.stop()
@@ -103,21 +108,20 @@ impl Browser {
                 .unwrap_or_else(|why| why);
             self.loading = None;
         }
-        if let Some(done) = self.rendering.as_ref().and_then(Job::outcome) {
-            self.rendering = None;
+        self.poll_preview(engine.previews.as_ref(), || {
+            engine.audio.info().map(|info| info.sample_rate)
+        });
+    }
+
+    fn poll_preview(&mut self, sink: Option<&Previews>, rate: impl FnOnce() -> Option<u32>) {
+        if let Some(done) = self.rendering.take_ready() {
             let queued = done.and_then(|preview| {
-                let info = engine.audio.info().ok_or("Audio is off")?;
-                if preview.sample_rate != info.sample_rate {
+                let rate = rate().ok_or("Audio is off")?;
+                if preview.sample_rate != rate {
                     return Err("The output rate changed. Preview the sound again.".into());
                 }
-                let length = Duration::from_secs_f64(
-                    preview.frames.len() as f64 / f64::from(info.sample_rate),
-                );
-                engine
-                    .previews
-                    .as_ref()
-                    .ok_or("Audio is off")?
-                    .play(preview.frames.to_vec())?;
+                let length = Duration::from_secs_f64(preview.frames.len() as f64 / f64::from(rate));
+                sink.ok_or("Audio is off")?.play(preview.frames.to_vec())?;
                 self.waveform = preview.waveform;
                 self.playing_until = Some(Instant::now() + length);
                 Ok(())
@@ -143,11 +147,11 @@ impl Browser {
         self.next_read = Some(Instant::now() + Duration::from_secs(3));
     }
 
-    fn select(&mut self, item: &Item, engine: &EngineApi) {
+    fn select(&mut self, item: (Group, String), engine: &EngineApi) {
         self.stop(engine);
         self.waveform.clear();
         self.message.clear();
-        self.selected = Some((item.group, item.key.clone()));
+        self.selected = Some(item);
     }
 
     fn rows(
@@ -251,7 +255,7 @@ impl Browser {
                                     .dnd_set_drag_payload(DragPayload::Plugin(item.key.clone()));
                             }
                             if response.clicked() {
-                                self.select(item, engine);
+                                self.select((item.group, item.key.clone()), engine);
                             }
                         }
                     }
