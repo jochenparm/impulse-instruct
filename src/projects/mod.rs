@@ -8,6 +8,7 @@ pub mod git;
 pub mod journal;
 mod lifecycle;
 pub mod recovery;
+pub(crate) mod sound;
 mod transaction;
 
 use std::path::{Path, PathBuf};
@@ -19,15 +20,11 @@ use serde::Serialize;
 
 use crate::command::Author;
 use crate::conductor;
-use crate::engine::supervisor::Seed;
+use crate::engine::supervisor::{CaptureAt, Supervisor};
 use file::{Content, decode, encode, valid_name};
 use lifecycle::{Directory, OpenFolder};
 
 pub use crate::conductor::{RECORDING, TAKE_PENDING};
-
-/// Read the state of the plugins at this revision from a non-audio thread.
-pub type States = Arc<dyn Fn(u64, bool) -> Result<Vec<Seed>, String> + Send + Sync>;
-pub type Changes = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub const CHECKPOINT_NEEDS_GIT: &str =
     "The project is saved. A named checkpoint needs git 2.36 or newer.";
@@ -59,13 +56,13 @@ struct Inner {
     conductor: conductor::Handle,
     directory: Directory,
     active: RwLock<OpenFolder>,
-    states: OnceLock<States>,
-    operations: Mutex<()>,
+    capture: OnceLock<sound::Capture>,
+    operations: Mutex<Option<std::fs::File>>,
     busy: AtomicBool,
 }
 
 struct Operation<'a> {
-    _guard: MutexGuard<'a, ()>,
+    owner: MutexGuard<'a, Option<std::fs::File>>,
     busy: &'a AtomicBool,
 }
 
@@ -79,19 +76,21 @@ impl Handle {
     /// Recover the last project or create the first one before starting the engine.
     pub fn start(conductor: conductor::Handle, home: PathBuf) -> Result<Self, String> {
         let directory = Directory::new(home)?;
+        let owner = directory.claim()?;
         let first = directory.startup()?;
         let handle = Self(
             Arc::new(Inner {
                 conductor,
                 directory,
                 active: RwLock::new(first.clone()),
-                states: OnceLock::new(),
-                operations: Mutex::new(()),
+                capture: OnceLock::new(),
+                operations: Mutex::new(Some(owner)),
                 busy: AtomicBool::new(false),
             }),
             None,
         );
         handle.install(&first, Author::User, None)?;
+        handle.listen_for_cursor_moves()?;
         Ok(handle)
     }
 
@@ -99,18 +98,37 @@ impl Handle {
         Handle(self.0.clone(), Some(epoch))
     }
 
-    pub fn engine(&self, states: States) {
-        let _ = self.0.states.set(states);
+    pub fn attach_engine(&self, supervisor: &Supervisor) {
+        let capture = supervisor.clone();
+        self.bind_capture(
+            supervisor.engine_instance(),
+            Arc::new(move |epoch, rev, at, timeout| {
+                capture
+                    .capture_boundary(epoch, rev, at)?
+                    .recv_timeout(timeout)
+                    .map_err(|e| format!("Plugin capture did not finish: {e}"))?
+            }),
+        );
+        let conductor = self.0.conductor.clone();
+        supervisor.on_settled(Arc::new(move |event| conductor.settled_sound(event)));
+        let conductor = self.0.conductor.clone();
+        let instance = supervisor.engine_instance();
+        supervisor.before_load_with_sequence(move |session, states, sequence| {
+            let stamp = (instance, sequence);
+            if let Err(why) = conductor
+                .persist_sounds(session.project.rev, Some(stamp), Some(states), None)
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            {
+                log::warn!("project before plugin load: {why}");
+            }
+        });
     }
 
-    pub fn before_plugin_load(&self, session: &crate::command::Session, states: Vec<Seed>) {
-        if let Ok(Err(reason)) = self
-            .0
-            .conductor
-            .persist_journal(session.project.rev, states, None)
-            .recv_timeout(Duration::from_secs(3))
-        {
-            log::warn!("project before plugin load: {reason}");
+    pub(crate) fn bind_capture(&self, engine: u64, capture: sound::Capture) {
+        if self.0.capture.set(capture).is_ok() {
+            self.0.conductor.sound_engine(engine);
         }
     }
 
@@ -135,7 +153,9 @@ impl Handle {
     pub fn checkpoint(&self, name: &str, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
         valid_name(name)?;
-        self.persist(&self.active().journal, Some((name, author)))
+        Ok(self
+            .persist(CaptureAt::Checkpoint, Some((name, author)), lifecycle::WAIT)?
+            .0)
     }
 
     pub fn open(&self, name: &str, author: Author) -> Result<u64, String> {
@@ -162,7 +182,7 @@ impl Handle {
         valid_name(name)?;
         self.wait_for_take()?;
         let current = self.active();
-        let rev = self.persist(&current.journal, None)?;
+        let (rev, _source) = self.persist(CaptureAt::Switch, None, lifecycle::WAIT)?;
         let next = self.0.directory.duplicate(&current, name)?;
         self.install(&next, author, Some(rev))
     }
@@ -182,7 +202,12 @@ impl Handle {
     /// Paths are accepted only by the window's explicit export and import operations.
     pub fn export(&self, path: &Path, replace: bool) -> Result<(), String> {
         let _op = self.operation()?;
-        let (_, content) = self.capture()?;
+        let (view, snapshot) = self.capture(CaptureAt::Checkpoint, lifecycle::WAIT)?;
+        let states = match snapshot {
+            Some(snapshot) => snapshot.states,
+            None => self.active().journal.states_at(view.session.project.rev)?,
+        };
+        let content = Content::of(&view.session.project, &view.session.perf, states);
         let bytes = encode(&content, None, false)?;
         crate::paths::write_file(path, &bytes, replace)
             .map_err(|why| format!("{} was not written: {why}", path.display()))
@@ -205,10 +230,14 @@ impl Handle {
     }
 
     pub fn close(&self, timeout: Duration) -> Result<(), String> {
-        let _op = self.operation()?;
+        let mut op = self.operation()?;
         let current = self.active();
-        self.persist(&current.journal, None)?;
-        current.journal.close(None, timeout);
+        let deadline = Instant::now() + timeout;
+        let (_rev, _source) = self.persist(CaptureAt::Close, None, timeout)?;
+        current
+            .journal
+            .finish(None, deadline.saturating_duration_since(Instant::now()))?;
+        op.owner.take();
         Ok(())
     }
 
@@ -222,6 +251,9 @@ impl Handle {
 
     fn operation(&self) -> Result<Operation<'_>, String> {
         let guard = self.0.operations.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            return Err("The project is closed".into());
+        }
         if self
             .1
             .is_some_and(|epoch| self.0.conductor.view().epoch() != epoch)
@@ -230,7 +262,7 @@ impl Handle {
         }
         self.0.busy.store(true, Ordering::Release);
         Ok(Operation {
-            _guard: guard,
+            owner: guard,
             busy: &self.0.busy,
         })
     }
@@ -265,7 +297,7 @@ impl Handle {
     ) -> Result<u64, String> {
         self.wait_for_take()?;
         let next = prepare()?;
-        let rev = self.persist(&self.active().journal, None)?;
+        let (rev, _source) = self.persist(CaptureAt::Switch, None, lifecycle::WAIT)?;
         self.install(&next, author, Some(rev))
     }
 }

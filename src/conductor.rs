@@ -154,6 +154,21 @@ impl InsertParamTarget {
 
 const DEVICE_CHANGED: &str = "The device owning this parameter changed";
 
+#[derive(Clone, Copy)]
+pub enum CursorAction {
+    Undo,
+    Redo,
+    GoTo(u64),
+}
+
+pub struct CursorMove {
+    pub(crate) action: CursorAction,
+    pub(crate) epoch: u64,
+    pub(crate) revision: Option<u64>,
+    pub(crate) edit_revision: u64,
+    pub(crate) reply: Sender<Option<String>>,
+}
+
 pub enum Request {
     /// Install a window wakeup for whole-project changes.
     OnProjectOpened {
@@ -211,9 +226,19 @@ pub enum Request {
         journal: Sender<JournalEvent>,
         reply: Sender<Result<u64, &'static str>>,
     },
+    CursorWriter(Sender<CursorMove>),
+    ApplyCursor(
+        CursorAction,
+        u64,
+        Option<(u64, u64)>,
+        Sender<Option<String>>,
+    ),
+    SoundEngine(u64),
+    SettledSound(crate::engine::supervisor::SettledState),
     PersistJournal {
         rev: u64,
-        states: Vec<Seed>,
+        stamp: Option<(u64, u64)>,
+        states: Option<Vec<Seed>>,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
     },
@@ -261,6 +286,8 @@ pub struct View {
     pub history: Arc<Vec<Step>>,
     /// Number of retained changes currently in effect.
     pub history_cursor: usize,
+    /// Last model edit or open. A cursor movement leaves it in place.
+    pub(crate) edit_revision: u64,
     pub log: Arc<Vec<LogEntry>>,
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
@@ -931,15 +958,42 @@ impl Handle {
         outcome
     }
 
-    pub(crate) fn persist_journal(
+    pub(crate) fn cursor_writer(&self, tx: Sender<CursorMove>) {
+        let _ = self.requests.send(Request::CursorWriter(tx));
+    }
+
+    pub(crate) fn apply_cursor(
+        &self,
+        action: CursorAction,
+        rev: u64,
+        stamp: Option<(u64, u64)>,
+    ) -> Receiver<Option<String>> {
+        let (reply, result) = bounded(1);
+        let _ = self
+            .requests
+            .send(Request::ApplyCursor(action, rev, stamp, reply));
+        result
+    }
+
+    pub(crate) fn sound_engine(&self, engine: u64) {
+        let _ = self.requests.send(Request::SoundEngine(engine));
+    }
+
+    pub(crate) fn settled_sound(&self, event: crate::engine::supervisor::SettledState) {
+        let _ = self.requests.send(Request::SettledSound(event));
+    }
+
+    pub(crate) fn persist_sounds(
         &self,
         rev: u64,
-        states: Vec<Seed>,
+        stamp: Option<(u64, u64)>,
+        states: Option<Vec<Seed>>,
         checkpoint: Option<(String, Author)>,
     ) -> Receiver<Result<(), String>> {
         let (reply, result) = bounded(1);
         let _ = self.requests.send(Request::PersistJournal {
             rev,
+            stamp,
             states,
             checkpoint,
             reply,
@@ -994,6 +1048,9 @@ struct Conductor {
     retired: Consumer<Box<PlaybackSnapshot>>,
     known: Known,
     journal: Option<Sender<JournalEvent>>,
+    sounds: crate::projects::sound::SoundOrder,
+    cursor_writer: Option<Sender<CursorMove>>,
+    edit_revision: u64,
 }
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
@@ -1032,6 +1089,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         project_wakeup: None,
         shared,
         last_rev: session.project.rev,
+        edit_revision: session.project.rev,
         session,
         opened: None,
         history: History::new(UNDO_DEPTH),
@@ -1043,6 +1101,8 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         retired,
         known,
         journal: None,
+        sounds: Default::default(),
+        cursor_writer: None,
     };
     conductor.send_snapshot(None);
     conductor.publish();
@@ -1173,51 +1233,32 @@ impl Conductor {
                     self.schedule(tx, Some(reply), None, Some(expect));
                 }
             }
-            Request::Undo(reply, epoch, _) | Request::Redo(reply, epoch)
-                if epoch.is_some_and(|epoch| epoch != self.epoch()) =>
-            {
-                if let Some(reply) = reply {
-                    let _ = reply.send(None);
+            Request::Undo(reply, epoch, revision) => {
+                self.request_cursor(CursorAction::Undo, epoch, revision, reply)
+            }
+            Request::Redo(reply, epoch) => {
+                self.request_cursor(CursorAction::Redo, epoch, None, reply)
+            }
+            Request::GoTo(step, reply, epoch) => {
+                self.request_cursor(CursorAction::GoTo(step), epoch, None, Some(reply))
+            }
+            Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
+            Request::ApplyCursor(action, rev, stamp, reply) => {
+                let result = if self.session.project.rev == rev && self.sounds.accepts(stamp) {
+                    self.move_cursor(action)
+                } else {
+                    None
+                };
+                let _ = reply.send(result);
+            }
+            Request::SoundEngine(engine) => self.sounds.engine(engine),
+            Request::SettledSound(event) => {
+                if self
+                    .sounds
+                    .settled(&event, self.epoch(), self.session.project.rev)
+                {
+                    self.emit_journal(JournalEvent::Settled(event));
                 }
-            }
-            Request::Undo(reply, _, Some(rev)) if self.session.project.rev != rev => {
-                if let Some(reply) = reply {
-                    let _ = reply.send(None);
-                }
-            }
-            Request::Undo(reply, _, _) => {
-                let current = self.session.project.clone();
-                let label = self.history.undo(current).map(|entry| {
-                    self.restore(entry.state, format!("undo {}", entry.label));
-                    entry.label
-                });
-                if let Some(reply) = reply {
-                    let _ = reply.send(label);
-                }
-            }
-            Request::Redo(reply, _) => {
-                let current = self.session.project.clone();
-                let label = self.history.redo(current).map(|entry| {
-                    self.restore(entry.state, format!("redo {}", entry.label));
-                    entry.label
-                });
-                if let Some(reply) = reply {
-                    let _ = reply.send(label);
-                }
-            }
-            Request::GoTo(_, reply, Some(epoch)) if epoch != self.epoch() => {
-                let _ = reply.send(None);
-            }
-            Request::GoTo(step, reply, _) => {
-                let steps = self.history.steps();
-                let label = steps.iter().position(|s| s.id == step).and_then(|index| {
-                    let current = self.session.project.clone();
-                    let state = self.history.scrub_to(index + 1, current)?;
-                    let label = format!("go to {}", steps[index].label);
-                    self.restore(state, label.clone());
-                    Some(label)
-                });
-                let _ = reply.send(label);
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
                 // An open may have been queued before this registration and
@@ -1253,11 +1294,12 @@ impl Conductor {
             }
             Request::PersistJournal {
                 rev,
+                stamp,
                 states,
                 checkpoint,
                 reply,
             } => {
-                if self.session.project.rev != rev {
+                if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
                     let _ = reply.send(Err("The project changed during capture".into()));
                 } else if let Some(tx) = &self.journal {
                     let event = JournalEvent::Persist {
@@ -1279,7 +1321,71 @@ impl Conductor {
         }
     }
 
+    fn request_cursor(
+        &mut self,
+        action: CursorAction,
+        epoch: Option<u64>,
+        revision: Option<u64>,
+        reply: Option<Sender<Option<String>>>,
+    ) {
+        let reply = reply.unwrap_or_else(|| bounded(1).0);
+        if epoch.is_some_and(|e| e != self.epoch())
+            || revision.is_some_and(|r| r != self.session.project.rev)
+        {
+            let _ = reply.send(None);
+        } else if let Some(writer) = &self.cursor_writer {
+            let _ = writer.send(CursorMove {
+                action,
+                epoch: self.epoch(),
+                revision,
+                edit_revision: self.edit_revision,
+                reply,
+            });
+        } else {
+            let _ = reply.send(self.move_cursor(action));
+        }
+    }
+
+    fn move_cursor(&mut self, action: CursorAction) -> Option<String> {
+        let current = self.session.project.clone();
+        match action {
+            CursorAction::Undo => {
+                let entry = self.history.undo(current)?;
+                self.restore(entry.state, format!("undo {}", entry.label));
+                Some(entry.label)
+            }
+            CursorAction::Redo => {
+                let entry = self.history.redo(current)?;
+                self.restore(entry.state, format!("redo {}", entry.label));
+                Some(entry.label)
+            }
+            CursorAction::GoTo(step) => {
+                let steps = self.history.steps();
+                let index = steps.iter().position(|s| s.id == step)?;
+                let state = self.history.scrub_to(index + 1, current)?;
+                let label = format!("go to {}", steps[index].label);
+                self.restore(state, label.clone());
+                Some(label)
+            }
+        }
+    }
+
     fn emit_journal(&mut self, event: JournalEvent) {
+        if let JournalEvent::Landed {
+            session,
+            opened,
+            restored,
+            ..
+        } = &event
+        {
+            if !restored {
+                self.edit_revision = session.project.rev;
+            }
+            if self.journal.is_some() {
+                self.sounds
+                    .project(&session.project, opened.is_some() || *restored);
+            }
+        }
         if let Some(tx) = &self.journal
             && tx.send(event).is_err()
         {
@@ -1984,6 +2090,7 @@ impl Conductor {
 
     fn publish(&self) {
         let view = View {
+            edit_revision: self.edit_revision,
             effective_bpm: self.effective_bpm(),
             tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),

@@ -1297,3 +1297,46 @@ fn concurrent_reads_of_a_sealed_source_leave_the_last_known_bytes_untouched() {
     );
     assert_eq!(source.states, [live]);
 }
+
+#[test]
+fn a_project_switch_keeps_the_last_sound_from_the_running_helper() {
+    use crate::projects::{
+        Handle as Projects,
+        file::{Content, encode},
+    };
+    use crate::tests::journal_tests::test_dir;
+
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let home = test_dir("folder-live-helper");
+    let original = rig.handle.view().session.clone();
+    let seed = |gain| {
+        (
+            SlotKey::Instrument { track: TRACK },
+            SINE.to_owned(),
+            sine_state(gain, 0.0),
+        )
+    };
+    let content = Content::of(&original.project, &original.perf, vec![seed(0.25)]);
+    let file = home.join("Keys.kmproj");
+    std::fs::write(&file, encode(&content, None, false).unwrap()).unwrap();
+    let projects = Projects::start(rig.handle.clone(), home.clone()).unwrap();
+    projects.attach_engine(&rig.supervisor);
+    projects.import(&file).unwrap();
+    projects.duplicate("Second", Author::User).unwrap();
+    let second = seed(0.75);
+    rig.supervisor.set_state(TRACK, second.2.clone()).unwrap();
+    projects.open("Keys", Author::User).unwrap();
+    assert_eq!(
+        std::fs::read(home.join("projects/Second/states/instrument-0.state")).unwrap(),
+        second.2
+    );
+    assert_eq!(
+        rig.supervisor.project_states(rig.rev()).unwrap(),
+        [seed(0.25)]
+    );
+    projects.open("Second", Author::User).unwrap();
+    assert_eq!(rig.supervisor.project_states(rig.rev()).unwrap(), [second]);
+    projects.close(Duration::from_secs(5)).unwrap();
+}

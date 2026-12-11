@@ -1,15 +1,19 @@
 //! Locate named folders and convert a legacy project only when it is opened.
+use crate::conductor::View;
+use crate::engine::supervisor::{CaptureAt, CapturedStates};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::file::{Content, decode, valid_name};
 use super::journal::{Journal, JournalHandle};
 use super::{Handle, Listed};
 
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) struct OpenFolder {
@@ -33,6 +37,15 @@ impl Directory {
         let root = home.join("projects");
         fs::create_dir_all(&root).map_err(|e| reason(&root, e))?;
         Ok(Self { home, root })
+    }
+
+    pub fn claim(&self) -> Result<fs::File, String> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)
+            .map_err(|e| reason(&self.root, e))?;
+        super::recovery::lock_file(file, &self.root)
     }
 
     pub fn list(&self) -> Result<Vec<Listed>, String> {
@@ -96,13 +109,15 @@ impl Directory {
             return self.open(&first.name);
         }
         let autosave = self.home.join("autosave.kmproj");
-        match fs::read(&autosave) {
-            Ok(bytes) => self.create("Recovered", decode(&bytes)?.content, "Recovered autosave"),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.create("Untitled", Content::default(), "New project")
-            }
-            Err(e) => Err(reason(&autosave, e)),
+        match super::recovery::read_regular(&autosave) {
+            Ok(bytes) => match decode(&bytes) {
+                Ok(saved) => return self.create("Recovered", saved.content, "Recovered autosave"),
+                Err(why) => log::warn!("{} could not be recovered: {why}", autosave.display()),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => log::warn!("{} could not be recovered: {e}", autosave.display()),
         }
+        self.create("Untitled", Content::default(), "New project")
     }
 
     pub fn remember(&self, name: &str) -> Result<(), String> {
@@ -235,35 +250,102 @@ impl Directory {
 }
 
 impl Handle {
-    pub(super) fn capture(&self) -> Result<(u64, Content), String> {
+    pub(super) fn capture(
+        &self,
+        at: CaptureAt,
+        timeout: Duration,
+    ) -> Result<(Arc<View>, Option<CapturedStates>), String> {
         let view = self.0.conductor.view();
-        let rev = view.session.project.rev;
-        let states = match self.0.states.get() {
-            Some(states) => states(rev, true)?,
-            None => view
-                .opened
-                .as_ref()
-                .map(|o| o.states.clone())
-                .unwrap_or_default(),
-        };
-        Ok((
-            rev,
-            Content::of(&view.session.project, &view.session.perf, states),
-        ))
+        let capture = self
+            .0
+            .capture
+            .get()
+            .map(|capture| capture(view.epoch(), view.session.project.rev, at, timeout))
+            .transpose()?;
+        if capture
+            .as_ref()
+            .is_some_and(|c| c.epoch != view.epoch() || c.revision != view.session.project.rev)
+        {
+            return Err("The project changed during plugin capture".into());
+        }
+        Ok((view, capture))
     }
 
     pub(super) fn persist(
         &self,
-        _journal: &JournalHandle,
+        at: CaptureAt,
         name: Option<(&str, crate::command::Author)>,
-    ) -> Result<u64, String> {
-        let (rev, content) = self.capture()?;
+        timeout: Duration,
+    ) -> Result<(u64, Option<CapturedStates>), String> {
+        let deadline = Instant::now() + timeout;
+        let (view, mut capture) = self.capture(at, timeout)?;
+        let rev = view.session.project.rev;
+        let stamp = capture.as_ref().map(|c| (c.engine_instance, c.sequence));
+        let states = capture.as_mut().map(|c| std::mem::take(&mut c.states));
         self.0
             .conductor
-            .persist_journal(rev, content.states, name.map(|(n, a)| (n.to_owned(), a)))
-            .recv_timeout(WAIT)
+            .persist_sounds(rev, stamp, states, name.map(|(n, a)| (n.to_owned(), a)))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| format!("The project did not finish writing: {e}"))??;
-        Ok(rev)
+        Ok((rev, capture))
+    }
+
+    pub(super) fn listen_for_cursor_moves(&self) -> Result<(), String> {
+        let (tx, rx) = crossbeam_channel::unbounded::<crate::conductor::CursorMove>();
+        let projects = Arc::downgrade(&self.0);
+        std::thread::Builder::new()
+            .name("project-cursor".into())
+            .spawn(move || {
+                for request in rx {
+                    let Some(inner) = projects.upgrade() else {
+                        break;
+                    };
+                    let handle = Handle(inner, Some(request.epoch));
+                    let result = handle.move_cursor(&request).unwrap_or_else(|why| {
+                        log::warn!("project history: {why}");
+                        None
+                    });
+                    let _ = request.reply.send(result);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.0.conductor.cursor_writer(tx);
+        Ok(())
+    }
+
+    fn move_cursor(
+        &self,
+        request: &crate::conductor::CursorMove,
+    ) -> Result<Option<String>, String> {
+        let _op = self.operation()?;
+        use crate::conductor::CursorAction;
+        let view = self.0.conductor.view();
+        let can_move = match request.action {
+            CursorAction::Undo => view.undo.is_some(),
+            CursorAction::Redo => view.redo.is_some(),
+            CursorAction::GoTo(step) => view
+                .history
+                .iter()
+                .position(|s| s.id == step)
+                .is_some_and(|i| i + 1 != view.history_cursor),
+        };
+        let rev = view.session.project.rev;
+        if !can_move
+            || request.edit_revision != view.edit_revision
+            || request.revision.is_some_and(|expected| rev != expected)
+        {
+            return Ok(None);
+        }
+        let (captured_rev, source) = self.persist(CaptureAt::CursorMove, None, WAIT)?;
+        if captured_rev != rev {
+            return Ok(None);
+        }
+        let stamp = source.as_ref().map(|c| (c.engine_instance, c.sequence));
+        self.0
+            .conductor
+            .apply_cursor(request.action, rev, stamp)
+            .recv_timeout(WAIT)
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn install(
