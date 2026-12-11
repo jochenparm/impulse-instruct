@@ -12,16 +12,23 @@ fn tempo(app: &App) -> Option<f64> {
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_00_screens() {
-    let app = App::start(Opts::default());
-    window::screens(&app, SINE);
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let (cell, clip) = window::screens(&app, SINE);
+    app.click(&app.by_id("view.scenes"));
+    app.click(&app.by_id(&cell));
+    app.click(&app.by_id(&format!("clip.{clip}.roll")));
+    let steps = format!("clip.{clip}.steps");
     // Ctrl is let go after a click with it held: the typing below needs that.
-    app.click_with(&app.find("Steps"), "ctrl");
+    app.click_with(&app.by_id(&steps), "ctrl");
     app.until("Steps to be the open tab", 5.0, |a| {
-        a.tree().find("Steps")?.toggled.filter(|&on| on).map(|_| ())
+        a.tree().by_id(&steps)?.toggled.filter(|&on| on)
     });
 
     // A click edits the tempo as text; Enter sets it; Ctrl+Z undoes it.
-    app.click(&app.find("BPM"));
+    app.click(&app.by_id("transport.tempo"));
     app.key("ctrl+a");
     app.type_text("100\n");
     app.until("the typed tempo", 5.0, |a| {
@@ -32,7 +39,7 @@ fn ci_00_screens() {
         (tempo(a) == Some(120.0)).then_some(())
     });
     // Dragged right, it rises; one undo step takes the whole drag back.
-    app.drag(&app.find("BPM"), 40.0, 0.0);
+    app.drag(&app.by_id("transport.tempo"), 40.0, 0.0);
     app.until("a faster tempo", 5.0, |a| {
         tempo(a).filter(|&bpm| bpm > 120.0)
     });
@@ -46,7 +53,10 @@ fn ci_00_screens() {
 #[ignore = "requires Surge XT on the acceptance display"]
 fn local_00_screens_with_surge() {
     let clap = PathBuf::from(std::env::var_os("HOME").expect("home directory")).join(".clap");
-    let mut opts = Opts::default();
+    let mut opts = Opts {
+        ui: "next",
+        ..Opts::default()
+    };
     opts.plugins.extend([
         clap.join("Surge XT.clap"),
         clap.join("Surge XT Effects.clap"),

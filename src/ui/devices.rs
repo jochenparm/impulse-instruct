@@ -20,22 +20,28 @@ pub struct Devices {
     message: String,
 }
 
-fn port_picker<'a>(
+fn picker<'a>(
     ui: &mut Ui,
     label: &str,
     id: &str,
     selected: &mut Option<String>,
-    ports: impl Iterator<Item = &'a str>,
+    choices: impl Iterator<Item = (String, &'a str)>,
 ) {
     let pick = ComboBox::from_label(label)
         .selected_text(selected.as_deref().unwrap_or("Off"))
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "Off");
-            for name in ports {
-                ui.selectable_value(selected, Some(name.to_string()), name);
+            let off = ui.selectable_value(selected, None, "Off");
+            probe::identify(&off, &format!("{id}.off"));
+            for (key, name) in choices {
+                let row = ui.selectable_value(selected, Some(name.to_owned()), name);
+                probe::identify(&row, &format!("{id}.choice.{key}"));
             }
         });
     probe::identify(&pick.response, id);
+}
+
+fn port_choice(port: &crate::midi::router::PortInfo) -> (String, &str) {
+    (format!("{}.{}", port.client, port.port), &port.name)
 }
 
 impl Devices {
@@ -49,19 +55,19 @@ impl Devices {
     pub(super) fn clock(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
-        let inputs = || ports.iter().filter(|p| p.input).map(|p| p.name.as_str());
-        let outputs = || ports.iter().filter(|p| p.output).map(|p| p.name.as_str());
+        let inputs = || ports.iter().filter(|p| p.input).map(port_choice);
+        let outputs = || ports.iter().filter(|p| p.output).map(port_choice);
         let studio = shared.studio();
         let mut clock = studio.clock.clone();
         style.heading(ui, "MIDI clock");
-        port_picker(
+        picker(
             ui,
             "Follow clock from",
             "studio.clock.input",
             &mut clock.input,
             inputs(),
         );
-        port_picker(
+        picker(
             ui,
             "Send clock to",
             "studio.clock.output",
@@ -77,7 +83,7 @@ impl Devices {
     pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
-        let outputs = || ports.iter().filter(|p| p.output).map(|p| p.name.as_str());
+        let outputs = || ports.iter().filter(|p| p.output).map(port_choice);
         let studio = shared.studio();
         style.heading(ui, "Device parameters");
         let refresh = style
@@ -94,22 +100,25 @@ impl Devices {
         if refresh {
             studio::reload_profiles(shared);
         }
-        port_picker(
+        picker(
             ui,
             "Monitor port",
             "studio.monitor.port",
             &mut self.monitor_port,
-            ports.iter().map(|p| p.name.as_str()),
+            ports.iter().map(port_choice),
         );
         if let Some(port) = &self.monitor_port {
             let previous = studio.profiles.get(port).cloned();
             let mut selected = previous.clone();
-            port_picker(
+            picker(
                 ui,
                 "Monitor profile",
                 "studio.monitor.profile",
                 &mut selected,
-                self.profiles.iter().flatten().map(String::as_str),
+                self.profiles
+                    .iter()
+                    .flatten()
+                    .map(|name| (name.clone(), name.as_str())),
             );
             if previous != selected {
                 self.message = studio::edit(shared, |studio| {
@@ -128,7 +137,8 @@ impl Devices {
             .selected_text(self.selected.as_deref().unwrap_or("Select a profile"))
             .show_ui(ui, |ui| {
                 for id in self.profiles.iter().flatten() {
-                    ui.selectable_value(&mut self.selected, Some(id.clone()), id);
+                    let row = ui.selectable_value(&mut self.selected, Some(id.clone()), id);
+                    probe::identify(&row, &format!("studio.parameter.profile.choice.{id}"));
                 }
             });
         probe::identify(&profile_picker.response, "studio.parameter.profile");
@@ -154,7 +164,7 @@ impl Devices {
             }
         }
         if let (Some(id), Some(profile)) = (&self.selected, &self.profile) {
-            port_picker(
+            picker(
                 ui,
                 "Send parameter to",
                 "studio.parameter.destination",
@@ -166,7 +176,8 @@ impl Devices {
                 .selected_text(&self.parameter)
                 .show_ui(ui, |ui| {
                     for name in definition.parameters.keys() {
-                        ui.selectable_value(&mut self.parameter, name.clone(), name);
+                        let row = ui.selectable_value(&mut self.parameter, name.clone(), name);
+                        probe::identify(&row, &format!("studio.parameter.select.choice.{name}"));
                     }
                 });
             probe::identify(&parameter_picker.response, "studio.parameter.select");

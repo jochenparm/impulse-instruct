@@ -1,21 +1,24 @@
-//! A parameter below the first screenful of Surge's modulation target menu.
+//! Choose a modulation target below the first screenful of Surge parameters.
 use super::command;
 use crate::app::{App, Opts};
-use crate::tree::{Node, Tree};
+use crate::tree::Node;
 use km_ipc::wire::ParamInfo;
 use serde_json::json;
 use std::path::PathBuf;
 
-fn row<'a>(tree: &'a Tree, name: &str) -> Option<&'a Node> {
-    tree.named(name)
-        .into_iter()
-        .find(|node| node.role == "Button")
+fn fits(node: &Node, viewport: [f64; 4]) -> bool {
+    node.bounds.is_some_and(|[left, top, right, bottom]| {
+        viewport[0] <= left && viewport[1] <= top && right <= viewport[2] && bottom <= viewport[3]
+    })
 }
 
 #[test]
 #[ignore = "requires Surge XT on the acceptance display"]
 fn local_00_scroll_modulator_parameters() {
-    let mut opts = Opts::default();
+    let mut opts = Opts {
+        ui: "next",
+        ..Opts::default()
+    };
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     opts.plugins.push(home.join(".clap/Surge XT.clap"));
     let app = App::start(opts);
@@ -37,51 +40,60 @@ fn local_00_scroll_modulator_parameters() {
             .find(|p| p.automatable && p.name == "A Osc 1 Octave")
             .map(|p| p.id)
     });
-    for name in ["Devices", "Target · CC 1", "Instrument"] {
-        app.click(&app.find(name));
-    }
-    let viewport = app.find("Modulation parameters");
-    let [_, _, _, bottom] = viewport.bounds.unwrap();
-    let mut target_top = row(&app.tree(), "A Osc 1 Octave")
-        .expect("Surge parameter row")
-        .bounds
-        .unwrap()[1];
-    assert!(target_top >= bottom, "the parameter starts below the menu");
-
-    let target_row = app.until("scroll A Osc 1 Octave into view", 30.0, |app| {
-        let viewport = app.find("Modulation parameters");
-        app.scroll_down(&viewport);
-        let mut previous = None;
-        let (target, viewport) = app.until("one wheel notch moves and settles", 4.0, |app| {
-            let tree = app.tree();
-            let target = row(&tree, "A Osc 1 Octave")?;
-            let y = target.bounds?[1];
-            let settled = previous
-                .replace((tree.frame, y))
-                .is_some_and(|(frame, last)| frame < tree.frame && last == y && y < target_top);
-            settled.then(|| {
-                (
-                    target.clone(),
-                    tree.find("Modulation parameters").unwrap().clone(),
-                )
-            })
-        });
-        let [left, top, right, bottom] = target.bounds.unwrap();
-        let [vl, vt, vr, vb] = viewport.bounds.unwrap();
-        assert!(
-            top >= vt,
-            "scrolled past A Osc 1 Octave: row {top}, viewport {vt}..{vb}"
-        );
-        assert!(
-            vl <= left && right <= vr,
-            "parameter row exceeds the viewport width"
-        );
-        target_top = top;
-        (bottom <= vb).then_some(target)
+    app.click(&app.by_id(&format!("track.{track}.select")));
+    app.drag(&app.by_id("panel.detail.resize"), 0.0, -160.0);
+    let base = format!("device.{track}");
+    app.click(&app.by_id(&format!("{base}.parameters")));
+    let search = format!("{base}.search");
+    let grid = format!("{base}.parameters.viewport");
+    let prefix = format!("{base}.param.");
+    let target = format!("{prefix}{id}");
+    let (tree, viewport) = app.until("the full Surge parameter grid is populated", 5.0, |app| {
+        let tree = app.tree();
+        tree.by_id(&search)?;
+        let viewport = tree.by_id(&grid)?.bounds?;
+        tree.nodes.iter().find(|n| {
+            n.id.as_deref().is_some_and(|id| id.starts_with(&prefix)) && fits(n, viewport)
+        })?;
+        Some((tree, viewport))
     });
-    app.click(&target_row);
-    app.find("Target · Instrument · A Osc 1 Octave");
-    app.click(&app.find("Set modulator"));
+    // The full list is virtualized. An offscreen knob may have no node yet.
+    assert!(tree.by_id(&target).is_none_or(|n| !fits(n, viewport)));
+
+    let knob = app.until("scroll A Osc 1 Octave fully into view", 30.0, |app| {
+        let tree = app.tree();
+        let viewport = tree.by_id(&grid)?;
+        let bounds = viewport.bounds?;
+        if let Some(knob) = tree.by_id(&target)
+            && fits(knob, bounds)
+        {
+            assert_eq!(knob.name(), Some("A Osc 1 Octave"));
+            return Some(knob.clone());
+        }
+        // Follow a visible knob through the wheel gesture, even when the target
+        // is several virtualized rows away. Wait for the scrolling to settle.
+        let anchor = tree.nodes.iter().rev().find(|n| {
+            n.id.as_deref().is_some_and(|id| id.starts_with(&prefix)) && fits(n, bounds)
+        })?;
+        let anchor_id = anchor.id.as_ref()?;
+        let old_y = anchor.bounds?[1];
+        app.scroll_down(viewport);
+        let mut previous = None;
+        app.until("one wheel notch moves and settles", 4.0, |a| {
+            let frame = a.tree();
+            let y = frame.by_id(anchor_id)?.bounds?[1];
+            previous
+                .replace((frame.frame, y))
+                .and_then(|(prior, last)| {
+                    (prior < frame.frame && last == y && y < old_y).then_some(())
+                })
+        });
+        None
+    });
+    app.right_click(&knob);
+    app.click(&app.by_id(&format!("{target}.modulate")));
+    app.find("Modulation · A Osc 1 Octave");
+    app.click(&app.by_id("modulator.apply"));
     let expected = json!({"kind":"param","insert":null,"id":id});
     app.until("the chosen instrument parameter is modulated", 5.0, |app| {
         let project = app.get("/api/project").1;
