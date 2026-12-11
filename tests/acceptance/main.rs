@@ -37,3 +37,5 @@ mod step12;
 mod studio;
 
 mod window;
+
+mod timeline;

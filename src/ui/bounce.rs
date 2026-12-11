@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use egui::{DragValue, Ui};
 
+use super::probe::identify;
 use crate::api::EngineApi;
 use crate::command::Session;
 use crate::engine::bounce::{self, Order, Status};
@@ -34,40 +35,52 @@ impl Default for Export {
 
 impl Export {
     pub fn show(&mut self, ui: &mut Ui, session: &Session, engine: &EngineApi) {
-        ui.collapsing("Export audio", |ui| {
+        let panel = ui.collapsing("Export audio", |ui| {
             let project = &session.project;
             let end = bounce::arranged_end(project);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Export name");
-                ui.text_edit_singleline(&mut self.name);
+                identify(
+                    &ui.text_edit_singleline(&mut self.name)
+                        .accessible_name("Export name"),
+                    "bounce.name",
+                );
                 ui.label("Sample rate");
-                ui.add(
+                let rate = ui.add(
                     DragValue::new(self.rate.get_or_insert_with(|| engine.bounce_rate()))
                         .range(bounce::RATES)
                         .suffix(" Hz"),
                 );
+                identify(&rate.accessible_name("Sample rate"), "bounce.rate");
                 ui.label("Tail");
-                ui.add(
+                let tail = ui.add(
                     DragValue::new(&mut self.tail)
                         .speed(0.1)
                         .range(0.0..=bounce::MAX_TAIL)
                         .suffix(" s"),
                 );
+                identify(&tail.accessible_name("Tail"), "bounce.tail");
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("From tick");
-                ui.add(DragValue::new(&mut self.from));
+                identify(
+                    &ui.add(DragValue::new(&mut self.from))
+                        .accessible_name("From tick"),
+                    "bounce.range.from",
+                );
                 let mut through_end = self.to.is_none();
-                if ui
-                    .checkbox(&mut through_end, "Through arrangement end")
-                    .changed()
-                {
+                let through = ui.checkbox(&mut through_end, "Through arrangement end");
+                identify(&through, "bounce.range");
+                if through.changed() {
                     self.to =
                         (!through_end).then(|| end.unwrap_or(u64::from(project.tempo.bar_ticks())));
                 }
                 if let Some(to) = &mut self.to {
                     ui.label("To tick");
-                    ui.add(DragValue::new(to));
+                    identify(
+                        &ui.add(DragValue::new(to)).accessible_name("To tick"),
+                        "bounce.range.to",
+                    );
                 } else if let Some(end) = end {
                     ui.label(format!("Tick {end}"));
                 }
@@ -86,7 +99,7 @@ impl Export {
             };
             self.stems
                 .retain(|point| slots().any(|(slot, _)| slot == *point));
-            ui.menu_button(format!("Stems ({})", self.stems.len()), |ui| {
+            let stems = ui.menu_button(format!("Stems ({})", self.stems.len()), |ui| {
                 for (slot, name) in slots() {
                     let mut enabled = self.stems.contains(&slot);
                     let kind = if matches!(slot, ListenPoint::Track(_)) {
@@ -96,7 +109,14 @@ impl Export {
                     };
                     if ui
                         .push_id(slot, |ui| {
-                            ui.checkbox(&mut enabled, format!("{kind} · {name}"))
+                            let checkbox = ui.checkbox(&mut enabled, format!("{kind} · {name}"));
+                            let id = match slot {
+                                ListenPoint::Track(t) => format!("bounce.track.{}", t.0),
+                                ListenPoint::Bus(b) => format!("bounce.bus.{}", b.0),
+                                ListenPoint::Master => "bounce.master".into(),
+                            };
+                            identify(&checkbox, &id);
+                            checkbox
                         })
                         .inner
                         .changed()
@@ -109,14 +129,14 @@ impl Export {
                     }
                 }
             });
+            identify(&stems.response, "bounce.stems");
             let status = engine.bouncer.status();
-            if ui
-                .add_enabled(
-                    !matches!(status, Status::Running { .. }),
-                    egui::Button::new("Export WAV"),
-                )
-                .clicked()
-            {
+            let start = ui.add_enabled(
+                !matches!(status, Status::Running { .. }),
+                egui::Button::new("Export WAV"),
+            );
+            identify(&start, "bounce.start");
+            if start.clicked() {
                 let order = Order {
                     name: self.name.clone(),
                     from: self.from,
@@ -152,5 +172,6 @@ impl Export {
                 }
             }
         });
+        identify(&panel.header_response, "bounce");
     }
 }

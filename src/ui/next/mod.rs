@@ -43,6 +43,7 @@ struct Workspace {
     selection: Selection,
     gallery: gallery::Gallery,
     studio: studio::Studio,
+    timeline: timeline::Timeline,
 }
 
 pub struct Shell {
@@ -78,6 +79,7 @@ impl Shell {
                 selection: Selection::None,
                 gallery: gallery::Gallery::default(),
                 studio: studio::Studio::default(),
+                timeline: timeline::Timeline::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -143,6 +145,7 @@ impl eframe::App for Shell {
             self.epoch = view.epoch();
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection = Selection::None;
+            self.workspace.timeline = timeline::Timeline::default();
             self.projects.reset_project();
             self.workspace.studio.reset_project();
             self.ask = Default::default();
