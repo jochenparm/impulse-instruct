@@ -14,14 +14,15 @@ host (`2026-12-11T10:10:26Z` to `10:12:43Z`).
 |---|---|---|---|
 | Commit latency (2-hour jam, default `core.fsync`) | p50 = 9.92 ms, p99 = 18.26 ms, max = 44.22 ms (2,880 commits) | p99 < 50 ms | pass |
 | 128-frame Surge XT audio during 5 commits/s and `git gc` | 0 late slots of 34,120 scheduled slots (0 of 753 commit-overlapping, 0 of 371 GC-overlapping) | no added late blocks | pass |
-| Repo growth over 2 hours (3 Surge XT tracks) | worktree 247.3 KiB, `.git` 3,077.4 KiB pre-GC (2,549.5 KiB post-GC) | bounded growth | pass |
+| Repo growth over 2 hours (3 Surge XT tracks) | worktree 247.3 KiB; `.git` 51.4 MiB on disk pre-GC (3,077.4 KiB logical), 2.49 MiB post-GC | bounded growth | pass |
 | Load times (`HEAD`, `HEAD~2000`, worktree) | worktree 0.95 ms; `HEAD` 6.87 / 6.02 ms; `HEAD~2000` 25.40 / 5.66 ms | fast enough for UI scrub/open | pass |
 
 Decision: use system `git` plumbing with default Linux `core.fsync`
 (`committed,-loose-object` in Git 2.56.1) on one background journal thread and
-proceed to G1. Even `core.fsync=all` (`batch` or `fsync`) stayed under 50 ms on
-this ZFS dataset, so checkpoints or explicit user syncs can use stricter sync
-settings if desired without blocking the background queue.
+proceed to G1, running `git gc` only while playback is stopped (about 1 s for
+10,788 loose objects). Even `core.fsync=all` (`batch` or `fsync`) stayed under
+50 ms on this ZFS dataset, so checkpoints or explicit user syncs can use
+stricter sync settings if desired without blocking the background queue.
 
 ## 1. Commit latency by `core.fsync` mode and change kind (240 steps)
 
@@ -65,9 +66,11 @@ instances and 12 distinct 50,208-byte `.state` blobs, replayed through
 | 90 | 2,160 | 243.5 | 2,353.2 | 8,250 | 36,394 | 0 | 0 |
 | 120 | 2,880 | 247.3 | 3,077.4 | 10,788 | 52,676 | 0 | 0 |
 
-Logical file bytes inside `.git` stay at 3,077.4 KiB (3.01 MiB) before GC;
-`git count-objects -v` reports larger block-allocated loose storage on ZFS
-(52,676 KiB) until `git gc` packs the loose objects.
+While logical file bytes inside `.git` total 3,077.4 KiB (3.01 MiB) before
+GC, loose objects allocate roughly 51.4 MiB (52,676 KiB) on disk on ZFS
+mid-session because each small loose file takes a filesystem block; that is
+what a user's disk meter sees until `git gc` runs (while stopped) and packs
+the 10,788 objects down to 2,549.5 KiB (2.49 MiB).
 
 Full 2,880-commit latency breakdown (default `core.fsync`):
 
