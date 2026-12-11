@@ -383,8 +383,16 @@ fn what_the_user_says_becomes_a_prompt_marked_as_spoken() {
     until(&agents, "the answer", &|| {
         lines().len() >= 2 && agents.status(|s| !s.busy)
     });
-    // The talk attempt hears that its clip became a request.
-    assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    // The talk attempt hears that its clip became a request, and how that
+    // request's turn ended.
+    let asked = heard.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let (landed, said) = asked.answer.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(landed);
+    assert!(
+        said.iter()
+            .any(|l| l.text.starts_with("You asked: add a kick drum")),
+        "{said:?}"
+    );
     // The panel shows the words; the Producer is also told they were spoken.
     assert_eq!(lines()[0], "add a kick drum");
     assert!(
@@ -414,11 +422,8 @@ fn a_clip_that_cannot_be_heard_says_why() {
         said("Could not hear you: the service is away.")
     });
     // The talk attempt hears the same reason, for the ask line.
-    let why = why.recv_timeout(Duration::from_secs(5));
-    assert_eq!(
-        why,
-        Ok(Err("Could not hear you: the service is away.".into()))
-    );
+    let why = why.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(why.unwrap_err(), "Could not hear you: the service is away.");
 
     // Silence is transcribed to nothing, which is not a prompt.
     let silent = outside(Arc::new(Heard::default()), Ok(""));
@@ -431,8 +436,8 @@ fn a_clip_that_cannot_be_heard_says_why() {
     let why = agents.hear(clip(1.0));
     let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
     until(&agents, "the note", &|| said("Heard no words."));
-    let why = why.recv_timeout(Duration::from_secs(5));
-    assert_eq!(why, Ok(Err("Heard no words.".into())));
+    let why = why.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(why.unwrap_err(), "Heard no words.");
 
     // Without a provider, speech in both directions says so.
     let offline = Outside::new(None, "/nonexistent".into()).without_provider();
@@ -464,8 +469,8 @@ fn a_clip_heard_once_another_project_is_open_is_refused_not_asked() {
     let heard = agents.hear(clip(1.0));
     let why = heard.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
-        why,
-        Err("What you said was for the project before; say it again.".into())
+        why.unwrap_err(),
+        "What you said was for the project before; say it again."
     );
     assert!(
         agents.status(|s| s.lines.iter().all(|l| l.who != agent::Who::You)),

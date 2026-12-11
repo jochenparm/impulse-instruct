@@ -38,9 +38,10 @@ pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
     pub(super) error: String,
-    /// Whether the last clip handed over became a request, else why not.
-    pub(super) heard: Option<Receiver<Result<(), String>>>,
 }
+
+/// Whether a clip handed over became a request (and which), else why not.
+pub(super) type Heard = Receiver<Result<agent::Asked, String>>;
 
 /// The window's hiring form. It needs no model: the band lives in the project.
 #[derive(Default)]
@@ -201,16 +202,18 @@ fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
 impl Talk {
     pub(super) fn button(&mut self, ui: &mut Ui, agent: &agent::Handle) -> Option<f32> {
         self.press(ui, agent, egui::Button::new("Hold to talk (F9)"))
+            .0
     }
 
-    /// The same gesture behind another face.
+    /// The same gesture behind another face: the level while it listens,
+    /// and the clip once it is handed over.
     pub(super) fn press(
         &mut self,
         ui: &mut Ui,
         agent: &agent::Handle,
         button: egui::Button<'_>,
-    ) -> Option<f32> {
-        let mut level = None;
+    ) -> (Option<f32>, Option<Heard>) {
+        let (mut level, mut heard) = (None, None);
         let talk = ui.add(button);
         super::probe::identify(&talk, "ask.talk");
         let held = ui.is_enabled()
@@ -229,11 +232,11 @@ impl Talk {
                 self.take = Some(take);
             }
             // Released: close it and hand over what was said.
-            (false, Some(take)) => self.heard = Some(agent.hear(take.stop())),
+            (false, Some(take)) => heard = Some(agent.hear(take.stop())),
             _ => {}
         }
         self.held = held;
-        level
+        (level, heard)
     }
 
     pub(super) fn error(&self) -> &str {
