@@ -46,14 +46,12 @@ fn export_plays_a4(app: &App) {
     let (status, body) = app.post("/api/cmd", place);
     assert_eq!(status, 200, "{body}");
 
-    app.click(&app.by_id("view.timeline"));
-    app.until("Timeline to be the open tab", 5.0, |a| {
-        a.tree()
-            .by_id("view.timeline")?
-            .toggled
-            .filter(|&on| on)
-            .map(|_| ())
-    });
+    app.click(&app.by_id("browser.search"));
+    app.type_text("Audio export");
+    app.key("Escape");
+    let audio_export = app.by_id("browser.files.audio");
+    assert_eq!(audio_export.name(), Some("Audio export"));
+    app.click(&audio_export);
     app.click(&app.by_id("bounce"));
     let stems = app.by_id("bounce.stems");
     assert_eq!(stems.name(), Some("Stems (0)"));
