@@ -24,7 +24,12 @@ for tool in pulseaudio parec; do
   fi
 done
 
-cargo build -p km-host
+# LV2 plugins are scanned only by a helper built with the system's lilv.
+helper_features=()
+if pkg-config --exists lilv-0 2>/dev/null; then
+  helper_features=(--features lv2)
+fi
+cargo build -p km-host "${helper_features[@]}"
 cargo build --test acceptance
 
 # The local_ scenarios play Surge XT in all three formats.

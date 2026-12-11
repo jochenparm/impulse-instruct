@@ -467,12 +467,12 @@ fn run(args: Args) -> anyhow::Result<()> {
         "Kapellmeister",
         native_options,
         Box::new(move |cc| {
+            let shell = ui::Shell::new(cc, api_addr, handle, engine_api, agent);
+            // After the window's theme, which sets the styles the probe changes.
             if let Some(latest) = ui_tree {
                 ui::probe::install(&cc.egui_ctx, latest);
             }
-            Ok(Box::new(ui::Shell::new(
-                cc, api_addr, handle, engine_api, agent,
-            )))
+            Ok(Box::new(shell))
         }),
     );
     log::info!("window closed");

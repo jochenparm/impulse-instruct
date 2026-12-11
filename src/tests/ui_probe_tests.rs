@@ -73,6 +73,13 @@ fn the_probe_keeps_each_frame_with_named_painted_items() {
         crate::ui::widgets::button_emboss(ui, "PLAY", &mut playing);
         let at = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(5.0, 6.0));
         probe::mark(ui, ("note", 3), format_args!("Note {}", 69), at);
+        // Half scrolled out on the left: only the part that shows counts.
+        let clip = ui.clip_rect();
+        let cut =
+            egui::Rect::from_min_size(egui::pos2(clip.left() - 4.0, 60.0), egui::vec2(10.0, 6.0));
+        probe::mark(ui, ("note", 4), "Cut note", cut);
+        let gone = cut.translate(egui::vec2(-20.0, 0.0));
+        probe::mark(ui, ("note", 5), "Hidden note", gone);
     });
     let shot = latest.lock().unwrap().clone().expect("a frame");
     let play = shot
@@ -88,6 +95,13 @@ fn the_probe_keeps_each_frame_with_named_painted_items() {
         .iter()
         .find(|n| n.label.as_deref() == Some("Note 69"));
     assert_eq!(note.and_then(|n| n.bounds), Some([10.0, 40.0, 15.0, 46.0]));
+    let named = |name: &str| shot.nodes.iter().find(|n| n.label.as_deref() == Some(name));
+    let cut = named("Cut note")
+        .and_then(|n| n.bounds)
+        .expect("the part that shows");
+    assert_eq!(cut[2] - cut[0], 6.0, "4 of its 10 points are scrolled out");
+    assert!(named("Hidden note").is_none());
+    assert_eq!(ctx.global_style().animation_time, 0.0, "nothing fades");
     let first = shot.frame;
 
     frame(&ctx, |_| {});
