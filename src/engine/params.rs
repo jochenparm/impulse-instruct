@@ -223,14 +223,15 @@ impl Parameters {
             self.dirty.swap(false, Ordering::AcqRel);
             let notes = events.len();
             for (p, value) in self.info.iter().zip(&self.values) {
+                if !value.pending.load(Ordering::Acquire) {
+                    continue;
+                }
                 if events.len() == events.capacity() {
                     complete = false;
                     self.dirty.store(true, Ordering::Release);
                     break;
                 }
-                if value.pending.load(Ordering::Acquire)
-                    && value.pending.swap(false, Ordering::AcqRel)
-                {
+                if value.pending.swap(false, Ordering::AcqRel) {
                     events.push(Event {
                         kind: EV_PARAM,
                         id: p.id,
@@ -247,5 +248,34 @@ impl Parameters {
         if complete && write != self.in_block.load(Ordering::Relaxed) {
             self.in_block.store(write, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_free_event_can_acknowledge_the_only_pending_knob() {
+        let knobs = [1, 2].map(|id| ParamInfo {
+            id,
+            min: 0.0,
+            max: 1.0,
+            ..ParamInfo::default()
+        });
+        let bank = Parameters::new("two knobs".into(), knobs.into());
+        bank.preview(1, 0.75);
+        bank.project_changed();
+
+        let mut events = Vec::with_capacity(1);
+        bank.drain(&mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].id, events[0].value), (1, 0.75));
+        assert!(!bank.project_applied());
+        bank.block_finished();
+        assert!(
+            bank.project_applied(),
+            "the second knob had no event to send"
+        );
     }
 }

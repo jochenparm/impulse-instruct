@@ -1074,7 +1074,7 @@ fn settled_sounds_follow_the_project_and_the_running_plugin_instance() {
 }
 
 impl Rig {
-    fn boundary(&self, at: supervisor::CaptureAt) -> supervisor::CapturedStates {
+    pub(super) fn boundary(&self, at: supervisor::CaptureAt) -> supervisor::CapturedStates {
         let view = self.handle.view();
         self.supervisor
             .capture_boundary(view.epoch(), view.session.project.rev, at)
@@ -1223,6 +1223,115 @@ fn cursor_boundaries_keep_seeded_states_including_ones_above_one_mib() {
             "cursor boundary lost a {len}-byte seed"
         );
     }
+}
+
+/// Send a press or release directly to the test plugin's embedded gain control.
+/// Destroying this editor during a drag sends its final End to the helper.
+fn sine_editor_button(title: &str, x: i16, pressed: bool) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+
+    let info = std::process::Command::new("xwininfo")
+        .args(["-name", title])
+        .output()
+        .unwrap();
+    assert!(info.status.success(), "native editor {title} must exist");
+    let info = String::from_utf8(info.stdout).unwrap();
+    let id = info
+        .split("Window id: 0x")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let host = u32::from_str_radix(id, 16).unwrap();
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let children = conn.query_tree(host).unwrap().reply().unwrap().children;
+    let [editor] = children[..] else {
+        panic!("expected embedded gain control in {children:?}")
+    };
+    let event = xproto::ButtonPressEvent {
+        response_type: if pressed {
+            xproto::BUTTON_PRESS_EVENT
+        } else {
+            xproto::BUTTON_RELEASE_EVENT
+        },
+        detail: 1,
+        root: conn.setup().roots[screen].root,
+        event: editor,
+        event_x: x,
+        event_y: 10,
+        same_screen: true,
+        ..Default::default()
+    };
+    let mask = if pressed {
+        EventMask::BUTTON_PRESS
+    } else {
+        EventMask::BUTTON_RELEASE
+    };
+    conn.send_event(false, editor, mask, event)
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
+#[test]
+fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let pid = rig.strip().pid.unwrap();
+    let name = format!("Cursor {pid}");
+    let title = format!("{name}: KM Test Sine");
+    rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
+    rig.submit(vec![Command::SetTempo { bpm: 149.0 }]);
+    rig.supervisor.editor(TRACK, true).unwrap();
+    sine_editor_button(&title, 64, true);
+    super::p4::wait_gain(&mut rig, 0.25);
+    // An active CLAP plugin emits its gesture on the audio thread. Run
+    // the source block and finish the helper's turn before capturing.
+    rig.run(4);
+    rig.supervisor.params(TRACK).unwrap();
+    let source = rig.boundary(supervisor::CaptureAt::CursorMove);
+    assert_eq!(source.states[0].2, sine_state(0.25, 0.0));
+    // Closing a dragged editor reports End on the next audio block. Leave
+    // it at the sealed source, as a running audio device would.
+    rig.run(4);
+    rig.supervisor.params(TRACK).unwrap();
+    let wait = Duration::from_secs(5);
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+    source.cursor_applied();
+    drop(source);
+    // Two replies let the supervisor consume notices following the reopen,
+    // before Redo checks the conductor's actual history.
+    for _ in 0..2 {
+        rig.supervisor.state(TRACK).unwrap();
+    }
+    assert!(
+        rig.handle.redo().recv_timeout(wait).unwrap().is_some(),
+        "a source drag erased Redo"
+    );
+
+    // A canceled write leaves its drag valid; a new one after reopening must
+    // also reach the project normally.
+    sine_editor_button(&title, 96, true);
+    super::p4::wait_gain(&mut rig, 0.375);
+    drop(rig.boundary(supervisor::CaptureAt::CursorMove));
+    let handle = rig.handle.clone();
+    let wait_for_gain_edit = |rig: &mut Rig, gain| {
+        rig.wait_for("the native gain change in the project", |_| {
+            let view = handle.view();
+            let track = view.session.project.track(TRACK).unwrap();
+            track.instrument.as_ref().unwrap().params.get(&1) == Some(&gain)
+        });
+    };
+    wait_for_gain_edit(&mut rig, 0.375);
+    sine_editor_button(&title, 128, true);
+    sine_editor_button(&title, 128, false);
+    wait_for_gain_edit(&mut rig, 0.5);
 }
 
 #[test]

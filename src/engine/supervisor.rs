@@ -2149,7 +2149,11 @@ impl State {
                         if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass)))
             });
             let Some((_, slot)) = pending else {
-                return Ok(());
+                return if same_snapshot(view, &self.conductor.view()) {
+                    Ok(())
+                } else {
+                    Err(conductor::REPLACED.into())
+                };
             };
             if Instant::now() >= deadline {
                 return Err(format!("pending plugin parameter change on {}", slot.name));

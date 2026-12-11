@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::engine_tests::{SINE, fixtures, sine_entry, sine_rig, sine_state};
 use crate::agent::sounds::{Sound, Sounds};
-use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
+use crate::command::{At, Author, Command, Created, Session, Transaction, apply_tx};
 use crate::conductor::REPLACED;
 use crate::engine::registry::{Registry, Rescan, Scanning};
 use crate::engine::supervisor::{Preset, SlotKey};
@@ -76,12 +76,28 @@ fn the_browser_lists_who_kept_a_sound_and_when_and_presets_without() {
 fn a_sound_goes_onto_its_track_afresh_in_one_step_the_user_can_undo() {
     let Some(mut rig) = sine_rig() else { return };
     let track = TrackId(0);
+    let slot = SlotKey::Instrument { track };
+    // Hold the callback while the old instrument's plans accumulate. A load
+    // cannot count on its replacement bank being in the very next block.
+    for i in 0..crate::engine::plan_rings().0.plans.slots() {
+        rig.submit(vec![Command::SetMix {
+            track,
+            gain: Some(if i % 2 == 0 { 0.6 } else { 0.7 }),
+            pan: None,
+            mute: None,
+            solo: None,
+        }]);
+        rig.supervisor.slot_state(slot).unwrap(); // publishes the mix plan
+    }
     rig.submit(vec![Command::SetParam {
         track,
         plugin: SINE.into(),
         id: GAIN,
         value: 0.9,
     }]);
+    rig.supervisor.slot_state(slot).unwrap();
+    let bank = rig.handle.shared().controls(track, SINE).unwrap();
+    assert_eq!(bank.current(GAIN), Some(0.9));
     let home = home("load");
     let quiet = sine_state(0.25, 0.0);
     let id = Sounds::at(&home).save(&quiet_sine("you"), &quiet).unwrap();
@@ -98,7 +114,7 @@ fn a_sound_goes_onto_its_track_afresh_in_one_step_the_user_can_undo() {
         rig.run(1);
     };
     assert_eq!(outcome, Ok(()));
-    let slot = SlotKey::Instrument { track };
+    rig.run(1);
     assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
     let view = rig.handle.view();
     let params = |view: &crate::conductor::View| {
@@ -112,7 +128,48 @@ fn a_sound_goes_onto_its_track_afresh_in_one_step_the_user_can_undo() {
     assert_eq!(undone.unwrap().as_deref(), Some("Load Quiet sine"));
     let hand_set = params(&rig.handle.view()).unwrap().1;
     assert_eq!(hand_set.get(&GAIN), Some(&0.9));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.supervisor.slot_state(slot).unwrap() != sine_state(0.9, 0.0) {
+        assert!(
+            Instant::now() < deadline,
+            "undo did not reach the instrument"
+        );
+        rig.run(1);
+    }
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_sound_change_waits_only_for_controls_on_its_own_instrument() {
+    let Some(mut rig) = sine_rig() else { return };
+    let first = TrackId(0);
+    let added = rig.submit(vec![Command::AddTrack {
+        name: "Second".into(),
+        role: None,
+    }]);
+    let [Created::Track(second)] = added.created[..] else {
+        panic!("no second track");
+    };
+    rig.submit(vec![Command::SetInstrument {
+        track: second,
+        plugin: Some(SINE.into()),
+    }]);
+    crate::agent::wait_for_instrument(&rig.handle, second, SINE, Duration::from_secs(5)).unwrap();
+    rig.run(1);
+    rig.submit(vec![Command::SetParam {
+        track: second,
+        plugin: SINE.into(),
+        id: GAIN,
+        value: 0.9,
+    }]);
+    // Withhold the callback: only the second helper has a queued override.
+    let quiet = sine_state(0.25, 0.0);
+    rig.supervisor.set_state(first, quiet.clone()).unwrap();
+    assert_eq!(rig.supervisor.state(first).unwrap(), quiet);
+    let before = rig.supervisor.state(second).unwrap();
+    let refusal = rig.supervisor.set_state(second, quiet).unwrap_err();
+    assert!(refusal.contains("pending plugin parameter"), "{refusal}");
+    assert_eq!(rig.supervisor.state(second).unwrap(), before);
 }
 
 #[test]
