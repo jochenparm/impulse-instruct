@@ -79,6 +79,57 @@ fn full_content(byte: u8) -> Content {
 }
 
 #[test]
+fn live_retry_requires_reopening_a_changed_project_model() {
+    use super::journal_tests::git_out;
+    if !have_git() {
+        return;
+    }
+    for commit_brief in [true, false] {
+        let home = test_dir("live-external-model");
+        let (conductor, projects) = start(&home);
+        projects.checkpoint("Start", Author::User).unwrap();
+        let name = projects.status().name;
+        let dir = home.join("projects").join(&name);
+        std::fs::write(dir.join("notes"), "score").unwrap();
+        git_out(&dir, &["add", "notes"]);
+        edit(&conductor, vec![Command::SetTempo { bpm: 151.0 }]);
+        assert!(projects.checkpoint("Waiting", Author::User).is_err());
+        std::fs::write(dir.join("brief.md"), "external brief").unwrap();
+        if commit_brief {
+            git_out(&dir, &["add", "brief.md"]);
+        }
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=Writer",
+                "-c",
+                "user.email=w@x",
+                "commit",
+                "-qm",
+                "Score",
+            ],
+        );
+        add(&conductor, "Stale edit");
+        let why = projects.checkpoint("Stale", Author::User).unwrap_err();
+        assert!(why.to_lowercase().contains("reopen"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("brief.md")).unwrap(),
+            "external brief"
+        );
+        assert_eq!(git_out(&dir, &["show", "main:brief.md"]), "external brief");
+        projects.open(&name, Author::User).unwrap();
+        assert_eq!(conductor.view().session.project.brief, "external brief");
+        assert_eq!(conductor.view().session.project.tempo.bpm, 151.0);
+        add(&conductor, "Fresh edit");
+        projects.checkpoint("Fresh", Author::User).unwrap();
+        assert_eq!(git_out(&dir, &["show", "main:brief.md"]), "external brief");
+        projects.close(WAIT).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
 fn commands_from_a_previous_epoch_leave_the_current_folder_and_export_untouched() {
     let home = test_dir("folder-epoch");
     let (conductor, projects) = start(&home);
