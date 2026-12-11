@@ -115,15 +115,23 @@ fn ci_next_band_rail() {
     text_is("band.jam.current", "Verse");
     text_is("band.jam.next", "Chorus");
     text_is("band.jam.owed", "All parts ready");
-    let landing = app.by_id("band.jam.landing");
-    let first = landing
-        .name()
-        .unwrap()
-        .strip_prefix("At bar ")
-        .unwrap()
-        .parse::<u32>()
-        .unwrap();
-    click("band.jam.extend");
+    // The expanded Jam card measures its new height after publishing its first
+    // controls. Aim at Extend once the whole button fits inside the band rail.
+    let (extend, first) = app.until("Extend is visible for this section", 5.0, |a| {
+        let tree = a.tree();
+        let rail = tree.by_id("panel.band.resize")?.bounds?;
+        let extend = tree.by_id("band.jam.extend")?;
+        let bounds = extend.bounds?;
+        let landing = tree
+            .by_id("band.jam.landing")?
+            .name()?
+            .strip_prefix("At bar ")?
+            .parse::<u32>()
+            .ok()?;
+        (!extend.disabled && rail[1] <= bounds[1] && bounds[3] <= rail[3])
+            .then(|| (extend.clone(), landing))
+    });
+    app.click(&extend);
     text_is("band.jam.landing", &format!("At bar {}", first + 4));
     click("band.jam.hold");
     app.until("section held and extension disabled", 5.0, |a| {
