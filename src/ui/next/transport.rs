@@ -48,8 +48,8 @@ pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str
 }
 
 impl Transport {
-    /// With `tiles`, also the Swing and Position tiles; then their width,
-    /// the gap before them included.
+    /// With `tiles`, also the Playing at, Swing and Position tiles; then
+    /// their width, the gaps before them included.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -79,11 +79,15 @@ impl Transport {
         let source = source.filter(|&(_, bpm)| {
             view.tempo_source.is_some() || format!("{bpm:.1}") != format!("{:.1}", tempo.bpm)
         });
+        let source = source.filter(|_| tiles);
+        let mut playing_at = 0.0;
         if let Some((source, bpm)) = source {
+            let start = ui.min_rect().right();
             kit::stat(ui, "Playing at", |ui| {
                 let label = ui.label(format!("{source} {bpm:.1} BPM"));
                 probe::identify(&label, "transport.tempo.source");
             });
+            playing_at = ui.min_rect().right() - start;
         }
         let caption = if source.is_some() {
             "Project tempo"
@@ -183,7 +187,7 @@ impl Transport {
         kit::stat(ui, "Position", |ui| {
             probe::identify(&ui.label(at), "transport.position");
         });
-        Some(ui.min_rect().right() - start)
+        Some(playing_at + ui.min_rect().right() - start)
     }
 }
 

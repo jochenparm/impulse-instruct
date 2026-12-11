@@ -166,6 +166,7 @@ impl Shell {
             if let Some(projects) = projects {
                 self.projects
                     .menu(ui, projects, egui::Button::new("Project"))
+                    .inner
                     .show(ui);
             }
             ui.add_space(16.0);

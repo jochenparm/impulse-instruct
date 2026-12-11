@@ -246,7 +246,7 @@ impl Projects {
         ui: &mut Ui,
         projects: &Handle,
         button: egui::Button<'_>,
-    ) -> Activity {
+    ) -> egui::InnerResponse<Activity> {
         let ctx = ui.ctx();
         self.poll(ctx, projects);
         let status = projects.status();
@@ -290,7 +290,7 @@ impl Projects {
                     .map(|_| action.clone())
             });
         }
-        ui.add_enabled_ui(ready, |ui| {
+        let menu = ui.add_enabled_ui(ready, |ui| {
             let (menu, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
                 for (id, label, key, action) in entries {
                     let mut button = egui::Button::new(label);
@@ -306,14 +306,16 @@ impl Projects {
                 }
             });
             probe::identify(&menu, "project.menu");
+            menu
         });
         if let Some(action) = selected {
             self.run(ui.ctx(), projects, action, false);
         }
-        Activity {
+        let activity = Activity {
             busy: self.worker.is_some() || status.busy,
             queued: self.queued,
-        }
+        };
+        egui::InnerResponse::new(activity, menu.inner)
     }
 
     /// Without the autosave of this instance, unsaved work would go with the
