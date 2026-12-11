@@ -57,7 +57,11 @@ impl std::fmt::Display for ClipId {
 /// (Elektron's A:B trig condition); 1:1 plays every pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Cond {
+    /// The pass it plays on, 1..=b.
+    #[schemars(range(min = 1, max = 16))]
     pub a: u8,
+    /// Out of every so many passes, 1..=16.
+    #[schemars(range(min = 1, max = 16))]
     pub b: u8,
 }
 

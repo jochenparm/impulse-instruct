@@ -655,3 +655,26 @@ fn a_players_style_is_part_of_the_project() {
     let line = crate::command::digest::describe(said, &bass().project);
     assert_eq!(line, "told Drummer how to play: Loud.");
 }
+
+#[test]
+fn note_commands_publish_the_limits_they_enforce() {
+    let schema = serde_json::to_value(schemars::schema_for!(Command)).unwrap();
+    let range = |field: &serde_json::Value| (field["minimum"].as_f64(), field["maximum"].as_f64());
+    let edit = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["properties"]["cmd"]["const"] == "edit_notes")
+        .unwrap();
+    let edit = &edit["properties"];
+    assert_eq!(range(&edit["ratchet"]), (Some(1.0), Some(8.0)));
+    assert_eq!(range(&edit["vel"]), (Some(1.0), Some(127.0)));
+    assert_eq!(range(&edit["prob"]), (Some(0.0), Some(1.0)));
+    assert_eq!(range(&edit["len"]), (Some(1.0), None));
+    let spec = &schema["$defs"]["NoteSpec"]["properties"];
+    assert_eq!(range(&spec["ratchet"]), (Some(1.0), Some(8.0)));
+    assert_eq!(range(&spec["pitch"]), (Some(0.0), Some(127.0)));
+    let cond = &schema["$defs"]["Cond"]["properties"];
+    assert_eq!(range(&cond["a"]), (Some(1.0), Some(16.0)));
+    assert_eq!(range(&cond["b"]), (Some(1.0), Some(16.0)));
+}
