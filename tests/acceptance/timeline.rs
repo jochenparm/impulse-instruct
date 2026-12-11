@@ -141,6 +141,9 @@ fn ci_next_timeline_drag() {
     let id = format!("timeline.placement.{t}.{bar}");
     let width = |b: [f64; 4]| b[2] - b[0];
     let before = width(app.by_id(&id).bounds.unwrap());
+    let last_chord = format!("timeline.placement.{keys}.{}", bar * 5);
+    let far_grip = format!("{last_chord}.resize");
+    app.by_id(&far_grip);
     app.click(&app.by_id("timeline.zoom.in"));
     app.until(
         "the placement expands as the timeline zooms in",
@@ -149,6 +152,15 @@ fn ci_next_timeline_drag() {
             let b = app.tree().by_id(&id)?.bounds?;
             (width(b) > before * 1.1).then_some(())
         },
+    );
+    let zoomed = app.tree();
+    assert!(
+        zoomed.by_id(&last_chord).is_some(),
+        "the start of the last chord is visible"
+    );
+    assert!(
+        zoomed.by_id(&far_grip).is_none(),
+        "a clipped block has no resize grip at the viewport edge"
     );
     assert_eq!(
         app.get("/api/project").1["project"]["tracks"][1],
