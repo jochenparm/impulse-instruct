@@ -1,32 +1,38 @@
 //! Step 1, locally: Surge XT plays A4 on the output in each of its formats.
 
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::sound;
-use crate::step02::track_with;
+use crate::step02::{surge, track_with};
 
 fn playing(app: &App) -> Option<bool> {
     app.get("/api/project").1["performance"]["playing"].as_bool()
 }
 
-/// Surge XT from `bundle` on a track, one bar of A4 launched and played.
-fn surge_sounds(bundle: &str, shot: &str) {
-    let home = std::env::var_os("HOME").expect("HOME");
-    let surge = PathBuf::from(home).join(bundle);
-    assert!(surge.exists(), "{} is missing", surge.display());
-    let app = App::start(Opts {
-        plugins: vec![surge],
-        ..Opts::default()
-    });
-    track_with(&app, "Surge XT");
+/// One bar of A4 on the first track, launched.
+pub fn a4_clip(app: &App) {
     let a4 = json!({"cmd": "add_clip", "track": 0, "bars": 1, "launch": true,
                     "notes": [{"start": 0, "len": 3840, "pitch": 69, "vel": 100}]});
     let (status, body) = app.post("/api/cmd", a4);
     assert_eq!(status, 200, "{body}");
+}
 
+/// The level of a steady sound: the middle of its 50 ms peaks. A note
+/// that starts again within them, its old voice still sounding, lifts one
+/// or two of them, not this.
+fn level(samples: &[f32]) -> f32 {
+    let mut peaks: Vec<f32> = samples
+        .chunks(sound::RATE as usize / 20)
+        .map(sound::peak)
+        .collect();
+    peaks.sort_by(f32::total_cmp);
+    peaks[peaks.len() / 2]
+}
+
+/// PLAY, a second of the output, STOP: A4 is heard, at the level this
+/// returns. The window as `shot` while it plays.
+pub fn heard(app: &App, shot: &str) -> f32 {
     app.click(&app.find("PLAY"));
     app.until("the transport to play", 5.0, |a| {
         (playing(a) == Some(true)).then_some(())
@@ -51,6 +57,18 @@ fn surge_sounds(bundle: &str, shot: &str) {
     app.until("the transport to stop", 5.0, |a| {
         (playing(a) == Some(false)).then_some(())
     });
+    level(&samples)
+}
+
+/// Surge XT from `bundle` on a track, one bar of A4 launched and played.
+fn surge_sounds(bundle: &str, shot: &str) {
+    let app = App::start(Opts {
+        plugins: vec![surge(bundle)],
+        ..Opts::default()
+    });
+    track_with(&app, "Surge XT");
+    a4_clip(&app);
+    heard(&app, shot);
 }
 
 #[test]

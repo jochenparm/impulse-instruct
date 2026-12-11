@@ -11,8 +11,8 @@ use crate::app::{App, Opts, PluginWindow};
 
 /// Surge XT's editor at the size it was calibrated at, the same in all
 /// three formats, and the Global Volume slider's handle in it.
-const SURGE_SIZE: (u16, u16) = (1141, 711);
-const GLOBAL_VOLUME: (i32, i32) = (1104, 50);
+pub const SURGE_SIZE: (u16, u16) = (1141, 711);
+pub const GLOBAL_VOLUME: (i32, i32) = (1104, 50);
 /// A point of Surge XT's panel left of that slider, and its colour there:
 /// a tinted grey, which the app's own greys never are.
 const SURGE_PANEL: ((i32, i32), [u8; 3]) = ((1000, 62), [205, 206, 212]);
@@ -33,7 +33,7 @@ pub fn labels_since(app: &App, rev: u64) -> Vec<String> {
         .collect()
 }
 
-fn unsaved(app: &App) -> Option<bool> {
+pub fn unsaved(app: &App) -> Option<bool> {
     app.get("/api/projects").1["current"]["dirty"].as_bool()
 }
 
@@ -46,6 +46,11 @@ pub fn track_with(app: &App, instrument: &str) {
     });
     app.click(&app.near("None", "INSTRUMENT"));
     app.click(&app.find(instrument));
+    until_running(app, instrument);
+}
+
+/// Waits until a strip plays `instrument`.
+pub fn until_running(app: &App, instrument: &str) {
     app.until(&format!("{instrument} to run"), 60.0, |a| {
         let (_, engine) = a.get("/api/engine");
         engine["strips"]
@@ -63,7 +68,7 @@ fn live(app: &App, name: &str) -> Option<(u64, f64)> {
 }
 
 /// Also whether that value is only the default the plugin declares.
-fn live_and_assumed(app: &App, name: &str) -> Option<(u64, f64, bool)> {
+pub fn live_and_assumed(app: &App, name: &str) -> Option<(u64, f64, bool)> {
     let (_, params) = app.get("/api/engine/params?track=0");
     let p = params.as_array()?.iter().find(|p| p["name"] == name)?;
     let assumed = p["assumed"].as_bool().unwrap_or(false);
@@ -71,12 +76,12 @@ fn live_and_assumed(app: &App, name: &str) -> Option<(u64, f64, bool)> {
 }
 
 /// Whether two values of a parameter are the same, as plugins round them.
-fn same(a: f64, b: f64) -> bool {
+pub fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-4
 }
 
 /// The values the project holds for the first track's instrument.
-fn held(app: &App) -> Value {
+pub fn held(app: &App) -> Value {
     let (_, view) = app.get("/api/project");
     view["project"]["tracks"][0]["instrument"]["params"].clone()
 }
@@ -185,7 +190,8 @@ fn ci_02_plugin_window() {
     app.shot_of(&win, "editor-redone");
 }
 
-fn surge(bundle: &str) -> PathBuf {
+/// Surge XT's `bundle` under the home folder, which must have it.
+pub fn surge(bundle: &str) -> PathBuf {
     let home = std::env::var_os("HOME").expect("HOME");
     let path = PathBuf::from(home).join(bundle);
     assert!(path.exists(), "{} is missing", path.display());
@@ -195,7 +201,7 @@ fn surge(bundle: &str) -> PathBuf {
 /// Waits until Surge XT has drawn its window `win`, in front. A new window
 /// can show what was under it before the plugin draws, and a press there
 /// reaches nothing.
-fn surge_drawn(app: &App, win: &PluginWindow) {
+pub fn surge_drawn(app: &App, win: &PluginWindow) {
     let (at, colour) = SURGE_PANEL;
     app.raise(win);
     app.until("Surge XT to draw its window", 30.0, |a| {
