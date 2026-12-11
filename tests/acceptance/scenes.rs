@@ -1,8 +1,42 @@
 use crate::{
     app::{App, Opts},
+    tree::Node,
     window::command,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+fn create(app: &App, commands: Vec<Value>, kind: &str) -> Vec<u64> {
+    let reply = command(app, json!({"cmds":commands}));
+    reply["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id[kind].as_u64().unwrap())
+        .collect()
+}
+fn notes(i: usize) -> Value {
+    let base = [36, 42, 48, 60, 67, 72][i % 6];
+    json!([{"start":0,"len":480,"pitch":base},{"start":960,"len":240,"pitch":base+3},
+           {"start":1680,"len":480,"pitch":base+7},{"start":2880,"len":720,"pitch":base+5}])
+}
+fn clip(track: u64, name: &str, index: usize) -> Value {
+    json!({"cmd":"add_clip","track":track,"name":name,"bars":1,"notes":notes(index)})
+}
+fn assign(scene: u64, track: u64, clip: u64) -> Value {
+    json!({"cmd":"set_scene_clip","scene":scene,"track":track,"clip":clip})
+}
+fn id(scene: u64, track: u64, control: &str) -> String {
+    format!("scenes.cell.{scene}.{track}.{control}")
+}
+fn playing(app: &App, track: u64, clip: u64) -> bool {
+    let p = app.get("/api/project").1;
+    p["performance"]["playing"] == true
+        && p["performance"]["active"][track.to_string()]["clip"] == clip
+}
+fn bounds(node: &Node) -> [f64; 4] {
+    node.bounds.unwrap()
+}
 
 #[test]
 #[ignore = "drives the scene grid and mixer on a virtual display: scripts/acceptance.sh"]
@@ -11,26 +45,291 @@ fn ci_next_scenes() {
         ui: "next",
         ..Opts::default()
     });
-    let track = command(&app, json!({"cmd":"add_track","name":"Kick"}))["created"][0]["track"]
-        .as_u64()
-        .unwrap();
-    let clip = command(&app,json!({"cmd":"add_clip","track":track,"name":"Downbeat","bars":1,"notes":[{"start":0,"len":480,"pitch":36}]}))["created"][0]["clip"].as_u64().unwrap();
-    let scene = command(&app, json!({"cmd":"add_scene","name":"Opening"}))["created"][0]["scene"]
-        .as_u64()
-        .unwrap();
-    command(
+    let names = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"];
+    let tracks = create(
         &app,
-        json!({"cmd":"set_scene_clip","track":track,"clip":clip,"scene":scene}),
+        names
+            .iter()
+            .map(|n| json!({"cmd":"add_track","name":n}))
+            .collect(),
+        "track",
     );
-    let cell = format!("scenes.cell.{scene}.{track}");
-    app.click(&app.by_id(&format!("{cell}.select")));
+    let scenes = create(
+        &app,
+        ["Opening", "Build", "Break", "Return", "Outro"]
+            .iter()
+            .map(|n| json!({"cmd":"add_scene","name":n}))
+            .collect(),
+        "scene",
+    );
+    let voices = ["Downbeat", "Shimmer", "Undertow", "Glass", "Rise", "Answer"];
+    let clips = create(
+        &app,
+        (0..tracks.len() * scenes.len())
+            .map(|i| {
+                let t = i % tracks.len();
+                clip(
+                    tracks[t],
+                    &format!("{} {}", voices[t], i / tracks.len() + 1),
+                    i,
+                )
+            })
+            .collect(),
+        "clip",
+    );
+    let mut setup = vec![json!({"cmd":"set_tempo","bpm":32})];
+    for (i, &track) in tracks.iter().enumerate() {
+        setup.push(json!({"cmd":"set_track_color","track":track,"color":([0,2,7,6,8,10][i])}));
+        setup.push(json!({"cmd":"set_owner","track":track,"owner":(["Pulse","Clock","Low end","Harmony","Melody","Vox"][i])}));
+        for (r, &scene) in scenes.iter().enumerate() {
+            if (r + i) % 5 != 4 {
+                setup.push(assign(scene, track, clips[r * tracks.len() + i]));
+            }
+        }
+    }
+    command(&app, json!({"cmds":setup}));
+    let track = tracks[0];
+    let select = id(scenes[0], track, "select");
+    let launch = id(scenes[0], track, "launch");
+    app.click(&app.by_id("layout.panel.detail"));
+    let body = app.until(
+        "the closed detail panel and populated clip body are drawn",
+        5.0,
+        |app| {
+            let t = app.tree();
+            if t.by_id("layout.panel.detail")?.toggled != Some(false) || t.by_id(&launch).is_none()
+            {
+                return None;
+            }
+            t.by_id(&select).cloned()
+        },
+    );
+    app.click(&body);
+    app.until("selection opens Detail", 5.0, |app| {
+        let t = app.tree();
+        (t.by_id("layout.panel.detail")?.toggled == Some(true)
+            && t.by_id(&select)?.toggled == Some(true))
+        .then_some(())
+    });
     assert_eq!(app.get("/api/project").1["performance"]["playing"], false);
-    app.click(&app.by_id(&format!("{cell}.launch")));
+    assert!(bounds(&app.by_id(&launch))[2] <= bounds(&app.by_id(&select))[0]);
+    app.click(&app.by_id(&launch));
     app.until("clip launch starts playback", 5.0, |app| {
-        let p = app.get("/api/project").1;
-        (p["performance"]["active"][track.to_string()]["clip"] == clip
-            && p["performance"]["playing"] == true)
+        playing(app, track, clips[0]).then_some(())
+    });
+    let next = id(scenes[1], track, "select");
+    app.click(&app.by_id(&id(scenes[1], track, "launch")));
+    app.until("the second clip names its landing bar", 5.0, |app| {
+        app.tree()
+            .by_id(&next)?
+            .value
+            .as_deref()?
+            .starts_with("Queued · bar ")
             .then_some(())
     });
+    app.shot("scenes-queued");
+    app.until(
+        "the queued clip lands and acquires its playhead",
+        12.0,
+        |app| {
+            app.tree()
+                .by_id(&next)?
+                .value
+                .as_deref()?
+                .starts_with("Playing · ")
+                .then_some(())
+        },
+    );
+    assert!(playing(&app, track, clips[tracks.len()]));
+    for (field, cmd) in [("mute", "mute"), ("solo", "solo"), ("arm", "arm")] {
+        app.click(&app.by_id(&format!("mixer.track.{track}.{field}")));
+        let p = app.get("/api/project").1;
+        if cmd == "arm" {
+            assert_eq!(p["performance"]["record"], track);
+        } else {
+            assert_eq!(p["project"]["tracks"][0]["mix"][cmd], true);
+        }
+    }
+    for meter in [
+        "mixer.master.level".to_string(),
+        format!("mixer.track.{track}.level"),
+    ] {
+        let meter = app.by_id(&meter);
+        assert_eq!(meter.role, "Meter");
+        let value = meter.value.unwrap();
+        assert!(
+            value.contains("L ") && value.contains("R ") && value.contains("held"),
+            "{value}"
+        );
+    }
+    let g = app.by_id(&format!("mixer.track.{track}.gain"));
+    app.drag(&g, 0.0, 24.0);
+    assert!(
+        app.get("/api/project").1["project"]["tracks"][0]["mix"]["gain"]
+            .as_f64()
+            .unwrap()
+            < 1.0
+    );
     app.shot("scenes-playing");
+    let divider = app.by_id("panel.detail.resize");
+    app.drag(&divider, 0.0, -140.0);
+    app.until(
+        "the entire track selector fits above the expanded Detail",
+        5.0,
+        |app| {
+            let t = app.tree();
+            let viewport = bounds(t.find("Kick mixer viewport")?);
+            let selector = bounds(t.by_id(&format!("mixer.track.{track}.select"))?);
+            let detail = bounds(t.by_id("panel.detail.resize")?);
+            (selector[1] >= viewport[1] && selector[3] <= viewport[3] && viewport[3] <= detail[3])
+                .then_some(())
+        },
+    );
+    app.shot("scenes-expanded-detail");
+    app.drag(&app.by_id("panel.detail.resize"), 0.0, 140.0);
+    command(&app, json!({"cmd":"stop"}));
+    let empty = id(scenes[0], tracks[4], "select");
+    app.click(&app.by_id(&empty));
+    let add = format!("scene.{}.track.{}.clip.add", scenes[0], tracks[4]);
+    app.click(&app.by_id(&add));
+    let created = app.until("the new clip is assigned and selected", 5.0, |app| {
+        let p = app.get("/api/project").1;
+        app.tree().by_id(&empty)?.toggled.filter(|b| *b)?;
+        p["project"]["scenes"][0]["clips"][tracks[4].to_string()].as_u64()
+    });
+    app.right_click(&app.by_id(&empty));
+    app.click(&app.by_id(&format!("clip.{created}.lock")));
+    app.until("the cell exposes its lock", 5.0, |app| {
+        (app.tree().by_id(&empty)?.value.as_deref() == Some("Locked")).then_some(())
+    });
+    app.right_click(&app.by_id(&empty));
+    app.click(&app.by_id(&format!("clip.{created}.remove")));
+    app.until("removing the clip clears its slot", 5.0, |app| {
+        (app.tree().by_id(&empty)?.value.as_deref() == Some("Empty")).then_some(())
+    });
+    stress(&app, &tracks, &scenes);
+}
+
+/// A filled 32-track by 64-scene set, with a different note miniature per cell.
+/// Only intersecting cells enter the real window's widget and paint lists.
+fn stress(app: &App, initial_tracks: &[u64], initial_scenes: &[u64]) {
+    let mut tracks = initial_tracks.to_vec();
+    tracks.extend(create(
+        app,
+        (tracks.len()..32)
+            .map(|i| json!({"cmd":"add_track","name":format!("Track {i}")}))
+            .collect(),
+        "track",
+    ));
+    let mut scenes = initial_scenes.to_vec();
+    scenes.extend(create(
+        app,
+        (scenes.len()..64)
+            .map(|i| json!({"cmd":"add_scene","name":format!("Scene {i}")}))
+            .collect(),
+        "scene",
+    ));
+    // Batch related clips and their assignments into small transactions.
+    for (chunk, rows) in scenes.chunks(8).enumerate() {
+        let mut commands = Vec::new();
+        for (row, _) in rows.iter().enumerate() {
+            for (col, &track) in tracks.iter().enumerate() {
+                commands.push(clip(
+                    track,
+                    &format!("Part {}.{}", chunk * 8 + row + 1, col + 1),
+                    col + row,
+                ));
+            }
+        }
+        let clips = create(app, commands, "clip");
+        let assigned: Vec<_> = rows
+            .iter()
+            .flat_map(|&scene| tracks.iter().map(move |&track| (scene, track)))
+            .zip(clips)
+            .map(|((scene, track), clip)| assign(scene, track, clip))
+            .collect();
+        command(app, json!({"cmds":assigned}));
+    }
+    let tree = app.until("the full stress project reaches the window", 5.0, |app| {
+        let tree = app.tree();
+        let launch = tree.by_id(&id(scenes[0], tracks[0], "launch"))?;
+        if launch.name() != Some("Launch Part 1.1") {
+            return None;
+        }
+        tree.by_id(&format!("mixer.track.{}.select", tracks[6]))?;
+        Some(tree)
+    });
+    // Owned and unowned strips have the same baseline under their columns.
+    for control in ["gain", "select"] {
+        let owned = bounds(
+            tree.by_id(&format!("mixer.track.{}.{control}", tracks[0]))
+                .unwrap(),
+        );
+        let unowned = bounds(
+            tree.by_id(&format!("mixer.track.{}.{control}", tracks[6]))
+                .unwrap(),
+        );
+        assert_eq!(
+            [owned[1], owned[3]],
+            [unowned[1], unowned[3]],
+            "aligned {control}"
+        );
+    }
+    let visible = tree
+        .all(|n| {
+            n.id.as_deref()
+                .is_some_and(|id| id.starts_with("scenes.cell.") && id.ends_with(".select"))
+        })
+        .len();
+    assert!((1..32 * 64).contains(&visible), "{visible} drawn cells");
+    let track = tracks[0];
+    let header = format!("track.{track}.select");
+    let fader = format!("mixer.track.{track}.gain");
+    let fixed = [header.as_str(), &fader, "mixer.master.gain"].map(|id| bounds(&app.by_id(id)));
+    let first = id(scenes[0], track, "select");
+    let y = bounds(&app.by_id(&first))[1];
+    app.scroll_down(&app.by_id(&first));
+    app.until("one notch scrolls the rows", 5.0, |app| {
+        let t = app.tree();
+        let moved = t.by_id(&first).is_none_or(|n| bounds(n)[1] < y - 1.0);
+        moved.then_some(())
+    });
+    assert_eq!(
+        [header.as_str(), &fader, "mixer.master.gain"].map(|id| bounds(&app.by_id(id))),
+        fixed
+    );
+    command(app, json!({"cmd":"play"}));
+    let middle = id(scenes[2], track, "select");
+    let master = bounds(&app.by_id("mixer.master.gain"));
+    let old_left = bounds(&app.by_id(&id(scenes[2], tracks[1], "launch")))[0];
+    {
+        let _shift = app.hold("shift");
+        app.scroll_down(&app.by_id(&middle));
+    }
+    app.until(
+        "the second column and its strip follow horizontal scroll together",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            let launch = bounds(tree.by_id(&id(scenes[2], tracks[1], "launch"))?)[0];
+            let strip = bounds(tree.by_id(&format!("mixer.track.{}.select", tracks[1]))?)[0];
+            (launch < old_left - 1.0 && (strip - launch).abs() <= 8.0).then_some(())
+        },
+    );
+    assert_eq!(bounds(&app.by_id("mixer.master.gain")), master);
+    let frame = app.tree().frame;
+    let start = Instant::now();
+    let elapsed_frames = app.until(
+        "the populated scene grid keeps painting during playback",
+        10.0,
+        |app| {
+            let n = app.tree().frame.saturating_sub(frame);
+            (n >= 30).then_some(n)
+        },
+    );
+    eprintln!(
+        "32×64: {visible} visible cells, {elapsed_frames} frames in {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
+    app.shot("scenes-32x64");
 }

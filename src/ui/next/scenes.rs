@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{
     agent::jam::Sections,
-    command::{At, Author, Command, Transaction},
-    conductor::{Handle, View},
+    command::{At, Author, Command, Created, Refusal, Transaction},
+    conductor::{Done, Handle, View},
     model::{Clip, ClipId, Project, Scene, SceneId, Track, TrackId},
     ui::probe,
 };
@@ -26,6 +26,8 @@ use std::{
 #[derive(Clone, Default)]
 struct State {
     epoch: u64,
+    pending: Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>,
+    error: Option<String>,
     immediate: bool,
     rename: Option<(SceneId, String)>,
     cache: cells::Cache,
@@ -41,9 +43,39 @@ struct Frame<'a> {
     owners: BTreeMap<String, String>,
     handle: &'a Handle,
     at: At,
+    created: std::cell::RefCell<Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>>,
 }
 
 impl Frame<'_> {
+    fn create_clip(&self, track: &Track, scene: Option<&Scene>) {
+        let clip = ClipId(self.view.session.project.next_id);
+        let mut cmds = vec![Command::AddClip {
+            track: track.id,
+            name: None,
+            bars: None,
+            notes: None,
+            launch: Some(false),
+        }];
+        if let Some(s) = scene {
+            cmds.push(Command::SetSceneClip {
+                scene: s.id,
+                track: track.id,
+                clip: Some(clip),
+            });
+        }
+        // Refuse the whole edit if a concurrent creator has consumed this ID.
+        let result = self.handle.submit_expecting(
+            Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: "Add clip".into(),
+                cmds,
+            },
+            vec![Created::Clip(clip)],
+            self.view.epoch(),
+        );
+        self.created.replace(Some(result));
+    }
     fn launch(&self, label: &str, cmd: Command) {
         let mut cmds = vec![cmd];
         if !self.playing && matches!(cmds[0], Command::LaunchClip { .. }) {
@@ -95,6 +127,16 @@ fn visible(offset: f32, span: f32, pitch: f32, count: usize) -> Range<usize> {
         ..(((offset + span) / pitch).ceil() as usize).min(count)
 }
 
+fn with_previews<'a, T: Clone>(
+    current: &'a [T],
+    future: Option<&[T]>,
+) -> std::borrow::Cow<'a, [T]> {
+    match future {
+        Some(extra) if !extra.is_empty() => std::borrow::Cow::Owned([current, extra].concat()),
+        _ => std::borrow::Cow::Borrowed(current),
+    }
+}
+
 pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Workspace) {
     let view = workspace.handle.view();
     let (playing, tick) = workspace.handle.clock();
@@ -106,6 +148,20 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
             epoch: view.epoch(),
             ..State::default()
         };
+    }
+    if let Some(result) = state.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+        state.pending = None;
+        match result {
+            Ok(done) => {
+                if let Some(Created::Clip(id)) = done.created.first()
+                    && let Some((track, _)) = view.session.project.clip(*id)
+                {
+                    workspace.selection = Selection::Clip(track.id, *id);
+                    window.detail = true;
+                }
+            }
+            Err(err) => state.error = Some(err.to_string()),
+        }
     }
     state.cache.refresh(&view, project);
     let (sections, owners) = workspace.agent.status(|s| {
@@ -158,6 +214,9 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
             song::menu(ui, project, &view, playing, tick as u64, handle)
         });
         named(song.response, "song.chain");
+        if let Some(error) = state.error.as_deref() {
+            ui.colored_label(t::METER_CLIP, error);
+        }
     });
     let frame = Frame {
         view: &view,
@@ -167,6 +226,7 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
         sections,
         owners,
         handle,
+        created: Default::default(),
         at: if state.immediate {
             At::Now
         } else {
@@ -178,14 +238,29 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
     let split = avail.left() + label_width;
     let top = (avail.top() + t::SPACE_XXL).min(avail.bottom());
     // On small windows keep a row accessible. Strips scroll internally if needed.
-    let strip_height = (t::METER_LENGTH + t::ROW_HEIGHT + t::SPACE_XXXL * 2.0)
+    let strip_height = (t::METER_LENGTH + t::ROW_HEIGHT * 3.0 + t::SPACE_XXXL)
         .min((avail.bottom() - top - t::CLIP_HEIGHT - t::SPACE_SM).max(t::ROW_HEIGHT));
     let bottom = (avail.bottom() - strip_height).max(top);
     let body = Rect::from_min_max(pos2(split, top), pos2(avail.right(), bottom));
     if !body.is_positive() {
+        ui.data_mut(|d| d.insert_temp(id, state));
         return;
     }
-    let n = project.tracks.len();
+    // Append genuinely new objects from the published preview without moving
+    // existing controls. They become editable only after the landing tick.
+    let pending = view
+        .upcoming
+        .as_ref()
+        .filter(|u| u.landing_bar > frame.tick);
+    let rows = with_previews(
+        &project.scenes,
+        pending.map(|_| state.cache.future_rows.as_slice()),
+    );
+    let columns = with_previews(
+        &project.tracks,
+        pending.map(|_| state.cache.future_columns.as_slice()),
+    );
+    let n = columns.len();
     let pitch = t::CLIP_WIDTH.max(body.width() / n.max(1) as f32);
     let row = t::CLIP_HEIGHT + t::SPACE_XS;
     let mut content = child(ui, "cells", body, body);
@@ -195,13 +270,13 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
         .auto_shrink([false, false])
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
-            ui.set_min_size(vec2(pitch * n as f32, row * project.scenes.len() as f32));
+            ui.set_min_size(vec2(pitch * n as f32, row * rows.len() as f32));
             let tracks = visible(viewport.left(), viewport.width(), pitch, n);
-            let rows = visible(viewport.top(), viewport.height(), row, project.scenes.len());
-            for ri in rows.clone() {
-                let scene = &project.scenes[ri];
+            let visible_rows = visible(viewport.top(), viewport.height(), row, rows.len());
+            for ri in visible_rows.clone() {
+                let scene = &rows[ri];
                 for ti in tracks.clone() {
-                    let track = &project.tracks[ti];
+                    let track = &columns[ti];
                     let rect = Rect::from_min_size(
                         origin + vec2(ti as f32 * pitch, ri as f32 * row),
                         vec2(pitch - t::SPACE_XS, t::CLIP_HEIGHT),
@@ -221,18 +296,29 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
                     }
                 }
             }
-            (origin, rows, tracks)
+            (origin, visible_rows, tracks)
         });
-    let (origin, rows, tracks) = scrolled.inner;
+    let (origin, visible_rows, tracks) = scrolled.inner;
     let labels = Rect::from_min_max(pos2(avail.left(), top), pos2(split, bottom));
-    for ri in rows {
-        let scene = &project.scenes[ri];
+    for ri in visible_rows {
+        let scene = &rows[ri];
         let rect = Rect::from_min_size(
             pos2(avail.left(), origin.y + ri as f32 * row),
             vec2(label_width - t::SPACE_XS, t::CLIP_HEIGHT),
         );
         let mut part = child(ui, ("row", scene.id), rect, labels);
-        cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename);
+        if let Some(up) = pending.filter(|_| ri >= project.scenes.len()) {
+            named(
+                part.label(format!(
+                    "{} · bar {}",
+                    scene.name,
+                    up.landing_bar / frame.bar() + 1
+                )),
+                &format!("scene.{}.preview", scene.id.0),
+            );
+        } else {
+            cells::scene_label(&mut part, rect, scene, &frame, &mut state.rename);
+        }
     }
     let footer = Rect::from_min_max(pos2(avail.left(), bottom), avail.max);
     let levels = workspace
@@ -253,10 +339,21 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
     );
     let right = Rect::from_min_max(pos2(split, avail.top()), avail.max);
     for ti in tracks {
-        let track = &project.tracks[ti];
+        let track = &columns[ti];
         let x = origin.x + ti as f32 * pitch;
         let heading = Rect::from_min_max(pos2(x, avail.top()), pos2(x + pitch - t::SPACE_XS, top));
         let mut header = child(ui, ("header", track.id), heading, right);
+        if let Some(up) = pending.filter(|_| ti >= project.tracks.len()) {
+            named(
+                header.label(format!(
+                    "{} · bar {}",
+                    track.name,
+                    up.landing_bar / frame.bar() + 1
+                )),
+                &format!("track.{}.preview", track.id.0),
+            );
+            continue;
+        }
         let chip = kit::track_chip(
             &mut header,
             &format!("track.{}.select", track.id.0),
@@ -264,7 +361,40 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
             color(track),
             matches!(workspace.selection,Selection::Track(id)|Selection::Clip(id,_) if id==track.id),
         );
+        let chip = chip.interact(egui::Sense::click_and_drag());
         chip.dnd_set_drag_payload(DragPayload::Track(track.id));
+        chip.context_menu(|ui| {
+            if named(
+                ui.button("Add clip"),
+                &format!("track.{}.clip.add", track.id.0),
+            )
+            .clicked()
+            {
+                frame.create_clip(track, None);
+                ui.close();
+            }
+            cells::lock(
+                ui,
+                &frame,
+                crate::model::LockTarget::Track(track.id),
+                &format!("track.{}.lock", track.id.0),
+            );
+            for clip in &track.clips {
+                if named(ui.button(&clip.name), &format!("clip.{}.select", clip.id.0)).clicked() {
+                    select = Some(Selection::Clip(track.id, clip.id));
+                    ui.close();
+                }
+            }
+            if named(
+                ui.button("Remove track"),
+                &format!("track.{}.remove", track.id.0),
+            )
+            .clicked()
+            {
+                handle.user("Remove track", Command::RemoveTrack { track: track.id });
+                ui.close();
+            }
+        });
         if chip.clicked() {
             select = Some(Selection::Track(track.id));
         }
@@ -287,6 +417,10 @@ pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Worksp
     if let Some(selected) = select {
         workspace.selection = selected;
         window.detail = true;
+    }
+    if let Some(pending) = frame.created.take() {
+        state.pending = Some(pending);
+        state.error = None;
     }
     ui.advance_cursor_after_rect(avail);
     ui.data_mut(|d| d.insert_temp(id, state));

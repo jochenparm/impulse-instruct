@@ -2,14 +2,22 @@ use super::*;
 use crate::{command::Author, model::LockTarget};
 use egui::{Align2, FontId, Role, Sense, Shape, Stroke, StrokeKind, WidgetInfo};
 
+#[derive(Clone, Default)]
+struct Miniature {
+    source: Weak<Clip>,
+    segments: Vec<(f32, f32, f32)>,
+}
+
 /// Normalized note segments. Unchanged clips share their Arc between conductor
 /// snapshots, even when another track or the transport changes.
 #[derive(Clone, Default)]
 pub(super) struct Cache {
     view: Weak<View>,
-    notes: BTreeMap<ClipId, (Weak<Clip>, Vec<(f32, f32, f32)>)>,
+    notes: BTreeMap<ClipId, Miniature>,
     previews: BTreeMap<(SceneId, TrackId), Option<Arc<Clip>>>,
     authors: String,
+    pub future_rows: Vec<Arc<Scene>>,
+    pub future_columns: Vec<Arc<Track>>,
 }
 impl Cache {
     pub fn refresh(&mut self, view: &Arc<View>, audible: &Project) {
@@ -17,10 +25,26 @@ impl Cache {
             return;
         }
         self.view = Arc::downgrade(view);
-        self.notes.retain(|_, (c, _)| c.strong_count() > 0);
+        self.notes.retain(|_, c| c.source.strong_count() > 0);
         self.previews.clear();
+        self.future_rows.clear();
+        self.future_columns.clear();
         self.authors.clear();
         let Some(up) = &view.upcoming else { return };
+        self.future_rows.extend(
+            up.project
+                .scenes
+                .iter()
+                .filter(|s| audible.scene(s.id).is_none())
+                .cloned(),
+        );
+        self.future_columns.extend(
+            up.project
+                .tracks
+                .iter()
+                .filter(|t| audible.track(t.id).is_none())
+                .cloned(),
+        );
         self.authors = up
             .authors
             .iter()
@@ -55,7 +79,10 @@ impl Cache {
     }
 
     fn miniature(&mut self, clip: &Arc<Clip>) -> &[(f32, f32, f32)] {
-        let (source, points) = self.notes.entry(clip.id).or_default();
+        let Miniature {
+            source,
+            segments: points,
+        } = self.notes.entry(clip.id).or_default();
         if !source.ptr_eq(&Arc::downgrade(clip)) {
             *source = Arc::downgrade(clip);
             points.clear();
@@ -134,7 +161,17 @@ pub(super) fn draw(
 ) -> Option<Selection> {
     let id = format!("scenes.cell.{}.{}", scene.id.0, track.id.0);
     let ui = child(ui, &id, rect, rect);
-    let id_clip = scene.clips.get(&track.id).copied();
+    let future = frame
+        .view
+        .upcoming
+        .as_ref()
+        .is_some_and(|u| u.landing_bar > frame.tick)
+        && (frame.project.scene(scene.id).is_none() || frame.project.track(track.id).is_none());
+    let id_clip = if future {
+        None
+    } else {
+        scene.clips.get(&track.id).copied()
+    };
     let current = id_clip.and_then(|id| track.clips.iter().find(|c| c.id == id));
     let up = frame
         .view
@@ -169,7 +206,7 @@ pub(super) fn draw(
         format!(
             "{label} · bar {} · in {} beats",
             u.landing_bar / bar + 1,
-            (u.landing_bar - frame.tick).div_ceil(u64::from(crate::model::PPQ))
+            (u.landing_bar - frame.tick).div_ceil(bar / u64::from(frame.project.tempo.num))
         )
     } else if let Some(u) = queued {
         format!("Queued · bar {}", u.landing_bar / bar + 1)
@@ -222,13 +259,14 @@ pub(super) fn draw(
         }
         body.min.x = play.right();
     }
-    let r = action(
-        &ui,
-        body,
-        &format!("{id}.select"),
-        &format!("{} · {} · {name}", scene.name, track.name),
-        selected,
-    );
+    let label = format!("{} · {} · {name}", scene.name, track.name);
+    let r = if future {
+        let r = ui.interact(body, ui.make_persistent_id(&id), Sense::hover());
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
+        named(r, &format!("{id}.preview"))
+    } else {
+        action(&ui, body, &format!("{id}.select"), &label, selected)
+    };
     let state = if message.is_empty() {
         if locked {
             "Locked"
@@ -258,6 +296,20 @@ pub(super) fn draw(
         );
     } else if owed.is_some() {
         dashed(&ui, rect, accent);
+    }
+    if agent && change.is_some() {
+        let point = rect.right_top() + vec2(-t::SPACE_SM, t::SPACE_SM);
+        ui.painter().circle_filled(point, t::SPACE_XS, t::AGENT);
+    } else if next.is_some() && owed.is_none() && display.is_some() {
+        let point = rect.right_top() + vec2(-t::SPACE_MD, t::SPACE_SM);
+        ui.painter().add(Shape::line(
+            vec![
+                point + vec2(-t::SPACE_XS, 0.0),
+                point + vec2(0.0, t::SPACE_XS),
+                point + vec2(t::SPACE_SM, -t::SPACE_XS),
+            ],
+            Stroke::new(t::STROKE_WIDTH, t::AGENT_TEXT),
+        ));
     }
     if display.is_some() {
         let text = if locked {
@@ -327,6 +379,9 @@ pub(super) fn draw(
             Stroke::new(t::STROKE_WIDTH, ink),
         );
     }
+    if future {
+        return None;
+    }
     if let Some(c) = current {
         r.dnd_set_drag_payload(DragPayload::Clip(c.id));
     }
@@ -358,7 +413,46 @@ fn assign(frame: &Frame, scene: &Scene, track: &Track, clip: Option<ClipId>) {
         },
     );
 }
+pub(super) fn lock(ui: &mut Ui, frame: &Frame, target: LockTarget, id: &str) {
+    let locked = frame.project.is_locked(target);
+    let label = if locked { "Unlock" } else { "Lock" };
+    if named(ui.button(label), id).clicked() {
+        frame.handle.user(
+            label,
+            if locked {
+                Command::Unlock { target }
+            } else {
+                Command::Lock { target }
+            },
+        );
+        ui.close();
+    }
+}
+
 fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
+    if named(
+        ui.button("Add clip here"),
+        &format!("scene.{}.track.{}.clip.add", scene.id.0, track.id.0),
+    )
+    .clicked()
+    {
+        frame.create_clip(track, Some(scene));
+        ui.close();
+    }
+    if let Some(&clip) = scene.clips.get(&track.id) {
+        lock(
+            ui,
+            frame,
+            LockTarget::Clip(clip),
+            &format!("clip.{}.lock", clip.0),
+        );
+        if named(ui.button("Remove clip"), &format!("clip.{}.remove", clip.0)).clicked() {
+            frame
+                .handle
+                .user("Remove clip", Command::RemoveClip { clip });
+            ui.close();
+        }
+    }
     for (id, name) in std::iter::once((None, "Leave playing"))
         .chain(track.clips.iter().map(|c| (Some(c.id), c.name.as_str())))
     {
@@ -443,10 +537,12 @@ pub(super) fn scene_label(
         && *id == scene.id
     {
         let mut edit = child(ui, ("rename", scene.id), body, body);
-        let text = edit.text_edit_singleline(name);
-        if text.gained_focus() {
-            text.request_focus();
-        }
+        let text = edit.add(
+            egui::TextEdit::singleline(name)
+                .id(Id::unique(("scenes.rename", scene.id)))
+                .desired_width(body.width()),
+        );
+        named(text.clone(), &format!("scene.{}.name", scene.id.0));
         if named(
             edit.small_button("Save"),
             &format!("scene.{}.save", scene.id.0),
@@ -472,10 +568,49 @@ pub(super) fn scene_label(
             playing,
         );
         r.dnd_set_drag_payload(DragPayload::Scene(scene.id));
-        let bars = slot
-            .filter(|s| s.scene == scene.id)
-            .map(|s| u64::from(s.bars))
-            .unwrap_or_else(|| {
+        let bar = frame.bar();
+        let launch = scene
+            .clips
+            .iter()
+            .filter_map(|(track, clip)| {
+                frame
+                    .view
+                    .active_at(*track, frame.tick)
+                    .filter(|a| a.clip == *clip && a.launch <= frame.tick)
+                    .map(|a| a.launch)
+            })
+            .min();
+        let song_position = frame
+            .current_slot()
+            .filter(|&i| frame.project.song.slots[i].scene == scene.id)
+            .map(|i| {
+                let song = &frame.project.song;
+                let transport = frame.view.session.perf.song.as_ref().unwrap();
+                let elapsed = (frame.tick - transport.start) / bar;
+                let cycle = if song.looped {
+                    elapsed / song.bars() * song.bars()
+                } else {
+                    0
+                };
+                let before: u64 = song.slots[..i].iter().map(|s| u64::from(s.bars)).sum();
+                (
+                    transport.start + (cycle + before) * bar,
+                    u64::from(song.slots[i].bars),
+                )
+            });
+        let (start, bars) = song_position.unwrap_or_else(|| {
+            let start = launch.unwrap_or(frame.tick);
+            let section = frame
+                .sections
+                .as_ref()
+                .filter(|s| s.current == Some(scene.id) && launch.is_some())
+                .map(|s| {
+                    (u64::from(s.switch_bar) * bar)
+                        .saturating_sub(start)
+                        .div_ceil(bar)
+                        .max(1)
+                });
+            let bars = section.unwrap_or_else(|| {
                 scene
                     .clips
                     .iter()
@@ -487,10 +622,12 @@ pub(super) fn scene_label(
                             .iter()
                             .find(|c| c.id == *id)
                     })
-                    .map(|c| u64::from(c.len).div_ceil(frame.bar()))
+                    .map(|c| u64::from(c.len).div_ceil(bar))
                     .max()
                     .unwrap_or(1)
             });
+            (start, bars)
+        });
         let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(body));
         p.text(
             body.left_top() + vec2(t::SPACE_XS, t::SPACE_XS),
@@ -519,18 +656,6 @@ pub(super) fn scene_label(
             dashed(ui, rect, if next { t::AGENT } else { t::TEXT_MUTED });
         }
         if playing {
-            let start = frame
-                .sections
-                .as_ref()
-                .filter(|s| s.current == Some(scene.id))
-                .map(|s| u64::from(s.switch_bar).saturating_sub(bars) * frame.bar())
-                .or_else(|| {
-                    scene
-                        .clips
-                        .keys()
-                        .find_map(|t| frame.view.active_at(*t, frame.tick).map(|a| a.launch))
-                })
-                .unwrap_or(0);
             let length = bars * frame.bar();
             let frac = (frame.tick.saturating_sub(start) % length) as f32 / length as f32;
             p.line_segment(
@@ -544,6 +669,7 @@ pub(super) fn scene_label(
         egui::Popup::menu(&r).show(|ui| {
             if named(ui.button("Rename"), &format!("scene.{}.rename", scene.id.0)).clicked() {
                 *rename = Some((scene.id, scene.name.clone()));
+                ui.memory_mut(|m| m.request_focus(Id::unique(("scenes.rename", scene.id))));
                 ui.close();
             }
             if named(
@@ -558,5 +684,55 @@ pub(super) fn scene_label(
                 ui.close();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{conductor::Upcoming, model::Role};
+
+    #[test]
+    fn upcoming_new_tracks_and_scenes_are_read_from_the_future_snapshot() {
+        let track = TrackId(2);
+        let id = ClipId(3);
+        let scene = SceneId(4);
+        let clip = Arc::new(Clip {
+            id,
+            name: "Arrival".into(),
+            len: 3840,
+            notes: Default::default(),
+            next_note: 1,
+            automation: vec![],
+        });
+        let mut lane = Track::new(track, "Lead".into(), Role::Lead);
+        lane.clips.push(clip.clone());
+        let next = Project {
+            tracks: vec![Arc::new(lane)],
+            scenes: vec![Arc::new(Scene {
+                id: scene,
+                name: "Build".into(),
+                clips: [(track, id)].into(),
+            })],
+            ..Default::default()
+        };
+        let mut view = View::default();
+        view.upcoming = Some(Upcoming {
+            project: next,
+            performance: Default::default(),
+            landing_bar: 3840,
+            authors: vec![Author::Agent("Melody".into())],
+        });
+        let view = Arc::new(view);
+        let mut cache = Cache::default();
+        cache.refresh(&view, &view.session.project);
+        assert_eq!(cache.future_columns[0].id, track);
+        assert_eq!(cache.future_rows[0].id, scene);
+        assert!(Arc::ptr_eq(
+            cache.previews[&(scene, track)].as_ref().unwrap(),
+            &clip
+        ));
+        assert_eq!(cache.authors, "Melody");
+        assert!(view.session.project.tracks.is_empty());
     }
 }
