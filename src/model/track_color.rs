@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, de::Error};
 use super::Track;
 
 /// Number of track colours, separate from the colour reserved for agents.
-pub const TRACK_COLORS: u8 = 16;
+pub const TRACK_COLORS: u8 = 12;
 
 pub(super) fn missing() -> u8 {
     // Only a missing field in an old project can produce this marker.
