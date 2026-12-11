@@ -469,6 +469,7 @@ impl PianoRoll {
         }
         for n in clip.notes.iter() {
             if let Some(r) = grid.note_rect(n.start, n.len, n.pitch) {
+                super::probe::mark(ui, (clip.id, n.id), format_args!("Note {}", n.id), r);
                 painter.rect_filled(r, 1.0, theme::note_color(n.pitch));
                 // A note that may skip a pass is dimmed by its chance of being left out.
                 if n.prob < 1.0 {

@@ -184,7 +184,6 @@ impl Panel {
                                 || ((before - p.min) / (p.max - p.min)) as f32,
                                 |d| d.position,
                             );
-                            let label: String = p.name.chars().take(11).collect();
                             ui.push_id(p.id, |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(64.0);
@@ -196,7 +195,7 @@ impl Panel {
                                         ParamMode::Free
                                     };
                                     let (changed, toggle) =
-                                        widgets::knob(ui, &label, &mut norm, mode, 47.0);
+                                        widgets::knob(ui, &p.name, &mut norm, mode, 47.0);
                                     if toggle {
                                         let cmd = if locked {
                                             Command::Unlock { target }
