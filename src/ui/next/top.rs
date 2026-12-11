@@ -29,12 +29,14 @@ fn part<R>(
 /// its last width, so it comes back once that fits again.
 #[derive(Clone, Copy, Debug, Default)]
 struct Parts {
-    /// The project card and the transport up to the Time tile.
+    /// The project card's mark and the transport up to the Time tile.
     left: f32,
     /// What the card's fixed width adds to the card.
     spare: f32,
-    /// The Swing and Position tiles.
+    /// The Playing at, Swing and Position tiles.
     tiles: f32,
+    /// What the project's name and state add to the card.
+    name: f32,
     /// The engine readout without its words, with the project's activity.
     readout: f32,
     /// What the readout's words add to it.
@@ -48,6 +50,7 @@ struct Split {
     readout: bool,
     spare: bool,
     tiles: bool,
+    name: bool,
     /// The widest the left side may draw; past it the side is cut off.
     left: f32,
     ask: f32,
@@ -55,16 +58,21 @@ struct Split {
 
 /// Fit the top row's parts into `row`. Until the ask line has its minimum,
 /// the readout's words give way, then the whole readout, the card's spare
-/// width, then the Swing and Position tiles; the left side never takes the
-/// ask line's minimum. The ask line takes the rest, up to its own width.
-/// A gap follows the left side, and another comes before the readout.
+/// width, the Playing at, Swing and Position tiles, then the card's name and
+/// state (its mark still opens the menu), so the tempo and the meter stay
+/// whole down to the least window; the left side never takes the ask line's
+/// minimum. The ask line takes the rest, up to its own width. A gap follows
+/// the left side, and another comes before the readout.
 fn split(row: f32, parts: Parts) -> Split {
     let room = row - t::SPACE_XL;
     let sides = |s: &Split| {
         let shown = |on: bool, width: f32| if on { width } else { 0.0 };
         let readout = t::SPACE_XL + parts.readout + shown(s.words, parts.words);
         (
-            parts.left + shown(s.spare, parts.spare) + shown(s.tiles, parts.tiles),
+            parts.left
+                + shown(s.spare, parts.spare)
+                + shown(s.tiles, parts.tiles)
+                + shown(s.name, parts.name),
             shown(s.readout, readout),
         )
     };
@@ -73,14 +81,16 @@ fn split(row: f32, parts: Parts) -> Split {
         readout: true,
         spare: true,
         tiles: true,
+        name: true,
         left: room,
         ask: 0.0,
     };
-    let give_way: [fn(&mut Split); 4] = [
+    let give_way: [fn(&mut Split); 5] = [
         |s| s.words = false,
         |s| s.readout = false,
         |s| s.spare = false,
         |s| s.tiles = false,
+        |s| s.name = false,
     ];
     for give in give_way {
         let (left, right) = sides(&split);
@@ -123,7 +133,9 @@ fn problems(lines: &[console::Line], new: u64) -> usize {
         .count()
 }
 
-fn project_card(status: &projects::Status) -> egui::Button<'static> {
+/// The project card; with `words`, also its name and whether it is saved.
+/// Then the width the words take in the card, shown or not.
+fn project_card(ui: &Ui, status: &projects::Status, words: bool) -> (egui::Button<'static>, f32) {
     let logo = Atom::paint(Vec2::splat(t::LOGO_SIZE), |ui, atom| {
         let p = ui.painter();
         p.rect_filled(atom.rect, t::RADIUS_MEDIUM, t::TEXT);
@@ -148,7 +160,15 @@ fn project_card(status: &projects::Status) -> egui::Button<'static> {
         0.0,
         egui::TextFormat::simple(FontId::proportional(t::CAPTION), t::TEXT_MUTED),
     );
-    egui::Button::new((logo, job, Icon::Collapse.text().color(t::TEXT_MUTED))).frame(false)
+    // The card's atoms stand apart by the icon spacing.
+    let width = ui.painter().layout_job(job.clone()).size().x + ui.spacing().icon_spacing;
+    let chevron = Icon::Collapse.text().color(t::TEXT_MUTED);
+    let card = if words {
+        egui::Button::new((logo, job, chevron))
+    } else {
+        egui::Button::new((logo, chevron))
+    };
+    (card.frame(false), width)
 }
 
 impl Shell {
@@ -174,7 +194,18 @@ impl Shell {
             let card = ui.scope(|ui| {
                 projects.map(|p| {
                     let status = p.status();
-                    self.projects.menu(ui, p, project_card(&status))
+                    let (card, words) = project_card(ui, &status, split.name);
+                    let menu = self.projects.menu(ui, p, card);
+                    if !split.name {
+                        // The mark alone still names the project.
+                        let name = status.name.as_deref().unwrap_or("Untitled");
+                        let name = format!("{name}, {}", saved(&status));
+                        let card = menu.response;
+                        card.ctx
+                            .accesskit_node_builder(card.id, |n| n.set_label(name.as_str()));
+                        card.on_hover_text(name);
+                    }
+                    (menu.inner, words)
                 })
             });
             let spare = (t::PROJECT_CARD_WIDTH - card.response.rect.width()).max(0.0);
@@ -187,12 +218,20 @@ impl Shell {
                 .show(ui, &self.workspace.handle, view, split.tiles);
             (card.inner, spare, tiles)
         });
-        let ((activity, spare, tiles), drawn) = (left.inner, left.response.rect);
-        parts.spare = spare;
+        let ((card, spare, tiles), drawn) = (left.inner, left.response.rect);
+        let (activity, words) = card.unzip();
+        // Without its words the card would leave more to spare than with them.
+        if split.name {
+            parts.spare = spare;
+        }
+        parts.name = words.unwrap_or_default();
         parts.tiles = tiles.unwrap_or(parts.tiles);
         parts.left = drawn.width() - tiles.unwrap_or_default();
         if split.spare {
             parts.left -= spare;
+        }
+        if split.name {
+            parts.left -= parts.name;
         }
         let left = drawn.right().min(bound.right());
         let right = Rect::from_min_max(pos2(left, top.top()), top.max);
@@ -435,11 +474,21 @@ mod tests {
 
     /// Widths the top row measures with the reference tracks.
     const PARTS: Parts = Parts {
-        left: 490.0,
+        left: 389.0,
         spare: 47.0,
         tiles: 158.0,
         readout: 108.0,
         words: 185.0,
+        name: 101.0,
+    };
+
+    /// The same while the song plays at another tempo, so the Playing at
+    /// tile shows, with the longest name the card shows.
+    const PLAYING: Parts = Parts {
+        tiles: 158.0 + 150.0,
+        spare: 0.0,
+        name: 150.0,
+        ..PARTS
     };
 
     /// The top row of a window `window` points wide: less the panel's frame.
@@ -451,36 +500,57 @@ mod tests {
     fn the_top_row_gives_way_so_the_ask_line_keeps_its_minimum() {
         let wide = split(row(1920.0), PARTS);
         assert!(
-            wide.words && wide.readout && wide.spare && wide.tiles,
+            wide.words && wide.readout && wide.spare && wide.tiles && wide.name,
             "{wide:?}"
         );
         assert_eq!(wide.ask, t::ASK_WIDTH);
         assert!(
-            wide.left >= PARTS.left + PARTS.spare + PARTS.tiles,
+            wide.left >= PARTS.left + PARTS.spare + PARTS.tiles + PARTS.name,
             "{wide:?}"
         );
 
         let laptop = split(row(1280.0), PARTS);
-        assert!(!laptop.words && laptop.readout && laptop.spare && laptop.tiles);
+        assert!(!laptop.words && laptop.readout && laptop.spare && laptop.tiles && laptop.name);
         assert!(laptop.ask >= t::ASK_MIN_WIDTH, "{laptop:?}");
 
-        // At the least window everything gives way, and then the left side
-        // is cut off rather than the ask line.
+        // At the least window everything gives way, the card's name last, so
+        // the card's mark, the transport, the tempo and the meter stay whole.
         let least = split(row(800.0), PARTS);
-        assert!(!least.readout && !least.spare && !least.tiles, "{least:?}");
-        assert!(least.left < PARTS.left, "{least:?}");
-        assert_eq!(least.ask, t::ASK_MIN_WIDTH);
+        assert!(
+            !least.readout && !least.spare && !least.tiles && !least.name,
+            "{least:?}"
+        );
+        assert!(least.left >= PARTS.left, "{least:?}");
+        assert!(least.ask >= t::ASK_MIN_WIDTH, "{least:?}");
+
+        // Below it the left side is cut off rather than the ask line.
+        let below = split(row(600.0), PARTS);
+        assert!(below.left < PARTS.left, "{below:?}");
+        assert_eq!(below.ask, t::ASK_MIN_WIDTH);
+    }
+
+    /// What the left side draws with `s`.
+    fn left_of(s: &Split, parts: Parts) -> f32 {
+        let shown = |on: bool, width: f32| if on { width } else { 0.0 };
+        parts.left
+            + shown(s.spare, parts.spare)
+            + shown(s.tiles, parts.tiles)
+            + shown(s.name, parts.name)
     }
 
     #[test]
     fn parts_give_way_in_order_at_every_width() {
-        for window in (800..=1920).step_by(10) {
-            let s = split(row(window as f32), PARTS);
-            let shown = [s.words, s.readout, s.spare, s.tiles];
-            // Once a part shows, every part after it in the order does too.
-            let first = shown.iter().position(|&on| on).unwrap_or(shown.len());
-            assert!(shown[first..].iter().all(|&on| on), "{window}: {s:?}");
-            assert!(s.ask >= t::ASK_MIN_WIDTH, "{window}: {s:?}");
+        for parts in [PARTS, PLAYING] {
+            for window in (800..=1920).step_by(10) {
+                let s = split(row(window as f32), parts);
+                let shown = [s.words, s.readout, s.spare, s.tiles, s.name];
+                // Once a part shows, every part after it in the order does too.
+                let first = shown.iter().position(|&on| on).unwrap_or(shown.len());
+                assert!(shown[first..].iter().all(|&on| on), "{window}: {s:?}");
+                assert!(s.ask >= t::ASK_MIN_WIDTH, "{window}: {s:?}");
+                // From the least window up, no tile is cut: the meter pair stays whole.
+                assert!(left_of(&s, parts) <= s.left, "{window}: cut at {s:?}");
+            }
         }
     }
 
