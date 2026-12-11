@@ -371,46 +371,68 @@ fn curve(m: &Modulator, points: usize) -> Vec<f64> {
 }
 
 fn waveform(m: &Modulator, rect: egui::Rect, pixels_per_point: f32) -> Vec<egui::Pos2> {
-    let point = |x: f32, value: f64| {
-        pos2(
-            rect.left() + x,
-            rect.bottom() - rect.height() * value as f32,
-        )
-    };
+    let point = |x: f32, value: f64| pos2(x, rect.bottom() - rect.height() * value as f32);
     if m.shape != Shape::Step || m.steps.is_empty() {
         let levels = curve(m, 48);
         return levels
             .iter()
             .enumerate()
-            .map(|(i, v)| point(rect.width() * i as f32 / (levels.len() - 1) as f32, *v))
+            .map(|(i, v)| {
+                point(
+                    rect.left() + rect.width() * i as f32 / (levels.len() - 1) as f32,
+                    *v,
+                )
+            })
             .collect();
     }
 
-    // One plateau per step while they fit. In denser sequences preserve the
-    // full range of the steps touching each physical pixel column.
-    let count = m.steps.len();
-    let columns = count
-        .min((rect.width() * pixels_per_point).ceil() as usize)
-        .max(1);
+    let start = f64::from(rect.left() * pixels_per_point);
+    let stop = f64::from(rect.right() * pixels_per_point);
+    let width = stop - start;
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let count = m.steps.len() as f64;
     let mut line = Vec::new();
-    for col in 0..columns {
-        let first = (count as u128 * col as u128 / columns as u128) as usize;
-        let end = (count as u128 * (col + 1) as u128).div_ceil(columns as u128) as usize;
-        let levels = &m.steps[first..end];
-        let x = |boundary: usize| rect.width() * boundary as f32 / columns as f32;
-        let (left, right) = (x(col), x(col + 1));
-        line.push(point(left, levels[0]));
-        if levels.len() > 1 {
-            let (low, high) = levels.iter().fold((levels[0], levels[0]), |(lo, hi), &v| {
-                (lo.min(v), hi.max(v))
-            });
-            if low != high {
-                let center = f32::midpoint(left, right);
-                line.push(point(center, low));
-                line.push(point(center, high));
+    if count <= width.ceil() {
+        let x =
+            |index: usize| egui::lerp(rect.left()..=rect.right(), (index as f64 / count) as f32);
+        for (i, &v) in m.steps.iter().enumerate() {
+            line.push(point(x(i), v));
+            line.push(point(x(i + 1), v));
+        }
+        return line;
+    }
+
+    // A card can start and end partway through a physical pixel. Include each
+    // step touching the visible part of that column and keep its extrema in order.
+    let step_at = |pixel| (pixel - start) / width * count;
+    let pixel_at = |i: usize| start + i as f64 / count * width;
+    let x = |pixel: f64| {
+        ((pixel / f64::from(pixels_per_point)) as f32).clamp(rect.left(), rect.right())
+    };
+    for column in start.floor() as i64..stop.ceil() as i64 {
+        let left = start.max(column as f64);
+        let right = stop.min(column as f64 + 1.0);
+        let first = (step_at(left).floor() as usize).min(m.steps.len() - 1);
+        let end = (step_at(right).ceil() as usize).clamp(first + 1, m.steps.len());
+        let (mut low, mut high) = (first, first);
+        for i in first + 1..end {
+            if m.steps[i] < m.steps[low] {
+                low = i;
+            }
+            if m.steps[i] > m.steps[high] {
+                high = i;
             }
         }
-        line.push(point(right, levels[levels.len() - 1]));
+        line.push(point(x(left), m.steps[first]));
+        if low != high {
+            for i in [low.min(high), low.max(high)] {
+                let center = f64::midpoint(left.max(pixel_at(i)), right.min(pixel_at(i + 1)));
+                line.push(point(x(center), m.steps[i]));
+            }
+        }
+        line.push(point(x(right), m.steps[end - 1]));
     }
     line
 }
@@ -574,6 +596,37 @@ mod tests {
             line.len() <= 4 * 8,
             "one column needs at most four vertices"
         );
+    }
+
+    #[test]
+    fn subpixel_steps_follow_the_native_pixel_grid_and_keep_time_order() {
+        let scale = 1.25;
+        let rect = egui::Rect::from_min_max(pos2(0.6, 0.0), pos2(7.0, 1.0));
+        // Physical x is 0.75 to 8.75. Both excursions fall inside
+        // the clipped first pixel, before the boundary at physical x = 1.
+        let mut steps = vec![0.5; 128];
+        steps[1] = 1.0;
+        steps[2] = 0.0;
+        let m = Modulator {
+            shape: Shape::Step,
+            steps,
+            ..Default::default()
+        };
+        let line = waveform(&m, rect, scale);
+        let extrema: Vec<_> = line
+            .iter()
+            .filter(|p| p.y == 0.0 || p.y == 1.0)
+            .map(|p| ((p.x * scale).floor() as u32, p.y))
+            .collect();
+        assert_eq!(extrema, [(0, 0.0), (0, 1.0)]);
+        assert_eq!(line.first().unwrap().x, rect.left());
+        assert_eq!(line.last().unwrap().x, rect.right());
+        assert!(line.windows(2).all(|p| p[0].x <= p[1].x));
+        // The clipped first and last columns meet the same integer-pixel grid
+        // as the seven full columns between them.
+        for boundary in 1..=8 {
+            assert!(line.iter().any(|p| p.x * scale == boundary as f32));
+        }
     }
 
     #[test]
