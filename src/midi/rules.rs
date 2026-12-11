@@ -16,6 +16,18 @@ impl Held {
         self.0.values().all(Vec::is_empty)
     }
 
+    pub(super) fn holds(&self, channel: u8, key: u8) -> bool {
+        self.0.contains_key(&(channel, key))
+    }
+
+    /// The old route is releasing these keys. A successor ignores their physical
+    /// key-ups unless it already holds notes of its own for them.
+    pub(super) fn suppress_releases_in(&self, successor: &mut Self) {
+        for &note in self.0.keys() {
+            successor.0.entry(note).or_default();
+        }
+    }
+
     /// End every held note: what a route sends when it goes away.
     pub fn release_all(&mut self, out: &mut Vec<Msg>) {
         let mut held: Vec<_> = self.0.drain().collect();

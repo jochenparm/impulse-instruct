@@ -122,6 +122,72 @@ fn arming_routes_only_unclaimed_inputs_and_releases_notes_when_their_route_chang
 }
 
 #[test]
+fn releasing_a_key_after_rearming_leaves_the_other_keyboards_note_sounding() {
+    use crate::model::TrackId;
+
+    let tracks = [TrackId(3), TrackId(4)];
+    let ports = [keystation(24), keystation(25)];
+    let first = End::Port(ports[0].addr());
+    let second = End::Port(ports[1].addr());
+    let old = Table::compile(&[], &[], &ports, &tracks, Some(tracks[0]));
+    let new = Table::compile(&[], &[], &ports, &tracks, Some(tracks[1]));
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    old.deliver(&mut held, &first, on(69), &mut out);
+    old.retire(&new, false, &mut held, &mut out);
+    new.deliver(&mut held, &second, on(69), &mut out);
+    new.deliver(&mut held, &first, off(69), &mut out);
+    assert_eq!(
+        out,
+        [
+            (End::Track(tracks[0]), on(69)),
+            (End::Track(tracks[0]), off(69)),
+            (End::Track(tracks[1]), on(69)),
+        ]
+    );
+    out.clear();
+    new.deliver(&mut held, &second, off(69), &mut out);
+    assert_eq!(out, [(End::Track(tracks[1]), off(69))]);
+}
+
+#[test]
+fn an_explicit_route_ignores_the_key_up_already_sent_to_the_armed_track() {
+    use crate::model::TrackId;
+
+    let track = TrackId(3);
+    let ports = [keystation(24), synth()];
+    let from = End::Port(ports[0].addr());
+    let synth = End::Port(ports[1].addr());
+    let old = Table::compile(&[], &[], &ports, &[track], Some(track));
+    let up = route(
+        0,
+        port("Keystation"),
+        port("Synth"),
+        vec![Action::Transpose { semitones: 12 }],
+    );
+    let new = Table::compile(&[up], &[], &ports, &[track], Some(track));
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    old.deliver(&mut held, &from, on(60), &mut out);
+    out.clear();
+    old.retire(&new, false, &mut held, &mut out);
+    new.deliver(&mut held, &from, off(60), &mut out);
+    assert_eq!(out, [(End::Track(track), off(60))]);
+    out.clear();
+    new.deliver(&mut held, &from, on(60), &mut out);
+    new.deliver(&mut held, &from, off(60), &mut out);
+    new.deliver(&mut held, &from, off(62), &mut out);
+    assert_eq!(
+        out,
+        [
+            (synth.clone(), on(72)),
+            (synth.clone(), off(72)),
+            (synth, off(74))
+        ]
+    );
+}
+
+#[test]
 fn a_route_follows_its_port_by_name_through_a_replug() {
     let up = vec![route(
         0,
@@ -274,7 +340,10 @@ fn opening_a_project_releases_project_notes_and_preserves_studio_thru() {
         ]
     );
 
-    // The original studio-to-synth note is still held until its route stops.
+    // The physical release belongs only to the studio-to-synth note still sounding.
+    out.clear();
+    table.deliver(&mut held.clone(), &from, off(60), &mut out);
+    assert_eq!(out, [(End::Port(addr(28, 0)), off(60))]);
     out.clear();
     table.retire(&Table::default(), false, &mut held, &mut out);
     assert_eq!(out, [(End::Port(addr(28, 0)), off(60))]);
