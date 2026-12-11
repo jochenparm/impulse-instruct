@@ -15,7 +15,7 @@ use egui::{
     WidgetInfo, vec2,
 };
 use icon::Icon;
-pub use keycap::keycap;
+pub use keycap::{keycap, keycap_width};
 pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob, stereo_levels};
 pub use stat::stat;
 

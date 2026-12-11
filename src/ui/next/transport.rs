@@ -48,7 +48,15 @@ pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str
 }
 
 impl Transport {
-    pub(super) fn show(&mut self, ui: &mut Ui, handle: &Handle, view: &View) {
+    /// With `tiles`, also the Swing and Position tiles; then their width,
+    /// the gap before them included.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        handle: &Handle,
+        view: &View,
+        tiles: bool,
+    ) -> Option<f32> {
         let playing = view.session.perf.playing;
         for (label, id, icon, active, command) in [
             ("Play", "transport.play", Icon::Play, playing, Command::Play),
@@ -141,6 +149,10 @@ impl Transport {
             }
         });
 
+        if !tiles {
+            return None;
+        }
+        let start = ui.min_rect().right();
         kit::stat(ui, "Swing", |ui| {
             let current = f64::from(tempo.swing) * 100.0;
             let mut percent = self.swing_percent.unwrap_or(current);
@@ -168,5 +180,6 @@ impl Transport {
         kit::stat(ui, "Position", |ui| {
             probe::identify(&ui.label(at), "transport.position");
         });
+        Some(ui.min_rect().right() - start)
     }
 }

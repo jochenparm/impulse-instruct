@@ -364,6 +364,24 @@ impl Display {
         self.size(self.root)
     }
 
+    /// Ask the window manager for a `width` by `height` client at the top
+    /// left, out of a maximized or full-screen state.
+    pub fn resize(&self, win: Window, width: u32, height: u32) {
+        let state = self.atom("_NET_WM_STATE");
+        let full = self.atom("_NET_WM_STATE_FULLSCREEN");
+        self.wm_request(win, state, [0, full, 0, 2, 0]);
+        let vertical = self.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+        let horizontal = self.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+        self.wm_request(win, state, [0, vertical, horizontal, 2, 0]);
+        // NorthWestGravity, X, Y, width and height supplied, source = pager (EWMH).
+        let flags = 1 | (0b1111 << 8) | (2 << 12);
+        self.wm_request(
+            win,
+            self.atom("_NET_MOVERESIZE_WINDOW"),
+            [flags, 0, 0, width, height],
+        );
+    }
+
     fn half(&self, lower: bool) -> (u32, u32) {
         let height = u32::from(self.conn.setup().roots[0].height_in_pixels) / 2;
         (if lower { height } else { 0 }, height)
