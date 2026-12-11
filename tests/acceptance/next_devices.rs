@@ -11,6 +11,7 @@ fn ci_next_device_chain() {
         ui: "next",
         ..Opts::default()
     });
+    app.fullscreen();
     const DELAY: &str = "clap:kapellmeister.test.delay";
     const PLAIN: &str = "clap:kapellmeister.test.plain";
     submit(
