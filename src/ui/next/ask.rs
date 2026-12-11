@@ -579,6 +579,7 @@ mod tests {
                 agent::outside::Outside::new(None, data).without_provider(),
             );
             let space = Workspace {
+                band: Default::default(),
                 handle,
                 engine,
                 agent,
