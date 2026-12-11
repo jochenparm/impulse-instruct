@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use km_ipc::wire::{Format, PluginDesc};
@@ -50,6 +50,89 @@ impl Registry {
 
     pub fn set(&self, entries: Vec<Entry>) {
         *self.list.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(entries);
+    }
+}
+
+/// A scan of the plugin folders that the window and the API share: one at
+/// a time, and asking while one runs waits for that one.
+#[derive(Clone, Default)]
+pub struct Rescan(Arc<(Mutex<Scanning>, Condvar)>);
+
+/// Whether a scan runs, and how the last one went: how many plugins there
+/// were, or why it failed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scanning {
+    pub running: bool,
+    pub last: Option<Result<usize, String>>,
+}
+
+/// Ends a scan when dropped, also when the scan panicked.
+struct Ending<'a> {
+    rescan: &'a Rescan,
+    outcome: Result<usize, String>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.rescan.0;
+        let mut now = lock(state);
+        now.running = false;
+        now.last = Some(self.outcome.clone());
+        changed.notify_all();
+    }
+}
+
+fn lock(state: &Mutex<Scanning>) -> MutexGuard<'_, Scanning> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Rescan {
+    /// Scan with `scan` and put what it finds into `registry`, unless a
+    /// scan runs already: then wait for that one.  How many plugins there
+    /// are.
+    pub fn run(
+        &self,
+        registry: &Registry,
+        scan: impl FnOnce() -> Result<Vec<Entry>, String>,
+    ) -> Result<usize, String> {
+        let (state, changed) = &*self.0;
+        let mut now = lock(state);
+        if now.running {
+            let ended = changed.wait_while(now, |s| s.running);
+            let ended = ended.unwrap_or_else(PoisonError::into_inner);
+            return ended.last.clone().unwrap_or(Err("no scan ended".into()));
+        }
+        now.running = true;
+        drop(now);
+        let mut ending = Ending {
+            rescan: self,
+            outcome: Err("the scan failed".into()),
+        };
+        ending.outcome = scan().map(|entries| {
+            let found = entries.len();
+            registry.set(entries);
+            found
+        });
+        ending.outcome.clone()
+    }
+
+    /// [`run`](Self::run) with [`refresh`], on a thread of its own: for the
+    /// window, which follows it with [`status`](Self::status).  `false` when
+    /// a scan runs already.
+    pub fn start(&self, registry: Registry, helper: PathBuf, data_dir: PathBuf) -> bool {
+        if self.status().running {
+            return false;
+        }
+        let rescan = self.clone();
+        let scan = move || drop(rescan.run(&registry, || refresh(&helper, &data_dir)));
+        std::thread::Builder::new()
+            .name("rescan".into())
+            .spawn(scan)
+            .is_ok()
+    }
+
+    pub fn status(&self) -> Scanning {
+        lock(&self.0.0).clone()
     }
 }
 

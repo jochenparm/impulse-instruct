@@ -122,7 +122,7 @@ pub(super) fn sine_state(gain: f64, octave: f64) -> Vec<u8> {
 /// A conductor, a supervisor and an engine, with the test plugin on
 /// track 0 playing `notes` in a one-bar loop.
 pub(super) struct Rig {
-    handle: Handle,
+    pub(super) handle: Handle,
     /// The plugins the supervisor and the conductor know.
     pub(super) registry: Registry,
     engine: Engine,
@@ -229,7 +229,7 @@ impl Rig {
         rig
     }
 
-    fn submit(&self, cmds: Vec<Command>) -> conductor::Done {
+    pub(super) fn submit(&self, cmds: Vec<Command>) -> conductor::Done {
         let tx = Transaction {
             author: Author::User,
             label: "test".into(),
@@ -242,7 +242,7 @@ impl Rig {
     }
 
     /// Run `blocks` blocks and return the left channel.
-    fn run(&mut self, blocks: usize) -> Vec<f32> {
+    pub(super) fn run(&mut self, blocks: usize) -> Vec<f32> {
         let mut out = vec![0.0; self.frames * 2];
         let mut left = Vec::with_capacity(blocks * self.frames);
         for _ in 0..blocks {

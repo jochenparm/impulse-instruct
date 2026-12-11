@@ -307,15 +307,16 @@ fn run(args: Args) -> anyhow::Result<()> {
     let data_dir = paths::data_dir();
     let helper = paths::km_host();
     let registry = Registry::with(registry::cached(&data_dir));
+    // The window and the API rescan through the same, so none overlaps it.
+    let rescan = registry::Rescan::default();
     {
         let (registry, helper, data_dir) = (registry.clone(), helper.clone(), data_dir.clone());
+        let rescan = rescan.clone();
+        let scan = move || registry::refresh(&helper, &data_dir);
         std::thread::Builder::new()
             .name("plugin-scan".into())
-            .spawn(move || match registry::refresh(&helper, &data_dir) {
-                Ok(entries) => {
-                    log::info!("plugins: {} available", entries.len());
-                    registry.set(entries);
-                }
+            .spawn(move || match rescan.run(&registry, scan) {
+                Ok(count) => log::info!("plugins: {count} available"),
                 Err(e) => log::warn!("plugins: no scan: {e}"),
             })
             .expect("failed to spawn the plugin scan thread");
@@ -339,6 +340,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         registry: registry.clone(),
         helper: helper.clone(),
         data_dir: data_dir.clone(),
+        rescan,
         projects: Some(projects.clone()),
         ..Default::default()
     };
