@@ -5,22 +5,35 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-fn clip(app: &App) -> Value {
-    app.get("/api/project").1["project"]["tracks"][0]["clips"][0].take()
+fn by_id(items: &Value, id: u64) -> &Value {
+    items
+        .as_array()
+        .expect("project array")
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("no project item with ID {id}"))
 }
 
-fn open_clip(app: &App) -> u64 {
-    let track = command(app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
+fn clips_on(app: &App, track: u64) -> Value {
+    let project = crate::producer::project(app);
+    by_id(&project["tracks"], track)["clips"].clone()
+}
+
+fn keys_track(app: &App) -> u64 {
+    command(app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
         .as_u64()
-        .unwrap();
+        .unwrap()
+}
+
+fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
     let id = command(
         app,
-        json!({"cmd":"add_clip","track":track,"name":"Answer","bars":2,"notes":[
+        json!({"cmd":"add_clip","track":track,"name":name,"bars":2,"notes":[
         {"start":480,"len":480,"pitch":60,"vel":80},{"start":1440,"len":480,"pitch":62,"vel":100}]}),
     )["created"][0]["clip"]
         .as_u64()
         .unwrap();
-    let scene = command(app, json!({"cmd":"add_scene","name":"Verse"}))["created"][0]["scene"]
+    let scene = command(app, json!({"cmd":"add_scene","name":scene_name}))["created"][0]["scene"]
         .as_u64()
         .unwrap();
     command(
@@ -38,13 +51,35 @@ fn ci_next_clip_editors() {
         ui: "next",
         ..Opts::default()
     });
-    let id = open_clip(&app);
+    let track = keys_track(&app);
+    let first = open_clip(&app, track, "Question", "Verse");
+    command(
+        &app,
+        json!({"cmd":"set_automation","clip":first,"target":{"id":1},"points":[{"tick":240,"value":0.1},{"tick":960,"value":0.7}]}),
+    );
+    let untouched_clip = by_id(&clips_on(&app, track), first).clone();
+    let id = open_clip(&app, track, "Answer", "Chorus");
+    assert_ne!(id, first);
+    let selected_clip = |a: &App| {
+        let clips = clips_on(a, track);
+        assert_eq!(
+            clips.as_array().unwrap().len(),
+            2,
+            "the track keeps both clips"
+        );
+        assert_eq!(
+            by_id(&clips, first),
+            &untouched_clip,
+            "an edit to the second scene's clip changed the first clip"
+        );
+        by_id(&clips, id).clone()
+    };
     command(
         &app,
         json!({"cmd":"set_automation","clip":id,"target":{"id":1},"points":[{"tick":480,"value":0.2},{"tick":1440,"value":0.8}]}),
     );
     let key = |suffix: &str| format!("clip.{id}.{suffix}");
-    let notes = clip(&app)["notes"].as_array().unwrap().clone();
+    let notes = selected_clip(&app)["notes"].as_array().unwrap().clone();
     let select = |note: &Value| app.by_id(&key(&format!("note.{}.select", note["id"])));
     let mut origin = select(&notes[0]);
     let [left, _, _, bottom] = origin.bounds.unwrap();
@@ -61,7 +96,7 @@ fn ci_next_clip_editors() {
     app.type_text("80");
     app.key("Return");
     app.until("both selected velocities change together", 5.0, |app| {
-        let p = clip(app);
+        let p = selected_clip(app);
         (p["notes"].as_array()?.len() == 2 && p["notes"].as_array()?.iter().all(|n| n["vel"] == 80))
             .then_some(())
     });
@@ -76,7 +111,7 @@ fn ci_next_clip_editors() {
         "the two selected notes move by the same two steps",
         5.0,
         |app| {
-            let p = clip(app);
+            let p = selected_clip(app);
             (p["notes"][0]["start"] == 960 && p["notes"][1]["start"] == 1920).then_some(())
         },
     );
@@ -86,7 +121,7 @@ fn ci_next_clip_editors() {
     let step = app.by_id(&key("step.1.60"));
     app.click(&step);
     app.until("the painted step writes a sixteenth", 5.0, |app| {
-        let p = clip(app);
+        let p = selected_clip(app);
         p["notes"]
             .as_array()?
             .iter()
@@ -125,7 +160,7 @@ fn ci_next_clip_editors() {
         "a new point lands between the same clip's existing values",
         5.0,
         |app| {
-            let p = clip(app);
+            let p = selected_clip(app);
             let points = p["automation"][0]["points"].as_array()?;
             (points.len() == 3
                 && points[0]["tick"] == 480
@@ -163,6 +198,7 @@ fn ci_next_clip_editors() {
             (b - a < right - left - 2.0).then_some(())
         },
     );
+    assert_eq!(by_id(&clips_on(&app, track), first), &untouched_clip);
 }
 
 #[test]
@@ -180,7 +216,7 @@ fn ci_next_roll_ghost_notes() {
         ]})),
         ..Opts::default()
     });
-    let id = open_clip(&app);
+    let id = open_clip(&app, keys_track(&app), "Answer", "Verse");
     assert_eq!(id, 1, "the Producer edits the selected clip");
     let note = |n, suffix: &str| format!("clip.{id}.note.{n}.{suffix}");
     let moved = note(1, "select");
