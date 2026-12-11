@@ -495,6 +495,7 @@ mod tests {
             studio: Default::default(),
             timeline: Default::default(),
             browser: Default::default(),
+            editors: Default::default(),
         };
         let mut window = WindowState::default();
         let ctx = egui::Context::default();
