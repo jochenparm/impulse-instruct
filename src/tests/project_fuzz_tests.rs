@@ -131,7 +131,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         .map(|_| json!({ "pitch": 35 + rng.next(4), "name": "Hit" }))
         .collect();
     let (change_at, bpm) = (1 + rng.next(8) * 960, 60 + rng.next(8) * 20);
-    match rng.next(67) {
+    match rng.next(68) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -231,6 +231,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
             ])
             .clone()
         }
+        66 => json!({ "cmd": "set_track_color", "track": track,
+                      "color": rng.next(u32::from(crate::model::TRACK_COLORS) + 1) }),
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }

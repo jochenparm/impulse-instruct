@@ -70,6 +70,9 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::RenameTrack { track, name } => {
             format!("renamed {} to \"{name}\"", track_name(*track))
         }
+        Command::SetTrackColor { track, color } => {
+            format!("set the colour of {} to {color}", track_name(*track))
+        }
         Command::SetRole { track, role } => {
             format!("set the role of {} to {role:?}", track_name(*track))
         }

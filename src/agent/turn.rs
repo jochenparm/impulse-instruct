@@ -116,6 +116,7 @@ pub fn run_turn(
     limits: Limits,
     cancel: &AtomicBool,
     left: &dyn Fn() -> Option<Duration>,
+    listening: &AtomicBool,
 ) -> Turn {
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
@@ -175,6 +176,11 @@ pub fn run_turn(
                             "{\"ok\":false,\"reason\":\"this turn has used all its tool calls\"}"
                                 .into(),
                     }
+                } else if call.name == "listen" {
+                    listening.store(true, Ordering::Relaxed);
+                    let result = run_tool(&mut stage, world, call);
+                    listening.store(false, Ordering::Relaxed);
+                    result
                 } else {
                     run_tool(&mut stage, world, call)
                 }

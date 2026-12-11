@@ -171,6 +171,7 @@ fn strip(mix: &StripMix, inserts: &[Insert]) -> Result<(), String> {
 }
 
 fn track(project: &Project, track: &Track) -> Result<(), String> {
+    Track::check_color(track.color)?;
     strip(&track.mix, &track.inserts)?;
     if super::drum_map(&track.drums)? != track.drums {
         return Err("its drum map is not in pitch order".into());

@@ -1,6 +1,7 @@
 // ─── tests/history_tests.rs ──────────────────────────────────────────────────
 // Labelled undo and redo.
 
+use crate::command::Author;
 use crate::history::History;
 
 fn three_changes() -> History<i32> {
@@ -67,5 +68,31 @@ fn a_change_after_undo_clears_redo() {
     let back = h.undo(130).unwrap().state;
     assert!(h.can_redo());
     h.push("other", back);
+    assert!(!h.can_redo());
+}
+
+#[test]
+fn replacing_redo_after_undo_to_the_depth_limit_keeps_the_parent() {
+    let mut h = History::new(2);
+    h.push_by(Author::Api, "first", 0);
+    h.push_by(Author::Mcp, "second", 1);
+    h.push_by(Author::Osc, "third", 2);
+    let steps = h.steps();
+    let second = &steps[0];
+    let third = &steps[1];
+    assert_eq!(second.author, Author::Mcp);
+    assert_eq!(third.parent, Some(second.id));
+
+    // The oldest reachable state is after "first", whose snapshot was evicted.
+    assert_eq!(h.scrub_to(0, 3), Some(1));
+    h.push_by(Author::Agent("Bass".into()), "replacement", 1);
+    let replaced = h.steps();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].parent, second.parent);
+    assert!(replaced[0].parent.is_some());
+    assert!(replaced[0].id > third.id);
+    assert_eq!(replaced[0].author, Author::Agent("Bass".into()));
+    assert_eq!(replaced[0].label, "replacement");
+    assert_eq!(h.current_index(), 1);
     assert!(!h.can_redo());
 }

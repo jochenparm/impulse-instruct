@@ -6,12 +6,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Sender, bounded, unbounded};
 use serde_json::{Value, json};
 
 use crate::agent::tools::{
     Effect, PluginInfo, Stage, World, player_tools, producer_tools, run_tool,
 };
-use crate::agent::{self, Model, Models, PRODUCER, Role, jam};
+use crate::agent::{self, Activity, Model, Models, PRODUCER, Role, jam};
 use crate::command::{Applied, At, Author, Command, Refusal, Session, Transaction, apply_tx};
 use crate::conductor::{Handle, spawn};
 use crate::engine::registry::Registry;
@@ -587,15 +588,38 @@ impl ChatBackend for Player {
     }
 }
 
-fn scripted() -> Models {
-    Arc::new(|role, name| {
+/// Hold a model at its first round so the test can inspect the live band.
+struct FirstRound {
+    agent: String,
+    entered: Sender<(String, Sender<()>)>,
+    backend: Box<dyn ChatBackend + Send>,
+}
+
+impl ChatBackend for FirstRound {
+    fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
+        if request.items.len() == 1 {
+            let (resume, wait) = bounded(1);
+            if self.entered.send((self.agent.clone(), resume)).is_ok() {
+                let _ = wait.recv_timeout(WAIT);
+            }
+        }
+        self.backend.round(request)
+    }
+}
+
+fn scripted(entered: Sender<(String, Sender<()>)>) -> Models {
+    Arc::new(move |role, name| {
         let backend: Box<dyn ChatBackend + Send> = match (role, name) {
             (Role::Producer, _) => Box::new(Planner),
             (Role::Player, "Drummer") => Box::new(Player { track: 0 }),
             (Role::Player, _) => Box::new(Player { track: 2 }),
         };
         Model {
-            backend,
+            backend: Box::new(FirstRound {
+                agent: name.into(),
+                entered: entered.clone(),
+                backend,
+            }),
             name: "scripted".into(),
             note: None,
             mock: false,
@@ -639,18 +663,68 @@ fn band_session_commands() -> Vec<Command> {
 }
 
 #[test]
+fn the_initial_section_names_only_an_unambiguous_scene() {
+    let conductor = conductor_with_band();
+    assert_eq!(
+        jam::starting_scene(&conductor.view(), 0.0),
+        Some(SceneId(4))
+    );
+    conductor
+        .submit(Transaction {
+            author: Author::User,
+            label: "Duplicate scene".into(),
+            at: At::Now,
+            cmds: cmds(json!([
+                { "cmd": "add_scene", "name": "Duplicate" },
+                { "cmd": "set_scene_clip", "scene": 5, "track": 0, "clip": 1 },
+                { "cmd": "set_scene_clip", "scene": 5, "track": 2, "clip": 3 }
+            ])),
+        })
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jam::starting_scene(&conductor.view(), 0.0), None);
+}
+
+#[test]
 fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
     let conductor = conductor_with_band();
     // The tests play the clock: bar 0 of a section, at 120 BPM in 4/4.
     conductor.shared().clock.set(true, 10.0);
+    let (entered, turns) = unbounded();
     let agents = agent::spawn_with(
         conductor.clone(),
         Registry::default(),
-        scripted(),
+        scripted(entered),
         agent::Outside::new(None, "/nonexistent".into()),
     );
     agents.set_heat(1.0);
     agents.jam(true);
+
+    let entered = |expected| {
+        let (agent, resume): (String, Sender<()>) = turns.recv_timeout(WAIT).unwrap();
+        assert_eq!(agents.status(|s| s.activity(&agent)), expected);
+        (agent, resume)
+    };
+    let (planner, resume) = entered(Activity::Planning);
+    assert_eq!(planner, PRODUCER);
+    resume.send(()).unwrap();
+    let (first, resume_first) = entered(Activity::Composing);
+    let (second, resume_second) = entered(Activity::Composing);
+    assert_ne!(first, second);
+    let sections = || agents.status(|s| s.sections.clone().unwrap());
+    until("the two outstanding parts", || sections().owed.len() == 2);
+    assert_eq!(sections().current, Some(SceneId(4)));
+    resume_first.send(()).unwrap();
+    let (touching, resume_touch) = entered(Activity::Touching);
+    assert_eq!(touching, first);
+    until("one outstanding part", || {
+        sections().owed == [second.as_str()]
+    });
+    resume_touch.send(()).unwrap();
+    resume_second.send(()).unwrap();
+    // Subsequent turns run freely.
+    drop(turns);
 
     // The Producer plans scene B and both players write their part for it.
     let scene_b = || {
@@ -669,6 +743,8 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
         agents.status(|s| s.section.contains("ready"))
     });
     let (scene, _) = scene_b().unwrap();
+    assert_eq!(sections().next, Some(scene));
+    assert!(sections().owed.is_empty());
     assert_eq!(agents.status(|s| s.players.clone()), ["Drummer", "Bassist"]);
     // Nothing that sounds has changed yet.
     let playing = |track: u32| {
@@ -693,15 +769,21 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
             && playing(2) == cells.get(&TrackId(2)).copied()
     });
     let view = conductor.view();
+    // The conductor prepares the switch just before it can be heard.
+    assert_eq!(sections().current, Some(SceneId(4)));
+    assert_eq!(sections().next, Some(scene));
+    conductor.shared().clock.set(true, 16.0 * bar);
+    until("B to become the current section", || {
+        sections().current == Some(scene)
+    });
     let project = &view.session.project;
     assert!(
         project.tracks.iter().all(|t| t.timeline.len() == 1),
         "the section is in the song"
     );
-    let last = view.log.last().unwrap();
-    assert_eq!(
-        (&last.author, last.label.as_str()),
-        (&agent(PRODUCER), "Producer: next section \"B\"")
+    assert!(
+        view.log.iter().any(|entry| entry.author == agent(PRODUCER)
+            && entry.label == "Producer: next section \"B\"")
     );
     // Each part was its player's own transaction.
     for player in ["Drummer", "Bassist"] {
@@ -711,7 +793,56 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
         );
     }
     agents.jam(false);
-    until("the jam to stop", || agents.status(|s| !s.jam));
+    until("the jam to stop", || {
+        agents.status(|s| !s.jam && s.sections.is_none())
+    });
+}
+
+#[test]
+fn the_producer_answers_listens_and_returns_to_idle() {
+    struct Listener(Sender<Sender<()>>);
+    impl ChatBackend for Listener {
+        fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
+            let (resume, wait) = bounded(1);
+            self.0.send(resume).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+            Ok(if request.items.len() == 1 {
+                calls(&[("listen", json!({ "seconds": 1 }))])
+            } else {
+                says("Heard.")
+            })
+        }
+    }
+    let (round, rounds) = unbounded();
+    let models: Models = Arc::new(move |_, _| Model {
+        backend: Box::new(Listener(round.clone())),
+        name: "scripted".into(),
+        note: None,
+        mock: false,
+    });
+    let (heard, listening) = bounded(1);
+    let (resume, wait) = bounded(1);
+    let outside = agent::Outside {
+        ears: Arc::new(move |_, _| {
+            heard.send(()).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+            Err("no samples".into())
+        }),
+        ..agent::Outside::new(None, "/nonexistent".into())
+    };
+    let agents = agent::spawn_with(conductor_with_band(), Registry::default(), models, outside);
+    let activity = || agents.status(|s| s.activity(PRODUCER));
+    agents.prompt("Listen to the master.");
+    let first = rounds.recv_timeout(WAIT).unwrap();
+    assert_eq!(activity(), Activity::Answering);
+    first.send(()).unwrap();
+    listening.recv_timeout(WAIT).unwrap();
+    assert_eq!(activity(), Activity::Listening);
+    resume.send(()).unwrap();
+    let second = rounds.recv_timeout(WAIT).unwrap();
+    assert_eq!(activity(), Activity::Answering);
+    second.send(()).unwrap();
+    until("the Producer to finish", || activity() == Activity::Idle);
 }
 
 #[test]

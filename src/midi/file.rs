@@ -9,7 +9,8 @@ use midly::{
 };
 
 use crate::model::{
-    Clip, ClipId, Cond, MidiFile, Note, PPQ, Placement, Project, Role, Tempo, Track, TrackId,
+    Clip, ClipId, Cond, MidiFile, Note, PPQ, Placement, Project, Role, Tempo, Track, TrackColors,
+    TrackId,
 };
 use crate::sequencer::{prob_hit, render::swing_tick};
 
@@ -223,6 +224,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
     if project.tracks.is_empty() && project.midi_files.is_empty() {
         project.tempo = parsed.tempo;
     }
+    let mut colors = TrackColors::of(&project.tracks);
     for (i, lane) in parsed.lanes.into_iter().enumerate() {
         let (id, clip) = lane_ids(first, i)?;
         let role = if lane.channel == 9 {
@@ -231,6 +233,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             Role::Other
         };
         let mut track = Track::new(id, lane.name.clone(), role);
+        track.color = colors.take();
         let notes: Vec<_> = lane.pairs.into_iter().map(|p| p.note).collect();
         let next_note = notes
             .iter()

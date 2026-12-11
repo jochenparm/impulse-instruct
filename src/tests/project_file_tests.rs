@@ -482,3 +482,49 @@ fn every_number_a_project_holds_reads_back_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn legacy_tracks_get_free_colors_and_explicit_choices_survive_a_round_trip() {
+    let tx = Transaction {
+        author: Author::User,
+        label: "Four tracks".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddTrack {
+                name: "Part".into(),
+                role: None
+            };
+            4
+        ],
+    };
+    let session = apply_tx(Session::default(), &tx, 0).unwrap().session;
+    let content = Content::of(&session.project, &session.perf, Vec::new());
+    let mut file: Value = serde_json::from_slice(&encode(&content, None, false).unwrap()).unwrap();
+    let tracks = file["project"]["tracks"].as_array_mut().unwrap();
+    tracks[0].as_object_mut().unwrap().remove("color");
+    tracks[1].as_object_mut().unwrap().remove("color");
+    tracks[2]["color"] = json!(0);
+    tracks[3]["color"] = json!(5);
+    let restored = decode(&serde_json::to_vec(&file).unwrap()).unwrap().content;
+    assert!(
+        restored
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.color)
+            .eq([1, 2, 0, 5])
+    );
+    assert_eq!(
+        decode(&encode(&restored, None, false).unwrap())
+            .unwrap()
+            .content,
+        restored
+    );
+
+    file["project"]["tracks"][0]["color"] = json!(255);
+    assert!(
+        decode(&serde_json::to_vec(&file).unwrap())
+            .unwrap_err()
+            .contains("colour")
+    );
+}
