@@ -27,9 +27,9 @@ fn project(app: &App) -> Value {
     body["project"].take()
 }
 
-fn set_field(app: &App, label: &str, value: &str) {
-    let field = app.right_of(label);
-    assert_eq!(field.role, "SpinButton", "{label}");
+fn set_field(app: &App, id: &str, value: &str) {
+    let field = app.by_id(id);
+    assert_eq!(field.role, "SpinButton", "{id}");
     app.click(&field);
     app.key("ctrl+a");
     app.type_text(value);
@@ -39,13 +39,47 @@ fn set_field(app: &App, label: &str, value: &str) {
 #[test]
 #[ignore = "runs the real window on the acceptance display"]
 fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
-    let app = App::start(Opts::default());
-    track_and_clip(&app);
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let (track, clip) = track_and_clip(&app);
+    let cell = assign_scene_cell(&app, track, clip);
+    app.click(&app.by_id(&cell));
     let note = project(&app)["tracks"][0]["clips"][0]["notes"][0].clone();
-    let note_label = format!("Note {}", note["id"]);
-    app.click(&app.find("1/16"));
-    app.click(&app.find("Off"));
-    let painted = app.find(&note_label);
+    let note_id = note["id"].as_u64().unwrap();
+    let grid = format!("clip.{clip}.view.grid");
+    let off = format!("{grid}.1");
+    app.click(&app.by_id(&grid));
+    // Off is the last entry in a scrollable list. Its accessibility bounds
+    // can extend beyond the popup, over the editable roll beneath it.
+    let selected = app.by_id(&format!("{grid}.240"));
+    let initial = app.by_id(&off).bounds.unwrap();
+    app.scroll_down(&selected);
+    app.scroll_down(&selected);
+    let mut previous = None;
+    let choice = app.until(
+        "the end of the grid menu has scrolled into place",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            let choice = tree.by_id(&off)?;
+            let bounds = choice.bounds?;
+            let settled = previous
+                .replace((tree.frame, bounds))
+                .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
+            (bounds[1] < initial[1] && settled).then(|| choice.clone())
+        },
+    );
+    app.click(&choice);
+    let note_control = format!("clip.{clip}.note.{note_id}.select");
+    let painted = app.until("the snap grid is off and the note is exposed", 5.0, |a| {
+        let tree = a.tree();
+        if tree.by_id(&grid)?.value.as_deref() != Some("Grid Off") || tree.by_id(&off).is_some() {
+            return None;
+        }
+        tree.by_id(&note_control).cloned()
+    });
     // One fifth of a 480-tick note falls between the available grid divisions.
     let [left, _, right, _] = painted.bounds.unwrap();
     app.drag(&painted, (right - left) / 5.0, 0.0);
@@ -58,15 +92,15 @@ fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
     let mut expected_note = note;
     expected_note["start"] = json!(moved);
     for (label, input, property, expected) in [
-        ("Length", "317", "/len", json!(317)),
-        ("Velocity", "77", "/vel", json!(77)),
-        ("Probability %", "50", "/prob", json!(0.5)),
-        ("Ratchet", "3", "/ratchet", json!(3)),
-        ("of", "4", "/cond/b", json!(4)),
-        ("Plays on pass", "2", "/cond/a", json!(2)),
+        ("length", "317", "/len", json!(317)),
+        ("velocity", "77", "/vel", json!(77)),
+        ("probability", "50", "/prob", json!(0.5)),
+        ("ratchet", "3", "/ratchet", json!(3)),
+        ("condition.period", "4", "/cond/b", json!(4)),
+        ("condition.pass", "2", "/cond/a", json!(2)),
     ] {
         *expected_note.pointer_mut(property).unwrap() = expected;
-        set_field(&app, label, input);
+        set_field(&app, &format!("note.{note_id}.{label}"), input);
         app.until(label, 5.0, |app| {
             let project = project(app);
             (project["tracks"][0]["clips"][0]["notes"]
