@@ -21,7 +21,6 @@ use crate::command::Author;
 use crate::conductor;
 use crate::engine::supervisor::Seed;
 use file::{Content, decode, encode, valid_name};
-use journal::JournalHandle;
 use lifecycle::{Directory, OpenFolder};
 
 pub use crate::conductor::{RECORDING, TAKE_PENDING};

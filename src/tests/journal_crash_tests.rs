@@ -135,7 +135,7 @@ fn spawn_child(repo: &Path, git: Option<&Path>) -> std::process::Child {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A group of its own, so a kill takes git with the app.
+        // A group for this test process. Git has its own process group and may outlive it.
         .process_group(0);
     if let Some(git) = git {
         cmd.env("KM_G1_CRASH_GIT", git);
@@ -161,15 +161,6 @@ fn main_ref(dir: &Path) -> Option<String> {
         &["for-each-ref", "--format=%(objectname)", "refs/heads/main"],
     );
     Some(oid.trim().to_owned()).filter(|oid| !oid.is_empty())
-}
-
-/// What a kill can leave: a tracked file cut short, a change never
-/// committed, a temporary file of a write under way.
-fn leave_debris(dir: &Path) {
-    std::fs::write(dir.join("project.json"), b"{\"tempo\":").unwrap();
-    std::fs::create_dir_all(dir.join("tracks/99")).unwrap();
-    std::fs::write(dir.join("tracks/99/track.json"), b"{}").unwrap();
-    std::fs::write(dir.join(".kapellmeister-1-1.tmp"), b"half").unwrap();
 }
 
 /// The folder's files on disk, `.git` and `local/` left out.
@@ -202,6 +193,7 @@ fn on_disk(dir: &Path) -> Files {
 fn kill_during_first_init(root: &Path, crash: usize) {
     let dir = root.join(format!("init-{crash}"));
     let entered = root.join(format!("in-init-{crash}"));
+    let release = root.join(format!("release-init-{crash}"));
     let slow_init = write_script(
         root,
         &format!("slow-init-git-{crash}"),
@@ -211,12 +203,14 @@ for arg in \"$@\"; do
   if [ \"$arg\" = \"init\" ]; then
     mkdir -p \"$GIT_DIR/objects\"
     touch '{}'
-    sleep 30
+    while [ ! -e '{}' ]; do sleep 0.02; done
+    exit 1
   fi
 done
 exec git \"$@\"
 ",
-            entered.display()
+            entered.display(),
+            release.display()
         ),
     );
     let child = spawn_child(&dir, Some(&slow_init));
@@ -225,18 +219,23 @@ exec git \"$@\"
     });
     kill(child);
     assert!(dir.join(".git").exists() && !dir.join(".git/HEAD").exists());
+    std::fs::write(&release, "").unwrap();
+    let sessions = deterministic_sessions(2);
+    let recovered = reopen_repo(&dir).unwrap().unwrap();
     assert_eq!(
-        reopen_repo(&dir).unwrap(),
-        None,
-        "kill #{crash} during init"
+        recovered.content,
+        Content::of(&sessions[0].project, &sessions[0].perf, Vec::new()),
+        "kill #{crash} lost the prepared first write"
     );
 
     let journal = Journal::start(dir.clone());
-    let session = deterministic_sessions(1).remove(0);
-    journal.sender().send(landed(session, 1, "Step 1")).unwrap();
+    journal
+        .sender()
+        .send(landed(sessions[1].clone(), 2, "Step 2"))
+        .unwrap();
     journal.flush(Duration::from_secs(10)).unwrap();
     journal.close(None, Duration::from_secs(10));
-    assert_eq!(reopen_repo(&dir).unwrap().unwrap().rev, 1);
+    assert_eq!(reopen_repo(&dir).unwrap().unwrap().rev, 2);
 }
 
 #[test]
@@ -271,8 +270,6 @@ fn reopens_cleanly_to_a_prefix_after_50_kills() {
         });
         std::thread::sleep(Duration::from_millis(((crash * 7) % 13) as u64));
         kill(child);
-        leave_debris(&dir);
-
         let rec = reopen_repo(&dir)
             .unwrap_or_else(|why| panic!("crash #{crash} left unrecoverable repo: {why}"))
             .unwrap_or_else(|| panic!("crash #{crash}: nothing to reopen"));

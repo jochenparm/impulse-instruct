@@ -146,13 +146,12 @@ impl Journal {
             log::warn!("journal: {why}; the journal leaves it alone");
             return dormant_handle(dir, why);
         }
-        let Some(lock) = try_lock_folder(&dir) else {
-            let why = format!(
-                "{} is used by another instance or cannot be written",
-                dir.display()
-            );
-            log::warn!("journal: {why}; shadow folder is off");
-            return dormant_handle(dir, why);
+        let lock = match try_lock_folder(&dir) {
+            Ok(lock) => lock,
+            Err(why) => {
+                log::warn!("journal: {why}");
+                return dormant_handle(dir, why);
+            }
         };
         let status = Arc::new(RwLock::new(JournalStatus {
             dir: dir.clone(),
@@ -426,7 +425,7 @@ impl Worker {
                 }
                 JournalEvent::Rename(path, reply) => {
                     let result = self.outcome().and_then(|_| {
-                        self.git.wait_for_orphans().map_err(String::from)?;
+                        let _idle = self.git.wait_for_orphans().map_err(String::from)?;
                         super::recovery::rename_new(&self.git.dir, &path)?;
                         self.git.dir = path.clone();
                         self.status.write().unwrap_or_else(|e| e.into_inner()).dir = path;
@@ -436,7 +435,7 @@ impl Worker {
                 }
                 JournalEvent::Duplicate(path, reply) => {
                     let result = self.outcome().and_then(|_| {
-                        self.git.wait_for_orphans().map_err(String::from)?;
+                        let _idle = self.git.wait_for_orphans().map_err(String::from)?;
                         super::recovery::duplicate_folder(&self.git.dir, &path)
                     });
                     let _ = reply.send(result);
@@ -493,7 +492,10 @@ impl Worker {
 
     fn try_recover(&mut self) {
         match recover(&self.git, self.history_enabled) {
-            Ok(rec) => self.adopt(rec),
+            Ok((rec, files)) => {
+                self.prev_files = files;
+                self.adopt(rec);
+            }
             Err(Halt::Foreign(why)) => {
                 log::warn!("journal: {why}; the journal leaves it alone");
                 self.foreign = true;
@@ -521,17 +523,6 @@ impl Worker {
     /// Continue from what was read back, then commit what landed meanwhile.
     fn adopt(&mut self, rec: Option<Recovered>) {
         if let Some(rec) = &rec {
-            self.prev_files = match super::folder::files(&rec.content) {
-                Ok(files) => files,
-                Err(why) => {
-                    let why = format!("the folder read back cannot be written again: {why}");
-                    self.status
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .stalled = Some(why);
-                    return;
-                }
-            };
             self.head_oid = rec.head_oid.clone();
             // What the folder holds, unless a project opened meanwhile.
             if !self.opened_early {
@@ -757,6 +748,7 @@ impl Worker {
                 .outcome()
                 .and(Err("The project is waiting for recovery".into()));
         }
+        self.retry_pending()?;
         let rev = session.project.rev;
         self.last_rev = rev;
         self.known_states = kept(&session.project, &states);
@@ -794,6 +786,7 @@ impl Worker {
     }
 
     fn commit_session(&mut self, session: &Session, entry: &LogEntry) -> Result<(), Fail> {
+        self.retry_pending()?;
         let content = Content::of(
             &session.project,
             &session.perf,
@@ -817,6 +810,17 @@ impl Worker {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .committed += 1;
+        }
+        Ok(())
+    }
+
+    fn retry_pending(&mut self) -> Result<(), Fail> {
+        if super::transaction::has_pending(&self.git.dir)? {
+            let (recovered, files) =
+                recover(&self.git, self.history_enabled).map_err(String::from)?;
+            self.prev_files = files;
+            self.head_oid = recovered.and_then(|r| r.head_oid);
+            self.record_outcome(Ok(()));
         }
         Ok(())
     }

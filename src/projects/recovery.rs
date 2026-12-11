@@ -52,11 +52,13 @@ pub fn reopen_repo(dir: &Path) -> Result<Option<Recovered>, String> {
 }
 
 pub fn reopen_repo_with(dir: &Path, git_bin: &Path) -> Result<Option<Recovered>, String> {
+    if file_type(dir)?.is_none() {
+        return Ok(None);
+    }
     if let Owner::Foreign(why) = owner(dir) {
         return Err(why);
     }
-    let _lock = try_lock_folder(dir)
-        .ok_or_else(|| format!("{} is locked by a running instance", dir.display()))?;
+    let _lock = try_lock_folder(dir)?;
     let history = probe(git_bin, DEFAULT_GIT_TIMEOUT, &|| false).is_ok_and(git_supported);
     let git = Git {
         bin: git_bin.into(),
@@ -64,19 +66,22 @@ pub fn reopen_repo_with(dir: &Path, git_bin: &Path) -> Result<Option<Recovered>,
         timeout: DEFAULT_GIT_TIMEOUT,
         cancelled: Arc::default(),
     };
-    Ok(recover(&git, history)?)
+    Ok(recover(&git, history)?.0)
 }
 
-/// Read the folder back as its last commit holds it (or, without history,
-/// as its files are), after putting aside what a killed run left unfinished.
-pub(super) fn recover(git: &Git, history: bool) -> Result<Option<Recovered>, Halt> {
+/// Replay an interrupted write, then adopt the validated working folder.
+pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Files), Halt> {
     let dir = &git.dir;
     let ownership = owner(dir);
     if let Owner::Foreign(why) = ownership {
         return Err(Halt::Foreign(why));
     }
-    let run = || -> Result<Option<Recovered>, Fail> {
-        git.wait_for_orphans()?;
+    let run = || -> Result<(Option<Recovered>, Files), Fail> {
+        let idle = git.wait_for_orphans()?;
+        let ownership = owner(dir);
+        if let Owner::Foreign(why) = ownership {
+            return Err(why.into());
+        }
         if ownership == Owner::Unfinished {
             set_aside_git(dir)?;
         }
@@ -85,15 +90,15 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<Option<Recovered>, Hal
         }
         let existing_git = file_type(&dir.join(".git"))?.is_some();
         if history && existing_git {
-            clean_stale_locks(dir);
+            clean_stale_locks(dir)?;
         }
+        drop(idle);
         transaction::resume(git, history)?;
-        let disk = project_files(dir)?;
-        if disk.is_empty() && !existing_git {
-            return Ok(None);
-        }
-        if disk.is_empty() && (!history || git.main()?.is_none()) {
-            return Ok(None);
+        let mut leftovers = Vec::new();
+        let disk = project_files(dir, &mut leftovers)?;
+        if disk.is_empty() && (!existing_git || !history || git.main()?.is_none()) {
+            remove_leftovers(leftovers)?;
+            return Ok((None, disk));
         }
         // Validate the working folder before considering its differences from Git.
         let content = read(&disk)?;
@@ -148,22 +153,45 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<Option<Recovered>, Hal
                 )?);
             }
         }
-        Ok(Some(Recovered {
-            content,
-            head_oid: head,
-            rev: entry.rev,
-            label: entry.label,
-            lines: entry.lines,
-        }))
+        remove_leftovers(leftovers)?;
+        Ok((
+            Some(Recovered {
+                content,
+                head_oid: head,
+                rev: entry.rev,
+                label: entry.label,
+                lines: entry.lines,
+            }),
+            disk,
+        ))
     };
     run().map_err(|e| Halt::Failed(e.to_string()))
 }
 
 /// Move an unfinished `.git` into `local/`, out of the way of a new one.
 fn set_aside_git(dir: &Path) -> Result<(), String> {
-    let to = dir.join(format!("local/unfinished-git-{}", unix_now()));
-    log::warn!("journal: an unfinished repository goes to {}", to.display());
-    std::fs::rename(dir.join(".git"), &to).map_err(|e| format!("cannot set aside .git: {e}"))
+    let local = dir.join("local");
+    let stamp = unix_now();
+    for suffix in 0u64.. {
+        let to = local.join(format!("unfinished-git-{stamp}-{suffix}"));
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            dir.join(".git"),
+            rustix::fs::CWD,
+            &to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {
+                log::warn!("journal: an unfinished repository goes to {}", to.display());
+                return sync_dir(dir)
+                    .and_then(|()| sync_dir(&local))
+                    .map_err(|e| e.to_string());
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => return Err(format!("cannot set aside .git: {e}")),
+        }
+    }
+    unreachable!()
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -173,24 +201,30 @@ pub(super) fn unix_now() -> u64 {
         .as_secs()
 }
 
-pub(super) fn try_lock_folder(dir: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(dir.join("local")).ok()?;
+pub(super) fn try_lock_folder(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join(LOCK_FILE);
+    std::fs::create_dir_all(dir.join("local"))
+        .map_err(|e| format!("cannot prepare {}: {e}", path.display()))?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(LOCK_FILE))
-        .ok()?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular lock file", path.display()));
+    }
     // A process another thread starts holds a copy of every descriptor
     // until it runs its program: a lock just let go may seem held a moment.
     for _ in 0..20 {
-        if file.try_lock().is_ok() {
-            return Some(file);
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(format!("cannot lock {}: {e}", path.display())),
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
-    None
+    Err(format!("{} is used by another instance", dir.display()))
 }
 
 /// Write `bytes` to `path` through a temporary file beside it.
@@ -255,6 +289,14 @@ pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match read_regular(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 pub(super) fn checked_file(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !project_path(rel) {
         return Err(format!("Unexpected project file {rel}"));
@@ -302,11 +344,45 @@ pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
     if let Owner::Foreign(why) = owner(dir) {
         return Err(why);
     }
-    read(&project_files(dir)?).map(|_| ())
+    read(&project_files(dir, &mut Vec::new())?).map(|_| ())
 }
 
-pub(super) fn project_files(dir: &Path) -> Result<Files, String> {
-    fn collect(root: &Path, cur: &Path, out: &mut Files) -> Result<(), String> {
+pub(super) fn verify_write_set(dir: &Path, tracked: &[String]) -> Result<(), String> {
+    let disk = project_files(dir, &mut Vec::new())?;
+    if !disk.keys().filter(|p| !is_local(p)).eq(tracked) {
+        return Err("The recovered project files do not match the pending write".into());
+    }
+    read(&disk).map(|_| ())
+}
+
+fn numbered_temp(name: &str, prefix: &str, suffix: &str) -> bool {
+    let decimal = |n: &str| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit());
+    name.strip_prefix(prefix)
+        .and_then(|n| n.strip_suffix(suffix))
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(pid, seq)| decimal(pid) && decimal(seq))
+}
+
+fn remove_leftovers(entries: Vec<fs::DirEntry>) -> Result<(), String> {
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn project_files(dir: &Path, leftovers: &mut Vec<fs::DirEntry>) -> Result<Files, String> {
+    fn collect(
+        root: &Path,
+        cur: &Path,
+        out: &mut Files,
+        leftovers: &mut Vec<fs::DirEntry>,
+    ) -> Result<(), String> {
         for entry in fs::read_dir(cur).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
@@ -319,6 +395,17 @@ pub(super) fn project_files(dir: &Path) -> Result<Files, String> {
                 continue;
             }
             if rel == "local" {
+                for child in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                    let child = child.map_err(|e| e.to_string())?;
+                    let kind = child.file_type().map_err(|e| e.to_string())?;
+                    let name = child.file_name();
+                    let name = name.to_string_lossy();
+                    if (kind.is_dir() && numbered_temp(&name, ".kapellmeister-work-", ""))
+                        || (kind.is_file() && numbered_temp(&name, ".kapellmeister-", ".tmp"))
+                    {
+                        leftovers.push(child);
+                    }
+                }
                 let perf = "local/performance.json";
                 let path = checked_file(root, perf)?;
                 match read_regular(&path) {
@@ -335,7 +422,15 @@ pub(super) fn project_files(dir: &Path) -> Result<Files, String> {
                 return Err(format!("Project contains a symbolic link at {rel}"));
             }
             if t.is_dir() && (rel == "tracks" || rel == "states" || rel.starts_with("tracks/")) {
-                collect(root, &path, out)?;
+                collect(root, &path, out, leftovers)?;
+            } else if t.is_file()
+                && numbered_temp(
+                    &entry.file_name().to_string_lossy(),
+                    ".kapellmeister-",
+                    ".tmp",
+                )
+            {
+                leftovers.push(entry);
             } else if project_path(rel) {
                 out.insert(
                     rel.to_owned(),
@@ -346,7 +441,7 @@ pub(super) fn project_files(dir: &Path) -> Result<Files, String> {
         Ok(())
     }
     let mut files = Files::new();
-    collect(dir, dir, &mut files)?;
+    collect(dir, dir, &mut files, leftovers)?;
     Ok(files)
 }
 
