@@ -1,11 +1,12 @@
-//! Step 9: talking to the Producer. A clip spoken while F9 is held is heard,
-//! carried out and answered aloud on the output; a silent one is refused.
+//! Step 9: talking to the Producer in the new window. A clip spoken while F9
+//! is held is heard, carried out and answered aloud on the output; a silent
+//! one is refused.
 
 use serde_json::{Value, json};
 
 use crate::app::{App, Opts};
 use crate::producer::{
-    ask, assert_real_model, billed, choose_voice, shows, tempo, until_sounded_and_quiet,
+    ask_next, assert_real_model, billed, choose_voice, shows, tempo, until_sounded_and_quiet,
 };
 use crate::sound;
 
@@ -23,10 +24,7 @@ fn script() -> Value {
 fn say(app: &App, samples: &[f32]) {
     let _talk = app.hold("F9");
     app.until("the microphone to listen", 5.0, |a| {
-        let tree = a.tree();
-        let listening =
-            |n: &&crate::tree::Node| n.name().is_some_and(|l| l.starts_with("Listening"));
-        tree.nodes.iter().find(listening).map(|_| ())
+        (a.tree().by_id("ask.listening")?.name()? == "Listening").then_some(())
     });
     app.speak(samples);
 }
@@ -37,18 +35,24 @@ fn reset_meters(app: &App) {
 }
 
 #[test]
-#[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
 fn ci_09_voice() {
     let app = App::start(Opts {
+        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
     choose_voice(&app);
 
     say(&app, &vec![0.0; sound::RATE as usize]);
+    // shortcut: only the log names a refused clip (the ask line and the
+    // Producer's card do not), read it beside the line once that shows it.
+    let log = app.by_id("log.open");
+    app.click(&log);
     app.until("the silent clip refused", 10.0, |a| {
         shows(a, "Could not hear you: the clip is silent").then_some(())
     });
+    app.click(&log);
     assert_eq!(tempo(&app), Some(120.0));
 
     reset_meters(&app);
@@ -70,13 +74,16 @@ fn ci_09_voice() {
 #[test]
 #[ignore = "bills two Producer turns, a spoken line or two and a transcription: scripts/acceptance.sh --billed"]
 fn billed_09_voice() {
-    let app = App::start(billed(0.15));
+    let app = App::start(Opts {
+        ui: "next",
+        ..billed(0.15)
+    });
     choose_voice(&app);
 
     // The app's own speech makes the spoken request.
     reset_meters(&app);
     let recording = app.start_recording();
-    ask(
+    ask_next(
         &app,
         "Say this sentence aloud, word for word, and change nothing: Set the tempo to ninety seven.",
     );
