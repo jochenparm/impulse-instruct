@@ -971,3 +971,95 @@ fn a_burst_of_one_stream_error_is_logged_once_with_its_count() {
         ["underrun (once more)", eio]
     );
 }
+
+#[test]
+fn only_the_stream_whose_turn_it_is_renders_and_a_block_in_hand_finishes() {
+    use crate::engine::device::Slot;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Vec<u32>, Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let slot = Slot::new(Counted(Vec::new(), dropped.clone()), 0);
+    {
+        let mut engine = slot.borrow(0).expect("stream 0's turn");
+        engine.0.push(0);
+        // Handed to stream 1 while stream 0 renders a block: stream 1 has
+        // it once that block is done.
+        slot.hand_to(1);
+        assert!(slot.borrow(1).is_none());
+    }
+    assert!(slot.borrow(0).is_none(), "stream 0's turn has passed");
+    slot.borrow(1).expect("stream 1's turn").0.push(1);
+    drop(slot);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "the engine went once");
+
+    let slot = Slot::new(Counted(Vec::new(), dropped.clone()), 0);
+    let engine = slot.take().expect("no stream has it");
+    assert!(slot.borrow(0).is_none() && slot.take().is_none());
+    drop(slot);
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "taken, it is the caller's"
+    );
+    drop(engine);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_device_takes_the_engine_over_only_at_its_rate_its_own_channels_first() {
+    use crate::engine::device::offered_at;
+    use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfigRange};
+    let buffers = |min, max| SupportedBufferSize::Range { min, max };
+    let range = |channels, min, max, format, buffer| {
+        SupportedStreamConfigRange::new(channels, min, max, buffer, format)
+    };
+    let cd_only = [range(
+        2,
+        44_100,
+        44_100,
+        SampleFormat::F32,
+        buffers(64, 4096),
+    )];
+    assert_eq!(offered_at(&cd_only, 48_000, 2), None);
+    let card = [
+        range(6, 8_000, 192_000, SampleFormat::F32, buffers(64, 4096)),
+        range(2, 8_000, 192_000, SampleFormat::F32, buffers(32, 2048)),
+        range(2, 8_000, 192_000, SampleFormat::I16, buffers(16, 1024)),
+    ];
+    assert_eq!(offered_at(&card, 48_000, 2), Some((2, buffers(32, 2048))));
+    assert_eq!(offered_at(&card, 48_000, 6), Some((6, buffers(64, 4096))));
+}
+
+#[test]
+fn keeping_an_audio_device_leaves_the_other_settings_and_a_foreign_file_alone() {
+    use crate::engine::device::{AudioSettings, load_settings, save_device};
+    let dir = std::env::temp_dir().join(format!("km-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("settings.json");
+    std::fs::write(
+        &file,
+        r#"{"audio_cpu": 3, "parallel_chains": true, "frames": 128}"#,
+    )
+    .unwrap();
+    save_device(&dir, Some("alsa:hw:CARD=USB,DEV=0"), None).unwrap();
+    let kept = AudioSettings {
+        audio_device: Some("alsa:hw:CARD=USB,DEV=0".into()),
+        frames: None,
+        audio_cpu: Some(3),
+        parallel_chains: true,
+    };
+    assert_eq!(load_settings(&dir), kept);
+
+    std::fs::write(&file, "[1, 2]").unwrap();
+    assert!(save_device(&dir, None, Some(256)).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1, 2]");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -285,7 +285,7 @@ impl Shell {
                     None => "API off".to_string(),
                 };
                 ui.label(RichText::new(api).color(theme::SMOKE));
-                if let Some(audio) = &self.engine.audio {
+                if let Some(audio) = self.engine.audio.info() {
                     let frames = audio
                         .frames
                         .map_or_else(|| "auto".into(), |n| n.to_string());

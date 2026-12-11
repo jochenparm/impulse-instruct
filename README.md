@@ -127,7 +127,7 @@ Linux only. Install the Rust toolchain (the version is pinned in `rust-toolchain
 cargo build -p kapellmeister -p km-host && cargo run -- --help
 ```
 
-The app runs plugins in its helper `km-host`, which it expects beside its own binary (`start.sh` builds both, with LV2 when liblilv is installed). The first start scans `~/.clap`, `~/.vst3`, `~/.lv2`, `/usr/lib` and `/usr/local/lib` (and `CLAP_PATH`, `VST3_PATH`, `LV2_PATH`); later starts scan only what changed. Sound goes to the system's default output, at 256 frames per callback through a sound server (ALSA's `pulse` or `pipewire`, or `default` when it goes there) and at 128 when a sound card is opened directly. `--audio-device`, `--frames` and `--no-audio` change that, as do `audio_device`, `frames` and `audio_cpu` in `~/.kapellmeister/settings.json`.
+The app runs plugins in its helper `km-host`, which it expects beside its own binary (`start.sh` builds both, with LV2 when liblilv is installed). The first start scans `~/.clap`, `~/.vst3`, `~/.lv2`, `/usr/lib` and `/usr/local/lib` (and `CLAP_PATH`, `VST3_PATH`, `LV2_PATH`); later starts scan only what changed. Sound goes to the system's default output, at 256 frames per callback through a sound server (ALSA's `pulse` or `pipewire`, or `default` when it goes there) and at 128 when a sound card is opened directly. `--audio-device`, `--frames` and `--no-audio` change that, as do `audio_device`, `frames` and `audio_cpu` in `~/.kapellmeister/settings.json`. `POST /api/audio/device` moves the sound to another output while the app runs and keeps the choice in the settings; a device that cannot play at the rate the plugins run at is kept for the next start.
 
 Every plugin chain runs on the audio core, one after another, so a project is limited to what one core computes per block. With `--parallel-chains` (or `"parallel_chains": true` in the settings) the tracks' chains run side by side, then the buses', spread over the machine's fast cores: the first on the audio core, each next on the core with the fewest, so strips share cores when there are more of them. Hyperthreads count as cores. That only pays while the cores are kept out of deep sleep, which the app does as long as it runs, at the cost of more power. Where `/dev/cpu_dma_latency` belongs to root alone, the app says so beside the audio load and stays on one core; one root command lets it:
 
@@ -185,6 +185,7 @@ POST /api/engine/reload     {"track": 0} restarts a crashed instrument
 GET  /api/engine/params?track=0   the instrument's parameters
                             (each of these takes {"insert": 5} for an insert)
 GET  /api/audio/devices     output devices, for --audio-device
+POST /api/audio/device      {"device": "alsa:pulse", "frames": 256}: play there now (or from the next start)
 POST /api/bounce            {"to": 15360, "stems": [{"track": 0}, {"bus": 1}]}: bounce in the background
 GET  /api/bounce            how far the bounce is; when done, its files
 GET  /api/meters            every strip's level and the master's, and the engine's load and late blocks

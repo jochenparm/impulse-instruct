@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::conductor::Handle;
 use crate::engine::bounce::{self, Bouncer, Order, Studio};
-use crate::engine::device::{self, AudioInfo};
+use crate::engine::device;
 use crate::engine::meter::{EngineLine, EngineStats};
 use crate::engine::registry::{self, Registry};
 use crate::engine::supervisor::{ListenPoint, SlotKey, SlotState, StripInfo, Supervisor};
@@ -25,7 +25,8 @@ pub struct EngineApi {
     pub registry: Registry,
     /// `None` when no audio device plays.
     pub supervisor: Option<Supervisor>,
-    pub audio: Option<AudioInfo>,
+    /// What plays, and moving it to another device.
+    pub audio: device::Audio,
     /// For rescans.
     pub helper: PathBuf,
     pub data_dir: PathBuf,
@@ -43,7 +44,7 @@ pub struct EngineApi {
 impl EngineApi {
     pub(crate) fn bounce_rate(&self) -> u32 {
         self.audio
-            .as_ref()
+            .info()
             .map(|a| a.sample_rate)
             .filter(|rate| bounce::RATES.contains(rate))
             .unwrap_or(48_000)
@@ -117,7 +118,7 @@ async fn get_engine(Extension(engine): Extension<EngineApi>) -> Response {
         .as_ref()
         .map(|s| s.status().as_ref().clone())
         .unwrap_or_default();
-    Json(json!({ "audio": engine.audio, "strips": strips })).into_response()
+    Json(json!({ "audio": engine.audio.info(), "strips": strips })).into_response()
 }
 
 /// Run `ask` on the supervisor off the async workers.
@@ -217,6 +218,41 @@ async fn get_params(
 async fn get_devices() -> Response {
     match tokio::task::spawn_blocking(device::devices).await {
         Ok(names) => Json(names).into_response(),
+        Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The output to move the sound to: a device's id or name (`None`: the
+/// system's default) and frames per callback (`None`: what suits it).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceBody {
+    device: Option<String>,
+    frames: Option<u32>,
+}
+
+/// Frames per callback a device may be asked for.
+const FRAMES: std::ops::RangeInclusive<u32> = 16..=8192;
+
+async fn post_device(
+    Extension(engine): Extension<EngineApi>,
+    Json(body): Json<DeviceBody>,
+) -> Response {
+    if let Some(frames) = body.frames.filter(|f| !FRAMES.contains(f)) {
+        let why = format!(
+            "frames must be {} to {}, not {frames}",
+            FRAMES.start(),
+            FRAMES.end()
+        );
+        return refused(StatusCode::BAD_REQUEST, why);
+    }
+    let switch = move || {
+        let device = body.device.as_deref();
+        engine.audio.switch(device, body.frames, &engine.data_dir)
+    };
+    match tokio::task::spawn_blocking(switch).await {
+        Ok(Ok(switched)) => Json(switched).into_response(),
+        Ok(Err(why)) => refused(StatusCode::CONFLICT, why),
         Err(e) => refused(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -346,6 +382,7 @@ pub fn routes(engine: EngineApi) -> Router<Handle> {
         .route("/api/engine/reload", post(post_reload))
         .route("/api/engine/params", get(get_params))
         .route("/api/audio/devices", get(get_devices))
+        .route("/api/audio/device", post(post_device))
         .route("/api/bounce", get(get_bounce).post(post_bounce))
         .route("/api/meters", get(get_meters))
         .route("/api/meters/reset", post(post_meters_reset))

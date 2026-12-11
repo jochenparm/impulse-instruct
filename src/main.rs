@@ -382,11 +382,11 @@ fn run(args: Args) -> anyhow::Result<()> {
         let name = args.audio_device.clone().or(settings.audio_device.clone());
         device::prepare(name.as_deref(), args.frames.or(settings.frames))
     };
-    let _audio = match prepared {
+    // The output lives in `engine_api.audio`, as long as the app does.
+    match prepared {
         Err(why) => {
             log::warn!("audio: {why}; running without sound (MIDI out only)");
             clock::spawn(clock_ports, handle.shared().clone(), to_midi);
-            None
         }
         Ok(prepared) => {
             let cpu = settings.audio_cpu.or_else(device::default_cpu);
@@ -433,8 +433,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                     );
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
-                    engine_api.audio = Some(output.info.clone());
-                    Some(output)
+                    engine_api.audio = device::Audio::new(output);
                 }
                 Err((why, engine)) => {
                     log::error!("audio: {why}; running without sound (MIDI out only)");
@@ -442,11 +441,10 @@ fn run(args: Args) -> anyhow::Result<()> {
                         let (clock_ports, to_midi) = engine.into_clock();
                         clock::spawn(clock_ports, handle.shared().clone(), to_midi);
                     }
-                    None
                 }
             }
         }
-    };
+    }
 
     let ui_tree = args.ui_test.then(ui::probe::Latest::default);
     engine_api.ui_tree = ui_tree.clone();
