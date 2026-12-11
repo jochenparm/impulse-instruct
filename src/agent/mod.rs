@@ -288,17 +288,17 @@ impl Due {
             .saturating_sub(self.before)
     }
 
-    /// Whether that bar line is too near for another round.
-    fn near(&self, conductor: &conductor::Handle) -> bool {
+    /// Whether that bar line is, at `at`, too near for another round.
+    fn near(&self, conductor: &conductor::Handle, at: Instant) -> bool {
         let bar_ticks = conductor.view().session.project.tempo.bar_ticks();
-        turn::near_bar(
-            conductor.shared().clock.anchor(),
-            Instant::now(),
-            self.bar(),
-            bar_ticks,
-        )
+        turn::near_bar(conductor.shared().clock.anchor(), at, self.bar(), bar_ticks)
     }
 }
+
+/// A jam turn is not started with less time than this before its bar line:
+/// a round takes seconds, and a reply after the deadline is paid for and
+/// thrown away.
+const TURN_LEAD: Duration = Duration::from_secs(5);
 
 /// What a turn came to.
 #[derive(Debug, Default)]
@@ -411,7 +411,11 @@ pub fn take_turn(
             _ => {}
         }
     }
-    let late = || job.due.as_ref().is_some_and(|due| due.near(conductor));
+    let late = || {
+        job.due
+            .as_ref()
+            .is_some_and(|due| due.near(conductor, Instant::now()))
+    };
     let turn = run_turn(
         backend, system, &tools, &world, stage, opening, job.limits, cancel, &late,
     );
@@ -1266,7 +1270,7 @@ impl Leader {
                     before: 0,
                 };
                 // Too late for this section: an extension or the next plan asks again.
-                if due.near(&conductor) {
+                if due.near(&conductor, Instant::now() + TURN_LEAD) {
                     return;
                 }
                 let style = session
@@ -1307,7 +1311,7 @@ impl Leader {
                     switch: jam.due.clone(),
                     before: schedule::TOUCH_CLEARANCE,
                 };
-                if due.near(&conductor) {
+                if due.near(&conductor, Instant::now() + TURN_LEAD) {
                     return;
                 }
                 let style = session
