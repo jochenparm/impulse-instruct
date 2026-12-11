@@ -1,13 +1,14 @@
-//! Step 2: a drag in a plugin's own window is one undo step that leaves the
-//! project unsaved, and Ctrl+Z takes it back, in the project and in the
-//! plugin. In CI the test instrument's editor; locally one Surge XT control
-//! in each of its formats.
+//! Step 2: a drag in a plugin's own window is one undo step, and Ctrl+Z
+//! takes it back, in the project and in the plugin. In CI the test
+//! instrument's editor, whose redone drag the project still has after the
+//! app is asked to end and starts again; locally one Surge XT control in
+//! each of its formats.
 
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::app::{App, Opts, PluginWindow};
+use crate::app::{App, Opts, PluginWindow, Signal};
 
 /// Surge XT's editor at the size it was calibrated at, the same in all
 /// three formats, and the Global Volume slider's handle in it.
@@ -31,10 +32,6 @@ pub fn labels_since(app: &App, rev: u64) -> Vec<String> {
     entries
         .filter_map(|e| Some(e["label"].as_str()?.to_owned()))
         .collect()
-}
-
-pub fn unsaved(app: &App) -> Option<bool> {
-    app.get("/api/projects").1["current"]["dirty"].as_bool()
 }
 
 /// "+ Track" in the window, with `instrument` chosen for it and running.
@@ -127,7 +124,7 @@ pub fn held(app: &App) -> Value {
 }
 
 /// The drag in `win` from `from` by `by` moves parameter `name`: one log
-/// entry, the project unsaved; Ctrl+Z takes it back to where it was, in
+/// entry; Ctrl+Z takes it back to where it was, in
 /// the project and in the plugin, and Ctrl+Shift+Z brings the drag back.
 /// A start the host only assumed (an LV2 property the plugin never
 /// reported) is never written: undo then leaves the plugin as it is. Its
@@ -139,11 +136,6 @@ fn one_undo_step(
     by: (i32, i32),
     name: &str,
 ) -> (Option<f64>, f64) {
-    let (status, body) = app.post("/api/projects/save", json!({"name": "editor"}));
-    assert_eq!(status, 200, "{body}");
-    app.until("the project saved", 10.0, |a| {
-        (unsaved(a) == Some(false)).then_some(())
-    });
     let (id, before, assumed) = app.until(&format!("the parameter {name:?}"), 10.0, |a| {
         live_and_assumed(a, name)
     });
@@ -155,9 +147,6 @@ fn one_undo_step(
         Some(labels_since(a, rev)).filter(|l| !l.is_empty())
     });
     assert_eq!(labels, [label.as_str()]);
-    app.until("the project unsaved", 10.0, |a| {
-        (unsaved(a) == Some(true)).then_some(())
-    });
     // Nothing else came of the drag meanwhile.
     assert_eq!(labels_since(app, rev), [label.as_str()]);
     let set = held(app);
@@ -231,6 +220,16 @@ fn ci_02_plugin_window() {
         (a.pixel_of(&win, (150, 32)) == bar).then_some(())
     });
     app.shot_of(&win, "editor-redone");
+
+    // Nothing to save: asked to end, the app keeps the redone drag.
+    assert_eq!(app.stop(Signal::TERM).code(), Some(143));
+    app.restart();
+    until_running(&app, "KM Test Sine");
+    app.until("the redone gain after the restart", 30.0, |a| {
+        let (id, now) = live(a, "gain")?;
+        let kept = held(a)[id.to_string()].as_f64()?;
+        (same(kept, 0.75) && same(now, 0.75)).then_some(())
+    });
 }
 
 /// Surge XT's `bundle` under the home folder, which must have it.

@@ -1,7 +1,7 @@
 //! Step 8, locally: Surge XT as its own window left it comes back with the
-//! project, in each of its formats. Saved by name, it comes back after New
-//! and Open; changed again and not saved, it comes back from the autosave
-//! after an interrupt and a restart, still unsaved.
+//! project, in each of its formats. Named and checkpointed, it comes back
+//! after New and Open by name; changed again, it comes back after an
+//! interrupt and a restart.
 
 use serde_json::json;
 
@@ -9,10 +9,11 @@ use crate::app::{App, Opts, PluginWindow, Signal};
 use crate::step01_surge::{a4_clip, heard};
 use crate::step02::{
     GLOBAL_VOLUME, SURGE_SIZE, held, labels_since, live_and_assumed, newest, same, surge,
-    surge_drawn, track_with, unsaved, until_running,
+    surge_drawn, track_with, until_running,
 };
 
 const VOLUME: &str = "Global Volume";
+const NAME: &str = "surge";
 /// How far left each change drags the Global Volume slider.
 const DRAG: (i32, i32) = (-100, 0);
 
@@ -30,7 +31,7 @@ fn editor(app: &App) -> PluginWindow {
 }
 
 /// Global Volume turned down in Surge XT's window: one log entry, the
-/// project unsaved, the plugin and the project agreeing on the value.
+/// plugin and the project agreeing on the value.
 /// Its id and that value.
 fn turn_down(app: &App, win: &PluginWindow, shot: &str) -> (u64, f64) {
     let rev = newest(app);
@@ -38,9 +39,6 @@ fn turn_down(app: &App, win: &PluginWindow, shot: &str) -> (u64, f64) {
     let label = format!("Set {VOLUME}");
     app.until(&format!("the log entry {label:?}"), 10.0, |a| {
         (labels_since(a, rev) == [label.as_str()]).then_some(())
-    });
-    app.until("the project unsaved", 10.0, |a| {
-        (unsaved(a) == Some(true)).then_some(())
     });
     let (id, _, _) = live_and_assumed(app, VOLUME).expect(VOLUME);
     let value = held(app)[id.to_string()]
@@ -54,10 +52,12 @@ fn turn_down(app: &App, win: &PluginWindow, shot: &str) -> (u64, f64) {
     (id, value)
 }
 
-/// The project came back: Surge XT runs with Global Volume at `value`,
-/// known, in the plugin and in the project, and sounds at the `level` it
-/// had then; the project is unsaved or not as `unsaved_now` says.
-fn restored(app: &App, (id, value): (u64, f64), level: f32, unsaved_now: bool, shot: &str) {
+/// The project came back under its name: Surge XT runs with Global Volume
+/// at `value`, known, in the plugin and in the project, and sounds at the
+/// `level` it had then.
+fn restored(app: &App, (id, value): (u64, f64), level: f32, shot: &str) {
+    let (_, projects) = app.get("/api/projects");
+    assert_eq!(projects["current"]["name"], NAME, "{projects}");
     until_running(app, "Surge XT");
     app.until(&format!("{VOLUME} back in the plugin"), 30.0, |a| {
         let (now_id, now, assumed) = live_and_assumed(a, VOLUME)?;
@@ -77,15 +77,11 @@ fn restored(app: &App, (id, value): (u64, f64), level: f32, unsaved_now: bool, s
         (back / level - 1.0).abs() < 0.1,
         "Surge XT played at level {level}, and at {back} when it came back"
     );
-    assert_eq!(
-        unsaved(app),
-        Some(unsaved_now),
-        "the project's unsaved mark after it came back"
-    );
 }
 
-/// Surge XT from `bundle`: changed in its window, saved, replaced by a new
-/// project and opened; then changed again, interrupted and restarted.
+/// Surge XT from `bundle`: changed in its window, named and checkpointed,
+/// replaced by a new project and opened; then changed again, interrupted
+/// and restarted.
 fn surge_state(bundle: &str, shot: &str) {
     let app = App::start(Opts {
         ui: "classic",
@@ -103,11 +99,10 @@ fn surge_state(bundle: &str, shot: &str) {
         "{VOLUME} turned down, yet the level went from {full} to {level}"
     );
 
-    let (status, body) = app.post("/api/projects/save", json!({"name": "surge"}));
+    let (status, body) = app.post("/api/projects/rename", json!({"name": NAME}));
     assert_eq!(status, 200, "{body}");
-    app.until("the project saved", 10.0, |a| {
-        (unsaved(a) == Some(false)).then_some(())
-    });
+    let (status, body) = app.post("/api/projects/checkpoint", json!({"name": "quieter"}));
+    assert_eq!(status, 200, "{body}");
     let (status, body) = app.post("/api/projects/new", json!({}));
     assert_eq!(status, 200, "{body}");
     app.until("a new project without Surge XT", 30.0, |a| {
@@ -118,12 +113,11 @@ fn surge_state(bundle: &str, shot: &str) {
             && !engine["strips"].as_array()?.iter().any(surge))
         .then_some(())
     });
-    let (status, body) = app.post("/api/projects/open", json!({"name": "surge"}));
+    let (status, body) = app.post("/api/projects/open", json!({"name": NAME}));
     assert_eq!(status, 200, "{body}");
-    restored(&app, saved, level, false, &format!("{shot}-opened"));
+    restored(&app, saved, level, &format!("{shot}-opened"));
 
-    // Turned down again and not saved: the autosave that SIGINT writes has
-    // the change, and the restarted app still calls it unsaved.
+    // Turned down again: the project has the change after SIGINT and a restart.
     let win = editor(&app);
     let changed = turn_down(&app, &win, &format!("{shot}-changed"));
     assert!(
@@ -144,7 +138,7 @@ fn surge_state(bundle: &str, shot: &str) {
         "after SIGINT the app ended with {ended:?}"
     );
     app.restart();
-    restored(&app, changed, quieter, true, &format!("{shot}-restarted"));
+    restored(&app, changed, quieter, &format!("{shot}-restarted"));
 }
 
 #[test]
