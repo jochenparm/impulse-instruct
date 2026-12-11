@@ -279,6 +279,8 @@ impl Line {
         self.popup = popup.map(|p| p.response.rect);
         match chosen {
             Some(Some(name)) => {
+                // Like typing, a new text drops the error about the old one.
+                self.error.clear();
                 self.text = format!("/{name} ");
                 let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
                 let end = CCursor::new(self.text.chars().count());
@@ -326,14 +328,21 @@ impl Line {
     }
 
     fn run(&mut self, ask: Result<Ask, String>, space: &Workspace) -> Option<Action> {
-        self.error.clear();
+        // Only the newest submission's outcome is shown, so each one first drops
+        // what the last left, also one that ends here. A view switch changes only
+        // what the window shows, as its tab does, so it leaves the line as it is.
+        if !matches!(ask, Ok(Ask::Action(Action::Show(_)))) {
+            self.error.clear();
+            self.sent = None;
+            self.asked = None;
+            self.answer = None;
+        }
         let action = match ask {
             Err(why) => {
                 self.error = why;
                 return None;
             }
             Ok(Ask::Action(action)) => Some(action),
-            // Only the newest submission's outcome is shown, never one it replaced.
             Ok(Ask::Command(cmd)) => {
                 self.sent = Some(space.handle.submit(Transaction {
                     author: Author::User,
@@ -341,14 +350,10 @@ impl Line {
                     at: At::Now,
                     cmds: vec![cmd],
                 }));
-                self.asked = None;
-                self.answer = None;
                 None
             }
             Ok(Ask::Producer(text)) => {
-                self.sent = None;
                 self.asked = Some(space.agent.ask(&text));
-                self.answer = None;
                 None
             }
         };
@@ -530,9 +535,13 @@ mod tests {
             }
         }
 
-        fn command(&mut self, text: &str) -> crossbeam_channel::Sender<Result<Done, Refusal>> {
+        fn submit(&mut self, text: &str) -> Option<Action> {
             self.line.text = text.into();
-            self.line.run(parse(text, Selection::None), &self.space);
+            self.line.run(parse(text, Selection::None), &self.space)
+        }
+
+        fn command(&mut self, text: &str) -> crossbeam_channel::Sender<Result<Done, Refusal>> {
+            self.submit(text);
             let (release, held) = crossbeam_channel::bounded(1);
             self.line.sent = Some(held);
             release
@@ -596,6 +605,27 @@ mod tests {
         let why = Refusal::NoTrack(crate::model::TrackId(999));
         refusal.send(Err(why.clone())).unwrap();
         assert_eq!(held.shown(), Some(why.to_string()));
+    }
+
+    #[test]
+    fn a_late_refusal_never_covers_a_later_mistake() {
+        let mut held = Held::new();
+        let refusal = held.command("/remove_track track=999");
+        assert_eq!(held.submit("/not_a_command"), None);
+        let _ = refusal.send(Err(Refusal::NoTrack(crate::model::TrackId(999))));
+        assert_eq!(
+            held.shown().as_deref(),
+            Some("unknown command not_a_command")
+        );
+    }
+
+    #[test]
+    fn a_view_switch_leaves_the_pending_outcome() {
+        let mut held = Held::new();
+        let answer = held.request("make it darker");
+        assert_eq!(held.submit("/stage"), Some(Action::Show(View::Stage)));
+        answer.send(said("Darker it is.")).unwrap();
+        assert_eq!(held.shown().as_deref(), Some("Darker it is."));
     }
 
     #[test]
