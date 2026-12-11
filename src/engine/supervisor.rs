@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -126,9 +126,9 @@ pub struct Listened {
 /// The points being kept, and their rings.
 pub type Listening = BTreeMap<ListenPoint, Arc<ListenRing>>;
 
-/// Called on the supervisor's thread before it starts a plugin, with the
-/// session and the plugin states it holds: the autosave, so that a plugin
-/// that brings the app down loses nothing.
+/// Before the supervisor starts a plugin, persist the session and small states
+/// read from running plugins. Empty bytes clear a slot. Omitted slots keep
+/// their previous durable states.
 pub type BeforeLoad = Arc<dyn Fn(&crate::command::Session, Vec<Seed>) + Send + Sync>;
 
 /// A plugin edit observed by the supervisor serving this project.
@@ -175,14 +175,14 @@ impl SettledObserver {
                 slot: key,
                 slot_instance: slot.helper_instance,
                 plugin: slot.plugin.clone(),
-                bytes: ordinary_payload(state),
+                bytes: ordinary_payload(state).map(<[u8]>::to_vec),
             });
         }
     }
 }
 
-fn ordinary_payload(state: &[u8]) -> Option<Vec<u8>> {
-    (state.len() <= 1024 * 1024).then(|| state.to_vec())
+fn ordinary_payload<T: AsRef<[u8]>>(state: T) -> Option<T> {
+    (state.as_ref().len() <= crate::projects::journal::LARGE_STATE_BYTES).then_some(state)
 }
 
 fn next_instance() -> u64 {
@@ -476,7 +476,7 @@ pub enum CaptureAt {
     Close,
 }
 
-/// Keep the entire value alive through the durable Switch/Close handoff.
+/// Keep the entire value alive through the durable cursor, switch or close operation.
 /// Dropping it releases the source if the conductor still has that project open.
 #[derive(Debug)]
 pub struct CapturedStates {
@@ -485,12 +485,28 @@ pub struct CapturedStates {
     pub engine_instance: u64,
     pub sequence: u64,
     pub states: Vec<Seed>,
-    pub(crate) _hold: Option<Arc<()>>,
+    /// Current owners whose helper could only supply a cached or shelved fallback.
+    pub unavailable: Vec<(SlotKey, String)>,
+    pub(crate) _hold: Option<Arc<AtomicBool>>,
+}
+
+impl CapturedStates {
+    /// The conductor installed the cursor's destination. Pending input from the
+    /// closed source editor must not become a new edit of that destination.
+    pub fn cursor_applied(&self) {
+        if let Some(hold) = &self._hold {
+            hold.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct SealedSource {
     epoch: u64,
-    hold: std::sync::Weak<()>,
+    hold: Arc<AtomicBool>,
+    revision: u64,
+    /// For each surviving source helper, the prefix observed before the
+    /// conductor installed the destination. Later notices must be delivered.
+    cursor_notices: Vec<(SlotKey, u64, usize)>,
     /// Native windows to reopen if the handoff is abandoned.
     editors: Vec<(SlotKey, u64)>,
 }
@@ -993,6 +1009,7 @@ struct Slot {
     /// When the supervisor last gave the plugin a state or started it.
     loaded_at: Option<Instant>,
     parameters: Arc<Parameters>,
+    rescan_pending: bool,
     applied: BTreeMap<u32, f64>,
     gestures: Gestures,
     /// It failed because the plugin scan does not know its plugin (yet).
@@ -1018,6 +1035,7 @@ impl Slot {
             dirty_since: None,
             loaded_at: None,
             parameters: Arc::default(),
+            rescan_pending: false,
             applied: BTreeMap::new(),
             gestures: Gestures::default(),
             unknown: false,
@@ -1075,7 +1093,17 @@ impl Slot {
         Ok(())
     }
 
+    /// A native rescan replaces the control bank. Let the callback finish
+    /// any committed writes in that bank before reading its replacement.
+    fn rescan_parameters(&mut self, requested: bool) {
+        self.rescan_pending |= requested;
+        if self.rescan_pending && self.parameters.project_applied() {
+            self.refresh_parameters();
+        }
+    }
+
     fn refresh_parameters(&mut self) {
+        self.rescan_pending = false;
         match self.request(Request::GetParams, &[]) {
             Ok((Reply::Params { params }, _)) => {
                 self.parameters = Arc::new(Parameters::new(self.plugin.clone(), params));
@@ -1088,17 +1116,21 @@ impl Slot {
         if desired == &self.applied {
             return;
         }
+        let mut queued = false;
         for (&id, &value) in desired {
             if self.applied.get(&id) != Some(&value) {
-                self.parameters.preview(id, value);
+                queued |= self.parameters.preview(id, value);
             }
         }
         for id in self.applied.keys().filter(|id| !desired.contains_key(id)) {
             // Back to what the plugin had, unless the host only assumed
             // that: then it keeps what it has.
             if let Some(p) = self.parameters.get(*id).filter(|p| !p.assumed) {
-                self.parameters.preview(*id, p.value);
+                queued |= self.parameters.preview(*id, p.value);
             }
+        }
+        if queued {
+            self.parameters.project_changed();
         }
         self.applied.clone_from(desired);
     }
@@ -1151,20 +1183,33 @@ impl Slot {
         self.request(Request::SetState, state)?;
         // The reply follows any queued edits from before this restore. The next
         // watch must not replay them into a project that reused the same helper.
-        self.helper()?.notices.retain(|notice| {
-            !matches!(
-                notice,
-                Notice::ParamEdit { .. } | Notice::ParamsChanged | Notice::StateDirty
-            )
-        });
+        let received = self.helper()?.notices.len();
+        self.discard_native_edits(received);
         self.saved = Some(state.to_vec());
-        self.dirty_since = None;
         self.loaded_at = Some(Instant::now());
         self.applied.clear();
-        self.gestures = Gestures::default();
         self.refresh_parameters();
         Ok(())
     }
+
+    fn discard_native_edits(&mut self, received: usize) {
+        if let Some(helper) = &mut self.helper {
+            discard_source_notices(&mut helper.notices, received);
+        }
+        self.gestures = Gestures::default();
+        self.dirty_since = None;
+    }
+}
+
+fn discard_source_notices(notices: &mut VecDeque<Notice>, received: usize) {
+    let later = notices.split_off(received.min(notices.len()));
+    notices.retain(|notice| {
+        !matches!(
+            notice,
+            Notice::ParamEdit { .. } | Notice::ParamsChanged | Notice::StateDirty
+        )
+    });
+    notices.extend(later);
 }
 
 /// Whether a plugin must be given `wanted`: unless it is the state last
@@ -1345,7 +1390,7 @@ impl State {
         if found.is_empty() {
             return;
         }
-        self.checkpoint(&view.session);
+        self.checkpoint(&view.session, &self.feeds());
         for key in found {
             self.launch(key);
         }
@@ -1374,14 +1419,13 @@ impl State {
             .into_iter()
             .any(|(key, spec)| self.slots.get(&key).is_none_or(|slot| !slot.matches(&spec)));
         if starts {
-            self.checkpoint(&view.session);
+            self.checkpoint(&view.session, &fed);
         }
         self.reconcile(project, &fed);
     }
 
-    /// Before a plugin starts: hand the session and the states of every
-    /// plugin it names, as they are now, to the [`BeforeLoad`] hook.
-    fn checkpoint(&mut self, session: &crate::command::Session) {
+    /// Flush current small plugin sounds before starting another helper.
+    fn checkpoint(&mut self, session: &crate::command::Session, fed: &Feeds) {
         let hook = self
             .before_load
             .lock()
@@ -1390,10 +1434,32 @@ impl State {
         let Some(hook) = hook else {
             return;
         };
-        let slots = owned_slots(all_slots(&session.project));
-        if let Ok(states) = self.states_of(&slots, CaptureMode::BestEffort) {
-            hook(session, states);
+        let mode = if self.sealed.is_some() {
+            CaptureMode::Boundary
+        } else {
+            CaptureMode::BestEffort
+        };
+        let mut states = Vec::new();
+        for (key, spec) in wanted(&session.project, fed) {
+            let Some(slot) = self.slots.get_mut(&key) else {
+                continue;
+            };
+            if slot.state != SlotState::Running || !slot.matches(&spec) {
+                continue;
+            }
+            match slot.capture(mode) {
+                Ok(bytes) => {
+                    if let Some(bytes) = ordinary_payload(bytes) {
+                        states.push((key, slot.plugin.clone(), bytes));
+                    }
+                }
+                Err(why) => log::warn!(
+                    "engine: {} gives no state before plugin load: {why}",
+                    slot.name
+                ),
+            }
         }
+        hook(session, states);
     }
 
     /// [`Supervisor::restore_states`]: as [`open`](Self::open) gives a
@@ -1849,9 +1915,7 @@ impl State {
                 let label = format!("Set {}", p.name);
                 self.conductor.user_edit_in(epoch, &label, cmd, before);
             }
-            if refresh {
-                slot.refresh_parameters();
-            }
+            slot.rescan_parameters(refresh);
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
                 && epoch == view.epoch()
                 && slot.belongs_to(&view.session.project, *key)
@@ -2061,6 +2125,39 @@ impl State {
         Ok(())
     }
 
+    /// Do not pair a revision or a new sound with controls still in an older audio block.
+    fn wait_for_project_params(
+        &mut self,
+        view: &View,
+        target: Option<SlotKey>,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if !same_snapshot(view, &self.conductor.view()) {
+                return Err(conductor::REPLACED.into());
+            }
+            // A full retired-plan ring can keep the callback from taking the current bank.
+            while self.plans.retired.pop().is_ok() {}
+            self.send_plan(&view.session.project, &self.feeds());
+            let pending = self.slots.iter().find(|(key, slot)| {
+                target.is_none_or(|target| target == **key)
+                    && slot.state == SlotState::Running
+                    && !slot.parameters.project_applied()
+                    // A bypassed insert's sound is its current opaque state plus the
+                    // project's overrides, which take effect when it rejoins the chain.
+                    && !(target.is_none() && matches!(key, SlotKey::Insert { insert }
+                        if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass)))
+            });
+            let Some((_, slot)) = pending else {
+                return Ok(());
+            };
+            if Instant::now() >= deadline {
+                return Err(format!("pending plugin parameter change on {}", slot.name));
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
     fn change_state(
         &mut self,
         view: &View,
@@ -2082,6 +2179,12 @@ impl State {
         if !slot.belongs_to(&view.session.project, key) {
             return Err(conductor::REPLACED.into());
         }
+        slot.helper()?;
+        // A previous mix plan may still deliver a committed knob value to
+        // this helper. Apply the current project's overrides (and removals)
+        // on its old bank before the helper takes the new sound.
+        self.wait_for_project_params(view, Some(key))?;
+        let slot = self.slots.get_mut(&key).expect("validated above");
         match change {
             PluginChange::State(bytes) => slot.request(Request::SetState, &bytes)?,
             PluginChange::Preset(id) => slot.request(Request::LoadPreset { id }, &[])?,
@@ -2259,14 +2362,35 @@ impl State {
 
     /// A delayed guard from an older epoch cannot release the current handoff.
     fn source_sealed(&mut self, view: &View) -> bool {
-        let Some(seal) = &self.sealed else {
+        let Some(seal) = &mut self.sealed else {
             return false;
         };
-        if seal.epoch == view.epoch() && seal.hold.strong_count() != 0 {
+        if seal.epoch == view.epoch() && Arc::strong_count(&seal.hold) > 1 {
+            if seal.revision == view.session.project.rev {
+                for (key, instance, received) in &mut seal.cursor_notices {
+                    if let Some(slot) = self.slots.get_mut(key)
+                        && slot.helper_instance == *instance
+                        && let Some(helper) = &mut slot.helper
+                        && helper.poll_notices().is_ok()
+                        && same_snapshot(view, &self.conductor.view())
+                    {
+                        *received = helper.notices.len();
+                    }
+                }
+            }
             return true;
         }
         let seal = self.sealed.take().expect("checked above");
         if seal.epoch == view.epoch() {
+            if seal.hold.load(Ordering::Acquire) {
+                for (key, instance, received) in seal.cursor_notices {
+                    if let Some(slot) = self.slots.get_mut(&key)
+                        && slot.helper_instance == instance
+                    {
+                        slot.discard_native_edits(received);
+                    }
+                }
+            }
             for (key, instance) in seal.editors {
                 let title = self.title(key);
                 if let Some(slot) = self.slots.get_mut(&key)
@@ -2292,15 +2416,18 @@ impl State {
             return Err("the project changed before plugin capture".into());
         }
         self.sync(view, &self.feeds());
+        self.wait_for_project_params(view, None)?;
         let mut hold = None;
         if matches!(
             at,
             CaptureAt::CursorMove | CaptureAt::Switch | CaptureAt::Close
         ) {
-            let guard = Arc::new(());
+            let guard = Arc::new(AtomicBool::new(false));
             let seal = self.sealed.insert(SealedSource {
                 epoch,
-                hold: Arc::downgrade(&guard),
+                hold: Arc::clone(&guard),
+                revision,
+                cursor_notices: Vec::new(),
                 editors: Vec::new(),
             });
             for (key, slot) in &mut self.slots {
@@ -2314,9 +2441,30 @@ impl State {
         // Capture without consuming a pending dirty report. A failed disk write must
         // leave the quiet observer able to publish the same edit to the source.
         let slots = owned_slots(all_slots(&view.session.project));
+        let unavailable = slots
+            .iter()
+            .filter(|(key, strip, plugin, instance)| {
+                !self.slots.get(key).is_some_and(|slot| {
+                    slot.state == SlotState::Running
+                        && slot.matches(&(*strip, plugin, instance.clone()))
+                })
+            })
+            .map(|(key, _, plugin, _)| (*key, plugin.clone()))
+            .collect();
         let states = self.states_of(&slots, CaptureMode::Boundary)?;
         if !same_snapshot(view, &self.conductor.view()) {
             return Err("the project changed during plugin capture".into());
+        }
+        if at == CaptureAt::CursorMove {
+            let seal = self.sealed.as_mut().expect("cursor source is sealed");
+            seal.cursor_notices = self
+                .slots
+                .iter()
+                .filter_map(|(key, slot)| {
+                    let helper = slot.helper.as_ref()?;
+                    Some((*key, slot.helper_instance, helper.notices.len()))
+                })
+                .collect();
         }
         Ok(CapturedStates {
             epoch,
@@ -2324,6 +2472,7 @@ impl State {
             engine_instance: self.engine_instance,
             sequence: self.changes.load(Ordering::Acquire),
             states,
+            unavailable,
             _hold: hold,
         })
     }
@@ -2436,7 +2585,7 @@ impl State {
                                 slot.saved.clone()
                             }
                         },
-                        _ => slot.saved.clone(),
+                        _ => slot.saved.clone().or_else(|| self.shelved(owner)),
                     }
                 }
                 _ => self.shelved(owner),
@@ -2572,7 +2721,27 @@ mod settled_tests {
     use km_ipc::wire::{Edit, Format};
 
     #[test]
-    fn reusing_a_helper_after_open_discards_queued_edits_to_the_old_sound() {
+    fn cursor_discards_only_edits_observed_on_the_source() {
+        let value = |value| Notice::ParamEdit {
+            id: 1,
+            edit: Edit::Value(value),
+        };
+        let mut notices = VecDeque::from([value(0.25), Notice::EditorClosed, Notice::StateDirty]);
+        let source = notices.len();
+        notices.extend([Notice::StateDirty, value(0.75), Notice::ParamsChanged]);
+        discard_source_notices(&mut notices, source);
+        assert_eq!(
+            notices,
+            [
+                Notice::EditorClosed,
+                Notice::StateDirty,
+                value(0.75),
+                Notice::ParamsChanged
+            ]
+        );
+    }
+
+    fn sine_slot() -> Option<Slot> {
         let exe = crate::paths::km_host();
         if !exe.exists() {
             assert!(
@@ -2580,7 +2749,7 @@ mod settled_tests {
                 "missing {}",
                 exe.display()
             );
-            return;
+            return None;
         }
         let mut helper = HelperClient::spawn(&exe).unwrap();
         let plugin = std::env::current_exe()
@@ -2596,8 +2765,49 @@ mod settled_tests {
                 &[],
             )
             .unwrap();
+        let mut slot = Slot::new(StripRef::Master, "sine", "Sine", None);
+        slot.helper = Some(helper);
+        slot.state = SlotState::Running;
+        Some(slot)
+    }
+
+    #[test]
+    fn native_rescan_waits_for_the_committed_block_and_keeps_the_live_control() {
+        let Some(mut slot) = sine_slot() else {
+            return;
+        };
+        slot.refresh_parameters();
+        let desired = BTreeMap::from([(1, 0.75)]);
+        slot.apply_parameters(&desired);
+        let original = slot.parameters.clone();
+        slot.rescan_parameters(true);
+        assert!(Arc::ptr_eq(&slot.parameters, &original));
+
+        let mut events = Vec::with_capacity(2);
+        original.drain(&mut events);
+        assert_eq!((events[0].id, events[0].value), (1, 0.75));
+        slot.rescan_parameters(false);
+        assert!(Arc::ptr_eq(&slot.parameters, &original));
+        original.block_finished();
+
+        // The helper now reports a later native value. Refresh must preserve
+        // it, without replaying the previously acknowledged project value.
+        let native = [0.375f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+        slot.request(Request::SetState, &native).unwrap();
+        slot.rescan_parameters(false);
+        assert!(!Arc::ptr_eq(&slot.parameters, &original));
+        slot.apply_parameters(&desired);
+        assert!(slot.parameters.project_applied());
+        assert_eq!(slot.parameters.current(1), Some(0.375));
+    }
+
+    #[test]
+    fn reusing_a_helper_after_open_discards_queued_edits_to_the_old_sound() {
+        let Some(mut slot) = sine_slot() else {
+            return;
+        };
         // These preceded the SetState reply on the same socket.
-        helper.notices.extend([
+        slot.helper.as_mut().unwrap().notices.extend([
             Notice::ParamEdit {
                 id: 1,
                 edit: Edit::Value(0.25),
@@ -2605,9 +2815,6 @@ mod settled_tests {
             Notice::StateDirty,
             Notice::EditorClosed,
         ]);
-        let mut slot = Slot::new(StripRef::Master, "sine", "Sine", None);
-        slot.helper = Some(helper);
-        slot.state = SlotState::Running;
         let seed = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
         slot.load_state(&seed).unwrap();
         assert_eq!(slot.capture(CaptureMode::Boundary).unwrap(), seed);
@@ -2623,9 +2830,9 @@ mod settled_tests {
     #[test]
     fn ordinary_events_include_one_mib_and_defer_larger_states() {
         let mut bytes = vec![0x5a; 1024 * 1024];
-        assert_eq!(ordinary_payload(&bytes).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(ordinary_payload(bytes.as_slice()), Some(bytes.as_slice()));
         bytes.push(0x5b);
         assert!(ordinary_payload(&bytes).is_none());
-        assert_eq!(ordinary_payload(&[]), Some(Vec::new()));
+        assert_eq!(ordinary_payload(Vec::new()), Some(Vec::new()));
     }
 }

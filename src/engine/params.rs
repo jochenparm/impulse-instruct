@@ -84,6 +84,10 @@ pub struct Parameters {
     pub info: Vec<ParamInfo>,
     values: Vec<Value>,
     dirty: AtomicBool,
+    // A project edit can be committed before its audio block reaches the plugin.
+    project_write: AtomicU64,
+    in_block: AtomicU64,
+    applied: AtomicU64,
 }
 
 impl Parameters {
@@ -108,7 +112,7 @@ impl Parameters {
             plugin,
             info,
             values,
-            dirty: AtomicBool::new(false),
+            ..Self::default()
         }
     }
 
@@ -191,29 +195,57 @@ impl Parameters {
         self.preview(id, (p.min + at * (p.max - p.min)).clamp(p.min, p.max))
     }
 
+    pub(super) fn project_changed(&self) {
+        self.project_write.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn project_applied(&self) -> bool {
+        self.applied.load(Ordering::Acquire) == self.project_write.load(Ordering::Acquire)
+    }
+
+    /// The chain has finished the last block built by drain.
+    pub(super) fn block_finished(&self) {
+        let processed = self.in_block.load(Ordering::Relaxed);
+        if processed != self.applied.load(Ordering::Relaxed) {
+            self.applied.store(processed, Ordering::Release);
+        }
+    }
+
     pub(crate) fn drain(&self, events: &mut Vec<Event>) {
-        if events.len() == events.capacity() || !self.dirty.load(Ordering::Acquire) {
-            return;
-        }
-        self.dirty.swap(false, Ordering::AcqRel);
-        let notes = events.len();
-        for (p, value) in self.info.iter().zip(&self.values) {
+        // The chain is idle on entry, including when its last block finished late.
+        self.block_finished();
+        let write = self.project_write.load(Ordering::Acquire);
+        let mut complete = true;
+        if self.dirty.load(Ordering::Acquire) {
             if events.len() == events.capacity() {
-                self.dirty.store(true, Ordering::Release);
-                break;
+                return;
             }
-            if value.pending.load(Ordering::Acquire) && value.pending.swap(false, Ordering::AcqRel)
-            {
-                events.push(Event {
-                    kind: EV_PARAM,
-                    id: p.id,
-                    value: f64::from_bits(value.bits.load(Ordering::Acquire)),
-                    ..Event::default()
-                });
+            self.dirty.swap(false, Ordering::AcqRel);
+            let notes = events.len();
+            for (p, value) in self.info.iter().zip(&self.values) {
+                if events.len() == events.capacity() {
+                    complete = false;
+                    self.dirty.store(true, Ordering::Release);
+                    break;
+                }
+                if value.pending.load(Ordering::Acquire)
+                    && value.pending.swap(false, Ordering::AcqRel)
+                {
+                    events.push(Event {
+                        kind: EV_PARAM,
+                        id: p.id,
+                        value: f64::from_bits(value.bits.load(Ordering::Acquire)),
+                        ..Event::default()
+                    });
+                }
             }
+            // Existing notes keep their slots. Offset-zero controls precede them.
+            let controls = events.len() - notes;
+            events.rotate_right(controls);
         }
-        // Existing notes keep their slots. Offset-zero controls precede them.
-        let controls = events.len() - notes;
-        events.rotate_right(controls);
+        // A later transient ride can set dirty again without invalidating this write.
+        if complete && write != self.in_block.load(Ordering::Relaxed) {
+            self.in_block.store(write, Ordering::Relaxed);
+        }
     }
 }
