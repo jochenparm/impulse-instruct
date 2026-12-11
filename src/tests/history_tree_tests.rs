@@ -254,9 +254,40 @@ fn ids_are_never_reused_after_pruning() {
     let c = edit(&mut tree, "c");
     tree.go_to(a).unwrap();
     tree.evict(0);
-    tree.prune_unreachable(0);
+    tree.prune_unreachable(2);
     assert_eq!(ids(&tree.steps()), [root, a]);
     assert!(edit(&mut tree, "d") > c);
+}
+
+#[test]
+fn without_a_journal_a_long_line_keeps_max_steps_and_undo_reaches_the_new_root() {
+    let mut tree = HistoryTree::new("open", 0, 0, false);
+    let made: Vec<u64> = (1..=10)
+        .map(|n| {
+            let id = tree.push(Author::User, "edit", n, n);
+            tree.evict(4);
+            tree.prune_unreachable(4);
+            id
+        })
+        .collect();
+    let steps = tree.steps();
+    assert_eq!(ids(&steps), &made[6..]);
+    assert_eq!(steps[0].parent, None);
+    for n in [9, 8, 7] {
+        assert_eq!(tree.undo(), Ok((made[n as usize - 1], &n)));
+    }
+    assert_eq!(tree.undo(), Err(Refusal::Nowhere));
+}
+
+#[test]
+fn the_root_never_advances_past_the_cursor() {
+    let mut tree = opened();
+    let [a, b, c] = ["a", "b", "c"].map(|name| edit(&mut tree, name));
+    tree.go_to(a).unwrap();
+    tree.evict(0);
+    tree.prune_unreachable(1);
+    assert_eq!(ids(&tree.steps()), [a, b, c]);
+    assert_eq!(tree.line(), [a, b, c]);
 }
 
 #[test]

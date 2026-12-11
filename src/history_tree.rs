@@ -5,7 +5,8 @@
 //! remembers the child it was last left from or last given, which is the way
 //! redo goes. Old snapshots can be evicted while their records stay; a caller
 //! that keeps them elsewhere (the journal) loads one and hands it back with
-//! [`HistoryTree::restore`].
+//! [`HistoryTree::restore`]. Without a journal, records no step can reach
+//! again are pruned, and the root advances along a single line.
 //!
 //! Pure: no I/O, no time, no threads.
 
@@ -13,9 +14,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::command::Author;
-
-/// The id of the root step: the project as opened or created.
-const ROOT: u64 = 0;
 
 /// A step as readers see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +65,8 @@ struct Node<T> {
 /// `last_child` links followed from the root.
 pub struct HistoryTree<T> {
     nodes: BTreeMap<u64, Node<T>>,
+    /// The only step without a parent: the project as opened, until pruning advances it.
+    root: u64,
     cursor: u64,
     next_id: u64,
     /// A journal keeps every step, so records are never pruned.
@@ -87,9 +87,10 @@ impl<T> HistoryTree<T> {
             state: Some(state),
         };
         Self {
-            nodes: BTreeMap::from([(ROOT, root)]),
-            cursor: ROOT,
-            next_id: ROOT + 1,
+            nodes: BTreeMap::from([(0, root)]),
+            root: 0,
+            cursor: 0,
+            next_id: 1,
             journaled,
         }
     }
@@ -152,14 +153,19 @@ impl<T> HistoryTree<T> {
         if node.state.is_none() {
             return Err(Refusal::Evicted(id));
         }
+        self.point_ancestors_at(id);
+        self.cursor = id;
+        let state = self.nodes[&id].state.as_ref();
+        state.map(|state| (id, state)).ok_or(Refusal::Evicted(id))
+    }
+
+    /// Every ancestor of `id` remembers the child towards it.
+    fn point_ancestors_at(&mut self, id: u64) {
         let mut child = id;
         while let Some(parent) = self.nodes[&child].parent {
             self.node_mut(parent).last_child = Some(child);
             child = parent;
         }
-        self.cursor = id;
-        let state = self.nodes[&id].state.as_ref();
-        state.map(|state| (id, state)).ok_or(Refusal::Evicted(id))
     }
 
     /// Give an evicted step its snapshot back (loaded from the journal).
@@ -177,7 +183,7 @@ impl<T> HistoryTree<T> {
     /// The path from the root to the cursor, continued through last children
     /// to a leaf: what redo would walk, and what the window shows.
     pub fn line(&self) -> Vec<u64> {
-        std::iter::successors(Some(ROOT), |id| self.nodes[id].last_child).collect()
+        std::iter::successors(Some(self.root), |id| self.nodes[id].last_child).collect()
     }
 
     /// How many children a step has besides the one redo takes from it: the
@@ -200,9 +206,9 @@ impl<T> HistoryTree<T> {
     /// Keep snapshots only for the newest `keep` steps by id, the cursor and
     /// the root. Every record stays: the shape of the tree never changes here.
     pub fn evict(&mut self, keep: usize) {
-        let cursor = self.cursor;
+        let (root, cursor) = (self.root, self.cursor);
         for (id, node) in self.nodes.iter_mut().rev().skip(keep) {
-            if *id != ROOT && *id != cursor {
+            if *id != root && *id != cursor {
                 node.state = None;
             }
         }
@@ -211,7 +217,12 @@ impl<T> HistoryTree<T> {
     /// Without a journal, an evicted step off the line can never be gone to
     /// again. Remove such records until at most `max_steps` remain: oldest
     /// first among those with no children left, so a step whose descendants
-    /// keep a snapshot stays. Never touches the line. Nothing with a journal.
+    /// keep a snapshot stays. Then, while still over, the root advances: a
+    /// root with exactly one child that is not the cursor is dropped and the
+    /// child becomes the root. No other step of the line goes, and never the
+    /// cursor. Nothing with a journal. Pass `max_steps` no larger than
+    /// [`HistoryTree::evict`]'s `keep` and every step a straight line keeps
+    /// has its snapshot, the new root included.
     pub fn prune_unreachable(&mut self, max_steps: usize) {
         if self.journaled {
             return;
@@ -221,16 +232,30 @@ impl<T> HistoryTree<T> {
             let removable = self.nodes.iter().find(|(id, node)| {
                 node.children.is_empty() && node.state.is_none() && !line.contains(id)
             });
-            let Some((&id, node)) = removable else {
-                return;
+            let Some((
+                &id,
+                &Node {
+                    parent: Some(parent),
+                    ..
+                },
+            )) = removable
+            else {
+                break;
             };
-            let parent = node.parent.unwrap_or(ROOT);
             self.nodes.remove(&id);
             let parent = self.node_mut(parent);
             parent.children.retain(|child| *child != id);
             if parent.last_child == Some(id) {
                 parent.last_child = parent.children.last().copied();
             }
+        }
+        while self.nodes.len() > max_steps && self.root != self.cursor {
+            let [child] = self.nodes[&self.root].children[..] else {
+                return;
+            };
+            self.nodes.remove(&self.root);
+            self.node_mut(child).parent = None;
+            self.root = child;
         }
     }
 
