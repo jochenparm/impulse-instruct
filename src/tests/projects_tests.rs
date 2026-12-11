@@ -871,6 +871,7 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
         plugin,
         slot_instance: 17,
         bytes: Some(bytes),
+        deferred: None,
     });
     projects.checkpoint("Destination", Author::User).unwrap();
     release.send(()).unwrap();
@@ -940,6 +941,7 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
             slot: current.1[0].0,
             plugin: current.1[0].1.clone(),
             slot_instance: 17,
+            deferred: (bytes.len() > LARGE_STATE_BYTES).then(|| Arc::from(bytes.as_slice())),
             bytes: (bytes.len() <= LARGE_STATE_BYTES).then_some(bytes),
         });
     };
@@ -1047,6 +1049,7 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
                     plugin,
                     slot_instance: 17,
                     bytes: Some(bytes),
+                    deferred: None,
                 });
             }
             let (sequence, states) = if at == CaptureAt::Checkpoint {
@@ -1119,6 +1122,7 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
             plugin,
             slot_instance,
             bytes: Some(bytes),
+            deferred: None,
         });
     };
     let flush = |sequence| {
