@@ -129,6 +129,37 @@ fn an_unreadable_remembered_project_starts_empty_and_stays_listed() {
 }
 
 #[test]
+fn the_remembered_open_error_is_listed_until_the_project_can_open() {
+    let home = test_dir("offline-revision-startup");
+    let (_, projects) = start(&home);
+    let broken = projects.status().name;
+    projects.close(WAIT).unwrap();
+    let receipt = home
+        .join("projects")
+        .join(&broken)
+        .join("local/offline-revision.json");
+    std::fs::write(&receipt, b"damaged receipt").unwrap();
+    let (_, fallback) = start(&home);
+    let row = || {
+        fallback
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == broken)
+            .unwrap()
+    };
+    assert!(
+        row().error.is_some(),
+        "the model is valid but full recovery failed"
+    );
+    assert_eq!(std::fs::read(&receipt).unwrap(), b"damaged receipt");
+    std::fs::remove_file(receipt).unwrap();
+    fallback.open(&broken, Author::User).unwrap();
+    assert!(row().error.is_none());
+    fallback.close(WAIT).unwrap();
+}
+
+#[test]
 fn a_malformed_remembered_name_can_start_a_new_project() {
     let home = test_dir("invalid-remembered-name");
     std::fs::write(home.join("current-project"), [0xff]).unwrap();
@@ -267,6 +298,22 @@ fn live_retry_requires_reopening_a_changed_project_model() {
             "{status}"
         );
         if rescue_sound {
+            let model = dir.join("project.json");
+            let valid = std::fs::read(&model).unwrap();
+            std::fs::write(&model, b"broken outside").unwrap();
+            assert!(projects.open(&name, Author::User).is_err());
+            assert!(
+                conductor
+                    .view()
+                    .session
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|t| t.name == "Stale edit")
+            );
+            std::fs::write(dir.join("notes"), "staged score").unwrap();
+            git_out(&dir, &["add", "notes"]);
+            let index = std::fs::read(dir.join(".git/index")).unwrap();
             capture_with(&projects, |_, _| Ok(patch(8)));
             let source_head = git_out(&dir, &["rev-parse", "HEAD"]);
             assert!(projects.duplicate(&name, Author::User).is_err());
@@ -299,6 +346,46 @@ fn live_retry_requires_reopening_a_changed_project_model() {
                 [1]
             );
             assert_eq!(git_out(&dir, &["rev-parse", "HEAD"]), source_head);
+            assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index);
+            assert!(
+                git_out(&copy, &["diff", "--cached", "--name-only"])
+                    .trim()
+                    .is_empty()
+            );
+            assert_eq!(git_out(&dir, &["show", ":notes"]), "staged score");
+            git_out(&dir, &["restore", "--staged", "--worktree", "notes"]);
+            assert_eq!(std::fs::read(&model).unwrap(), b"broken outside");
+            std::fs::write(&model, valid).unwrap();
+            assert_brief();
+        }
+        if !commit_brief && remove_brief {
+            use crate::engine::supervisor::CaptureAt;
+            let source = conductor.clone();
+            let first = std::sync::atomic::AtomicBool::new(true);
+            capture_with(&projects, move |_, at| {
+                if at == CaptureAt::Switch && first.swap(false, Ordering::AcqRel) {
+                    add(&source, "Edit during reopen");
+                }
+                Ok(Vec::new())
+            });
+            assert!(
+                projects
+                    .open(&name, Author::User)
+                    .unwrap_err()
+                    .contains("changed")
+            );
+            projects
+                .duplicate("Keep the later edit", Author::User)
+                .unwrap();
+            assert!(
+                conductor
+                    .view()
+                    .session
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|t| t.name == "Edit during reopen")
+            );
             assert_brief();
         }
         projects.open(&name, Author::User).unwrap();
@@ -898,7 +985,21 @@ fn an_unavailable_plugin_keeps_its_sound_and_warns_after_switching() {
                 engine_instance: ENGINE,
                 sequence: 0,
                 states: Vec::new(),
-                unavailable: vec![(slot, plugin.clone())],
+                unavailable: vec![
+                    (slot, plugin.clone()),
+                    (
+                        SlotKey::Insert {
+                            insert: crate::model::InsertId(0),
+                        },
+                        "clap:fx".into(),
+                    ),
+                    (
+                        SlotKey::Insert {
+                            insert: crate::model::InsertId(1),
+                        },
+                        "clap:fx".into(),
+                    ),
+                ],
                 _hold: None,
             })
         }),
@@ -909,7 +1010,14 @@ fn an_unavailable_plugin_keeps_its_sound_and_warns_after_switching() {
     assert!(status.error.is_none());
     let json = serde_json::to_value(&status).unwrap();
     let warning = json["warning"].as_str().expect("show the sound fallback");
-    for detail in ["Pad", "clap:test.synth", "last known sound"] {
+    for detail in [
+        "Pad",
+        "track 0",
+        "clap:test.synth",
+        "clap:fx (insert 0)",
+        "clap:fx (insert 1)",
+        "last known sound",
+    ] {
         assert!(warning.contains(detail), "{warning}");
     }
     assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(1));
@@ -1336,21 +1444,44 @@ fn switching_folders_retires_a_completed_rename_before_selecting_the_next_projec
 }
 
 #[test]
-fn a_duplicate_that_cannot_be_read_leaves_no_staging_directory() {
-    let home = test_dir("folder-unreadable-copy");
-    let (_, projects) = start(&home);
+fn duplicate_uses_the_live_model_when_the_working_file_is_unreadable() {
+    let home = test_dir("duplicate-live-model");
+    let (conductor, projects) = start(&home);
+    add(&conductor, "Keep this track");
     projects.checkpoint("Before copy", Author::User).unwrap();
     let root = home.join("projects");
     let file = root.join("Untitled/project.json");
-    let valid = std::fs::read(&file).unwrap();
-    std::fs::write(&file, b"broken copy").unwrap();
+    std::fs::write(&file, b"broken outside").unwrap();
+    projects.duplicate("Copy", Author::User).unwrap();
+    assert_eq!(
+        conductor.view().session.project.tracks[0].name,
+        "Keep this track"
+    );
+    assert!(
+        projects
+            .status()
+            .checkpoints
+            .iter()
+            .any(|tag| tag == "Before copy")
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"broken outside");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn duplicate_refuses_foreign_history_and_withdraws_its_stage() {
+    let home = test_dir("foreign-duplicate");
+    let (_, projects) = start(&home);
+    projects.checkpoint("Before copy", Author::User).unwrap();
+    let root = home.join("projects");
+    let marker = root.join("Untitled/.git/kapellmeister-journal");
+    let ours = std::fs::read(&marker).unwrap();
+    std::fs::write(&marker, b"foreign").unwrap();
     assert!(projects.duplicate("Copy", Author::User).is_err());
-    let names = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect::<Vec<_>>();
-    std::fs::write(file, valid).unwrap();
-    assert_eq!(names, ["Untitled"]);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"foreign");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    std::fs::write(marker, ours).unwrap();
     projects.close(WAIT).unwrap();
 }
 

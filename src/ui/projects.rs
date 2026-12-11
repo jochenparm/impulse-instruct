@@ -187,14 +187,10 @@ impl Projects {
     pub(super) fn checkpoint(&mut self, ctx: &Context, projects: &Handle) {
         if self.ready(projects) {
             let status = projects.status();
-            if status.history_enabled {
-                self.run(ctx, projects, Action::Name(Naming::Checkpoint));
+            if let Some(why) = status.checkpoint_refusal() {
+                self.dialog = Some(Dialog::Error(why));
             } else {
-                self.dialog = Some(Dialog::Error(
-                    status
-                        .history_off_reason
-                        .unwrap_or_else(|| CHECKPOINT_NEEDS_GIT.into()),
-                ));
+                self.run(ctx, projects, Action::Name(Naming::Checkpoint));
             }
         }
     }
@@ -260,6 +256,7 @@ impl Projects {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        let checkpoint_refusal = status.checkpoint_refusal();
         let history_off = (!status.history_enabled).then(|| {
             status
                 .history_off_reason
@@ -292,7 +289,7 @@ impl Projects {
             ("project.import", "Import…", None, Action::PickImport),
         ];
         let enabled = |action: &Action| {
-            status.history_enabled || !matches!(action, Action::Name(Naming::Checkpoint))
+            checkpoint_refusal.is_none() || !matches!(action, Action::Name(Naming::Checkpoint))
         };
         let ready = !status.busy && self.worker.is_none() && self.dialog.is_none();
         let mut selected = None;
@@ -321,18 +318,17 @@ impl Projects {
                         selected = Some(action);
                         ui.close();
                     } else if let Some(reason) =
-                        history_off.as_deref().filter(|_| !enabled(&action))
+                        checkpoint_refusal.as_deref().filter(|_| !enabled(&action))
                     {
-                        let description = if reason == CHECKPOINT_NEEDS_GIT {
-                            reason.to_owned()
-                        } else {
-                            format!("{reason}\n{CHECKPOINT_NEEDS_GIT}")
-                        };
                         ui.ctx().accesskit_node_builder(response.id, |node| {
-                            node.set_description(description.as_str())
+                            node.set_description(reason)
                         });
-                        response.on_disabled_hover_text(&description);
-                        ui.label(CHECKPOINT_NEEDS_GIT);
+                        response.on_disabled_hover_text(reason);
+                        ui.label(if reason.ends_with(CHECKPOINT_NEEDS_GIT) {
+                            CHECKPOINT_NEEDS_GIT
+                        } else {
+                            reason
+                        });
                     }
                 }
             });
@@ -371,10 +367,8 @@ impl Projects {
                             .max_height(280.0)
                             .show(ui, |ui| {
                                 for entry in entries {
-                                    let button = ui.add_enabled(
-                                        entry.error.is_none(),
-                                        egui::Button::new(&entry.name),
-                                    );
+                                    // An unavailable folder can be retried after it is repaired.
+                                    let button = ui.button(&entry.name);
                                     probe::identify(
                                         &button,
                                         &format!("project.dialog.open.{}", entry.name),

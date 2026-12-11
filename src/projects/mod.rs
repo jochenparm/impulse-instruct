@@ -44,6 +44,18 @@ pub struct Status {
     pub warning: Option<String>,
 }
 
+impl Status {
+    pub(crate) fn checkpoint_refusal(&self) -> Option<String> {
+        if self.error.as_deref() == Some(journal::WRITER_STOPPED) {
+            return self.error.clone();
+        }
+        (!self.history_enabled).then(|| match &self.history_off_reason {
+            Some(why) if why != CHECKPOINT_NEEDS_GIT => format!("{why}\n{CHECKPOINT_NEEDS_GIT}"),
+            _ => CHECKPOINT_NEEDS_GIT.to_owned(),
+        })
+    }
+}
+
 /// A folder or an unconverted single-file project. An unreadable project
 /// stays listed with the reason it cannot be opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -192,9 +204,11 @@ impl Handle {
             self.wait_for_take()?;
             let (view, _source) = self.capture(CaptureAt::Switch, lifecycle::WAIT)?;
             let rev = view.session.project.rev;
-            // Release the suspended writer. Opening the folder acquires its exclusive lock again.
-            current.journal.close(None, lifecycle::WAIT);
-            return self.install(&self.0.directory.open(name)?, author, Some(rev));
+            let mut next = current;
+            next.initial = next.journal.read_for_reopen()?;
+            next.label = format!("Open “{name}”");
+            next.startup_notice = None;
+            return self.install(&next, author, Some(rev));
         }
         self.switch(author, || self.0.directory.open(name))
     }
@@ -401,6 +415,13 @@ fn a_stopped_project_writer_reports_the_same_reason_at_checkpoint() {
         .error
         .expect("stopped writer must be visible");
     assert!(status.contains("no longer saved"), "{status}");
+    let mut offline = projects.status();
+    offline.history_enabled = false;
+    offline.history_off_reason = Some(CHECKPOINT_NEEDS_GIT.into());
+    assert_eq!(
+        offline.checkpoint_refusal().as_deref(),
+        Some(status.as_str())
+    );
     assert_eq!(
         projects.checkpoint("Lost", Author::User).unwrap_err(),
         status

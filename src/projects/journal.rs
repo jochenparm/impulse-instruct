@@ -70,8 +70,9 @@ pub enum JournalEvent {
         session: Box<Session>,
         states: SoundUpdate,
         path: PathBuf,
-        reply: Sender<Result<Content, String>>,
+        reply: Sender<Result<(), String>>,
     },
+    ReadForReopen(Sender<Result<Content, String>>),
     Flush(Sender<Result<(), String>>),
     /// A checkpoint labelled "Close session" (with the states of a revision,
     /// if given), then the thread ends.
@@ -178,6 +179,7 @@ impl Journal {
             recovered_cell: recovered.clone(),
             recovered: false,
             read_only: false,
+            reopening: false,
             retry_at: Instant::now(),
             retry_wait: STATE_POLL,
             missed: Vec::new(),
@@ -231,6 +233,16 @@ impl JournalHandle {
 
     pub fn sender(&self) -> Sender<JournalEvent> {
         self.tx.clone()
+    }
+
+    pub(super) fn read_for_reopen(&self) -> Result<Content, String> {
+        let (reply, result) = bounded(1);
+        self.tx
+            .send(JournalEvent::ReadForReopen(reply))
+            .map_err(|_| WRITER_STOPPED.to_owned())?;
+        result
+            .recv_timeout(DEFAULT_GIT_TIMEOUT)
+            .map_err(|e| e.to_string())?
     }
 
     pub(super) fn states_at(&self, revision: u64) -> Result<StoredSounds, String> {
@@ -365,6 +377,7 @@ struct Worker {
     recovered: bool,
     /// This writer cannot adopt the folder in its current session.
     read_only: bool,
+    reopening: bool,
     retry_at: Instant,
     retry_wait: Duration,
     /// Edits that landed before the folder was read back.
@@ -412,6 +425,18 @@ impl Worker {
                     opened,
                     restored,
                 } => {
+                    if opened.is_some() && self.reopening {
+                        // Only the conductor’s accepted Open can resume this suspended writer.
+                        self.reopening = false;
+                        self.read_only = false;
+                        self.last_session = None;
+                        self.missed.clear();
+                        self.status
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reopen_required = false;
+                        self.record_outcome(Ok(()));
+                    }
                     if opened.is_some() || restored {
                         // History moves on: what was held back is kept first.
                         self.commit_all("Keep plugin sounds");
@@ -488,6 +513,10 @@ impl Worker {
                     reply,
                 } => {
                     let result = self.duplicate(&session, states, &path);
+                    let _ = reply.send(result);
+                }
+                JournalEvent::ReadForReopen(reply) => {
+                    let result = self.read_for_reopen();
                     let _ = reply.send(result);
                 }
                 JournalEvent::Flush(reply) => {
@@ -798,27 +827,85 @@ impl Worker {
         }
     }
 
+    fn read_for_reopen(&mut self) -> Result<Content, String> {
+        self.reopening = false;
+        let (snapshot, files) = recover(&self.git, self.history_enabled).map_err(String::from)?;
+        let saved = snapshot.ok_or("The project folder has no saved state")?;
+        if self.history_enabled {
+            let checkpoints = self.git.checkpoints().map_err(String::from)?;
+            self.status
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkpoints = checkpoints;
+        }
+        self.prev_files = files;
+        self.head_oid = saved.head_oid;
+        self.reopening = true;
+        Ok(saved.content)
+    }
+
     fn duplicate(
         &mut self,
         session: &Session,
         states: SoundUpdate,
         path: &std::path::Path,
-    ) -> Result<Content, String> {
+    ) -> Result<(), String> {
         states.apply(&session.project, &mut self.known);
-        let content = Content::of(&session.project, &session.perf, self.known.states.clone());
-        // A suspended source can lend its history; only the copy receives the in-memory edits.
-        if let Err(why) = self.persist(session, SoundUpdate::Stored, None)
-            && !self
-                .status
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .reopen_required
-        {
-            return Err(why);
+        let files = super::folder::files(&Content::of(
+            &session.project,
+            &session.perf,
+            self.known.states.clone(),
+        ))?;
+        if !self.read_only && owner(&self.git.dir) == Owner::Journal {
+            // The captured model can still be rescued if the outgoing folder refuses a write.
+            let _ = self.persist(session, SoundUpdate::Stored, None);
         }
-        let _idle = self.git.wait_for_orphans().map_err(String::from)?;
-        super::recovery::duplicate_folder(&self.git.dir, path)?;
-        Ok(content)
+        let idle = self.git.wait_for_orphans().map_err(String::from)?;
+        super::recovery::duplicate_folder(&self.git.dir, path, &files)?;
+        drop(idle);
+        let copy = Git {
+            dir: path.to_owned(),
+            ..self.git.clone()
+        };
+        match owner(path) {
+            Owner::Journal => {}
+            Owner::Foreign(why) => return Err(why),
+            Owner::Unfinished => return Err("The project's Git history is incomplete".into()),
+        }
+        let has_git = super::recovery::file_type(&path.join(".git"))?.is_some();
+        if self.head_oid.is_some() && !has_git {
+            return Err("The project's Git history is missing".into());
+        }
+        if has_git && !self.history_enabled {
+            let entry = own_entry(session.project.rev, "Duplicate project");
+            let offline = serde_json::to_vec(&entry).map_err(|why| why.to_string())?;
+            super::recovery::atomic_write(&path.join(super::transaction::OFFLINE), &offline)
+                .map_err(|why| why.to_string())?;
+        }
+        if has_git
+            && self.history_enabled
+            && let Some(head) = copy.main().map_err(String::from)?
+        {
+            // The copy starts at committed history. The source keeps its separate index and working edits.
+            copy.run(&["read-tree", &head]).map_err(String::from)?;
+            if copy
+                .read_tree(&head)
+                .map_err(String::from)?
+                .iter()
+                .ne(files.iter().filter(|(p, _)| !is_local(p)))
+            {
+                let entry = own_entry(session.project.rev, "Keep in-memory edits");
+                super::transaction::record_folder(
+                    &copy,
+                    &files,
+                    Some(&head),
+                    &entry,
+                    self.opts.timestamp.unwrap_or_else(unix_now),
+                )
+                .map_err(String::from)?;
+            }
+        }
+        Ok(())
     }
 
     fn persist(
