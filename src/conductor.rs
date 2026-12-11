@@ -151,6 +151,9 @@ pub enum Request {
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>, Option<u64>),
     Redo(Option<Sender<Option<String>>>, Option<u64>),
+    /// Undo or redo until this many retained changes are in effect.
+    /// Reply: the label of the step that is then current, if anything moved.
+    GoTo(usize, Sender<Option<String>>, Option<u64>),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -760,6 +763,16 @@ impl Handle {
         outcome
     }
 
+    /// Undo or redo, as one change, until `cursor` of the retained changes
+    /// ([`View::history`]) are in effect.
+    pub fn go_to(&self, cursor: usize) -> Receiver<Option<String>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self
+            .requests
+            .send(Request::GoTo(cursor, reply, self.edit_epoch));
+        outcome
+    }
+
     /// Replace the window wakeup called after each newly opened project is
     /// published. It runs on the conductor thread and should return promptly.
     pub fn on_project_opened(&self, wake: impl Fn() + Send + 'static) {
@@ -1047,6 +1060,22 @@ impl Conductor {
                 if let Some(reply) = reply {
                     let _ = reply.send(label);
                 }
+            }
+            Request::GoTo(_, reply, Some(epoch)) if epoch != self.epoch() => {
+                let _ = reply.send(None);
+            }
+            Request::GoTo(cursor, reply, _) => {
+                let current = self.session.project.clone();
+                let label = self.history.scrub_to(cursor, current).map(|state| {
+                    let steps = self.history.steps();
+                    let label = match self.history.current_index().checked_sub(1) {
+                        Some(i) => format!("go to {}", steps[i].label),
+                        None => "go to the start".to_string(),
+                    };
+                    self.restore(state, label.clone());
+                    label
+                });
+                let _ = reply.send(label);
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
                 // An open may have been queued before this registration and
