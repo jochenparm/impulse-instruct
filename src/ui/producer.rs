@@ -26,11 +26,16 @@ pub struct ProducerPanel {
     input: String,
     /// The brief as it stands in the text field.
     brief: String,
-    /// The microphone, while the talk key is held.
+    talk: Talk,
+    hire: Hire,
+}
+
+/// One push-to-talk gesture, shared by both windows.
+#[derive(Default)]
+pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
-    talk_error: String,
-    hire: Hire,
+    error: String,
 }
 
 /// The window's hiring form. It needs no model: the band lives in the project.
@@ -50,9 +55,7 @@ impl ProducerPanel {
             agent,
             input: String::new(),
             brief: String::new(),
-            take: None,
-            held: false,
-            talk_error: String::new(),
+            talk: Talk::default(),
             hire: Hire::default(),
         }
     }
@@ -61,8 +64,8 @@ impl ProducerPanel {
         self.input.clear();
         self.brief = brief.to_owned();
         // Dropping a held take closes the microphone. A fresh press starts the next take.
-        self.take = None;
-        self.talk_error.clear();
+        self.talk.take = None;
+        self.talk.error.clear();
         self.hire = Hire::default();
     }
 }
@@ -175,38 +178,51 @@ fn voice(ui: &mut Ui, panel: &mut ProducerPanel) {
         if pick != chosen {
             panel.agent.set_voice(pick.as_deref());
         }
-        let talk = ui.button("Hold to talk (F9)");
-        let held = ui.is_enabled()
-            && (talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9)));
-        match (held, panel.take.take()) {
-            // Pressed: open the microphone, once.
-            (true, None) if !panel.held => match capture::start(None) {
-                Ok(take) => {
-                    panel.take = Some(take);
-                    panel.talk_error.clear();
-                }
-                Err(why) => panel.talk_error = format!("No microphone: {why}"),
-            },
-            (true, Some(take)) => {
-                level = Some(take.level());
-                panel.take = Some(take);
-            }
-            // Released: close it and hand over what was said.
-            (false, Some(take)) => panel.agent.hear(take.stop()),
-            _ => {}
-        }
-        panel.held = held;
+        level = panel.talk.button(ui, &panel.agent);
     });
     let state = match (level, hearing) {
         (Some(level), _) => format!("Listening {}", "|".repeat((level * 20.0).ceil() as usize)),
         (None, true) => "Making words of it ...".to_string(),
-        (None, false) => panel.talk_error.clone(),
+        (None, false) => panel.talk.error.clone(),
     };
     if !state.is_empty() {
         ui.label(RichText::new(state).small().color(theme::ASH));
     }
     if level.is_some() || hearing {
         ui.ctx().request_repaint_after(WORKING_POLL);
+    }
+}
+
+impl Talk {
+    pub(super) fn button(&mut self, ui: &mut Ui, agent: &agent::Handle) -> Option<f32> {
+        let mut level = None;
+        let talk = ui.button("Hold to talk (F9)");
+        super::probe::identify(&talk, "ask.talk");
+        let held = ui.is_enabled()
+            && (talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9)));
+        match (held, self.take.take()) {
+            // Pressed: open the microphone, once.
+            (true, None) if !self.held => match capture::start(None) {
+                Ok(take) => {
+                    self.take = Some(take);
+                    self.error.clear();
+                }
+                Err(why) => self.error = format!("No microphone: {why}"),
+            },
+            (true, Some(take)) => {
+                level = Some(take.level());
+                self.take = Some(take);
+            }
+            // Released: close it and hand over what was said.
+            (false, Some(take)) => agent.hear(take.stop()),
+            _ => {}
+        }
+        self.held = held;
+        level
+    }
+
+    pub(super) fn error(&self) -> &str {
+        &self.error
     }
 }
 

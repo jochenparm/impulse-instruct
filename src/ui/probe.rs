@@ -10,6 +10,9 @@ use serde::Serialize;
 /// One node of the tree: a control, a label, a container or a marked item.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Node {
+    /// Stable identifier assigned by the window, independent of the displayed text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub role: String,
     /// A label's text is its label too.
     pub label: Option<String>,
@@ -51,6 +54,7 @@ pub fn snapshot(frame: u64, pixels_per_point: f32, update: &TreeUpdate) -> Snaps
                     .flatten()
             });
             let item = Node {
+                id: node.author_id().map(str::to_owned),
                 role: format!("{role:?}"),
                 label,
                 value: value.or_else(|| node.numeric_value().map(|v| v.to_string())),
@@ -106,6 +110,13 @@ pub fn install(ctx: &egui::Context, latest: Latest) {
     ctx.all_styles_mut(|style| style.animation_time = 0.0);
     ctx.enable_accesskit();
     ctx.add_plugin(Probe(latest));
+}
+
+/// Attach a stable identifier to the control's own accessibility node.
+pub fn identify(response: &egui::Response, id: &str) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_author_id(id));
 }
 
 /// A named node for a painted item without a widget of its own (a note, a

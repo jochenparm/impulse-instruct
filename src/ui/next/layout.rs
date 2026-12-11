@@ -1,0 +1,88 @@
+//! The workspace frame. A view owns its content; the frame owns the navigation and splitters.
+
+use std::ops::RangeInclusive;
+
+use egui::{CentralPanel, Panel, Ui};
+
+use super::{
+    Workspace, band, browser, detail, scenes, stage,
+    state::{BAND_WIDTH, BROWSER_WIDTH, DETAIL_HEIGHT, View, WindowState},
+    studio, timeline,
+};
+use crate::ui::probe;
+
+pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Workspace) {
+    // Leave room for the center even when both side panels are pulled wide.
+    let side_limit = root.available_width() / 3.0;
+    if state.browser {
+        let response = Panel::left("browser")
+            .default_size(state.browser_width)
+            .size_range(fitted(BROWSER_WIDTH, side_limit))
+            .show(root, |ui| {
+                ui.set_min_width(ui.available_width());
+                browser::show(ui, workspace);
+            });
+        state.browser_width = response.response.rect.width();
+        identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");
+    }
+
+    if state.band {
+        let response = Panel::right("band")
+            .default_size(state.band_width)
+            .size_range(fitted(BAND_WIDTH, side_limit))
+            .show(root, |ui| {
+                ui.set_min_width(ui.available_width());
+                band::show(ui, workspace);
+            });
+        state.band_width = response.response.rect.width();
+        identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
+    }
+
+    if state.detail {
+        let response = Panel::bottom("detail")
+            .resizable(true)
+            .default_size(state.detail_height)
+            .size_range(fitted(DETAIL_HEIGHT, root.available_height() * 0.6))
+            .show(root, |ui| {
+                ui.set_min_height(ui.available_height());
+                detail::show(ui, state, workspace);
+            });
+        state.detail_height = response.response.rect.height();
+        identify_splitter(root, "detail", "Resize detail area", "panel.detail.resize");
+    }
+
+    CentralPanel::default().show(root, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (view, label, id) in [
+                (View::Scenes, "Scenes", "view.scenes"),
+                (View::Timeline, "Timeline", "view.timeline"),
+                (View::Stage, "Stage", "view.stage"),
+                (View::Studio, "Studio", "view.studio"),
+            ] {
+                let response = ui.selectable_value(&mut state.view, view, label);
+                probe::identify(&response, id);
+            }
+        });
+        ui.separator();
+        match state.view {
+            View::Scenes => scenes::show(ui, workspace),
+            View::Timeline => timeline::show(ui, state, workspace),
+            View::Stage => stage::show(ui, workspace),
+            View::Studio => studio::show(ui, workspace),
+        }
+    });
+}
+
+fn fitted(range: RangeInclusive<f32>, available: f32) -> RangeInclusive<f32> {
+    let max = range.end().min(available.max(0.0));
+    range.start().min(max)..=max
+}
+
+fn identify_splitter(ui: &Ui, panel: &str, name: &str, id: &str) {
+    // egui 0.37 registers the native splitter as this child of the panel.
+    // Label that same node so keyboard actions and pointer drags use the real splitter.
+    let splitter = ui.make_persistent_id(panel).with("__resize");
+    if let Some(response) = ui.ctx().read_response(splitter) {
+        probe::identify(&response.accessible_name(name), id);
+    }
+}
