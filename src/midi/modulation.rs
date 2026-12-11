@@ -46,8 +46,15 @@ impl ControllerOutput {
 
 /// Clock-only playback renders ahead of real time. Keep these controls here
 /// until due so a project switch can still abandon the previous song.
-#[derive(Default)]
 pub(super) struct Pending(Vec<crate::clock::Timed>);
+
+/// Room for a whole block's events from the start, so playback does not grow
+/// this on the MIDI thread.
+impl Default for Pending {
+    fn default() -> Self {
+        Self(Vec::with_capacity(crate::clock::EVENTS))
+    }
+}
 
 impl Pending {
     pub(super) fn push(&mut self, event: crate::clock::Timed) {
