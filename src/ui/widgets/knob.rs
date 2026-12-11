@@ -9,7 +9,7 @@
 // `knob`; they're also called from the chrome variant in mod.rs so
 // they stay `pub(super)`.
 
-use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use std::f32::consts::TAU;
 
 use super::ParamMode;
@@ -25,7 +25,7 @@ use super::{
 /// click paints that mode instead of dragging; otherwise no mode change occurs.
 pub fn knob(ui: &mut Ui, label: &str, value: &mut f32, mode: ParamMode, size: f32) -> (bool, bool) {
     let label_h = (size * 0.28).max(14.0).round();
-    let (rect, response) =
+    let (rect, mut response) =
         ui.allocate_exact_size(Vec2::new(size, size + label_h), Sense::click_and_drag());
 
     let knob_center = Pos2::new(rect.center().x, rect.min.y + size * 0.5);
@@ -58,6 +58,11 @@ pub fn knob(ui: &mut Ui, label: &str, value: &mut f32, mode: ParamMode, size: f3
         }
     }
 
+    if changed {
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::slider(response.enabled(), f64::from(*value), label));
+
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let anim_time = ui.ctx().input(|i| i.time) as f32;
@@ -75,7 +80,7 @@ pub fn knob(ui: &mut Ui, label: &str, value: &mut f32, mode: ParamMode, size: f3
         painter.text(
             label_rect.center(),
             egui::Align2::CENTER_CENTER,
-            label,
+            label.chars().take(11).collect::<String>(),
             egui::FontId::monospace(label_font_size),
             if mode == ParamMode::UserOwned {
                 theme::ASH

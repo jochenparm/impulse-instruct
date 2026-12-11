@@ -1,7 +1,7 @@
 // ─── ui/widgets/step.rs ───────────────────────────────────────────────────────
 // Sequencer step widgets: standard step button + Huth Farbige Noten U-cup cell.
 
-use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
 use crate::ui::theme;
 
@@ -39,6 +39,7 @@ pub(crate) fn cancel_paint(ctx: &egui::Context) {
 ///   "2"/"3"/"4" digit in the top-left corner.
 pub fn step_button(
     ui: &mut Ui,
+    label: impl std::fmt::Display,
     active: bool,
     current: bool,
     vel: f32,
@@ -49,7 +50,7 @@ pub fn step_button(
     size_px: f32,
 ) -> Option<bool> {
     let sz = Vec2::splat(size_px);
-    let (rect, response) = ui.allocate_exact_size(sz, Sense::click_and_drag());
+    let (rect, mut response) = ui.allocate_exact_size(sz, Sense::click_and_drag());
 
     // Drag-paint bookkeeping shared across every step-button widget in
     // this frame.  The key is a single global `Id` because only one
@@ -89,6 +90,18 @@ pub fn step_button(
     if !ui.input(|i| i.pointer.primary_down()) {
         cancel_paint(ui.ctx());
     }
+
+    if action.is_some() {
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            Role::Button,
+            response.enabled(),
+            action.unwrap_or(active),
+            &label,
+        )
+    });
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();

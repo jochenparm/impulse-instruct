@@ -271,6 +271,7 @@ impl Steps {
             ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
             for row in (0..ROWS).rev() {
                 let pitch = self.low + row as u8;
+                let pitch_name = note_name(pitch);
                 ui.horizontal(|ui| {
                     self.row_label(ui, track, pitch, [label_width, size], handle);
                     for (col, &note) in visible[row].iter().enumerate() {
@@ -286,6 +287,7 @@ impl Steps {
                         let here = playhead.is_some_and(|p| p / SIXTEENTH == step);
                         let selected = widgets::step_button(
                             ui,
+                            format_args!("{pitch_name} step {}", step + 1),
                             active,
                             here,
                             note.map_or(1.0, |n| f32::from(n.vel) / 127.0),

@@ -262,6 +262,12 @@ impl Timeline {
                             pos2(x(u64::from(p.start).max(first)), rect.top() + 2.0),
                             pos2(x(u64::from(p.end()).min(last)), rect.bottom() - 2.0),
                         );
+                        super::probe::mark(
+                            ui,
+                            (track.id, p.start),
+                            format_args!("Clip {} at {}", p.clip.0, p.start),
+                            r,
+                        );
                         let chosen = self.selected == Some((track.id, p.start));
                         painter.rect_filled(r, 2, if chosen { theme::HAZE } else { theme::SMOKE });
                         if let Some(c) = track.clips.iter().find(|c| c.id == p.clip) {

@@ -267,7 +267,14 @@ impl Lane {
             for p in points {
                 let position = pos2(x(p.tick), y(p.value));
                 painter.line_segment([previous, position], stroke);
-                painter.circle_filled(position, 3.0, theme::CHALK);
+                let radius = 3.0;
+                super::probe::mark(
+                    ui,
+                    p.tick,
+                    format_args!("Point at {}", p.tick),
+                    egui::Rect::from_center_size(position, vec2(radius * 2.0, radius * 2.0)),
+                );
+                painter.circle_filled(position, radius, theme::CHALK);
                 previous = position;
             }
             painter.line_segment([previous, pos2(rect.right(), previous.y)], stroke);

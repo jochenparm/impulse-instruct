@@ -1,13 +1,13 @@
 // ─── ui/widgets/pan.rs ── compact pan slider ─────────────────────────────────
 // L ──●── R slider for stereo placement, range -1.0 to +1.0.
 
-use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
 /// Draw a compact pan slider. Returns true if the value changed.
 /// `width`: total width in pixels. `pan`: mutable reference to -1.0..+1.0.
 pub fn pan_slider(ui: &mut Ui, pan: &mut f32, width: f32) -> bool {
     let height = 14.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
     let changed = if resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
@@ -22,6 +22,11 @@ pub fn pan_slider(ui: &mut Ui, pan: &mut f32, width: f32) -> bool {
     } else {
         false
     };
+
+    if changed {
+        resp.mark_changed();
+    }
+    resp.widget_info(|| WidgetInfo::slider(resp.enabled(), f64::from(*pan), "Pan"));
 
     let painter = ui.painter_at(rect);
     let cy = rect.center().y;
