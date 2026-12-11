@@ -14,11 +14,11 @@ Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The ori
 
 ## Projects
 
-The **Project** menu starts, opens and saves projects (Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S; use the menu while a text field has the focus). A project lives under its name in `~/.kapellmeister/projects/`, with every plugin's sound inside. Replacing a project that has unsaved changes (a sound changed in a plugin's own window counts, about two seconds after the change) asks first; what you throw away is kept as `~/.kapellmeister/discarded.kmproj` until the next time. A change a plugin does not report to the host is saved by the next save, autosave or exit, but does not by itself make the project unsaved. **Export** writes a copy anywhere and **Import** opens one from anywhere as a project without a name, through the desktop's file chooser (on Linux the desktop portal, or Zenity without one).
+A project is a folder under its name in `~/.kapellmeister/projects/`, with every plugin's sound inside, and it is always saved: each change is written there as it lands, and the project open last opens again at the next start, also after a crash. There is no Save and nothing to discard. The **Project** menu starts a new project, opens one by name, sets a **checkpoint** (a name for the project as it stands, kept in its history), duplicates the project under a new name with its history, and renames it. **Export** writes a single-file copy anywhere and **Import** opens one from anywhere as a new project, through the desktop's file chooser (on Linux the desktop portal, or Zenity without one).
 
-The session is autosaved every minute while it changes, before a plugin starts, after every save, when the window closes and when the app is interrupted (Ctrl+C) or asked to end (SIGTERM), and reopened at the next start, also after a crash. A second Kapellmeister on the same data folder neither reopens nor autosaves it. A plain save does not write over a project another instance saved since; save it under another name, or replace it on purpose. Which clips are launched is saved with the project, but launching one is not an unsaved change: it is playing, like pressing play.
+The history needs git 2.36 or newer on the system. Without it every change is still written, but the project keeps no history and a checkpoint is refused with that reason. Interrupted (Ctrl+C) or asked to end (SIGTERM), the app finishes writing the project for at most three seconds, then ends. Projects that earlier versions saved as single `.kmproj` files are listed by name and become folders when first opened; the file stays as it was. The old autosave opens once as "Recovered" while there is no project folder yet. Which clips are launched is kept with the project.
 
-The Producer can list, save, open and start projects by name too, once its turn is over and never over unsaved work. Agents, the HTTP API and MCP name projects; only the window takes a path.
+The Producer can list projects and set a checkpoint, open, start or duplicate one by name too, once its turn is over. Agents, the HTTP API and MCP name projects; only the window takes a path.
 
 ## Editing and playback
 
@@ -109,8 +109,8 @@ Kapellmeister is at 0.9. What it does not do:
 - In an LV2 plugin that does not report its parameters (Surge XT's LV2 build), undoing the first change made in its own window cannot restore the old value; the CLAP and VST3 builds can.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
-- A second instance on the same data folder neither reopens the last session nor autosaves.
-- A change inside a plugin that the plugin does not report to the host does not by itself make the project unsaved.
+- A project is open in one Kapellmeister at a time; a second one on the same data folder cannot write it.
+- A change inside a plugin that the plugin does not report to the host is written with the project's next checkpoint, switch to another project or exit, not on its own.
 - Plugin chains run on more than one core only with a udev rule that you install once (see Build and run).
 - Over network MIDI, `rtpmidid` drops Song Position Pointer.
 - Agents remember nothing from one project to the next.
@@ -152,15 +152,17 @@ Choose the Producer and player models in the `roles` section of `config.json`. E
 
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
-Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `save_project`, `open_project` and `new_project` work by name and never replace or discard anything. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
+Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `open_project`, `new_project`, `checkpoint_project`, `duplicate_project` and `rename_project` work by name; a refusal comes back with its reason. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
 ```
 GET  /api/status            name and version
 GET  /api/project           the project and what is playing, and its epoch (which opened project it is)
-GET  /api/projects          the saved projects, and which one is open and whether it has unsaved changes
-POST /api/projects/save     {} saves under the project's name, {"name": "Song"} under a new one ("replace": true writes over another)
-POST /api/projects/open     {"name": "Song"}; refused with unsaved changes unless "discard": true
-POST /api/projects/new      {}; the same
+GET  /api/projects          the projects, and the open one: its name, whether it keeps history (and why not), its checkpoints
+POST /api/projects/open     {"name": "Song"}
+POST /api/projects/new      {}: an empty project under a new name, which the answer gives
+POST /api/projects/checkpoint   {"name": "Verse ready"}: names the project as it stands; refused with the reason without history
+POST /api/projects/duplicate    {"name": "Song 2"}: a copy with its history, then open
+POST /api/projects/rename   {"name": "Song"}
 POST /api/cmd               one command, or {"label", "at", "epoch", "cmds": [...]}; with the epoch of GET /api/project it is refused once another project is open
 POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision
