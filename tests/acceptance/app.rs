@@ -389,19 +389,34 @@ impl App {
 
     /// The exit status, once the app has ended.
     fn exited(&self) -> Option<ExitStatus> {
-        self.child.borrow_mut().as_mut()?.try_wait().ok().flatten()
+        let mut slot = self.child.borrow_mut();
+        let child = slot.as_mut()?;
+        let status = child.try_wait().expect("wait for the app")?;
+        // Its plugin helpers go with it. Forget the process group before restart.
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        slot.take();
+        Some(status)
     }
 
     /// Polls `check` until it answers, at most `secs` seconds, and fails
     /// naming `what` (or the app's exit) otherwise.
     pub fn until<T>(&self, what: &str, secs: f64, mut check: impl FnMut(&Self) -> Option<T>) -> T {
+        Self::poll(what, secs, || {
+            let found = check(self);
+            if found.is_none()
+                && let Some(status) = self.exited()
+            {
+                panic!("the app ended ({status}) while waiting for {what}");
+            }
+            found
+        })
+    }
+
+    fn poll<T>(what: &str, secs: f64, mut check: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs_f64(secs);
         loop {
-            if let Some(found) = check(self) {
+            if let Some(found) = check() {
                 return found;
-            }
-            if let Some(status) = self.exited() {
-                panic!("the app ended ({status}) while waiting for {what}");
             }
             assert!(Instant::now() < deadline, "waited {secs} s for {what}");
             std::thread::sleep(POLL);
@@ -616,12 +631,7 @@ impl App {
     pub fn stop(&self, signal: Signal) -> ExitStatus {
         let pid = self.pid().expect("the app runs");
         kill_process(pid, signal).expect("signal the app");
-        let status = self.until("the app to end", 30.0, |a| {
-            a.child.borrow_mut().as_mut()?.try_wait().ok().flatten()
-        });
-        // Its plugin helpers go with it.
-        let _ = kill_process_group(pid, Signal::KILL);
-        status
+        Self::poll("the app to end", 30.0, || self.exited())
     }
 
     /// Ends the app if it still runs, and starts it again on the same
