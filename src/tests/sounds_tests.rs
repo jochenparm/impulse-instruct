@@ -60,6 +60,7 @@ fn sound(name: &str, role: &str, tags: &[&str]) -> Sound {
         plugin: SYNTH.into(),
         role: role.into(),
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        author: String::new(),
     }
 }
 
@@ -222,6 +223,7 @@ fn the_presets_a_plugin_ships_with_are_sounds_too() {
             plugin: SYNTH.into(),
             role: "Basses".into(),
             tags: vec!["preset".into()],
+            author: String::new(),
         }
     );
     assert_eq!(
@@ -554,7 +556,10 @@ fn saving_a_sound_is_staged_for_after_the_turn() {
         stage.effects,
         [Effect::SaveSound {
             track: TrackId(0),
-            sound: sound("Rubber", "bass", &["round", "dub"]),
+            sound: Sound {
+                author: "Drummer".into(),
+                ..sound("Rubber", "bass", &["round", "dub"])
+            },
         }]
     );
     for (track, why) in [(2, "track 2 has no instrument"), (9, "there is no track 9")] {
