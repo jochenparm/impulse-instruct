@@ -20,6 +20,21 @@ fn tracks(app: &App) -> usize {
         .map_or(0, Vec::len)
 }
 
+/// The new project's contents and its ready Project menu must share a frame
+/// before the next shortcut or playback click can belong to that project.
+fn window_shows(app: &App, role: &str, name: &str) -> bool {
+    let tree = app.tree();
+    let visible = |role: &str, name: &str| {
+        tree.nodes.iter().any(|node| {
+            node.role == role
+                && node.name() == Some(name)
+                && node.bounds.is_some()
+                && !node.disabled
+        })
+    };
+    visible(role, name) && visible("Button", "Project")
+}
+
 /// Waits until `plugin` (a key) runs.
 fn runs(app: &App, plugin: &str) {
     app.until(&format!("{plugin} to run"), 60.0, |a| {
@@ -83,14 +98,18 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
 
     app.key("ctrl+n");
     app.until("a new project", 10.0, |a| {
-        (tracks(a) == 0 && current(a)["name"].is_null()).then_some(())
+        (tracks(a) == 0
+            && current(a)["name"].is_null()
+            && window_shows(a, "Label", "Add a track to start a clip."))
+        .then_some(())
     });
 
     app.key("ctrl+o");
     app.find("Open project");
     app.click(&app.find(NAME));
     app.until("the project opened", 10.0, |a| {
-        (tracks(a) == 1 && current(a)["name"] == NAME).then_some(())
+        (tracks(a) == 1 && current(a)["name"] == NAME && window_shows(a, "Button", "Lead"))
+            .then_some(())
     });
     runs(app, plugin);
     a5(pitch(app), "opened");
@@ -98,7 +117,8 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
     // The session as it was comes back at the next start.
     app.restart();
     app.until("the project reopened", 10.0, |a| {
-        (tracks(a) == 1 && current(a)["name"] == NAME).then_some(())
+        (tracks(a) == 1 && current(a)["name"] == NAME && window_shows(a, "Button", "Lead"))
+            .then_some(())
     });
     runs(app, plugin);
     a5(pitch(app), "restarted");
@@ -107,7 +127,7 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
     assert_eq!(app.stop(Signal::INT).code(), Some(130));
     app.restart();
     app.until("the edit kept by the autosave", 10.0, |a| {
-        (tempo(a) == Some(101.0)).then_some(())
+        (tempo(a) == Some(101.0) && window_shows(a, "Button", "Lead")).then_some(())
     });
     assert_eq!(current(app)["name"], NAME);
 }
