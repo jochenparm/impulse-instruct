@@ -221,6 +221,112 @@ fn mixer(opts: Opts, effect: &str) {
     });
 }
 
+#[test]
+#[ignore = "holds a Studio send fader while the API disconnects its bus"]
+fn ci_07_disconnecting_a_send_cancels_its_fader() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let track = command(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let bus = command(&app, json!({"cmd":"add_bus","name":"Echo"}))["created"][0]["bus"]
+        .as_u64()
+        .unwrap();
+    app.click(&app.by_id(&format!("track.{track}.select")));
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.mixer"));
+    let send = format!("mixer.track.{track}.send.{bus}");
+    let level = format!("{send}.level");
+    app.click(&app.by_id(&send));
+    app.drag_then(&app.by_id(&level), 24.0, 0.0, || {
+        command(
+            &app,
+            json!({"cmd":"set_send","track":track,"bus":bus,"level":null}),
+        );
+        app.until("the disconnected send loses its fader", 5.0, |a| {
+            a.tree().by_id(&level).is_none().then_some(())
+        });
+    });
+    // Fence the released gesture with a later command on the same conductor.
+    command(&app, json!({"cmd":"set_tempo","bpm":118}));
+    assert_eq!(
+        get(&app, "/api/project")["project"]["tracks"][0]["sends"],
+        json!([])
+    );
+}
+
+#[test]
+#[ignore = "holds a Studio slider across an insert replacement on the private display"]
+fn ci_07_replacing_an_insert_cancels_its_parameter_drag() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let bus = command(&app, json!({"cmd":"add_bus","name":"Echo"}))["created"][0]["bus"].clone();
+    let add = |strip: Value| {
+        command(
+            &app,
+            json!({"cmd":"add_insert","strip":strip,"plugin":"clap:kapellmeister.test.delay"}),
+        )["created"][0]["insert"]
+            .as_u64()
+            .unwrap()
+    };
+    let insert = add(json!({"kind":"bus","bus":bus}));
+    let helper = |app: &App| {
+        let engine = get(app, "/api/engine");
+        engine["strips"]
+            .as_array()?
+            .iter()
+            .find(|s| s["slot"] == json!({"kind":"insert","insert":insert}))?["pid"]
+            .as_u64()
+    };
+    let params = format!("/api/engine/params?insert={insert}");
+    let gain = |app: &App| {
+        let (_, body) = app.get(&params);
+        body.as_array()?.iter().find(|p| p["id"] == 1)?["value"].as_f64()
+    };
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.mixer"));
+    app.until("the original insert starts at unity", 15.0, |a| {
+        (gain(a)? == 1.0).then_some(())
+    });
+    let original_pid = helper(&app).unwrap();
+    app.click(&app.by_id(&format!("mixer.insert.{insert}.expand")));
+    let mut knob = app.by_id(&format!("mixer.insert.{insert}.param.1"));
+    // The slider's label and value share its response. Start inside the rail.
+    let [x, y, _, bottom] = knob.bounds.unwrap();
+    knob.bounds = Some([x + 20.0, y, x + 20.0, bottom]);
+    app.drag_then(&knob, 45.0, 0.0, || {
+        app.until("the held fader changes the live gain", 5.0, |a| {
+            ((gain(a)? - 1.0).abs() > 0.05).then_some(())
+        });
+        assert_eq!(app.post("/api/undo", Value::Null).0, 200);
+        app.until("undo unloads the bus effect", 10.0, |a| {
+            (helper(a).is_none() && gain(a).is_none()).then_some(())
+        });
+        assert_eq!(add(json!({"kind":"master"})), insert);
+        app.until("a new helper serves the master effect", 15.0, |a| {
+            (helper(a)? != original_pid).then_some(gain(a)?)
+        });
+    });
+    let project = get(&app, "/api/project");
+    let replacement = &project["project"]["master"]["inserts"][0];
+    assert_eq!(replacement["id"], insert);
+    assert!(
+        replacement["params"].get("1").is_none(),
+        "released gesture edited replacement: {replacement}"
+    );
+    assert_eq!(gain(&app), Some(1.0));
+    assert_eq!(app.post("/api/undo", Value::Null).0, 200);
+    assert_eq!(
+        get(&app, "/api/project")["project"]["master"]["inserts"],
+        json!([]),
+        "the replacement itself is the most recent undo step"
+    );
+}
+
 fn meters_agree(
     app: &App,
     strips: &[(Value, String, &str)],
