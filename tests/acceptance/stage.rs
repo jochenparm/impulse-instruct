@@ -199,16 +199,6 @@ fn ci_next_stage_room() {
     });
     app.click(&app.by_id("stage.jam"));
     app.find("Jam off");
-    app.click(&app.by_id("view.scenes"));
-    app.until("the previous panel arrangement returns", 5.0, |a| {
-        let t = a.tree();
-        panels
-            .iter()
-            .all(|(id, enabled)| t.by_id(id).is_some_and(|n| n.toggled == *enabled))
-            .then_some(())
-    });
-
-    app.click(&app.by_id("view.stage"));
     command(
         &app,
         json!({"cmds":[{"cmd":"stop"},{"cmd":"set_song","slots":[{"scene":1,"bars":8}],"looped":true},
@@ -224,4 +214,14 @@ fn ci_next_stage_room() {
                 .then_some(())
         },
     );
+    app.click(&app.by_id("view.scenes"));
+    app.until("the previous panel arrangement returns", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("view.scenes")?.toggled == Some(true)
+            && panels.iter().all(|(id, enabled)| {
+                t.by_id(id)
+                    .is_some_and(|n| !n.disabled && n.toggled == *enabled)
+            }))
+        .then_some(())
+    });
 }
