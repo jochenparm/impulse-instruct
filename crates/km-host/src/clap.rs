@@ -310,10 +310,32 @@ fn edit_of(event: &UnknownEvent) -> Option<(u32, Edit)> {
     Some((id?.get(), edit))
 }
 
-/// The CLAP output list, backed by main-thread notices or the DSP's bounded ring.
+type StampedEdit = (u64, u32, Edit);
+
+struct EditStream {
+    generation: AtomicU64,
+    last_drop: AtomicU64,
+}
+
+impl Default for EditStream {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(1),
+            last_drop: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A process or flush owns one generation for its entire invocation.
 enum Edits<'a> {
     Main(&'a mut Vec<Notice>),
-    Audio(&'a mut rtrb::Producer<(u32, Edit)>, &'a AtomicU64),
+    Audio(&'a mut rtrb::Producer<StampedEdit>, &'a EditStream, u64),
+}
+
+impl<'a> Edits<'a> {
+    fn audio(ring: &'a mut rtrb::Producer<StampedEdit>, stream: &'a EditStream) -> Self {
+        Self::Audio(ring, stream, stream.generation.load(Acquire))
+    }
 }
 
 impl OutputEventBuffer for Edits<'_> {
@@ -321,10 +343,12 @@ impl OutputEventBuffer for Edits<'_> {
         if let Some((id, edit)) = edit_of(event) {
             match self {
                 Self::Main(notices) => notices.push(Notice::ParamEdit { id, edit }),
-                Self::Audio(ring, dropped) => ring.push((id, edit)).map_err(|_| {
-                    dropped.fetch_add(1, Relaxed);
-                    TryPushError::new()
-                })?,
+                Self::Audio(ring, stream, generation) => {
+                    ring.push((*generation, id, edit)).map_err(|_| {
+                        stream.last_drop.fetch_max(*generation, Release);
+                        TryPushError::new()
+                    })?
+                }
             }
         }
         Ok(())
@@ -335,12 +359,11 @@ impl OutputEventBuffer for Edits<'_> {
 /// final flush. A plugin may discard an event even when try_push returns false.
 #[derive(Default)]
 struct EditInbox {
-    receiver: Option<rtrb::Consumer<(u32, Edit)>>,
+    receiver: Option<rtrb::Consumer<StampedEdit>>,
     notices: Vec<Notice>,
-    dropped: Arc<AtomicU64>,
-    /// Events lost before a successful explicit state or preset replacement
-    /// no longer belong to the sound being captured.
-    replaced: u64,
+    stream: Arc<EditStream>,
+    /// Last generation superseded by a successful explicit replacement.
+    retired: u64,
 }
 
 impl EditInbox {
@@ -352,13 +375,30 @@ impl EditInbox {
             self.notices.extend(
                 queued
                     .into_iter()
-                    .map(|(id, edit)| Notice::ParamEdit { id, edit }),
+                    .filter(|(generation, _, _)| *generation > self.retired)
+                    .map(|(_, id, edit)| Notice::ParamEdit { id, edit }),
             );
         }
     }
 
+    /// New invocations start in the candidate generation. A failed operation
+    /// leaves both sides of this boundary valid.
+    fn begin_replacement(&self) -> u64 {
+        self.stream.generation.fetch_add(1, Release)
+    }
+
+    fn retire_source(&mut self, source: u64) {
+        self.retired = source;
+        self.notices.retain(|n| {
+            !matches!(
+                n,
+                Notice::ParamEdit { .. } | Notice::ParamsChanged | Notice::StateDirty
+            )
+        });
+    }
+
     fn confirm(&self) -> Result<(), String> {
-        if self.dropped.load(Acquire) != self.replaced {
+        if self.stream.last_drop.load(Acquire) > self.retired {
             return Err("CLAP parameter edit queue overflowed; the gesture is incomplete. Restore a known plugin state or replace the plugin before capture.".into());
         }
         Ok(())
@@ -488,6 +528,56 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
 }
 
 impl ClapBackend {
+    fn flush_audio_edits(&self) -> Result<(), String> {
+        self.instance.access_shared_handler(|shared| {
+            let serial = shared.editor_flush.fetch_add(1, Release).wrapping_add(1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while shared.editor_flush_finished.load(Acquire) != serial {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(
+                        "audio worker did not flush pending CLAP parameter edits".to_owned()
+                    );
+                };
+                thread::park_timeout(left);
+            }
+            Ok(())
+        })
+    }
+
+    /// The main thread owns the plugin UI while a replacement is in flight.
+    /// Flush outstanding UI work, then stamp new audio invocations separately.
+    /// An older invocation can finish late without changing the new sound.
+    fn replace_sound(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.edits.collect();
+        if self.instance.is_active() {
+            self.flush_audio_edits()?;
+            self.edits.collect();
+        } else if let (Some(params), Some(mut plugin)) =
+            (self.params, self.instance.inactive_plugin_handle())
+        {
+            let mut edits = Edits::Main(&mut self.edits.notices);
+            params.flush(
+                &mut plugin,
+                &InputEvents::empty(),
+                &mut OutputEvents::from_buffer(&mut edits),
+            );
+        }
+        // Separate pending rescans/dirty reports too: a rescan triggered by
+        // the load must not be deduplicated against an old pending rescan.
+        self.instance.access_handler(|h| {
+            self.edits
+                .notices
+                .append(&mut h.pending.borrow_mut().notices)
+        });
+        let source = self.edits.begin_replacement();
+        apply(self)?;
+        self.edits.retire_source(source);
+        Ok(())
+    }
+
     /// Silent buffers for every channel of every audio port on one side:
     /// a plugin is free to touch all the ports it declares.
     fn port_buffers(&mut self, is_input: bool, frames: usize) -> Vec<Vec<Vec<f32>>> {
@@ -559,7 +649,7 @@ impl Backend for ClapBackend {
             outputs,
             events: EventBuffer::with_capacity(MAX_EVENTS),
             edits,
-            dropped_edits: self.edits.dropped.clone(),
+            edit_stream: self.edits.stream.clone(),
             params: self.params,
         };
         let activated = Activated {
@@ -619,11 +709,10 @@ impl Backend for ClapBackend {
 
     fn set_state(&mut self, mut state: &[u8]) -> Result<(), String> {
         let ext = self.state.ok_or("the plugin has no state")?;
-        let previous = self.edits.dropped.load(Acquire);
-        ext.load(&self.instance.plugin_handle(), &mut state)
-            .map_err(|e| e.to_string())?;
-        self.edits.replaced = previous;
-        Ok(())
+        self.replace_sound(|host| {
+            ext.load(&host.instance.plugin_handle(), &mut state)
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn presets(&mut self) -> Result<Vec<Preset>, String> {
@@ -644,19 +733,17 @@ impl Backend for ClapBackend {
             None => Location::Plugin,
             Some(path) => Location::File { path },
         };
-        self.instance
-            .access_handler(|h| h.preset_error.borrow_mut().take());
-        let previous = self.edits.dropped.load(Acquire);
-        let loaded =
-            ext.load_from_location(&self.instance.plugin_handle(), location, key.as_deref());
-        loaded.map_err(|_| {
-            let why = self
-                .instance
+        self.replace_sound(|host| {
+            host.instance
                 .access_handler(|h| h.preset_error.borrow_mut().take());
-            why.unwrap_or_else(|| format!("the plugin did not load preset {id}"))
-        })?;
-        self.edits.replaced = previous;
-        Ok(())
+            ext.load_from_location(&host.instance.plugin_handle(), location, key.as_deref())
+                .map_err(|_| {
+                    let why = host
+                        .instance
+                        .access_handler(|h| h.preset_error.borrow_mut().take());
+                    why.unwrap_or_else(|| format!("the plugin did not load preset {id}"))
+                })
+        })
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {
@@ -700,17 +787,7 @@ impl Backend for ClapBackend {
         // main thread consumes it, including while device DSP is stopped.
         self.edits.collect();
         if self.instance.is_active() {
-            self.instance.access_shared_handler(|shared| {
-                let serial = shared.editor_flush.fetch_add(1, Release).wrapping_add(1);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while shared.editor_flush_finished.load(Acquire) != serial {
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        return Err("audio worker did not flush the closed CLAP editor".to_owned());
-                    };
-                    thread::park_timeout(left);
-                }
-                Ok(())
-            })?;
+            self.flush_audio_edits()?;
         } else {
             // idle() flushes inactive plugins directly on this thread.
             self.instance
@@ -825,8 +902,8 @@ struct ClapProcessor {
     input_ports: AudioPorts,
     output_ports: AudioPorts,
     events: EventBuffer,
-    edits: rtrb::Producer<(u32, Edit)>,
-    dropped_edits: Arc<AtomicU64>,
+    edits: rtrb::Producer<StampedEdit>,
+    edit_stream: Arc<EditStream>,
     params: Option<PluginParams>,
 }
 
@@ -933,7 +1010,7 @@ impl ClapProcessor {
                     port.iter_mut().map(|channel| &mut channel[..frames]),
                 ),
             }));
-        let mut edits = Edits::Audio(&mut self.edits, &self.dropped_edits);
+        let mut edits = Edits::audio(&mut self.edits, &self.edit_stream);
         plugin
             .process(
                 &inputs,
@@ -965,7 +1042,7 @@ impl Processor for ClapProcessor {
         if let Some(serial) = pending {
             self.set_audio_thread(thread_token());
             if let Some(params) = self.params {
-                let mut edits = Edits::Audio(&mut self.edits, &self.dropped_edits);
+                let mut edits = Edits::audio(&mut self.edits, &self.edit_stream);
                 params.flush_active(
                     &mut self.plugin.plugin_handle(),
                     &InputEvents::empty(),
@@ -1017,7 +1094,7 @@ mod tests {
             receiver: Some(reader),
             ..Default::default()
         };
-        let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+        let mut edits = Edits::audio(&mut ring, &inbox.stream);
         let mut output = OutputEvents::from_buffer(&mut edits);
         let id = ClapId::new(1);
         assert!(output.try_push(ParamGestureBeginEvent::new(0, id)).is_ok());
@@ -1048,6 +1125,72 @@ mod tests {
     }
 
     #[test]
+    fn a_late_source_event_keeps_its_generation_across_replacement() {
+        for success in [false, true] {
+            let (mut ring, reader) = rtrb::RingBuffer::new(4);
+            let mut inbox = EditInbox {
+                receiver: Some(reader),
+                ..Default::default()
+            };
+            let stream = inbox.stream.clone();
+            let id = ClapId::new(1);
+            let value = |v| ParamValueEvent::new(0, id, Pckn::match_all(), v);
+            let mut old_call = Edits::audio(&mut ring, &stream);
+            let source = inbox.begin_replacement();
+            // The source callback began before the boundary but only reports
+            // its value once the replacement operation is in flight.
+            OutputEvents::from_buffer(&mut old_call)
+                .try_push(value(0.375))
+                .unwrap();
+            let mut next_call = Edits::audio(&mut ring, &stream);
+            OutputEvents::from_buffer(&mut next_call)
+                .try_push(value(0.875))
+                .unwrap();
+            if success {
+                inbox.retire_source(source);
+            }
+            inbox.collect();
+            let reported = |v| {
+                inbox.notices.contains(&Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::Value(v),
+                })
+            };
+            assert_eq!(reported(0.375), !success);
+            assert!(reported(0.875));
+        }
+    }
+
+    #[test]
+    fn failed_and_successful_replacements_account_for_drops_by_invocation() {
+        for success in [false, true] {
+            for new_drop in [false, true] {
+                let mut inbox = EditInbox::default();
+                let stream = inbox.stream.clone();
+                let (mut old_ring, _old_reader) = rtrb::RingBuffer::new(1);
+                let mut old_call = Edits::audio(&mut old_ring, &stream);
+                let source = inbox.begin_replacement();
+                let id = ClapId::new(1);
+                let reject = |call: &mut Edits<'_>| {
+                    let mut out = OutputEvents::from_buffer(call);
+                    out.try_push(ParamGestureBeginEvent::new(0, id)).unwrap();
+                    assert!(out.try_push(ParamGestureEndEvent::new(0, id)).is_err());
+                };
+                if new_drop {
+                    let (mut new_ring, _new_reader) = rtrb::RingBuffer::new(1);
+                    reject(&mut Edits::audio(&mut new_ring, &stream));
+                }
+                // A late old drop cannot overwrite a newer recorded loss.
+                reject(&mut old_call);
+                if success {
+                    inbox.retire_source(source);
+                }
+                assert_eq!(inbox.confirm().is_ok(), success && !new_drop);
+            }
+        }
+    }
+
+    #[test]
     fn collecting_the_full_ring_preserves_the_final_value_and_end_in_order() {
         let (mut ring, reader) = rtrb::RingBuffer::new(EDIT_RING);
         let mut inbox = EditInbox {
@@ -1056,7 +1199,7 @@ mod tests {
         };
         let id = ClapId::new(1);
         {
-            let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+            let mut edits = Edits::audio(&mut ring, &inbox.stream);
             let mut output = OutputEvents::from_buffer(&mut edits);
             output.try_push(ParamGestureBeginEvent::new(0, id)).unwrap();
             for _ in 1..EDIT_RING {
@@ -1066,7 +1209,7 @@ mod tests {
             }
         }
         inbox.collect();
-        let mut edits = Edits::Audio(&mut ring, &inbox.dropped);
+        let mut edits = Edits::audio(&mut ring, &inbox.stream);
         let mut output = OutputEvents::from_buffer(&mut edits);
         output
             .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.75))
