@@ -264,6 +264,7 @@ pub(super) fn show(
                     Sense::click(),
                 );
                 named(&name, &format!("track.{}.select", track.id.0), &track.name);
+                super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {
                     state.detail = true;
                     *selection = Selection::Track(track.id);
