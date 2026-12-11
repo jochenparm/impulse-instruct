@@ -82,19 +82,18 @@ impl Edit {
         }
     }
 
-    /// Take another writer's change to the same target, unless the user has edited the draft.
-    fn refresh(&mut self, saved: Option<&Modulator>) {
+    /// Return whether the editor still has a saved modulator or a draft to edit.
+    fn refresh(&mut self, saved: Option<&Modulator>) -> bool {
         let seen = self.seen.get_or_insert_with(|| saved.cloned());
-        if seen.as_ref() == saved {
-            return;
+        if seen.as_ref() != saved {
+            if self.value == self.taken {
+                let Some(now) = saved else { return false };
+                self.value = now.clone();
+                self.taken = now.clone();
+            }
+            *seen = saved.cloned();
         }
-        if self.value == self.taken
-            && let Some(now) = saved
-        {
-            self.value = now.clone();
-            self.taken = now.clone();
-        }
-        *seen = saved.cloned();
+        true
     }
 
     /// Start again from what is saved for a newly chosen target.
@@ -131,16 +130,18 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
         *draft = None;
         return;
     }
-    edit.refresh(
-        chain
-            .view
-            .session
-            .project
-            .modulators
-            .iter()
-            .find(|m| m.track == edit.track && m.target == edit.target)
-            .map(|m| &m.modulator),
-    );
+    let saved = chain
+        .view
+        .session
+        .project
+        .modulators
+        .iter()
+        .find(|m| m.track == edit.track && m.target == edit.target)
+        .map(|m| &m.modulator);
+    if !edit.refresh(saved) {
+        *draft = None;
+        return;
+    }
     let mut open = true;
     let mut applied = false;
     egui::Window::new(format!("Modulation · {}", edit.name))
@@ -282,10 +283,31 @@ mod tests {
         edit.refresh(Some(&again));
         assert_eq!(edit.value.max, 0.5, "the user's edit is kept");
         assert_eq!(edit.value.min, 0.25);
-        edit.refresh(None);
+        assert!(edit.refresh(None));
         assert_eq!(
             edit.value.max, 0.5,
             "a removal leaves the draft to apply again"
+        );
+    }
+
+    #[test]
+    fn removing_a_saved_modulator_closes_only_its_clean_editor() {
+        let track = Track::new(TrackId(0), "Keys".into(), Role::Other);
+        let mut edit = Edit::cc(&track, &Project::default());
+        assert!(
+            edit.refresh(None),
+            "a new unsaved modulator can still be edited"
+        );
+        let saved = Modulator {
+            min: 12.0,
+            max: 100.0,
+            ..Default::default()
+        };
+        assert!(edit.refresh(Some(&saved)));
+        assert_eq!(edit.value, saved);
+        assert!(
+            !edit.refresh(None),
+            "a deleted clean modulator has no draft to apply"
         );
     }
 
