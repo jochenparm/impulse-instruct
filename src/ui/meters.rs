@@ -1,4 +1,4 @@
-use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
 
 use super::theme;
 use crate::audio::lin_to_db;
@@ -150,7 +150,7 @@ pub(super) fn engine_line(
         Some(Chains {
             refused: Some(why), ..
         }) => {
-            ui.label(RichText::new("Parallel chains off").color(theme::CHALK))
+            ui.colored_label(ui.visuals().warn_fg_color, "Parallel chains off")
                 .on_hover_text(format!(
                     "Asked for, but every chain runs on one core: {why}"
                 ));

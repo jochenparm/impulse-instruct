@@ -6,7 +6,7 @@ use crate::{
     ui::{
         meters,
         mixer_routing::MixerRouting,
-        next::{Selection, kit},
+        next::{Selection, kit, style, tokens},
     },
 };
 use egui::Ui;
@@ -36,50 +36,59 @@ pub(super) fn show(
         let level = levels.iter().find(|l| l.point == point);
         ui.horizontal(|ui| kit::stereo_levels(ui, prefix, name, level.map(|l| (l.level, l.held))));
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.vertical(|ui| {
-            ui.label("Master");
-            meter(ui, "mixer.master", "Master", ListenPoint::Master);
+    style::panel().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.heading("Signal levels");
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.label("Master");
+                meter(ui, "mixer.master", "Master", ListenPoint::Master);
+            });
+            for track in &project.tracks {
+                let prefix = format!("mixer.track.{}", track.id.0);
+                ui.vertical(|ui| {
+                    if kit::track_chip(
+                        ui,
+                        &format!("{prefix}.select"),
+                        &track.name,
+                        tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
+                        track_id == Some(track.id),
+                    )
+                    .clicked()
+                    {
+                        track_id = Some(track.id);
+                        *selection = Selection::Track(track.id);
+                    }
+                    meter(ui, &prefix, &track.name, ListenPoint::Track(track.id));
+                });
+            }
+            for bus in &project.buses {
+                ui.vertical(|ui| {
+                    ui.label(&bus.name);
+                    meter(
+                        ui,
+                        &format!("mixer.bus.{}", bus.id.0),
+                        &bus.name,
+                        ListenPoint::Bus(bus.id),
+                    );
+                });
+            }
         });
-        for track in &project.tracks {
-            let prefix = format!("mixer.track.{}", track.id.0);
-            ui.vertical(|ui| {
-                if kit::pill(
-                    ui,
-                    &format!("{prefix}.select"),
-                    &track.name,
-                    track_id == Some(track.id),
-                )
-                .clicked()
-                {
-                    track_id = Some(track.id);
-                    *selection = Selection::Track(track.id);
-                }
-                meter(ui, &prefix, &track.name, ListenPoint::Track(track.id));
-            });
-        }
-        for bus in &project.buses {
-            ui.vertical(|ui| {
-                ui.label(&bus.name);
-                meter(
-                    ui,
-                    &format!("mixer.bus.{}", bus.id.0),
-                    &bus.name,
-                    ListenPoint::Bus(bus.id),
-                );
-            });
-        }
     });
     if let (Some(supervisor), Some(stats)) = (&engine.supervisor, &engine.stats) {
-        ui.horizontal_wrapped(|ui| {
-            let audio = engine.audio.info();
-            meters::engine_line(
-                ui,
-                stats.line(),
-                &supervisor.status(),
-                audio.as_ref().map(|a| &a.chains),
-            );
+        style::panel().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Engine");
+                let audio = engine.audio.info();
+                meters::engine_line(
+                    ui,
+                    stats.line(),
+                    &supervisor.status(),
+                    audio.as_ref().map(|a| &a.chains),
+                );
+            });
         });
     }
-    routing.show(ui, view, track_id, engine, handle);
+    routing.show_in(ui, view, track_id, engine, handle, Some(style::panel()));
 }
