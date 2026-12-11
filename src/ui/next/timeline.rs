@@ -550,10 +550,7 @@ impl Timeline {
             handle,
             "Edit placement",
             vec![
-                Command::RemovePlacement {
-                    track,
-                    start: old.start,
-                },
+                Command::remove_observed_placement(track, old),
                 Command::PlaceClip {
                     clip: old.clip,
                     start: new.start,

@@ -435,6 +435,9 @@ pub enum Command {
     RemovePlacement {
         track: TrackId,
         start: u32,
+        /// When supplied, remove only the placement the caller observed at this tick.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<Placement>,
     },
     SetLoopRegion {
         region: Option<LoopRegion>,
@@ -462,6 +465,14 @@ pub enum Command {
 }
 
 impl Command {
+    pub(crate) fn remove_observed_placement(track: TrackId, placement: Placement) -> Self {
+        Self::RemovePlacement {
+            track,
+            start: placement.start,
+            expected: Some(placement),
+        }
+    }
+
     /// Whether the command changes the project (and so the undo history),
     /// rather than only what is playing.
     pub fn edits_project(&self) -> bool {
@@ -1274,13 +1285,20 @@ pub fn apply(
                 },
             )?;
         }
-        Command::RemovePlacement { track, start } => {
+        Command::RemovePlacement {
+            track,
+            start,
+            expected,
+        } => {
             let t = writable_track(&project, author, *track)?;
             let p = t
                 .timeline
                 .iter()
                 .find(|p| p.start == *start)
                 .ok_or_else(|| Refusal::Invalid("no placement at that tick".into()))?;
+            if expected.as_ref().is_some_and(|seen| seen != p) {
+                return invalid(format!("the placement at tick {start} on {track} changed"));
+            }
             writable(&project, author, t, Some(p.clip))?;
             project = edit_track(project, *track, |mut t| {
                 t.timeline.retain(|p| p.start != *start);
