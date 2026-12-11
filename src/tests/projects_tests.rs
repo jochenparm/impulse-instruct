@@ -79,6 +79,101 @@ fn full_content(byte: u8) -> Content {
 }
 
 #[test]
+fn an_unreadable_remembered_project_starts_empty_and_stays_listed() {
+    for missing in [true, false] {
+        let home = test_dir("remembered-project-fallback");
+        let root = home.join("projects");
+        std::fs::create_dir(&root).unwrap();
+        let name = if missing { "Untitled" } else { "Broken" };
+        let legacy = root.join(format!("{name}.kmproj"));
+        if !missing {
+            std::fs::write(&legacy, b"unreadable project").unwrap();
+        }
+        std::fs::write(home.join("current-project"), name).unwrap();
+        let (conductor, projects) = start(&home);
+        let status = projects.status();
+        assert_ne!(status.name, name);
+        assert!(status.error.is_none());
+        assert!(status.warning.unwrap().contains(name));
+        assert!(conductor.view().session.project.tracks.is_empty());
+        assert!(
+            projects
+                .list()
+                .unwrap()
+                .iter()
+                .any(|p| p.name == name && p.error.is_some())
+        );
+        assert!(!root.join(name).exists());
+        if !missing {
+            assert_eq!(std::fs::read(legacy).unwrap(), b"unreadable project");
+        }
+        add(&conductor, "Recovered session");
+        projects.close(WAIT).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("current-project")).unwrap(),
+            status.name
+        );
+        let (conductor, projects) = start(&home);
+        assert_eq!(
+            conductor.view().session.project.tracks[0].name,
+            "Recovered session"
+        );
+        projects.close(WAIT).unwrap();
+    }
+}
+
+#[test]
+fn a_malformed_remembered_name_can_start_a_new_project() {
+    let home = test_dir("invalid-remembered-name");
+    std::fs::write(home.join("current-project"), [0xff]).unwrap();
+    let (_, projects) = start(&home);
+    assert_eq!(projects.status().name, "Untitled");
+    assert!(
+        projects
+            .status()
+            .warning
+            .unwrap()
+            .contains("current-project")
+    );
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn cursor_moves_while_a_checkpoint_is_stuck() {
+    use crate::engine::supervisor::CaptureAt;
+    let home = test_dir("cursor-without-writer");
+    let (conductor, projects) = start(&home);
+    add(&conductor, "First");
+    let first = conductor.view().history.last().unwrap().id;
+    add(&conductor, "Second");
+    let (arrived, waiting) = crossbeam_channel::bounded(1);
+    let (release, stalled) = crossbeam_channel::bounded::<()>(0);
+    capture_with(&projects, move |_, at| {
+        if at == CaptureAt::Checkpoint {
+            arrived.send(()).unwrap();
+            let _ = stalled.recv_timeout(WAIT);
+        }
+        Err("plugin unavailable".into())
+    });
+    let busy = projects.clone();
+    let checkpoint = std::thread::spawn(move || busy.checkpoint("Verse", Author::User));
+    waiting.recv_timeout(WAIT).unwrap();
+    let quick = Duration::from_millis(500);
+    let moves = (|| {
+        conductor.undo().recv_timeout(quick)?.expect("Undo");
+        assert_eq!(conductor.view().session.project.tracks.len(), 1);
+        conductor.redo().recv_timeout(quick)?.expect("Redo");
+        assert_eq!(conductor.view().session.project.tracks.len(), 2);
+        conductor.go_to(first).recv_timeout(quick)?.expect("Go To");
+        Ok::<_, crossbeam_channel::RecvTimeoutError>(())
+    })();
+    drop(release);
+    assert!(checkpoint.join().unwrap().is_err());
+    moves.expect("history waits for a checkpoint or plugin");
+    assert_eq!(conductor.view().session.project.tracks.len(), 1);
+}
+
+#[test]
 fn live_retry_requires_reopening_a_changed_project_model() {
     use super::journal_tests::git_out;
     if !have_git() {
@@ -88,6 +183,12 @@ fn live_retry_requires_reopening_a_changed_project_model() {
     {
         let home = test_dir("live-external-model");
         let (conductor, projects) = start(&home);
+        let rescue_sound = commit_brief && !remove_brief;
+        if rescue_sound {
+            let file = home.join("Pad.kmproj");
+            std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+            projects.import(&file).unwrap();
+        }
         if remove_brief {
             edit(
                 &conductor,
@@ -141,6 +242,46 @@ fn live_retry_requires_reopening_a_changed_project_model() {
             }
         };
         assert_brief();
+        let status = projects.status().error.unwrap();
+        assert!(
+            status.contains("not saved since the folder changed outside"),
+            "{status}"
+        );
+        if rescue_sound {
+            capture_with(&projects, |_, _| Ok(patch(8)));
+            let source_head = git_out(&dir, &["rev-parse", "HEAD"]);
+            assert!(projects.duplicate(&name, Author::User).is_err());
+            assert_eq!(projects.status().name, name);
+            projects.duplicate("Keep my edits", Author::User).unwrap();
+            assert_eq!(projects.status().name, "Keep my edits");
+            assert!(projects.status().error.is_none());
+            assert!(projects.status().checkpoints.iter().any(|n| n == "Start"));
+            assert!(
+                conductor
+                    .view()
+                    .session
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|t| t.name == "Stale edit")
+            );
+            projects.checkpoint("My edits", Author::User).unwrap();
+            let copy = home.join("projects/Keep my edits");
+            git_out(
+                &copy,
+                &["merge-base", "--is-ancestor", source_head.trim(), "HEAD"],
+            );
+            assert_eq!(
+                std::fs::read(copy.join("states/instrument-0.state")).unwrap(),
+                [8]
+            );
+            assert_eq!(
+                std::fs::read(dir.join("states/instrument-0.state")).unwrap(),
+                [1]
+            );
+            assert_eq!(git_out(&dir, &["rev-parse", "HEAD"]), source_head);
+            assert_brief();
+        }
         projects.open(&name, Author::User).unwrap();
         assert_eq!(conductor.view().session.project.brief, wanted);
         assert_eq!(conductor.view().session.project.tempo.bpm, 151.0);
@@ -563,6 +704,92 @@ fn undo_captures_the_live_source_sound_before_the_cursor_moves() {
 }
 
 #[test]
+fn a_late_cursor_capture_cannot_replace_either_sound() {
+    use super::journal_tests::git_out;
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("late-cursor-sound");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let (began, sampling) = crossbeam_channel::bounded(1);
+    let (release, stalled) = crossbeam_channel::bounded(0);
+    let (returned, finished) = crossbeam_channel::bounded(1);
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, at, _| {
+            if at == CaptureAt::CursorMove {
+                began.send(()).unwrap();
+                let _ = stalled.recv_timeout(WAIT);
+                let _ = returned.send(());
+            }
+            let (slot, plugin, _) = patch(1).pop().unwrap();
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: if at == CaptureAt::CursorMove { 1 } else { 3 },
+                states: if at == CaptureAt::CursorMove {
+                    patch(99)
+                } else {
+                    Vec::new()
+                },
+                unavailable: if at == CaptureAt::CursorMove {
+                    Vec::new()
+                } else {
+                    vec![(slot, plugin)]
+                },
+                _hold: None,
+            })
+        }),
+    );
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    let moved = conductor.undo().recv_timeout(Duration::from_secs(1));
+    if moved.is_err() {
+        drop(release);
+        panic!("Undo waited for the plugin");
+    }
+    moved.unwrap().expect("Undo");
+    sampling.recv_timeout(WAIT).unwrap();
+    let view = conductor.view();
+    let (slot, plugin, bytes) = patch(8).pop().unwrap();
+    conductor.settled_sound(SettledState {
+        engine_instance: ENGINE,
+        sequence: 2,
+        epoch: view.epoch(),
+        revision: view.session.project.rev,
+        slot,
+        plugin,
+        slot_instance: 17,
+        bytes: Some(bytes),
+    });
+    projects.checkpoint("Destination", Author::User).unwrap();
+    release.send(()).unwrap();
+    finished.recv_timeout(WAIT).unwrap();
+    projects.close(WAIT).unwrap();
+    let folder = home.join("projects/Pad");
+    let undo = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
+    assert_eq!(
+        git_out(
+            &folder,
+            &[
+                "show",
+                &format!("{}^:states/instrument-0.state", undo.trim())
+            ]
+        )
+        .as_bytes(),
+        &[1]
+    );
+    assert_eq!(
+        std::fs::read(folder.join("states/instrument-0.state")).unwrap(),
+        [8]
+    );
+}
+
+#[test]
 fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     use super::journal_tests::{git_out, wait_until};
     use crate::engine::supervisor::{CapturedStates, SettledState};
@@ -619,7 +846,9 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     edit(&conductor, vec![Command::SetTempo { bpm: 141.0 }]);
     assert_eq!(std::fs::read(&sound).unwrap(), [2]);
     conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
-    assert_eq!(std::fs::read(&sound).unwrap(), big);
+    wait_until("departing sound reached disk", WAIT, || {
+        std::fs::read(&sound).is_ok_and(|bytes| bytes == big)
+    });
     let checkpoint = vec![4; LARGE_STATE_BYTES + 2];
     change(checkpoint.clone());
     projects.checkpoint("Verse", Author::User).unwrap();
@@ -630,6 +859,42 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     change(last.clone());
     projects.close(WAIT).unwrap();
     assert_eq!(std::fs::read(sound).unwrap(), last);
+}
+
+#[test]
+fn an_unavailable_plugin_keeps_its_sound_and_warns_after_switching() {
+    use crate::engine::supervisor::CapturedStates;
+    let home = test_dir("capture-fallback-warning");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    let (slot, plugin, _) = patch(1).pop().unwrap();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                states: Vec::new(),
+                unavailable: vec![(slot, plugin.clone())],
+                _hold: None,
+            })
+        }),
+    );
+    projects.checkpoint("Held", Author::User).unwrap();
+    projects.duplicate("Fallback copy", Author::User).unwrap();
+    let status = projects.status();
+    assert!(status.error.is_none());
+    let json = serde_json::to_value(&status).unwrap();
+    let warning = json["warning"].as_str().expect("show the sound fallback");
+    for detail in ["Pad", "clap:test.synth", "last known sound"] {
+        assert!(warning.contains(detail), "{warning}");
+    }
+    assert_eq!(conductor.view().opened.as_ref().unwrap().states, patch(1));
+    projects.close(WAIT).unwrap();
 }
 
 #[test]

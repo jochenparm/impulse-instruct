@@ -16,6 +16,8 @@ Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The ori
 
 A project is a folder under its name in `~/.kapellmeister/projects/`, with every plugin's sound inside, and it is always saved: each change is written there as it lands, and the project open last opens again at the next start, also after a crash. There is no Save and nothing to discard. The **Project** menu starts a new project, opens one by name, sets a **checkpoint** (a name for the project as it stands, kept in its history), duplicates the project under a new name with its history, and renames it. **Export** writes a single-file copy anywhere and **Import** opens one from anywhere as a new project, through the desktop's file chooser (on Linux the desktop portal, or Zenity without one).
 
+If the last project is missing or unreadable, Kapellmeister opens an empty project and shows the reason in the Project menu. If the folder changes outside Kapellmeister while you are editing, further edits stay in memory. Choose **Duplicate as** to keep those edits in a new folder with the project's history, or reopen the original to load its contents.
+
 The history needs git 2.36 or newer on the system. Without it every change is still written, but the project keeps no history and a checkpoint is refused with that reason. Interrupted (Ctrl+C) or asked to end (SIGTERM), the app finishes writing the project for at most three seconds, then ends. Projects that earlier versions saved as single `.kmproj` files are listed by name and become folders when first opened; the file stays as it was. The old autosave opens once as "Recovered" while there is no project folder yet. Which clips are launched is kept with the project.
 
 The Producer can list projects and set a checkpoint, open, start or duplicate one by name too, once its turn is over. Agents, the HTTP API and MCP name projects; only the window takes a path.
@@ -106,10 +108,11 @@ Kapellmeister is at 0.9. What it does not do:
 - There is no CV output, no MPE or per-note expression output and no MIDI 2.0.
 - Plugins that only process MIDI are not hosted, and sends are after the fader only.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
-- In an LV2 plugin that does not report its parameters (Surge XT's LV2 build), undoing the first change made in its own window cannot restore the old value; the CLAP and VST3 builds can.
+- Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.
+- After loading a plugin state or preset, Undo on the first knob movement in the plugin's own window can return to an inferred value if the project had no earlier value for that knob.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
-- A project is open in one Kapellmeister at a time; a second one on the same data folder cannot write it.
+- Only one Kapellmeister can start with a given data folder at a time. Close it before starting another instance there.
 - A change inside a plugin that the plugin does not report to the host is written with the project's next checkpoint, switch to another project or exit, not on its own.
 - Plugin chains run on more than one core only with a udev rule that you install once (see Build and run).
 - Over network MIDI, `rtpmidid` drops Song Position Pointer.

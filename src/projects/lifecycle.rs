@@ -21,12 +21,14 @@ pub(super) struct OpenFolder {
     pub journal: JournalHandle,
     pub initial: Content,
     pub label: String,
+    pub startup_notice: Option<String>,
     stage: Option<PathBuf>,
 }
 
 pub(super) struct Directory {
     root: PathBuf,
     home: PathBuf,
+    unavailable: Option<Listed>,
 }
 
 fn reason(path: &Path, e: impl std::fmt::Display) -> String {
@@ -37,7 +39,11 @@ impl Directory {
     pub fn new(home: PathBuf) -> Result<Self, String> {
         let root = home.join("projects");
         fs::create_dir_all(&root).map_err(|e| reason(&root, e))?;
-        Ok(Self { home, root })
+        Ok(Self {
+            home,
+            root,
+            unavailable: None,
+        })
     }
 
     pub fn claim(&self) -> Result<fs::File, String> {
@@ -95,17 +101,41 @@ impl Directory {
                 },
             );
         }
+        if let Some(entry) = &self.unavailable {
+            seen.entry(entry.name.clone())
+                .or_insert_with(|| entry.clone());
+        }
         Ok(seen.into_values().collect())
     }
 
-    pub fn startup(&self) -> Result<OpenFolder, String> {
+    pub fn startup(&mut self) -> Result<OpenFolder, String> {
         self.recover_rename()?;
-        if let Some(name) = self.selection()? {
-            return self.open(&name);
-        }
-        let entries = self.list()?;
-        if let Some(first) = entries.iter().find(|p| self.root.join(&p.name).is_dir()) {
-            return self.open(&first.name);
+        let selected = match self.selection() {
+            Ok(Some(name)) => Some(name),
+            Ok(None) => self
+                .list()?
+                .into_iter()
+                .find(|p| self.root.join(&p.name).is_dir())
+                .map(|p| p.name),
+            Err(why) => {
+                return self.start_empty(Some(format!(
+                    "Could not read the last project selection. {why}"
+                )));
+            }
+        };
+        if let Some(name) = selected {
+            return match self.open(&name) {
+                Ok(folder) => Ok(folder),
+                Err(why) => {
+                    let notice = format!("Could not open “{name}”. {why}");
+                    self.unavailable = Some(Listed {
+                        name,
+                        modified: 0,
+                        error: Some(why),
+                    });
+                    self.start_empty(Some(notice))
+                }
+            };
         }
         let autosave = self.home.join("autosave.kmproj");
         match super::recovery::read_regular(&autosave) {
@@ -116,7 +146,14 @@ impl Directory {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => log::warn!("{} could not be recovered: {e}", autosave.display()),
         }
-        self.create("Untitled", Content::default(), "New project")
+        self.start_empty(None)
+    }
+
+    fn start_empty(&self, issue: Option<String>) -> Result<OpenFolder, String> {
+        let mut folder = self.create("Untitled", Content::default(), "New project")?;
+        folder.startup_notice =
+            issue.map(|why| format!("{why} Started “{}” as an empty project.", folder.name));
+        Ok(folder)
     }
 
     fn selection(&self) -> Result<Option<String>, String> {
@@ -226,6 +263,7 @@ impl Directory {
             initial,
             journal,
             label: format!("Open “{name}”"),
+            startup_notice: None,
             stage,
         })
     }
@@ -255,16 +293,11 @@ impl Directory {
             } else {
                 format!("{initial_name} {number}")
             };
-            if !self
-                .root
-                .join(&name)
-                .try_exists()
-                .map_err(|e| e.to_string())?
-                && !self
-                    .root
-                    .join(format!("{name}.kmproj"))
-                    .try_exists()
-                    .map_err(|e| e.to_string())?
+            if self.unavailable.as_ref().is_some_and(|p| p.name == name) {
+                continue;
+            }
+            if super::recovery::file_type(&self.root.join(&name))?.is_none()
+                && super::recovery::file_type(&self.root.join(format!("{name}.kmproj")))?.is_none()
             {
                 return self.create_named(&name, content, label);
             }
@@ -289,6 +322,7 @@ impl Directory {
                 journal: journal.clone(),
                 initial,
                 label: label.to_owned(),
+                startup_notice: None,
                 stage: Some(stage.clone()),
             })
         };
@@ -299,14 +333,30 @@ impl Directory {
         result
     }
 
-    pub fn duplicate(&self, folder: &OpenFolder, name: &str) -> Result<OpenFolder, String> {
+    pub fn duplicate(
+        &self,
+        name: &str,
+        copy: impl FnOnce(&Path) -> Result<Content, String>,
+    ) -> Result<OpenFolder, String> {
         self.available(name)?;
         let stage = super::recovery::staging_dir(&self.root)?;
-        if let Err(why) = folder.journal.duplicate_to(&stage) {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(why);
+        let content = match copy(&stage) {
+            Ok(content) => content,
+            Err(why) => {
+                fs::remove_dir_all(&stage)
+                    .map_err(|e| format!("{why}. Could not remove {}: {e}", stage.display()))?;
+                return Err(why);
+            }
+        };
+        let mut next = Self::read_folder(name, stage.clone(), Some(stage.clone()))?;
+        if next.initial != content {
+            if let Err(why) = next.journal.initialize(&content, "Keep in-memory edits") {
+                Self::discard_stage(&next.journal, &stage)?;
+                return Err(why);
+            }
+            next.initial = content;
         }
-        Self::read_folder(name, stage.clone(), Some(stage))
+        Ok(next)
     }
 
     pub fn rename(&self, folder: &mut OpenFolder, name: &str) -> Result<(), String> {
@@ -378,6 +428,27 @@ impl Handle {
         {
             return Err("The project changed during plugin capture".into());
         }
+        if let Some(snapshot) = &capture {
+            let warning = if snapshot.unavailable.is_empty() {
+                None
+            } else {
+                let name = &self.0.active.read().unwrap_or_else(|e| e.into_inner()).name;
+                let plugins: std::collections::BTreeSet<_> = snapshot
+                    .unavailable
+                    .iter()
+                    .map(|(_, plugin)| plugin.as_str())
+                    .collect();
+                Some(format!(
+                    "Could not read the current sound in “{name}” for {}. The last known sound is kept where available.",
+                    plugins.into_iter().collect::<Vec<_>>().join(", ")
+                ))
+            };
+            *self
+                .0
+                .capture_warning
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = warning;
+        }
         Ok((view, capture))
     }
 
@@ -387,6 +458,14 @@ impl Handle {
         name: Option<(&str, crate::command::Author)>,
         timeout: Duration,
     ) -> Result<(u64, Option<CapturedStates>), String> {
+        let journal = self
+            .0
+            .active
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .journal
+            .clone();
+        journal.check_running()?;
         let deadline = Instant::now() + timeout;
         let (view, mut capture) = self.capture(at, timeout)?;
         let rev = view.session.project.rev;
@@ -399,12 +478,19 @@ impl Handle {
             .conductor
             .persist_sounds(rev, stamp, states, name.map(|(n, a)| (n.to_owned(), a)))
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|e| format!("The project did not finish writing: {e}"))??;
+            .map_err(|e| match e {
+                crossbeam_channel::RecvTimeoutError::Disconnected => {
+                    super::journal::WRITER_STOPPED.to_owned()
+                }
+                crossbeam_channel::RecvTimeoutError::Timeout => {
+                    format!("The project did not finish writing: {e}")
+                }
+            })??;
         Ok((rev, capture))
     }
 
     pub(super) fn listen_for_cursor_moves(&self) -> Result<(), String> {
-        let (tx, rx) = crossbeam_channel::unbounded::<crate::conductor::CursorMove>();
+        let (tx, rx) = crossbeam_channel::unbounded::<super::sound::CursorCapture>();
         let projects = Arc::downgrade(&self.0);
         std::thread::Builder::new()
             .name("project-cursor".into())
@@ -413,59 +499,14 @@ impl Handle {
                     let Some(inner) = projects.upgrade() else {
                         break;
                     };
-                    let handle = Handle(inner, Some(request.epoch));
-                    let result = handle.move_cursor(&request).unwrap_or_else(|why| {
-                        log::warn!("project history: {why}");
-                        None
-                    });
-                    let _ = request.reply.send(result);
+                    if let Some(capture) = inner.capture.get() {
+                        request.sample(capture);
+                    }
                 }
             })
             .map_err(|e| e.to_string())?;
         self.0.conductor.cursor_writer(tx);
         Ok(())
-    }
-
-    fn move_cursor(
-        &self,
-        request: &crate::conductor::CursorMove,
-    ) -> Result<Option<String>, String> {
-        let _op = self.operation()?;
-        use crate::conductor::CursorAction;
-        let view = self.0.conductor.view();
-        let can_move = match request.action {
-            CursorAction::Undo => view.undo.is_some(),
-            CursorAction::Redo => view.redo.is_some(),
-            CursorAction::GoTo(step) => view
-                .history
-                .iter()
-                .position(|s| s.id == step)
-                .is_some_and(|i| i + 1 != view.history_cursor),
-        };
-        let rev = view.session.project.rev;
-        if !can_move
-            || request.edit_revision != view.edit_revision
-            || request.revision.is_some_and(|expected| rev != expected)
-        {
-            return Ok(None);
-        }
-        let (captured_rev, source) = self.persist(CaptureAt::CursorMove, None, WAIT)?;
-        if captured_rev != rev {
-            return Ok(None);
-        }
-        let stamp = source.as_ref().map(|c| (c.engine_instance, c.sequence));
-        let moved = self
-            .0
-            .conductor
-            .apply_cursor(request.action, rev, stamp)
-            .recv_timeout(WAIT)
-            .map_err(|why| why.to_string())?;
-        if moved.is_some()
-            && let Some(source) = source
-        {
-            source.cursor_applied();
-        }
-        Ok(moved)
     }
 
     pub(super) fn install(

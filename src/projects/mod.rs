@@ -40,6 +40,8 @@ pub struct Status {
     pub history_off_reason: Option<String>,
     pub checkpoints: Vec<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// A folder or an unconverted single-file project. An unreadable project
@@ -59,6 +61,7 @@ struct Inner {
     directory: Directory,
     active: RwLock<OpenFolder>,
     capture: OnceLock<sound::Capture>,
+    capture_warning: RwLock<Option<String>>,
     operations: Mutex<Option<std::fs::File>>,
     busy: AtomicBool,
 }
@@ -77,7 +80,7 @@ impl Drop for Operation<'_> {
 impl Handle {
     /// Recover the last project or create the first one before starting the engine.
     pub fn start(conductor: conductor::Handle, home: PathBuf) -> Result<Self, String> {
-        let directory = Directory::new(home)?;
+        let mut directory = Directory::new(home)?;
         let owner = directory.claim()?;
         let first = directory.startup()?;
         let handle = Self(
@@ -86,6 +89,7 @@ impl Handle {
                 directory,
                 active: RwLock::new(first.clone()),
                 capture: OnceLock::new(),
+                capture_warning: RwLock::default(),
                 operations: Mutex::new(Some(owner)),
                 busy: AtomicBool::new(false),
             }),
@@ -140,15 +144,27 @@ impl Handle {
     }
 
     pub fn status(&self) -> Status {
-        let folder = self.active();
+        let folder = self.0.active.read().unwrap_or_else(|e| e.into_inner());
         let state = folder.journal.status();
         Status {
-            name: folder.name,
+            name: folder.name.clone(),
             busy: self.0.busy.load(Ordering::Acquire),
             history_enabled: state.history_enabled,
             history_off_reason: state.history_off_reason,
             checkpoints: state.checkpoints,
-            error: state.stalled.or(state.last_error),
+            error: folder
+                .journal
+                .check_running()
+                .err()
+                .or(state.stalled)
+                .or(state.last_error),
+            warning: self
+                .0
+                .capture_warning
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .or_else(|| folder.startup_notice.clone()),
         }
     }
 
@@ -197,9 +213,19 @@ impl Handle {
         let _op = self.operation()?;
         valid_name(name)?;
         self.wait_for_take()?;
-        let current = self.active();
-        let (rev, _source) = self.persist(CaptureAt::Switch, None, lifecycle::WAIT)?;
-        let next = self.0.directory.duplicate(&current, name)?;
+        let (view, mut source) = self.capture(CaptureAt::Switch, lifecycle::WAIT)?;
+        let rev = view.session.project.rev;
+        let stamp = source.as_ref().map(|s| (s.engine_instance, s.sequence));
+        let update = source
+            .as_mut()
+            .map_or(sound::SoundUpdate::Stored, sound::SoundUpdate::captured);
+        let next = self.0.directory.duplicate(name, |stage| {
+            self.0
+                .conductor
+                .duplicate_project(rev, stamp, update, stage.to_owned())
+                .recv()
+                .map_err(|_| journal::WRITER_STOPPED.to_owned())?
+        })?;
         self.install(&next, author, Some(rev))
     }
 
@@ -346,4 +372,45 @@ impl Handle {
         let next = prepare()?;
         self.install(&next, author, Some(rev))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stopped_project_writer_reports_the_same_reason_at_checkpoint() {
+    let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let conductor = conductor::spawn(crate::command::Session::default(), Box::new(|_| true)).0;
+    let projects = Handle::start(conductor.clone(), home.clone()).unwrap();
+    projects
+        .active()
+        .journal
+        .finish(None, lifecycle::WAIT)
+        .unwrap();
+    let tx = crate::command::Transaction {
+        label: "After writer stopped".into(),
+        author: Author::User,
+        at: crate::command::At::Now,
+        cmds: vec![crate::command::Command::SetTempo { bpm: 149.0 }],
+    };
+    conductor
+        .submit(tx)
+        .recv_timeout(lifecycle::WAIT)
+        .unwrap()
+        .unwrap();
+    let status = projects
+        .status()
+        .error
+        .expect("stopped writer must be visible");
+    assert!(status.contains("no longer saved"), "{status}");
+    assert_eq!(
+        projects.checkpoint("Lost", Author::User).unwrap_err(),
+        status
+    );
+    assert!(
+        conductor
+            .undo()
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .is_some()
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }

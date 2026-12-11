@@ -143,6 +143,7 @@ pub(super) struct Activity {
     busy: bool,
     history_off: Option<String>,
     error: Option<String>,
+    warning: Option<String>,
 }
 
 impl Activity {
@@ -157,6 +158,13 @@ impl Activity {
                 .accessible_name(&notice)
                 .on_hover_text(&reason);
             probe::identify(&label, "project.history.off");
+        }
+        if let Some(reason) = self.warning {
+            let label = ui
+                .label("Project notice")
+                .accessible_name(&reason)
+                .on_hover_text(&reason);
+            probe::identify(&label, "project.status.warning");
         }
         if let Some(reason) = self.error {
             let label = ui
@@ -297,6 +305,11 @@ impl Projects {
         }
         let menu = ui.add_enabled_ui(ready, |ui| {
             let (menu, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+                for reason in status.error.iter().chain(&status.warning) {
+                    ui.set_max_width(320.0);
+                    ui.add(egui::Label::new(reason).wrap());
+                    ui.separator();
+                }
                 for (id, label, key, action) in entries {
                     let mut button = egui::Button::new(label);
                     if let Some(key) = key {
@@ -331,7 +344,10 @@ impl Projects {
         }
         let activity = Activity {
             busy: self.worker.is_some() || status.busy,
-            error: status.error.filter(|error| history_off.as_ref() != Some(error)),
+            warning: status.warning,
+            error: status
+                .error
+                .filter(|error| history_off.as_ref() != Some(error)),
             history_off,
         };
         egui::InnerResponse::new(activity, menu.inner)

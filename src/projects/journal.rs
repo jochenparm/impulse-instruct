@@ -34,6 +34,7 @@ pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FOLD_AT: usize = 256;
 /// Packing may take this long; it also stops for any new event.
 const GC_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const WRITER_STOPPED: &str = "The project writer stopped. Changes are no longer saved.";
 const STATE_POLL: Duration = Duration::from_secs(1);
 /// The longest wait between attempts to read back a folder that failed to.
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -52,6 +53,11 @@ pub enum JournalEvent {
         playing: bool,
     },
     Settled(SettledState),
+    Departing {
+        rev: u64,
+        sounds: Receiver<SoundUpdate>,
+        deadline: Instant,
+    },
     StatesAt(u64, Sender<Result<StoredSounds, String>>),
     Persist {
         session: Box<Session>,
@@ -60,7 +66,12 @@ pub enum JournalEvent {
         reply: Sender<Result<(), String>>,
     },
     Rename(PathBuf, Sender<Result<(), String>>),
-    Duplicate(PathBuf, Sender<Result<(), String>>),
+    Duplicate {
+        session: Box<Session>,
+        states: SoundUpdate,
+        path: PathBuf,
+        reply: Sender<Result<Content, String>>,
+    },
     Flush(Sender<Result<(), String>>),
     /// A checkpoint labelled "Close session" (with the states of a revision,
     /// if given), then the thread ends.
@@ -210,6 +221,14 @@ impl Journal {
 }
 
 impl JournalHandle {
+    pub(super) fn check_running(&self) -> Result<(), String> {
+        if self.done.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
+            Err(WRITER_STOPPED.into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn sender(&self) -> Sender<JournalEvent> {
         self.tx.clone()
     }
@@ -241,21 +260,9 @@ impl JournalHandle {
     }
 
     pub(super) fn rename_to(&self, path: &std::path::Path) -> Result<(), String> {
-        self.folder_operation(JournalEvent::Rename, path)
-    }
-
-    pub(super) fn duplicate_to(&self, path: &std::path::Path) -> Result<(), String> {
-        self.folder_operation(JournalEvent::Duplicate, path)
-    }
-
-    fn folder_operation(
-        &self,
-        op: fn(PathBuf, Sender<Result<(), String>>) -> JournalEvent,
-        path: &std::path::Path,
-    ) -> Result<(), String> {
         let (reply, result) = bounded(1);
         self.tx
-            .send(op(path.to_owned(), reply))
+            .send(JournalEvent::Rename(path.to_owned(), reply))
             .map_err(|e| e.to_string())?;
         result.recv().map_err(|e| e.to_string())?
     }
@@ -430,6 +437,20 @@ impl Worker {
                 }
                 JournalEvent::Transport { playing } => self.playing = playing,
                 JournalEvent::Settled(event) => self.settled(event),
+                JournalEvent::Departing {
+                    rev,
+                    sounds,
+                    deadline,
+                } => {
+                    if rev == self.last_rev
+                        && let Some(source) = &self.last_session
+                        && let Ok(update) = sounds.recv_deadline(deadline)
+                    {
+                        update.apply(&source.project, &mut self.known);
+                        self.states_given = true;
+                    }
+                }
+
                 JournalEvent::StatesAt(rev, reply) => {
                     let result = if rev == self.last_rev {
                         Ok(self.known.clone())
@@ -460,11 +481,13 @@ impl Worker {
                     });
                     let _ = reply.send(result);
                 }
-                JournalEvent::Duplicate(path, reply) => {
-                    let result = self.outcome().and_then(|_| {
-                        let _idle = self.git.wait_for_orphans().map_err(String::from)?;
-                        super::recovery::duplicate_folder(&self.git.dir, &path)
-                    });
+                JournalEvent::Duplicate {
+                    session,
+                    states,
+                    path,
+                    reply,
+                } => {
+                    let result = self.duplicate(&session, states, &path);
                     let _ = reply.send(result);
                 }
                 JournalEvent::Flush(reply) => {
@@ -775,6 +798,29 @@ impl Worker {
         }
     }
 
+    fn duplicate(
+        &mut self,
+        session: &Session,
+        states: SoundUpdate,
+        path: &std::path::Path,
+    ) -> Result<Content, String> {
+        states.apply(&session.project, &mut self.known);
+        let content = Content::of(&session.project, &session.perf, self.known.states.clone());
+        // A suspended source can lend its history; only the copy receives the in-memory edits.
+        if let Err(why) = self.persist(session, SoundUpdate::Stored, None)
+            && !self
+                .status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .reopen_required
+        {
+            return Err(why);
+        }
+        let _idle = self.git.wait_for_orphans().map_err(String::from)?;
+        super::recovery::duplicate_folder(&self.git.dir, path)?;
+        Ok(content)
+    }
+
     fn persist(
         &mut self,
         session: &Session,
@@ -946,7 +992,7 @@ impl Worker {
         if files == &self.prev_files {
             return Ok(());
         }
-        let why = "The project changed outside Kapellmeister. Reopen it to load the saved edits.";
+        let why = "Edits are not saved since the folder changed outside Kapellmeister. Use Duplicate as to keep your edits, or reopen this project to load the folder.";
         self.read_only = true;
         self.status
             .write()
