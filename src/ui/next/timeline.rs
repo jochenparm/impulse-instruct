@@ -106,6 +106,7 @@ pub(super) fn show(
     view: &std::sync::Arc<View>,
 ) {
     let Workspace {
+        engine,
         handle,
         selection,
         timeline,
