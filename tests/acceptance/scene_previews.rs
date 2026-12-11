@@ -122,7 +122,24 @@ fn ci_next_track_colour_and_unassigned_clips() {
         made,
         [json!({"track":0}), json!({"clip":1}), json!({"clip":2})]
     );
-    let menu = || app.right_click(&app.by_id("track.0.select"));
+    let menu = || {
+        // The header remains in the tree underneath its context menu. egui
+        // uses the previous frame for hit testing, so reopen it only after
+        // the menu has disappeared and the header is in the same place.
+        let mut closed = None;
+        let header = app.until("the track header is ready for a right-click", 5.0, |a| {
+            let tree = a.tree();
+            if tree.by_id("track.0.clip.add").is_some() {
+                closed = None;
+                return None;
+            }
+            let header = tree.by_id("track.0.select")?;
+            let bounds = header.bounds?;
+            let previous = closed.replace((tree.frame, bounds))?;
+            (previous.0 < tree.frame && previous.1 == bounds).then(|| header.clone())
+        });
+        app.right_click(&header);
+    };
     let click = |id: &str| app.click(&app.by_id(id));
     menu();
     click("track.0.color");
@@ -158,7 +175,7 @@ fn ci_next_track_colour_and_unassigned_clips() {
         p["performance"]["playing"] == true && p["performance"]["active"]["0"]["clip"] == id
     };
     app.until("launching Intro starts playback", 5.0, |a| {
-        playing(a, 1).then_some(())
+        (playing(a, 1) && a.tree().by_id("transport.play")?.toggled == Some(true)).then_some(())
     });
     menu();
     click("clip.2.launch");
