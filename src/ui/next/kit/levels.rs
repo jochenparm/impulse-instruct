@@ -165,6 +165,7 @@ fn meter_at(
     rect: Rect,
     direction: Direction,
     level: f32,
+    [hot, clip]: [f32; 2],
 ) -> Response {
     let level = level.clamp(0.0, 1.0);
     let r = ui.interact(rect, egui::Id::unique(("next.meter", id)), Sense::hover());
@@ -191,9 +192,9 @@ fn meter_at(
             .rect_filled(rect, tokens::RADIUS_MARKER, color);
     };
     for (start, end, color) in [
-        (0.0, 0.68, tokens::METER_SAFE),
-        (0.68, 0.86, tokens::METER_HOT),
-        (0.86, 1.0, tokens::METER_CLIP),
+        (0.0, hot, tokens::METER_SAFE),
+        (hot, clip, tokens::METER_HOT),
+        (clip, 1.0, tokens::METER_CLIP),
     ] {
         paint(start, end, tokens::GROUND.lerp_to_gamma(color, 0.14));
         paint(start, end.min(level), color);
@@ -216,7 +217,7 @@ pub fn meter(ui: &mut Ui, id: &str, name: &str, direction: Direction, level: f32
         vec2(tokens::METER_THICKNESS, tokens::METER_LENGTH)
     };
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    meter_at(ui, id, name, rect, direction, level)
+    meter_at(ui, id, name, rect, direction, level, [0.68, 0.86])
 }
 
 /// One channel's gain (normalized; 0.5 is unity) and linear stereo levels
@@ -295,6 +296,7 @@ pub fn channel_level(
             channel,
             Direction::BottomUp,
             position(live),
+            [position(crate::audio::db_to_lin(-6.0)), position(1.0)],
         )
         .on_hover_text(&label);
         if held > 0.0 {
