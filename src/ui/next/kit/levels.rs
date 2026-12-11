@@ -220,54 +220,25 @@ pub fn meter(ui: &mut Ui, id: &str, name: &str, direction: Direction, level: f32
     meter_at(ui, id, name, rect, direction, level, [0.68, 0.86])
 }
 
-/// One channel's gain (normalized; 0.5 is unity) and linear stereo levels
-/// (live, held). Return the gain gesture so its owner can commit once on release.
-pub fn channel_level(
+const STEREO_WIDTH: f32 = tokens::METER_THICKNESS * 2.0 + tokens::STROKE_WIDTH;
+
+/// A stereo pair with independent live and held values, used without a gain fader in Studio.
+pub fn stereo_levels(ui: &mut Ui, base: &str, name: &str, levels: Option<([f32; 2], [f32; 2])>) {
+    let (meters, _) =
+        ui.allocate_exact_size(vec2(STEREO_WIDTH, tokens::METER_LENGTH), Sense::hover());
+    stereo_at(ui, meters, base, name, levels);
+    if levels.is_some_and(|(live, _)| live.into_iter().any(|v| v > 0.0)) {
+        ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
+    }
+}
+
+fn stereo_at(
     ui: &mut Ui,
+    meters: Rect,
     base: &str,
     name: &str,
-    gain: &mut f32,
-    accent: Color32,
     levels: Option<([f32; 2], [f32; 2])>,
-) -> Response {
-    let scale_width = tokens::SPACE_XL;
-    let gap = tokens::FADER_RAIL_WIDTH;
-    let stereo_width = tokens::METER_THICKNESS * 2.0 + tokens::STROKE_WIDTH;
-    let width = scale_width + tokens::FADER_CAP_WIDTH + stereo_width + gap * 2.0;
-    let readout_height = tokens::CAPTION + tokens::SPACE_SM;
-    let height = (ui.available_height() - readout_height).clamp(
-        tokens::FADER_CAP_HEIGHT + tokens::SPACE_XXL,
-        tokens::METER_LENGTH,
-    );
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height + readout_height), Sense::hover());
-    let fader = Rect::from_min_size(
-        rect.left_top() + Vec2::X * (scale_width + gap),
-        vec2(tokens::FADER_CAP_WIDTH, height),
-    );
-    let rail = travel(fader);
-    let font = FontId::new(tokens::CAPTION, font::numeric_medium());
-    for db in [0, -12, -24, -48] {
-        let y = rail.bottom() - rail.height() * position(crate::audio::db_to_lin(db as f32));
-        ui.painter().text(
-            pos2(fader.left() - gap, y),
-            Align2::RIGHT_CENTER,
-            db,
-            font.clone(),
-            tokens::TEXT_MUTED,
-        );
-    }
-    let gesture = fader_at(
-        ui,
-        fader,
-        &format!("{base}.gain"),
-        &format!("{name} gain"),
-        gain,
-        accent,
-    );
-    let meters = Rect::from_min_size(
-        pos2(fader.right() + gap, rail.top()),
-        vec2(stereo_width, rail.height()),
-    );
+) {
     let pair_id = format!("{base}.level");
     let pair = ui.interact(
         meters,
@@ -327,6 +298,56 @@ pub fn channel_level(
         });
     });
     crate::ui::probe::identify(&pair, &pair_id);
+}
+
+/// One channel's gain (normalized; 0.5 is unity) and linear stereo levels
+/// (live, held). Return the gain gesture so its owner can commit once on release.
+pub fn channel_level(
+    ui: &mut Ui,
+    base: &str,
+    name: &str,
+    gain: &mut f32,
+    accent: Color32,
+    levels: Option<([f32; 2], [f32; 2])>,
+) -> Response {
+    let scale_width = tokens::SPACE_XL;
+    let gap = tokens::FADER_RAIL_WIDTH;
+    let width = scale_width + tokens::FADER_CAP_WIDTH + STEREO_WIDTH + gap * 2.0;
+    let readout_height = tokens::CAPTION + tokens::SPACE_SM;
+    let height = (ui.available_height() - readout_height).clamp(
+        tokens::FADER_CAP_HEIGHT + tokens::SPACE_XXL,
+        tokens::METER_LENGTH,
+    );
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height + readout_height), Sense::hover());
+    let fader = Rect::from_min_size(
+        rect.left_top() + Vec2::X * (scale_width + gap),
+        vec2(tokens::FADER_CAP_WIDTH, height),
+    );
+    let rail = travel(fader);
+    let font = FontId::new(tokens::CAPTION, font::numeric_medium());
+    for db in [0, -12, -24, -48] {
+        let y = rail.bottom() - rail.height() * position(crate::audio::db_to_lin(db as f32));
+        ui.painter().text(
+            pos2(fader.left() - gap, y),
+            Align2::RIGHT_CENTER,
+            db,
+            font.clone(),
+            tokens::TEXT_MUTED,
+        );
+    }
+    let gesture = fader_at(
+        ui,
+        fader,
+        &format!("{base}.gain"),
+        &format!("{name} gain"),
+        gain,
+        accent,
+    );
+    let meters = Rect::from_min_size(
+        pos2(fader.right() + gap, rail.top()),
+        vec2(STEREO_WIDTH, rail.height()),
+    );
+    stereo_at(ui, meters, base, name, levels);
     let readout = format!("{} dB", db_text(*gain * MAX_GAIN));
     let bounds = ui.painter().text(
         rect.center_bottom(),

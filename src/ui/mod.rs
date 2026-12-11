@@ -461,7 +461,7 @@ impl eframe::App for Shell {
                             .show(ui, |ui| {
                                 self.mixer_routing.show(
                                     ui,
-                                    &session.project,
+                                    &view,
                                     self.tracks.track,
                                     &self.engine,
                                     &self.handle,
