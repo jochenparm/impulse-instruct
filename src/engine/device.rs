@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -679,6 +679,8 @@ struct Playing {
     output: Mutex<Option<Output>>,
     /// What plays, for readers who must not wait for a switch.
     info: RwLock<Option<AudioInfo>>,
+    /// Successful preference writes, including switches saved for the next start.
+    settings_revision: AtomicU64,
 }
 
 /// How a switch went.
@@ -697,6 +699,7 @@ impl Audio {
         Audio(Arc::new(Playing {
             output: Mutex::new(Some(output)),
             info,
+            settings_revision: AtomicU64::default(),
         }))
     }
 
@@ -707,6 +710,21 @@ impl Audio {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn settings_revision(&self) -> u64 {
+        self.0.settings_revision.load(Ordering::Acquire)
+    }
+
+    fn keep_device(
+        &self,
+        dir: &Path,
+        wanted: Option<&str>,
+        frames: Option<u32>,
+    ) -> Result<(), String> {
+        save_device(dir, wanted, frames)?;
+        self.0.settings_revision.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Move the engine to the device `wanted` names (the system's default
@@ -729,14 +747,14 @@ impl Audio {
         }
         let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(old) = output.as_mut() else {
-            save_device(data_dir, wanted, frames)?;
+            self.keep_device(data_dir, wanted, frames)?;
             let why = "no audio device plays now".into();
             return Ok(Switched::NextStart { why });
         };
         let prepared = match prepare_at(wanted, frames, old.info.sample_rate) {
             Ok(prepared) => prepared,
             Err(Unready::Rate(why)) => {
-                save_device(data_dir, wanted, frames)?;
+                self.keep_device(data_dir, wanted, frames)?;
                 return Ok(Switched::NextStart { why });
             }
             Err(Unready::Failed(why)) => return Err(why),
@@ -749,7 +767,7 @@ impl Audio {
             // A sound card opened directly cannot be opened twice: in
             // another size it plays from the next start.
             Err(why) if same => {
-                save_device(data_dir, wanted, frames)?;
+                self.keep_device(data_dir, wanted, frames)?;
                 let why = format!("{why}; it is open now, so the change applies at the next start");
                 return Ok(Switched::NextStart { why });
             }
@@ -772,7 +790,7 @@ impl Audio {
         let info = old.info.clone();
         *self.0.info.write().unwrap_or_else(PoisonError::into_inner) = Some(info.clone());
         log_playing(&info);
-        if let Err(why) = save_device(data_dir, wanted, frames) {
+        if let Err(why) = self.keep_device(data_dir, wanted, frames) {
             log::warn!("audio: {why}");
         }
         Ok(Switched::Now { audio: info })
