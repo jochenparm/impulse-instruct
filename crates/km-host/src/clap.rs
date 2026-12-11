@@ -10,8 +10,12 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_ulong};
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{
@@ -73,6 +77,10 @@ struct Shared {
     callback: AtomicBool,
     restart: AtomicBool,
     flush: AtomicBool,
+    /// The main thread requests a final params.flush after destroying an editor.
+    editor_flush: AtomicU32,
+    editor_flushed: AtomicU32,
+    main: thread::Thread,
     /// A `GuiSize::pack_to_u64` the plugin wants its editor to get; 0 = none.
     resize: AtomicU64,
     editor_closed: AtomicBool,
@@ -334,6 +342,7 @@ struct ClapBackend {
     /// The latency the app knows of.
     reported_latency: u32,
     editor_open: bool,
+    closed_edits: bool,
 }
 
 /// The ids of every plugin in the CLAP file at `path`.
@@ -384,6 +393,9 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             flush: AtomicBool::new(false),
+            editor_flush: AtomicU32::new(0),
+            editor_flushed: AtomicU32::new(0),
+            main: thread::current(),
             resize: AtomicU64::new(0),
             editor_closed: AtomicBool::new(false),
         },
@@ -424,6 +436,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         edits: None,
         reported_latency: 0,
         editor_open: false,
+        closed_edits: false,
         instance,
     }))
 }
@@ -499,6 +512,7 @@ impl Backend for ClapBackend {
             outputs,
             events: EventBuffer::with_capacity(MAX_EVENTS),
             edits,
+            params: self.params,
         };
         let activated = Activated {
             latency: self.reported_latency,
@@ -620,7 +634,33 @@ impl Backend for ClapBackend {
             let plugin = self.instance.plugin_handle();
             let _ = gui.hide(&plugin);
             gui.destroy(&plugin);
+            self.closed_edits = self.params.is_some();
         }
+    }
+
+    fn finish_editor_edits(&mut self) -> Result<bool, String> {
+        if !self.closed_edits {
+            return Ok(false);
+        }
+        if self.instance.is_active() {
+            self.instance.access_shared_handler(|shared| {
+                let serial = shared.editor_flush.fetch_add(1, Release).wrapping_add(1);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while shared.editor_flushed.load(Acquire) != serial {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err("audio worker did not flush the closed CLAP editor".to_owned());
+                    };
+                    thread::park_timeout(left);
+                }
+                Ok(())
+            })?;
+        } else {
+            // idle() flushes inactive plugins directly on this thread.
+            self.instance
+                .access_shared_handler(|h| h.flush.store(true, Relaxed));
+        }
+        self.closed_edits = false;
+        Ok(true)
     }
 
     fn editor_resized(&mut self, width: u32, height: u32) {
@@ -731,6 +771,7 @@ struct ClapProcessor {
     output_ports: AudioPorts,
     events: EventBuffer,
     edits: rtrb::Producer<(u32, Edit)>,
+    params: Option<PluginParams>,
 }
 
 impl ClapProcessor {
@@ -864,6 +905,31 @@ impl ClapProcessor {
 }
 
 impl Processor for ClapProcessor {
+    fn service_control(&mut self) {
+        let pending = self.plugin.access_shared_handler(|h| {
+            let requested = h.editor_flush.load(Acquire);
+            (requested != h.editor_flushed.load(Relaxed)).then_some(requested)
+        });
+        if let Some(serial) = pending {
+            self.set_audio_thread(thread_token());
+            if let Some(params) = self.params {
+                let ring = &mut self.edits;
+                let mut edits = Edits(|id, edit| {
+                    let _ = ring.push((id, edit));
+                });
+                params.flush_active(
+                    &mut self.plugin.plugin_handle(),
+                    &InputEvents::empty(),
+                    &mut OutputEvents::from_buffer(&mut edits),
+                );
+            }
+            self.plugin.access_shared_handler(|h| {
+                h.editor_flushed.store(serial, Release);
+                h.main.unpark();
+            });
+        }
+    }
+
     fn process(&mut self, block: &mut Block<'_>) {
         if self.render(block).is_none() {
             for out in &mut block.output {

@@ -74,6 +74,12 @@ pub trait Backend {
     /// size the editor wants.
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String>;
     fn close_editor(&mut self);
+    /// Finish any pending parameter output from a closed editor before the
+    /// helper acknowledges the close or captures its state. Returns whether
+    /// the main loop should forward the resulting notices.
+    fn finish_editor_edits(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The user resized the window.
     fn editor_resized(&mut self, width: u32, height: u32);
 
@@ -91,6 +97,9 @@ pub trait Processor: Send {
     /// Render one block: read `block.input` and `block.events`, write
     /// `block.output`.  Must not block or allocate.
     fn process(&mut self, block: &mut Block<'_>);
+
+    /// Service out-of-band plugin work even when this stage receives no blocks.
+    fn service_control(&mut self) {}
 
     /// Called once on the audio thread when it stops serving, for formats
     /// whose "stop processing" call belongs to that thread.

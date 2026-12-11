@@ -79,6 +79,7 @@ impl AudioThread {
                 }
                 let _ = promoted_tx.send(matches!(priority, Some(Ok(_))));
                 while !stop.load(Ordering::Relaxed) {
+                    processor.service_control();
                     let deadline = Instant::now() + QUIT_POLL;
                     let Some(cycle) = wait_go(&chain, stage, last, Duration::ZERO, Some(deadline))
                     else {

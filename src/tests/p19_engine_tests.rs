@@ -1297,8 +1297,7 @@ fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
     rig.supervisor.params(TRACK).unwrap();
     let source = rig.boundary(supervisor::CaptureAt::CursorMove);
     assert_eq!(source.states[0].2, sine_state(0.25, 0.0));
-    // Closing a dragged editor reports End on the next audio block. Leave
-    // it at the sealed source, as a running audio device would.
+    // Also let the device keep processing between capture and the cursor move.
     rig.run(4);
     rig.supervisor.params(TRACK).unwrap();
     let wait = Duration::from_secs(5);
@@ -1332,6 +1331,79 @@ fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
     sine_editor_button(&title, 128, true);
     sine_editor_button(&title, 128, false);
     wait_for_gain_edit(&mut rig, 0.5);
+}
+
+#[test]
+fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let pid = rig.strip().pid.unwrap();
+    let name = format!("Stalled cursor {pid}");
+    let title = format!("{name}: KM Test Sine");
+    rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
+    rig.submit(vec![Command::SetTempo { bpm: 149.0 }]);
+    rig.supervisor.editor(TRACK, true).unwrap();
+
+    // While no audio blocks run, the plugin's main thread still changes its
+    // gain. The complete Begin/Value/End triplet waits for a CLAP flush.
+    sine_editor_button(&title, 64, true);
+    sine_editor_button(&title, 64, false);
+    let observe_without_dsp = |rig: &Rig, gain| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rig
+            .supervisor
+            .params(TRACK)
+            .unwrap()
+            .iter()
+            .any(|p| p.id == 1 && p.value == gain)
+        {
+            assert!(Instant::now() < deadline, "editor did not change its gain");
+        }
+    };
+    observe_without_dsp(&rig, 0.25);
+
+    let source = rig.boundary(supervisor::CaptureAt::CursorMove);
+    assert_eq!(source.states[0].2, sine_state(0.25, 0.0));
+    let wait = Duration::from_secs(5);
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+    source.cursor_applied();
+    drop(source);
+    // Finish reopening the editor before the first destination audio block.
+    rig.supervisor.params(TRACK).unwrap();
+    assert!(rig.handle.view().redo.is_some());
+    rig.run(8);
+    // Synchronize the helper's main loop and the supervisor's notice reader.
+    for _ in 0..3 {
+        rig.supervisor.params(TRACK).unwrap();
+    }
+    assert!(
+        rig.handle.redo().recv_timeout(wait).unwrap().is_some(),
+        "a gesture withheld by DSP erased Redo when audio resumed"
+    );
+
+    // A refused cursor move keeps the very same kind of flushed gesture on
+    // the source, without needing a destination block to deliver it.
+    sine_editor_button(&title, 96, true);
+    sine_editor_button(&title, 96, false);
+    observe_without_dsp(&rig, 0.375);
+    drop(rig.boundary(supervisor::CaptureAt::CursorMove));
+    let deadline = Instant::now() + wait;
+    loop {
+        let view = rig.handle.view();
+        let track = view.session.project.track(TRACK).unwrap();
+        if track.instrument.as_ref().unwrap().params.get(&1) == Some(&0.375) {
+            break;
+        }
+        rig.supervisor.params(TRACK).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "canceled move lost the withheld gesture"
+        );
+    }
 }
 
 #[test]
