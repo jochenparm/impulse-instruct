@@ -100,21 +100,25 @@ impl egui::Plugin for Probe {
     }
 }
 
-/// Keep every frame's tree in `latest`.
+/// Keep every frame's tree in `latest`.  Menus and dialogs then appear at
+/// once, so a screenshot never catches one fading in.
 pub fn install(ctx: &egui::Context, latest: Latest) {
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
     ctx.enable_accesskit();
     ctx.add_plugin(Probe(latest));
 }
 
 /// A named node for a painted item without a widget of its own (a note, a
-/// clip); `label` is formatted only while the tree is kept.
+/// clip), at the part of `rect` that shows; `label` is formatted only while
+/// the tree is kept.
 pub fn mark(
     ui: &egui::Ui,
     id_salt: impl egui::AsIdSalt,
     label: impl std::fmt::Display,
     rect: egui::Rect,
 ) {
-    if !ui.is_rect_visible(rect) {
+    let rect = rect.intersect(ui.clip_rect());
+    if !rect.is_positive() {
         return;
     }
     ui.ctx()
