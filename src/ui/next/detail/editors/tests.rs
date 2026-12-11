@@ -71,6 +71,30 @@ fn frame_with_preview(
     events: Vec<Event>,
     upcoming: Option<&Clip>,
 ) -> probe::Snapshot {
+    clip_frame(context, handle, view, events, upcoming, |ui, data| {
+        let mut zoom = 1.0;
+        match editors.mode {
+            Mode::Roll => editors
+                .roll
+                .show(ui, data, &mut editors.viewport, &mut zoom, SIXTEENTH),
+            Mode::Steps => editors
+                .steps
+                .show(ui, data, &mut editors.viewport, &mut zoom),
+            Mode::Automation => editors
+                .automation
+                .show(ui, data, &mut editors.viewport, &mut zoom),
+        }
+    })
+}
+
+fn clip_frame(
+    context: &Context,
+    handle: &Handle,
+    view: &View,
+    events: Vec<Event>,
+    upcoming: Option<&Clip>,
+    mut draw: impl FnMut(&mut Ui, &ClipView<'_>),
+) -> probe::Snapshot {
     let (track, clip) = view.session.project.clip(ClipId(1)).unwrap();
     let data = ClipView {
         clip,
@@ -89,22 +113,7 @@ fn frame_with_preview(
         events,
         ..Default::default()
     };
-    let mut output = context.run_ui(raw, |ui| {
-        let mut zoom = 1.0;
-        match editors.mode {
-            Mode::Roll => editors
-                .roll
-                .show(ui, &data, &mut editors.viewport, &mut zoom, SIXTEENTH),
-            Mode::Steps => editors
-                .steps
-                .show(ui, &data, &mut editors.viewport, &mut zoom),
-            Mode::Automation => {
-                editors
-                    .automation
-                    .show(ui, &data, &mut editors.viewport, &mut zoom)
-            }
-        }
-    });
+    let mut output = context.run_ui(raw, |ui| draw(ui, &data));
     output.textures_delta.clear();
     let update = output.platform_output.accesskit_update.unwrap();
     probe::snapshot(0, 1.0, &update)
@@ -417,5 +426,91 @@ fn a_step_names_its_velocity_and_chance() {
     assert_eq!(
         node(&tree, "clip.1.step.2.55").label.as_deref(),
         Some("G3 step 3")
+    );
+}
+
+fn header_frame(
+    context: &Context,
+    header: &mut header::Header,
+    h: &Handle,
+    events: Vec<Event>,
+) -> probe::Snapshot {
+    clip_frame(context, h, &h.view(), events, None, |ui, data| {
+        header.name(ui, data);
+        header.length(ui, data);
+    })
+}
+
+fn center(tree: &probe::Snapshot, id: &str) -> Pos2 {
+    let [l, t, r, b] = node(tree, id).bounds.unwrap();
+    pos2(((l + r) / 2.0) as f32, ((t + b) / 2.0) as f32)
+}
+
+#[test]
+fn unedited_clip_header_name_preserves_an_external_rename() {
+    let (h, _ports) = setup();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut header = header::Header::default();
+    let tree = header_frame(&ctx, &mut header, &h, vec![]);
+    let name = center(&tree, "clip.1.name");
+    let length = center(&tree, "clip.1.length");
+    header_frame(&ctx, &mut header, &h, click(name));
+    transact(
+        &h,
+        vec![Command::RenameClip {
+            clip: ClipId(1),
+            name: "Bridge".into(),
+        }],
+    );
+    header_frame(&ctx, &mut header, &h, vec![]);
+    header_frame(&ctx, &mut header, &h, click(length));
+    header_frame(&ctx, &mut header, &h, vec![]);
+    transact(&h, vec![Command::Stop]); // Wait for any command queued by the header.
+    assert_eq!(
+        h.view().session.project.clip(ClipId(1)).unwrap().1.name,
+        "Bridge"
+    );
+}
+
+#[test]
+fn opening_the_clip_header_preserves_a_sub_sixteenth_length() {
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::SetClipLength {
+            clip: ClipId(1),
+            len: 120,
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    header_frame(&ctx, &mut header::Header::default(), &h, vec![]);
+    transact(&h, vec![Command::Stop]);
+    assert_eq!(h.view().session.project.clip(ClipId(1)).unwrap().1.len, 120);
+}
+
+#[test]
+fn leaving_an_unedited_clip_header_length_preserves_off_grid_ticks() {
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::SetClipLength {
+            clip: ClipId(1),
+            len: 1000,
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut header = header::Header::default();
+    let tree = header_frame(&ctx, &mut header, &h, vec![]);
+    header_frame(&ctx, &mut header, &h, click(center(&tree, "clip.1.length")));
+    header_frame(&ctx, &mut header, &h, vec![]);
+    header_frame(&ctx, &mut header, &h, click(center(&tree, "clip.1.name")));
+    header_frame(&ctx, &mut header, &h, vec![]);
+    transact(&h, vec![Command::Stop]);
+    assert_eq!(
+        h.view().session.project.clip(ClipId(1)).unwrap().1.len,
+        1000
     );
 }
