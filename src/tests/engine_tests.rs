@@ -24,6 +24,8 @@ use crate::model::{InsertId, StripRef, TrackId};
 pub(super) const SINE: &str = "clap:kapellmeister.test.sine";
 /// The test plugin's effect: a 100-frame delay with a gain.
 pub(super) const DELAY: &str = "clap:kapellmeister.test.delay";
+/// The delay without the state extension.
+pub(super) const PLAIN: &str = "clap:kapellmeister.test.plain";
 const RATE: u32 = 48_000;
 /// The safety limiter's delay at 48 kHz (0.5 ms).
 const LIMITER_DELAY: usize = 24;
@@ -86,6 +88,19 @@ pub(super) fn sine_entry(path: PathBuf) -> Entry {
     }
 }
 
+pub(super) fn plain_entry(path: PathBuf) -> Entry {
+    Entry {
+        key: PLAIN.into(),
+        format: Format::Clap,
+        path,
+        desc: PluginDesc {
+            id: "kapellmeister.test.plain".into(),
+            name: "KM Test Plain".into(),
+            ..PluginDesc::default()
+        },
+    }
+}
+
 pub(super) fn delay_entry(path: PathBuf) -> Entry {
     Entry {
         key: DELAY.into(),
@@ -126,7 +141,11 @@ impl Rig {
     /// when the helper is missing.
     fn start(frames: usize, deadline: f64, notes: Vec<NoteSpec>) -> Option<Rig> {
         let (helper, plugin) = fixtures()?;
-        let entries = vec![sine_entry(plugin.clone()), delay_entry(plugin)];
+        let entries = vec![
+            sine_entry(plugin.clone()),
+            delay_entry(plugin.clone()),
+            plain_entry(plugin),
+        ];
         Some(Rig::with(helper, entries, frames, deadline, notes))
     }
 

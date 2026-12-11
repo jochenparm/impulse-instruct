@@ -15,16 +15,21 @@ use crate::model::{ModTarget, Modulator};
 impl Rig {
     /// Add the test delay to `strip` and wait until it runs.
     fn insert_delay(&mut self, strip: StripRef) -> InsertId {
+        self.insert_running(strip, DELAY)
+    }
+
+    /// Add the effect `plugin` to `strip` and wait until it runs.
+    fn insert_running(&mut self, strip: StripRef, plugin: &str) -> InsertId {
         let done = self.submit(vec![Command::AddInsert {
             strip,
-            plugin: DELAY.into(),
+            plugin: plugin.into(),
             at: None,
         }]);
         let Some(Created::Insert(insert)) = done.created.first().copied() else {
             panic!("no insert created: {:?}", done.created);
         };
         let slot = SlotKey::Insert { insert };
-        self.wait_for("the delay to run", |s| {
+        self.wait_for("the effect to run", |s| {
             s.iter()
                 .any(|i| i.slot == slot && i.state == SlotState::Running)
         });
@@ -76,6 +81,25 @@ fn a_saved_project_holds_every_plugin_state_of_its_revision() {
 
     let moved = rig.supervisor.project_states(rev + 1).unwrap_err();
     assert!(moved.contains(&format!("revision {rev}")), "{moved}");
+}
+
+#[test]
+fn a_plugin_that_keeps_no_state_does_not_stop_a_save() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let plain = rig.insert_running(StripRef::Track { track: TRACK }, PLAIN);
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.25, 1.0))
+        .unwrap();
+    let rev = rig.rev();
+    // It starts from its defaults when the project is opened again.
+    let states = rig.supervisor.project_states(rev).unwrap();
+    let slots: Vec<SlotKey> = states.iter().map(|(k, ..)| *k).collect();
+    assert_eq!(slots, [SlotKey::Instrument { track: TRACK }]);
+    assert!(!slots.contains(&SlotKey::Insert { insert: plain }));
+    let rev = rig.open(rig.handle.view().session.clone(), states.clone());
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), states);
 }
 
 #[test]

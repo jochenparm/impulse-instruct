@@ -3,7 +3,7 @@
 
 use vst3::ComPtr;
 use vst3::Steinberg::Vst::{IComponent, IComponentTrait, IEditController, IEditControllerTrait};
-use vst3::Steinberg::kResultOk;
+use vst3::Steinberg::{kNotImplemented, kResultOk};
 
 use super::host::Stream;
 use super::{check, raw};
@@ -43,10 +43,11 @@ pub fn save(
     // SAFETY: both objects are live and used on the main thread; the
     // streams are live host objects for the length of the calls.
     let controller_bytes = unsafe {
-        check(
-            component.getState(raw(&component_state)),
-            "IComponent::getState",
-        )?;
+        // A component that keeps nothing says so; any other answer is a failure.
+        let answer = component.getState(raw(&component_state));
+        if answer != kNotImplemented {
+            check(answer, "IComponent::getState")?;
+        }
         // A controller with no state of its own answers with an error.
         if controller.getState(raw(&controller_state)) == kResultOk {
             controller_state.take()
@@ -54,7 +55,12 @@ pub fn save(
             Vec::new()
         }
     };
-    frame(&component_state.take(), &controller_bytes)
+    let component_bytes = component_state.take();
+    // A plugin that keeps nothing has an empty state.
+    if component_bytes.is_empty() && controller_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    frame(&component_bytes, &controller_bytes)
 }
 
 pub fn restore(

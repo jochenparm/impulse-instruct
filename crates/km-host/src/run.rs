@@ -306,7 +306,11 @@ impl Helper {
             }
             Request::GetState => Ok((Reply::State, self.loaded()?.state()?)),
             Request::SetState => {
-                self.loaded()?.set_state(blob)?;
+                // An empty state is a plugin's that keeps none: nothing to load.
+                let plugin = self.loaded()?;
+                if !blob.is_empty() {
+                    plugin.set_state(blob)?;
+                }
                 plain(Reply::Ok)
             }
             Request::OpenEditor { title } => {

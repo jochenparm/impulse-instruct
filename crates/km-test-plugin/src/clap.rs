@@ -29,7 +29,7 @@ use clack_plugin::utils::Cookie;
 
 use clack_plugin::entry::prelude::*;
 
-use crate::delay::Delay;
+use crate::delay::{Delay, Plain};
 use crate::synth::{GAIN, OCTAVE, PARAMS, Params, Synth};
 
 /// "Quiet" sets gain to 0.25 at the written octave.
@@ -375,7 +375,8 @@ impl ProviderImpl<'_> for Provider {
     }
 }
 
-/// The library's CLAP plugins: the instrument and the delay effect.
+/// The library's CLAP plugins: the instrument, the delay effect and the
+/// same effect without a state.
 pub struct TestPlugins {
     factory: PluginFactoryWrapper<Factory>,
     presets: PresetDiscoveryFactoryWrapper<Presets>,
@@ -384,6 +385,7 @@ pub struct TestPlugins {
 struct Factory {
     sine: PluginDescriptor,
     delay: PluginDescriptor,
+    plain: PluginDescriptor,
 }
 
 impl Entry for TestPlugins {
@@ -392,6 +394,7 @@ impl Entry for TestPlugins {
             factory: PluginFactoryWrapper::new(Factory {
                 sine: Sine::get_descriptor(),
                 delay: Delay::descriptor(),
+                plain: Plain::descriptor(),
             }),
             presets: PresetDiscoveryFactoryWrapper::new(Presets {
                 provider: ProviderDescriptor::new("kapellmeister.test.presets", "KM Test")
@@ -408,13 +411,14 @@ impl Entry for TestPlugins {
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
-        2
+        3
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
         match index {
             0 => Some(&self.sine),
             1 => Some(&self.delay),
+            2 => Some(&self.plain),
             _ => None,
         }
     }
@@ -435,6 +439,13 @@ impl PluginFactoryImpl for Factory {
             Some(PluginInstance::new::<Delay>(
                 host_info,
                 &self.delay,
+                Delay::new_shared,
+                Delay::new_main_thread,
+            ))
+        } else if Some(plugin_id) == self.plain.id() {
+            Some(PluginInstance::new::<Plain>(
+                host_info,
+                &self.plain,
                 Delay::new_shared,
                 Delay::new_main_thread,
             ))

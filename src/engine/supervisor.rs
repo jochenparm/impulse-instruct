@@ -658,6 +658,7 @@ pub fn spawn_seeded(
         leaving: Vec::new(),
         shelf: seeds.into(),
         sent: None,
+        planned: BTreeSet::new(),
         status: status.clone(),
         listening: listening.clone(),
         fed: fed.clone(),
@@ -821,9 +822,11 @@ impl Slot {
         format!("{} runs here now, not {expected}", self.plugin)
     }
 
+    /// The plugin's state now; empty for one that keeps none, which is then
+    /// not kept as its last state either.
     fn capture(&mut self) -> Result<Vec<u8>, String> {
         let (_, state) = self.request(Request::GetState, &[])?;
-        self.saved = Some(state.clone());
+        self.saved = (!state.is_empty()).then(|| state.clone());
         self.dirty_since = None;
         Ok(state)
     }
@@ -902,6 +905,8 @@ struct State {
     shelf: VecDeque<(SlotKey, String, Vec<u8>)>,
     /// What the last plan the engine took was made of.
     sent: Option<u64>,
+    /// The points the last plan sent mixes, and so meters.
+    planned: BTreeSet<ListenPoint>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
     fed: Arc<Mutex<Feeds>>,
@@ -1500,6 +1505,13 @@ impl State {
             for point in points.chain(buses).chain([ListenPoint::Master]) {
                 meters.entry(point).or_default();
             }
+            // A strip that left the mix (its instrument crashed or went) is
+            // not metered by the callback any more: it shows silence.
+            for (point, meter) in meters.iter() {
+                if !self.planned.contains(point) {
+                    meter.silence();
+                }
+            }
             meters.clone()
         };
         let taps = Taps {
@@ -1530,8 +1542,14 @@ impl State {
         }));
         let mut plan = mix_plan(project, &running, &taps, fed);
         plan.epoch = epoch;
+        let planned: BTreeSet<ListenPoint> = (plan.strips.iter())
+            .map(|s| ListenPoint::Track(s.track))
+            .chain(plan.buses.iter().map(|b| ListenPoint::Bus(b.bus)))
+            .chain([ListenPoint::Master])
+            .collect();
         if self.plans.plans.push(Box::new(plan)).is_ok() {
             self.sent = Some(made_of);
+            self.planned = planned;
         }
     }
 
@@ -1720,10 +1738,10 @@ impl State {
 
     /// The state of each plugin `slots` names: a running one's captured
     /// now, another's last one, a removed one's from the shelf.  A plugin
-    /// with no state yet is left out: it starts with its defaults.  A
-    /// running plugin that does not give its state fails the lot when
-    /// `strict` (a save must not keep older bytes as if they were now),
-    /// else its last state stands in.
+    /// with no state yet, or one that keeps none, is left out: it starts
+    /// with its defaults.  A running plugin that does not give its state
+    /// fails the lot when `strict` (a save must not keep older bytes as if
+    /// they were now), else its last state stands in.
     fn states_of(
         &mut self,
         slots: &[(SlotKey, String)],
@@ -1734,7 +1752,7 @@ impl State {
             let state = match self.slots.get_mut(key) {
                 Some(slot) if slot.plugin == *plugin => match slot.state {
                     SlotState::Running => match slot.capture() {
-                        Ok(state) => Some(state),
+                        Ok(state) => (!state.is_empty()).then_some(state),
                         Err(why) if strict => {
                             return Err(format!("{} did not give its state: {why}", slot.name));
                         }
