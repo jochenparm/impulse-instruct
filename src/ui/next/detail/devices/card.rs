@@ -345,7 +345,7 @@ pub(super) fn out(ui: &mut Ui, chain: &Chain<'_>, height: f32, extra: impl FnOnc
     identify(&card.response, "device.chain.out", "Track output");
 }
 
-/// Two cycles of the shape (one envelope, every step), as unit levels.
+/// Two cycles of a periodic shape, or one envelope, as unit levels.
 fn curve(m: &Modulator, points: usize) -> Vec<f64> {
     let unit = Modulator {
         min: 0.0,
@@ -363,13 +363,56 @@ fn curve(m: &Modulator, points: usize) -> Vec<f64> {
             };
             (held * 2.0 + f64::from(e.release_ticks), Some(gate))
         }
-        // One period holds one step.
-        Shape::Step => (period * m.steps.len().max(1) as f64, None),
         _ => (period * 2.0, None),
     };
     (0..points)
         .map(|i| unit.value_with_gate(span * i as f64 / (points - 1) as f64, gate))
         .collect()
+}
+
+fn waveform(m: &Modulator, rect: egui::Rect, pixels_per_point: f32) -> Vec<egui::Pos2> {
+    let point = |x: f32, value: f64| {
+        pos2(
+            rect.left() + x,
+            rect.bottom() - rect.height() * value as f32,
+        )
+    };
+    if m.shape != Shape::Step || m.steps.is_empty() {
+        let levels = curve(m, 48);
+        return levels
+            .iter()
+            .enumerate()
+            .map(|(i, v)| point(rect.width() * i as f32 / (levels.len() - 1) as f32, *v))
+            .collect();
+    }
+
+    // One plateau per step while they fit. In denser sequences preserve the
+    // full range of the steps touching each physical pixel column.
+    let count = m.steps.len();
+    let columns = count
+        .min((rect.width() * pixels_per_point).ceil() as usize)
+        .max(1);
+    let mut line = Vec::new();
+    for col in 0..columns {
+        let first = (count as u128 * col as u128 / columns as u128) as usize;
+        let end = (count as u128 * (col + 1) as u128).div_ceil(columns as u128) as usize;
+        let levels = &m.steps[first..end];
+        let x = |boundary: usize| rect.width() * boundary as f32 / columns as f32;
+        let (left, right) = (x(col), x(col + 1));
+        line.push(point(left, levels[0]));
+        if levels.len() > 1 {
+            let (low, high) = levels.iter().fold((levels[0], levels[0]), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+            if low != high {
+                let center = f32::midpoint(left, right);
+                line.push(point(center, low));
+                line.push(point(center, high));
+            }
+        }
+        line.push(point(right, levels[levels.len() - 1]));
+    }
+    line
 }
 
 /// A note value when the period is one, else beats or ticks.
@@ -423,17 +466,7 @@ pub(super) fn modulator(
                     vec2(ui.available_width(), tokens::SPACE_XXL),
                     Sense::hover(),
                 );
-                let levels = curve(m, 48);
-                let points = levels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        pos2(
-                            rect.left() + rect.width() * i as f32 / (levels.len() - 1) as f32,
-                            rect.bottom() - rect.height() * *v as f32,
-                        )
-                    })
-                    .collect();
+                let points = waveform(m, rect, ui.ctx().pixels_per_point());
                 ui.painter().add(Paint::line(
                     points,
                     Stroke::new(tokens::STROKE_WIDTH, color),
@@ -491,13 +524,56 @@ mod tests {
     }
 
     #[test]
-    fn a_step_curve_shows_its_whole_sequence() {
-        let steps = Modulator {
+    fn steps_hold_their_levels_until_the_next_step() {
+        let line = step_line(vec![0.25, 1.0], 8.0);
+        assert_eq!(
+            line,
+            [
+                pos2(0.0, 0.75),
+                pos2(4.0, 0.75),
+                pos2(4.0, 0.0),
+                pos2(8.0, 0.0)
+            ]
+        );
+    }
+
+    fn step_line(steps: Vec<f64>, width: f32) -> Vec<egui::Pos2> {
+        let m = Modulator {
             shape: Shape::Step,
-            steps: vec![0.0, 0.0, 0.0, 1.0],
-            ..Modulator::default()
+            steps,
+            ..Default::default()
         };
-        assert!(curve(&steps, 48).iter().any(|v| *v > 0.99));
+        waveform(
+            &m,
+            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(width, 1.0)),
+            1.0,
+        )
+    }
+
+    #[test]
+    fn step_preview_preserves_a_single_pulse() {
+        let mut steps = vec![0.0; 49];
+        steps[24] = 1.0;
+        let points = step_line(steps, 98.0);
+        assert!(
+            points
+                .windows(2)
+                .any(|p| p == [pos2(48.0, 0.0), pos2(50.0, 0.0)])
+        );
+    }
+
+    #[test]
+    fn subpixel_steps_keep_both_extremes_in_their_column() {
+        let mut steps = vec![0.5; 1024];
+        steps[513] = 1.0;
+        steps[514] = 0.0;
+        let line = step_line(steps, 8.0);
+        let in_column = |y| line.iter().any(|p| (4.0..5.0).contains(&p.x) && p.y == y);
+        assert!(in_column(0.0) && in_column(1.0));
+        assert!(
+            line.len() <= 4 * 8,
+            "one column needs at most four vertices"
+        );
     }
 
     #[test]
