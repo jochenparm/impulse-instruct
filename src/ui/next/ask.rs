@@ -236,6 +236,12 @@ impl Line {
             }
         }
         self.answered();
+        // How the last clip handed over went: a refusal shows as a mistake
+        // does, a clip heard as a request is the newer outcome.
+        if let Some(Ok(heard)) = self.talk.heard.as_ref().map(Receiver::try_recv) {
+            self.talk.heard = None;
+            self.error = heard.err().unwrap_or_default();
+        }
         let focused = ui.memory(|m| m.has_focus(id));
         let submit = ui.is_enabled() && focused && ui.input(|i| i.key_pressed(Key::Enter));
         let always_ask = ui.input(|i| i.modifiers.shift);
@@ -402,9 +408,11 @@ impl Line {
         // Only the newest submission's outcome is shown, so each one first drops
         // what the last left, also one that ends here. A view switch changes only
         // what the window shows, as its tab does, so it leaves the line as it is.
-        // A microphone error belongs to its talk attempt and goes the same way.
+        // A microphone error or a refused clip belongs to its talk attempt
+        // and goes the same way.
         if !matches!(ask, Ok(Ask::Action(Action::Show(_)))) {
             self.talk.error.clear();
+            self.talk.heard = None;
             self.error.clear();
             self.sent = None;
             self.asked = None;
@@ -631,6 +639,11 @@ mod tests {
 
         /// What the line shows in a frame: its error or its status.
         fn shown(&mut self) -> Option<String> {
+            self.shown_as().map(|(_, label)| label)
+        }
+
+        /// The same, with the id it shows as.
+        fn shown_as(&mut self) -> Option<(String, String)> {
             let Self {
                 line, space, ctx, ..
             } = self;
@@ -646,9 +659,9 @@ mod tests {
                     Some("ask.error" | "ask.status" | "ask.talk.error")
                 )
             });
-            let text = shown.next().and_then(|n| n.label);
+            let node = shown.next();
             assert!(shown.next().is_none(), "an error and a status at once");
-            text
+            node.and_then(|n| Some((n.id?, n.label?)))
         }
     }
 
@@ -704,6 +717,35 @@ mod tests {
         let why = Refusal::NoTrack(crate::model::TrackId(999));
         refusal.send(Err(why.clone())).unwrap();
         assert_eq!(held.shown(), Some(why.to_string()));
+    }
+
+    #[test]
+    fn a_refused_clip_says_why_until_another_outcome() {
+        let mut held = Held::new();
+        let why = "Could not hear you: the clip is silent.";
+        let (refuse, heard) = crossbeam_channel::bounded(1);
+        held.line.talk.heard = Some(heard);
+        refuse.send(Err(why.into())).unwrap();
+        assert_eq!(held.shown_as(), Some(("ask.error".into(), why.into())));
+        let answer = held.request("make it darker");
+        assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+        answer.send(said("Darker it is.")).unwrap();
+        assert_eq!(held.shown().as_deref(), Some("Darker it is."));
+
+        // A clip refused only after a typed submission does not cover it.
+        let (late, heard) = crossbeam_channel::bounded(1);
+        held.line.talk.heard = Some(heard);
+        let refusal = held.command("/remove_track track=999");
+        let _ = late.send(Err(why.into()));
+        let no_track = Refusal::NoTrack(crate::model::TrackId(999));
+        refusal.send(Err(no_track.clone())).unwrap();
+        assert_eq!(held.shown(), Some(no_track.to_string()));
+
+        // A clip heard as a request is the newer outcome: the mistake goes.
+        let (hear, heard) = crossbeam_channel::bounded(1);
+        held.line.talk.heard = Some(heard);
+        hear.send(Ok(())).unwrap();
+        assert_eq!(held.shown(), None);
     }
 
     #[test]

@@ -379,10 +379,12 @@ fn what_the_user_says_becomes_a_prompt_marked_as_spoken() {
     let lines = || agents.status(|s| s.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>());
     // A slip of the finger is not a request.
     agents.hear(clip(0.1));
-    agents.hear(clip(1.5));
+    let heard = agents.hear(clip(1.5));
     until(&agents, "the answer", &|| {
         lines().len() >= 2 && agents.status(|s| !s.busy)
     });
+    // The talk attempt hears that its clip became a request.
+    assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
     // The panel shows the words; the Producer is also told they were spoken.
     assert_eq!(lines()[0], "add a kick drum");
     assert!(
@@ -406,11 +408,17 @@ fn a_clip_that_cannot_be_heard_says_why() {
         scripted(speaks),
         failing,
     );
-    agents.hear(clip(1.0));
+    let why = agents.hear(clip(1.0));
     let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
     until(&agents, "the reason", &|| {
         said("Could not hear you: the service is away.")
     });
+    // The talk attempt hears the same reason, for the ask line.
+    let why = why.recv_timeout(Duration::from_secs(5));
+    assert_eq!(
+        why,
+        Ok(Err("Could not hear you: the service is away.".into()))
+    );
 
     // Silence is transcribed to nothing, which is not a prompt.
     let silent = outside(Arc::new(Heard::default()), Ok(""));
@@ -420,9 +428,11 @@ fn a_clip_that_cannot_be_heard_says_why() {
         scripted(speaks),
         silent,
     );
-    agents.hear(clip(1.0));
+    let why = agents.hear(clip(1.0));
     let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
     until(&agents, "the note", &|| said("Heard no words."));
+    let why = why.recv_timeout(Duration::from_secs(5));
+    assert_eq!(why, Ok(Err("Heard no words.".into())));
 
     // Without a provider, speech in both directions says so.
     let offline = Outside::new(None, "/nonexistent".into()).without_provider();
