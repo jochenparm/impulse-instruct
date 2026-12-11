@@ -44,22 +44,7 @@ impl Details<'_> {
                 let name = ui.label(RichText::new(&item.name).strong());
                 probe::identify(&name, "browser.inspector.name");
                 if !item.format.is_empty() {
-                    let badge = egui::Frame::new()
-                        .stroke(Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG))
-                        .corner_radius(tokens::RADIUS_SMALL)
-                        .inner_margin(egui::Margin::symmetric(
-                            tokens::SPACE_XS as i8,
-                            tokens::HAIRLINE as i8,
-                        ))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&item.format)
-                                    .monospace()
-                                    .small()
-                                    .color(tokens::TEXT_MUTED),
-                            )
-                        });
-                    probe::identify(&badge.inner, "browser.inspector.format");
+                    kit::format_badge(ui, "browser.inspector.format", &item.format);
                 }
             });
             if !item.description.is_empty() {
