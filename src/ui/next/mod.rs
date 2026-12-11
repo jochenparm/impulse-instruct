@@ -144,6 +144,11 @@ impl Shell {
     }
 }
 
+fn cancel_project_drag(ctx: &egui::Context) {
+    ctx.stop_dragging();
+    egui::DragAndDrop::clear_payload(ctx);
+}
+
 impl eframe::App for Shell {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let view = self.workspace.handle.view();
@@ -159,7 +164,7 @@ impl eframe::App for Shell {
             self.workspace.studio.reset_project();
             self.ask = Default::default();
             self.transport = Default::default();
-            root.ctx().stop_dragging();
+            cancel_project_drag(root.ctx());
             egui::Popup::close_all(root.ctx());
             root.memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -242,5 +247,68 @@ impl eframe::App for Shell {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.write_window(true);
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use egui::{Context, Event, PointerButton, Pos2, RawInput, Sense, pos2, vec2};
+    use state::DragPayload;
+
+    #[test]
+    fn held_browser_plugin_cannot_drop_after_a_project_switch() {
+        let ctx = Context::default();
+        let (handle, _ports, _) =
+            conductor::spawn(crate::command::Session::default(), Box::new(|_| true));
+        let mut epoch = handle.view().epoch();
+        let mut delivered = None;
+        let mut draw = |events: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let visible = handle.view().epoch();
+                if visible != epoch {
+                    cancel_project_drag(ui.ctx());
+                    epoch = visible;
+                }
+                ui.horizontal(|ui| {
+                    let (_, source) = ui.allocate_exact_size(vec2(90.0, 80.0), Sense::drag());
+                    source.dnd_set_drag_payload(DragPayload::Plugin("clap:source".into()));
+                    let (_, target) = ui.allocate_exact_size(vec2(90.0, 80.0), Sense::hover());
+                    if let Some(payload) = target.dnd_release_payload::<DragPayload>() {
+                        delivered = Some(payload);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        };
+        let source = pos2(45.0, 40.0);
+        let target = pos2(140.0, 40.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(source), button(source, true)]);
+        draw(vec![Event::PointerMoved(target)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<DragPayload>(&ctx));
+        handle
+            .open(
+                crate::command::Session::default(),
+                vec![],
+                crate::command::Author::Api,
+                "Replace project",
+            )
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        draw(vec![]);
+        draw(vec![button(target, false)]);
+        assert!(delivered.is_none());
     }
 }

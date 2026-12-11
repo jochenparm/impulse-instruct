@@ -1,5 +1,5 @@
 use super::{Chain, Device, Place, identify, kit};
-use crate::model::{ModTarget, Modulator, Track, TrackId};
+use crate::model::{ModTarget, Modulator, Project, Track, TrackId};
 use egui::Ui;
 
 pub(super) fn key(target: ModTarget) -> String {
@@ -23,13 +23,21 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    pub(super) fn cc(track: &Track) -> Self {
+    fn cc_value(project: &Project, track: TrackId, target: ModTarget) -> Modulator {
+        project
+            .modulators
+            .iter()
+            .find(|m| m.track == track && m.target == target)
+            .map(|m| m.modulator.clone())
+            .unwrap_or_else(|| Modulator {
+                min: 0.0,
+                max: 127.0,
+                ..Default::default()
+            })
+    }
+    pub(super) fn cc(track: &Track, project: &Project) -> Self {
         let target = ModTarget::Cc { controller: 1 };
-        let m = Modulator {
-            min: 0.0,
-            max: 127.0,
-            ..Default::default()
-        };
+        let m = Self::cc_value(project, track.id, target);
         Self {
             cc_picker: true,
             ..Self::saved(track, target, "MIDI CC".into(), m)
@@ -67,11 +75,29 @@ impl Edit {
     }
 }
 
+fn commit(chain: &Chain<'_>, edit: &Edit, value: Option<Modulator>) {
+    let tx = crate::ui::next::devices::modulation(edit.track, edit.target, &edit.name, value)
+        .transaction();
+    if let ModTarget::Param { insert, .. } = edit.target {
+        drop(chain.handle.submit_device_edit(
+            chain.view.epoch(),
+            edit.track,
+            insert,
+            edit.plugin.clone(),
+            tx,
+        ));
+    } else {
+        drop(chain.handle.submit(tx));
+    }
+}
+
 pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
     let Some(edit) = draft else {
         return;
     };
-    if edit.track != chain.track.id {
+    if edit.track != chain.track.id
+        || matches!(edit.target,ModTarget::Param { insert,.. } if chain.track.parameter_plugin(insert)!=edit.plugin.as_deref())
+    {
         *draft = None;
         return;
     }
@@ -91,19 +117,8 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
                     );
                     identify(&control, "modulator.target.cc", "Controller");
                     if control.changed() {
-                        edit.value = chain
-                            .view
-                            .session
-                            .project
-                            .modulators
-                            .iter()
-                            .find(|m| m.track == edit.track && m.target == edit.target)
-                            .map(|m| m.modulator.clone())
-                            .unwrap_or_else(|| Modulator {
-                                min: 0.0,
-                                max: 127.0,
-                                ..Default::default()
-                            });
+                        edit.value =
+                            Edit::cc_value(&chain.view.session.project, edit.track, edit.target);
                     }
                 }
                 if chain.track.midi_out.is_none() {
@@ -154,15 +169,7 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
                     .inner
                     .clicked()
                 {
-                    super::submit(
-                        chain.handle,
-                        Some(crate::ui::next::devices::modulation(
-                            edit.track,
-                            edit.target,
-                            &edit.name,
-                            Some(edit.value.clone()),
-                        )),
-                    );
+                    commit(chain, edit, Some(edit.value.clone()));
                     applied = true;
                 }
             } else {
@@ -170,19 +177,76 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
             }
             if saved.is_some() && kit::button(ui, "modulator.remove", "Remove modulator").clicked()
             {
-                super::submit(
-                    chain.handle,
-                    Some(crate::ui::next::devices::modulation(
-                        edit.track,
-                        edit.target,
-                        &edit.name,
-                        None,
-                    )),
-                );
+                commit(chain, edit, None);
                 applied = true;
             }
         });
     if !open || applied {
         *draft = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command::Session,
+        conductor,
+        model::{Instrument, Modulation, Role, modulation::Shape},
+    };
+    #[test]
+    fn opening_the_cc_picker_preserves_the_saved_shape_and_range() {
+        let t = Track::new(TrackId(3), "Keys".into(), Role::Other);
+        let mut project = Project::default();
+        let saved = Modulator {
+            shape: Shape::Triangle,
+            min: 24.0,
+            max: 102.0,
+            ..Default::default()
+        };
+        project.modulators.push(Modulation {
+            track: t.id,
+            target: ModTarget::Cc { controller: 1 },
+            modulator: saved.clone(),
+        });
+        assert_eq!(Edit::cc(&t, &project).value, saved);
+        assert_eq!(
+            Edit::cc_value(&project, t.id, ModTarget::Cc { controller: 2 }).max,
+            127.0
+        );
+    }
+
+    #[test]
+    fn stale_remove_cannot_edit_the_new_plugins_modulator() {
+        let mut t = Track::new(TrackId(0), "Keys".into(), Role::Other);
+        t.instrument = Some(Instrument {
+            plugin: "B".into(),
+            params: Default::default(),
+        });
+        let target = ModTarget::Param {
+            insert: None,
+            id: 7,
+        };
+        let mut session = Session::default();
+        session.project.modulators.push(Modulation {
+            track: t.id,
+            target,
+            modulator: Modulator::default(),
+        });
+        session.project.tracks.push(t.into());
+        session.project.next_id = 1;
+        let (handle, _clock, _) = conductor::spawn(session, Box::new(|_| true));
+        let remove = |expected| {
+            let tx = crate::ui::next::devices::modulation(TrackId(0), target, "level", None)
+                .transaction();
+            handle
+                .submit_device_edit(0, TrackId(0), None, Some(String::from(expected)), tx)
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        };
+        assert!(remove("A").is_err());
+        assert_eq!(handle.view().session.project.modulators.len(), 1);
+        remove("B").unwrap();
+        assert!(handle.view().session.project.modulators.is_empty());
     }
 }

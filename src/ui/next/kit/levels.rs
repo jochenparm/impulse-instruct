@@ -86,6 +86,7 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
 /// for the next bar. Both decorations describe published project data.
 #[derive(Default)]
 pub struct KnobFace<'a> {
+    pub hover_keys: bool,
     pub readout: Option<&'a str>,
     pub modulation: Option<(f32, f32)>,
     pub upcoming: bool,
@@ -136,16 +137,26 @@ pub fn parameter_knob(
                     )
                 });
             }
+            let hover_keys =
+                face.hover_keys && response.hovered() && ui.memory(|m| m.focused().is_none());
+            let wasd = ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::unique("wasd_as_arrows"))
+                    .unwrap_or(false)
+            });
             ui.input(|input| {
                 let mut up = input.num_accesskit_action_requests(response.id, Action::Increment);
                 let mut down = input.num_accesskit_action_requests(response.id, Action::Decrement);
-                if focused {
+                if focused || hover_keys {
+                    if wasd {
+                        up += input.num_presses(Key::D);
+                        down += input.num_presses(Key::A);
+                    }
                     up += input.num_presses(Key::ArrowUp) + input.num_presses(Key::ArrowRight);
                     down += input.num_presses(Key::ArrowDown) + input.num_presses(Key::ArrowLeft);
-                    if input.key_pressed(Key::Home) {
+                    if focused && input.key_pressed(Key::Home) {
                         *value = 0.0;
                     }
-                    if input.key_pressed(Key::End) {
+                    if focused && input.key_pressed(Key::End) {
                         *value = 1.0;
                     }
                 }

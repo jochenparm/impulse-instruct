@@ -1161,3 +1161,52 @@ fn a_preview_sounds_on_the_output_and_on_no_track() {
         peak(&after)
     );
 }
+
+#[test]
+fn stale_device_window_requests_cannot_reach_a_replacement_slot() {
+    let Some(rig) = Rig::start(128, 1.0, vec![]) else {
+        return;
+    };
+    let epoch = rig.handle.view().epoch();
+    let instrument = rig
+        .supervisor
+        .status()
+        .iter()
+        .find(|i| i.slot == supervisor::SlotKey::Instrument { track: TrackId(0) })
+        .cloned()
+        .unwrap();
+    rig.supervisor
+        .slot_editor_for(instrument.clone(), epoch, false)
+        .unwrap();
+    let session = rig.handle.view().session.clone();
+    let new_epoch = rig
+        .handle
+        .open(session, vec![], Author::User, "Replace project")
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_ne!(new_epoch, epoch);
+    assert!(
+        rig.supervisor
+            .slot_editor_for(instrument.clone(), epoch, true)
+            .is_err()
+    );
+    assert!(
+        rig.supervisor
+            .slot_reload_for(instrument.clone(), epoch)
+            .is_err()
+    );
+    rig.submit(vec![Command::SetInstrument {
+        track: TrackId(0),
+        plugin: None,
+    }]);
+    assert!(
+        rig.supervisor
+            .slot_editor_for(instrument.clone(), new_epoch, true)
+            .is_err()
+    );
+    assert!(
+        rig.supervisor
+            .slot_reload_for(instrument, new_epoch)
+            .is_err()
+    );
+}

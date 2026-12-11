@@ -22,7 +22,7 @@ pub(super) fn show(
         Selection::Track(track) => {
             workspace
                 .devices
-                .show(ui, &workspace.handle, &workspace.engine, track)
+                .show(ui, &workspace.handle, &workspace.engine, track, frame_view)
         }
         Selection::None => {
             ui.label("Select a clip to edit it or a track to see its devices.");

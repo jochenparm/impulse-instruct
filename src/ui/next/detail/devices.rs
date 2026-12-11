@@ -6,6 +6,7 @@ mod track;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::{
     agent::profile::{Profile, Profiles},
@@ -33,7 +34,26 @@ pub(in crate::ui::next) struct Devices {
     params: parameters::Panel,
     actions: Actions,
     settings: Option<track::Settings>,
-    profiles: BTreeMap<String, Option<Profile>>,
+    profiles: ProfileCache,
+}
+
+#[derive(Default)]
+struct ProfileCache {
+    entries: BTreeMap<String, Option<Profile>>,
+    refresh: Option<Instant>,
+}
+
+impl ProfileCache {
+    fn get(&mut self, home: &std::path::Path, plugin: &str, now: Instant) -> Option<&Profile> {
+        if self.refresh.is_none_or(|deadline| now >= deadline) {
+            self.entries.clear();
+            self.refresh = Some(now + Duration::from_secs(2));
+        }
+        self.entries
+            .entry(plugin.to_owned())
+            .or_insert_with(|| Profiles::at(home).load(plugin))
+            .as_ref()
+    }
 }
 
 #[derive(Default)]
@@ -88,8 +108,8 @@ impl Devices {
         handle: &Handle,
         engine: &EngineApi,
         id: TrackId,
+        view: &View,
     ) {
-        let view = handle.view();
         let project = &view.session.project;
         let Some(track) = project.track(id) else {
             return;
@@ -103,7 +123,7 @@ impl Devices {
         let chain = Chain {
             handle,
             engine,
-            view: &view,
+            view,
             track,
             slots: &slots,
             color: tokens::TRACKS[usize::from(track.color)].1,
@@ -114,7 +134,7 @@ impl Devices {
             track::settings(ui, &chain, &mut self.settings);
             plugin_menu(ui, &chain);
             if kit::button(ui, "modulator.midi", "Modulate MIDI CC").clicked() {
-                self.actions.modulation = Some(modulation::Edit::cc(track));
+                self.actions.modulation = Some(modulation::Edit::cc(track, &view.session.project));
             }
         });
         if let Some(message) = &self.actions.message {
@@ -126,10 +146,9 @@ impl Devices {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (i, d) in devices.iter().enumerate() {
-                        let profile = self
-                            .profiles
-                            .entry(d.plugin.clone())
-                            .or_insert_with(|| Profiles::at(&engine.data_dir).load(&d.plugin));
+                        let profile =
+                            self.profiles
+                                .get(&engine.data_dir, &d.plugin, Instant::now());
                         let name = prefix(d.place);
                         let frame = Frame::new()
                             .fill(tokens::RAISED)
@@ -147,7 +166,7 @@ impl Devices {
                                             &chain,
                                             d,
                                             &bank,
-                                            profile.as_ref(),
+                                            profile,
                                             &mut self.actions,
                                         );
                                     }
@@ -369,7 +388,6 @@ fn header(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, 
         let status_label = ui.small(&text);
         identify(&status_label, &format!("{name}.status"), &text);
         if let (Some(sup), Some(info)) = (&chain.engine.supervisor, status) {
-            let slot = d.place.slot();
             if info.state == SlotState::Running && d.has_editor {
                 let open = !info.editor;
                 if kit::button(
@@ -380,8 +398,10 @@ fn header(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, 
                 .clicked()
                 {
                     let sup = sup.clone();
+                    let epoch = chain.view.epoch();
+                    let device = info.clone();
                     std::thread::spawn(move || {
-                        if let Err(why) = sup.slot_editor(slot, open) {
+                        if let Err(why) = sup.slot_editor_for(device, epoch, open) {
                             log::warn!("device editor: {why}");
                         }
                     });
@@ -390,12 +410,39 @@ fn header(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, 
                 && kit::button(ui, &format!("{name}.reload"), "Reload").clicked()
             {
                 let sup = sup.clone();
+                let epoch = chain.view.epoch();
+                let device = info.clone();
                 std::thread::spawn(move || {
-                    if let Err(why) = sup.slot_reload(slot) {
+                    if let Err(why) = sup.slot_reload_for(device, epoch) {
                         log::warn!("device reload: {why}");
                     }
                 });
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_profile_written_after_the_chain_opens_reaches_the_cache() {
+        let home = std::env::temp_dir().join(format!("km-v4-profile-{}", std::process::id()));
+        let mut cache = ProfileCache::default();
+        let now = Instant::now();
+        assert!(cache.get(&home, "clap:gain", now).is_none());
+        let profile = Profile {
+            plugin: "clap:gain".into(),
+            name: "Gain".into(),
+            summary: "Level".into(),
+            groups: vec![],
+        };
+        Profiles::at(&home).save_new(&profile).unwrap();
+        assert!(cache.get(&home, "clap:gain", now).is_none());
+        assert_eq!(
+            cache.get(&home, "clap:gain", now + Duration::from_secs(2)),
+            Some(&profile)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

@@ -159,8 +159,15 @@ pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settin
                     let off = ui.selectable_value(&mut e.port, String::new(), "Off");
                     identify(&off, &format!("{base}.midi.off"), "Off");
                     for p in routing.ports.iter().filter(|p| p.output) {
-                        let select = ui.selectable_value(&mut e.port, p.name.clone(), &p.name);
-                        identify(&select, &format!("{base}.midi.port.{}", p.name), &p.name);
+                        let (label, destination) =
+                            crate::ui::midi_panel::output_choice(&routing.ports, p);
+                        let id = format!("{base}.midi.port.{}.{}", p.client, p.port);
+                        let select = ui
+                            .push_id(&id, |ui| {
+                                ui.selectable_value(&mut e.port, destination, &label)
+                            })
+                            .inner;
+                        identify(&select, &id, &label);
                     }
                 });
             identify(

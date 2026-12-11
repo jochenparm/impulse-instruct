@@ -231,6 +231,18 @@ pub struct DrumName {
 }
 
 impl Track {
+    /// The plugin owning this instrument or insert parameter, if the slot exists.
+    pub(crate) fn parameter_plugin(&self, insert: Option<InsertId>) -> Option<&str> {
+        match insert {
+            None => self.instrument.as_ref().map(|i| i.plugin.as_str()),
+            Some(id) => self
+                .inserts
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.plugin.as_str()),
+        }
+    }
+
     pub fn new(id: TrackId, name: String, role: Role) -> Self {
         Self {
             id,
