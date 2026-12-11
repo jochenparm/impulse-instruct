@@ -151,6 +151,8 @@ impl InsertParamTarget {
     }
 }
 
+const DEVICE_CHANGED: &str = "The device owning this parameter changed";
+
 pub enum Request {
     /// Install a window wakeup for whole-project changes.
     OnProjectOpened {
@@ -178,13 +180,12 @@ pub enum Request {
     /// there and that project's epoch.  It is refused whole if it would
     /// create anything else here, or if another project is open by now.
     TxExpecting(Transaction, Reply, Vec<Created>, u64),
-    /// An immediate parameter edit prepared for exactly this device (None means a missing device).
-    TxForDevice {
+    /// An immediate edit of something observed in the window or controller.
+    TxChecked {
         tx: Transaction,
-        track: TrackId,
-        insert: Option<InsertId>,
-        plugin: Option<String>,
         epoch: u64,
+        matches: Box<dyn Fn(&Project) -> bool + Send>,
+        changed: &'static str,
         reply: Reply,
     },
     /// Commit a mixer gesture only while the project still owns its original running insert.
@@ -725,13 +726,26 @@ impl Handle {
         plugin: Option<String>,
         tx: Transaction,
     ) -> Receiver<Result<Done, Refusal>> {
+        self.submit_checked(epoch, tx, DEVICE_CHANGED, move |p| {
+            p.track(track)
+                .is_some_and(|t| t.parameter_plugin(insert) == plugin.as_deref())
+        })
+    }
+
+    /// Check the fields the edit depends on in the conductor, at application.
+    pub(crate) fn submit_checked(
+        &self,
+        epoch: u64,
+        tx: Transaction,
+        changed: &'static str,
+        matches: impl Fn(&Project) -> bool + Send + 'static,
+    ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let _ = self.requests.send(Request::TxForDevice {
+        let _ = self.requests.send(Request::TxChecked {
             epoch,
-            track,
-            insert,
-            plugin,
             tx,
+            matches: Box::new(matches),
+            changed,
             reply,
         });
         outcome
@@ -912,7 +926,7 @@ struct CommitOptions<'a> {
     gesture_start: Option<f64>,
     expect: Option<&'a [Created]>,
     from_tick: Option<u64>,
-    owns_device: Option<&'a dyn Fn(&Project) -> bool>,
+    matches: Option<&'a dyn Fn(&Project) -> bool>,
 }
 
 struct BarSwitch {
@@ -1088,7 +1102,9 @@ impl Conductor {
                         at: At::Now,
                         cmds: vec![bind],
                     };
-                    self.commit_for_device(tx, None, None, |project| target.matches(project));
+                    self.commit_checked(tx, None, None, DEVICE_CHANGED, |project| {
+                        target.matches(project)
+                    });
                 }
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
@@ -1096,26 +1112,21 @@ impl Conductor {
                     self.schedule(tx, reply, gesture_start, None);
                 }
             }
-            Request::TxForDevice {
+            Request::TxChecked {
                 epoch,
-                track,
-                insert,
-                plugin,
                 tx,
+                matches,
+                changed,
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.commit_for_device(tx, Some(reply), None, |project| {
-                        project
-                            .track(track)
-                            .is_some_and(|t| t.parameter_plugin(insert) == plugin.as_deref())
-                    });
+                    self.commit_checked(tx, Some(reply), None, changed, matches);
                 }
             }
             Request::InsertParamGesture(target, tx, before) => {
                 if self.still_open(Some(target.epoch), &tx, None) {
                     let shared = self.shared.clone();
-                    self.commit_for_device(tx, None, Some(before), |project| {
+                    self.commit_checked(tx, None, Some(before), DEVICE_CHANGED, |project| {
                         target.matches(project, &shared)
                     });
                 }
@@ -1618,20 +1629,18 @@ impl Conductor {
         Ok((before, applied))
     }
 
-    /// Keep a device gesture on its captured plugin, both in the current project
-    /// and in the still-audible snapshot before a scheduled bar line.
-    fn commit_for_device(
+    /// An observed target must match in each snapshot to receive the edit.
+    fn commit_checked(
         &mut self,
         tx: Transaction,
         reply: Option<Reply>,
         gesture_start: Option<f64>,
-        owns_device: impl Fn(&Project) -> bool,
+        changed: &'static str,
+        matches: impl Fn(&Project) -> bool,
     ) {
-        if tx.at != At::Now || !owns_device(&self.session.project) {
+        if tx.at != At::Now || !matches(&self.session.project) {
             if let Some(reply) = reply {
-                let _ = reply.send(Err(Refusal::Invalid(
-                    "The device owning this parameter changed".into(),
-                )));
+                let _ = reply.send(Err(Refusal::Invalid(changed.into())));
             }
             return;
         }
@@ -1640,7 +1649,7 @@ impl Conductor {
             reply,
             CommitOptions {
                 gesture_start,
-                owns_device: Some(&owns_device),
+                matches: Some(&matches),
                 ..Default::default()
             },
         );
@@ -1655,7 +1664,7 @@ impl Conductor {
             gesture_start,
             expect,
             from_tick,
-            owns_device,
+            matches,
         } = options;
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
@@ -1712,7 +1721,7 @@ impl Conductor {
             } else if !self.session.perf.playing {
                 self.before_bar = None;
             } else if let Some(switch) = &mut self.before_bar
-                && owns_device.is_none_or(|owns| owns(&switch.before.project))
+                && matches.is_none_or(|accepts| accepts(&switch.before.project))
                 && let Ok(mut replay) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.

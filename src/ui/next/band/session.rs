@@ -1,6 +1,6 @@
-use egui::{RichText, Sense, Ui, pos2};
+use egui::{RichText, Ui};
 
-use super::{card, kit, line, tokens};
+use super::{card, kit, line, segments, tokens};
 use crate::{
     agent::{
         self,
@@ -154,29 +154,4 @@ pub(super) fn show(
             }
         });
     });
-}
-
-fn segments(ui: &mut Ui, current: u32, length: u32) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), tokens::SPACE_SM),
-        Sense::hover(),
-    );
-    // On a very long section each segment represents several bars.
-    let count = length.min((rect.width() / tokens::SPACE_SM).max(1.0) as u32);
-    let stride = rect.width() / count as f32;
-    let active = u64::from(current - 1) * u64::from(count) / u64::from(length);
-    for index in 0..count {
-        let start = rect.left() + index as f32 * stride;
-        let color = match u64::from(index).cmp(&active) {
-            std::cmp::Ordering::Less => tokens::AGENT,
-            std::cmp::Ordering::Equal => tokens::TEXT,
-            std::cmp::Ordering::Greater => tokens::CONTROL,
-        };
-        let segment = egui::Rect::from_min_max(
-            pos2(start, rect.top()),
-            pos2(start + (stride - tokens::HAIRLINE).max(0.0), rect.bottom()),
-        );
-        ui.painter()
-            .rect_filled(segment, tokens::RADIUS_MARKER, color);
-    }
 }

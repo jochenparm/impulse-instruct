@@ -4,9 +4,9 @@ mod history;
 mod producer;
 mod session;
 
-use egui::{Color32, Frame, RichText, ScrollArea, Ui};
+use egui::{Color32, Frame, RichText, ScrollArea, Sense, Ui, pos2};
 
-use super::{kit, tokens};
+use super::{kit, style, tokens};
 use crate::{
     agent::{self, Activity, PRODUCER, Status, Who, jam},
     conductor,
@@ -72,9 +72,21 @@ impl Band {
                     ui.push_id(&prefix, |ui| {
                         card(ui, *activity != Activity::Idle, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                avatar(ui, name);
+                                kit::avatar(
+                                    ui,
+                                    &format!("{prefix}.avatar"),
+                                    name,
+                                    if *activity == Activity::Idle {
+                                        tokens::LINE_STRONG
+                                    } else {
+                                        tokens::AGENT
+                                    },
+                                );
                                 line(ui, &format!("{prefix}.name"), RichText::new(name).strong());
                                 status(ui, &format!("{prefix}.activity"), *activity);
+                                if name != PRODUCER {
+                                    self.hiring.dismiss(ui, handle, view, name);
+                                }
                             });
                             if name == PRODUCER {
                                 line(
@@ -85,53 +97,7 @@ impl Band {
                                         .color(tokens::TEXT_MUTED),
                                 );
                             } else {
-                                let mut roles = Vec::new();
-                                ui.horizontal_wrapped(|ui| {
-                                    for track in project
-                                        .tracks
-                                        .iter()
-                                        .filter(|t| t.owner.as_deref() == Some(name))
-                                    {
-                                        if track.role != crate::model::Role::Other
-                                            && !roles.contains(&track.role)
-                                        {
-                                            roles.push(track.role);
-                                        }
-                                        let color = tokens::TRACKS
-                                            .get(usize::from(track.color))
-                                            .map_or(tokens::TEXT_MUTED, |(_, c)| *c);
-                                        Frame::new()
-                                            .fill(tokens::CONTROL)
-                                            .corner_radius(tokens::RADIUS_PILL)
-                                            .inner_margin(egui::Margin::symmetric(
-                                                tokens::SPACE_SM as i8,
-                                                tokens::SPACE_XS as i8,
-                                            ))
-                                            .show(ui, |ui| {
-                                                let text =
-                                                    RichText::new(&track.name).small().color(color);
-                                                line(
-                                                    ui,
-                                                    &format!("{prefix}.track.{}", track.id.0),
-                                                    text,
-                                                );
-                                            });
-                                    }
-                                });
-                                let role = if roles.is_empty() {
-                                    "Player".into()
-                                } else {
-                                    roles
-                                        .iter()
-                                        .map(|role| format!("{role:?}"))
-                                        .collect::<Vec<_>>()
-                                        .join(" · ")
-                                };
-                                line(
-                                    ui,
-                                    &format!("{prefix}.role"),
-                                    RichText::new(role).small().color(tokens::TEXT_MUTED),
-                                );
+                                tracks(ui, project, name, &prefix);
                                 if let Some((section, scene)) = sections
                                     .as_ref()
                                     .filter(|_| running)
@@ -139,8 +105,10 @@ impl Band {
                                 {
                                     let part = if section.owed.iter().any(|owed| owed == name) {
                                         format!("Owes a part for {}", scene.name)
-                                    } else {
+                                    } else if jam::composed(project, scene.id, name) {
                                         format!("Part ready for {}", scene.name)
+                                    } else {
+                                        format!("No part in {}", scene.name)
                                     };
                                     line(
                                         ui,
@@ -155,8 +123,6 @@ impl Band {
                             history::show(ui, handle, view, name);
                             if name == PRODUCER {
                                 producer::show(ui, handle, agent, view, &mut self.producer);
-                            } else {
-                                self.hiring.dismiss(ui, handle, view, name);
                             }
                         });
                     });
@@ -164,6 +130,49 @@ impl Band {
                 session::show(ui, handle, agent, view, running, heat, sections.as_ref());
             });
     }
+}
+
+fn tracks(ui: &mut Ui, project: &crate::model::Project, name: &str, prefix: &str) {
+    let mut roles = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        for track in project
+            .tracks
+            .iter()
+            .filter(|t| t.owner.as_deref() == Some(name))
+        {
+            if track.role != crate::model::Role::Other && !roles.contains(&track.role) {
+                roles.push(track.role);
+            }
+            let color = tokens::TRACKS
+                .get(usize::from(track.color))
+                .map_or(tokens::TEXT_MUTED, |(_, c)| *c);
+            Frame::new()
+                .fill(color)
+                .corner_radius(tokens::RADIUS_PILL)
+                .inner_margin(egui::Margin::symmetric(
+                    tokens::SPACE_SM as i8,
+                    tokens::HAIRLINE as i8,
+                ))
+                .show(ui, |ui| {
+                    let text = RichText::new(&track.name).small().color(tokens::GROUND);
+                    line(ui, &format!("{prefix}.track.{}", track.id.0), text);
+                });
+        }
+        let role = if roles.is_empty() {
+            "Player".into()
+        } else {
+            roles
+                .iter()
+                .map(|role| format!("{role:?}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        line(
+            ui,
+            &format!("{prefix}.role"),
+            RichText::new(role).small().color(tokens::TEXT_MUTED),
+        );
+    });
 }
 
 fn last_line<'a>(status: &'a Status, name: &str) -> Option<&'a str> {
@@ -178,39 +187,19 @@ fn last_line<'a>(status: &'a Status, name: &str) -> Option<&'a str> {
 }
 
 fn card(ui: &mut Ui, active: bool, content: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(tokens::RAISED)
-        .stroke(egui::Stroke::new(
-            tokens::STROKE_WIDTH,
-            if active { tokens::AGENT } else { tokens::LINE },
-        ))
-        .corner_radius(tokens::RADIUS_MEDIUM)
-        .shadow(tokens::CONTROL_SHADOW)
-        .inner_margin(tokens::PANEL_INSET as i8)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            content(ui);
-        });
+    let mut frame = style::inner_card();
+    if active {
+        frame = frame.stroke(egui::Stroke::new(tokens::HAIRLINE, tokens::AGENT));
+    }
+    frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        content(ui);
+    });
     ui.add_space(tokens::PANEL_GAP);
 }
 
 fn line(ui: &mut Ui, id: &str, text: impl Into<egui::WidgetText>) {
     probe::identify(&ui.label(text), id);
-}
-
-fn avatar(ui: &mut Ui, name: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::Vec2::splat(tokens::ROW_HEIGHT), egui::Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), rect.width() * 0.5, tokens::CONTROL);
-    let initial = name.chars().next().unwrap_or_default();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(tokens::BODY),
-        tokens::AGENT_TEXT,
-    );
 }
 
 fn status(ui: &mut Ui, id: &str, activity: Activity) {
@@ -222,14 +211,30 @@ fn status(ui: &mut Ui, id: &str, activity: Activity) {
         Activity::Touching => ("Adjusting", tokens::AGENT_TEXT),
         Activity::Listening => ("Listening", tokens::AGENT_TEXT),
     };
-    Frame::new()
-        .fill(tokens::CONTROL)
-        .corner_radius(tokens::RADIUS_PILL)
-        .inner_margin(egui::Margin::symmetric(
-            tokens::SPACE_SM as i8,
-            tokens::SPACE_XS as i8,
-        ))
-        .show(ui, |ui| {
-            line(ui, id, RichText::new(word).small().color(ink))
-        });
+    kit::status_pill(ui, id, word, ink);
+}
+
+pub(super) fn segments(ui: &mut Ui, current: u32, length: u32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), tokens::SPACE_SM),
+        Sense::hover(),
+    );
+    // On a very long section each segment represents several bars.
+    let count = length.min((rect.width() / tokens::SPACE_SM).max(1.0) as u32);
+    let stride = rect.width() / count as f32;
+    let active = u64::from(current - 1) * u64::from(count) / u64::from(length);
+    for index in 0..count {
+        let start = rect.left() + index as f32 * stride;
+        let color = match u64::from(index).cmp(&active) {
+            std::cmp::Ordering::Less => tokens::AGENT,
+            std::cmp::Ordering::Equal => tokens::TEXT,
+            std::cmp::Ordering::Greater => tokens::CONTROL,
+        };
+        let segment = egui::Rect::from_min_max(
+            pos2(start, rect.top()),
+            pos2(start + (stride - tokens::HAIRLINE).max(0.0), rect.bottom()),
+        );
+        ui.painter()
+            .rect_filled(segment, tokens::RADIUS_MARKER, color);
+    }
 }
