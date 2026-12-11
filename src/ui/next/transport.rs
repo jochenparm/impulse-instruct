@@ -79,9 +79,8 @@ impl Transport {
         let source = source.filter(|&(_, bpm)| {
             view.tempo_source.is_some() || format!("{bpm:.1}") != format!("{:.1}", tempo.bpm)
         });
-        let source = source.filter(|_| tiles);
         let mut playing_at = 0.0;
-        if let Some((source, bpm)) = source {
+        if let Some((source, bpm)) = source.filter(|_| tiles) {
             let start = ui.min_rect().right();
             kit::stat(ui, "Playing at", |ui| {
                 let label = ui.label(format!("{source} {bpm:.1} BPM"));
@@ -200,6 +199,43 @@ mod tests {
         model::TempoChange,
     };
 
+    fn transport_tree(handle: &Handle, view: &View, tiles: bool) -> probe::Snapshot {
+        let ctx = egui::Context::default();
+        kit::font::install(&ctx);
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            Transport::default().show(ui, handle, view, tiles);
+        });
+        output.textures_delta.clear();
+        probe::snapshot(0, 1.0, &output.platform_output.accesskit_update.unwrap())
+    }
+
+    #[test]
+    fn compact_tempo_names_the_project_value_when_following_a_clock() {
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let mut view = View::default();
+        view.effective_bpm = 97.0;
+        for (clock, caption) in [
+            (None, "Tempo"),
+            (Some(ClockSource::Midi), "Project tempo"),
+            (Some(ClockSource::Link), "Project tempo"),
+        ] {
+            view.tempo_source = clock;
+            let tree = transport_tree(&handle, &view, false);
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|n| n.label.as_deref() == Some(caption)),
+                "{clock:?}: expected {caption}"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .all(|n| n.id.as_deref() != Some("transport.tempo.source"))
+            );
+        }
+    }
+
     #[test]
     fn playing_at_distinguishes_song_changes_and_preserves_external_sources() {
         let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
@@ -215,15 +251,8 @@ mod tests {
                 tick: 0.0,
                 rate: audible_bpm * f64::from(PPQ) / 60.0,
             });
-            let ctx = egui::Context::default();
-            kit::font::install(&ctx);
-            ctx.enable_accesskit();
-            let mut output = ctx.run_ui(Default::default(), |ui| {
-                Transport::default().show(ui, &handle, view, true);
-            });
-            output.textures_delta.clear();
-            let tree = probe::snapshot(0, 1.0, &output.platform_output.accesskit_update.unwrap());
-            tree.nodes
+            transport_tree(&handle, view, true)
+                .nodes
                 .into_iter()
                 .find(|node| node.id.as_deref() == Some("transport.tempo.source"))
                 .and_then(|n| n.label)
