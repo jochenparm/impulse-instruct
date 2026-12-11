@@ -1,9 +1,10 @@
 //! Enumerate and switch outputs off the event thread; the engine owns the handoff.
+use std::path::Path;
 use std::thread::{self, JoinHandle};
 
 use crate::{
     api::EngineApi,
-    engine::device::{self, AudioSettings, DeviceInfo, Switched},
+    engine::device::{self, Audio, AudioSettings, DeviceInfo, Switched},
     ui::{
         next::{kit, tokens},
         probe,
@@ -18,10 +19,42 @@ enum Update {
 
 #[derive(Default)]
 pub(super) struct Setup {
-    settings: Option<AudioSettings>,
+    draft: Draft,
     outputs: Vec<DeviceInfo>,
     job: Option<JoinHandle<Result<Update, String>>>,
     message: String,
+}
+
+#[derive(Default)]
+struct Draft {
+    settings: AudioSettings,
+    saved: AudioSettings,
+    revision: Option<u64>,
+}
+
+impl Draft {
+    fn sync(&mut self, audio: &Audio, dir: &Path) {
+        let revision = audio.settings_revision();
+        if self.revision == Some(revision) {
+            return;
+        }
+        let saved = device::load_settings(dir);
+        // Keep only fields the user is still editing. An API switch may have changed the others.
+        if self.settings.audio_device == self.saved.audio_device {
+            self.settings.audio_device.clone_from(&saved.audio_device);
+        }
+        if self.settings.frames == self.saved.frames {
+            self.settings.frames = saved.frames;
+        }
+        self.saved = saved;
+        self.revision = Some(revision);
+    }
+
+    fn applied(&mut self) {
+        // A later API switch may already have superseded the submitted draft.
+        self.saved.clone_from(&self.settings);
+        self.revision = None;
+    }
 }
 
 impl Setup {
@@ -45,8 +78,7 @@ impl Setup {
         );
         probe::identify(&ui.label(playing), "studio.audio.playing");
 
-        if self.settings.is_none() {
-            self.settings = Some(device::load_settings(&engine.data_dir));
+        if self.draft.revision.is_none() && self.job.is_none() {
             self.refresh();
         }
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
@@ -58,9 +90,11 @@ impl Setup {
                     self.message.clear();
                 }
                 Ok(Ok(Update::Switched(Switched::Now { audio }))) => {
+                    self.draft.applied();
                     self.message = format!("Playing on {}", audio.device.name);
                 }
                 Ok(Ok(Update::Switched(Switched::NextStart { why }))) => {
+                    self.draft.applied();
                     self.message = format!("Saved for next start. {why}");
                 }
                 Ok(Err(why)) => self.message = why,
@@ -68,8 +102,9 @@ impl Setup {
             }
         }
 
+        self.draft.sync(&engine.audio, &engine.data_dir);
         ui.add_enabled_ui(self.job.is_none(), |ui| {
-            let settings = self.settings.as_mut().unwrap();
+            let settings = &mut self.draft.settings;
             probe::identify(&ui.label("Preferred output"), "studio.audio.output");
             ScrollArea::vertical()
                 .id_salt("studio.outputs")
@@ -157,11 +192,70 @@ impl Setup {
                         .map(Update::Switched)
                 }));
             } else if refresh {
+                self.draft.revision = None;
                 self.refresh();
             }
         });
         if !self.message.is_empty() {
             probe::identify(&ui.label(&self.message), "studio.audio.status");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_draft_follows_external_audio_switches_and_keeps_unapplied_fields() {
+        let dir =
+            std::env::temp_dir().join(format!("km-studio-audio-draft-{}", std::process::id()));
+        let audio = Audio::default();
+        audio.switch(Some("first"), Some(256), &dir).unwrap();
+        let mut draft = Draft::default();
+        draft.sync(&audio, &dir);
+        assert_eq!(draft.settings.audio_device.as_deref(), Some("first"));
+        assert_eq!(draft.settings.frames, Some(256));
+
+        audio.switch(Some("second"), Some(512), &dir).unwrap();
+        draft.sync(&audio, &dir);
+        assert_eq!(draft.settings.audio_device.as_deref(), Some("second"));
+        assert_eq!(draft.settings.frames, Some(512));
+
+        draft.settings.frames = Some(128);
+        audio.switch(None, Some(64), &dir).unwrap();
+        draft.sync(&audio, &dir);
+        assert_eq!(
+            draft.settings.audio_device, None,
+            "follow the external system-default choice"
+        );
+        assert_eq!(
+            draft.settings.frames,
+            Some(128),
+            "preserve the user's buffer edit"
+        );
+        draft.settings.audio_device = Some("third".into());
+        audio.switch(Some("fourth"), None, &dir).unwrap();
+        draft.sync(&audio, &dir);
+        assert_eq!(
+            draft.settings.audio_device.as_deref(),
+            Some("third"),
+            "preserve a pending output choice"
+        );
+
+        audio
+            .switch(
+                draft.settings.audio_device.as_deref(),
+                draft.settings.frames,
+                &dir,
+            )
+            .unwrap();
+        // Another client saves after the worker succeeds, before Studio observes completion.
+        audio.switch(Some("last"), None, &dir).unwrap();
+        draft.applied();
+        draft.sync(&audio, &dir);
+        assert_eq!(draft.settings.audio_device.as_deref(), Some("last"));
+        assert_eq!(draft.settings.frames, None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
