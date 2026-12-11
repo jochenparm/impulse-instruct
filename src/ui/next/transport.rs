@@ -70,6 +70,9 @@ impl Transport {
                 .map(|anchor| ("Song", anchor.rate * 60.0 / f64::from(PPQ))),
             None => None,
         };
+        let source = source.filter(|&(_, bpm)| {
+            view.tempo_source.is_some() || format!("{bpm:.1}") != format!("{:.1}", tempo.bpm)
+        });
         let source = source.filter(|_| tiles);
         let mut playing_at = 0.0;
         if let Some((source, bpm)) = source {
@@ -179,5 +182,57 @@ impl Transport {
             probe::identify(&ui.label(at), "transport.position");
         });
         Some(playing_at + ui.min_rect().right() - start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command::Session,
+        conductor::{self, Anchor},
+        model::TempoChange,
+    };
+
+    #[test]
+    fn playing_at_distinguishes_song_changes_and_preserves_external_sources() {
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let mut view = View::default();
+        view.session.project.tempo.bpm = 120.04;
+        view.session.project.tempo_changes.push(TempoChange {
+            tick: 960,
+            bpm: 130.0,
+        });
+        let shown = |view: &View, audible_bpm| {
+            handle.shared().clock.set_anchor(Anchor {
+                at: std::time::Instant::now(),
+                tick: 0.0,
+                rate: audible_bpm * f64::from(PPQ) / 60.0,
+            });
+            let ctx = egui::Context::default();
+            kit::font::install(&ctx);
+            ctx.enable_accesskit();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                Transport::default().show(ui, &handle, view, true);
+            });
+            output.textures_delta.clear();
+            let tree = probe::snapshot(0, 1.0, &output.platform_output.accesskit_update.unwrap());
+            tree.nodes
+                .into_iter()
+                .find(|node| node.id.as_deref() == Some("transport.tempo.source"))
+                .and_then(|n| n.label)
+        };
+        assert_eq!(shown(&view, 0.0), None);
+        assert_eq!(shown(&view, 120.04), None);
+        assert_eq!(shown(&view, 120.049), None);
+        assert_eq!(shown(&view, 120.051).as_deref(), Some("Song 120.1 BPM"));
+        view.effective_bpm = 120.04;
+        for (clock, label) in [
+            (ClockSource::Midi, "MIDI 120.0 BPM"),
+            (ClockSource::Link, "Link 120.0 BPM"),
+        ] {
+            view.tempo_source = Some(clock);
+            assert_eq!(shown(&view, 0.0).as_deref(), Some(label));
+        }
     }
 }
