@@ -70,6 +70,7 @@ pub struct App {
     args: Vec<String>,
     pub port: u16,
     pulse: Child,
+    silent_playback: Option<Child>,
     child: RefCell<Option<Child>>,
     display: Display,
     window: Cell<Option<u32>>,
@@ -286,7 +287,7 @@ impl App {
             .timeout_global(Some(Duration::from_secs(10)))
             .build()
             .into();
-        let app = App {
+        let mut app = App {
             scenario,
             dir,
             runtime,
@@ -295,6 +296,7 @@ impl App {
             args,
             port,
             pulse,
+            silent_playback: None,
             child: RefCell::new(None),
             display,
             window: Cell::new(None),
@@ -302,8 +304,41 @@ impl App {
             last_sound: RefCell::new(Vec::new()),
             started: Instant::now(),
         };
-        app.until("the sound server", 10.0, |a| {
-            a.runtime.join("pulse.sock").exists().then_some(())
+        let pulse_has = |kind: &str| {
+            let list = Command::new("pactl")
+                .args(["list", "short", kind])
+                .env_clear()
+                .envs(app.env.iter().map(|(k, v)| (k, v)))
+                .output()
+                .expect("pactl (pulseaudio-utils) runs");
+            (list.status.success() && !list.stdout.is_empty()).then_some(())
+        };
+        Self::poll("the private sound server", 10.0, || pulse_has("sinks"));
+        // Keep km_out on a short clock when the ALSA stream reopens after an
+        // underrun. An idle null sink can otherwise sleep for two seconds.
+        let playback = app.silent_playback.insert(
+            Command::new("pacat")
+                .args([
+                    "--playback",
+                    "--device=km_out",
+                    "--latency-msec=5",
+                    "--raw",
+                    "--format=float32le",
+                    "--rate=48000",
+                    "--channels=2",
+                    "/dev/zero",
+                ])
+                .env_clear()
+                .envs(app.env.iter().map(|(k, v)| (k, v)))
+                .spawn()
+                .expect("pacat (pulseaudio-utils) runs"),
+        );
+        Self::poll("silent playback on the private output", 10.0, || {
+            if let Some(status) = playback.try_wait().expect("check pacat") {
+                panic!("pacat ended before the app started: {status}");
+            }
+            // This private server has no other sink input until the app starts.
+            pulse_has("sink-inputs")
         });
         app.launch();
         app
@@ -675,6 +710,10 @@ impl Drop for App {
             self.save_evidence();
         }
         self.kill();
+        if let Some(playback) = &mut self.silent_playback {
+            let _ = playback.kill();
+            let _ = playback.wait();
+        }
         let _ = self.pulse.kill();
         let _ = self.pulse.wait();
         let _ = std::fs::remove_dir_all(&self.runtime);

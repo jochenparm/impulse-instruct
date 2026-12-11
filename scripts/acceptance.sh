@@ -17,7 +17,7 @@ case ${1:-} in
   *) echo "$usage" >&2; exit 2 ;;
 esac
 
-for tool in pulseaudio parec; do
+for tool in pulseaudio pacat pactl parec; do
   if ! command -v "$tool" >/dev/null; then
     echo "Missing $tool. See the acceptance suite packages in docs/dev-setup.md." >&2
     exit 127
