@@ -16,10 +16,12 @@ pub(super) fn show(
     root: &mut Ui,
     state: &mut WindowState,
     workspace: &mut Workspace,
+    projects: &mut super::Projects,
     frame_view: &Arc<conductor::View>,
 ) {
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
+    workspace.browser.poll(&workspace.engine);
     if state.browser {
         let response = Panel::left("browser")
             .default_size(state.browser_width)
@@ -27,7 +29,7 @@ pub(super) fn show(
             .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
-                browser::show(ui, workspace);
+                browser::show(ui, workspace, state, projects);
             });
         state.browser_width = response.response.rect.width();
         identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");

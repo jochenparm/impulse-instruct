@@ -9,7 +9,7 @@ use crate::command::Author;
 use crate::projects::{Handle, Listed, SAVED_ELSEWHERE, UNSAVED, file};
 
 #[derive(Clone)]
-enum Action {
+pub(super) enum Action {
     New,
     List,
     Open(String),
@@ -225,6 +225,16 @@ impl Projects {
         }
     }
 
+    pub(super) fn ready(&self, projects: &Handle) -> bool {
+        !projects.status().busy && self.worker.is_none() && self.dialog.is_none()
+    }
+
+    pub(super) fn request(&mut self, ctx: &Context, projects: &Handle, action: Action) {
+        if self.ready(projects) {
+            self.run(ctx, projects, action, false);
+        }
+    }
+
     pub(super) fn menu(&mut self, ui: &mut Ui, projects: &Handle) -> Activity {
         let ctx = ui.ctx();
         self.poll(ctx, projects);
@@ -246,7 +256,7 @@ impl Projects {
             ("project.export", "Export copy…", None, Action::PickExport),
             ("project.import", "Import…", None, Action::PickImport),
         ];
-        let ready = !status.busy && self.worker.is_none() && self.dialog.is_none();
+        let ready = self.ready(projects);
         let mut selected = None;
         // Ctrl+S while the autosave writes: save as soon as it is done.
         let save = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);

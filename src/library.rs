@@ -66,7 +66,10 @@ impl<T> Default for Job<T> {
 
 impl<T: Clone + Send + 'static> Job<T> {
     /// `work` on a thread named `name`.
-    fn spawn(name: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Job<T> {
+    pub(crate) fn spawn(
+        name: &str,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Job<T> {
         let job = Job::default();
         let (ends, failed) = (job.clone(), format!("{name} failed"));
         let spawned = std::thread::Builder::new()
