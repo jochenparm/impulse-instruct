@@ -224,6 +224,17 @@ pub(super) fn apply(
                 Ok(t)
             })?;
         }
+        Command::SetSendLevel { track, bus, level } => {
+            writable_track(&project, author, *track)?;
+            check_gain(*level)?;
+            project = edit_track(project, *track, |mut t| {
+                let Some(send) = t.sends.iter_mut().find(|s| s.bus == *bus) else {
+                    return invalid(format!("there is no send from {track} to {bus}"));
+                };
+                send.level = *level;
+                Ok(t)
+            })?;
+        }
         Command::SetMasterGain { gain } => {
             check_gain(*gain)?;
             project.master.gain = *gain;
