@@ -356,7 +356,8 @@ enum Ask {
         String,
         Sender<Result<(), String>>,
     ),
-    ProjectStates(u64, Sender<Result<Vec<Seed>, String>>),
+    /// The revision, and whether a plugin that does not answer fails the lot.
+    ProjectStates(u64, bool, Sender<Result<Vec<Seed>, String>>),
     /// A copy of the project at a revision, and the slots it names.
     StatesFor(
         u64,
@@ -371,6 +372,7 @@ enum Ask {
 pub struct Supervisor {
     asks: Sender<Ask>,
     epoch: Arc<std::sync::atomic::AtomicU64>,
+    changes: Arc<std::sync::atomic::AtomicU64>,
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     status: Arc<RwLock<Arc<Vec<StripInfo>>>>,
     listening: Arc<Mutex<Listening>>,
@@ -411,6 +413,14 @@ impl Supervisor {
     /// supervisor has opened it.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// How often a plugin's state changed without a command: a patch
+    /// picked in its own window, a state or preset loaded on request.  Not
+    /// what the supervisor loads itself (a project opened, a plugin
+    /// started from its saved state).
+    pub fn state_changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// Every plugin: instruments and inserts, by strip.
@@ -561,7 +571,13 @@ impl Supervisor {
     /// one.  A plugin with no state yet is left out: it opens with its
     /// defaults.  Refused when the project has moved on from `rev`.
     pub fn project_states(&self, rev: u64) -> Result<Vec<Seed>, String> {
-        self.ask(|reply| Ask::ProjectStates(rev, reply))
+        self.ask(|reply| Ask::ProjectStates(rev, true, reply))
+    }
+
+    /// [`project_states`](Self::project_states), where a running plugin
+    /// that does not give its state gives its last one (for recovery).
+    pub fn project_states_last_known(&self, rev: u64) -> Result<Vec<Seed>, String> {
+        self.ask(|reply| Ask::ProjectStates(rev, false, reply))
     }
 
     /// The plugin states a copy of the project starts from (a bounce's):
@@ -644,10 +660,12 @@ pub fn spawn_seeded(
     let stems = Arc::new(Mutex::new(Listening::new()));
     let before_load = Arc::new(Mutex::new(None));
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let meters = Arc::new(Mutex::new(Meters::new()));
     let state = State {
         catalog: registry.list(),
         epoch: epoch.clone(),
+        changes: changes.clone(),
         before_load: before_load.clone(),
         config,
         conductor,
@@ -673,6 +691,7 @@ pub fn spawn_seeded(
     let supervisor = Supervisor {
         asks,
         epoch,
+        changes,
         before_load,
         status,
         listening,
@@ -830,6 +849,18 @@ impl Slot {
         self.dirty_since = None;
         Ok(state)
     }
+
+    /// Forget that the plugin said its state changed while it took the one
+    /// the supervisor gave it: that is no change of the project.  The
+    /// helper sends what a load made the plugin say before it answers the
+    /// next request, so call this after one more (the parameters).
+    fn loaded(&mut self) {
+        if let Some(helper) = self.helper.as_mut() {
+            helper
+                .notices
+                .retain(|n| !matches!(n, Notice::StateDirty | Notice::ParamsChanged));
+        }
+    }
 }
 
 /// Every slot the project names and its plugin's key, whether it runs or
@@ -891,6 +922,8 @@ struct State {
     catalog: Arc<Vec<Entry>>,
     /// The epoch of the project opened last, for the handles.
     epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Supervisor::state_changes`].
+    changes: Arc<std::sync::atomic::AtomicU64>,
     /// What to call before a plugin starts.
     before_load: Arc<Mutex<Option<BeforeLoad>>>,
     config: Config,
@@ -1061,6 +1094,7 @@ impl State {
                             // of this project.
                             slot.gestures = Gestures::default();
                             slot.refresh_parameters();
+                            slot.loaded();
                             true
                         }
                         Err(why) => {
@@ -1265,6 +1299,7 @@ impl State {
                 slot.realtime = realtime;
                 slot.applied.clear();
                 slot.refresh_parameters();
+                slot.loaded();
             }
             Err(why) => slot.down(SlotState::Failed, &why),
         }
@@ -1391,6 +1426,9 @@ impl State {
                     Notice::LatencyChanged { samples } => slot.latency = samples,
                     Notice::EditorResized { .. } => {}
                 }
+            }
+            if slot.dirty_since == Some(now) {
+                self.changes.fetch_add(1, Ordering::AcqRel);
             }
             slot.gestures.finish(now, closed, &mut completed);
             for (id, before, value) in completed {
@@ -1654,6 +1692,7 @@ impl State {
                         slot.saved = Some(state);
                         slot.dirty_since = None;
                         slot.refresh_parameters();
+                        self.changes.fetch_add(1, Ordering::AcqRel);
                     }),
                 };
                 Box::new(move || drop(reply.send(result)))
@@ -1678,12 +1717,15 @@ impl State {
                     Some(slot) => slot
                         .request(Request::LoadPreset { id }, &[])
                         .and_then(|_| slot.capture())
-                        .map(|_| slot.refresh_parameters()),
+                        .map(|_| {
+                            slot.refresh_parameters();
+                            self.changes.fetch_add(1, Ordering::AcqRel);
+                        }),
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::ProjectStates(rev, reply) => {
-                let result = self.project_states(rev);
+            Ask::ProjectStates(rev, strict, reply) => {
+                let result = self.project_states(rev, strict);
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::StatesFor(rev, slots, reply) => {
@@ -1704,8 +1746,8 @@ impl State {
     }
 
     /// Every plugin state of the project at revision `rev`: see
-    /// [`Supervisor::project_states`].
-    fn project_states(&mut self, rev: u64) -> Result<Vec<Seed>, String> {
+    /// [`Supervisor::project_states`], and [`State::states_of`] for `strict`.
+    fn project_states(&mut self, rev: u64, strict: bool) -> Result<Vec<Seed>, String> {
         let view = self.conductor.view();
         let project = &view.session.project;
         if project.rev != rev {
@@ -1720,7 +1762,7 @@ impl State {
             .into_iter()
             .map(|(key, plugin)| (key, plugin.to_string()))
             .collect();
-        self.states_of(&slots, true)
+        self.states_of(&slots, strict)
     }
 
     /// See [`Supervisor::states_for`].

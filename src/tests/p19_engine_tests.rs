@@ -515,3 +515,44 @@ fn a_plugin_the_scan_finds_later_starts_with_its_saved_state() {
     });
     assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
 }
+
+#[test]
+fn a_state_loaded_on_request_counts_as_a_change_and_an_opened_one_does_not() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let instrument = SlotKey::Instrument { track: TRACK };
+    let start = rig.supervisor.state_changes();
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.25, 0.0))
+        .unwrap();
+    let set = rig.supervisor.state_changes();
+    assert!(set > start, "a state set on request");
+    let presets = rig.supervisor.slot_presets(instrument).unwrap();
+    let quiet = presets.iter().find(|p| p.name == "Quiet").expect("Quiet");
+    rig.supervisor
+        .slot_load_preset(instrument, &quiet.id)
+        .unwrap();
+    // The supervisor takes what the plugin said about the preset too.
+    rig.sync();
+    let loaded = rig.supervisor.state_changes();
+    assert!(loaded > set, "a preset loaded");
+
+    // Opened from defaults (the sine starts again), then with a saved state
+    // (the running sine takes it): the supervisor's own loads.
+    let session = rig.handle.view().session.clone();
+    rig.open(session.clone(), Vec::new());
+    let saved = vec![(instrument, SINE.to_string(), sine_state(0.75, 0.0))];
+    let rev = rig.open(session, saved.clone());
+    rig.wait_for("the sine to run", |s| {
+        s.iter()
+            .any(|i| i.slot == instrument && i.state == SlotState::Running)
+    });
+    assert_eq!(rig.supervisor.project_states(rev).unwrap(), saved);
+    assert_eq!(
+        rig.supervisor.project_states_last_known(rev).unwrap(),
+        saved
+    );
+    rig.sync();
+    assert_eq!(rig.supervisor.state_changes(), loaded);
+}
