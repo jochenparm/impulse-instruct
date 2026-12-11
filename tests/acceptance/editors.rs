@@ -201,6 +201,23 @@ fn ci_next_clip_editors() {
     );
     assert_eq!(by_id(&clips_on(&app, track), first), &untouched_clip);
 
+    // The header renames the clip and sets its length.
+    app.click(&app.by_id(&key("name")));
+    app.key("ctrl+a");
+    app.type_text("Reply");
+    app.key("Return");
+    app.until("the header renames the clip", 5.0, |app| {
+        (selected_clip(app)["name"] == "Reply").then_some(())
+    });
+    app.click(&app.by_id(&key("length")));
+    app.key("ctrl+a");
+    app.type_text("4");
+    app.key("Return");
+    app.until("the header makes the clip four bars long", 5.0, |app| {
+        let p = selected_clip(app);
+        (p["len"] == 4 * 3840 && p["name"] == "Reply").then_some(())
+    });
+
     // At the smallest Detail height the panel scrolls to the selection's last field.
     let every = "notes.selection.condition.period";
     app.by_id(every);

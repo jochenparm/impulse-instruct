@@ -1,6 +1,7 @@
 //! Detail views use one clip, one time viewport and the same conductor actions as Classic.
 mod automation;
 mod ghosts;
+mod header;
 mod roll;
 mod steps;
 mod time;
@@ -36,6 +37,7 @@ pub(in crate::ui::next) struct Editors {
     roll: roll::Roll,
     steps: steps::Steps,
     automation: automation::Automation,
+    header: header::Header,
     /// Last frame's editor was taller than the panel, so the panel scrolls.
     crowded: bool,
 }
@@ -51,6 +53,7 @@ impl Default for Editors {
             roll: Default::default(),
             steps: Default::default(),
             automation: Default::default(),
+            header: Default::default(),
             crowded: false,
         }
     }
@@ -204,8 +207,9 @@ pub(super) fn show(
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     super::tabs(ui, selection, view, track, tick);
-                    ui.strong(&clip.name);
+                    editors.header.name(ui, &ctx);
                     super::note(ui, &track.name);
+                    editors.header.length(ui, &ctx);
                     for (mode, label, suffix) in [
                         (Mode::Roll, "Piano roll", "roll"),
                         (Mode::Steps, "Steps", "steps"),
