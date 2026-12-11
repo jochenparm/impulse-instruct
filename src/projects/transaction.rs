@@ -275,9 +275,16 @@ pub(super) fn record_folder(
 }
 
 fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<String, Fail> {
+    let stage = staging_dir(&git.dir.join("local"))?;
+    let index = stage.join("index");
+    let indexed = |args: &[&str], input| {
+        let mut command = git.command(args);
+        command.env("GIT_INDEX_FILE", &index);
+        git.call(command, input, git.timeout, &|| false)
+    };
     let mut paths = Vec::new();
     if let Some(base) = parent.filter(|_| !intent.full_index) {
-        git.run(&["read-tree", base])?;
+        indexed(&["read-tree", base], None)?;
         for path in intent
             .writes
             .iter()
@@ -288,19 +295,19 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
             paths.push(0);
         }
     } else {
-        git.run(&["read-tree", "--empty"])?;
+        indexed(&["read-tree", "--empty"], None)?;
         for path in &intent.tracked {
             paths.extend_from_slice(path.as_bytes());
             paths.push(0);
         }
     }
     if !paths.is_empty() {
-        git.feed(
+        indexed(
             &["update-index", "--add", "--remove", "-z", "--stdin"],
-            paths,
+            Some(paths),
         )?;
     }
-    let tree = oid(git.run(&["write-tree"])?)?;
+    let tree = oid(indexed(&["write-tree"], None)?)?;
     let (name, email) = author_identity(&intent.entry.author);
     let msg = commit_message(&intent.entry.label, &intent.entry.lines, intent.entry.rev);
     let mut args = vec!["commit-tree", tree.as_str()];
@@ -316,6 +323,8 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date);
     let new = oid(git.call(command, None, git.timeout, &|| false)?)?;
+    super::git_lock::publish(git, "index", |p| fs::rename(&index, p), || Ok(()))?;
+    fs::remove_dir(stage).map_err(|why| why.to_string())?;
     git.move_main(&new, parent)?;
     Ok(new)
 }

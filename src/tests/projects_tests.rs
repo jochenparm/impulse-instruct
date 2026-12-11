@@ -910,3 +910,115 @@ fn loading_another_plugin_applies_only_the_small_slot_updates() {
         [3]
     );
 }
+
+#[test]
+fn a_confirmed_empty_checkpoint_stays_empty_when_the_helper_later_fails() {
+    use crate::engine::supervisor::CapturedStates;
+    let home = test_dir("folder-confirmed-empty");
+    let (_, projects) = start(&home);
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&input).unwrap();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down = failed.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            let fallback = if down.load(Ordering::Acquire) {
+                patch(1)
+            } else {
+                Vec::new()
+            };
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                unavailable: fallback.iter().map(|s| (s.0, s.1.clone())).collect(),
+                states: fallback,
+                _hold: None,
+            })
+        }),
+    );
+    projects.checkpoint("Empty patch", Author::User).unwrap();
+    failed.store(true, Ordering::Release);
+    let export = home.join("Empty.kmproj");
+    projects.export(&export, false).unwrap();
+    assert!(
+        decode(&std::fs::read(export).unwrap())
+            .unwrap()
+            .content
+            .states
+            .is_empty()
+    );
+    projects.close(WAIT).unwrap();
+    assert!(
+        reopen_repo(&home.join("projects/Pad"))
+            .unwrap()
+            .unwrap()
+            .content
+            .states
+            .is_empty()
+    );
+}
+
+#[test]
+fn switching_folders_retires_a_completed_rename_before_selecting_the_next_project() {
+    let home = test_dir("folder-stale-rename-selection");
+    let (_, projects) = start(&home);
+    projects.rename("Renamed").unwrap();
+    let intent = home.join("pending-project-rename");
+    std::fs::write(&intent, br#"["Untitled","Renamed"]"#).unwrap();
+    projects.duplicate("Selected", Author::User).unwrap();
+    assert!(!intent.exists());
+    projects.close(WAIT).unwrap();
+    let (_, reopened) = start(&home);
+    assert_eq!(reopened.status().name, "Selected");
+    reopened.close(WAIT).unwrap();
+}
+
+#[test]
+fn a_duplicate_that_cannot_be_read_leaves_no_staging_directory() {
+    let home = test_dir("folder-unreadable-copy");
+    let (_, projects) = start(&home);
+    projects.checkpoint("Before copy", Author::User).unwrap();
+    let root = home.join("projects");
+    let file = root.join("Untitled/project.json");
+    let valid = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"broken copy").unwrap();
+    assert!(projects.duplicate("Copy", Author::User).is_err());
+    let names = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    std::fs::write(file, valid).unwrap();
+    assert_eq!(names, ["Untitled"]);
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn a_newly_started_take_rolls_back_the_duplicate_and_reopens_the_source() {
+    let home = test_dir("folder-guarded-duplicate");
+    let (conductor, projects) = start(&home);
+    let at_boundary = conductor.clone();
+    capture_with(&projects, move |_, at| {
+        if at == crate::engine::supervisor::CaptureAt::Switch {
+            at_boundary
+                .shared()
+                .take_pending
+                .store(true, Ordering::Release);
+        }
+        Ok(Vec::new())
+    });
+    assert!(projects.duplicate("Guarded copy", Author::User).is_err());
+    assert_eq!(projects.status().name, "Untitled");
+    assert!(!home.join("projects/Guarded copy").exists());
+    conductor
+        .shared()
+        .take_pending
+        .store(false, Ordering::Release);
+    projects.close(WAIT).unwrap();
+    let (_, restored) = start(&home);
+    assert_eq!(restored.status().name, "Untitled");
+    restored.close(WAIT).unwrap();
+}

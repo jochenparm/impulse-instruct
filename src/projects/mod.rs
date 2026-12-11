@@ -5,6 +5,7 @@
 pub mod file;
 pub mod folder;
 pub mod git;
+mod git_lock;
 pub mod journal;
 mod lifecycle;
 pub mod recovery;
@@ -211,12 +212,12 @@ impl Handle {
         let mut states = if snapshot.as_ref().is_none_or(|s| !s.unavailable.is_empty()) {
             self.active().journal.states_at(view.session.project.rev)?
         } else {
-            Vec::new()
+            sound::StoredSounds::default()
         };
         if let Some(snapshot) = snapshot.as_mut() {
             sound::SoundUpdate::captured(snapshot).apply(&view.session.project, &mut states);
         }
-        let content = Content::of(&view.session.project, &view.session.perf, states);
+        let content = Content::of(&view.session.project, &view.session.perf, states.states);
         let bytes = encode(&content, None, false)?;
         crate::paths::write_file(path, &bytes, replace)
             .map_err(|why| format!("{} was not written: {why}", path.display()))

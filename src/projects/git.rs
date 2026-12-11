@@ -167,6 +167,7 @@ fn inspect_owner(dir: &Path) -> Result<Owner, String> {
             "refs",
             "refs/heads",
             "refs/tags",
+            "refs/tags/checkpoints",
             "info",
         ] {
             real_dir(&dir.join(".git").join(path))?;
@@ -186,6 +187,7 @@ fn inspect_owner(dir: &Path) -> Result<Owner, String> {
         }
         for rel in [
             "commondir",
+            "reftable",
             "objects/info/alternates",
             "objects/info/http-alternates",
         ] {
@@ -476,7 +478,11 @@ impl Git {
 
     /// The commit `refs/heads/main` names; `None` before the first one.
     pub fn main(&self) -> Result<Option<String>, Fail> {
-        let out = self.run(&["for-each-ref", "--format=%(objectname)", "refs/heads/main"])?;
+        self.reference("refs/heads/main")
+    }
+
+    fn reference(&self, reference: &str) -> Result<Option<String>, Fail> {
+        let out = self.run(&["for-each-ref", "--format=%(objectname)", reference])?;
         let oid = String::from_utf8_lossy(&out).trim().to_owned();
         if !oid.is_empty() {
             return super::transaction::oid(out).map(Some).map_err(Into::into);
@@ -485,14 +491,15 @@ impl Git {
         let packed = super::recovery::optional_bytes(&self.dir.join(".git/packed-refs"))?
             .unwrap_or_default();
         let packed = std::str::from_utf8(&packed).map_err(|e| e.to_string())?;
-        if super::recovery::file_type(&self.dir.join(".git/refs/heads/main"))?.is_some()
-            || packed
-                .lines()
-                .any(|line| line.ends_with(" refs/heads/main"))
+        if super::recovery::file_type(&self.dir.join(".git").join(reference))?.is_some()
+            || packed.lines().any(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, name)| name == reference)
+            })
         {
-            return Err(Fail::Error(
-                "refs/heads/main is there but cannot be read".into(),
-            ));
+            return Err(Fail::Error(format!(
+                "{reference} is there but cannot be read"
+            )));
         }
         Ok(None)
     }
@@ -501,16 +508,34 @@ impl Git {
     /// there is no branch yet).  A move that a stopped call made before it
     /// was stopped counts.
     pub fn move_main(&self, new: &str, old: Option<&str>) -> Result<(), Fail> {
-        let zero = "0".repeat(new.len());
-        let old = old.unwrap_or(&zero);
-        match self.run(&["update-ref", "refs/heads/main", new, old]) {
-            Ok(_) => Ok(()),
-            Err(fail) if self.main().ok().flatten().as_deref() == Some(new) => {
-                log::warn!("journal: {fail}, but the branch moved");
-                Ok(())
-            }
-            Err(fail) => Err(fail),
+        self.publish_ref("refs/heads/main", new, old, true)?;
+        if self.main()?.as_deref() != Some(new) {
+            return Err("Git did not retain the new project head".to_owned().into());
         }
+        Ok(())
+    }
+
+    fn publish_ref(
+        &self,
+        reference: &str,
+        new: &str,
+        old: Option<&str>,
+        replay: bool,
+    ) -> Result<(), Fail> {
+        super::transaction::oid(new.as_bytes().to_vec())?;
+        super::git_lock::publish(
+            self,
+            reference,
+            |p| std::fs::write(p, format!("{new}\n")),
+            || {
+                let current = self.reference(reference)?;
+                if current.as_deref() == old || (replay && current.as_deref() == Some(new)) {
+                    Ok(())
+                } else {
+                    Err(format!("{reference} already exists or changed during publication").into())
+                }
+            },
+        )
     }
 
     /// Every file of the commit `oid`.
@@ -631,8 +656,7 @@ impl Git {
                 write!(reference, "%{byte:02X}").expect("String write");
             }
         }
-        self.run(&["update-ref", &reference, head, &"0".repeat(head.len())])?;
-        Ok(())
+        self.publish_ref(&reference, head, None, false)
     }
 
     pub(super) fn checkpoints(&self) -> Result<Vec<String>, Fail> {

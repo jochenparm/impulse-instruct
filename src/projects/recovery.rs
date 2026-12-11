@@ -83,6 +83,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
         if let Owner::Foreign(why) = ownership {
             return Err(why.into());
         }
+        super::git_lock::retire(dir)?;
         if ownership == Owner::Unfinished {
             set_aside_git(dir)?;
         }

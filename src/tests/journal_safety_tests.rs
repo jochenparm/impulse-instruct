@@ -316,7 +316,7 @@ fn recovery_resuming_after_the_first_ref_move_creates_only_one_commit() {
         &root,
         "pause-after-ref",
         &format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = update-ref ]; then\n    git \"$@\" || exit 1\n    touch '{}'\n    exec sleep 15\n  fi\ndone\nexec git \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = for-each-ref ] && [ -f \"$GIT_DIR/refs/heads/main\" ]; then\n    git \"$@\" || exit 1\n    touch '{}'\n    exec sleep 15\n  fi\ndone\nexec git \"$@\"\n",
             marker.display()
         ),
     );
@@ -789,14 +789,14 @@ fn recovery_waits_for_a_git_a_killed_app_left_running() {
         return;
     }
     let root = test_dir("orphan");
-    let entered = root.join("in-update-ref");
+    let entered = root.join("checking-locked-ref");
     let slow_ref = write_script(
         &root,
         "slow-ref-git",
         &format!(
             "#!/bin/sh
 for arg in \"$@\"; do
-  if [ \"$arg\" = \"update-ref\" ]; then
+  if [ \"$arg\" = \"for-each-ref\" ] && [ -f \"$GIT_DIR/refs/heads/main.lock\" ]; then
     touch '{}'
     sleep 1
   fi
@@ -818,12 +818,21 @@ exec git \"$@\"
     wait_until("git to move the branch", Duration::from_secs(30), || {
         entered.exists()
     });
+    use std::os::unix::fs::MetadataExt;
+    let lock = dir.join(".git/refs/heads/main.lock");
+    let payload = dir.join("local/git-publication/payload");
+    assert_eq!(
+        lock.metadata().unwrap().ino(),
+        payload.metadata().unwrap().ino()
+    );
     // Only the app dies: its git goes on.
     child.kill().unwrap();
     child.wait().unwrap();
     let rec = reopen_repo(&dir)
         .unwrap()
         .expect("the commit the left git finished");
+    assert!(!lock.exists());
+    assert!(!payload.exists());
     assert_eq!(rec.rev, 1);
     let head = rec.head_oid.unwrap();
     assert_eq!(
@@ -1055,4 +1064,85 @@ fn reopening_a_journal_preserves_external_git_locks_and_refuses_shared_storage()
         assert!(matches!(owner(&dir), Owner::Foreign(_)), "accepted {rel}");
         std::fs::remove_file(marker).unwrap();
     }
+}
+
+#[test]
+fn an_invalid_folder_on_git_return_stays_intact_until_it_is_repaired() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("offline-invalid-resume");
+    let dir = root.join("project");
+    let exe = root.join("git-for-project");
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: exe.clone(),
+            ..Default::default()
+        },
+    );
+    let (mut session, _) = project_with_sound();
+    let tx = journal.sender();
+    tx.send(landed(session.clone(), 1, "First")).unwrap();
+    journal.flush(Duration::from_secs(8)).unwrap();
+    let file = dir.join("project.json");
+    let valid = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"repair this document").unwrap();
+    write_script(&root, "git-for-project", "#!/bin/sh\nexec git \"$@\"\n");
+    wait_until(
+        "invalid document to block Git resumption",
+        Duration::from_secs(8),
+        || journal.status().last_error.is_some(),
+    );
+    session.project.tempo.bpm = 157.0;
+    tx.send(landed(session, 2, "Later edit")).unwrap();
+    assert!(journal.flush(Duration::from_secs(8)).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"repair this document");
+    std::fs::write(&file, valid).unwrap();
+    wait_until(
+        "queued edit to follow the repaired root",
+        Duration::from_secs(8),
+        || {
+            journal.status().history_enabled
+                && serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap())
+                    .is_ok_and(|doc| doc["tempo"]["bpm"] == 157.0)
+        },
+    );
+    journal.close(None, Duration::from_secs(8));
+}
+
+#[test]
+fn recovery_retires_only_the_git_lock_linked_to_the_journal_receipt() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("own-git-lock");
+    let dir = root.join("project");
+    let (session, sounds) = project_with_sound();
+    save_project_step(&dir, Path::new("git"), &session, 1, Some(sounds));
+    let before = git_out(&dir, &["rev-parse", "main"]);
+    for rel in ["index", "refs/heads/main", "refs/tags/checkpoints/Take"] {
+        let lock = dir.join(".git").join(format!("{rel}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        for owned in [true, false] {
+            let receipt = dir.join("local/git-publication");
+            std::fs::create_dir(&receipt).unwrap();
+            std::fs::write(receipt.join("target"), rel).unwrap();
+            std::fs::write(receipt.join("payload"), b"prepared").unwrap();
+            if owned {
+                std::fs::hard_link(receipt.join("payload"), &lock).unwrap();
+            } else {
+                std::fs::write(&lock, b"prepared").unwrap();
+            }
+            reopen_repo(&dir).unwrap();
+            assert!(!receipt.exists());
+            if owned {
+                assert!(!lock.exists());
+            } else {
+                assert_eq!(std::fs::read(&lock).unwrap(), b"prepared");
+                std::fs::remove_file(&lock).unwrap();
+            }
+        }
+    }
+    assert_eq!(git_out(&dir, &["rev-parse", "main"]), before);
 }
