@@ -84,6 +84,69 @@ fn a_saved_project_holds_every_plugin_state_of_its_revision() {
 }
 
 #[test]
+fn a_reused_insert_on_another_strip_starts_and_checkpoints_without_the_old_sound() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let track = StripRef::Track { track: TRACK };
+    let insert = rig.insert_delay(track);
+    let slot = SlotKey::Insert { insert };
+    let quiet = 0.25f64.to_le_bytes().to_vec();
+    rig.supervisor.slot_set_state(slot, quiet.clone()).unwrap();
+    let original = rig.handle.view();
+    let next_rev = original.session.project.rev + 1;
+    let add = |strip| Command::AddInsert {
+        strip,
+        plugin: DELAY.into(),
+        at: None,
+    };
+    let handle = rig.handle.clone();
+    let (save, checkpoints) = crossbeam_channel::unbounded();
+    let wait = Duration::from_secs(5);
+    rig.supervisor.before_load(Arc::new(move |session, states| {
+        if session.project.rev == next_rev {
+            // Complete both Undos and the replacement while the supervisor is
+            // still reconciling the old track. It will next see Master directly.
+            for _ in 0..2 {
+                assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+            }
+            assert_eq!(
+                send(&handle, vec![add(StripRef::Master)]).unwrap().created,
+                [Created::Insert(insert)]
+            );
+        } else if session
+            .project
+            .master
+            .inserts
+            .first()
+            .is_some_and(|i| i.id == insert)
+        {
+            save.send(states).unwrap();
+        }
+    }));
+    rig.submit(vec![add(track)]);
+    let states = checkpoints.recv_timeout(wait).unwrap();
+    assert!(
+        states.iter().all(|(key, _, _)| *key != slot),
+        "checkpoint took the track's state for Master"
+    );
+    rig.wait_for("the replacement to run on Master", |s| {
+        s.iter()
+            .any(|i| i.slot == slot && i.strip == StripRef::Master && i.state == SlotState::Running)
+    });
+    assert_eq!(
+        rig.supervisor.slot_state(slot).unwrap(),
+        1.0f64.to_le_bytes()
+    );
+    // A bounce of the captured track project can still use its shelved state.
+    let old = rig
+        .supervisor
+        .states_for(&original.session.project)
+        .unwrap();
+    assert!(old.contains(&(slot, DELAY.into(), quiet)));
+}
+
+#[test]
 fn a_plugin_that_keeps_no_state_does_not_stop_a_save() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
@@ -217,7 +280,11 @@ fn nothing_of_the_project_before_is_left_to_listen_to() {
 /// A conductor with a synth and an effect on track 0, whose
 /// banks are published as the supervisor would.
 fn conducted() -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
-    let (handle, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    conducted_with(Box::new(|_| true))
+}
+
+fn conducted_with(known: conductor::Known) -> (Handle, InsertId, Arc<Parameters>, Arc<Parameters>) {
+    let (handle, _ports, _) = conductor::spawn(Session::default(), known);
     let tx = Transaction {
         author: Author::User,
         label: "setup".into(),
@@ -294,6 +361,71 @@ fn an_insert_takes_values_only_from_its_own_plugins_controls() {
     };
     let refused = send(&handle, vec![set]).unwrap_err();
     assert!(refused.to_string().contains("not running"), "{refused}");
+}
+
+#[test]
+fn a_queued_mixer_gesture_edits_only_its_original_running_insert() {
+    // Hold one plugin lookup ahead of the release until the same slot has restarted.
+    let wait = Duration::from_secs(5);
+    let (resume, permit) = crossbeam_channel::bounded(1);
+    let (handle, insert, _, bank) = conducted_with(Box::new(move |plugin| {
+        if plugin == "missing" {
+            permit.recv_timeout(wait).unwrap();
+            return false;
+        }
+        true
+    }));
+    let target = conductor::InsertParamTarget {
+        epoch: handle.view().epoch(),
+        strip: StripRef::Track { track: TRACK },
+        insert,
+        bank: bank.clone(),
+    };
+    let gain = || {
+        handle
+            .view()
+            .session
+            .project
+            .insert(insert)
+            .unwrap()
+            .2
+            .params
+            .get(&1)
+            .copied()
+    };
+    let before = bank.value(0);
+    assert!(target.preview(&handle, 1, 25.0));
+    send(&handle, vec![Command::SetTempo { bpm: 100.0 }]).unwrap();
+    handle.finish_insert_param(target.clone(), 1, 25.0, before, "gain".into());
+    send(&handle, vec![Command::Stop]).unwrap();
+    assert_eq!(gain(), Some(25.0));
+    assert_eq!(
+        handle.undo().recv_timeout(wait).unwrap().as_deref(),
+        Some("Set gain")
+    );
+    assert_eq!(gain(), Some(before));
+
+    assert!(target.preview(&handle, 1, 75.0));
+    let rev = handle.view().session.project.rev;
+    handle.user(
+        "Lookup",
+        Command::AddInsert {
+            strip: StripRef::Master,
+            plugin: "missing".into(),
+            at: None,
+        },
+    );
+    handle.finish_insert_param(target.clone(), 1, 75.0, before, "gain".into());
+    let replacement = Arc::new(Parameters::new(bank.plugin.clone(), bank.info.clone()));
+    handle
+        .shared()
+        .publish_insert_controls([(insert, replacement.clone())].into_iter());
+    assert!(!target.preview(&handle, 1, 80.0));
+    resume.send(()).unwrap();
+    send(&handle, vec![Command::Stop]).unwrap();
+    assert_eq!(handle.view().session.project.rev, rev);
+    assert_eq!(gain(), Some(before));
+    assert_eq!(replacement.value(0), before);
 }
 
 #[test]
