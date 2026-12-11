@@ -17,7 +17,6 @@ use crate::{
 struct Band {
     jam: bool,
     heat: f32,
-    section: String,
     sections: Option<Sections>,
     agents: Vec<(String, Activity)>,
 }
@@ -37,7 +36,6 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
     let band = workspace.agent.status(|s| Band {
         jam: s.jam,
         heat: s.heat,
-        section: s.section.clone(),
         sections: s.sections.clone(),
         agents: std::iter::once(PRODUCER.to_owned())
             .chain(s.players.iter().filter(|name| *name != PRODUCER).cloned())
@@ -158,7 +156,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     });
                     stage.ribbon(ui);
                     if kit::pill(ui, "stage.jam", "Jam", stage.band.jam).clicked() {
-                        workspace.agent.jam(!stage.band.jam);
+                        workspace.agent.jam_in(view.epoch(), !stage.band.jam);
                     }
                 });
             });
@@ -199,6 +197,7 @@ impl Stage<'_> {
 
     fn countdown(&self) -> String {
         match &self.band.sections {
+            Some(s) if s.held => "Section held".into(),
             Some(_) if self.band.heat == 0.0 => "Heat at zero · section parked".into(),
             Some(s) => {
                 let left = u64::from(s.switch_bar).saturating_sub(self.bar());
@@ -222,35 +221,21 @@ impl Stage<'_> {
         named(
             ui,
             "stage.current",
-            RichText::new(text).size(t::DISPLAY).strong(),
+            RichText::new(text)
+                .size(t::DISPLAY)
+                .variation(b"wght", t::WEIGHT_BOLD),
         );
-        if self.band.jam {
-            let tempo = self.project.tempo;
-            let beat = (self.tick % u64::from(tempo.bar_ticks())) * u64::from(tempo.num)
-                / u64::from(tempo.bar_ticks());
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), t::SPACE_LG), Sense::hover());
-            let beats = usize::from(tempo.num);
-            for n in 0..beats {
-                let l = egui::lerp(rect.x_range(), n as f32 / beats as f32);
-                let r = egui::lerp(rect.x_range(), (n + 1) as f32 / beats as f32) - t::SPACE_XS;
-                if r > l {
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(pos2(l, rect.top()), pos2(r, rect.bottom())),
-                        t::RADIUS_SMALL,
-                        if n as u64 <= beat {
-                            t::TEXT
-                        } else {
-                            t::CONTROL
-                        },
-                    );
-                }
-            }
-            named(
-                ui,
-                "stage.progress",
-                RichText::new(&self.band.section).monospace(),
-            );
+        if let Some(section) = &self.band.sections {
+            let elapsed = self.bar().saturating_sub(u64::from(section.start_bar));
+            let bars = section.switch_bar.saturating_sub(section.start_bar).max(1);
+            let progress = if section.held {
+                format!("Held · bar {}", elapsed + 1)
+            } else {
+                let current = elapsed.min(u64::from(bars - 1)) as u32 + 1;
+                super::band::segments(ui, current, bars);
+                format!("bar {current} of {bars}")
+            };
+            named(ui, "stage.progress", RichText::new(progress).monospace());
         }
     }
 
@@ -267,7 +252,7 @@ impl Stage<'_> {
                         ui,
                         "stage.position",
                         RichText::new(format!("{}.{}", self.bar() + 1, beat))
-                            .monospace()
+                            .family(kit::font::numeric_medium())
                             .size(t::NUMERAL_DISPLAY),
                     );
                     named(
@@ -293,10 +278,10 @@ impl Stage<'_> {
         named(
             ui,
             "stage.next",
-            RichText::new(scene_name(self.next_scene(), "—"))
+            RichText::new(scene_name(self.next_scene(), "Waiting"))
                 .size(t::DISPLAY)
                 .color(t::TEXT_MUTED)
-                .strong(),
+                .variation(b"wght", t::WEIGHT_BOLD),
         );
         named(
             ui,
@@ -311,6 +296,7 @@ impl Stage<'_> {
                             ui,
                             &format!("{name} {}", self.delivery(name)),
                             t::AGENT_TEXT,
+                            t::CONTROL,
                         );
                     }
                 }
@@ -439,7 +425,7 @@ impl Stage<'_> {
                 self.player_part(ui, name, &tracks, height * t::STAGE_PREVIEW_SHARE);
                 for tr in &tracks {
                     ui.horizontal_wrapped(|ui| {
-                        badge(ui, &tr.name, track_color(tr));
+                        badge(ui, &tr.name, t::GROUND, track_color(tr));
                         if let Some(level) = self
                             .levels
                             .iter()
@@ -519,7 +505,9 @@ impl Stage<'_> {
                     if let Some(s) = &self.band.sections
                         && (owed || prepared)
                     {
-                        let when = if self.band.heat == 0.0 {
+                        let when = if s.held {
+                            "Section held".into()
+                        } else if self.band.heat == 0.0 {
                             "Section parked".into()
                         } else {
                             format!(
@@ -540,16 +528,16 @@ impl Stage<'_> {
     }
 }
 
-fn badge(ui: &mut Ui, text: &str, color: Color32) {
+fn badge(ui: &mut Ui, text: &str, ink: Color32, fill: Color32) {
     Frame::new()
-        .fill(t::CONTROL)
+        .fill(fill)
         .corner_radius(t::RADIUS_PILL)
         .inner_margin(egui::Margin::symmetric(
             t::SPACE_SM as i8,
             t::SPACE_XS as i8,
         ))
         .show(ui, |ui| {
-            ui.colored_label(color, text);
+            ui.colored_label(ink, text);
         });
 }
 

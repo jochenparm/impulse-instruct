@@ -172,6 +172,19 @@ fn ci_next_stage_room() {
             .then_some(())
     });
     app.shot("stage-warm");
+    app.click(&app.by_id("view.scenes"));
+    app.click(&app.by_id("band.jam.hold"));
+    app.until("the band holds the section", 5.0, |a| {
+        (a.tree().by_id("band.jam.hold")?.toggled == Some(true)).then_some(())
+    });
+    app.click(&app.by_id("view.stage"));
+    app.until("Stage drops the old deadline while held", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("stage.countdown")?.name()? == "Section held"
+            && t.by_id("stage.agent.Keys.landing")?.name()? == "Section held"
+            && t.by_id("stage.progress")?.name()?.starts_with("Held · bar"))
+        .then_some(())
+    });
     app.click(&app.by_id("stage.jam"));
     app.find("Jam off");
     app.click(&app.by_id("view.scenes"));
