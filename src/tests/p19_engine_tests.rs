@@ -941,3 +941,41 @@ fn a_state_is_given_again_while_a_change_the_plugin_reported_is_pending() {
     // is not `saved`.
     assert!(needs_state(Some(old), Some(Instant::now()), old));
 }
+
+#[test]
+fn the_journals_read_of_the_states_captures_nothing() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let instrument = SlotKey::Instrument { track: TRACK };
+    rig.supervisor
+        .set_state(TRACK, sine_state(0.25, 0.0))
+        .unwrap();
+    let rev = rig.rev();
+    let known = vec![(instrument, SINE.to_string(), sine_state(0.25, 0.0))];
+    assert_eq!(rig.supervisor.last_known_states(rev).unwrap(), known);
+
+    // The sound moves without a command, as a knob in the plugin's window
+    // does: a change the supervisor has not captured yet.
+    let bank = rig.handle.shared().controls(TRACK, SINE).unwrap();
+    bank.preview(1, 0.5);
+    super::p4::wait_gain(&mut rig, 0.5);
+    let changes = rig.supervisor.state_changes();
+    for _ in 0..2 {
+        assert_eq!(
+            rig.supervisor.last_known_states(rev).unwrap(),
+            known,
+            "the journal's read captured the plugin"
+        );
+    }
+    assert_eq!(rig.supervisor.state_changes(), changes);
+
+    // A save's capture takes the new sound; from then on it is known.
+    let saved = rig.supervisor.project_states(rev).unwrap();
+    assert_eq!(
+        saved,
+        vec![(instrument, SINE.to_string(), sine_state(0.5, 0.0))]
+    );
+    assert_eq!(rig.supervisor.last_known_states(rev).unwrap(), saved);
+    assert!(rig.supervisor.last_known_states(rev + 1).is_err());
+}
