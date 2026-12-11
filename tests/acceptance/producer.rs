@@ -33,6 +33,16 @@ pub fn ask(app: &App, request: &str) {
     app.key("Escape");
 }
 
+/// Asks the Producer `request` on the new window's ask line: Shift+Enter
+/// always asks, whatever the words.
+pub fn ask_next(app: &App, request: &str) {
+    app.click(&app.by_id("ask.input"));
+    app.type_text(request);
+    app.key("shift+Return");
+    // The line keeps the focus, and the window's keys need it free.
+    app.key("Escape");
+}
+
 /// Whether a line of the window contains `text`.
 pub fn shows(app: &App, text: &str) -> bool {
     let tree = app.tree();
@@ -129,15 +139,17 @@ pub fn billed(budget: f64) -> Opts {
     }
 }
 
-/// The panel names a real model for the Producer's last turn, not a
-/// stand-in.
+/// The top bar names a real model for the Producer's last turn, not a
+/// stand-in, and shows what the session spent.
 pub fn assert_real_model(app: &App) {
-    let line = app.until("the model's name", 10.0, |a| {
-        a.spend_line().filter(|l| l.contains(", $"))
+    let (model, spent) = app.until("the model's name and the spend", 10.0, |a| {
+        let tree = a.tree();
+        let model = tree.by_id("spend.model")?.name()?.to_owned();
+        let spent = tree.by_id("spend.session")?.name()?.to_owned();
+        Some((model, spent))
     });
-    let model = line.split(", $").next().unwrap_or_default();
     assert!(
-        !["mock", "script"].contains(&model) && report::spent_usd(&line).is_some(),
-        "the Producer ran on {line:?}"
+        !["mock", "script"].contains(&model.as_str()) && report::spent_usd(&spent).is_some(),
+        "the Producer ran on {model:?}, {spent:?}"
     );
 }
