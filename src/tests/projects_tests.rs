@@ -40,6 +40,7 @@ fn capture_with(
                 engine_instance: ENGINE,
                 sequence: 0,
                 states: read(revision, at)?,
+                unavailable: Vec::new(),
                 _hold: None,
             })
         }),
@@ -514,6 +515,7 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
                 engine_instance: ENGINE,
                 sequence,
                 states,
+                unavailable: Vec::new(),
                 _hold: None,
             })
         }),
@@ -592,6 +594,7 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
                 engine_instance: ENGINE,
                 sequence,
                 states,
+                unavailable: Vec::new(),
                 _hold: None,
             })
         }),
@@ -632,6 +635,7 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
                 engine_instance: ENGINE,
                 sequence: 4,
                 states: Vec::new(),
+                unavailable: Vec::new(),
                 _hold: None,
             })
         }),
@@ -670,4 +674,239 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
     flush(4);
     assert!(!sound.exists());
     projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn a_close_rejects_later_edits_before_awaiting_the_final_plugin_bytes() {
+    use crate::engine::supervisor::CaptureAt;
+    use crossbeam_channel::bounded;
+    let home = test_dir("folder-close-admission");
+    let (conductor, projects) = start(&home);
+    add(&conductor, "Before close");
+    let (entered, waiting) = bounded(1);
+    let (release, resume) = bounded(1);
+    capture_with(&projects, move |_, at| {
+        if at == CaptureAt::Close {
+            entered.send(()).unwrap();
+            resume.recv_timeout(WAIT).unwrap();
+        }
+        Ok(Vec::new())
+    });
+    let closing = std::thread::spawn(move || projects.close(WAIT));
+    waiting.recv_timeout(WAIT).unwrap();
+    let attempt = conductor
+        .submit(tx_by(
+            Author::Api,
+            "Late",
+            vec![Command::SetTempo { bpm: 159.0 }],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap();
+    release.send(()).unwrap();
+    let result = closing.join().unwrap();
+    assert!(attempt.is_err(), "late edit was acknowledged");
+    result.unwrap();
+    let recovered = reopen_repo(&home.join("projects/Untitled"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.content.project.tracks[0].name, "Before close");
+    assert_ne!(recovered.content.project.tempo.bpm, 159.0);
+}
+
+#[test]
+fn a_refused_new_or_import_never_publishes_its_destination() {
+    let home = test_dir("folder-unpublished-destination");
+    let (_, projects) = start(&home);
+    let file = home.join("Keys.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    capture_with(&projects, |_, _| Err("capture unavailable".into()));
+    assert!(projects.new_project(Author::User).is_err());
+    assert!(projects.import(&file).is_err());
+    assert!(projects.duplicate("Copy", Author::User).is_err());
+    assert_eq!(
+        projects
+            .list()
+            .unwrap()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Untitled"]
+    );
+}
+
+#[test]
+fn a_refused_rename_keeps_the_same_project_folder_and_name() {
+    let home = test_dir("folder-rename-refusal");
+    let (_, projects) = start(&home);
+    let pointer = home.join("current-project");
+    std::fs::remove_file(&pointer).unwrap();
+    std::fs::create_dir(&pointer).unwrap();
+    assert!(projects.rename("Renamed").is_err());
+    assert_eq!(projects.status().name, "Untitled");
+    assert!(home.join("projects/Untitled").is_dir());
+    assert!(!home.join("projects/Renamed").exists());
+}
+
+#[test]
+fn startup_finishes_an_interrupted_rename_before_considering_legacy_files() {
+    for moved in [false, true] {
+        let home = test_dir("folder-rename-interrupted");
+        let (conductor, projects) = start(&home);
+        add(&conductor, "Keep this track");
+        projects.close(WAIT).unwrap();
+        let root = home.join("projects");
+        std::fs::write(
+            root.join("Untitled.kmproj"),
+            encode(&full_content(7), None, false).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("pending-project-rename"),
+            br#"["Untitled","Quartet"]"#,
+        )
+        .unwrap();
+        if moved {
+            std::fs::rename(root.join("Untitled"), root.join("Quartet")).unwrap();
+        }
+        let (loaded, projects) = start(&home);
+        assert_eq!(
+            loaded.view().session.project.tracks[0].name,
+            "Keep this track"
+        );
+        let expected = if moved { "Quartet" } else { "Untitled" };
+        assert_eq!(projects.status().name, expected);
+        assert_eq!(
+            std::fs::read_to_string(home.join("current-project")).unwrap(),
+            expected
+        );
+        assert!(!home.join("pending-project-rename").exists());
+        projects.close(WAIT).unwrap();
+    }
+}
+
+#[test]
+fn close_spends_its_budget_waiting_for_an_existing_operation() {
+    use crossbeam_channel::bounded;
+    let home = test_dir("folder-close-budget");
+    let (conductor, projects) = start(&home);
+    let (entered, waiting) = bounded(1);
+    let (release, resume) = bounded(1);
+    let once = std::sync::Once::new();
+    capture_with(&projects, move |_, _| {
+        once.call_once(|| {
+            entered.send(()).unwrap();
+            resume.recv_timeout(WAIT).unwrap();
+        });
+        Ok(Vec::new())
+    });
+    let checkpoint = projects.clone();
+    let writing = std::thread::spawn(move || checkpoint.checkpoint("Before close", Author::User));
+    waiting.recv_timeout(WAIT).unwrap();
+    let close = projects.clone();
+    let (send, received) = bounded(1);
+    let closing =
+        std::thread::spawn(move || send.send(close.close(Duration::from_millis(40))).unwrap());
+    let refused = received.recv_timeout(Duration::from_millis(500));
+    release.send(()).unwrap();
+    writing.join().unwrap().unwrap();
+    closing.join().unwrap();
+    assert!(matches!(refused, Ok(Err(_))));
+    add(&conductor, "Still editable");
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn an_unavailable_helper_preserves_the_checkpoint_sound_in_export_and_close() {
+    use crate::engine::supervisor::CapturedStates;
+    let home = test_dir("folder-down-helper");
+    let (_, projects) = start(&home);
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&input).unwrap();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unavailable = down.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            let down = unavailable.load(Ordering::Acquire);
+            let states = patch(if down { 1 } else { 9 });
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                unavailable: if down {
+                    vec![(states[0].0, states[0].1.clone())]
+                } else {
+                    Vec::new()
+                },
+                states,
+                _hold: None,
+            })
+        }),
+    );
+    projects.checkpoint("Live sound", Author::User).unwrap();
+    down.store(true, Ordering::Release);
+    let exported = home.join("Portable.kmproj");
+    projects.export(&exported, false).unwrap();
+    assert_eq!(
+        decode(&std::fs::read(exported).unwrap())
+            .unwrap()
+            .content
+            .states,
+        patch(9)
+    );
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        reopen_repo(&home.join("projects/Pad"))
+            .unwrap()
+            .unwrap()
+            .content
+            .states,
+        patch(9)
+    );
+}
+
+#[test]
+fn loading_another_plugin_applies_only_the_small_slot_updates() {
+    use crate::projects::journal::LARGE_STATE_BYTES;
+    use crate::projects::sound::SoundUpdate;
+    let home = test_dir("folder-before-load-sparse");
+    let (conductor, projects) = start(&home);
+    let mut pad = full_content(1);
+    let insert = SlotKey::Insert {
+        insert: crate::model::InsertId(5),
+    };
+    pad.states.push((insert, "clap:fx".into(), vec![7]));
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&pad, None, false).unwrap()).unwrap();
+    let rev = projects.import(&input).unwrap();
+    let update = |seeds| {
+        conductor
+            .persist_sounds(rev, None, SoundUpdate::BeforeLoad(seeds), None)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+    };
+    let folder = home.join("projects/Pad/states");
+    let mut big = patch(8);
+    big[0].2.resize(LARGE_STATE_BYTES + 1, 8);
+    update(big);
+    assert_eq!(
+        std::fs::read(folder.join("instrument-0.state")).unwrap(),
+        [1]
+    );
+    assert_eq!(std::fs::read(folder.join("insert-5.state")).unwrap(), [7]);
+    update(vec![(insert, "clap:fx".into(), Vec::new())]);
+    assert!(!folder.join("insert-5.state").exists());
+    assert_eq!(
+        std::fs::read(folder.join("instrument-0.state")).unwrap(),
+        [1]
+    );
+    update(patch(3));
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        std::fs::read(folder.join("instrument-0.state")).unwrap(),
+        [3]
+    );
 }

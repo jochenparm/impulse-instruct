@@ -116,7 +116,12 @@ impl Handle {
         supervisor.before_load_with_sequence(move |session, states, sequence| {
             let stamp = (instance, sequence);
             if let Err(why) = conductor
-                .persist_sounds(session.project.rev, Some(stamp), Some(states), None)
+                .persist_sounds(
+                    session.project.rev,
+                    Some(stamp),
+                    sound::SoundUpdate::BeforeLoad(states),
+                    None,
+                )
                 .recv_timeout(Duration::from_secs(3))
                 .map_err(|e| e.to_string())
                 .and_then(|r| r)
@@ -192,9 +197,9 @@ impl Handle {
         valid_name(name)?;
         let mut current = self.active();
         if current.name != name {
-            self.0.directory.rename(&mut current, name)?;
+            let result = self.0.directory.rename(&mut current, name);
             *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = current;
-            self.0.directory.remember(name)?;
+            result?;
         }
         Ok(name.to_owned())
     }
@@ -202,11 +207,15 @@ impl Handle {
     /// Paths are accepted only by the window's explicit export and import operations.
     pub fn export(&self, path: &Path, replace: bool) -> Result<(), String> {
         let _op = self.operation()?;
-        let (view, snapshot) = self.capture(CaptureAt::Checkpoint, lifecycle::WAIT)?;
-        let states = match snapshot {
-            Some(snapshot) => snapshot.states,
-            None => self.active().journal.states_at(view.session.project.rev)?,
+        let (view, mut snapshot) = self.capture(CaptureAt::Checkpoint, lifecycle::WAIT)?;
+        let mut states = if snapshot.as_ref().is_none_or(|s| !s.unavailable.is_empty()) {
+            self.active().journal.states_at(view.session.project.rev)?
+        } else {
+            Vec::new()
         };
+        if let Some(snapshot) = snapshot.as_mut() {
+            sound::SoundUpdate::captured(snapshot).apply(&view.session.project, &mut states);
+        }
         let content = Content::of(&view.session.project, &view.session.perf, states);
         let bytes = encode(&content, None, false)?;
         crate::paths::write_file(path, &bytes, replace)
@@ -230,13 +239,32 @@ impl Handle {
     }
 
     pub fn close(&self, timeout: Duration) -> Result<(), String> {
-        let mut op = self.operation()?;
-        let current = self.active();
         let deadline = Instant::now() + timeout;
-        let (_rev, _source) = self.persist(CaptureAt::Close, None, timeout)?;
-        current
-            .journal
-            .finish(None, deadline.saturating_duration_since(Instant::now()))?;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let guard = loop {
+            match self.0.operations.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if remaining().is_zero() => {
+                    return Err("A project operation is still in progress".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(remaining().min(Duration::from_millis(5)));
+                }
+            }
+        };
+        let mut op = self.check_owner(guard)?;
+        let capture = self
+            .0
+            .conductor
+            .set_closing(true)
+            .recv_timeout(remaining())
+            .map_err(|why| why.to_string())
+            .and_then(|()| self.persist(CaptureAt::Close, None, remaining()));
+        let (_rev, _source) = capture.inspect_err(|_| {
+            self.0.conductor.set_closing(false);
+        })?;
+        self.active().journal.finish(None, remaining())?;
         op.owner.take();
         Ok(())
     }
@@ -251,6 +279,13 @@ impl Handle {
 
     fn operation(&self) -> Result<Operation<'_>, String> {
         let guard = self.0.operations.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_owner(guard)
+    }
+
+    fn check_owner<'a>(
+        &'a self,
+        guard: MutexGuard<'a, Option<std::fs::File>>,
+    ) -> Result<Operation<'a>, String> {
         if guard.is_none() {
             return Err("The project is closed".into());
         }
@@ -296,8 +331,8 @@ impl Handle {
         prepare: impl FnOnce() -> Result<OpenFolder, String>,
     ) -> Result<u64, String> {
         self.wait_for_take()?;
-        let next = prepare()?;
         let (rev, _source) = self.persist(CaptureAt::Switch, None, lifecycle::WAIT)?;
+        let next = prepare()?;
         self.install(&next, author, Some(rev))
     }
 }

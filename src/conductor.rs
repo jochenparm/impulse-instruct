@@ -72,6 +72,7 @@ pub type Reply = Sender<Result<Done, Refusal>>;
 
 /// Why a transaction that waited for its bar line is refused when the
 /// project it was meant for is replaced.
+const CLOSING: &str = "The project is closing";
 pub const REPLACED: &str = "another project was opened, so nothing was applied";
 
 /// Why an interactive project replacement must wait for the take to end.
@@ -170,6 +171,7 @@ pub struct CursorMove {
 }
 
 pub enum Request {
+    SetClosing(bool, Sender<()>),
     /// Install a window wakeup for whole-project changes.
     OnProjectOpened {
         seen_epoch: u64,
@@ -238,7 +240,7 @@ pub enum Request {
     PersistJournal {
         rev: u64,
         stamp: Option<(u64, u64)>,
-        states: Option<Vec<Seed>>,
+        states: crate::projects::sound::SoundUpdate,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
     },
@@ -958,6 +960,12 @@ impl Handle {
         outcome
     }
 
+    pub(crate) fn set_closing(&self, closing: bool) -> Receiver<()> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::SetClosing(closing, reply));
+        result
+    }
+
     pub(crate) fn cursor_writer(&self, tx: Sender<CursorMove>) {
         let _ = self.requests.send(Request::CursorWriter(tx));
     }
@@ -987,14 +995,14 @@ impl Handle {
         &self,
         rev: u64,
         stamp: Option<(u64, u64)>,
-        states: Option<Vec<Seed>>,
+        states: impl Into<crate::projects::sound::SoundUpdate>,
         checkpoint: Option<(String, Author)>,
     ) -> Receiver<Result<(), String>> {
         let (reply, result) = bounded(1);
         let _ = self.requests.send(Request::PersistJournal {
             rev,
             stamp,
-            states,
+            states: states.into(),
             checkpoint,
             reply,
         });
@@ -1024,6 +1032,7 @@ struct BarSwitch {
 }
 
 struct Conductor {
+    closing: bool,
     tempo_source: Option<(ClockSource, f64)>,
     transport_source: Option<ClockSource>,
     song: Option<Arc<SongPlay>>,
@@ -1103,6 +1112,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         journal: None,
         sounds: Default::default(),
         cursor_writer: None,
+        closing: false,
     };
     conductor.send_snapshot(None);
     conductor.publish();
@@ -1133,12 +1143,15 @@ impl Conductor {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             while self.retired.pop().is_ok() {}
-            self.land_pending();
-            if self
-                .shared
-                .clock
-                .song_finished
-                .swap(false, Ordering::AcqRel)
+            if !self.closing {
+                self.land_pending();
+            }
+            if !self.closing
+                && self
+                    .shared
+                    .clock
+                    .song_finished
+                    .swap(false, Ordering::AcqRel)
                 && self.session.perf.playing
                 && self.song.is_some()
             {
@@ -1152,6 +1165,23 @@ impl Conductor {
 
     fn serve(&mut self, request: Request) {
         match request {
+            Request::SetClosing(closing, reply) => {
+                self.closing = closing;
+                if closing {
+                    for (_, reply, _) in self.pending.drain(..) {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(Refusal::Invalid(CLOSING.into())));
+                        }
+                    }
+                    self.pending_bar = None;
+                }
+                let _ = reply.send(());
+            }
+            Request::ExternalTempo(..)
+            | Request::ExternalTransport { .. }
+            | Request::ClockLost(_)
+            | Request::Learned { .. }
+                if self.closing => {}
             Request::ExternalTempo(source, bpm) => self.set_clock_tempo(source, bpm),
             Request::ClockLost(source) => {
                 if self.transport_source == Some(source) && self.session.perf.playing {
@@ -1244,7 +1274,10 @@ impl Conductor {
             }
             Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
             Request::ApplyCursor(action, rev, stamp, reply) => {
-                let result = if self.session.project.rev == rev && self.sounds.accepts(stamp) {
+                let result = if !self.closing
+                    && self.session.project.rev == rev
+                    && self.sounds.accepts(stamp)
+                {
                     self.move_cursor(action)
                 } else {
                     None
@@ -1269,7 +1302,9 @@ impl Conductor {
                 self.project_wakeup = Some(wake);
             }
             Request::Open(session, states, author, label, reply) => {
-                let _ = reply.send(self.open(*session, states, author, label));
+                if !self.closing {
+                    let _ = reply.send(self.open(*session, states, author, label));
+                }
             }
             Request::OpenAtRevision {
                 rev,
@@ -1280,7 +1315,9 @@ impl Conductor {
                 journal,
                 reply,
             } => {
-                let result = if self.session.perf.playing && self.session.perf.record.is_some() {
+                let result = if self.closing {
+                    Err(CLOSING)
+                } else if self.session.perf.playing && self.session.perf.record.is_some() {
                     Err(RECORDING)
                 } else if self.shared.take_pending.load(Ordering::Acquire) {
                     Err(TAKE_PENDING)
@@ -1329,7 +1366,8 @@ impl Conductor {
         reply: Option<Sender<Option<String>>>,
     ) {
         let reply = reply.unwrap_or_else(|| bounded(1).0);
-        if epoch.is_some_and(|e| e != self.epoch())
+        if self.closing
+            || epoch.is_some_and(|e| e != self.epoch())
             || revision.is_some_and(|r| r != self.session.project.rev)
         {
             let _ = reply.send(None);
@@ -1402,12 +1440,16 @@ impl Conductor {
     /// here: requests arrive in order, so nothing prepared for a project
     /// that went can land on the one that came.
     fn still_open(&self, epoch: Option<u64>, tx: &Transaction, reply: Option<&Reply>) -> bool {
-        if epoch.is_none_or(|epoch| epoch == self.epoch()) {
+        let why = if self.closing {
+            CLOSING
+        } else if epoch.is_some_and(|epoch| epoch != self.epoch()) {
+            REPLACED
+        } else {
             return true;
-        }
-        log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
+        };
+        log::warn!("{} refused ({}): {why}", tx.author, tx.label);
         if let Some(reply) = reply {
-            let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
+            let _ = reply.send(Err(Refusal::Invalid(why.into())));
         }
         false
     }

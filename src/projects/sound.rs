@@ -1,4 +1,5 @@
 //! Order native edits with project revisions on the conductor. Only the folder worker writes.
+use crate::engine::supervisor::Seed;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,5 +88,68 @@ impl SoundOrder {
             }
             _ => false,
         }
+    }
+}
+
+/// A forced snapshot replaces all available slots. Before a load, the engine reports
+/// only the small slots it sampled, so omission retains the previous bytes.
+pub enum SoundUpdate {
+    Stored,
+    Complete {
+        states: Vec<Seed>,
+        unavailable: Vec<(SlotKey, String)>,
+    },
+    BeforeLoad(Vec<Seed>),
+}
+
+impl From<Option<Vec<Seed>>> for SoundUpdate {
+    fn from(states: Option<Vec<Seed>>) -> Self {
+        match states {
+            Some(states) => Self::Complete {
+                states,
+                unavailable: Vec::new(),
+            },
+            None => Self::Stored,
+        }
+    }
+}
+
+impl SoundUpdate {
+    pub(super) fn captured(capture: &mut crate::engine::supervisor::CapturedStates) -> Self {
+        Self::Complete {
+            states: std::mem::take(&mut capture.states),
+            unavailable: std::mem::take(&mut capture.unavailable),
+        }
+    }
+
+    pub(super) fn apply(self, project: &Project, known: &mut Vec<Seed>) {
+        match self {
+            Self::Stored => return,
+            Self::Complete {
+                states,
+                unavailable,
+            } => {
+                let mut next = super::file::kept(project, &states);
+                for (slot, plugin) in unavailable {
+                    if let Some(saved) = known.iter().find(|s| s.0 == slot && s.1 == plugin) {
+                        next.retain(|s| s.0 != slot);
+                        next.push(saved.clone());
+                    }
+                }
+                *known = next;
+            }
+            Self::BeforeLoad(states) => {
+                for seed in super::file::kept(project, &states) {
+                    if !super::journal::keep_state(seed.2.len(), false) {
+                        continue;
+                    }
+                    known.retain(|s| s.0 != seed.0);
+                    if !seed.2.is_empty() {
+                        known.push(seed);
+                    }
+                }
+            }
+        }
+        known.sort_by_key(|s| s.0);
     }
 }

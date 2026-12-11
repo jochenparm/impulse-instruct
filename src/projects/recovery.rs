@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::file::Content;
 use super::folder::{Files, is_local, read};
-use super::git::{Fail, Git, INIT_PENDING, Owner, clean_stale_locks, git_supported, owner, probe};
+use super::git::{Fail, Git, INIT_PENDING, Owner, git_supported, owner, probe};
 use super::journal::{DEFAULT_GIT_TIMEOUT, parse_commit_message};
 use super::transaction::{self, project_path};
 use crate::command::{Author, digest::LogEntry};
@@ -34,13 +34,14 @@ pub(super) enum Halt {
     /// It is not the journal's: nothing is written there.
     Foreign(String),
     /// Reading it failed: nothing is written until it succeeds.
-    Failed(String),
+    Failed(Fail),
 }
 
 impl From<Halt> for String {
     fn from(halt: Halt) -> String {
         match halt {
-            Halt::Foreign(why) | Halt::Failed(why) => why,
+            Halt::Foreign(why) => why,
+            Halt::Failed(fail) => fail.to_string(),
         }
     }
 }
@@ -89,9 +90,6 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             fs::remove_file(dir.join(INIT_PENDING)).map_err(|e| e.to_string())?;
         }
         let existing_git = file_type(&dir.join(".git"))?.is_some();
-        if history && existing_git {
-            clean_stale_locks(dir)?;
-        }
         drop(idle);
         transaction::resume(git, history)?;
         let mut leftovers = Vec::new();
@@ -165,7 +163,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             disk,
         ))
     };
-    run().map_err(|e| Halt::Failed(e.to_string()))
+    run().map_err(Halt::Failed)
 }
 
 /// Move an unfinished `.git` into `local/`, out of the way of a new one.
@@ -278,7 +276,11 @@ pub(super) fn file_type(path: &Path) -> Result<Option<fs::FileType>, String> {
 
 /// Open only a regular file. O_NONBLOCK also prevents a substituted FIFO from hanging startup.
 pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    let mut f = fs::File::options()
+    read_regular_limit(path, u64::MAX)
+}
+
+pub(super) fn read_regular_limit(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let f = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -289,7 +291,10 @@ pub(super) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
         )));
     }
     let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(io::Error::other(format!("{} is too large", path.display())));
+    }
     Ok(bytes)
 }
 
@@ -302,7 +307,7 @@ pub(super) fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub(super) fn checked_file(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    if !project_path(rel) {
+    if !project_path(rel)? {
         return Err(format!("Unexpected project file {rel}"));
     }
     let mut path = root.to_path_buf();
@@ -435,7 +440,7 @@ fn project_files(dir: &Path, leftovers: &mut Vec<fs::DirEntry>) -> Result<Files,
                 )
             {
                 leftovers.push(entry);
-            } else if project_path(rel) {
+            } else if project_path(rel)? {
                 out.insert(
                     rel.to_owned(),
                     read_regular(&path).map_err(|e| e.to_string())?,
@@ -465,7 +470,9 @@ pub(super) fn duplicate_folder(from: &Path, to: &Path) -> Result<(), String> {
                 fs::create_dir(to.join(&next))?;
                 copy_tree(from, to, &next)?;
             } else if ty.is_file() {
-                fs::copy(entry.path(), to.join(&next))?;
+                let target = to.join(&next);
+                fs::copy(entry.path(), &target)?;
+                fs::File::open(target)?.sync_all()?;
             } else {
                 return Err(io::Error::other(format!(
                     "Cannot duplicate {}",
@@ -475,12 +482,5 @@ pub(super) fn duplicate_folder(from: &Path, to: &Path) -> Result<(), String> {
         }
         sync_dir(&to.join(rel))
     }
-    let stage = staging_dir(to.parent().expect("project name has a parent"))?;
-    let result = copy_tree(from, &stage, Path::new(""))
-        .map_err(|e| e.to_string())
-        .and_then(|_| rename_new(&stage, to));
-    if result.is_err() {
-        let _ = fs::remove_dir_all(stage);
-    }
-    result
+    copy_tree(from, to, Path::new("")).map_err(|why| why.to_string())
 }

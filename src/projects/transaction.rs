@@ -69,39 +69,44 @@ impl Intent {
             || self.parent.as_ref().is_some_and(|s| {
                 !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit())
             })
-            || self
-                .writes
-                .iter()
-                .chain(&self.removes)
-                .chain(&self.tracked)
-                .any(|p| !project_path(p))
             || self.tracked.iter().any(|p| is_local(p))
             || !self.tracked.iter().any(|p| p == "kapellmeister.json")
         {
             return Err("Invalid project write set".into());
         }
+        for path in self.writes.iter().chain(&self.removes).chain(&self.tracked) {
+            if !project_path(path)? {
+                return Err(format!("Invalid write-set path {path}"));
+            }
+        }
         Ok(())
     }
 }
 
-pub(super) fn project_path(path: &str) -> bool {
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+pub(super) fn project_path(path: &str) -> Result<bool, String> {
+    use super::folder::file_id;
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["kapellmeister.json" | "project.json" | "scenes.json" | "brief.md"]
-        | ["local", "performance.json"] => true,
-        ["tracks", id, "track.json"] => number(id),
-        ["tracks", id, "clips", clip] => {
-            number(id) && clip.strip_suffix(".clip").is_some_and(number)
+        | ["local", "performance.json"] => {}
+        ["tracks", id, "track.json"] => {
+            file_id(id, path)?;
         }
-        ["states", state] => state
-            .strip_suffix(".state")
-            .and_then(|s| {
+        ["tracks", id, "clips", file] if let Some(clip) = file.strip_suffix(".clip") => {
+            file_id(id, path)?;
+            file_id(clip, path)?;
+        }
+        ["states", state] => {
+            let Some(number) = state.strip_suffix(".state").and_then(|s| {
                 s.strip_prefix("instrument-")
                     .or_else(|| s.strip_prefix("insert-"))
-            })
-            .is_some_and(number),
-        _ => false,
+            }) else {
+                return Ok(false);
+            };
+            file_id(number, path)?;
+        }
+        _ => return Ok(false),
     }
+    Ok(true)
 }
 
 pub(super) fn write(

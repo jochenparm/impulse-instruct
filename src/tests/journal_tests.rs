@@ -681,7 +681,7 @@ fn a_running_gc_makes_way_for_the_next_event() {
         &format!(
             "#!/bin/sh
 for arg in \"$@\"; do
-  if [ \"$arg\" = \"gc\" ]; then
+  if [ \"$arg\" = \"repack\" ]; then
     touch '{}'
     exec sleep 30
   fi

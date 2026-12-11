@@ -435,3 +435,17 @@ fn a_project_file_without_tempo_master_song_or_order_is_refused() {
     );
     assert!(read(&map).unwrap_err().contains("missing field `clips`"));
 }
+
+#[test]
+fn files_with_two_spellings_of_one_project_id_are_refused() {
+    let original = files(&content()).unwrap();
+    for (real, alias) in [
+        ("tracks/0/track.json", "tracks/00/track.json"),
+        ("tracks/0/clips/1.clip", "tracks/0/clips/01.clip"),
+        ("states/instrument-0.state", "states/instrument-00.state"),
+    ] {
+        let mut map = original.clone();
+        map.insert(alias.into(), original[real].clone());
+        assert!(read(&map).is_err(), "accepted {alias} alongside {real}");
+    }
+}
