@@ -300,19 +300,24 @@ fn db_text(gain: f32) -> String {
     }
 }
 
-/// What leaves the chain: the fader, pan, sends and the delay the plugins add.
-pub(super) fn out(ui: &mut Ui, chain: &Chain<'_>, height: f32, extra: impl FnOnce(&mut Ui)) {
-    let track = chain.track;
-    // A bypassed insert adds no delay to the chain.
-    let latency: u32 = chain
-        .slots
+/// The delay the track's running plugins add, in frames.
+fn latency(track: &crate::model::Track, slots: &[StripInfo]) -> u32 {
+    // A bypassed insert, or one not running, adds no delay to the chain.
+    slots
         .iter()
+        .filter(|s| s.state == SlotState::Running)
         .filter(|s| match s.slot {
             SlotKey::Instrument { track: t } => t == track.id,
             SlotKey::Insert { insert } => track.inserts.iter().any(|i| i.id == insert && !i.bypass),
         })
         .map(|s| s.latency)
-        .sum();
+        .sum()
+}
+
+/// What leaves the chain: the fader, pan, sends and the delay the plugins add.
+pub(super) fn out(ui: &mut Ui, chain: &Chain<'_>, height: f32, extra: impl FnOnce(&mut Ui)) {
+    let track = chain.track;
+    let latency = latency(track, chain.slots);
     let card = crate::ui::next::style::inner_card()
         .shadow(tokens::CONTROL_SHADOW)
         .show(ui, |ui| {
@@ -504,6 +509,56 @@ mod tests {
         long.envelope.attack_ticks = u32::MAX;
         long.envelope.decay_ticks = u32::MAX;
         assert!(curve(&long, 8).iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn only_running_plugins_add_latency() {
+        use crate::model::{Insert, InsertId, Role, Track, TrackId};
+        let mut track = Track::new(TrackId(0), "Lead".into(), Role::Other);
+        track.inserts = [1, 2]
+            .map(|id| Insert {
+                allocation: Default::default(),
+                id: InsertId(id),
+                plugin: "clap:delay".into(),
+                params: Default::default(),
+                bypass: false,
+            })
+            .to_vec();
+        let slot = |slot, state, latency| StripInfo {
+            slot,
+            strip: StripRef::Track { track: track.id },
+            plugin: "clap:delay".into(),
+            name: "Delay".into(),
+            state,
+            message: None,
+            late: false,
+            editor: false,
+            realtime: false,
+            pid: None,
+            latency,
+        };
+        let slots = [
+            slot(
+                SlotKey::Instrument { track: track.id },
+                SlotState::Running,
+                8,
+            ),
+            slot(
+                SlotKey::Insert {
+                    insert: InsertId(1),
+                },
+                SlotState::Running,
+                64,
+            ),
+            slot(
+                SlotKey::Insert {
+                    insert: InsertId(2),
+                },
+                SlotState::Crashed,
+                32,
+            ),
+        ];
+        assert_eq!(latency(&track, &slots), 72);
     }
 
     #[test]
