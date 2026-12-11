@@ -1,6 +1,7 @@
 // ─── tests/project_folder_tests.rs ──────────────────────────────────────────
 // Project folder layout (src/projects/folder.rs): round-trip, stable diffs on
-// renames and single-record edits, and `command::check` enforcement on read.
+// renames and single-record edits, the project's own order of tracks and
+// clips, and `command::check` enforcement on read.
 
 use serde_json::{Value, json};
 
@@ -9,7 +10,7 @@ use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
 use crate::engine::supervisor::{Seed, SlotKey};
 use crate::model::{InsertId, ParamTarget, TrackId};
 use crate::projects::file::Content;
-use crate::projects::folder::{FORMAT, Files, files, is_local, read, state_path};
+use crate::projects::folder::{FORMAT, Files, files, in_order, is_local, read, state_path};
 
 fn states() -> Vec<Seed> {
     vec![
@@ -324,4 +325,113 @@ fn legacy_tracks_get_free_colors_and_explicit_choices_survive_a_folder_round_tri
         serde_json::to_vec(&bad).unwrap(),
     );
     assert!(read(&invalid).unwrap_err().contains("colour"));
+}
+
+#[test]
+fn listed_items_come_in_their_order_each_exactly_once() {
+    let items = || std::collections::BTreeMap::from([(1u32, "a"), (2, "b"), (3, "c")]);
+    assert_eq!(in_order(&[3, 1, 2], items(), "x").unwrap(), ["c", "a", "b"]);
+    assert!(
+        in_order(&[3, 1], items(), "x")
+            .unwrap_err()
+            .contains("2 is not listed in x")
+    );
+    assert!(
+        in_order(&[3, 1, 1, 2], items(), "x")
+            .unwrap_err()
+            .contains("lists 1 twice")
+    );
+    assert!(in_order(&[3, 1, 2, 4], items(), "x").is_err());
+}
+
+#[test]
+fn tracks_and_clips_keep_their_order_through_the_folder() {
+    let add = |name: &str| Command::AddTrack {
+        name: name.into(),
+        role: None,
+    };
+    let clip = |track: u32, name: &str| Command::AddClip {
+        track: TrackId(track),
+        name: Some(name.into()),
+        bars: Some(1),
+        notes: None,
+        launch: None,
+    };
+    let tx = Transaction {
+        author: Author::User,
+        label: "Parts".into(),
+        at: At::Now,
+        cmds: vec![
+            add("A"),
+            add("B"),
+            add("C"),
+            clip(1, "one"),
+            clip(1, "two"),
+            clip(1, "three"),
+        ],
+    };
+    let mut session = apply_tx(Session::default(), &tx, 0).unwrap().session;
+    // An order other than the ids': nothing requires theirs.
+    let tracks = &mut session.project.tracks;
+    tracks.rotate_left(1);
+    let b = std::sync::Arc::make_mut(&mut tracks[0]);
+    b.clips.reverse();
+    b.clips.swap(0, 1);
+    crate::command::check::check(&session.project).unwrap();
+    let content = Content::of(&session.project, &session.perf, Vec::new());
+    let map = files(&content).unwrap();
+    let back = read(&map).unwrap();
+    assert_eq!(back, content);
+    let names: Vec<&str> = back
+        .project
+        .tracks
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names, ["B", "C", "A"]);
+    let clips: Vec<&str> = back.project.tracks[0]
+        .clips
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(clips, ["two", "three", "one"]);
+
+    // A track's folder the order does not list is refused, not guessed at.
+    let mut extra = map.clone();
+    extra.insert(
+        "tracks/9/track.json".into(),
+        map["tracks/0/track.json"].clone(),
+    );
+    let mut doc: Value = serde_json::from_slice(&extra["tracks/9/track.json"]).unwrap();
+    doc["id"] = json!(9);
+    extra.insert(
+        "tracks/9/track.json".into(),
+        serde_json::to_vec(&doc).unwrap(),
+    );
+    assert!(
+        read(&extra)
+            .unwrap_err()
+            .contains("not listed in project.json")
+    );
+}
+
+#[test]
+fn a_project_file_without_tempo_master_song_or_order_is_refused() {
+    let base = files(&content()).unwrap();
+    for field in ["tempo", "master", "song", "tracks", "next_id"] {
+        let mut doc: Value = serde_json::from_slice(&base["project.json"]).unwrap();
+        doc.as_object_mut().unwrap().remove(field);
+        let mut map = base.clone();
+        map.insert("project.json".into(), serde_json::to_vec(&doc).unwrap());
+        let why = read(&map).unwrap_err();
+        assert!(why.contains(&format!("missing field `{field}`")), "{why}");
+    }
+    let mut doc: Value = serde_json::from_slice(&base["tracks/0/track.json"]).unwrap();
+    doc.as_object_mut().unwrap().remove("clips");
+    let mut map = base;
+    map.insert(
+        "tracks/0/track.json".into(),
+        serde_json::to_vec(&doc).unwrap(),
+    );
+    assert!(read(&map).unwrap_err().contains("missing field `clips`"));
 }
