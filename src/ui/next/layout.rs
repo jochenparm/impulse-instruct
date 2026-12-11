@@ -52,7 +52,7 @@ pub(super) fn show(
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
     }
 
-    if state.detail && !full_stage {
+    if state.detail && active.supports_detail() {
         let response = Panel::bottom("detail")
             .resizable(true)
             .default_size(state.detail_height)

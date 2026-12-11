@@ -22,6 +22,12 @@ pub enum View {
     Studio,
 }
 
+impl View {
+    pub fn supports_detail(self) -> bool {
+        matches!(self, Self::Scenes | Self::Timeline)
+    }
+}
+
 /// A browser plugin carries the registry key accepted by instrument and insert
 /// commands. Clips, scenes and tracks each have a project-wide id.
 #[derive(Clone, Debug, PartialEq, Eq)]
