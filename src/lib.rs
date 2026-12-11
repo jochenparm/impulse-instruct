@@ -11,6 +11,7 @@ pub mod config;
 pub mod console;
 pub mod engine;
 pub mod history;
+pub mod history_tree;
 pub mod library;
 pub mod llm;
 pub mod log_fmt;
