@@ -37,7 +37,8 @@ pub(super) struct Browser {
     loading: Option<Job>,
     rendering: Render,
     waveform: Vec<f32>,
-    playing_until: Option<Instant>,
+    // A queued Play remains ours to stop after the estimated end shown in the UI.
+    preview_deadline: Option<Instant>,
     message: String,
     save: bool,
     name: String,
@@ -58,7 +59,7 @@ impl Default for Browser {
             rendering: Render::Idle,
             loading: None,
             waveform: Vec::new(),
-            playing_until: None,
+            preview_deadline: None,
             message: String::new(),
             save: false,
             name: String::new(),
@@ -78,7 +79,7 @@ impl Browser {
 
     fn stop(&mut self, engine: &EngineApi) {
         self.rendering.cancel();
-        if self.playing_until.take().is_some()
+        if self.preview_deadline.take().is_some()
             && let Some(sink) = &engine.previews
             && let Err(why) = sink.stop()
         {
@@ -121,16 +122,18 @@ impl Browser {
                 let length = Duration::from_secs_f64(preview.frames.len() as f64 / f64::from(rate));
                 sink.ok_or("Audio is off")?.play(preview.frames.to_vec())?;
                 self.waveform = preview.waveform;
-                self.playing_until = Some(Instant::now() + length);
+                self.preview_deadline = Some(Instant::now() + length);
                 Ok(())
             });
             if let Err(why) = queued {
                 self.message = why;
             }
         }
-        if self.playing_until.is_some_and(|end| end <= Instant::now()) {
-            self.playing_until = None;
-        }
+    }
+
+    fn preview_playing(&self) -> bool {
+        self.preview_deadline
+            .is_some_and(|end| end > Instant::now())
     }
 
     fn read_if_due(&mut self, engine: &EngineApi) {
