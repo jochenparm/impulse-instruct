@@ -659,6 +659,11 @@ impl App {
 
     /// Drags from `node`'s center by `dx`, `dy` points, in steps.
     pub fn drag(&self, node: &Node, dx: f64, dy: f64) {
+        self.drag_then(node, dx, dy, || {});
+    }
+
+    /// Run an interaction while the pointer still holds the dragged control.
+    pub fn drag_then(&self, node: &Node, dx: f64, dy: f64, before_release: impl FnOnce()) {
         const STEPS: i32 = 5;
         self.focus();
         let tree = self.tree();
@@ -677,6 +682,7 @@ impl App {
             self.display.sync();
             self.wait_frames(before);
         }
+        before_release();
         let before = self.frame();
         self.display.button(1, false);
         self.display.sync();

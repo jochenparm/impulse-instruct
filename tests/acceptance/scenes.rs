@@ -333,3 +333,86 @@ fn stress(app: &App, initial_tracks: &[u64], initial_scenes: &[u64]) {
     );
     app.shot("scenes-32x64");
 }
+
+#[test]
+#[ignore = "drives a song with shared clips on a virtual display: scripts/acceptance.sh"]
+fn ci_next_scenes_shared_clip() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let tracks = create(
+        &app,
+        vec![
+            json!({"cmd":"add_track","name":"Drums"}),
+            json!({"cmd":"add_track","name":"Bass"}),
+        ],
+        "track",
+    );
+    let clips = create(
+        &app,
+        vec![clip(tracks[0], "Pulse", 0), clip(tracks[1], "Line", 2)],
+        "clip",
+    );
+    let scenes = create(
+        &app,
+        vec![
+            json!({"cmd":"add_scene","name":"Both"}),
+            json!({"cmd":"add_scene","name":"Drums only"}),
+        ],
+        "scene",
+    );
+    command(
+        &app,
+        json!({"cmds":[assign(scenes[0],tracks[0],clips[0]),assign(scenes[0],tracks[1],clips[1]),assign(scenes[1],tracks[0],clips[0]),{"cmd":"set_song","slots":[{"scene":scenes[0],"bars":8},{"scene":scenes[1],"bars":8}],"looped":false},{"cmd":"play_song"}]}),
+    );
+    let first = format!("scene.{}.launch", scenes[0]);
+    let second = format!("scene.{}.launch", scenes[1]);
+    let tree = app.until("the first song slot is playing", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&first)?.toggled == Some(true)).then_some(tree)
+    });
+    assert_eq!(
+        tree.by_id(&second).unwrap().toggled,
+        Some(false),
+        "the next scene shares the drum clip with the playing slot"
+    );
+}
+
+#[test]
+#[ignore = "drives a fader drag across a view switch on a virtual display: scripts/acceptance.sh"]
+fn ci_next_scenes_interrupted_fader() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    let tracks = create(
+        &app,
+        vec![json!({"cmd":"add_track","name":"Lead"})],
+        "track",
+    );
+    let id = format!("mixer.track.{}.gain", tracks[0]);
+    let fader = app.by_id(&id);
+    let initial = fader.value.as_deref().expect("fader exposes its gain");
+    app.drag_then(&fader, 0.0, 28.0, || {
+        assert_ne!(
+            app.by_id(&id).value.as_deref(),
+            Some(initial),
+            "held fader has a draft gain"
+        );
+        app.key("Tab");
+        app.until("Timeline opens while the pointer is held", 5.0, |app| {
+            (app.tree().by_id("view.timeline")?.toggled == Some(true)).then_some(())
+        });
+    });
+    app.key("Tab");
+    assert_eq!(
+        app.get("/api/project").1["project"]["tracks"][0]["mix"]["gain"],
+        1.0
+    );
+    assert_eq!(
+        app.by_id(&id).value.as_deref(),
+        Some(initial),
+        "a release outside Scenes discards the drag"
+    );
+}

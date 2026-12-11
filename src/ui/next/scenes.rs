@@ -138,18 +138,20 @@ fn with_previews<'a, T: Clone>(
 }
 
 pub(super) fn show(ui: &mut Ui, window: &mut WindowState, workspace: &mut Workspace) {
+    let id = Id::unique("scenes.view.state");
+    let mut state: State = ui.data_mut(|d| d.remove_temp(id)).unwrap_or_default();
+    // The conductor publishes the created clip before sending this receipt.
+    // Read the view afterwards so a successful receipt can resolve its clip.
+    let created = state.pending.as_ref().and_then(|r| r.try_recv().ok());
     let view = workspace.handle.view();
     let (playing, tick) = workspace.handle.clock();
     let project = view.project_at(tick);
-    let id = Id::unique("scenes.view.state");
-    let mut state: State = ui.data_mut(|d| d.remove_temp(id)).unwrap_or_default();
     if state.epoch != view.epoch() {
         state = State {
             epoch: view.epoch(),
             ..State::default()
         };
-    }
-    if let Some(result) = state.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+    } else if let Some(result) = created {
         state.pending = None;
         match result {
             Ok(done) => {
