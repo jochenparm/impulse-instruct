@@ -66,11 +66,22 @@ fn ci_next_studio_routes_and_devices() {
     });
     click("studio.track-output");
     let switch = format!("route.{route}.enabled");
+    let status = format!("route.{route}.status");
+    let rules = format!("route.{route}.rules");
     click(&switch);
     app.until("project route disabled", 5.0, |app| {
         (app.get("/api/project").1["project"]["routes"][0]["enabled"] == false).then_some(())
     });
-    click(&format!("route.{route}.rules"));
+    // The MIDI router reports its status independently of the project. Its
+    // shorter "off" label moves the Rules button within the same row.
+    let rules = app.until("disabled route reaches the window", 10.0, |app| {
+        let tree = app.tree();
+        if tree.by_id(&switch)?.name()? != "On" || tree.by_id(&status)?.name()? != "off" {
+            return None;
+        }
+        tree.by_id(&rules).cloned()
+    });
+    app.click(&rules);
     let editor = format!("route.{route}.rules.json");
     click(&editor);
     app.key("ctrl+a");
