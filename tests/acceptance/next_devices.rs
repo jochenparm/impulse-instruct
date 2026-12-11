@@ -112,11 +112,31 @@ fn ci_next_device_chain() {
     assert_eq!(edits.len(), 1);
     assert_eq!(edits[0]["label"], "Change parameter lock");
     app.right_click(&app.by_id("device.0.param.1"));
-    click("device.0.param.1.lock");
-    app.until("the gain knob is unlocked", 5.0, |a| {
-        project(a)["locks"].as_array()?.is_empty().then_some(())
+    let lock_id = "device.0.param.1.lock";
+    let unlock = app.until("the gain menu shows its lock is on", 5.0, |a| {
+        a.tree()
+            .by_id(lock_id)
+            .filter(|n| n.toggled == Some(true))
+            .cloned()
     });
-    app.right_click(&app.by_id("device.0.param.1"));
+    app.click(&unlock);
+    // The knob stays in the tree underneath its popup. egui hit-tests against
+    // the previous frame, so wait for the popup to be gone across a frame.
+    let mut closed_frame = None;
+    let knob = app.until("unlocked gain knob with its menu dismissed", 5.0, |a| {
+        let tree = a.tree();
+        if tree.by_id(lock_id).is_some() || !project(a)["locks"].as_array()?.is_empty() {
+            closed_frame = None;
+            return None;
+        }
+        let gain = tree.by_id("device.0.param.1")?;
+        (tree.frame > *closed_frame.get_or_insert(tree.frame)
+            && !gain.disabled
+            && gain.name() == Some("gain")
+            && gain.center().is_some())
+        .then(|| gain.clone())
+    });
+    app.right_click(&knob);
     click("device.0.param.1.modulate");
     app.shot("parameter-modulator");
     click("modulator.apply");
