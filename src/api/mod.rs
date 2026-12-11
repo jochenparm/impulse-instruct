@@ -28,14 +28,33 @@ async fn get_status() -> Json<Status> {
     })
 }
 
+/// The window's latest controls; 503 before its first frame.
+async fn get_ui_tree(
+    axum::Extension(latest): axum::Extension<crate::ui::probe::Latest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let shot = latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match shot {
+        Some(shot) => Json(shot).into_response(),
+        None => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// Every route, with the guard in front of all of them.
 pub fn build_router(
     guard: guard::Guard,
     handle: crate::conductor::Handle,
     engine: EngineApi,
 ) -> Router {
+    // With `--ui-test` only; without it the path is unknown (404).
+    let ui_tree = engine.ui_tree.clone().map_or_else(Router::new, |latest| {
+        Router::new()
+            .route("/api/ui/tree", get(get_ui_tree))
+            .layer(axum::Extension(latest))
+    });
     Router::new()
         .route("/api/status", get(get_status))
+        .merge(ui_tree)
         .merge(cmd::routes())
         .merge(mcp::routes(handle.clone(), engine.projects.clone()))
         .merge(projects::routes(engine.projects.clone()))

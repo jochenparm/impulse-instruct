@@ -34,6 +34,8 @@ pub struct EngineApi {
     pub projects: Option<crate::projects::Handle>,
     /// The callback's load and errors, while a device plays.
     pub stats: Option<std::sync::Arc<EngineStats>>,
+    /// The window's controls, with `--ui-test` only.
+    pub ui_tree: Option<crate::ui::probe::Latest>,
 }
 
 impl EngineApi {

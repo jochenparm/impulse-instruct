@@ -11,6 +11,9 @@ use crate::ui::theme;
 pub fn button_emboss(ui: &mut Ui, label: &str, active: &mut bool) -> bool {
     let size = Vec2::new(44.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *active, label)
+    });
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
