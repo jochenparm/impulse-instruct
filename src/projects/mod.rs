@@ -10,6 +10,7 @@
 //! them off the UI thread.  [`Handle::status`] is the exception.
 
 pub mod file;
+pub mod folder;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
