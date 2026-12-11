@@ -39,6 +39,10 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         fader(ui, "volume", "Volume", &mut gain);
         knob(ui, "cutoff", "Cutoff", &mut gain, tokens::TRACKS[0].1);
         agent_badge(ui, "producer", "Producer");
+        avatar(ui, "player", "Drummer", tokens::AGENT);
+        status_pill(ui, "status", "Writing", tokens::AGENT_TEXT);
+        format_badge(ui, "format", "CLAP");
+        section_label(ui, "section", "Format");
         ui.add_enabled_ui(false, |ui| button(ui, "off", "Unavailable"));
     });
     let update = output.platform_output.accesskit_update.take().unwrap();
@@ -67,6 +71,10 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         ("volume", "Volume", Role::Slider),
         ("cutoff", "Cutoff", Role::Slider),
         ("producer", "Producer", Role::Label),
+        ("player", "Drummer", Role::Label),
+        ("status", "Writing", Role::Label),
+        ("format", "CLAP", Role::Label),
+        ("section", "Format", Role::Label),
         ("off", "Unavailable", Role::Button),
     ] {
         assert_eq!((node(id).label(), node(id).role()), (Some(name), role));
@@ -85,6 +93,10 @@ fn controls_expose_their_name_id_bounds_role_and_live_state() {
         );
     }
     assert_eq!(node("bass").toggled(), Some(Toggled::True));
+    let play = node("play").bounds().unwrap();
+    assert_eq!(play.width(), play.height(), "round icon hit target");
+    let avatar = node("player").bounds().unwrap();
+    assert_eq!(avatar.width(), avatar.height());
     assert_eq!(node("play").toggled(), Some(Toggled::True));
     assert_eq!(node("scenes").toggled(), Some(Toggled::False));
     assert_eq!(node("loop").toggled(), Some(Toggled::True));

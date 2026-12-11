@@ -353,6 +353,17 @@ impl Display {
         self.wm_request(win, state, [1, vert, horz, 1, 0]);
     }
 
+    /// Ask the private window manager for a borderless client filling its screen.
+    pub fn fullscreen(&self, win: Window) -> (u16, u16) {
+        let state = self.atom("_NET_WM_STATE");
+        self.wm_request(
+            win,
+            state,
+            [1, self.atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0],
+        );
+        self.size(self.root)
+    }
+
     fn half(&self, lower: bool) -> (u32, u32) {
         let height = u32::from(self.conn.setup().roots[0].height_in_pixels) / 2;
         (if lower { height } else { 0 }, height)

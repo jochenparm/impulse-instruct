@@ -44,6 +44,8 @@ pub const BODY: f32 = 14.0;
 pub const HEADING: f32 = 24.0;
 pub const DISPLAY: f32 = 80.0;
 pub const NUMERAL_DISPLAY: f32 = 104.0;
+pub const WEIGHT_SEMIBOLD: f32 = 600.0;
+pub const WEIGHT_BOLD: f32 = 700.0;
 
 pub const SPACE_XS: f32 = 4.0;
 pub const SPACE_SM: f32 = 8.0;
@@ -54,6 +56,13 @@ pub const SPACE_XXL: f32 = 32.0;
 pub const SPACE_XXXL: f32 = 40.0;
 
 pub const PANEL_GAP: f32 = 10.0;
+pub const PANEL_MARGIN: i8 = 5;
+pub const RADIUS_PANEL: u8 = 16;
+pub const RADIUS_INNER: u8 = 10;
+pub const FADER_CAP_WIDTH: f32 = 34.0;
+pub const FADER_CAP_RADIUS: u8 = 6;
+pub const FADER_CAP_TOP: Color32 = Color32::from_rgb(0x4d, 0x48, 0x42);
+pub const FADER_CAP_BOTTOM: Color32 = Color32::from_rgb(0x2e, 0x2a, 0x26);
 pub const PANEL_INSET: f32 = 10.0;
 pub const TOP_HEIGHT: f32 = 100.0;
 pub const TOP_ROW_HEIGHT: f32 = 58.0;

@@ -3,8 +3,9 @@
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
     ICON_CHEVRON_RIGHT, ICON_DESCRIPTION, ICON_EXPAND_MORE, ICON_FOLDER_OPEN, ICON_GRAPHIC_EQ,
-    ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_PIANO, ICON_PLAY_ARROW, ICON_PREVIEW, ICON_QUEUE_MUSIC,
-    ICON_SEARCH, ICON_STOP, ICON_TUNE,
+    ICON_HEADPHONES, ICON_LIBRARY_MUSIC, ICON_LOCK, ICON_OPEN_IN_NEW, ICON_PIANO, ICON_PLAY_ARROW,
+    ICON_POWER_SETTINGS_NEW, ICON_PREVIEW, ICON_QUEUE_MUSIC, ICON_RADIO_BUTTON_CHECKED,
+    ICON_SEARCH, ICON_STOP, ICON_TUNE, ICON_VOLUME_OFF,
 };
 
 use crate::ui::next::tokens::ICON_SIZE;
@@ -13,6 +14,11 @@ use crate::ui::next::tokens::ICON_SIZE;
 pub enum Icon {
     Play,
     Stop,
+    Mute,
+    Solo,
+    Arm,
+    Power,
+    OpenEditor,
     Lock,
     Preview,
     Search,
@@ -32,6 +38,11 @@ impl Icon {
         let glyph = match self {
             Self::Play => ICON_PLAY_ARROW,
             Self::Stop => ICON_STOP,
+            Self::Mute => ICON_VOLUME_OFF,
+            Self::Solo => ICON_HEADPHONES,
+            Self::Arm => ICON_RADIO_BUTTON_CHECKED,
+            Self::Power => ICON_POWER_SETTINGS_NEW,
+            Self::OpenEditor => ICON_OPEN_IN_NEW,
             Self::Lock => ICON_LOCK,
             Self::Preview => ICON_PREVIEW,
             Self::Search => ICON_SEARCH,

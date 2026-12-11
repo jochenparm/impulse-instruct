@@ -13,7 +13,7 @@ use egui::{
     WidgetInfo, vec2,
 };
 use icon::Icon;
-pub use levels::{KnobFace, fader, knob, meter, parameter_knob};
+pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob};
 
 /// Give the widget a stable egui identity as well as a public accessibility id.
 /// This preserves keyboard focus if surrounding controls move or gain siblings.
@@ -71,7 +71,12 @@ pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {
 }
 
 pub fn icon_button(ui: &mut Ui, id: &str, name: &str, icon: Icon, selected: bool) -> Response {
-    selection(ui, id, name, icon.text(), selected).on_hover_text(name)
+    ui.scope(|ui| {
+        // The text button's horizontal padding would turn a round icon into an oval.
+        ui.spacing_mut().button_padding = Vec2::ZERO;
+        selection(ui, id, name, icon.text(), selected).on_hover_text(name)
+    })
+    .inner
 }
 
 pub fn pill(ui: &mut Ui, id: &str, name: &str, selected: bool) -> Response {
@@ -142,6 +147,95 @@ pub fn track_chip(ui: &mut Ui, id: &str, name: &str, color: Color32, selected: b
         .selected(selected)
         .min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
     press(ui, id, name, button, tokens::RADIUS_PILL)
+}
+
+/// A player's initial, painted as a circle with the full name available to readers.
+pub fn avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+    named(ui, id, name, |ui| {
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON_HEIGHT), Sense::hover());
+        let radius = rect.width() * 0.5;
+        ui.painter().circle(
+            rect.center(),
+            radius - tokens::HAIRLINE,
+            tokens::CONTROL,
+            Stroke::new(tokens::STROKE_WIDTH, color),
+        );
+        if let Some(initial) = name.trim().chars().next() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                initial.to_uppercase().collect::<String>(),
+                egui::FontId::proportional(tokens::BODY),
+                tokens::TEXT,
+            );
+        }
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, r.enabled(), name));
+        r
+    })
+}
+
+pub fn status_pill(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+    named(ui, id, name, |ui| {
+        let text = ui.painter().layout_no_wrap(
+            name.into(),
+            egui::FontId::proportional(tokens::CAPTION),
+            color,
+        );
+        let dot = tokens::SPACE_SM;
+        let size = text.size()
+            + vec2(
+                dot + tokens::SPACE_XS + tokens::SPACE_SM * 2.0,
+                tokens::SPACE_XS * 2.0,
+            );
+        let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter()
+            .rect_filled(rect, tokens::RADIUS_PILL, tokens::CONTROL);
+        let x = rect.left() + tokens::SPACE_SM;
+        ui.painter()
+            .circle_filled(egui::pos2(x + dot * 0.5, rect.center().y), dot * 0.5, color);
+        ui.painter().galley(
+            egui::pos2(
+                x + dot + tokens::SPACE_XS,
+                rect.center().y - text.size().y * 0.5,
+            ),
+            text,
+            color,
+        );
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, r.enabled(), name));
+        r
+    })
+}
+
+pub fn format_badge(ui: &mut Ui, id: &str, name: &str) -> Response {
+    named(ui, id, name, |ui| {
+        let text = ui.painter().layout_no_wrap(
+            name.into(),
+            egui::FontId::monospace(tokens::CAPTION),
+            tokens::TEXT_MUTED,
+        );
+        let size = text.size() + vec2(tokens::SPACE_XS * 2.0, tokens::HAIRLINE * 2.0);
+        let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            tokens::RADIUS_SMALL,
+            Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(rect.center() - text.size() * 0.5, text, tokens::TEXT_MUTED);
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, r.enabled(), name));
+        r
+    })
+}
+
+pub fn section_label(ui: &mut Ui, id: &str, name: &str) -> Response {
+    named(ui, id, name, |ui| {
+        ui.label(
+            egui::RichText::new(name)
+                .color(tokens::TEXT_MUTED)
+                .size(tokens::CAPTION),
+        )
+    })
 }
 
 pub fn agent_badge(ui: &mut Ui, id: &str, name: &str) -> Response {
