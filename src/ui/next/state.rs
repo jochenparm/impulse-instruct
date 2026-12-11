@@ -154,7 +154,7 @@ mod tests {
             band: false,
             browser_width: 271.5,
             detail_height: 301.25,
-            band_width: 249.0,
+            band_width: 279.0,
             timeline_zoom: 2.0,
             roll_zoom: 1.5,
         };

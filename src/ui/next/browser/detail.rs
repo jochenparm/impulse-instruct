@@ -125,7 +125,7 @@ impl Details<'_> {
                         .horizontal_wrapped(|ui| {
                             self.audition(ui, browser, item);
                             ui.add_enabled_ui(!busy && self.engine.supervisor.is_some(), |ui| {
-                                kit::button(ui, "browser.load", &label)
+                                target_action(ui, "browser.load", &label)
                             })
                             .inner
                             .clicked()
@@ -155,7 +155,7 @@ impl Details<'_> {
                         track.name
                     );
                     if ui
-                        .add_enabled_ui(!busy, |ui| kit::button(ui, "browser.load", &label))
+                        .add_enabled_ui(!busy, |ui| target_action(ui, "browser.load", &label))
                         .inner
                         .clicked()
                     {
@@ -180,7 +180,7 @@ impl Details<'_> {
                         let label = format!("Set style for {player}");
                         if ui
                             .add_enabled_ui(!busy, |ui| {
-                                kit::button(ui, "browser.style.apply", &label)
+                                target_action(ui, "browser.style.apply", &label)
                             })
                             .inner
                             .clicked()
@@ -396,6 +396,12 @@ fn select_loaded_track(selection: &mut Selection, target: TrackId) {
     }
 }
 
+/// Track and player names can be wider than the inspector.
+fn target_action(ui: &mut Ui, id: &str, label: &str) -> egui::Response {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    kit::button(ui, id, label).on_hover_text(label)
+}
+
 fn target_track(project: &Project, selection: Selection) -> Option<&Track> {
     let selected = match selection {
         Selection::Track(id) | Selection::Clip(id, _) => project.track(id),
@@ -411,6 +417,7 @@ fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> O
     let choice = ComboBox::from_id_salt("browser.target")
         .selected_text(&current.name)
         .width(ui.available_width())
+        .truncate()
         .show_ui(ui, |ui| {
             for track in &project.tracks {
                 let id = format!("browser.target.{}", track.id.0);
@@ -428,7 +435,10 @@ fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> O
             }
         });
     probe::identify(
-        &choice.response.accessible_name("Destination track"),
+        &choice
+            .response
+            .on_hover_text(&current.name)
+            .accessible_name("Destination track"),
         "browser.target",
     );
     target_track(project, *selection)

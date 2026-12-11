@@ -62,6 +62,7 @@ impl Band {
                     } else {
                         format!("{count} agents")
                     });
+                    wrap_action(ui, "Hire player");
                     if kit::pill(ui, "band.hire", "Hire player", self.hiring.open).clicked() {
                         self.hiring.open = !self.hiring.open;
                     }
@@ -77,23 +78,38 @@ impl Band {
                     let prefix = format!("band.agent.{name}");
                     ui.push_id(&prefix, |ui| {
                         card(ui, *activity != Activity::Idle, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                kit::avatar(
-                                    ui,
-                                    &format!("{prefix}.avatar"),
-                                    name,
-                                    if *activity == Activity::Idle {
-                                        tokens::LINE_STRONG
-                                    } else {
-                                        tokens::AGENT
-                                    },
-                                );
-                                line(ui, &format!("{prefix}.name"), RichText::new(name).strong());
-                                status(ui, &format!("{prefix}.activity"), *activity);
-                                if name != PRODUCER {
-                                    self.hiring.dismiss(ui, handle, view, name);
-                                }
-                            });
+                            let compact = compact_cards(ui);
+                            egui::containers::Sides::new().shrink_left().show(
+                                ui,
+                                |ui| {
+                                    kit::avatar(
+                                        ui,
+                                        &format!("{prefix}.avatar"),
+                                        name,
+                                        if *activity == Activity::Idle {
+                                            tokens::LINE_STRONG
+                                        } else {
+                                            tokens::AGENT
+                                        },
+                                    );
+                                    let title = ui
+                                        .add(
+                                            egui::Label::new(RichText::new(name).strong())
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(name)
+                                        .accessible_name(name);
+                                    probe::identify(&title, &format!("{prefix}.name"));
+                                },
+                                |ui| {
+                                    // The right side lays out towards the left. Keep the
+                                    // controls visible even for a long name or activity.
+                                    if name != PRODUCER {
+                                        self.hiring.dismiss(ui, handle, view, name, compact);
+                                    }
+                                    status(ui, &format!("{prefix}.activity"), *activity);
+                                },
+                            );
                             if name == PRODUCER {
                                 line(
                                     ui,
@@ -151,17 +167,25 @@ fn tracks(ui: &mut Ui, project: &crate::model::Project, name: &str, prefix: &str
             let color = tokens::TRACKS
                 .get(usize::from(track.color))
                 .map_or(tokens::TEXT_MUTED, |(_, c)| *c);
-            Frame::new()
-                .fill(color)
-                .corner_radius(tokens::RADIUS_PILL)
-                .inner_margin(egui::Margin::symmetric(
-                    tokens::SPACE_SM as i8,
-                    tokens::HAIRLINE as i8,
-                ))
-                .show(ui, |ui| {
-                    let text = RichText::new(&track.name).small().color(tokens::GROUND);
-                    line(ui, &format!("{prefix}.track.{}", track.id.0), text);
-                });
+            let padding = egui::vec2(tokens::SPACE_SM, tokens::HAIRLINE);
+            let text = egui::WidgetText::from(RichText::new(&track.name).small()).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                (ui.max_rect().width() - 2.0 * padding.x).max(0.0),
+                egui::TextStyle::Small,
+            );
+            // Allocate the whole chip in the wrapping row. A short name can
+            // start on the next line instead of shrinking into the last gap.
+            let (rect, response) =
+                ui.allocate_exact_size(text.size() + 2.0 * padding, Sense::hover());
+            ui.painter().rect_filled(rect, tokens::RADIUS_PILL, color);
+            ui.painter()
+                .galley(rect.min + padding, text, tokens::GROUND);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, response.enabled(), &track.name)
+            });
+            let response = response.on_hover_text(&track.name);
+            probe::identify(&response, &format!("{prefix}.track.{}", track.id.0));
         }
         let role = if roles.is_empty() {
             "Player".into()
@@ -201,6 +225,25 @@ fn card(ui: &mut Ui, active: bool, content: impl FnOnce(&mut Ui)) {
         content(ui);
     });
     ui.add_space(tokens::PANEL_GAP);
+}
+
+// Measured inside the card, after the panel, card and scrollbar take their space.
+fn compact_cards(ui: &Ui) -> bool {
+    ui.available_width() < *tokens::BAND_LIMITS.start()
+}
+
+/// Move a whole button to the next row before the kit lays out its label.
+fn wrap_action(ui: &mut Ui, label: &str) {
+    let text = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let width = text.size().x + 2.0 * ui.spacing().button_padding.x;
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
 }
 
 fn line(ui: &mut Ui, id: &str, text: impl Into<egui::WidgetText>) {

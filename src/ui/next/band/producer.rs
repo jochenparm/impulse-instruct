@@ -32,7 +32,8 @@ pub(super) fn show(
         settings.voice = Some(voice.clone());
     }
     let mut on = chosen.is_some();
-    ui.horizontal_wrapped(|ui| {
+    let compact = super::compact_cards(ui);
+    ui.horizontal(|ui| {
         ui.label("Speaks its replies");
         if ui
             .add_enabled_ui(!voices.is_empty() || on, |ui| {
@@ -44,7 +45,17 @@ pub(super) fn show(
             let voice = settings.voice.as_ref().or_else(|| voices.first());
             agent.set_voice(if on { voice.map(String::as_str) } else { None });
         }
-        let details = kit::pill(ui, "band.producer.settings", "Settings", settings.open);
+        let details = if compact {
+            kit::icon_button(
+                ui,
+                "band.producer.settings",
+                "Settings",
+                kit::icon::Icon::Settings,
+                settings.open,
+            )
+        } else {
+            kit::pill(ui, "band.producer.settings", "Settings", settings.open)
+        };
         if details.clicked() {
             settings.open = !settings.open;
         }

@@ -83,6 +83,16 @@ pub fn icon_button(ui: &mut Ui, id: &str, name: &str, icon: Icon, selected: bool
     .inner
 }
 
+/// An icon for an immediate action, without the pressed state of an icon toggle.
+pub fn icon_action(ui: &mut Ui, id: &str, name: &str, icon: Icon) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::ZERO;
+        let button = Button::new(icon.text()).min_size(Vec2::splat(tokens::BUTTON_HEIGHT));
+        press(ui, id, name, button, tokens::RADIUS_PILL)
+    })
+    .inner
+}
+
 pub fn pill(ui: &mut Ui, id: &str, name: &str, selected: bool) -> Response {
     selection(ui, id, name, egui::RichText::new(name), selected)
 }
