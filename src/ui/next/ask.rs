@@ -219,6 +219,12 @@ pub(super) struct Line {
     heard: Option<Heard>,
     /// The last request from this line, typed or spoken, until its turn ends.
     asked: Option<Asked>,
+    /// Whether that request was spoken.
+    spoken: bool,
+    /// Whether the clip on its way was said in the project open before.
+    reopened: bool,
+    /// A spoken request of the project open before, until its turn ends.
+    before: Option<Receiver<Answer>>,
     /// How that turn ended.
     answer: Option<String>,
     /// Where the suggestions were last frame, so a click on one keeps them open.
@@ -246,8 +252,16 @@ impl Line {
         if let Some(Ok(heard)) = self.heard.as_ref().map(Receiver::try_recv) {
             self.heard = None;
             match heard {
-                Ok(asked) => self.asked = Some(asked),
+                Ok(asked) if self.reopened => self.before = Some(asked.answer),
+                Ok(asked) => (self.asked, self.spoken) = (Some(asked), true),
                 Err(why) => self.error = why,
+            }
+        }
+        // What was said in the project before shows only if it was not taken.
+        if let Some(Ok(answer)) = self.before.as_ref().map(Receiver::try_recv) {
+            self.before = None;
+            if !answer.0 {
+                self.error = outcome(&answer);
             }
         }
         let focused = ui.memory(|m| m.has_focus(id));
@@ -424,8 +438,22 @@ impl Line {
         self.heard = None;
         self.error.clear();
         self.sent = None;
-        self.asked = None;
+        (self.asked, self.spoken) = (None, false);
         self.answer = None;
+        (self.reopened, self.before) = (false, None);
+    }
+
+    /// The line for the project opened next: empty, but what was said here
+    /// and is still on its way comes along, so that why it was not taken
+    /// shows there. Nothing else of it does.
+    pub(super) fn reopened(&mut self) -> Line {
+        let spoken = self.asked.take().filter(|_| self.spoken);
+        Line {
+            heard: self.heard.take(),
+            reopened: true,
+            before: spoken.map(|asked| asked.answer).or(self.before.take()),
+            ..Line::default()
+        }
     }
 
     /// A clip handed over is the newest submission.
@@ -764,6 +792,50 @@ mod tests {
     }
 
     const SILENT: &str = "Could not hear you: the clip is silent.";
+    const BEFORE: &str = "What you said was for the project before; say it again.";
+
+    fn refused(why: &str) -> Answer {
+        let line = crate::agent::Line {
+            who: Who::Note,
+            text: why.into(),
+        };
+        (false, vec![line])
+    }
+
+    #[test]
+    fn the_project_opened_next_shows_only_why_what_was_said_before_was_not_taken() {
+        let mut held = Held::new();
+        // Said in the project before; another one opened while it was heard.
+        let late = held.clip();
+        held.line = held.line.reopened();
+        late.send(Err(BEFORE.into())).unwrap();
+        assert_eq!(held.shown_as(), Some(("ask.error".into(), BEFORE.into())));
+
+        // Heard as a request just before: nothing of it shows but its refusal.
+        let hear = held.clip();
+        held.line = held.line.reopened();
+        let (reply, answer) = crossbeam_channel::bounded(1);
+        let asked = Asked {
+            answer,
+            cancel: Default::default(),
+        };
+        hear.send(Ok(asked)).unwrap();
+        assert_eq!(held.shown(), None);
+        reply.send(refused(BEFORE)).unwrap();
+        assert_eq!(held.shown_as(), Some(("ask.error".into(), BEFORE.into())));
+
+        // A spoken request that landed there, or a typed one, shows nothing.
+        let reply = held.spoken();
+        assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+        held.line = held.line.reopened();
+        assert_eq!(held.shown(), None);
+        reply.send(said("Brighter it is.")).unwrap();
+        assert_eq!(held.shown(), None);
+        let answer = held.request("make it darker");
+        held.line = held.line.reopened();
+        let _ = answer.send(refused("Not applied: another project is open."));
+        assert_eq!(held.shown(), None);
+    }
 
     #[test]
     fn a_refused_clip_says_why_until_another_outcome() {

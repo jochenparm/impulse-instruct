@@ -1076,12 +1076,16 @@ impl Leader {
         }
         self.epoch = view.epoch();
         self.update(|status| status.turns.clear());
-        // A spoken request was for the project it was said in; a typed one
-        // stays.
-        let before = self.prompts.len();
-        self.prompts
-            .retain(|queued| !queued.prompt.ends_with(voice::SPOKEN));
-        if self.prompts.len() < before {
+        // A spoken request was for the project it was said in, and says so
+        // where it was asked; a typed one stays.
+        let (spoken, typed) = std::mem::take(&mut self.prompts)
+            .into_iter()
+            .partition::<Vec<_>, _>(|queued| queued.prompt.ends_with(voice::SPOKEN));
+        self.prompts = typed.into();
+        for reply in spoken.iter().filter_map(|queued| queued.reply.as_ref()) {
+            let _ = reply.send((false, vec![note(BEFORE)]));
+        }
+        if !spoken.is_empty() {
             self.say(vec![note(BEFORE)]);
         }
         if self.jam.take().is_some() {
