@@ -1,166 +1,83 @@
-# Kapellmeister - UI Design Rules
+# Soft machine
 
-All UI code lives under `src/ui/`. The visual language is **neumorphic grayscale** -
-dark surfaces, soft embossing, and a strict no-color rule for all chrome. Color appears
-in exactly one place: Huth *Farbige Noten* note highlights.
+Kapellmeister’s next window uses the approved Soft machine design. Warm charcoal panels sit above a darker ground. Raised controls catch light at their top edge. Input fields, empty clip slots and fader rails are recessed. A track keeps its colour across the window. Violet outlines and countdowns identify work the agents have prepared.
 
----
+The reference window is 1920 × 1080. All dimensions below are logical points before display scaling. The shared widget kit and view painters take their appearance from [the Rust tokens](../src/ui/next/tokens.rs).
 
-## The Core Rule: Strict Grayscale Chrome
+## Layout
 
-**Every UI color that is not a musical note highlight must satisfy R = G = B.**
+| Region | Reference dimensions and behaviour |
+| --- | --- |
+| Frame | 10 points of outer padding and 10 between panels. Standard spacing increments are 4, 8, 12, 16, 24, 32 and 40. |
+| Header | 100 high. The first 58 contain the project, transport, 540-wide ask field and engine readout. The second row contains undo, redo, history and session spending. |
+| Browser | Left, initially 260 wide. Search above instruments, effects, sounds, styles, projects and files. A selected sound has a preview and a destination track. |
+| Band | Right, initially 340 wide. Show the Producer and players, their live status, the current section, the next section and outstanding parts. |
+| Center | The 44-high view bar switches between Scenes, Timeline, Stage and Studio. Put the current view’s actions on the same bar when they fit. |
+| Detail | Below the center, initially 280 high. A clip opens its editors. A track opens its instrument, effects and attached modulators. |
 
-No tints. No accent hues. No blue-grey "cool" backgrounds or warm amber hover states.
-All panel backgrounds, borders, widget fills, text, shadows, and interactive states
-are drawn from the grayscale palette in `src/ui/theme.rs`.
+Browser, Band and Detail can be resized or folded away. Browser and Band span 144–560 points and Detail spans 100–840, subject to room for the center. Honor saved sizes, last view and zoom in `window.json`. On narrower windows give scrolling to the content and keep the selected controls reachable. Stage uses the full workspace below the header and retains the view switcher.
 
-Dark panels, brushed-metal knobs and pale labels leave the note colours easy to recognise in a dense piano roll.
+## Type and controls
 
----
+Use **DM Sans** for words and **DM Mono** for numbers, including gain, tempo, time, costs and bar counts. Use regular weight for body copy, medium for values, semibold for labels and bold for the large section title. Use rounded Material Symbols through `egui_material_icons` for repeated actions. The fonts and icon licence notices are in the [README](../README.md).
 
-## Palette (`src/ui/theme.rs`)
+| Role | Points |
+| --- | --- |
+| Caption and small numeric readout | 12 |
+| Body, buttons and normal numeric readout | 14 |
+| Heading and large numeric readout | 24 |
+| Stage section and Stage clock | 80 and 104 respectively |
+| Standard button and browser row | 34 high |
+| Common glyph and visual stroke | 18 and 2 |
+| Knob and value sweep | 44 diameter, 270° clockwise |
+| Switch | 36 × 20 with a 16-point thumb inside a full-size hit area |
+| Gain fader, stereo meter and pan | A 24-high cap on a 6-wide rail, held-peak marks on two channels, a 14-point thumb on a 6-high pan rail |
 
-| Constant | RGB | Role |
-|----------|-----|------|
-| `VOID` | `(8, 8, 8)` | Near-black - window background |
-| `DEEP` | `(18, 18, 18)` | Panel fill - the primary surface |
-| `PIT` | `(28, 28, 28)` | Widget background (knob recesses, slider tracks) |
-| `SLATE` | `(40, 40, 40)` | Borders, dividers |
-| `IRON` | `(60, 60, 60)` | Inactive / disabled state |
-| `ASH` | `(90, 90, 90)` | Mid-tone - inactive step buttons, secondary chrome |
-| `SMOKE` | `(130, 130, 130)` | Secondary text, dim labels |
-| `FOG` | `(175, 175, 175)` | Primary body text (default `override_text_color`) |
-| `HAZE` | `(210, 210, 210)` | Bright text, active labels |
-| `CHALK` | `(235, 235, 235)` | Highlights - knob specular, button top face |
-| `GHOST` | `(255, 255, 255)` | Maximum brightness - active/hot elements, cursor |
+Use 8-, 12- and 20-point corners for small controls, cards and panels. Buttons, switch tracks, dropdowns and segmented selectors have pill ends. A one-point hairline separates adjacent content. Draw the panel shadow 6 points down with an 18-point blur and 32% black. Its top edge catches 4% white. A control shadow sits 2 down with a 4-point blur and 35% black, with a 7% white top edge. Inset wells use a dark upper edge. Give the knob, fader cap and pan thumb a light upper face and dark lower face. A focus outline stays visible against both the idle and selected surface.
 
-`HOT`, `ACTIVE_STEP`, and `CURSOR` are aliases into the same range - keep them
-pinned to grayscale values when updating.
+## Colour
 
-**Rule for new colors:** If you need a new palette entry, it must satisfy
-`r == g && g == b`. Pick a value that fills a gap in the existing ramp rather than
-adding a tint.
+| Role | sRGB | Use |
+| --- | --- | --- |
+| Ground | `#161412` | Window ground, deep wells, ink on solid track-colour labels |
+| Panel | `#211E1B` | Header, side panels, main view and detail |
+| Raised | `#2A2723` | Cards, cells, previews |
+| Control | `#35312C` | Button faces and selected segments |
+| Text / secondary text | `#F3EEE7` / `#B5AC9F` | Names and values / annotations |
+| Line / strong line | `#3A3530` / `#4A443D` | Dividers / field boundaries |
+| Agent / agent text | `#AD66EF` / `#D7A8FF` | Agent outlines, activity dots and prepared changes / readable text on dark surfaces |
+| Safe / hot / clip | `#7BC77E` / `#E6C15A` / `#E2675A` | Green, yellow and red meter bands, with a separate peak mark |
+| Heat | `#F08A4B` | Stage warmth rising from the bottom. At zero heat the stage is neutral. |
 
----
+Use each track’s stored palette index on its header, channel strip, clips and notes. The reference project assigns Kick to Terracotta, Hats to Ochre, Bass to Petrol, Chords to Jade, Lead to Mist, and Voice to Rosewood. These are example assignments. Renaming a track keeps its colour.
 
-## The Only Exception: Huth Note Colors
+| Index | Track colour | sRGB | Index | Track colour | sRGB |
+| --- | --- | --- | --- | --- | --- |
+| 0 | Terracotta | `#D9785B` | 6 | Jade | `#48A98C` |
+| 1 | Apricot | `#E5A06E` | 7 | Petrol | `#3E9DB4` |
+| 2 | Ochre | `#D6B25C` | 8 | Mist | `#8DBBD0` |
+| 3 | Olive | `#B3AE55` | 9 | Clay | `#B98A74` |
+| 4 | Sage | `#98B27E` | 10 | Rosewood | `#D98C8A` |
+| 5 | Moss | `#7DA860` | 11 | Oat | `#CDB89C` |
 
-The twelve chromatic semitones each have a named color derived from
-Ch. A. B. Huth's *Farbige Noten* (Hamburg 1888). These are the **only
-non-grayscale colors permitted** in the UI.
+Keep the reserved agent swatch at a Euclidean distance of at least 0.20 in OKLab from each of the 12 track swatches. Use the same minimum separation for the reference Kick and Lead. Keep text contrast at least 4.5:1 on its surface, including the dark track name on its colour strip.
 
-```rust
-// src/ui/theme.rs
-pub const NOTE_COLORS: [Color32; 12] = [ /* C through B - see table below */ ];
-pub fn note_color(midi_note: u8) -> Color32 { NOTE_COLORS[(midi_note % 12) as usize] }
-```
+## Views
 
-| Note | Name | Hex |
-|------|------|-----|
-| C | Blue (BLU) | `#3366DD` |
-| C# | Seegrün (SE) | `#2299BB` |
-| D | Vert (VER) | `#33AA66` |
-| D# | Yellow-green (MO) | `#88CC22` |
-| E | Gelb (GEL) | `#DDCC22` |
-| F | Orange (OR) | `#EE8822` |
-| F# | Vermilion (NER) | `#DD4422` |
-| G | Rose (ROS) | `#EE3366` |
-| G# | Carmine (CAR) | `#CC1144` |
-| A | Lila (LIL) | `#9966CC` |
-| A# | Pensée (PEN) | `#7744BB` |
-| B | Indigo (IN) | `#4433AA` |
+**Scenes.** The 164-wide scene column has a launch button, scene name and length. Tracks occupy equal columns with a swatch and name. The 32-high header sits above 56-high clip cells with 4-point gutters. Put the launch-quantization picker, Add Scene and Add Track above the grid. Under each column place the player’s status badge, gain fader, stereo meter, dB value, pan, mute, solo, arm and track name. The master under the scene labels shows gain, the stereo output as heard and limiter reduction.
 
-These values must not be modified without updating `docs/colorful-notes.md`.
-See that file for the full color theory and mapping rationale.
+Distinguish these states with both shape and text. Empty slots are recessed. Stopped clips show their names, play icons and note miniatures. Playing clips add filled play icons, progress bars and current bar counts. Outline queued clips in the track colour and name the landing bar. Locked clips show a lock. Give the playing scene a progress bar and the next scene a dashed outline. An agent preview has a violet outline, activity dot and countdown. A ready part has a check and landing bar. An owed part has a dashed slot naming the player.
 
-**Current usage:**
-- Step buttons can show a note name in its Huth colour (`note_label` of `step_button`).
-- The terminal log colours note names (C4, A#3), frequencies (440 Hz) and MIDI numbers
-  with ANSI 24-bit escape codes (`src/log_fmt.rs`).
-- The window icon (`window_icon()` in `src/ui/icon.rs`) uses Huth colours for its keys.
+**Timeline and clip detail.** Reserve 208 points for track labels. The overview shows the visible range, with sections, bar ruler and tempo changes aligned to the lanes. Clips retain their track colour, name and miniature while they move. Continuous zoom keeps the pointer’s tick anchored. The piano roll, steps and automation share the selected clip. Show selection outlines, the edit grid, velocity or value lane and an inspector for multi-selection. A prepared change carries its author and landing bar. Draw its preview from the conductor’s upcoming project.
 
----
+**Device detail and Studio.** Lay out the selected track’s instrument and insert cards in signal order. Show each parameter’s name and value. The knob arc follows the track colour, a dotted secondary arc shows modulation and an agent ring identifies a prepared change. Studio brings together MIDI monitoring, routing and devices.
 
-## Widget Style: Neumorphic Grayscale
+**Stage.** Use large current and next section names, a central numeric clock and one card per agent. A card names the part, its status and when it lands. The heat control changes the warmth behind the cards. Keep song position, countdowns and performance figures legible across the room.
 
-The widget set (`src/ui/widgets/`) uses **soft neumorphism** - the illusion of
-physical depth through highlight and shadow rather than flat color blocks.
+## Interaction and motion
 
-### Knobs (`knob`)
-- Circular recess drawn in `PIT` with a `SLATE` border
-- Arc track: inactive in `IRON`, filled in `HAZE`/`CHALK`
-- Pointer: `CHALK` line with a `SMOKE` glow halo
-- No colored ring or LED glow - value communicated by arc position only
+Give each actionable control a stable ID and an accessible name, including glyph-only buttons, splitters and painted items. Expose a control’s selected state, value and bounds where relevant. Pair a colour cue with a name, glyph, outline, progress mark or value.
 
-### Buttons (`button_emboss`)
-- Idle: `ASH` face, `IRON` bottom-shadow, `SLATE` top-highlight - raised look
-- Pressed: inverted shadows - face drops to `PIT`, looks pushed in
-- Active/lit: face moves to `HAZE`, top specular at `CHALK`
-- Never use a colored fill for active state - brightness alone signals on/off
+The ask line accepts commands and requests. Ctrl+K focuses it, Shift+Enter asks the Producer and holding F9 records speech. Space toggles transport outside text entry. The history strip shows author, change and position in history, including branches. Bar-line changes appear in the window from the conductor’s published state and land once at the indicated bar.
 
-### Step buttons (`step_button`)
-- Inactive: `IRON` fill, `SLATE` border
-- Active: `ACTIVE_STEP` fill, `CHALK` border
-- Current (playhead): bright `GHOST` border flash
-- Note label (melodic rows only): the note name in `note_color(note)` - the *only* colour allowed here
-
-### LEDs (`led`)
-- Off: `IRON` circle
-- On: `CHALK`/`GHOST` - brightness only, no hue
-
-## Typography
-
-All text is **monospace** (egui's built-in monospace font). This reinforces the
-hardware-console aesthetic and ensures parameter labels align consistently.
-
-| Style | Size | Role |
-|-------|------|------|
-| `Small` | 9 px | Tiny labels, step count indicators |
-| `Body` / `Button` / `Monospace` | 11 px | Primary UI text |
-| `Heading` | 13 px | Panel headers, tab labels |
-
-Text colors:
-- Panel headers: `HAZE`
-- Active labels, knob names: `FOG`
-- Secondary / dim labels: `SMOKE`
-- Disabled: `IRON`
-
----
-
-## Layout Principles
-
-The transport runs across the top. Tracks sit to the left of the editor, the mixer sits below, and the agents and console share the right panel. The selected clip supplies the piano roll, step grid and automation lane.
-
-- **No rounded corners on panels** - flat-edged sections feel like rack hardware.
-- **Widgets use `Rounding::same(3.0)` or `Rounding::same(2.0)`** - subtle, not pill-shaped.
-- `item_spacing`: `(4, 4)` - dense, information-rich layout.
-- `button_padding`: `(6, 3)` - compact but not cramped.
-- `window_margin`: `8 px` uniform.
-- All panels are dark (`DEEP`). No light-mode support - this is studio equipment.
-
----
-
-## Parameter Lock States
-
-Knobs and sliders reflect their lock mode visually, entirely in grayscale:
-
-| Mode | Knob body | Arc / fill | Catch-light / rim | Animation |
-|------|-----------|------------|-------------------|-----------|
-| **Free** (default) | Normal (`PIT` / `SLATE`) | `FOG` | Normal (100) | None |
-| **User-owned (U)** | Darker (body -12) | `IRON` dim | Dimmed (60) | None - feels "locked down" |
-| **Agent focus (F)** | Brighter (body +15) | `CHALK` bright | Shimmering (120-200, 1 Hz) | Slow pulse - "hot" |
-
-In the instrument panel, Ctrl+click a parameter knob to toggle between Free and User-owned. A user-owned knob remains editable by hand. Its project lock protects it from agent edits.
-
----
-
-## What Not to Do
-
-- **No tinted backgrounds.** `Color32::from_rgb(20, 20, 35)` is a blue-tinted dark - use `DEEP` `(18,18,18)` instead.
-- **No colored accent borders.** Active states are indicated by brightness, not hue.
-- **No gradient fills on widgets** beyond the implicit highlight/shadow emboss.
-- **No colored text.** Even error states use `CHALK` or `GHOST` brightness, not red.
-- **No hover hue shift.** Hover states increase brightness only - `ASH → SMOKE`, `IRON → ASH`, etc.
-- **No note colors on non-note elements.** Don't reuse Huth colors for FX states, LFO indicators, or anything outside the pitch domain.
-- **No emojis.** Labels, tooltips, panel headers, and status messages use plain ASCII text only. The aesthetic is studio hardware, not a web app.
-- **No em dashes.** Use ` - ` (space-hyphen-space) instead of `—`. This applies to all user-visible strings and all documentation in this repo.
+A writing agent’s activity dot eases down to 35% opacity and back over 1.6 seconds. Short UI transitions use 120 ms. Keep dots steady and finish transitions immediately with reduced motion. Musical time, meter readings and countdowns continue to report the live state.

@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ClipId, SceneId, TrackId};
 
-pub const BROWSER_WIDTH: RangeInclusive<f32> = 144.0..=560.0;
-pub const DETAIL_HEIGHT: RangeInclusive<f32> = 100.0..=840.0;
-pub const BAND_WIDTH: RangeInclusive<f32> = 144.0..=560.0;
+use super::tokens;
+pub use super::tokens::{
+    BAND_LIMITS as BAND_WIDTH, BROWSER_LIMITS as BROWSER_WIDTH, DETAIL_LIMITS as DETAIL_HEIGHT,
+};
 pub const ZOOM: RangeInclusive<f32> = 0.125..=16.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,9 +54,9 @@ impl Default for WindowState {
             browser: true,
             detail: true,
             band: true,
-            browser_width: 216.0,
-            detail_height: 240.0,
-            band_width: 220.0,
+            browser_width: tokens::BROWSER_WIDTH,
+            detail_height: tokens::DETAIL_HEIGHT,
+            band_width: tokens::BAND_WIDTH,
             timeline_zoom: 1.0,
             roll_zoom: 1.0,
         }

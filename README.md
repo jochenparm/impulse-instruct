@@ -256,6 +256,10 @@ MIT - see [LICENSE](LICENSE). Original project: [Tok/impulse-instruct](https://g
 
 The default build includes Ableton Link (GPL-2.0-or-later). Binaries built with Link fall under the GPL. Kapellmeister source is MIT-licensed. To build without Link, run `cargo build -p kapellmeister --no-default-features`.
 
+The new window bundles DM Sans (© 2014 The DM Sans Project Authors) and DM Mono (© 2020 The DM Mono Project Authors) from Google Fonts under the SIL Open Font License 1.1. [Font sources](https://github.com/google/fonts/tree/d09e8d5f6625799e52fd953a339dac3b3f18683b/ofl) · [DM Sans license](assets/fonts/dmsans/OFL.txt) · [DM Mono license](assets/fonts/dmmono/OFL.txt)
+
+Material Symbols Rounded (© 2026 Google LLC) is distributed under the Apache License 2.0. The `egui_material_icons` integration (© 2022 Lucas Meurer) is MIT-licensed. [Material Symbols license](assets/fonts/material-symbols-rounded/LICENSE-APACHE) · [Integration license](assets/fonts/material-symbols-rounded/LICENSE-MIT-egui_material_icons)
+
 ## Further reading
 
 | | |

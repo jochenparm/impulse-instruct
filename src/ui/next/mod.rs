@@ -3,14 +3,18 @@ mod ask;
 mod band;
 mod browser;
 mod detail;
+mod gallery;
 mod history;
+pub mod kit;
 mod layout;
 mod persistence;
 mod scenes;
 mod stage;
 pub mod state;
 mod studio;
+mod style;
 mod timeline;
+pub mod tokens;
 mod transport;
 
 use super::{CONSOLE_POLL, PLAYING_FRAME, probe, projects::Projects};
@@ -37,6 +41,7 @@ struct Workspace {
     engine: EngineApi,
     agent: agent::Handle,
     selection: Selection,
+    gallery: gallery::Gallery,
 }
 
 pub struct Shell {
@@ -59,6 +64,8 @@ impl Shell {
         engine: EngineApi,
         agent: agent::Handle,
     ) -> Self {
+        kit::font::install(&ctx);
+        style::install(&ctx);
         let window = WindowState::load(&engine.data_dir);
         handle.on_project_opened(move || ctx.request_repaint());
         let epoch = handle.view().epoch();
@@ -68,6 +75,7 @@ impl Shell {
                 engine,
                 agent,
                 selection: Selection::None,
+                gallery: gallery::Gallery::default(),
             },
             window,
             file: persistence::WindowFile::new(window),
@@ -148,48 +156,53 @@ impl eframe::App for Shell {
         let playing = view.session.perf.playing;
         root.ctx()
             .request_repaint_after(if playing { PLAYING_FRAME } else { CONSOLE_POLL });
-        self.shortcuts(root.ctx(), playing);
         let projects = self
             .workspace
             .engine
             .projects
             .as_ref()
             .map(|p| p.in_epoch(self.epoch));
-        Panel::top("next.header").show(root, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let project_activity = projects.as_ref().map(|p| self.projects.menu(ui, p));
-                self.transport.show(ui, &self.workspace.handle, &view);
-                ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
-                    self.ask.show(ui, &self.workspace)
+        if self.workspace.gallery.open {
+            self.workspace.gallery.show(root);
+        } else {
+            self.shortcuts(root.ctx(), playing);
+            Panel::top("next.header").show(root, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let project_activity = projects.as_ref().map(|p| self.projects.menu(ui, p));
+                    self.transport.show(ui, &self.workspace.handle, &view);
+                    ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
+                        self.ask.show(ui, &self.workspace)
+                    });
+                    history::show(ui, &self.workspace.handle, &view);
+                    let audio = self.workspace.engine.audio.info().map_or_else(
+                        || "Audio off".into(),
+                        |a| {
+                            let frames = a.frames.map_or_else(|| "auto".into(), |n| n.to_string());
+                            format!("{} Hz · {} frames", a.sample_rate, frames)
+                        },
+                    );
+                    let status = ui
+                        .label(audio)
+                        .on_hover_text(self.api.as_deref().unwrap_or("API off"));
+                    probe::identify(&status, "engine.status");
+                    if let Some(activity) = project_activity {
+                        activity.show(ui);
+                    }
                 });
-                history::show(ui, &self.workspace.handle, &view);
-                let audio = self.workspace.engine.audio.info().map_or_else(
-                    || "Audio off".into(),
-                    |a| {
-                        let frames = a.frames.map_or_else(|| "auto".into(), |n| n.to_string());
-                        format!("{} Hz · {} frames", a.sample_rate, frames)
-                    },
-                );
-                let status = ui
-                    .label(audio)
-                    .on_hover_text(self.api.as_deref().unwrap_or("API off"));
-                probe::identify(&status, "engine.status");
-                if let Some(activity) = project_activity {
-                    activity.show(ui);
-                }
+                ui.horizontal(|ui| {
+                    for (id, name, open) in [
+                        ("layout.panel.browser", "Browser", &mut self.window.browser),
+                        ("layout.panel.detail", "Detail", &mut self.window.detail),
+                        ("layout.panel.band", "Band", &mut self.window.band),
+                    ] {
+                        if kit::pill(ui, id, name, *open).clicked() {
+                            *open = !*open;
+                        }
+                    }
+                });
             });
-            ui.horizontal(|ui| {
-                for (id, name, open) in [
-                    ("layout.panel.browser", "Browser", &mut self.window.browser),
-                    ("layout.panel.detail", "Detail", &mut self.window.detail),
-                    ("layout.panel.band", "Band", &mut self.window.band),
-                ] {
-                    let button = ui.toggle_value(open, name);
-                    probe::identify(&button, id);
-                }
-            });
-        });
-        layout::show(root, &mut self.window, &mut self.workspace);
+            layout::show(root, &mut self.window, &mut self.workspace);
+        }
         if let Some(projects) = projects {
             self.projects.guard_close(root.ctx(), &projects);
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);

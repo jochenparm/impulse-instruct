@@ -157,3 +157,23 @@ fn ci_next_window_state() {
         });
     }
 }
+
+#[test]
+#[ignore = "opens the component gallery on a virtual display: scripts/acceptance.sh"]
+fn ci_next_component_gallery() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.gallery"));
+    let play = app.by_id("gallery.play");
+    assert_eq!(play.name(), Some("Play"));
+    app.click(&play);
+    app.until("the sample transport enters play", 5.0, |app| {
+        (app.tree().by_id("gallery.play")?.toggled == Some(true)).then_some(())
+    });
+    app.shot("soft-machine-gallery");
+    app.click(&app.by_id("gallery.close"));
+    assert_eq!(app.by_id("view.studio").toggled, Some(true));
+}

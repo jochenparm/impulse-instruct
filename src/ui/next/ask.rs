@@ -25,7 +25,7 @@ impl Ask {
             egui::TextEdit::singleline(&mut self.text)
                 .id(id)
                 .hint_text("Ask or do")
-                .desired_width(190.0),
+                .desired_width(super::tokens::ASK_WIDTH.min(ui.available_width())),
         );
         probe::identify(&field, "ask.input");
         if focused && ui.input(|i| i.key_pressed(Key::Escape)) {
