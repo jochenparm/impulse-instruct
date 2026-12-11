@@ -67,6 +67,16 @@ tower = { version = "0.5", features = ["util"] }
 # Built as a cdylib beside the test executables; the engine tests load it
 # through real helper processes.
 km-test-plugin = { path = "crates/km-test-plugin" }
+# The acceptance suite (tests/acceptance): synthetic input and screenshots on
+# a virtual display.
+x11rb = { version = "0.13", features = ["xtest"] }
+png = "0.18"
+
+# Drives the real binary and its window; every test is ignored and runs
+# through scripts/acceptance.sh on a virtual display.
+[[test]]
+name = "acceptance"
+path = "tests/acceptance/main.rs"
 
 [features]
 default = ["link"]

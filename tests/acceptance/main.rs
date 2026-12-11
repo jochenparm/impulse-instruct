@@ -1,0 +1,20 @@
+//! The acceptance suite: the real `kapellmeister` binary and its real window,
+//! driven through synthetic X11 input on a virtual display, heard through a
+//! private PulseAudio server.
+//!
+//! Every scenario is `#[ignore]`d and named for its tier: `ci_` (test plugin,
+//! stand-in model), `local_` (real plugins on this machine), `billed_` (a
+//! real model). Run them with `scripts/acceptance.sh`, or
+//! `./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_`.
+//! Each run writes `target/acceptance/<UTC stamp>/`: `report.md` and one
+//! folder per scenario (the app's log, screenshots, and on failure the UI
+//! tree, the recorded sound and the project).
+
+mod app;
+mod report;
+mod sound;
+mod tree;
+mod x11;
+
+mod step00;
+mod step01;

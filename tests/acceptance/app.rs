@@ -1,0 +1,668 @@
+//! The app under test: the real binary with its own sound server, folders,
+//! port and plugins, driven through its API and its window.
+
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub use rustix::process::Signal;
+use rustix::process::{Pid, kill_process, kill_process_group};
+use serde_json::{Value, json};
+
+use crate::tree::{Node, Tree};
+use crate::x11::{self, Display};
+use crate::{report, sound};
+
+/// The test instrument: a cosine per note.
+pub const SINE: &str = "clap:kapellmeister.test.sine";
+
+const POLL: Duration = Duration::from_millis(25);
+/// How long the app may take to show its window and play.
+const START_SECS: f64 = 90.0;
+
+pub struct Opts {
+    /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
+    pub plugins: Vec<PathBuf>,
+    /// Every agent's model (`config.json`'s `roles`); `None` is the stand-in
+    /// (`--mock`), and then no API key reaches the app.
+    pub model: Option<String>,
+    /// The session's spending limit in dollars (`budget_usd`; the app
+    /// takes 0 as no limit, so a real model needs more).
+    pub budget: f64,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            plugins: vec![test_plugin()],
+            model: None,
+            budget: 0.5,
+        }
+    }
+}
+
+/// The test plugin as a `.clap` file (a link to the library cargo built).
+pub fn test_plugin() -> PathBuf {
+    let link = report::run_dir().join("km-test-plugin.clap");
+    if !link.exists() {
+        let exe = std::env::current_exe().expect("test executable");
+        let library = exe.with_file_name("libkm_test_plugin.so");
+        assert!(library.exists(), "{} is missing", library.display());
+        std::os::unix::fs::symlink(library, &link).expect("link the test plugin");
+    }
+    link
+}
+
+pub struct App {
+    scenario: String,
+    /// This scenario's folder: logs, screenshots, evidence.
+    pub dir: PathBuf,
+    /// Sockets need a short path: the sound server's and the runtime folder.
+    runtime: PathBuf,
+    env: Vec<(&'static str, String)>,
+    args: Vec<String>,
+    pub port: u16,
+    pulse: Child,
+    child: RefCell<Option<Child>>,
+    display: Display,
+    window: Cell<Option<u32>>,
+    http: ureq::Agent,
+    last_sound: RefCell<Vec<f32>>,
+    started: Instant,
+}
+
+/// A key held down until this is dropped.
+pub struct Held<'a> {
+    app: &'a App,
+    keysym: u32,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let before = self.app.frame();
+        self.app.display.key(self.keysym, false);
+        self.app.display.sync();
+        if !std::thread::panicking() {
+            self.app.wait_frames(before);
+        }
+    }
+}
+
+fn private_dir(path: &Path) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap_or_else(|e| panic!("cannot create {}: {e}", path.display()));
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+}
+
+/// The ALSA configuration that sends `default` and `pulse` to the private
+/// server only.
+fn asoundrc(server: &str) -> String {
+    let pcm = format!(
+        "{{ type pulse server \"{server}\" hint {{ show on description \"Private PulseAudio\" }} }}"
+    );
+    let ctl = format!("{{ type pulse server \"{server}\" }}");
+    format!("pcm.!default {pcm}\nctl.!default {ctl}\npcm.!pulse {pcm}\nctl.!pulse {ctl}\n")
+}
+
+impl App {
+    /// The app on its own sound server, folders and port, ready to play and
+    /// to be clicked. Refuses to run outside `scripts/with-xvfb.sh`.
+    pub fn start(opts: Opts) -> App {
+        assert_eq!(
+            std::env::var("KM_XVFB").as_deref(),
+            Ok("1"),
+            "the acceptance suite sends synthetic input: run it through ./scripts/with-xvfb.sh"
+        );
+        assert!(
+            opts.model.is_none() || opts.budget > 0.0,
+            "a real model needs a spending limit above 0"
+        );
+        let display = Display::open();
+        let binary = Path::new(env!("CARGO_BIN_EXE_kapellmeister"));
+        assert!(
+            binary.with_file_name("km-host").exists(),
+            "the plugin helper is missing: run `cargo build -p km-host` first"
+        );
+        let scenario = report::scenario_name();
+        let dir = report::run_dir().join(&scenario);
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let runtime = std::env::temp_dir().join(format!(
+            "km-acceptance-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (home, work, bin, plugins) = (
+            dir.join("home"),
+            dir.join("work"),
+            dir.join("bin"),
+            dir.join("plugins"),
+        );
+        for folder in [&dir, &runtime, &home, &work, &bin] {
+            private_dir(folder);
+        }
+        for format in ["clap", "vst3", "lv2"] {
+            private_dir(&plugins.join(format));
+        }
+        for plugin in &opts.plugins {
+            let format = plugin.extension().and_then(|e| e.to_str()).unwrap_or("");
+            assert!(
+                ["clap", "vst3", "lv2"].contains(&format),
+                "{} is not a plugin file or bundle",
+                plugin.display()
+            );
+            let name = plugin.file_name().expect("a file name");
+            let target = plugin.canonicalize().expect("the plugin exists");
+            std::os::unix::fs::symlink(target, plugins.join(format).join(name))
+                .expect("link the plugin");
+        }
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut config: Value = serde_json::from_str(
+            &std::fs::read_to_string(repo.join("config.json")).expect("config.json"),
+        )
+        .expect("config.json is JSON");
+        config["budget_usd"] = json!(opts.budget);
+        if let Some(model) = &opts.model {
+            config["roles"] = json!({ "producer": model, "player": model });
+        }
+        write(&work.join("config.json"), &config.to_string());
+        std::fs::copy(repo.join("styles.json"), work.join("styles.json")).expect("styles.json");
+        let opened = dir.join("xdg-open.log");
+        let opener = bin.join("xdg-open");
+        write(
+            &opener,
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", opened.display()),
+        );
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))
+            .expect("xdg-open stand-in");
+        let server = format!("unix:{}", runtime.join("pulse.sock").display());
+        write(&home.join(".asoundrc"), &asoundrc(&server));
+
+        let inherited = |name: &str| std::env::var(name).unwrap_or_default();
+        let path = |p: &Path| p.display().to_string();
+        let mut env = vec![
+            ("PATH", format!("{}:{}", bin.display(), inherited("PATH"))),
+            ("DISPLAY", inherited("DISPLAY")),
+            ("XAUTHORITY", inherited("XAUTHORITY")),
+            ("LANG", "C.UTF-8".into()),
+            ("RUST_BACKTRACE", "1".into()),
+            ("HOME", path(&home)),
+            ("XDG_RUNTIME_DIR", path(&runtime)),
+            ("XDG_CONFIG_HOME", path(&home.join(".config"))),
+            ("XDG_CACHE_HOME", path(&home.join(".cache"))),
+            ("XDG_DATA_HOME", path(&home.join(".local/share"))),
+            ("XDG_SESSION_TYPE", "x11".into()),
+            ("KAPELLMEISTER_HOME", path(&dir.join("data"))),
+            ("PULSE_SERVER", server),
+            ("PULSE_RUNTIME_PATH", path(&runtime.join("pulse"))),
+            ("PULSE_SINK", "km_out".into()),
+            ("PULSE_SOURCE", "km_mic.monitor".into()),
+            ("CLAP_PATH", path(&plugins.join("clap"))),
+            ("VST3_PATH", path(&plugins.join("vst3"))),
+            ("LV2_PATH", path(&plugins.join("lv2"))),
+            ("LIBGL_ALWAYS_SOFTWARE", "1".into()),
+            ("WINIT_X11_SCALE_FACTOR", "1".into()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", runtime.join("no-bus").display()),
+            ),
+            ("GTK_USE_PORTAL", "0".into()),
+            ("JACK_NO_START_SERVER", "1".into()),
+        ];
+        let mut args = vec!["--ui-test", "--audio-device", "pulse", "--port"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        args.push(port.to_string());
+        match &opts.model {
+            None => args.push("--mock".into()),
+            Some(_) => {
+                for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+                    if let Ok(value) = std::env::var(key) {
+                        env.push((key, value));
+                    }
+                }
+            }
+        }
+
+        // The sinks exist before the socket does.
+        let pulse_log = std::fs::File::create(dir.join("pulse.log")).expect("pulse.log");
+        let pulse = Command::new("pulseaudio")
+            .args([
+                "-n",
+                "--daemonize=no",
+                "--use-pid-file=no",
+                "--exit-idle-time=-1",
+            ])
+            .args([
+                "-L",
+                "module-null-sink sink_name=km_out rate=48000 channels=2",
+            ])
+            .args([
+                "-L",
+                "module-null-sink sink_name=km_mic rate=48000 channels=1",
+            ])
+            .arg("-L")
+            .arg(format!(
+                "module-native-protocol-unix socket={} auth-anonymous=true",
+                runtime.join("pulse.sock").display()
+            ))
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdout(pulse_log.try_clone().expect("pulse.log"))
+            .stderr(pulse_log)
+            .spawn()
+            .expect("pulseaudio runs");
+        let http = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        let app = App {
+            scenario,
+            dir,
+            runtime,
+            env,
+            args,
+            port,
+            pulse,
+            child: RefCell::new(None),
+            display,
+            window: Cell::new(None),
+            http,
+            last_sound: RefCell::new(Vec::new()),
+            started: Instant::now(),
+        };
+        app.until("the sound server", 10.0, |a| {
+            a.runtime.join("pulse.sock").exists().then_some(())
+        });
+        app.launch();
+        app
+    }
+
+    /// Starts the binary and waits until it plays and shows its window.
+    fn launch(&self) {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("app.log"))
+            .expect("app.log");
+        let child = Command::new(env!("CARGO_BIN_EXE_kapellmeister"))
+            .args(&self.args)
+            .current_dir(self.dir.join("work"))
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdout(log.try_clone().expect("app.log"))
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .expect("the app starts");
+        *self.child.borrow_mut() = Some(child);
+        self.window.set(None);
+
+        self.until("the API", START_SECS, |a| {
+            (a.get("/api/status").0 == 200).then_some(())
+        });
+        let (_, engine) = self.get("/api/engine");
+        assert!(
+            !engine["audio"].is_null(),
+            "the audio device did not open; see {}",
+            self.dir.join("app.log").display()
+        );
+        self.until("the audio callback", START_SECS, |a| {
+            (a.get("/api/meters").1["engine"]["blocks"].as_u64() > Some(0)).then_some(())
+        });
+        let links: Vec<String> = ["clap", "vst3", "lv2"]
+            .iter()
+            .flat_map(|f| {
+                std::fs::read_dir(self.dir.join("plugins").join(f))
+                    .into_iter()
+                    .flatten()
+            })
+            .flatten()
+            .map(|e| e.path().display().to_string())
+            .collect();
+        self.until("the plugins to be scanned", START_SECS, |a| {
+            let (_, rows) = a.get("/api/plugins");
+            let found = |link: &String| {
+                rows.as_array()
+                    .is_some_and(|r| r.iter().any(|p| p["path"].as_str() == Some(link)))
+            };
+            links.iter().all(found).then_some(())
+        });
+        self.until("the window's first frame", START_SECS, |a| {
+            (a.get("/api/ui/tree").0 == 200).then_some(())
+        });
+        let window = self.window();
+        self.until("the window to fit the screen", 10.0, |a| {
+            let fits = a.display.fits(window);
+            if !fits {
+                a.display.maximize(window);
+            }
+            fits.then_some(())
+        });
+        self.focus();
+        // Drawn at its final size.
+        self.wait_frames(self.frame());
+    }
+
+    /// The app's process, while it runs.
+    fn pid(&self) -> Option<Pid> {
+        self.child.borrow().as_ref().map(Pid::from_child)
+    }
+
+    /// The exit status, once the app has ended.
+    fn exited(&self) -> Option<ExitStatus> {
+        self.child.borrow_mut().as_mut()?.try_wait().ok().flatten()
+    }
+
+    /// Polls `check` until it answers, at most `secs` seconds, and fails
+    /// naming `what` (or the app's exit) otherwise.
+    pub fn until<T>(&self, what: &str, secs: f64, mut check: impl FnMut(&Self) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs_f64(secs);
+        loop {
+            if let Some(found) = check(self) {
+                return found;
+            }
+            if let Some(status) = self.exited() {
+                panic!("the app ended ({status}) while waiting for {what}");
+            }
+            assert!(Instant::now() < deadline, "waited {secs} s for {what}");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn answer(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, Value) {
+        match result {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                let text = response.body_mut().read_to_string().unwrap_or_default();
+                (
+                    status,
+                    serde_json::from_str(&text).unwrap_or(Value::String(text)),
+                )
+            }
+            Err(e) => (0, Value::String(e.to_string())),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// The status and body of `GET path`; status 0 when nothing answered.
+    pub fn get(&self, path: &str) -> (u16, Value) {
+        Self::answer(self.http.get(self.url(path)).call())
+    }
+
+    /// The status and body of `POST path` with `body`; status 0 when nothing
+    /// answered.
+    pub fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        Self::answer(self.http.post(self.url(path)).send_json(body))
+    }
+
+    /// The window's controls as its latest frame drew them.
+    pub fn tree(&self) -> Tree {
+        let (status, body) = self.get("/api/ui/tree");
+        assert_eq!(status, 200, "GET /api/ui/tree: {body}");
+        serde_json::from_value(body).expect("a UI tree")
+    }
+
+    fn frame(&self) -> u64 {
+        self.tree().frame
+    }
+
+    /// Waits for two frames after `before`: the second began after the
+    /// input sent before it arrived.
+    fn wait_frames(&self, before: u64) {
+        self.until("the window to draw", 10.0, |a| {
+            (a.frame() >= before + 2).then_some(())
+        });
+    }
+
+    /// The first control named `name` (its label, or its value without one).
+    pub fn find(&self, name: &str) -> Node {
+        self.until(&format!("a control named {name:?}"), 10.0, |a| {
+            a.tree().find(name).cloned()
+        })
+    }
+
+    /// The control named `name` closest to the one named `anchor`.
+    pub fn near(&self, name: &str, anchor: &str) -> Node {
+        self.until(&format!("{name:?} near {anchor:?}"), 10.0, |a| {
+            a.tree().near(name, anchor).cloned()
+        })
+    }
+
+    /// The nearest control right of the one named `anchor`.
+    pub fn right_of(&self, anchor: &str) -> Node {
+        self.until(&format!("a control right of {anchor:?}"), 10.0, |a| {
+            a.tree().right_of(anchor).cloned()
+        })
+    }
+
+    fn window(&self) -> u32 {
+        if let Some(window) = self.window.get() {
+            return window;
+        }
+        let pid = self.pid().expect("the app runs").as_raw_nonzero().get() as u32;
+        let window = self.until("the app's window", START_SECS, |a| a.display.window_of(pid));
+        self.window.set(Some(window));
+        window
+    }
+
+    /// Where `node`'s center is on the screen.
+    fn screen(&self, node: &Node, scale: f64) -> (i32, i32) {
+        let (x, y) = node.center().expect("the control has bounds");
+        let (left, top) = self.display.origin(self.window());
+        (
+            left + (x * scale).round() as i32,
+            top + (y * scale).round() as i32,
+        )
+    }
+
+    /// Focus the window, for keys.
+    fn focus(&self) {
+        let window = self.window();
+        self.until("the window to have the focus", 10.0, |a| {
+            a.display.activate(window).then_some(())
+        });
+    }
+
+    fn press(&self, node: &Node, button: u8) {
+        let tree = self.tree();
+        let (x, y) = self.screen(node, tree.pixels_per_point);
+        self.display.motion(x, y);
+        self.display.button(button, true);
+        self.display.sync();
+        self.wait_frames(tree.frame);
+        let before = self.frame();
+        self.display.button(button, false);
+        self.display.sync();
+        self.wait_frames(before);
+    }
+
+    pub fn click(&self, node: &Node) {
+        self.press(node, 1);
+    }
+
+    pub fn right_click(&self, node: &Node) {
+        self.press(node, 3);
+    }
+
+    /// A click with `modifiers` held, such as `"ctrl"` or `"ctrl+shift"`.
+    pub fn click_with(&self, node: &Node, modifiers: &str) {
+        let _held: Vec<Held> = modifiers.split('+').map(|key| self.hold(key)).collect();
+        self.press(node, 1);
+    }
+
+    /// Drags from `node`'s center by `dx`, `dy` points, in steps.
+    pub fn drag(&self, node: &Node, dx: f64, dy: f64) {
+        const STEPS: i32 = 5;
+        let tree = self.tree();
+        let scale = tree.pixels_per_point;
+        let (x, y) = self.screen(node, scale);
+        self.display.motion(x, y);
+        self.display.button(1, true);
+        self.display.sync();
+        self.wait_frames(tree.frame);
+        for step in 1..=STEPS {
+            let before = self.frame();
+            let along = f64::from(step) / f64::from(STEPS);
+            let to_x = x + (dx * scale * along).round() as i32;
+            let to_y = y + (dy * scale * along).round() as i32;
+            self.display.motion(to_x, to_y);
+            self.display.sync();
+            self.wait_frames(before);
+        }
+        let before = self.frame();
+        self.display.button(1, false);
+        self.display.sync();
+        self.wait_frames(before);
+    }
+
+    /// A key or chord such as `"ctrl+z"`, `"Return"` or `"F9"`.
+    pub fn key(&self, spec: &str) {
+        self.focus();
+        let before = self.frame();
+        let keys = x11::chord(spec);
+        for &key in &keys {
+            self.display.key(key, true);
+        }
+        for &key in keys.iter().rev() {
+            self.display.key(key, false);
+        }
+        self.display.sync();
+        self.wait_frames(before);
+    }
+
+    /// Types `text` into the focused control.
+    pub fn type_text(&self, text: &str) {
+        self.focus();
+        let before = self.frame();
+        for c in text.chars() {
+            let key = x11::char_keysym(c);
+            self.display.key(key, true);
+            self.display.key(key, false);
+        }
+        self.display.sync();
+        self.wait_frames(before);
+    }
+
+    /// Holds the key `name` (such as `"F9"`) until the result is dropped.
+    pub fn hold(&self, name: &str) -> Held<'_> {
+        self.focus();
+        let keysym = x11::keysym(name).unwrap_or_else(|| panic!("unknown key {name:?}"));
+        let before = self.frame();
+        self.display.key(keysym, true);
+        self.display.sync();
+        self.wait_frames(before);
+        Held { app: self, keysym }
+    }
+
+    /// The window as `<name>.png` in the scenario's folder.
+    pub fn shot(&self, name: &str) -> PathBuf {
+        // The frame the tree showed last is on the screen once the next one is.
+        self.wait_frames(self.frame());
+        let path = self.dir.join(format!("{name}.png"));
+        self.display.screenshot(self.window(), &path);
+        path
+    }
+
+    /// `secs` seconds of the app's output from now, mono at [`sound::RATE`].
+    pub fn record_sink(&self, secs: f64) -> Vec<f32> {
+        let samples = sound::record(&self.env, secs);
+        self.last_sound.replace(samples.clone());
+        samples
+    }
+
+    /// Sends `signal` to the app and waits for it to end.
+    pub fn stop(&self, signal: Signal) -> ExitStatus {
+        let pid = self.pid().expect("the app runs");
+        kill_process(pid, signal).expect("signal the app");
+        let status = self.until("the app to end", 30.0, |a| {
+            a.child.borrow_mut().as_mut()?.try_wait().ok().flatten()
+        });
+        // Its plugin helpers go with it.
+        let _ = kill_process_group(pid, Signal::KILL);
+        status
+    }
+
+    /// Ends the app if it still runs, and starts it again on the same
+    /// folders, sound server and port.
+    pub fn restart(&self) {
+        self.kill();
+        self.launch();
+    }
+
+    fn kill(&self) {
+        let Some(mut child) = self.child.borrow_mut().take() else {
+            return;
+        };
+        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+        let _ = child.wait();
+    }
+
+    /// What a failed scenario leaves for a look: the window's controls, the
+    /// project and the last recording.
+    fn save_evidence(&self) {
+        let (_, tree) = self.get("/api/ui/tree");
+        let _ = std::fs::write(self.dir.join("tree.json"), tree.to_string());
+        let (_, project) = self.get("/api/project");
+        let _ = std::fs::write(self.dir.join("project.json"), project.to_string());
+        let sound = self.last_sound.borrow();
+        if !sound.is_empty() {
+            let frames: Vec<[f32; 2]> = sound.iter().map(|&s| [s, s]).collect();
+            let _ = kapellmeister::engine::bounce::write_wav(
+                &self.dir.join("sink.wav"),
+                sound::RATE,
+                &frames,
+            );
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let passed = !std::thread::panicking();
+        if !passed {
+            self.save_evidence();
+        }
+        self.kill();
+        let _ = self.pulse.kill();
+        let _ = self.pulse.wait();
+        let _ = std::fs::remove_dir_all(&self.runtime);
+        report::append(&self.scenario, passed, self.started.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alsa_reaches_only_the_private_server() {
+        let rc = super::asoundrc("unix:/tmp/x/pulse.sock");
+        for name in ["pcm.!default", "ctl.!default", "pcm.!pulse", "ctl.!pulse"] {
+            assert!(
+                rc.contains(&format!(
+                    "{name} {{ type pulse server \"unix:/tmp/x/pulse.sock\""
+                )),
+                "{rc}"
+            );
+        }
+    }
+}
