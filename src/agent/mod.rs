@@ -93,6 +93,25 @@ fn note(text: impl Into<String>) -> Line {
     }
 }
 
+/// What an agent is doing right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    Answering,
+    Planning,
+    Composing,
+    Touching,
+    Listening,
+}
+
+struct ActiveTurn {
+    agent: String,
+    kind: Activity,
+    /// Dropped by the worker when the turn ends.
+    listening: Weak<AtomicBool>,
+}
+
 /// What the panel shows.
 #[derive(Default)]
 pub struct Status {
@@ -105,12 +124,44 @@ pub struct Status {
     /// 0..=1: how often and how far a jam changes the music.
     pub heat: f32,
     pub players: Vec<String>,
+    /// The scenes playing and being prepared while the jam runs.
+    pub sections: Option<jam::Sections>,
+    turns: Vec<ActiveTurn>,
     /// Where the jam is, in a few words.
     pub section: String,
     /// The voice the Producer speaks in; `None` = it does not speak.
     pub voice: Option<String>,
     /// What the user said is being made into words.
     pub hearing: bool,
+}
+
+impl Status {
+    pub fn activity(&self, agent: &str) -> Activity {
+        // A stopped jam's worker may finish after a new turn for the same agent.
+        self.turns
+            .iter()
+            .rev()
+            .filter(|turn| turn.agent == agent)
+            .find_map(|turn| {
+                let listening = turn.listening.upgrade()?;
+                Some(if listening.load(Ordering::Relaxed) {
+                    Activity::Listening
+                } else {
+                    turn.kind
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn begin(&mut self, agent: &str, kind: Activity) -> Arc<AtomicBool> {
+        let listening = Arc::new(AtomicBool::new(false));
+        self.turns.push(ActiveTurn {
+            agent: agent.to_owned(),
+            kind,
+            listening: Arc::downgrade(&listening),
+        });
+        listening
+    }
 }
 
 enum Input {
@@ -258,6 +309,7 @@ pub struct Job<'a> {
     pub agent: &'a str,
     pub scope: Scope,
     pub limits: Limits,
+    pub listening: &'a AtomicBool,
     pub at: At,
     pub label: String,
     /// The scene a player writes its part for, in a compose turn.
@@ -426,7 +478,16 @@ pub fn take_turn(
     }
     let left = || job.due.as_ref().and_then(|due| due.left(conductor));
     let turn = run_turn(
-        backend, system, &tools, &world, stage, opening, job.limits, cancel, &left,
+        backend,
+        system,
+        &tools,
+        &world,
+        stage,
+        opening,
+        job.limits,
+        cancel,
+        &left,
+        job.listening,
     );
 
     let said = match job.scope {
@@ -594,7 +655,7 @@ pub fn prompt_turn(
     cancel: &AtomicBool,
 ) -> Outcome {
     let turn = (conductor, plugins, outside, memory, prompt, cancel);
-    prompt_turn_in(None, backend, turn)
+    prompt_turn_in(None, backend, turn, &AtomicBool::new(false))
 }
 
 /// [`prompt_turn`] for a prompt given while the project of `epoch` was
@@ -611,6 +672,7 @@ fn prompt_turn_in(
         &str,
         &AtomicBool,
     ),
+    listening: &AtomicBool,
 ) -> Outcome {
     let view = conductor.view();
     let recent: Vec<Exchange> = memory.recent.drain(..).collect();
@@ -625,6 +687,7 @@ fn prompt_turn_in(
         agent: PRODUCER,
         scope: Scope::Producer,
         limits: Limits::PRODUCER,
+        listening,
         at: At::NextBar,
         label: label(prompt.strip_suffix(voice::SPOKEN).unwrap_or(prompt)),
         scene: None,
@@ -883,6 +946,7 @@ impl Leader {
             return;
         }
         self.epoch = view.epoch();
+        self.update(|status| status.turns.clear());
         // A spoken request was for the project it was said in; a typed one
         // stays.
         let before = self.prompts.len();
@@ -906,8 +970,8 @@ impl Leader {
         self.moved_rev = view.session.project.rev;
     }
 
-    fn update(&self, change: impl FnOnce(&mut Status)) {
-        change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
+    fn update<R>(&self, change: impl FnOnce(&mut Status) -> R) -> R {
+        change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn say(&self, lines: Vec<Line>) {
@@ -917,12 +981,16 @@ impl Leader {
         self.update(|s| s.lines.extend(lines));
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let view = self.conductor.view();
         let project = &view.session.project;
         let players = jam::band(project);
+        let (playing, tick) = self.conductor.clock();
+        let sections = self
+            .jam
+            .as_mut()
+            .map(|jam| jam.sections(project, playing, tick));
         let section = self.jam.as_ref().map_or(String::new(), |jam| {
-            let (_, tick) = self.conductor.clock();
             let bar = (tick / f64::from(project.tempo.bar_ticks())) as u32;
             let state = &jam.state;
             let next = match &state.next {
@@ -942,6 +1010,8 @@ impl Leader {
             s.heat = self.heat;
             s.players = players;
             s.section = section;
+            s.sections = sections;
+            s.turns.retain(|turn| turn.listening.strong_count() > 0);
         });
     }
 
@@ -1118,10 +1188,11 @@ impl Leader {
         }];
         memory.speaks = self.voice.is_some();
         lines.extend(model.note.take());
-        self.update(|s| {
+        let listening = self.update(|s| {
             s.busy = true;
             s.model = name;
             s.lines.extend(lines);
+            s.begin(PRODUCER, Activity::Answering)
         });
         let (conductor, cancel) = (self.conductor.clone(), self.cancel.clone());
         let (plugins, outside, epoch) = (plugins(&self.registry), self.outside.clone(), self.epoch);
@@ -1134,7 +1205,7 @@ impl Leader {
                 &prompt[..],
                 &*cancel,
             );
-            let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn);
+            let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &listening);
             Finished::Prompt(outcome, memory)
         });
     }
@@ -1177,6 +1248,7 @@ impl Leader {
             ..JamState::default()
         };
         self.jam = Some(Jam {
+            current_scene: jam::starting_scene(&view, tick),
             due: Arc::new(AtomicU32::new(state.switch_bar())),
             state,
             ..Jam::default()
@@ -1254,9 +1326,11 @@ impl Leader {
                     agent: PRODUCER.into(),
                     work: Work::Plan,
                 });
+                let listening = self.update(|s| s.begin(PRODUCER, Activity::Planning));
                 self.start(move || {
                     let job = Job {
                         agent: PRODUCER,
+                        listening: &listening,
                         scope: Scope::Producer,
                         limits: Limits::PRODUCER,
                         at: At::Now,
@@ -1298,9 +1372,11 @@ impl Leader {
                     agent: player.clone(),
                     work: Work::Compose,
                 });
+                let listening = self.update(|s| s.begin(&player, Activity::Composing));
                 self.start(move || {
                     let job = Job {
                         agent: &player,
+                        listening: &listening,
                         scope: Scope::Player,
                         limits: Limits::PLAYER,
                         at: At::Now,
@@ -1338,9 +1414,11 @@ impl Leader {
                     agent: player.clone(),
                     work: Work::Touch,
                 });
+                let listening = self.update(|s| s.begin(&player, Activity::Touching));
                 self.start(move || {
                     let job = Job {
                         agent: &player,
+                        listening: &listening,
                         scope: Scope::Player,
                         limits: Limits::TOUCH,
                         at: At::NextBar,
@@ -1370,11 +1448,30 @@ impl Leader {
                     let landed = self
                         .conductor
                         .submit(jam::launch(scene.id, &scene.name, bars));
+                    let landing = Arc::new(std::sync::OnceLock::new());
+                    if let Some(jam) = self.jam.as_mut() {
+                        jam.launching = Some(jam::Launch {
+                            scene: scene.id,
+                            bar: at_bar,
+                            owed: jam.owed().to_vec(),
+                            landing: landing.clone(),
+                        });
+                    }
                     let status = self.status.clone();
                     // The switch lands up to a bar from now; say so if it is refused.
                     std::thread::spawn(move || {
-                        if let Ok(Err(refusal)) = landed.recv_timeout(COMMIT_WAIT) {
-                            let line = note(format!("The next section did not start: {refusal}."));
+                        let result = landed
+                            .recv_timeout(COMMIT_WAIT)
+                            .map_err(|why| why.to_string())
+                            .and_then(|done| done.map_err(|why| why.to_string()));
+                        let _ = landing.set(
+                            result
+                                .as_ref()
+                                .ok()
+                                .map(|done| done.landing_bar.unwrap_or(0)),
+                        );
+                        if let Err(why) = result {
+                            let line = note(format!("The next section did not start: {why}."));
                             status
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())

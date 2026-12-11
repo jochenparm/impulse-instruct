@@ -19,7 +19,7 @@ use crate::model::routing::{BindingId, Endpoint, Match, RouteId, Rule};
 use crate::model::{
     Active, AutoPoint, BusId, Clip, ClipId, Cond, DrumName, InsertId, Instrument, LockTarget,
     LoopRegion, MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId,
-    Song, SongSlot, SongTransport, StripRef, Tempo, Track, TrackId,
+    Song, SongSlot, SongTransport, StripRef, Tempo, Track, TrackColors, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -136,6 +136,12 @@ pub enum Command {
     RenameTrack {
         track: TrackId,
         name: String,
+    },
+    /// Set the track's palette index. Multiple tracks may share a colour.
+    SetTrackColor {
+        track: TrackId,
+        #[schemars(range(max = crate::model::TRACK_COLORS - 1))]
+        color: u8,
     },
     SetRole {
         track: TrackId,
@@ -748,11 +754,11 @@ pub fn apply(
         Command::AddTrack { name, role } => {
             let id = TrackId(project.next_id);
             project.next_id += 1;
-            project.tracks.push(Arc::new(Track::new(
-                id,
-                name.clone(),
-                role.unwrap_or_default(),
-            )));
+            let track = Track {
+                color: TrackColors::of(&project.tracks).take(),
+                ..Track::new(id, name.clone(), role.unwrap_or_default())
+            };
+            project.tracks.push(Arc::new(track));
             created = Some(Created::Track(id));
         }
         Command::RemoveTrack { track } => {
@@ -787,6 +793,11 @@ pub fn apply(
                     ..t
                 })
             })?;
+        }
+        Command::SetTrackColor { track, color } => {
+            writable_track(&project, author, *track)?;
+            Track::check_color(*color).map_err(Refusal::Invalid)?;
+            project = edit_track(project, *track, |t| Ok(Track { color: *color, ..t }))?;
         }
         Command::SetRole { track, role } => {
             writable_track(&project, author, *track)?;

@@ -22,10 +22,12 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::command::digest::{LogEntry, log_entry};
-use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction, apply_tx};
+use crate::command::{
+    Applied, At, Author, Command, Created, Refusal, Session, Transaction, apply_tx,
+};
 use crate::engine::params::Parameters;
 use crate::engine::supervisor::Seed;
-use crate::history::History;
+use crate::history::{History, Step};
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::RouterStatus;
@@ -154,16 +156,30 @@ pub enum ClockMsg {
     Stop,
 }
 
+/// The next audible bar-line change. The landing bar uses absolute ticks,
+/// just like `Done::landing_bar`. Authors are in transaction order.
+#[derive(Clone, Debug)]
+pub struct Upcoming {
+    pub project: Project,
+    pub landing_bar: u64,
+    pub authors: Vec<Author>,
+}
+
 /// What readers see.
 #[derive(Clone, Debug, Default)]
 pub struct View {
     /// Playback tempo, including an external clock while following one.
     pub effective_bpm: f64,
+    pub upcoming: Option<Upcoming>,
     pub tempo_source: Option<ClockSource>,
     pub session: Session,
     /// Labels of what undo and redo would do.
     pub undo: Option<String>,
     pub redo: Option<String>,
+    /// Retained changes in chronological order.
+    pub history: Arc<Vec<Step>>,
+    /// Number of retained changes currently in effect.
+    pub history_cursor: usize,
     pub log: Arc<Vec<LogEntry>>,
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
@@ -718,12 +734,18 @@ impl Handle {
     }
 }
 
+struct BarSwitch {
+    tick: u64,
+    before: Session,
+    authors: Vec<Author>,
+}
+
 struct Conductor {
     tempo_source: Option<(ClockSource, f64)>,
     transport_source: Option<ClockSource>,
     song: Option<Arc<SongPlay>>,
     /// The still-audible state while a bar-line snapshot is in flight.
-    before_bar: Option<(u64, Session)>,
+    before_bar: Option<BarSwitch>,
     requests: Receiver<Request>,
     shared: Arc<Shared>,
     session: Session,
@@ -734,7 +756,8 @@ struct Conductor {
     last_rev: u64,
     /// Bar-line transactions waiting for their bar, each with what it is
     /// expected to create, if it said so.
-    pending: Vec<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
+    pending: VecDeque<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
+    pending_bar: Option<u64>,
     to_clock: Producer<ClockMsg>,
     /// Messages the full ring did not take yet, oldest first.
     unsent: VecDeque<ClockMsg>,
@@ -781,7 +804,8 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         opened: None,
         history: History::new(UNDO_DEPTH),
         log: Vec::new(),
-        pending: Vec::new(),
+        pending: VecDeque::new(),
+        pending_bar: None,
         to_clock,
         unsent: VecDeque::new(),
         retired,
@@ -960,6 +984,7 @@ impl Conductor {
             }
         }
         self.before_bar = None;
+        self.pending_bar = None;
         self.history = History::new(UNDO_DEPTH);
         self.transport_source = None;
         // Revisions go on counting: nothing may take the new project for
@@ -1005,7 +1030,7 @@ impl Conductor {
         gesture_start: Option<f64>,
         expect: Option<Vec<Created>>,
     ) {
-        let (playing, _) = self.shared.clock.get();
+        let (playing, tick) = self.shared.clock.get();
         let on_bar = tx.at == At::NextBar
             || tx.cmds.iter().any(|c| {
                 matches!(
@@ -1017,7 +1042,9 @@ impl Conductor {
                 )
             });
         if playing && on_bar {
-            self.pending.push((tx, reply, expect));
+            self.pending.push_back((tx, reply, expect));
+            self.pending_bar = Some(self.bar_target(tick).0);
+            self.publish();
         } else {
             self.commit(tx, reply, None, gesture_start, expect, None);
         }
@@ -1060,38 +1087,61 @@ impl Conductor {
             .map_or(self.session.project.tempo.bpm, |(_, b)| b)
     }
 
+    /// The bar a new snapshot can still reach and whether it is time to send it.
+    fn bar_target(&self, tick: f64) -> (u64, bool) {
+        let bar_ticks = self.session.project.tempo.bar_ticks();
+        let bar = next_bar(tick, bar_ticks);
+        let rate = self
+            .shared
+            .clock
+            .anchor()
+            .map(|a| a.rate)
+            .filter(|&rate| rate > 0.0)
+            .unwrap_or(self.effective_bpm() * f64::from(PPQ) / 60.0);
+        let ahead = Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
+        if ahead < MIN_LEAD {
+            (bar + u64::from(bar_ticks), false)
+        } else {
+            (bar, ahead <= LEAD)
+        }
+    }
+
     /// Apply bar-line transactions once their bar line is near.
     fn land_pending(&mut self) {
         if self.pending.is_empty() && self.before_bar.is_none() {
             return;
         }
         let (playing, tick) = self.shared.clock.get();
-        self.before_bar
-            .take_if(|(at, _)| !playing || tick >= *at as f64);
+        let crossed = self
+            .before_bar
+            .take_if(|s| !playing || tick >= s.tick as f64)
+            .is_some();
         if self.pending.is_empty() {
-            return;
-        }
-        let pending = std::mem::take(&mut self.pending);
-        if !playing {
-            for (tx, reply, expect) in pending {
-                self.commit(tx, reply, None, None, expect, None);
+            if crossed {
+                self.publish();
             }
             return;
         }
-        let tempo = self.session.project.tempo;
-        let bar = next_bar(tick, tempo.bar_ticks());
-        // At the tempo heard now: a song's own change or an outside clock.
-        let rate = (self.shared.clock.anchor().map(|a| a.rate))
-            .filter(|&rate| rate > 0.0)
-            .unwrap_or(self.effective_bpm() * f64::from(PPQ) / 60.0);
-        let ahead = Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
-        if !(MIN_LEAD..=LEAD).contains(&ahead) {
-            self.pending = pending;
-            return;
+        let target = if playing {
+            let (bar, ready) = self.bar_target(tick);
+            let moved = self.pending_bar.replace(bar) != Some(bar);
+            if !ready {
+                if crossed || moved {
+                    self.publish();
+                }
+                return;
+            }
+            Some(bar)
+        } else {
+            // Stopping flushes the queue immediately, even when every edit is refused.
+            self.pending_bar = None;
+            self.publish();
+            None
+        };
+        while let Some((tx, reply, expect)) = self.pending.pop_front() {
+            self.commit(tx, reply, target, None, expect, None);
         }
-        for (tx, reply, expect) in pending {
-            self.commit(tx, reply, Some(bar), None, expect, None);
-        }
+        self.pending_bar = None;
     }
 
     /// A running insert's parameters, while it is the plugin `project` has
@@ -1264,6 +1314,27 @@ impl Conductor {
         Ok(())
     }
 
+    /// Prepare both versions of a change, including the knob positions undo restores.
+    /// Previews pass through the same plugin, lock and ID checks as commits.
+    fn prepare(
+        &self,
+        session: &Session,
+        tx: &Transaction,
+        at_tick: u64,
+        gesture_start: Option<f64>,
+        expect: Option<&[Created]>,
+    ) -> Result<(Session, Applied), Refusal> {
+        let mut before = session.clone();
+        self.check_plugins(tx, &mut before.project, gesture_start)?;
+        let mut applied = apply_tx(session.clone(), tx, at_tick)?;
+        if expect.is_some_and(|ids| ids != applied.created) {
+            return Err(Refusal::Invalid(IDS_MOVED.into()));
+        }
+        self.keep_knobs(tx, &mut before.project);
+        self.keep_knobs(tx, &mut applied.session.project);
+        Ok((before, applied))
+    }
+
     /// Apply `tx` to the live session.  `bar` is the bar line it lands on,
     /// or `None` for now.  With `expect`, the transaction must create
     /// exactly that, or nothing of it is applied.
@@ -1278,23 +1349,15 @@ impl Conductor {
     ) {
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
-        let mut before = self.session.clone();
-        let mut session = before.clone();
-        session.project.rev = self.last_rev;
-        let outcome = self
-            .check_plugins(&tx, &mut before.project, gesture_start)
-            .and_then(|()| apply_tx(session, &tx, at_tick))
-            .and_then(|applied| match &expect {
-                Some(expect) if *expect != applied.created => {
-                    Err(Refusal::Invalid(IDS_MOVED.into()))
-                }
-                _ => Ok(applied),
-            });
-        let outcome = outcome.map(|applied| {
+        let result = self.prepare(
+            &self.session,
+            &tx,
+            at_tick,
+            gesture_start,
+            expect.as_deref(),
+        );
+        let outcome = result.map(|(before, applied)| {
             let mut session = applied.session;
-            // Undo, too, leaves the knob where it is.
-            self.keep_knobs(&tx, &mut before.project);
-            self.keep_knobs(&tx, &mut session.project);
             if from_tick.is_none()
                 && tx.cmds.iter().any(|cmd| {
                     matches!(
@@ -1307,7 +1370,8 @@ impl Conductor {
             }
             if applied.edited {
                 self.last_rev = session.project.rev;
-                self.history.push(tx.label.clone(), before.project.clone());
+                self.history
+                    .push_by(tx.author.clone(), tx.label.clone(), before.project.clone());
                 let entry = log_entry(&tx, &before.project, self.last_rev);
                 log::info!(
                     "rev {} by {}: {} ({})",
@@ -1332,28 +1396,22 @@ impl Conductor {
                 }
             }
             self.session = session;
-            Done {
-                rev: self.session.project.rev,
-                created: applied.created,
-                landing_bar: bar,
-            }
-        });
-        if let Err(refusal) = &outcome {
-            log::warn!("{} refused ({}): {refusal}", tx.author, tx.label);
-        } else {
             self.before_bar
-                .take_if(|(at, _)| !playing || tick >= *at as f64);
+                .take_if(|s| !playing || tick >= s.tick as f64 || bar.is_some_and(|b| b != s.tick));
             if let Some(bar) = bar {
-                if self.before_bar.as_ref().is_none_or(|(at, _)| *at != bar) {
-                    self.before_bar = Some((bar, before.clone()));
-                }
+                let switch = self.before_bar.get_or_insert_with(|| BarSwitch {
+                    tick: bar,
+                    before: before.clone(),
+                    authors: Vec::new(),
+                });
+                switch.authors.push(tx.author.clone());
             } else if !self.session.perf.playing {
                 self.before_bar = None;
-            } else if let Some((_, audible)) = &mut self.before_bar
-                && let Ok(applied) = apply_tx(audible.clone(), &tx, at_tick)
+            } else if let Some(switch) = &mut self.before_bar
+                && let Ok(applied) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.
-                *audible = applied.session;
+                switch.before = applied.session;
             }
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {
@@ -1365,6 +1423,16 @@ impl Conductor {
                 (true, false) => self.unsent.push_back(ClockMsg::Stop),
                 _ => {}
             }
+            Done {
+                rev: self.session.project.rev,
+                created: applied.created,
+                landing_bar: bar,
+            }
+        });
+        if let Err(refusal) = &outcome {
+            log::warn!("{} refused ({}): {refusal}", tx.author, tx.label);
+        }
+        if outcome.is_ok() || bar.is_some() {
             self.publish();
         }
         if let Some(reply) = reply {
@@ -1398,12 +1466,12 @@ impl Conductor {
         });
         log::info!("rev {}: {label}", self.last_rev);
         self.session.project = project;
-        if let Some((at, audible)) = &mut self.before_bar {
+        if let Some(switch) = &mut self.before_bar {
             let (playing, tick) = self.shared.clock.get();
-            if !playing || tick >= *at as f64 {
+            if !playing || tick >= switch.tick as f64 {
                 self.before_bar = None;
             } else {
-                audible.project = self.session.project.clone();
+                switch.before.project = self.session.project.clone();
             }
         }
         self.send_snapshot(None);
@@ -1422,11 +1490,11 @@ impl Conductor {
             }
             snap
         };
-        let snap = compile(&self.session, bar.or_else(|| pending.map(|(at, _)| *at)));
+        let snap = compile(&self.session, bar.or_else(|| pending.map(|s| s.tick)));
         self.song = snap.song.clone();
         let msg = match pending {
-            Some((_, audible)) => ClockMsg::BeforeBar {
-                now: Box::new(compile(audible, None)),
+            Some(switch) => ClockMsg::BeforeBar {
+                now: Box::new(compile(&switch.before, None)),
                 on_bar: Box::new(snap),
             },
             None => ClockMsg::Snapshot(Box::new(snap)),
@@ -1449,18 +1517,43 @@ impl Conductor {
         }
     }
 
+    fn upcoming(&self) -> Option<Upcoming> {
+        let switch = self.before_bar.as_ref();
+        let landing_bar = switch.map(|s| s.tick).or(self.pending_bar)?;
+        let mut session = self.session.clone();
+        let mut authors = switch.map(|s| s.authors.clone()).unwrap_or_default();
+        if self.pending_bar == Some(landing_bar) {
+            for (tx, _, expect) in &self.pending {
+                if let Ok((_, applied)) =
+                    self.prepare(&session, tx, landing_bar, None, expect.as_deref())
+                {
+                    session = applied.session;
+                    authors.push(tx.author.clone());
+                }
+            }
+        }
+        (!authors.is_empty()).then_some(Upcoming {
+            project: session.project,
+            landing_bar,
+            authors,
+        })
+    }
+
     fn publish(&self) {
         let view = View {
             effective_bpm: self.effective_bpm(),
             tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),
             session: self.session.clone(),
+            upcoming: self.upcoming(),
             before_bar: self
                 .before_bar
                 .as_ref()
-                .map(|(bar, s)| (*bar, s.project.clone())),
+                .map(|s| (s.tick, s.before.project.clone())),
             undo: self.history.undo_label().map(str::to_owned),
             redo: self.history.redo_label().map(str::to_owned),
+            history: self.history.steps(),
+            history_cursor: self.history.current_index(),
             log: Arc::new(self.log.clone()),
             opened: self.opened.clone(),
         };
