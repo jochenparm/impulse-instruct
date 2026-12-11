@@ -25,6 +25,7 @@ cp .env.example .env    # optional: API keys for the agents
 |---|---|
 | `./start.sh` | Release build of `kapellmeister` and `km-host`, then launch (`--dev`: debug build, verbose log) |
 | `./scripts/run-tests.sh` | Unit tests, coverage (`--coverage`), watch mode (`--watch`) or the local plugin suites (`--plugins`) |
+| `./scripts/acceptance.sh` | The acceptance suite on a virtual display: report and screenshots in `target/acceptance/` (`--billed`: the billed scenarios too) |
 | `./scripts/build-all.sh` | Release binaries of the app and the helper into `dist/` |
 | `./scripts/bump-version.sh <version>` | Set the version, commit, and tag a release |
 | `demo/record-demo.sh [OUTPUT.mp4] --seconds N` | Record the running window and its playback stream. Use `--no-audio` for video alone. |
@@ -80,6 +81,7 @@ The repository is a Cargo workspace.
 | `crates/km-host` | The helper process: hosts one CLAP, VST3 or LV2 plugin (`lv2` feature), its audio thread and its editor window |
 | `crates/km-test-plugin` | The test instrument as CLAP, VST3 and LV2 from one library (no real plugin can be installed in CI); the tests build the VST3 and LV2 bundles around it |
 | `crates/km-probe`, `crates/km-probe-io` | Measurement programs: hand-over cost, real-time grants, faults, editors; MIDI output timing, audio output latency |
+| `tests/acceptance/` | The acceptance suite: the real app, driven through its window and API, heard through a private sound server |
 
 CI fails if a plugin-hosting library ever appears in the app's own dependency
 tree: plugins run only in helper processes.
@@ -128,6 +130,36 @@ so they share the display.
 ```bash
 ./scripts/with-xvfb.sh cargo run -- --no-api --log debug
 ```
+
+### Acceptance suite
+
+`tests/acceptance` tests the real app the way a user meets it. It starts the
+binary cargo just built with `--ui-test` on a virtual display and a private
+PulseAudio server, with folders, a port and plugin search paths of its own;
+finds controls by name in `GET /api/ui/tree`; clicks, drags and types through
+XTest; and records the output to check pitch and level. Scenario names give
+their tier: `ci_` (the test plugin and the stand-in model, also in CI),
+`local_` (Surge XT on this machine) and `billed_` (a real model). Install the
+packages once:
+
+```bash
+sudo apt install --no-install-recommends xvfb openbox xauth x11-utils \
+  pulseaudio pulseaudio-utils libasound2-plugins \
+  libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libegl-mesa0 libxkbcommon-x11-0 \
+  imagemagick
+```
+
+```bash
+./scripts/acceptance.sh             # ci_ and local_; --billed adds billed_
+./scripts/with-xvfb.sh cargo test --test acceptance -- --ignored --test-threads=1 ci_
+```
+
+Each run writes `target/acceptance/<UTC stamp>/`: `report.md` with a row per
+scenario, and a folder per scenario with the app's log and screenshots, and
+after a failure the UI tree, the project and the last recording.
+`scripts/acceptance.sh` adds a contact sheet of every screenshot when
+ImageMagick's `montage` is installed. The suite refuses to run outside
+`scripts/with-xvfb.sh`, so its synthetic input never reaches a real desktop.
 
 Live model tests require an API key and incur charges. Run them explicitly
 with `cargo test live_ -- --ignored --nocapture`.
