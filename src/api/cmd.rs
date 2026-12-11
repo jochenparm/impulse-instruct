@@ -27,6 +27,9 @@ enum CmdBody {
         cmds: Vec<Command>,
         label: Option<String>,
         at: Option<At>,
+        /// The `epoch` of `GET /api/project` the commands were written for:
+        /// refused once another project is open.
+        epoch: Option<u64>,
     },
     One(Command),
 }
@@ -36,11 +39,16 @@ fn refused(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 async fn post_cmd(State(handle): State<Handle>, Json(body): Json<CmdBody>) -> Response {
-    let (cmds, label, at) = match body {
-        CmdBody::Tx { cmds, label, at } => (cmds, label, at.unwrap_or_default()),
-        CmdBody::One(cmd) => (vec![cmd], None, At::Now),
+    let (cmds, label, at, epoch) = match body {
+        CmdBody::Tx {
+            cmds,
+            label,
+            at,
+            epoch,
+        } => (cmds, label, at.unwrap_or_default(), epoch),
+        CmdBody::One(cmd) => (vec![cmd], None, At::Now, None),
     };
-    reply(dispatch(&handle, Author::Api, cmds, label, at).await)
+    reply(dispatch(&handle, Author::Api, cmds, label, at, epoch).await)
 }
 
 #[derive(Deserialize)]
@@ -57,7 +65,9 @@ async fn post_named(
     body: Option<Json<Map<String, Value>>>,
 ) -> Response {
     match crate::command::catalog::from_named(&name, body.map(|b| b.0).unwrap_or_default()) {
-        Ok(cmd) => reply(dispatch(&handle, Author::Api, vec![cmd], opts.label, opts.at).await),
+        Ok(cmd) => {
+            reply(dispatch(&handle, Author::Api, vec![cmd], opts.label, opts.at, None).await)
+        }
         Err(e) => refused(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -69,12 +79,14 @@ fn reply(result: Result<Value, (StatusCode, String)>) -> Response {
     }
 }
 
+/// `epoch`: the project the commands were written for, if the caller says.
 pub(super) async fn dispatch(
     handle: &Handle,
     author: Author,
     cmds: Vec<Command>,
     label: Option<String>,
     at: At,
+    epoch: Option<u64>,
 ) -> Result<Value, (StatusCode, String)> {
     let Some(first) = cmds.first() else {
         return Err((StatusCode::BAD_REQUEST, "no commands".into()));
@@ -92,7 +104,10 @@ pub(super) async fn dispatch(
         at,
         cmds,
     };
-    let outcome = handle.submit(tx);
+    let outcome = match epoch {
+        Some(epoch) => handle.submit_in(epoch, tx),
+        None => handle.submit(tx),
+    };
     let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
     match waited {
         Ok(Ok(Ok(done))) => Ok(json!({ "rev": done.rev, "created": done.created })),

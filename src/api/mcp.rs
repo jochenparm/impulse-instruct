@@ -68,8 +68,8 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         (
             "apply_transaction",
-            "Apply several named commands as one undo step. Each item takes its named tool's arguments and a cmd field. While playing the default is the next bar.",
-            json!({"type":"object","properties":{"label":{"type":"string"},"at":{"enum":["now","next_bar"]},"cmds":{"type":"array","minItems":1,
+            "Apply several named commands as one undo step. Each item takes its named tool's arguments and a cmd field. While playing the default is the next bar. Give the epoch get_project returned to have it refused once another project is open.",
+            json!({"type":"object","properties":{"label":{"type":"string"},"at":{"enum":["now","next_bar"]},"epoch":{"type":"integer","minimum":0},"cmds":{"type":"array","minItems":1,
                 "items":{"type":"object","properties":{"cmd":{"enum":COMMAND_TOOLS.keys().collect::<Vec<_>>()}},"required":["cmd"]}}},
                 "required":["label","cmds"],"additionalProperties":false}),
         ),
@@ -89,6 +89,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
 struct Batch {
     label: String,
     at: Option<At>,
+    epoch: Option<u64>,
     cmds: Vec<Map<String, Value>>,
 }
 
@@ -113,7 +114,7 @@ struct Since {
 
 impl Server {
     async fn execute(&self, name: &str, args: Map<String, Value>) -> Result<Value, String> {
-        let (cmds, label, at) = match name {
+        let (cmds, label, at, epoch) = match name {
             "get_project" => {
                 if !args.is_empty() {
                     return Err("get_project takes no arguments".into());
@@ -187,11 +188,12 @@ impl Server {
                     commands?,
                     Some(batch.label),
                     batch.at.unwrap_or(At::NextBar),
+                    batch.epoch,
                 )
             }
-            _ => (vec![from_named(name, args)?], None, At::Now),
+            _ => (vec![from_named(name, args)?], None, At::Now, None),
         };
-        match super::cmd::dispatch(&self.0, Author::Mcp, cmds, label, at).await {
+        match super::cmd::dispatch(&self.0, Author::Mcp, cmds, label, at, epoch).await {
             Ok(done) => Ok(done),
             Err((axum::http::StatusCode::ACCEPTED, status)) => {
                 Ok(json!({"status":"pending","message":status}))

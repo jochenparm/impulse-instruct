@@ -118,7 +118,7 @@ Choose the Producer and player models in the `roles` section of `config.json`. E
 
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
-Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `save_project`, `open_project` and `new_project` work by name and never replace or discard anything. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
+Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `save_project`, `open_project` and `new_project` work by name and never replace or discard anything. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
 ```
 GET  /api/status            name and version
@@ -127,7 +127,7 @@ GET  /api/projects          the saved projects, and which one is open and whethe
 POST /api/projects/save     {} saves under the project's name, {"name": "Song"} under a new one ("replace": true writes over another)
 POST /api/projects/open     {"name": "Song"}; refused with unsaved changes unless "discard": true
 POST /api/projects/new      {}; the same
-POST /api/cmd               one command, or {"label", "at", "cmds": [...]}
+POST /api/cmd               one command, or {"label", "at", "epoch", "cmds": [...]}; with the epoch of GET /api/project it is refused once another project is open
 POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision
 POST /api/undo, /api/redo

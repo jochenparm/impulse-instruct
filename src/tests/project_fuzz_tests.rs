@@ -44,6 +44,16 @@ fn notes(rng: &mut Rng) -> Value {
     Value::Array((0..rng.next(5)).map(|_| note(rng)).collect())
 }
 
+/// A Standard MIDI File, base64: one track, one note a quarter long.
+fn midi_file() -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x03\xC0MTrk\0\0\0\x0D".to_vec();
+    // Note on, 960 ticks later note off, end of track.
+    file.extend([0x00, 0x90, 0x3C, 0x64, 0x87, 0x40, 0x80, 0x3C, 0x00]);
+    file.extend([0x00, 0xFF, 0x2F, 0x00]);
+    STANDARD.encode(file)
+}
+
 /// A command that mostly fits `project`.
 fn command(rng: &mut Rng, project: &Project) -> Value {
     let tracks: Vec<u32> = project.tracks.iter().map(|t| t.id.0).collect();
@@ -54,6 +64,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         .collect();
     let buses: Vec<u32> = project.buses.iter().map(|b| b.id.0).collect();
     let scenes: Vec<u32> = project.scenes.iter().map(|s| s.id.0).collect();
+    let routes: Vec<u32> = project.routes.iter().map(|r| r.id.0).collect();
+    let bindings: Vec<u32> = project.bindings.iter().map(|b| b.id.0).collect();
     let inserts: Vec<u32> = crate::projects::file::slots(project)
         .into_keys()
         .filter_map(|slot| match slot {
@@ -63,6 +75,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         .collect();
     let (track, clip) = (rng.pick(&tracks), rng.pick(&clips));
     let (bus, scene, insert) = (rng.pick(&buses), rng.pick(&scenes), rng.pick(&inserts));
+    let (route, binding) = (rng.pick(&routes), rng.pick(&bindings));
     let strip = [
         json!({ "kind": "track", "track": track }),
         json!({ "kind": "bus", "bus": bus }),
@@ -92,7 +105,13 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     let den = [2, 4, 8][rng.next(3) as usize];
     let locking = ["lock", "unlock"][rng.next(2) as usize];
     let modulator = json!({ "shape": "saw", "period_ticks": 960, "min": 0.0, "max": 1.0 });
-    match rng.next(46) {
+    // A gain in 0..=2 and a pan in -1..=1.
+    let (gain, pan) = (
+        f64::from(rng.next(5)) / 2.0,
+        f64::from(rng.next(5)) / 2.0 - 1.0,
+    );
+    let (on, channel) = (rng.next(2) == 0, rng.next(17));
+    match rng.next(67) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -137,6 +156,58 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         42 => json!({ "cmd": "set_meter", "num": 1 + rng.next(7), "den": den }),
         43 => json!({ "cmd": locking, "target": rng.of(&lock) }),
         44 => json!({ "cmd": "set_owner", "track": track, "owner": maybe(rng, json!("Player")) }),
+        47 => rng
+            .of(&[
+                json!({ "cmd": "rename_track", "track": track, "name": "R" }),
+                json!({ "cmd": "rename_bus", "bus": bus, "name": "R" }),
+                json!({ "cmd": "rename_clip", "clip": clip, "name": "R" }),
+                json!({ "cmd": "rename_scene", "scene": scene, "name": "R" }),
+            ])
+            .clone(),
+        48 => json!({ "cmd": "set_role", "track": track, "role": "drums" }),
+        49 => json!({ "cmd": "set_style", "player": "Player",
+                      "style": maybe(rng, json!("Plays softly")) }),
+        50 => json!({ "cmd": "set_mix", "track": track, "gain": maybe(rng, json!(gain)),
+                      "pan": maybe(rng, json!(pan)), "mute": maybe(rng, json!(on)),
+                      "solo": maybe(rng, json!(on)) }),
+        51 => json!({ "cmd": "bypass_insert", "insert": insert, "bypass": on }),
+        52 => json!({ "cmd": "set_insert_param", "insert": insert, "id": 2, "value": 0.5 }),
+        53 => json!({ "cmd": "set_bus_mix", "bus": bus, "gain": maybe(rng, json!(gain)),
+                      "pan": maybe(rng, json!(pan)), "mute": maybe(rng, json!(on)) }),
+        54 => json!({ "cmd": "set_master_gain", "gain": gain }),
+        55 => json!({ "cmd": "remove_route", "route": route }),
+        56 => json!({ "cmd": "set_route", "route": route, "rules": maybe(rng, json!([])),
+                      "enabled": maybe(rng, json!(on)) }),
+        57 => json!({ "cmd": "unbind", "binding": binding }),
+        58 => json!({ "cmd": "set_midi_out", "track": track, "port": maybe(rng, json!("Synth:0")),
+                      "channel": maybe(rng, json!(channel)) }),
+        59 => json!({ "cmd": "set_tempo", "bpm": 60 + rng.next(8) * 20 }),
+        60 => json!({ "cmd": "set_swing", "swing": f64::from(rng.next(5)) / 4.0 }),
+        61 => json!({ "cmd": "set_brief", "text": "Keep it dark" }),
+        62 => json!({ "cmd": "import_midi", "data": midi_file() }),
+        63 => rng
+            .of(&[
+                json!({ "cmd": "launch_clip", "clip": clip }),
+                json!({ "cmd": "stop_clip", "track": track }),
+                json!({ "cmd": "back_to_timeline", "track": track }),
+            ])
+            .clone(),
+        64 => rng
+            .of(&[
+                json!({ "cmd": "launch_scene", "scene": scene }),
+                json!({ "cmd": "play_song" }),
+                json!({ "cmd": "play_timeline" }),
+            ])
+            .clone(),
+        65 => {
+            let armed = maybe(rng, json!(track));
+            rng.of(&[
+                json!({ "cmd": "play" }),
+                json!({ "cmd": "stop" }),
+                json!({ "cmd": "record", "track": armed }),
+            ])
+            .clone()
+        }
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }

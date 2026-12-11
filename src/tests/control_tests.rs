@@ -121,6 +121,12 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
     assert_eq!(denied["result"]["isError"], true);
     let saved=post(&app,"/mcp",call(4,"apply_transaction",json!({"label":"Verse","cmds":[{"cmd":"add_track","name":"Bass"},{"cmd":"set_tempo","bpm":126}]})),&h).await.2;
     assert_eq!(saved["result"]["structuredContent"]["rev"], 1);
+    let stale = json!({"label":"Old","epoch":1,"cmds":[{"cmd":"set_tempo","bpm":90}]});
+    let stale = post(&app, "/mcp", call(6, "apply_transaction", stale), &h)
+        .await
+        .2;
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+    assert!(stale.to_string().contains(crate::conductor::REPLACED));
     let log = post(&app, "/mcp", call(5, "get_log", json!({"since":0})), &h)
         .await
         .2;

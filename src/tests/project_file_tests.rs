@@ -140,6 +140,17 @@ fn a_file_that_breaks_a_rule_is_refused_with_the_rule() {
         ("/next_id".into(), json!(8), "not below the next id"),
         (note("id"), json!(2), "note id 2"),
         (format!("{clip}/next_note"), json!(2), "note id 2"),
+        // Room for the counters to count up.
+        (
+            "/next_id".into(),
+            json!(u32::MAX / 2 + 1),
+            "next id is above",
+        ),
+        (
+            format!("{clip}/next_note"),
+            json!(u32::MAX / 2 + 1),
+            "next note id is above",
+        ),
         // What playback divides by or indexes.
         (format!("{clip}/len"), json!(0), "it has no length"),
         (note("ratchet"), json!(0), "note 1 is outside"),

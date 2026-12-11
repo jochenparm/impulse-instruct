@@ -36,7 +36,7 @@ Linux only.
 | `src/model/mod.rs` | The project: tracks, clips, notes (960 ticks per quarter; probability, ratchet, A:B condition), tempo, locks, the brief (what was decided; every agent reads it); `Performance` = what plays (not saved, not undone). Shared pointers inside, so snapshots are cheap. |
 | `src/command/mod.rs` | **The one command set** (`Command`, serde-tagged `"cmd"`), `Transaction { author, label, at, cmds }`, and the pure `apply` / `apply_tx`: all-or-nothing, one revision, locks refuse every author but the user, players write only their own tracks. |
 | `src/command/digest.rs` | Text for agents: `describe`, `log_entry`, `digest_since` (what others changed), `summarize` (the project). |
-| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. `ClockStatus::anchor()`: where the song is in time, published every block by the clock that runs (`Anchor::tick_at`). `Handle::open` puts another project in place of the session (`View::opened`, `View::epoch`); `submit_in`, `submit_expecting` and `user_edit_in` refuse with `REPLACED` what was prepared for a project that is no longer open, and the agents, the window and the API carry the epoch they began in. |
+| `src/conductor.rs` | The thread that owns the session: applies transactions (`NextBar` ones just before their bar line), labelled undo/redo, the log; publishes a `View`; sends playback snapshots to the clock through rtrb rings. `Handle` is how everyone reaches it. `ClockStatus::anchor()`: where the song is in time, published every block by the clock that runs (`Anchor::tick_at`). `Handle::open` puts another project in place of the session (`View::opened`, `View::epoch`); `submit_in`, `submit_expecting` and `user_edit_in` refuse with `REPLACED` what was prepared for a project that is no longer open. The agents and the window carry the epoch they began in; an HTTP or MCP transaction carries one when its client gives `epoch` (single commands and OSC do not). |
 | `src/sequencer/render.rs` | `compile_playback` (off the audio thread) and `render_block`: pure, allocation-free, sample-accurate; splits the block at the bar-line switch; note-offs from a sounding table; clip automation as `Param` events, one per parameter and frame. `RenderState::end_at(tick)` ends the song there (a bounce's end). |
 | `src/model/mixer.rs`, `src/command/mixer.rs` | Inserts (at most 7 per strip), buses, post-fader sends, the master, clip automation (straight lines between points), and their commands. |
 | `src/engine/mod.rs` | **The audio callback** (`Engine::process`): `render_block`, then every chain in its helpers through shared memory against one deadline, one after another on the callback's core, or with parallel chains every track's started before the callback waits for any, then every bus's: each track (instrument, inserts, fader, sends), each bus, the master's inserts and gain, then the stereo safety limiter. Snapshots and `MixPlan`s arrive and leave through rings; nothing locks, allocates or frees. |
@@ -121,8 +121,11 @@ significant code. Key rules:
 2. **The app never loads plugin code.** Plugins run in `km-host` processes; CI fails if a hosting crate enters the app's dependency tree.
 3. **Core logic is pure.** Side effects stay at the edges (UI, API, network, threads).
    **Every change to the project is a `Command` in a `Transaction` sent to the conductor**;
-   nothing else writes the session. A new command is one enum variant; the exhaustive
-   matches show every place that must handle it.
+   nothing else writes the session but opening a project (`conductor::Handle::open`, through
+   `projects::Handle`), which puts a whole project held to the commands' rules
+   (`command::check`) in its place. A new command is one enum variant; the exhaustive
+   matches show every place that must handle it, and it gets an arm in the random-command
+   test (`src/tests/project_fuzz_tests.rs`).
 4. **API keys never enter shared or saved state.** Look them up through `secrets::get` at call time.
 5. **Every cloud call is billed.** Count what it cost (`backend::add_session_cost`) and check `backend::within_budget` before each request.
    **An agent changes the project only through its tools**, which stage commands for one transaction; it never writes the session or talks to the engine directly.
@@ -148,7 +151,7 @@ another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKE
 GET  /api/status                 name and version
 GET  /api/project                project, performance, undo/redo labels
 POST /api/cmd                    {"cmd": "add_track", "name": "Bass", "role": "bass"}
-POST /api/cmd                    {"label": "...", "at": "next_bar", "cmds": [ ... ]}   one transaction
+POST /api/cmd                    {"label": "...", "at": "next_bar", "epoch": 0, "cmds": [ ... ]}   one transaction
 GET  /api/log?since=<rev>        log entries after a revision
 GET  /api/projects               {"current": {"name", "dirty", "busy"}, "projects": [{"name", "modified"}]}
 POST /api/projects/save          {"name"?, "replace"?}; /open {"name", "discard"?}; /new {"discard"?}: 409 with the reason
@@ -178,7 +181,8 @@ POST /api/meters/reset           forget the held peaks; answers like GET
 ```
 
 `POST /api/cmd` answers `{"rev", "created"}`, or 409 with the refusal (an unknown
-plugin key included).
+plugin key included). A transaction with the `epoch` of `GET /api/project` is refused
+once another project has been opened.
 
 ## Not yet built
 
