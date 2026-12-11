@@ -640,6 +640,10 @@ impl App {
         self.press(node, 3);
     }
 
+    pub fn scroll_up(&self, node: &Node) {
+        self.press(node, 4);
+    }
+
     pub fn scroll_down(&self, node: &Node) {
         self.press(node, 5);
     }
