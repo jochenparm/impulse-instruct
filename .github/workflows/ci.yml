@@ -28,7 +28,6 @@ jobs:
       - &checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - &dependencies
         name: Install build dependencies

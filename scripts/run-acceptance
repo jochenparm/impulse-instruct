@@ -155,7 +155,7 @@ async def main():
     with report.open("w") as stream:
         print(*lines[:2], sep="\n", file=stream)
         for name in omitted:
-            print(f"| {artifacts[name]} | ci | no ALSA sequencer | — | — |", file=stream)
+            print(f"| {artifacts[name]} | ci | no ALSA sequencer | - | - |", file=stream)
         for name, code, elapsed in results:
             leaf = artifacts[name]
             row = rows.get(leaf)
