@@ -80,6 +80,8 @@ fn ci_next_top_bar() {
     }
     app.fullscreen();
     app.shot("top-bar");
+    let tabs = ["view.scenes", "view.timeline", "view.stage", "view.studio"];
+    let wide = tabs.map(|id| app.by_id(id).bounds.unwrap());
 
     // At the smallest window the app allows, the ask line keeps a field to
     // type in, beside the tiles, and its hold-to-talk inside the window.
@@ -106,4 +108,38 @@ fn ci_next_top_bar() {
         "hold-to-talk at {talk:?}"
     );
     app.shot("top-bar-800");
+
+    // The row may wrap between tabs; every tab keeps its full-size label and hit target.
+    for width in [800, 960] {
+        if width == 960 {
+            app.resize(width, 720);
+            app.shot("top-bar-960");
+        }
+        let tree = app.tree();
+        let left = tree
+            .by_id("panel.browser.resize")
+            .unwrap()
+            .center()
+            .unwrap()
+            .0;
+        let right = tree.by_id("panel.band.resize").unwrap().center().unwrap().0;
+        for (id, full) in tabs.into_iter().zip(wide) {
+            let b = tree.by_id(id).unwrap().bounds.unwrap();
+            assert!(
+                b[0] >= left
+                    && b[2] <= right
+                    && (b[2] - b[0] - (full[2] - full[0])).abs() < 1.0
+                    && (b[3] - b[1] - (full[3] - full[1])).abs() < 1.0,
+                "{id} in a {width}-point window: {b:?}, wide bounds {full:?}"
+            );
+        }
+        app.click(&app.by_id("view.studio"));
+        app.until("Studio opens from the tab row", 5.0, |app| {
+            (app.tree().by_id("view.studio")?.toggled == Some(true)).then_some(())
+        });
+        app.click(&app.by_id("view.scenes"));
+        app.until("Scenes opens from the tab row", 5.0, |app| {
+            (app.tree().by_id("view.scenes")?.toggled == Some(true)).then_some(())
+        });
+    }
 }
