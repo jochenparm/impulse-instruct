@@ -1,0 +1,254 @@
+//! Named controls shared by the Soft machine views.
+
+pub mod font;
+pub mod icon;
+mod levels;
+#[cfg(test)]
+mod tests;
+
+use super::tokens;
+use crate::ui::probe;
+use egui::{
+    Button, Color32, Id, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    WidgetInfo, vec2,
+};
+use icon::Icon;
+pub use levels::{fader, knob, meter};
+
+/// Give the widget a stable egui identity as well as a public accessibility id.
+/// This preserves keyboard focus if surrounding controls move or gain siblings.
+fn named(ui: &mut Ui, id: &str, name: &str, draw: impl FnOnce(&mut Ui) -> Response) -> Response {
+    let scope = UiBuilder::new().scope_id(Id::unique(("next.kit", id)));
+    let response = ui.scope_builder(scope, draw).inner;
+    probe::identify(&response, id);
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
+fn outline(ui: &Ui, response: &Response, radius: u8) {
+    if response.enabled() && (response.has_focus() || response.hovered()) {
+        let color = if response.has_focus() {
+            tokens::TEXT
+        } else {
+            tokens::LINE_STRONG
+        };
+        ui.painter().rect_stroke(
+            response.rect,
+            radius,
+            Stroke::new(tokens::STROKE_WIDTH, color),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn press(ui: &mut Ui, id: &str, name: &str, button: Button<'_>, radius: u8) -> Response {
+    named(ui, id, name, |ui| {
+        let shadow = ui.painter().add(Shape::Noop);
+        let response = ui.add(button.corner_radius(radius));
+        ui.painter().set(
+            shadow,
+            tokens::CONTROL_SHADOW.as_shape(response.rect, radius),
+        );
+        outline(ui, &response, radius);
+        response
+    })
+}
+
+pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {
+    let button = Button::new(name).min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
+    press(ui, id, name, button, tokens::RADIUS_PILL)
+}
+
+pub fn icon_button(ui: &mut Ui, id: &str, name: &str, icon: Icon, selected: bool) -> Response {
+    selection(ui, id, name, icon.text(), selected).on_hover_text(name)
+}
+
+pub fn pill(ui: &mut Ui, id: &str, name: &str, selected: bool) -> Response {
+    selection(ui, id, name, egui::RichText::new(name), selected)
+}
+
+fn selection(ui: &mut Ui, id: &str, name: &str, text: egui::RichText, selected: bool) -> Response {
+    let (ink, fill) = if selected {
+        (tokens::GROUND, tokens::TEXT)
+    } else {
+        (tokens::TEXT, tokens::CONTROL)
+    };
+    let button = Button::new(text.color(ink))
+        .selected(selected)
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::splat(tokens::BUTTON_HEIGHT));
+    press(ui, id, name, button, tokens::RADIUS_PILL)
+}
+
+pub fn toggle(ui: &mut Ui, id: &str, name: &str, on: &mut bool) -> Response {
+    named(ui, id, name, |ui| {
+        let (rect, mut response) = ui.allocate_exact_size(
+            vec2(tokens::TOGGLE_WIDTH, tokens::BUTTON_HEIGHT),
+            Sense::click(),
+        );
+        if response.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        let track = egui::Rect::from_center_size(
+            rect.center(),
+            vec2(tokens::TOGGLE_WIDTH, tokens::TOGGLE_HEIGHT),
+        );
+        ui.painter().rect_filled(
+            track,
+            tokens::RADIUS_PILL,
+            if *on { tokens::TEXT } else { tokens::CONTROL },
+        );
+        let radius = track.height() * 0.5;
+        let x = if *on {
+            track.right() - radius
+        } else {
+            track.left() + radius
+        };
+        ui.painter().circle_filled(
+            egui::pos2(x, track.center().y),
+            tokens::TOGGLE_THUMB_SIZE * 0.5,
+            if *on {
+                tokens::GROUND
+            } else {
+                tokens::TEXT_MUTED
+            },
+        );
+        outline(ui, &response, tokens::RADIUS_PILL);
+        response.widget_info(|| WidgetInfo::selected(Role::Switch, response.enabled(), *on, name));
+        response
+    })
+    .on_hover_text(name)
+}
+
+pub fn track_chip(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+    let swatch = egui::Atom::paint(Vec2::splat(tokens::SPACE_SM), move |ui, atom| {
+        ui.painter()
+            .rect_filled(atom.rect, tokens::RADIUS_MARKER, color);
+    });
+    let button =
+        Button::new((swatch, name)).min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
+    press(ui, id, name, button, tokens::RADIUS_PILL)
+}
+
+pub fn agent_badge(ui: &mut Ui, id: &str, name: &str) -> Response {
+    named(ui, id, name, |ui| {
+        let text = ui.painter().layout_no_wrap(
+            name.into(),
+            egui::FontId::proportional(tokens::CAPTION),
+            tokens::AGENT_TEXT,
+        );
+        let size = text.size() + vec2(tokens::SPACE_SM, tokens::SPACE_XS) * 2.0;
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect(
+            rect,
+            tokens::RADIUS_PILL,
+            tokens::RAISED,
+            Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(rect.center() - text.size() * 0.5, text, tokens::AGENT_TEXT);
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, response.enabled(), name));
+        response
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClipState {
+    Empty,
+    Stopped,
+    Playing,
+    Queued,
+    Locked,
+    Preview,
+}
+
+impl ClipState {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::Stopped => "Stopped",
+            Self::Playing => "Playing",
+            Self::Queued => "Queued",
+            Self::Locked => "Locked",
+            Self::Preview => "Agent preview",
+        }
+    }
+}
+
+pub fn clip_cell(ui: &mut Ui, id: &str, name: &str, color: Color32, state: ClipState) -> Response {
+    let resting = tokens::RAISED.lerp_to_gamma(color, 0.13);
+    let (button, fill, border) = match state {
+        ClipState::Empty => (
+            Button::new(""),
+            tokens::GROUND,
+            Stroke::new(tokens::STROKE_WIDTH, tokens::CONTROL_SHADOW.color),
+        ),
+        ClipState::Stopped => (
+            Button::new((Icon::Play.text().color(color), name)),
+            resting,
+            Stroke::NONE,
+        ),
+        ClipState::Playing => (
+            Button::new((Icon::Play.text().color(color), name)),
+            tokens::RAISED.lerp_to_gamma(color, 0.27),
+            Stroke::NONE,
+        ),
+        ClipState::Queued => (
+            Button::new((name, "Queued")),
+            resting,
+            Stroke::new(tokens::STROKE_WIDTH, color),
+        ),
+        ClipState::Locked => (
+            Button::new((Icon::Lock.text(), name)),
+            resting,
+            Stroke::NONE,
+        ),
+        ClipState::Preview => (
+            Button::new((Icon::Preview.text().color(tokens::AGENT_TEXT), name)),
+            tokens::RAISED.lerp_to_gamma(tokens::AGENT, 0.09),
+            Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
+        ),
+    };
+    let width = ui
+        .available_width()
+        .clamp(tokens::BUTTON_HEIGHT, tokens::CLIP_WIDTH);
+    let button = button
+        .fill(fill)
+        .min_size(vec2(width, tokens::CLIP_HEIGHT))
+        .stroke(border);
+    let response = if state == ClipState::Empty {
+        named(ui, id, name, |ui| {
+            let response = ui.add(button.corner_radius(tokens::RADIUS_MEDIUM));
+            outline(ui, &response, tokens::RADIUS_MEDIUM);
+            response
+        })
+    } else {
+        press(ui, id, name, button, tokens::RADIUS_MEDIUM)
+    };
+    if state == ClipState::Empty {
+        let marker =
+            egui::Rect::from_center_size(response.rect.center(), Vec2::splat(tokens::SPACE_SM));
+        ui.painter().rect_stroke(
+            marker,
+            tokens::RADIUS_MARKER,
+            Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    if state == ClipState::Playing {
+        let inner = response.rect.shrink(tokens::SPACE_XS);
+        ui.painter().line_segment(
+            [inner.left_bottom(), inner.right_bottom()],
+            Stroke::new(tokens::STROKE_WIDTH, color),
+        );
+    }
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_value(state.description()));
+    response
+}

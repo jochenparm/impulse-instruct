@@ -14,6 +14,7 @@ path = "src/main.rs"
 # UI — immediate-mode
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard", "links"] }
 egui = "0.37"
+egui_material_icons = { version = "=0.9.0", default-features = false, features = ["outline"] }
 rfd = "0.17"
 
 # HTTP API
@@ -64,6 +65,7 @@ rustfft = "6"
 rusty_link = { version = "0.4", optional = true }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 tower = { version = "0.5", features = ["util"] }
 # Built as a cdylib beside the test executables; the engine tests load it
 # through real helper processes.

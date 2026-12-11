@@ -5,9 +5,9 @@ use std::ops::RangeInclusive;
 use egui::{CentralPanel, Panel, Ui};
 
 use super::{
-    Workspace, band, browser, detail, scenes, stage,
+    Workspace, band, browser, detail, kit, scenes, stage,
     state::{BAND_WIDTH, BROWSER_WIDTH, DETAIL_HEIGHT, View, WindowState},
-    studio, timeline,
+    studio, style, timeline,
 };
 use crate::ui::probe;
 
@@ -18,6 +18,7 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
         let response = Panel::left("browser")
             .default_size(state.browser_width)
             .size_range(fitted(BROWSER_WIDTH, side_limit))
+            .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
                 browser::show(ui, workspace);
@@ -30,6 +31,7 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
         let response = Panel::right("band")
             .default_size(state.band_width)
             .size_range(fitted(BAND_WIDTH, side_limit))
+            .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_width(ui.available_width());
                 band::show(ui, workspace);
@@ -43,6 +45,7 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
             .resizable(true)
             .default_size(state.detail_height)
             .size_range(fitted(DETAIL_HEIGHT, root.available_height() * 0.6))
+            .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_height(ui.available_height());
                 detail::show(ui, state, workspace);
@@ -59,8 +62,9 @@ pub(super) fn show(root: &mut Ui, state: &mut WindowState, workspace: &mut Works
                 (View::Stage, "Stage", "view.stage"),
                 (View::Studio, "Studio", "view.studio"),
             ] {
-                let response = ui.selectable_value(&mut state.view, view, label);
-                probe::identify(&response, id);
+                if kit::pill(ui, id, label, state.view == view).clicked() {
+                    state.view = view;
+                }
             }
         });
         ui.separator();

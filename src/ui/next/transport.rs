@@ -1,6 +1,7 @@
 //! Transport controls for the new window's top bar.
 
-use egui::{Button, ComboBox, DragValue, Response, Ui};
+use super::{kit, kit::icon::Icon, tokens};
+use egui::{ComboBox, DragValue, Response, Ui};
 
 use crate::command::{Command, digest::position};
 use crate::conductor::{ClockSource, Handle, View};
@@ -33,17 +34,17 @@ fn committed<T: Copy + PartialEq>(
 impl Transport {
     pub(super) fn show(&mut self, ui: &mut Ui, handle: &Handle, view: &View) {
         let playing = view.session.perf.playing;
-        for (label, id, active, command) in [
-            ("Play", "transport.play", playing, Command::Play),
-            ("Stop", "transport.stop", !playing, Command::Stop),
+        for (label, id, icon, active, command) in [
+            ("Play", "transport.play", Icon::Play, playing, Command::Play),
+            (
+                "Stop",
+                "transport.stop",
+                Icon::Stop,
+                !playing,
+                Command::Stop,
+            ),
         ] {
-            let mut button = Button::new(label);
-            if active {
-                button = button.fill(ui.visuals().selection.bg_fill);
-            }
-            let response = ui.add(button);
-            probe::identify(&response, id);
-            if response.clicked() {
+            if kit::icon_button(ui, id, label, icon, active).clicked() {
                 handle.user(label, command);
             }
         }
@@ -107,7 +108,7 @@ impl Transport {
         ui.label("/");
         let mut den = tempo.den;
         let picker = ComboBox::from_id_salt("transport.meter.denominator")
-            .width(32.0)
+            .width(tokens::BUTTON_HEIGHT)
             .selected_text(den.to_string())
             .show_ui(ui, |ui| {
                 for value in [1, 2, 4, 8, 16] {

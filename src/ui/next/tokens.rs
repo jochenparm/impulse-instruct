@@ -1,0 +1,192 @@
+//! Soft machine. Dimensions are egui points; colours are sRGB.
+//! The palette index is what a project stores, so keep its order stable.
+
+use std::ops::RangeInclusive;
+
+use egui::{Color32, Shadow};
+
+pub const GROUND: Color32 = Color32::from_rgb(0x16, 0x14, 0x12);
+pub const PANEL: Color32 = Color32::from_rgb(0x21, 0x1e, 0x1b);
+pub const RAISED: Color32 = Color32::from_rgb(0x2a, 0x27, 0x23);
+pub const CONTROL: Color32 = Color32::from_rgb(0x35, 0x31, 0x2c);
+pub const TEXT: Color32 = Color32::from_rgb(0xf3, 0xee, 0xe7);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xb5, 0xac, 0x9f);
+pub const LINE: Color32 = Color32::from_rgb(0x3a, 0x35, 0x30);
+pub const LINE_STRONG: Color32 = Color32::from_rgb(0x4a, 0x44, 0x3d);
+
+pub const AGENT: Color32 = Color32::from_rgb(0xad, 0x66, 0xef);
+pub const AGENT_TEXT: Color32 = Color32::from_rgb(0xd7, 0xa8, 0xff);
+pub const METER_SAFE: Color32 = Color32::from_rgb(0x7b, 0xc7, 0x7e);
+pub const METER_HOT: Color32 = Color32::from_rgb(0xe6, 0xc1, 0x5a);
+pub const METER_CLIP: Color32 = Color32::from_rgb(0xe2, 0x67, 0x5a);
+pub const HEAT: Color32 = Color32::from_rgb(0xf0, 0x8a, 0x4b);
+
+pub const TRACKS: [(&str, Color32); 12] = [
+    ("Terracotta", Color32::from_rgb(0xd9, 0x78, 0x5b)),
+    ("Apricot", Color32::from_rgb(0xe5, 0xa0, 0x6e)),
+    ("Ochre", Color32::from_rgb(0xd6, 0xb2, 0x5c)),
+    ("Olive", Color32::from_rgb(0xb3, 0xae, 0x55)),
+    ("Sage", Color32::from_rgb(0x98, 0xb2, 0x7e)),
+    ("Moss", Color32::from_rgb(0x7d, 0xa8, 0x60)),
+    ("Jade", Color32::from_rgb(0x48, 0xa9, 0x8c)),
+    ("Petrol", Color32::from_rgb(0x3e, 0x9d, 0xb4)),
+    ("Mist", Color32::from_rgb(0x8d, 0xbb, 0xd0)),
+    ("Clay", Color32::from_rgb(0xb9, 0x8a, 0x74)),
+    ("Rosewood", Color32::from_rgb(0xd9, 0x8c, 0x8a)),
+    ("Oat", Color32::from_rgb(0xcd, 0xb8, 0x9c)),
+];
+/// Kick, Hats, Bass, Chords, Lead and Voice in the reference project.
+pub const DEMO_TRACKS: [usize; 6] = [0, 2, 7, 6, 8, 10];
+
+// DM Sans for words; DM Mono for measured values. Both share the small sizes.
+pub const CAPTION: f32 = 12.0;
+pub const BODY: f32 = 14.0;
+pub const HEADING: f32 = 24.0;
+pub const DISPLAY: f32 = 80.0;
+pub const NUMERAL_DISPLAY: f32 = 104.0;
+
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+pub const SPACE_XL: f32 = 24.0;
+pub const SPACE_XXL: f32 = 32.0;
+pub const SPACE_XXXL: f32 = 40.0;
+
+pub const PANEL_GAP: f32 = 10.0;
+pub const PANEL_INSET: f32 = 10.0;
+pub const TOP_HEIGHT: f32 = 100.0;
+pub const TOP_ROW_HEIGHT: f32 = 58.0;
+pub const BROWSER_WIDTH: f32 = 260.0;
+pub const BAND_WIDTH: f32 = 340.0;
+pub const DETAIL_HEIGHT: f32 = 280.0;
+pub const BROWSER_LIMITS: RangeInclusive<f32> = 144.0..=560.0;
+pub const BAND_LIMITS: RangeInclusive<f32> = 144.0..=560.0;
+pub const DETAIL_LIMITS: RangeInclusive<f32> = 100.0..=840.0;
+pub const SCENE_LABEL_WIDTH: f32 = 164.0;
+pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
+pub const VIEW_BAR_HEIGHT: f32 = 44.0;
+pub const ASK_WIDTH: f32 = 540.0;
+
+/// The reference system board has 46-point colour samples and a more compact track strip.
+pub const SWATCH_HEIGHT: f32 = 46.0;
+pub const TRACK_SWATCH_HEIGHT: f32 = 40.0;
+
+pub const ROW_HEIGHT: f32 = 34.0;
+pub const BUTTON_HEIGHT: f32 = 34.0;
+pub const ICON_SIZE: f32 = 18.0;
+pub const KNOB_SIZE: f32 = 44.0;
+pub const CLIP_HEIGHT: f32 = 56.0;
+/// Sample width on the sheet; scene cells fill the width of their track column.
+pub const CLIP_WIDTH: f32 = 150.0;
+pub const METER_LENGTH: f32 = 120.0;
+pub const METER_THICKNESS: f32 = 8.0;
+pub const FADER_CAP_HEIGHT: f32 = 24.0;
+pub const FADER_RAIL_WIDTH: f32 = 6.0;
+pub const PAN_THUMB_SIZE: f32 = 14.0;
+pub const TOGGLE_WIDTH: f32 = 36.0;
+pub const TOGGLE_HEIGHT: f32 = 20.0;
+pub const TOGGLE_THUMB_SIZE: f32 = 16.0;
+
+pub const HAIRLINE: f32 = 1.0;
+pub const STROKE_WIDTH: f32 = 2.0;
+pub const RADIUS_MARKER: u8 = 2;
+pub const RADIUS_SMALL: u8 = 8;
+pub const RADIUS_MEDIUM: u8 = 12;
+pub const RADIUS_LARGE: u8 = 20;
+/// egui clamps the corner radius to half of the shorter side when painting.
+pub const RADIUS_PILL: u8 = u8::MAX;
+
+pub const PANEL_SHADOW: Shadow = Shadow {
+    offset: [0, 6],
+    blur: 18,
+    spread: 0,
+    color: Color32::from_black_alpha(82),
+};
+pub const CONTROL_SHADOW: Shadow = Shadow {
+    offset: [0, 2],
+    blur: 4,
+    spread: 0,
+    color: Color32::from_black_alpha(89),
+};
+pub const PANEL_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 10);
+pub const CONTROL_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 18);
+
+pub const TRANSITION_SECONDS: f32 = 0.12;
+pub const PULSE_SECONDS: f32 = 1.60;
+pub const PULSE_MIN_OPACITY: f32 = 0.35;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear_rgb(color: Color32) -> [f64; 3] {
+        [color.r(), color.g(), color.b()].map(|channel| {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    }
+
+    fn oklab(color: Color32) -> [f64; 3] {
+        let [r, g, b] = linear_rgb(color);
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        [
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ]
+    }
+
+    fn distance(a: Color32, b: Color32) -> f64 {
+        oklab(a)
+            .into_iter()
+            .zip(oklab(b))
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let luminance = |color| {
+            let [r, g, b] = linear_rgb(color);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn agent_colour_stands_apart_from_every_track() {
+        for (name, color) in TRACKS {
+            let separation = distance(AGENT, color);
+            assert!(
+                separation >= 0.20,
+                "{name} is only {separation:.3} from the agent colour"
+            );
+        }
+    }
+
+    #[test]
+    fn kick_and_lead_are_distinguishable_in_the_reference_project() {
+        let [kick, _, _, _, lead, _] = DEMO_TRACKS;
+        assert!(distance(TRACKS[kick].1, TRACKS[lead].1) >= 0.20);
+    }
+
+    #[test]
+    fn text_on_surfaces_and_track_strips_stays_legible() {
+        for text in [TEXT, TEXT_MUTED, AGENT_TEXT] {
+            for surface in [GROUND, PANEL, RAISED, CONTROL] {
+                assert!(contrast(text, surface) >= 4.5, "{text:?} on {surface:?}");
+            }
+        }
+        for (name, colour) in TRACKS {
+            assert!(contrast(GROUND, colour) >= 4.5, "track label on {name}");
+        }
+    }
+}
