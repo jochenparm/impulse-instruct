@@ -1,0 +1,165 @@
+//! The new shell's ask-or-do line and history strip.
+use serde_json::{Value, json};
+
+use crate::app::{App, Opts};
+use crate::tree::Node;
+use crate::window::command;
+
+fn project(app: &App) -> Value {
+    app.get("/api/project").1
+}
+
+fn tempo(app: &App) -> Option<f64> {
+    project(app)["project"]["tempo"]["bpm"].as_f64()
+}
+
+fn track_named(app: &App, name: &str) -> bool {
+    project(app)["project"]["tracks"]
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == name))
+}
+
+fn label_of(app: &App, id: &str) -> Option<String> {
+    app.tree().by_id(id)?.name().map(str::to_owned)
+}
+
+/// Focus the line with Ctrl+K and wait until it has the keyboard.
+fn focus_line(app: &App) {
+    app.key("ctrl+k");
+    app.until("the ask line has keyboard focus", 5.0, |app| {
+        let tree = app.tree();
+        let focused = tree.focused.and_then(|i| tree.nodes.get(i))?;
+        (focused.id.as_deref() == Some("ask.input")).then_some(())
+    });
+}
+
+/// The history chips in the strip, left to right.
+fn chips(app: &App) -> Vec<Node> {
+    let mut chips: Vec<Node> = app
+        .tree()
+        .nodes
+        .into_iter()
+        .filter(|n| {
+            n.bounds.is_some()
+                && n.id
+                    .as_deref()
+                    .is_some_and(|i| i.starts_with("history.step."))
+        })
+        .collect();
+    chips.sort_by(|a, b| a.bounds.unwrap()[0].total_cmp(&b.bounds.unwrap()[0]));
+    chips
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_ask_command() {
+    let app = App::start(Opts {
+        ui: "next",
+        ..Opts::default()
+    });
+    focus_line(&app);
+    app.type_text("add tr");
+    let rows = app.until("suggestions under the line", 5.0, |app| {
+        let tree = app.tree();
+        let command = tree.by_id("ask.suggest.add_track")?.bounds?;
+        let ask = tree.by_id("ask.suggest.producer")?.bounds?;
+        Some((command, ask))
+    });
+    assert!(rows.0[1] < rows.1[1], "Ask the Producer is the last row");
+    app.type_text("ack name=Bass\n");
+    app.until("the typed command adds a track", 5.0, |app| {
+        track_named(app, "Bass").then_some(())
+    });
+    assert_eq!(
+        project(&app)["undo"].as_str(),
+        Some("add track name=Bass"),
+        "the typed text labels the step"
+    );
+    app.shot("top-bar");
+
+    focus_line(&app);
+    app.type_text("/remove_track track=99\n");
+    let reason = app.until("the refusal beside the line", 5.0, |app| {
+        label_of(app, "ask.error")
+    });
+    assert!(reason.contains("99"), "{reason}");
+    focus_line(&app);
+    app.type_text("/set_tempo bpm=fast\n");
+    app.until("the reason a typed command cannot run", 5.0, |app| {
+        label_of(app, "ask.error").filter(|why| *why != reason)
+    });
+    assert_eq!(tempo(&app), Some(120.0));
+    app.shot("refused");
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_ask_producer() {
+    let app = App::start(Opts {
+        ui: "next",
+        script: Some(json!({ "producer": [
+            { "calls": [["set_tempo", { "bpm": 97 }]] },
+            { "text": "97 it is." },
+        ] })),
+        ..Opts::default()
+    });
+    // A bar takes 12 s: the Producer's change waits for the next bar line.
+    command(
+        &app,
+        json!({"cmds": [{"cmd": "set_tempo", "bpm": 20}, {"cmd": "play"}]}),
+    );
+    focus_line(&app);
+    app.type_text("a little faster, please\n");
+    app.until("the line says the Producer is working", 10.0, |app| {
+        (label_of(app, "ask.status")? == "The Producer is working").then_some(())
+    });
+    app.shot("producer-working");
+    app.until("the Producer's reply", 20.0, |app| {
+        (label_of(app, "ask.status")? == "97 it is.").then_some(())
+    });
+    assert_eq!(tempo(&app), Some(97.0));
+}
+
+#[test]
+#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+fn ci_next_history_steps() {
+    let app = App::start(Opts {
+        ui: "next",
+        script: Some(json!({ "producer": [
+            { "calls": [["add_track", { "name": "Drums", "role": "drums" }]] },
+            { "text": "Drums are in." },
+        ] })),
+        ..Opts::default()
+    });
+    for bpm in [90, 100, 110] {
+        command(&app, json!({"cmd": "set_tempo", "bpm": bpm}));
+    }
+    let three = app.until("three steps in the strip", 5.0, |app| {
+        let chips = chips(app);
+        (chips.len() == 3).then_some(chips)
+    });
+    assert!(three[2].value.as_deref().unwrap().ends_with("current"));
+
+    focus_line(&app);
+    app.type_text("bring in some drums\n");
+    let agent = app.until("the Producer's step in the strip", 10.0, |app| {
+        chips(app).into_iter().nth(3)
+    });
+    assert_eq!(agent.value.as_deref(), Some("agent step, current"));
+    assert!(agent.name().unwrap().starts_with("Producer: "), "{agent:?}");
+    assert!(track_named(&app, "Drums"));
+    app.shot("history");
+
+    app.click(&chips(&app)[0]);
+    app.until("the first step's state", 5.0, |app| {
+        (tempo(app) == Some(90.0) && !track_named(app, "Drums")).then_some(())
+    });
+    app.until("the first chip marked current", 5.0, |app| {
+        (chips(app)[0].value.as_deref() == Some("outside step, current")).then_some(())
+    });
+    app.click(&app.by_id("history.redo"));
+    app.until("redo returns the second step", 5.0, |app| {
+        (tempo(app) == Some(100.0)).then_some(())
+    });
+    assert!(!track_named(&app, "Drums"));
+}
