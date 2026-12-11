@@ -607,26 +607,8 @@ impl Lv2Backend {
         for port in audio.instance.iter_control_inputs() {
             main.port(port.port_index.0 as u32, port.value, false);
         }
-        // The property values saved next to the state (see `state`); the
-        // rest are back at their defaults as far as anyone can tell.
-        let known: HashMap<&str, f64> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix(VALUE_LINE)?.split_once(' '))
-            .filter_map(|(uri, value)| Some((uri, value.parse().ok()?)))
-            .collect();
         let held = &mut *main;
-        for ((param, value), assumed) in self
-            .params
-            .iter()
-            .zip(held.values.iter_mut())
-            .zip(held.assumed.iter_mut())
-        {
-            if let Target::Property(uri, _) = &param.target {
-                let saved = uri.to_str().ok().and_then(|uri| known.get(uri));
-                *value = saved.copied().unwrap_or(param.info.default);
-                *assumed = saved.is_none();
-            }
-        }
+        restore_values(&self.params, text, &mut held.values, &mut held.assumed);
         drop((main, audio));
         self.show_ports();
         Ok(())
@@ -857,23 +839,15 @@ impl Backend for Lv2Backend {
         self.pump();
         self.live()?;
         let live = self.live.as_ref().expect("made above");
-        let values = lock(&self.main).values.clone();
+        let (values, assumed) = {
+            let main = lock(&self.main);
+            (main.values.clone(), main.assumed.clone())
+        };
         let value_of = |port: usize, default: f32| {
             let id = live.shared.port_param[port];
             id.map_or(default, |id| values[id as usize] as f32)
         };
-        // The values of `patch:writable` parameters travel with the state,
-        // as Turtle comments lilv skips: a restored plugin cannot be asked
-        // for them (JUCE's wrapper answers no `patch:Get`), so after a
-        // restore the host would not know what it knew when it saved.
-        let mut known = String::new();
-        for (param, value) in self.params.iter().zip(values.iter()) {
-            if let Target::Property(uri, _) = &param.target
-                && *value != param.info.default
-            {
-                known += &format!("{VALUE_LINE}{} {value}\n", uri.to_string_lossy());
-            }
-        }
+        let known = value_lines(&self.params, &values, &assumed);
         let mut saved = Saved {
             ports: self
                 .ports
@@ -1027,6 +1001,41 @@ impl Backend for Lv2Backend {
     fn fd_ready(&mut self, _fd: RawFd) {}
 }
 
+/// The values of `patch:writable` parameters that travel with a state, as
+/// Turtle comments lilv skips: a restored plugin cannot be asked for them
+/// (JUCE's wrapper answers no `patch:Get`), so without them the host would
+/// not know after a restore what it knew when it saved. Every property the
+/// host knows goes, at its default too; one it only assumed does not.
+fn value_lines(params: &[Param], values: &[f64], assumed: &[bool]) -> String {
+    let mut lines = String::new();
+    for ((param, value), &assumed) in params.iter().zip(values).zip(assumed) {
+        if let Target::Property(uri, _) = &param.target
+            && !assumed
+        {
+            lines += &format!("{VALUE_LINE}{} {value}\n", uri.to_string_lossy());
+        }
+    }
+    lines
+}
+
+/// The properties after restoring a state whose text is `text`: those its
+/// value lines carry are known, the rest back at their declared defaults,
+/// assumed.
+fn restore_values(params: &[Param], text: &str, values: &mut [f64], assumed: &mut [bool]) {
+    let known: HashMap<&str, f64> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(VALUE_LINE)?.split_once(' '))
+        .filter_map(|(uri, value)| Some((uri, value.parse().ok()?)))
+        .collect();
+    for ((param, value), assumed) in params.iter().zip(values).zip(assumed) {
+        if let Target::Property(uri, _) = &param.target {
+            let saved = uri.to_str().ok().and_then(|uri| known.get(uri));
+            *value = saved.copied().unwrap_or(param.info.default);
+            *assumed = saved.is_none();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1057,26 @@ mod tests {
             edit: Edit::Value(0.87),
         };
         assert_eq!(main.notices, [edit]);
+    }
+
+    #[test]
+    fn a_saved_state_carries_every_known_property_and_no_guess() {
+        let property = |uri: &str| Param {
+            info: ParamInfo::default(),
+            target: Target::Property(CString::new(uri).unwrap(), Kind::Float),
+        };
+        let port = Param {
+            info: ParamInfo::default(),
+            target: Target::Port(3),
+        };
+        let params = [property("urn:volume"), property("urn:cutoff"), port];
+        // The volume reported exactly its default, 0; the cutoff never
+        // reported anything.
+        let text = value_lines(&params, &[0.0, 0.0, 0.5], &[false, true, false]);
+        assert_eq!(text, format!("{VALUE_LINE}urn:volume 0\n"));
+        let (mut values, mut assumed) = (vec![0.7, 0.7, 0.5], vec![true, false, false]);
+        restore_values(&params, &text, &mut values, &mut assumed);
+        assert_eq!(values, [0.0, 0.0, 0.5]);
+        assert_eq!(assumed, [false, true, false]);
     }
 }
