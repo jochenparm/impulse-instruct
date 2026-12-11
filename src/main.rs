@@ -59,7 +59,8 @@ OPTIONS:
   --audio-device <id> Output device id or name, e.g. hw:CARD=PCH,DEV=0 for
                       the sound card itself (default: the system's; GET
                       /api/audio/devices lists them)
-  --frames <N>        Frames per audio callback, 16 to 2048 (default: 128)
+  --frames <N>        Frames per audio callback, 16 to 2048 (default: 256
+                      through a sound server, 128 for a card opened directly)
   --no-audio          No sound and no plugins, MIDI out only
   --parallel-chains   Run the plugin chains side by side on several cores,
                       kept awake while the app runs (more power)
@@ -346,7 +347,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         Err("--no-audio".to_string())
     } else {
         let name = args.audio_device.clone().or(settings.audio_device.clone());
-        device::prepare(name.as_deref(), args.frames.unwrap_or(settings.frames))
+        device::prepare(name.as_deref(), args.frames.or(settings.frames))
     };
     let _audio = match prepared {
         Err(why) => {

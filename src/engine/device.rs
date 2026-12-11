@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
@@ -21,38 +21,35 @@ use serde::{Deserialize, Serialize};
 
 use super::Engine;
 
-/// Frames per callback asked of the device unless set otherwise.
+/// Frames per callback asked of a sound card opened directly unless set
+/// otherwise.
 pub const DEFAULT_FRAMES: u32 = 128;
+/// Frames per callback through a sound server's bridge unless set
+/// otherwise: its callbacks come no closer than about 5 ms whatever is asked
+/// (docs/p0-probe-results.md), and a smaller buffer only underruns more.
+pub const BRIDGE_FRAMES: u32 = 256;
+/// Repeats of one stream error closer together than this are one burst.
+const BURST: Duration = Duration::from_secs(1);
 /// How long the audio system may take to describe a device (PipeWire can
 /// hang here when it is unwell).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTINGS_FILE: &str = "settings.json";
 
 /// The audio part of `~/.kapellmeister/settings.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
     /// Output device id or name (see `GET /api/audio/devices`); `None` =
     /// the system's default.
     pub audio_device: Option<String>,
-    /// Frames per callback: 64, 128 or 256 are sensible.
-    pub frames: u32,
+    /// Frames per callback: 64, 128 or 256 are sensible; `None` = what
+    /// suits the device ([`default_frames`]).
+    pub frames: Option<u32>,
     /// The core for the engine and its helpers; `None` = chosen at start.
     pub audio_cpu: Option<u16>,
     /// Run the strips' plugin chains side by side on several cores, kept
     /// awake while the app runs.
     pub parallel_chains: bool,
-}
-
-impl Default for AudioSettings {
-    fn default() -> Self {
-        AudioSettings {
-            audio_device: None,
-            frames: DEFAULT_FRAMES,
-            audio_cpu: None,
-            parallel_chains: false,
-        }
-    }
 }
 
 /// The root command that lets the app keep cores awake, for a machine
@@ -233,6 +230,23 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
+/// Frames per callback for `device` when neither `--frames` nor the
+/// settings say: [`BRIDGE_FRAMES`] through a sound server's bridge (ALSA's
+/// `pulse` or `pipewire`, or a device that names PulseAudio or PipeWire, as
+/// `default` does when it goes there), [`DEFAULT_FRAMES`] on a card.
+pub fn default_frames(device: &DeviceInfo) -> u32 {
+    let id = device.id.strip_prefix("alsa:").unwrap_or(&device.id);
+    let name = device.name.to_lowercase();
+    let bridge = matches!(id, "pulse" | "pipewire")
+        || name.contains("pulseaudio")
+        || name.contains("pipewire");
+    if bridge {
+        BRIDGE_FRAMES
+    } else {
+        DEFAULT_FRAMES
+    }
+}
+
 pub(crate) fn device_info(device: &cpal::Device) -> DeviceInfo {
     let name = device.to_string();
     let id = device
@@ -305,9 +319,9 @@ pub struct Output {
 }
 
 /// Find the output device (`wanted`, or the default) and settle its
-/// format: 32-bit float at the device's own rate, `frames` per callback if
-/// the device allows it.
-pub fn prepare(wanted: Option<&str>, frames: u32) -> Result<Prepared, String> {
+/// format: 32-bit float at the device's own rate, `frames` per callback (or
+/// what suits the device, [`default_frames`]) if the device allows it.
+pub fn prepare(wanted: Option<&str>, frames: Option<u32>) -> Result<Prepared, String> {
     let host = cpal::default_host();
     let device = match wanted {
         None => host
@@ -320,6 +334,7 @@ pub fn prepare(wanted: Option<&str>, frames: u32) -> Result<Prepared, String> {
             .ok_or_else(|| format!("no audio output device {wanted}"))?,
     };
     let info = device_info(&device);
+    let frames = frames.unwrap_or_else(|| default_frames(&info));
     let device_name = info.name.clone();
     let (tx, rx) = mpsc::channel();
     let probe = device.clone();
@@ -390,6 +405,7 @@ pub fn start(
         .lock()
         .ok()
         .and_then(|e| e.as_ref().map(Engine::stats));
+    let errors = error_log();
     let built = device.build_output_stream(
         config,
         move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
@@ -409,9 +425,14 @@ pub fn start(
             engine.process(out, channels, latency);
         },
         move |e| {
-            log::error!("audio: {e}");
             if let Some(stats) = &stats {
                 stats.device_error();
+            }
+            match &errors {
+                Some(errors) => {
+                    let _ = errors.send(e.to_string());
+                }
+                None => log::error!("audio: {e}"),
             }
         },
         Some(PROBE_TIMEOUT),
@@ -445,6 +466,89 @@ pub fn start(
         info,
         awake: None,
     })
+}
+
+/// One log line per burst of the same stream error: the first at once, and
+/// how many more came when the burst ends. cpal retries a failing ALSA call
+/// in a loop; after an underrun through ALSA's pulse plugin that is about
+/// 1,200 errors in 30 ms.
+#[derive(Default)]
+pub struct Burst {
+    /// The error being repeated, how many more times it came, and when last.
+    open: Option<(String, u64, Instant)>,
+}
+
+impl Burst {
+    /// The lines to log for `error`, come at `now`.
+    pub fn error(&mut self, error: String, now: Instant) -> Vec<String> {
+        if let Some((open, more, last)) = &mut self.open
+            && *open == error
+            && now.saturating_duration_since(*last) < BURST
+        {
+            *more += 1;
+            *last = now;
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = self.close().into_iter().collect();
+        lines.push(error.clone());
+        self.open = Some((error, 0, now));
+        lines
+    }
+
+    /// When the burst has ended if nothing more comes.
+    pub fn ends(&self) -> Option<Instant> {
+        self.open.as_ref().map(|&(_, _, last)| last + BURST)
+    }
+
+    /// End the burst: the line saying how many more came, if any did.
+    pub fn close(&mut self) -> Option<String> {
+        let (error, more, _) = self.open.take()?;
+        match more {
+            0 => None,
+            1 => Some(format!("{error} (once more)")),
+            _ => Some(format!("{error} ({more} more times)")),
+        }
+    }
+}
+
+/// A thread that logs the stream's errors, one line per burst, so the
+/// audio thread does not write a thousand lines; `None` if it cannot start.
+fn error_log() -> Option<mpsc::Sender<String>> {
+    let (errors, inbox) = mpsc::channel::<String>();
+    let spawned = std::thread::Builder::new()
+        .name("audio errors".into())
+        .spawn(move || {
+            let mut burst = Burst::default();
+            loop {
+                let next = match burst.ends() {
+                    Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => inbox
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                };
+                let lines = match next {
+                    Ok(error) => burst.error(error, Instant::now()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => burst.close().into_iter().collect(),
+                    // The stream is gone.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(line) = burst.close() {
+                            log::error!("audio: {line}");
+                        }
+                        return;
+                    }
+                };
+                for line in lines {
+                    log::error!("audio: {line}");
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(errors),
+        Err(e) => {
+            log::warn!("audio: cannot start the error log: {e}");
+            None
+        }
+    }
 }
 
 /// Once, on the callback thread: pin it, give it real-time priority, and
