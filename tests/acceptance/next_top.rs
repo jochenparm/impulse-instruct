@@ -80,4 +80,30 @@ fn ci_next_top_bar() {
     }
     app.fullscreen();
     app.shot("top-bar");
+
+    // At the smallest window the app allows, the ask line keeps a field to
+    // type in, beside the tiles, and its hold-to-talk inside the window.
+    app.resize(800, 500);
+    let tree = app.tree();
+    let bounds = |id| {
+        tree.by_id(id)
+            .and_then(|n| n.bounds)
+            .unwrap_or_else(|| panic!("{id} is not shown"))
+    };
+    let [left, _, right, _] = bounds("ask.input");
+    assert!(
+        right - left >= 64.0,
+        "the ask field is {} wide",
+        right - left
+    );
+    assert!(
+        bounds("transport.tempo")[2] < left,
+        "the ask field covers the tempo"
+    );
+    let talk = bounds("ask.talk");
+    assert!(
+        talk[0] >= right && talk[2] <= 800.0,
+        "hold-to-talk at {talk:?}"
+    );
+    app.shot("top-bar-800");
 }
