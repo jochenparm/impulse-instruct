@@ -1,11 +1,10 @@
-//! Background git-backed project journal, a shadow beside the project files.
+//! Background writer for the open project folder and its Git history.
 //!
 //! Writes a readable project folder and commits it to `refs/heads/main` of a
 //! repository of its own (see [`super::git`]) on one background thread.  The
 //! conductor hands over changes without waiting; git errors, a git that hangs
 //! or a full disk never block editing, undo, exit or a signal.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -16,12 +15,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 
 use super::file::{Content, kept};
 use super::folder::{Files, is_local};
-use super::git::{
-    Fail, Git, MARKER, Owner, ensure_exclude, git_supported, loose_objects, owner, probe,
-};
-use super::recovery::{
-    Halt, atomic_write, prune_empty_parents, recover, try_lock_folder, unix_now, write_local_files,
-};
+use super::git::{Fail, Git, Owner, git_supported, loose_objects, owner, probe};
+use super::recovery::{Halt, recover, try_lock_folder, unix_now};
 pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
 use super::{Changes, States};
 use crate::command::digest::LogEntry;
@@ -65,6 +60,14 @@ pub enum JournalEvent {
         label: String,
         states: Vec<Seed>,
     },
+    Persist {
+        session: Box<Session>,
+        states: Vec<Seed>,
+        checkpoint: Option<(String, Author)>,
+        reply: Sender<Result<(), String>>,
+    },
+    Rename(PathBuf, Sender<Result<(), String>>),
+    Duplicate(PathBuf, Sender<Result<(), String>>),
     Flush(Sender<Result<(), String>>),
     /// A checkpoint labelled "Close session" (with the states of a revision,
     /// if given), then the thread ends.
@@ -88,6 +91,7 @@ pub struct JournalStatus {
     pub last_error: Option<String>,
     pub head_oid: Option<String>,
     pub committed: u64,
+    pub checkpoints: Vec<String>,
     /// Loose objects in the repository when last counted.
     pub loose_objects: u64,
 }
@@ -178,13 +182,11 @@ impl Journal {
             missed: Vec::new(),
             last_changes: 0,
             prev_files: Files::new(),
-            dirty_paths: BTreeSet::new(),
             known_states: Vec::new(),
             committed_states: Vec::new(),
             states_given: false,
             opened_early: false,
             head_oid: None,
-            repo_ready: false,
             playing: false,
             gc_due: true,
             last_session: None,
@@ -228,6 +230,42 @@ impl JournalHandle {
     /// the journal thread when it is idle.
     pub fn engine(&self, states: States, changes: Changes) {
         let _ = self.engine.set((states, changes));
+    }
+
+    pub(super) fn initialize(&self, content: &Content, label: &str) -> Result<(), String> {
+        let session = Session {
+            project: content.project.clone(),
+            perf: content.perf.clone(),
+        };
+        self.tx
+            .send(JournalEvent::Landed {
+                session: Box::new(session),
+                entry: own_entry(0, label),
+                opened: Some(content.states.clone()),
+                restored: false,
+            })
+            .map_err(|e| e.to_string())?;
+        self.flush(DEFAULT_GIT_TIMEOUT)
+    }
+
+    pub(super) fn rename_to(&self, path: &std::path::Path) -> Result<(), String> {
+        self.folder_operation(JournalEvent::Rename, path)
+    }
+
+    pub(super) fn duplicate_to(&self, path: &std::path::Path) -> Result<(), String> {
+        self.folder_operation(JournalEvent::Duplicate, path)
+    }
+
+    fn folder_operation(
+        &self,
+        op: fn(PathBuf, Sender<Result<(), String>>) -> JournalEvent,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let (reply, result) = bounded(1);
+        self.tx
+            .send(op(path.to_owned(), reply))
+            .map_err(|e| e.to_string())?;
+        result.recv().map_err(|e| e.to_string())?
     }
 
     pub fn status(&self) -> JournalStatus {
@@ -313,7 +351,6 @@ struct Worker {
     missed: Vec<LogEntry>,
     last_changes: u64,
     prev_files: Files,
-    dirty_paths: BTreeSet<String>,
     /// Every plugin's state as last known.
     known_states: Vec<Seed>,
     /// The states the folder holds: large ones lag until a checkpoint.
@@ -323,7 +360,6 @@ struct Worker {
     /// A project was opened before the folder was read back.
     opened_early: bool,
     head_oid: Option<String>,
-    repo_ready: bool,
     playing: bool,
     /// Loose objects should be counted when next idle and stopped.
     gc_due: bool,
@@ -378,6 +414,32 @@ impl Worker {
                 JournalEvent::Checkpoint { rev, label, states } => {
                     self.take_states(rev, states);
                     self.commit_all(&label);
+                }
+                JournalEvent::Persist {
+                    session,
+                    states,
+                    checkpoint,
+                    reply,
+                } => {
+                    let result = self.persist(&session, states, checkpoint);
+                    let _ = reply.send(result);
+                }
+                JournalEvent::Rename(path, reply) => {
+                    let result = self.outcome().and_then(|_| {
+                        self.git.wait_for_orphans().map_err(String::from)?;
+                        super::recovery::rename_new(&self.git.dir, &path)?;
+                        self.git.dir = path.clone();
+                        self.status.write().unwrap_or_else(|e| e.into_inner()).dir = path;
+                        Ok(())
+                    });
+                    let _ = reply.send(result);
+                }
+                JournalEvent::Duplicate(path, reply) => {
+                    let result = self.outcome().and_then(|_| {
+                        self.git.wait_for_orphans().map_err(String::from)?;
+                        super::recovery::duplicate_folder(&self.git.dir, &path)
+                    });
+                    let _ = reply.send(result);
                 }
                 JournalEvent::Flush(reply) => {
                     let _ = reply.send(self.outcome());
@@ -477,6 +539,20 @@ impl Worker {
             }
             if !self.states_given {
                 self.known_states = rec.content.states.clone();
+            }
+        }
+        if self.history_enabled && self.head_oid.is_some() {
+            match self.git.checkpoints() {
+                Ok(names) => {
+                    self.status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkpoints = names
+                }
+                Err(fail) => {
+                    self.record_outcome(Err(fail));
+                    return;
+                }
             }
         }
         self.recovered = true;
@@ -670,109 +746,77 @@ impl Worker {
         }
     }
 
-    fn ensure_repo(&mut self) -> Result<(), Fail> {
-        if self.repo_ready {
-            return Ok(());
+    fn persist(
+        &mut self,
+        session: &Session,
+        states: Vec<Seed>,
+        checkpoint: Option<(String, Author)>,
+    ) -> Result<(), String> {
+        if !self.writable() {
+            return self
+                .outcome()
+                .and(Err("The project is waiting for recovery".into()));
         }
-        let dir = &self.git.dir;
-        std::fs::create_dir_all(dir.join("local"))
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        if self.history_enabled {
-            if !dir.join(MARKER).is_file() {
-                if dir.join(".git").symlink_metadata().is_ok() {
-                    return Err(Fail::Error(format!(
-                        "{} holds a repository the journal did not make",
-                        dir.display()
-                    )));
-                }
-                self.git.init()?;
-            }
-            ensure_exclude(dir)?;
-        }
-        self.repo_ready = true;
-        Ok(())
-    }
-
-    fn commit_session(&mut self, session: &Session, entry: &LogEntry) -> Result<(), Fail> {
-        self.ensure_repo()?;
+        let rev = session.project.rev;
+        self.last_rev = rev;
+        self.known_states = kept(&session.project, &states);
+        self.committed_states = self.known_states.clone();
+        self.states_given = true;
+        self.last_session = Some(session.clone());
         let content = Content::of(
             &session.project,
             &session.perf,
             self.committed_states.clone(),
         );
         let next = super::folder::files(&content)?;
-        let dir = self.git.dir.clone();
-
-        let diff = diff_non_local(&self.prev_files, &next);
-        for (path, bytes) in diff.writes {
-            let full = dir.join(&path);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        if self.prev_files != next || (self.history_enabled && self.head_oid.is_none()) {
+            let mut entry = own_entry(rev, "Keep plugin sounds");
+            if let Some((name, author)) = &checkpoint {
+                entry.label = name.clone();
+                entry.author = author.clone();
             }
-            atomic_write(&full, &bytes).map_err(|e| format!("write {}: {e}", full.display()))?;
-            self.dirty_paths.insert(path.clone());
-            self.prev_files.insert(path, bytes);
+            self.commit(session, &entry);
         }
-        for path in diff.removals {
-            let full = dir.join(&path);
-            let _ = std::fs::remove_file(&full);
-            prune_empty_parents(&dir, &full);
-            self.dirty_paths.insert(path.clone());
-            self.prev_files.remove(&path);
+        self.outcome()?;
+        if let Some((name, _)) = checkpoint {
+            let oid = self
+                .head_oid
+                .as_deref()
+                .filter(|_| self.history_enabled)
+                .ok_or(super::CHECKPOINT_NEEDS_GIT)?;
+            self.git.checkpoint(&name, oid)?;
+            self.status
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkpoints = self.git.checkpoints()?;
         }
+        Ok(())
+    }
 
+    fn commit_session(&mut self, session: &Session, entry: &LogEntry) -> Result<(), Fail> {
+        let content = Content::of(
+            &session.project,
+            &session.perf,
+            self.committed_states.clone(),
+        );
+        let next = super::folder::files(&content)?;
+        let parent = self.head_oid.as_deref();
+        self.head_oid = super::transaction::write(
+            &self.git,
+            self.history_enabled,
+            &self.prev_files,
+            &next,
+            parent,
+            entry,
+            self.opts.timestamp.unwrap_or_else(unix_now),
+        )?;
+        self.prev_files = next;
         if self.history_enabled {
-            let mut index_paths = Vec::new();
-            for path in &self.dirty_paths {
-                index_paths.extend_from_slice(path.as_bytes());
-                index_paths.push(0);
-            }
-            if !index_paths.is_empty() {
-                self.git.feed(
-                    &["update-index", "--add", "--remove", "-z", "--stdin"],
-                    index_paths,
-                )?;
-            }
-            let tree_raw = self.git.run(&["write-tree"])?;
-            let tree = String::from_utf8_lossy(&tree_raw).trim().to_owned();
-
-            let (name, email) = author_identity(&entry.author);
-            let msg = commit_message(&entry.label, &entry.lines, entry.rev);
-            let mut args = vec!["commit-tree", tree.as_str()];
-            if let Some(parent) = &self.head_oid {
-                args.extend(["-p", parent.as_str()]);
-            }
-            args.extend(["-m", msg.as_str()]);
-            let ts = self.opts.timestamp.unwrap_or_else(unix_now);
-            let date = format!("{ts} +0000");
-            let mut commit_cmd = self.git.command(&args);
-            commit_cmd
-                .env("GIT_AUTHOR_NAME", &name)
-                .env("GIT_AUTHOR_EMAIL", &email)
-                .env("GIT_AUTHOR_DATE", &date)
-                .env("GIT_COMMITTER_DATE", &date);
-            let commit_raw = self
-                .git
-                .call(commit_cmd, None, self.git.timeout, &|| false)?;
-            let commit = String::from_utf8_lossy(&commit_raw).trim().to_owned();
-
-            self.git.move_main(&commit, self.head_oid.as_deref())?;
-            self.head_oid = Some(commit);
-            self.dirty_paths.clear();
             self.gc_due = true;
             self.status
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .committed += 1;
-        }
-        // `local/` files stay outside git and update only after a commit succeeds.
-        write_local_files(&dir, &self.prev_files, &next)?;
-        self.prev_files.retain(|k, _| !is_local(k));
-        for (k, v) in next {
-            if is_local(&k) {
-                self.prev_files.insert(k, v);
-            }
         }
         Ok(())
     }

@@ -252,15 +252,9 @@ fn show_startup_error(msg: &str) {
     }
 }
 
-/// On SIGINT or SIGTERM, writes the autosave and flushes the shadow journal
-/// (plugin states included) before exiting with 128 plus the signal; a second
-/// signal ends it at once.
-fn save_on_quit(
-    projects: kapellmeister::projects::Handle,
-    journal: kapellmeister::projects::journal::JournalHandle,
-    handle: conductor::Handle,
-    supervisor: Option<supervisor::Supervisor>,
-) {
+/// Keep the final project state on SIGINT/SIGTERM. A second signal or
+/// the three-second deadline ends shutdown immediately.
+fn save_on_quit(projects: kapellmeister::projects::Handle) {
     use tokio::signal::unix::{SignalKind, signal};
     let spawned = std::thread::Builder::new()
         .name("quit-signal".into())
@@ -270,7 +264,7 @@ fn save_on_quit(
                 .build()
             {
                 Ok(rt) => rt,
-                Err(why) => return log::warn!("no autosave on a signal: {why}"),
+                Err(why) => return log::warn!("cannot close the project on a signal: {why}"),
             };
             rt.block_on(async move {
                 let (mut int, mut term) = match (
@@ -279,23 +273,23 @@ fn save_on_quit(
                 ) {
                     (Ok(int), Ok(term)) => (int, term),
                     (Err(why), _) | (_, Err(why)) => {
-                        return log::warn!("no autosave on a signal: {why}");
+                        return log::warn!("cannot close the project on a signal: {why}");
                     }
                 };
                 let code = tokio::select! {
                     _ = int.recv() => 130,
                     _ = term.recv() => 143,
                 };
-                log::info!("signal received: writing the autosave, then exiting");
-                let save = tokio::task::spawn_blocking(move || {
-                    if let Err(why) = projects.autosave() {
-                        log::warn!("projects: no autosave at signal: {why}");
+                log::info!("signal received: closing the project, then exiting");
+                let budget = std::time::Duration::from_secs(3);
+                let close = tokio::task::spawn_blocking(move || {
+                    if let Err(why) = projects.close(budget) {
+                        log::warn!("projects: {why}");
                     }
-                    let states = final_states(&handle, supervisor.as_ref());
-                    journal.close(states, std::time::Duration::from_secs(2));
                 });
                 tokio::select! {
-                    _ = save => {}
+                    _ = close => {}
+                    _ = tokio::time::sleep(budget) => {}
                     _ = int.recv() => {}
                     _ = term.recv() => {}
                 }
@@ -306,19 +300,8 @@ fn save_on_quit(
             });
         });
     if let Err(why) = spawned {
-        log::warn!("no autosave on a signal: {why}");
+        log::warn!("cannot close the project on a signal: {why}");
     }
-}
-
-/// The plugin states last known and the revision they are of, for the
-/// journal's close (the autosave has just captured them).
-fn final_states(
-    handle: &conductor::Handle,
-    supervisor: Option<&supervisor::Supervisor>,
-) -> Option<(u64, Vec<supervisor::Seed>)> {
-    let rev = handle.view().session.project.rev;
-    let states = supervisor?.last_known_states(rev).ok()?;
-    Some((rev, states))
 }
 
 fn run(args: Args) -> anyhow::Result<()> {
@@ -379,12 +362,8 @@ fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let (handle, clock_ports, _conductor) = conductor::spawn(Session::default(), known);
-    let journal = kapellmeister::projects::journal::Journal::start(data_dir.join("journal"));
-    handle.attach_journal(journal.sender());
-    // The session as it last was is back before anything else looks at it:
-    // the engine then finds its plugins' states with it.
-    let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone());
-    projects.journal(journal.sender());
+    let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone())
+        .map_err(anyhow::Error::msg)?;
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
     midi::io::spawn(from_clock, handle.clone());
@@ -437,16 +416,16 @@ fn run(args: Args) -> anyhow::Result<()> {
             };
             let (supervisor, _) =
                 supervisor::spawn(config, handle.clone(), registry.clone(), plans);
-            // The autosave is written before a plugin starts.
+            // Persist the pre-load snapshot before a plugin can change its state.
             let checkpoints = projects.clone();
             supervisor.before_load(std::sync::Arc::new(move |session, states| {
-                checkpoints.checkpoint(session, states)
+                checkpoints.before_plugin_load(session, states)
             }));
             match device::start(prepared, engine, cpu) {
                 Ok(mut output) => {
                     output.info.chains = chains;
                     output.awake = awake;
-                    let (states, changes) = (supervisor.clone(), supervisor.clone());
+                    let states = supervisor.clone();
                     let states_fn: kapellmeister::projects::States =
                         std::sync::Arc::new(move |rev, strict| {
                             if strict {
@@ -455,16 +434,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                                 states.project_states_last_known(rev)
                             }
                         });
-                    let changes_fn: kapellmeister::projects::Changes =
-                        std::sync::Arc::new(move || changes.state_changes());
-                    projects.engine(states_fn, changes_fn.clone());
-                    // The journal only reads what is known: it must not take
-                    // a change from the unsaved-work count.
-                    let known = supervisor.clone();
-                    journal.engine(
-                        std::sync::Arc::new(move |rev, _| known.last_known_states(rev)),
-                        changes_fn,
-                    );
+                    projects.engine(states_fn);
                     engine_api.supervisor = Some(supervisor);
                     engine_api.stats = Some(stats);
                     engine_api.previews = Some(previews);
@@ -484,14 +454,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     let ui_tree = args.ui_test.then(ui::probe::Latest::default);
     engine_api.ui_tree = ui_tree.clone();
 
-    if projects.autosaves() {
-        save_on_quit(
-            projects.clone(),
-            journal.clone(),
-            handle.clone(),
-            engine_api.supervisor.clone(),
-        );
-    }
+    save_on_quit(projects.clone());
 
     if let (Some(port), Some(guard)) = (args.osc_port, &api_guard) {
         let addr = kapellmeister::osc::start(api_host, port, guard.clone(), handle.clone())?;
@@ -538,8 +501,6 @@ fn run(args: Args) -> anyhow::Result<()> {
             .with_min_inner_size([800.0, 500.0]),
         ..Default::default()
     };
-    let exit_handle = handle.clone();
-    let exit_supervisor = engine_api.supervisor.clone();
     let ran = eframe::run_native(
         "Kapellmeister",
         native_options,
@@ -564,14 +525,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         }),
     );
     log::info!("window closed");
-    // The plugins still run: what they hold now goes into the autosave and shadow journal.
-    if let Err(why) = projects.autosave() {
-        log::warn!("projects: no autosave at exit: {why}");
+    if let Err(why) = projects.close(std::time::Duration::from_secs(3)) {
+        log::warn!("projects: {why}");
     }
-    journal.close(
-        final_states(&exit_handle, exit_supervisor.as_ref()),
-        std::time::Duration::from_secs(2),
-    );
     ran.map_err(|e| anyhow::anyhow!("UI error: {e}"))
 }
 
