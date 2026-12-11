@@ -5,6 +5,7 @@ mod browser;
 mod detail;
 mod history;
 mod layout;
+mod persistence;
 mod scenes;
 mod stage;
 pub mod state;
@@ -41,7 +42,7 @@ struct Workspace {
 pub struct Shell {
     workspace: Workspace,
     window: WindowState,
-    saved: WindowState,
+    file: persistence::WindowFile,
     projects: Projects,
     epoch: u64,
     previous_input_held: bool,
@@ -67,7 +68,7 @@ impl Shell {
                 selection: Selection::None,
             },
             window,
-            saved: window,
+            file: persistence::WindowFile::new(window),
             projects: Projects::default(),
             epoch,
             previous_input_held: false,
@@ -112,13 +113,13 @@ impl Shell {
         }
     }
 
-    fn write_window(&mut self) {
-        if self.window != self.saved {
-            if let Err(why) = self.window.save(&self.workspace.engine.data_dir) {
-                log::warn!("Could not save window preferences: {why}");
-            }
-            self.saved = self.window;
-        }
+    fn write_window(&mut self, closing: bool) {
+        self.file.flush(
+            self.window,
+            &self.workspace.engine.data_dir,
+            std::time::Instant::now(),
+            closing,
+        );
     }
 }
 
@@ -191,11 +192,11 @@ impl eframe::App for Shell {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }
         if !root.input(|i| i.pointer.any_down()) {
-            self.write_window();
+            self.write_window(false);
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.write_window();
+        self.write_window(true);
     }
 }
