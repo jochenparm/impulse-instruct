@@ -33,7 +33,7 @@ use crate::midi::monitor::Monitor;
 use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
 use crate::model::routing::{Endpoint, Match};
-use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, TrackId};
+use crate::model::{InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId};
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 
@@ -112,6 +112,41 @@ pub enum ClockSource {
     Link,
 }
 
+/// The running insert whose parameter began a mixer gesture. Undo may reuse
+/// the insert id, and restarting a helper replaces its parameter bank.
+#[derive(Clone)]
+pub struct InsertParamTarget {
+    pub(crate) epoch: u64,
+    pub(crate) strip: StripRef,
+    pub(crate) insert: InsertId,
+    pub(crate) bank: Arc<Parameters>,
+}
+
+impl InsertParamTarget {
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        self.epoch == other.epoch
+            && self.strip == other.strip
+            && self.insert == other.insert
+            && Arc::ptr_eq(&self.bank, &other.bank)
+    }
+
+    fn matches(&self, project: &Project, shared: &Shared) -> bool {
+        project
+            .insert(self.insert)
+            .is_some_and(|(strip, _, slot)| strip == self.strip && slot.plugin == self.bank.plugin)
+            && shared
+                .insert_controls(self.insert)
+                .is_some_and(|bank| Arc::ptr_eq(&self.bank, &bank))
+    }
+
+    pub(crate) fn preview(&self, handle: &Handle, id: u32, value: f64) -> bool {
+        let view = handle.view();
+        view.epoch() == self.epoch
+            && self.matches(&view.session.project, handle.shared())
+            && self.bank.preview(id, value)
+    }
+}
+
 pub enum Request {
     /// Install a window wakeup for whole-project changes.
     OnProjectOpened {
@@ -148,6 +183,8 @@ pub enum Request {
         epoch: u64,
         reply: Reply,
     },
+    /// Commit a mixer gesture only while the project still owns its original running insert.
+    InsertParamGesture(InsertParamTarget, Transaction, f64),
     /// Reply: the label of the change undone, if any.
     Undo(Option<Sender<Option<String>>>, Option<u64>),
     Redo(Option<Sender<Option<String>>>, Option<u64>),
@@ -723,6 +760,29 @@ impl Handle {
         self.edit(self.edit_epoch, label, cmd, gesture_start);
     }
 
+    pub(crate) fn finish_insert_param(
+        &self,
+        target: InsertParamTarget,
+        id: u32,
+        value: f64,
+        before: f64,
+        name: String,
+    ) {
+        let tx = Transaction {
+            author: Author::User,
+            label: format!("Set {name}"),
+            at: At::Now,
+            cmds: vec![Command::SetInsertParam {
+                insert: target.insert,
+                id,
+                value,
+            }],
+        };
+        let _ = self
+            .requests
+            .send(Request::InsertParamGesture(target, tx, before));
+    }
+
     /// [`user_edit`](Self::user_edit) of a knob turned in the project of
     /// `epoch`: refused with [`REPLACED`] once another project is open.
     pub(crate) fn user_edit_in(
@@ -1007,7 +1067,7 @@ impl Conductor {
                         at: At::Now,
                         cmds: vec![bind],
                     };
-                    self.commit_for_device(tx, None, |project| target.matches(project));
+                    self.commit_for_device(tx, None, None, |project| target.matches(project));
                 }
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
@@ -1024,10 +1084,18 @@ impl Conductor {
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.commit_for_device(tx, Some(reply), |project| {
+                    self.commit_for_device(tx, Some(reply), None, |project| {
                         project
                             .track(track)
                             .is_some_and(|t| t.parameter_plugin(insert) == plugin.as_deref())
+                    });
+                }
+            }
+            Request::InsertParamGesture(target, tx, before) => {
+                if self.still_open(Some(target.epoch), &tx, None) {
+                    let shared = self.shared.clone();
+                    self.commit_for_device(tx, None, Some(before), |project| {
+                        target.matches(project, &shared)
                     });
                 }
             }
@@ -1530,6 +1598,7 @@ impl Conductor {
         &mut self,
         tx: Transaction,
         reply: Option<Reply>,
+        gesture_start: Option<f64>,
         owns_device: impl Fn(&Project) -> bool,
     ) {
         if tx.at != At::Now || !owns_device(&self.session.project) {
@@ -1544,6 +1613,7 @@ impl Conductor {
             tx,
             reply,
             CommitOptions {
+                gesture_start,
                 owns_device: Some(&owns_device),
                 ..Default::default()
             },

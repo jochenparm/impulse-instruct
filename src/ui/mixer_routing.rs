@@ -10,15 +10,13 @@ use egui::{ComboBox, RichText, ScrollArea, Slider, TextEdit, Ui};
 
 use crate::api::EngineApi;
 use crate::command::Command;
-use crate::conductor::Handle;
-use crate::engine::params::Parameters;
+use crate::conductor::{Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
 use crate::ui::{probe::identified, theme, widgets};
 
 /// A slider being dragged, committed once when it is let go.
-#[derive(Clone, PartialEq)]
 enum Drag {
     Send {
         track: TrackId,
@@ -36,7 +34,7 @@ enum Drag {
     MasterGain(f32),
     /// A parameter is heard while it moves: `before` is where it started.
     Param {
-        insert: InsertId,
+        target: InsertParamTarget,
         id: u32,
         name: String,
         before: f64,
@@ -133,7 +131,7 @@ impl MixerRouting {
     fn chain(&mut self, ui: &mut Ui, seen: &Seen<'_>, strip: StripRef, inserts: &[Insert]) {
         for (at, insert) in inserts.iter().enumerate() {
             ui.push_id(("insert", insert.id), |ui| {
-                self.insert(ui, seen, at, inserts.len(), insert);
+                self.insert(ui, seen, strip, at, inserts.len(), insert);
             });
         }
         if inserts.len() >= MAX_INSERTS {
@@ -168,7 +166,15 @@ impl MixerRouting {
         crate::ui::probe::identify(&menu.response, &format!("{prefix}.insert.add"));
     }
 
-    fn insert(&mut self, ui: &mut Ui, seen: &Seen<'_>, at: usize, len: usize, insert: &Insert) {
+    fn insert(
+        &mut self,
+        ui: &mut Ui,
+        seen: &Seen<'_>,
+        strip: StripRef,
+        at: usize,
+        len: usize,
+        insert: &Insert,
+    ) {
         let handle = seen.handle;
         let entry = seen.plugins.iter().find(|e| e.key == insert.plugin);
         let name = entry.map_or(insert.plugin.as_str(), |e| e.desc.name.as_str());
@@ -176,7 +182,7 @@ impl MixerRouting {
         let info = seen
             .status
             .iter()
-            .find(|i| i.slot == slot && i.plugin == insert.plugin);
+            .find(|i| i.strip == strip && i.slot == slot && i.plugin == insert.plugin);
         let running = info.is_some_and(|i| i.state == SlotState::Running);
         let open = self.open == Some(insert.id);
         let id = insert.id;
@@ -256,15 +262,27 @@ impl MixerRouting {
                         }
                     }
                 });
-                if open && let Some(bank) = handle.shared().insert_controls(id) {
-                    self.params(ui, id, &bank);
+                if open
+                    && supervisor.epoch() == seen.epoch
+                    && let Some(bank) = handle.shared().insert_controls(id)
+                    && bank.plugin == insert.plugin
+                {
+                    let target = InsertParamTarget {
+                        epoch: seen.epoch,
+                        strip,
+                        insert: id,
+                        bank,
+                    };
+                    self.params(ui, handle, target);
                 }
             }
         }
     }
 
     /// An open insert's parameters, in plugin units.
-    fn params(&mut self, ui: &mut Ui, insert: InsertId, bank: &Parameters) {
+    fn params(&mut self, ui: &mut Ui, handle: &Handle, target: InsertParamTarget) {
+        let bank = &target.bank;
+        let insert = target.insert;
         if bank.info.is_empty() {
             ui.label(RichText::new("No parameters.").color(theme::SMOKE));
             return;
@@ -276,12 +294,14 @@ impl MixerRouting {
                 for (i, p) in bank.info.iter().enumerate() {
                     let held = match &self.drag {
                         Some(Drag::Param {
-                            insert: on,
+                            target: start,
                             id,
                             before,
                             value,
                             ..
-                        }) if *on == insert && *id == p.id => Some((*before, *value)),
+                        }) if *id == p.id && start.same_instance(&target) => {
+                            Some((*before, *value))
+                        }
                         _ => None,
                     };
                     let before = held.map_or_else(|| bank.value(i), |(before, _)| before);
@@ -298,10 +318,11 @@ impl MixerRouting {
                         &format!("mixer.insert.{}.param.{}", insert.0, p.id),
                     )
                     .changed()
-                        && bank.preview(p.id, value)
+                        && (self.drag.is_none() || held.is_some())
+                        && target.preview(handle, p.id, value)
                     {
                         self.drag = Some(Drag::Param {
-                            insert,
+                            target: target.clone(),
                             id: p.id,
                             name: p.name.clone(),
                             before,
@@ -420,14 +441,13 @@ impl MixerRouting {
                 handle.user("Set master gain", Command::SetMasterGain { gain })
             }
             Drag::Param {
-                insert,
+                target,
                 id,
                 name,
                 before,
                 value,
             } if before != value => {
-                let cmd = Command::SetInsertParam { insert, id, value };
-                handle.user_edit(&format!("Set {name}"), cmd, Some(before));
+                handle.finish_insert_param(target, id, value, before, name);
             }
             Drag::Param { .. } => {}
         }

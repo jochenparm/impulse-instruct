@@ -374,11 +374,7 @@ enum Ask {
     /// The revision, and whether a plugin that does not answer fails the lot.
     ProjectStates(u64, bool, Sender<Result<Vec<Seed>, String>>),
     /// A copy of the project at a revision, and the slots it names.
-    StatesFor(
-        u64,
-        Vec<(SlotKey, String)>,
-        Sender<Result<Vec<Seed>, String>>,
-    ),
+    StatesFor(u64, Vec<SlotOwner>, Sender<Result<Vec<Seed>, String>>),
     /// The project the states are of ([`View::epoch`]), and the states.
     Restore(u64, Vec<Seed>, Sender<Result<Restored, String>>),
 }
@@ -658,10 +654,7 @@ impl Supervisor {
     /// gives them, whatever was edited since the copy.  Refused once
     /// another project has been opened after it.
     pub fn states_for(&self, project: &Project) -> Result<Vec<Seed>, String> {
-        let slots = wanted(project, &Feeds::new())
-            .into_iter()
-            .map(|(key, (_, plugin))| (key, plugin.to_string()))
-            .collect();
+        let slots = owned_slots(wanted(project, &Feeds::new()));
         self.ask(|reply| Ask::StatesFor(project.rev, slots, reply))
     }
 
@@ -735,6 +728,7 @@ pub fn spawn_seeded(
     let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let meters = Arc::new(Mutex::new(Meters::new()));
+    let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
         catalog: registry.list(),
         epoch: epoch.clone(),
@@ -747,7 +741,7 @@ pub fn spawn_seeded(
         slots: BTreeMap::new(),
         chains: BTreeMap::new(),
         leaving: Vec::new(),
-        shelf: seeds.into(),
+        shelf,
         sent: None,
         planned: BTreeSet::new(),
         status: status.clone(),
@@ -980,32 +974,42 @@ pub(crate) fn reported_change_counts(
     since_load.is_none_or(|since| since >= SETTLING) && before.unwrap_or_default() != captured
 }
 
-/// Every slot the project names and its plugin's key, whether it runs or
-/// not (an insert on a track without an instrument does not): what a
-/// project file keeps a state for.
-pub(super) fn named(project: &Project) -> BTreeMap<SlotKey, &str> {
-    let instruments = project.tracks.iter().filter_map(|t| {
-        let plugin = t.instrument.as_ref()?.plugin.as_str();
-        Some((SlotKey::Instrument { track: t.id }, plugin))
-    });
-    let lists = project
-        .tracks
-        .iter()
-        .map(|t| &t.inserts)
-        .chain(project.buses.iter().map(|b| &b.inserts))
-        .chain([&project.master.inserts]);
-    let inserts = lists
-        .flatten()
-        .map(|i| (SlotKey::Insert { insert: i.id }, i.plugin.as_str()));
-    instruments.chain(inserts).collect()
+/// Keep the strip with transient plugin state: Undo can reuse an insert id
+/// for the same plugin on another strip.
+type SlotOwner = (SlotKey, StripRef, String);
+
+fn owned_slots(slots: BTreeMap<SlotKey, (StripRef, &str)>) -> Vec<SlotOwner> {
+    slots
+        .into_iter()
+        .map(|(key, (strip, plugin))| (key, strip, plugin.to_owned()))
+        .collect()
 }
 
-/// Every plugin the project names: by slot, its strip and plugin key.
-/// Inserts on a track without an instrument have nothing to process and do
-/// not run, unless `fed` feeds the track.
+fn shelved_seeds(
+    project: &Project,
+    seeds: impl Iterator<Item = Seed>,
+) -> VecDeque<(SlotOwner, Vec<u8>)> {
+    let slots = project_slots(project, None);
+    seeds
+        .filter_map(|(key, plugin, state)| {
+            let &(strip, expected) = slots.get(&key)?;
+            (plugin == expected).then_some(((key, strip, plugin), state))
+        })
+        .collect()
+}
+
+/// Only inserts on a track with an instrument or an audio feed run.
 pub(super) fn wanted<'p>(
     project: &'p Project,
     fed: &Feeds,
+) -> BTreeMap<SlotKey, (StripRef, &'p str)> {
+    project_slots(project, Some(fed))
+}
+
+/// With no feed filter, include dormant inserts for project files and checkpoints.
+fn project_slots<'p>(
+    project: &'p Project,
+    fed: Option<&Feeds>,
 ) -> BTreeMap<SlotKey, (StripRef, &'p str)> {
     fn inserts<'p>(
         wanted: &mut BTreeMap<SlotKey, (StripRef, &'p str)>,
@@ -1023,7 +1027,7 @@ pub(super) fn wanted<'p>(
             let plugin = instrument.plugin.as_str();
             wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin));
             inserts(&mut wanted, strip, &t.inserts);
-        } else if fed.contains_key(&t.id) {
+        } else if fed.is_none_or(|fed| fed.contains_key(&t.id)) {
             inserts(&mut wanted, StripRef::Track { track: t.id }, &t.inserts);
         }
     }
@@ -1052,7 +1056,7 @@ struct State {
     /// Helpers of removed plugins, until [`GRACE`] has passed.
     leaving: Vec<(Instant, HelperClient)>,
     /// States of removed plugins, oldest first.
-    shelf: VecDeque<(SlotKey, String, Vec<u8>)>,
+    shelf: VecDeque<(SlotOwner, Vec<u8>)>,
     /// What the last plan the engine took was made of.
     sent: Option<u64>,
     /// The points the last plan sent mixes, and so meters.
@@ -1154,10 +1158,7 @@ impl State {
         let Some(hook) = hook else {
             return;
         };
-        let slots: Vec<(SlotKey, String)> = named(&session.project)
-            .into_iter()
-            .map(|(key, plugin)| (key, plugin.to_string()))
-            .collect();
+        let slots = owned_slots(project_slots(&session.project, None));
         if let Ok(states) = self.states_of(&slots, false) {
             hook(session, states);
         }
@@ -1262,12 +1263,10 @@ impl State {
             }
         }
         // States of the previous project's removed plugins go with it.
-        self.shelf.clear();
-        for (key, plugin, state) in states {
-            if !self.slots.contains_key(key) {
-                self.shelf.push_back((*key, plugin.clone(), state.clone()));
-            }
-        }
+        let pending = states
+            .iter()
+            .filter(|(key, _, _)| !self.slots.contains_key(key));
+        self.shelf = shelved_seeds(project, pending.cloned());
         // Sound fed from outside was for its tracks, not this project's.
         let mut fed = self.fed.lock().unwrap_or_else(|e| e.into_inner());
         self.epoch
@@ -1342,7 +1341,8 @@ impl State {
             }
         }
         if let Some(state) = slot.saved.take() {
-            self.shelf.push_back((key, slot.plugin.clone(), state));
+            self.shelf
+                .push_back(((key, slot.strip, slot.plugin.clone()), state));
             if self.shelf.len() > SHELF {
                 self.shelf.pop_front();
             }
@@ -1363,10 +1363,10 @@ impl State {
         let shelved = self
             .shelf
             .iter()
-            .rposition(|(k, p, _)| *k == key && p == plugin);
+            .rposition(|((k, s, p), _)| *k == key && *s == strip && p == plugin);
         slot.saved = shelved
             .and_then(|i| self.shelf.remove(i))
-            .map(|(_, _, state)| state);
+            .map(|(_, state)| state);
         self.slots.insert(key, slot);
         self.publish();
         self.launch(key);
@@ -1954,15 +1954,12 @@ impl State {
         }
         self.sync(&view, &self.feeds());
         // Every slot the project names, a dormant insert's too.
-        let slots: Vec<(SlotKey, String)> = named(project)
-            .into_iter()
-            .map(|(key, plugin)| (key, plugin.to_string()))
-            .collect();
+        let slots = owned_slots(project_slots(project, None));
         self.states_of(&slots, strict)
     }
 
     /// See [`Supervisor::states_for`].
-    fn states_for(&mut self, rev: u64, slots: &[(SlotKey, String)]) -> Result<Vec<Seed>, String> {
+    fn states_for(&mut self, rev: u64, slots: &[SlotOwner]) -> Result<Vec<Seed>, String> {
         let view = self.conductor.view();
         let fed = self.feeds();
         self.sync(&view, &fed);
@@ -1980,15 +1977,11 @@ impl State {
     /// with its defaults.  A running plugin that does not give its state
     /// fails the lot when `strict` (a save must not keep older bytes as if
     /// they were now), else its last state stands in.
-    fn states_of(
-        &mut self,
-        slots: &[(SlotKey, String)],
-        strict: bool,
-    ) -> Result<Vec<Seed>, String> {
+    fn states_of(&mut self, slots: &[SlotOwner], strict: bool) -> Result<Vec<Seed>, String> {
         let mut states = Vec::new();
-        for (key, plugin) in slots {
+        for owner @ (key, strip, plugin) in slots {
             let state = match self.slots.get_mut(key) {
-                Some(slot) if slot.plugin == *plugin => match slot.state {
+                Some(slot) if slot.strip == *strip && slot.plugin == *plugin => match slot.state {
                     // A save settles what a plugin reported; the autosave, a
                     // checkpoint or a bounce leaves it to the quiet check.
                     SlotState::Running => match slot.capture(strict) {
@@ -2007,8 +2000,8 @@ impl State {
                     .shelf
                     .iter()
                     .rev()
-                    .find(|(k, p, _)| k == key && p == plugin)
-                    .map(|(_, _, state)| state.clone()),
+                    .find(|(saved, _)| saved == owner)
+                    .map(|(_, state)| state.clone()),
             };
             if let Some(state) = state {
                 states.push((*key, plugin.clone(), state));
