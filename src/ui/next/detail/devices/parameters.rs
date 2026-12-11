@@ -55,6 +55,22 @@ fn configured(project: &Project, place: Place, plugin: &str, id: u32) -> Option<
     }
 }
 
+/// A lock at the top right of a knob's dial: agents leave this parameter alone.
+fn locked(ui: &mut Ui, knob: &egui::Response, name: &str) {
+    let dial = knob.rect.bottom() - tokens::CAPTION - tokens::SPACE_XS - tokens::KNOB_SIZE * 0.5;
+    let center = egui::pos2(
+        knob.rect.center().x + tokens::KNOB_SIZE * 0.5 - tokens::SPACE_XS,
+        dial - tokens::KNOB_SIZE * 0.5 + tokens::SPACE_XS,
+    );
+    ui.painter()
+        .circle_filled(center, tokens::ICON_SIZE * 0.5, tokens::CONTROL);
+    let mark = ui.put(
+        egui::Rect::from_center_size(center, egui::Vec2::splat(tokens::ICON_SIZE)),
+        egui::Label::new(Icon::Lock.text().size(tokens::CAPTION).color(tokens::TEXT)),
+    );
+    identify(&mark, &format!("{name}.locked"), "Locked for agents");
+}
+
 /// Four knob columns fill a device card.
 fn column(ui: &Ui) -> f32 {
     (tokens::DEVICE_CARD_WIDTH - ui.spacing().item_spacing.x * 3.0) / 4.0
@@ -250,6 +266,9 @@ impl Panel {
             track: chain.track.id,
             id: p.id,
         };
+        if target.insert.is_none() && chain.view.session.project.is_locked(lock) {
+            locked(ui, &response, &name);
+        }
         let toggle_lock = || {
             let cmd = if chain.view.session.project.is_locked(lock) {
                 Command::Unlock { target: lock }
