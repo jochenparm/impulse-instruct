@@ -110,6 +110,7 @@ fn clip_frame(
 ) -> probe::Snapshot {
     let (track, clip) = view.session.project.clip(ClipId(1)).unwrap();
     let data = ClipView {
+        project: &view.session.project,
         clip,
         track,
         bar: 3840,

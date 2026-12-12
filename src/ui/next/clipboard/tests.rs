@@ -531,7 +531,7 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
         panic!("Copy left the previous notes on the clipboard");
     };
-    let [entry] = entries.as_slice() else {
+    let [entry] = entries.as_ref() else {
         panic!("Copy must keep one placement");
     };
     let Location::Timeline { start, len, offset } = entry.location else {

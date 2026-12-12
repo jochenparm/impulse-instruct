@@ -62,6 +62,7 @@ impl Default for Editors {
 }
 
 struct ClipView<'a> {
+    project: &'a crate::model::Project,
     clip: &'a Clip,
     track: &'a Track,
     handle: &'a Handle,
@@ -233,6 +234,7 @@ pub(super) fn show(
     editors.ghosts.update(clip, after);
     let upcoming = upcoming.filter(|_| editors.ghosts.clip_changed);
     let ctx = ClipView {
+        project,
         clip,
         track,
         bar: project.tempo.bar_ticks(),

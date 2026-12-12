@@ -170,6 +170,9 @@ impl Payload {
                 *row -= first_row;
             }
         }
-        (!entries.is_empty()).then_some(Self::Clips { materials, entries })
+        (!entries.is_empty()).then_some(Self::Clips {
+            materials,
+            entries: entries.into(),
+        })
     }
 }

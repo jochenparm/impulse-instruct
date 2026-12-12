@@ -284,7 +284,7 @@ impl Roll {
         self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
-            "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
+            "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click for note actions."
         );
         let painter = ui.painter_at(outer);
         ctx.grid_lines(ui, rect, axis, snap, Some(&rows));
@@ -365,17 +365,16 @@ impl Roll {
                 }))
             };
         }
-        if response.secondary_clicked()
-            && let Some((n, _)) = position.and_then(hit)
-        {
-            ctx.handle.user(
-                "Remove note",
-                Command::RemoveNotes {
-                    clip: clip.id,
-                    ids: vec![n.id],
-                },
-            );
-        }
+        crate::ui::next::context::show(
+            &response,
+            ctx.project,
+            |p| {
+                hit(p).map(|(n, _)| {
+                    crate::ui::next::context::Target::Note(ctx.track.id, clip.id, n.id, n.start)
+                })
+            },
+            |ui, open| open.remove(ui, ctx.handle),
+        );
         if !selected_ids.is_empty()
             && !self.tools.open
             && !ui.ctx().text_edit_focused()
@@ -461,7 +460,7 @@ impl Roll {
                 ui,
                 (note_id, "remove"),
                 format_args!("clip.{clip_id}.note.{note_id}.remove"),
-                || format!("Right-click to remove note {}", n.id),
+                || format!("Actions for note {}", n.id),
                 body,
                 None,
             );

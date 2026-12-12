@@ -191,6 +191,7 @@ pub(super) fn show(
                 }
             }
             let frame = LaneFrame {
+                project,
                 view,
                 upcoming,
                 handle,
@@ -209,6 +210,7 @@ pub(super) fn show(
                     Sense::click(),
                 );
                 named(&name, &format!("track.{}.select", track.id.0), &track.name);
+                super::context::show(&name,project,|_|Some(super::context::Target::Track(track.id)),|_,_|{});
                 super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {
                     state.detail = true;

@@ -23,6 +23,7 @@ mod band;
 mod browser;
 mod clipboard;
 mod clock;
+mod context_actions;
 mod editors;
 mod midi;
 mod minimum_rails;
