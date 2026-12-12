@@ -1,8 +1,9 @@
 //! Shared Project menu, named checkpoints and portable project files.
 use std::path::PathBuf;
 
+use super::next::kit::shortcuts::Action as Menu;
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use egui::{Context, Key, KeyboardShortcut, Modifiers, Ui};
+use egui::{Context, Key, Ui};
 
 use super::probe;
 use crate::command::Author;
@@ -262,21 +263,24 @@ impl Projects {
                 .history_off_reason
                 .unwrap_or_else(|| CHECKPOINT_NEEDS_GIT.to_owned())
         });
-        let shortcut = |key| Some(KeyboardShortcut::new(Modifiers::COMMAND, key));
-        let duplicate = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         let entries = [
-            ("project.new", "New", shortcut(Key::N), Action::New),
-            ("project.open", "Open…", shortcut(Key::O), Action::List),
+            ("project.new", "New", Menu::New.entry().key, Action::New),
+            (
+                "project.open",
+                "Open…",
+                Menu::Open.entry().key,
+                Action::List,
+            ),
             (
                 "project.checkpoint",
                 "Checkpoint…",
-                shortcut(Key::S),
+                Menu::Checkpoint.entry().key,
                 Action::Name(Naming::Checkpoint),
             ),
             (
                 "project.duplicate",
                 "Duplicate as…",
-                Some(duplicate),
+                Menu::DuplicateProject.entry().key,
                 Action::Name(Naming::Duplicate),
             ),
             (
@@ -293,13 +297,6 @@ impl Projects {
         };
         let ready = !status.busy && self.worker.is_none() && self.dialog.is_none();
         let mut selected = None;
-        if ready && !ctx.text_edit_focused() {
-            // egui accepts additional Shift on a shortcut. Match Duplicate first.
-            selected = entries.iter().rev().find_map(|(_, _, key, action)| {
-                key.filter(|key| ctx.input_mut(|i| i.consume_shortcut(key)))
-                    .and_then(|_| enabled(action).then(|| action.clone()))
-            });
-        }
         let menu = ui.add_enabled_ui(ready, |ui| {
             let (menu, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
                 for reason in status.error.iter().chain(&status.warning) {

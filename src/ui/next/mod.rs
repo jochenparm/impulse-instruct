@@ -8,6 +8,7 @@ mod gallery;
 mod history;
 pub mod kit;
 mod layout;
+mod menus;
 mod persistence;
 mod preview;
 mod scenes;
@@ -24,12 +25,11 @@ use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};
 use crate::{
     agent,
     api::EngineApi,
-    command::Command,
     conductor,
     model::{ClipId, TrackId},
 };
-use egui::{Key, Modifiers, Panel};
-use state::{View, WindowState};
+use egui::Panel;
+use state::WindowState;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -78,6 +78,7 @@ pub struct Shell {
     previous_input_held: bool,
     transport: transport::Transport,
     ask: ask::Line,
+    sheet: menus::ShortcutSheet,
     api: Option<String>,
 }
 
@@ -115,42 +116,8 @@ impl Shell {
             previous_input_held: false,
             transport: transport::Transport::default(),
             ask: ask::Line::default(),
+            sheet: Default::default(),
             api,
-        }
-    }
-
-    fn shortcuts(&mut self, ctx: &egui::Context, playing: bool) {
-        if self.projects.has_dialog() || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
-            return;
-        }
-        let handle = &self.workspace.handle;
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
-            drop(handle.redo());
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-            drop(handle.undo());
-        }
-        // Holding Space plays once. Consume repeat events as well so a focused
-        // button cannot activate again on the same keystroke.
-        let press = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key {
-            key: Key::Space, repeat: false, pressed: true, modifiers, ..
-        } if modifiers.is_none())
-            })
-        });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) && press {
-            if playing {
-                handle.user("Stop", Command::Stop);
-            } else {
-                handle.user("Play", Command::Play);
-            }
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
-            self.window.view = if self.window.view == View::Scenes {
-                View::Timeline
-            } else {
-                View::Scenes
-            };
         }
     }
 
@@ -206,7 +173,7 @@ impl eframe::App for Shell {
         if self.workspace.gallery.open {
             self.workspace.gallery.show(root);
         } else {
-            self.shortcuts(root.ctx(), playing);
+            Panel::top("window.menu").show(root, |ui| self.menus(ui, &view, projects.as_ref()));
             let frame = style::panel().inner_margin(egui::Margin::symmetric(
                 tokens::SPACE_LG as i8,
                 tokens::SPACE_XS as i8,
@@ -225,6 +192,7 @@ impl eframe::App for Shell {
             );
             self.workspace.devices.finish(root, &self.workspace.handle);
         }
+        self.sheet.show(root.ctx());
         if let Some(projects) = projects {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }

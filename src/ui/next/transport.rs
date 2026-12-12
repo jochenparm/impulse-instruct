@@ -68,7 +68,10 @@ impl Transport {
                 Command::Stop,
             ),
         ] {
-            if kit::icon_button(ui, id, label, icon, active).clicked() {
+            if kit::icon_button(ui, id, label, icon, active)
+                .on_hover_text(kit::shortcuts::Action::PlayStop.entry().tip(ui.ctx()))
+                .clicked()
+            {
                 handle.user(label, command);
             }
         }

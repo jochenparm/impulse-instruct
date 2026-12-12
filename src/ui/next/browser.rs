@@ -155,6 +155,14 @@ impl Browser {
         self.next_read = Some(Instant::now() + Duration::from_secs(3));
     }
 
+    pub(super) fn open_files(&mut self, midi: bool, engine: &EngineApi) {
+        let key = if midi { "midi" } else { "audio" };
+        if !midi {
+            self.export.reveal();
+        }
+        self.select((Group::Files, key.into()), engine);
+    }
+
     fn select(&mut self, item: (Group, String), engine: &EngineApi) {
         self.stop(engine);
         self.waveform.clear();
