@@ -261,7 +261,7 @@ impl PluginNotePortsImpl for MainThread<'_> {
             writer.set(&NotePortInfo {
                 id: ClapId::new(0),
                 name: b"notes",
-                supported_dialects: NoteDialects::CLAP,
+                supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
                 preferred_dialect: Some(NoteDialect::Clap),
             });
         }
@@ -481,6 +481,7 @@ pub struct Processor<'a> {
 impl Processor<'_> {
     fn event(&mut self, event: &UnknownEvent) {
         match event.as_core_event() {
+            Some(CoreEventSpace::Midi(e)) => self.synth.midi(&self.shared.params, &e.data()),
             Some(CoreEventSpace::NoteOn(e)) => {
                 if let Some(&key) = e.key().as_specific()
                     && let Ok(key) = u8::try_from(key)

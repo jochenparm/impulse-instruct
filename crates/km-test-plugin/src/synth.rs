@@ -35,6 +35,8 @@ pub const PARAMS: [Param; 2] = [
 ];
 pub const GAIN: usize = 0;
 pub const OCTAVE: usize = 1;
+/// Program number selects a name, gain and octave.
+pub const PROGRAMS: [(&str, f64, f64); 2] = [("Default", 0.5, 0.0), ("Quiet", 0.25, 0.0)];
 /// The size of a saved state: each parameter as a little-endian `f64`.
 pub const STATE_BYTES: usize = 8 * PARAMS.len();
 const MAX_VOICES: usize = 16;
@@ -55,6 +57,13 @@ impl Default for Params {
 }
 
 impl Params {
+    pub fn program(&self, index: usize) {
+        if let Some(&(_, gain, octave)) = PROGRAMS.get(index) {
+            self.set(GAIN, gain);
+            self.set(OCTAVE, octave);
+        }
+    }
+
     pub fn get(&self, index: usize) -> f64 {
         f64::from_bits(self.values[index].load(Relaxed))
     }
@@ -134,6 +143,28 @@ impl Synth {
 
     pub fn all_off(&mut self) {
         self.voices = [None; MAX_VOICES];
+    }
+
+    pub fn pressure(&mut self, key: u8, value: f64) {
+        for voice in self.voices.iter_mut().flatten() {
+            if voice.key == key {
+                voice.velocity = value;
+            }
+        }
+    }
+
+    /// CLAP and LV2 deliver expression as MIDI bytes. VST3 maps channel
+    /// pressure to the gain parameter and sends key pressure as an event.
+    pub fn midi(&mut self, params: &Params, bytes: &[u8]) {
+        let unit = |v| f64::from(v) / 127.0;
+        match *bytes {
+            [0x90..=0x9f, key, velocity] if velocity > 0 => self.note_on(key, unit(velocity)),
+            [0x80..=0x9f, key, _] => self.note_off(key),
+            [0xa0..=0xaf, key, value] => self.pressure(key, unit(value)),
+            [0xc0..=0xcf, program, ..] => params.program(usize::from(program)),
+            [0xd0..=0xdf, value, ..] => params.set(GAIN, unit(value)),
+            _ => {}
+        }
     }
 
     /// Render the stretch between two events, during which nothing changes.

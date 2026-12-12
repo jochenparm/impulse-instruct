@@ -9,14 +9,14 @@ use std::{ptr, slice};
 
 use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
 use vst3::Steinberg::Vst::Event_::EventTypes;
-use vst3::Steinberg::Vst::Event_::EventTypes_::{kNoteOffEvent, kNoteOnEvent};
+use vst3::Steinberg::Vst::Event_::EventTypes_::{kNoteOffEvent, kNoteOnEvent, kPolyPressureEvent};
 use vst3::Steinberg::Vst::MediaTypes_::{kAudio, kEvent};
 use vst3::Steinberg::Vst::SymbolicSampleSizes_::kSample32;
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComRef, ComWrapper, uid};
 
-use crate::synth::{GAIN, OCTAVE, PARAMS, Params, STATE_BYTES, Synth};
+use crate::synth::{GAIN, PARAMS, PROGRAMS, Params, STATE_BYTES, Synth};
 
 const NAME: &str = "KM Test Sine";
 // The SDK's constants, under names a pattern can use.
@@ -26,6 +26,7 @@ const INPUT: BusDirections = kInput;
 const OUTPUT: BusDirections = kOutput;
 const NOTE_ON: EventTypes = kNoteOnEvent;
 const NOTE_OFF: EventTypes = kNoteOffEvent;
+const POLY_PRESSURE: EventTypes = kPolyPressureEvent;
 const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
 const SPLIT_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x53504C54);
 const CONTROLLER_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x4354524C);
@@ -40,8 +41,6 @@ const MAX_CHANGES: usize = 256;
 const PROGRAM: ParamID = PARAMS.len() as ParamID + 1;
 /// The one program list, of the root unit.
 const PROGRAM_LIST: ProgramListID = 1;
-/// Its programs: a name, the gain and the octave.
-const PROGRAMS: [(&str, f64, f64); 2] = [("Default", 0.5, 0.0), ("Quiet", 0.25, 0.0)];
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let src = CString::new(src).unwrap_or_default();
@@ -91,6 +90,7 @@ enum What {
     Param(usize, f64),
     /// The program-change parameter's normalized value.
     Program(f64),
+    Pressure(u8, f64),
     Off(u8),
     On(u8, f64),
 }
@@ -105,9 +105,10 @@ impl Change {
     /// Within one frame: parameters first, then note-offs, then note-ons.
     fn order(&self) -> (i32, u8) {
         let rank = match self.what {
-            What::Nothing | What::Param(..) | What::Program(_) => 0,
-            What::Off(_) => 1,
-            What::On(..) => 2,
+            What::Nothing | What::Program(_) => 0,
+            What::Param(..) | What::Pressure(..) => 1,
+            What::Off(_) => 2,
+            What::On(..) => 3,
         };
         (self.offset, rank)
     }
@@ -124,7 +125,13 @@ struct Sine<const ROLE: u8> {
 }
 
 impl Class for Sine<COMBINED> {
-    type Interfaces = (IComponent, IAudioProcessor, IEditController, IUnitInfo);
+    type Interfaces = (
+        IComponent,
+        IAudioProcessor,
+        IEditController,
+        IUnitInfo,
+        IMidiMapping,
+    );
 }
 
 impl Class for Sine<COMPONENT> {
@@ -132,7 +139,7 @@ impl Class for Sine<COMPONENT> {
 }
 
 impl Class for Sine<CONTROLLER> {
-    type Interfaces = (IEditController, IUnitInfo);
+    type Interfaces = (IEditController, IUnitInfo, IMidiMapping);
 }
 
 impl<const ROLE: u8> Sine<ROLE> {
@@ -150,9 +157,7 @@ impl<const ROLE: u8> Sine<ROLE> {
     fn load_program(&self, normalized: f64) {
         let last = (PROGRAMS.len() - 1) as f64;
         let index = (normalized.clamp(0.0, 1.0) * last).round() as usize;
-        let (_, gain, octave) = PROGRAMS[index];
-        self.params.set(GAIN, gain);
-        self.params.set(OCTAVE, octave);
+        self.params.program(index);
         self.program.store(normalized.to_bits(), Relaxed);
     }
 
@@ -173,6 +178,10 @@ impl<const ROLE: u8> Sine<ROLE> {
                         What::On(on.pitch as u8, f64::from(on.velocity))
                     }
                     NOTE_OFF => What::Off(unsafe { e.__field0.noteOff }.pitch as u8),
+                    POLY_PRESSURE => {
+                        let event = unsafe { e.__field0.polyPressure };
+                        What::Pressure(event.pitch as u8, f64::from(event.pressure))
+                    }
                     _ => continue,
                 };
                 out[n] = Change {
@@ -444,6 +453,7 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
                 What::Nothing => {}
                 What::Param(index, value) => self.params.set(index, value),
                 What::Program(value) => self.load_program(value),
+                What::Pressure(key, value) => synth.pressure(key, value),
                 What::Off(key) => synth.note_off(key),
                 What::On(key, velocity) => synth.note_on(key, velocity),
             }
@@ -460,6 +470,23 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
 
     unsafe fn getTailSamples(&self) -> uint32 {
         0
+    }
+}
+
+impl<const ROLE: u8> IMidiMappingTrait for Sine<ROLE> {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus: int32,
+        _channel: int16,
+        number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        if bus != 0 || number != ControllerNumbers_::kAfterTouch as CtrlNumber {
+            return kResultFalse;
+        }
+        // SAFETY: the host supplies a writable parameter ID.
+        unsafe { *id = GAIN as ParamID + 1 };
+        kResultOk
     }
 }
 

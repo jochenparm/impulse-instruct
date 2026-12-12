@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
-use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PROGRAM_CHANGE, Event, Transport};
+use km_ipc::shm::{
+    Chain, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_POLY_PRESSURE,
+    EV_PROGRAM_CHANGE, Event, Transport,
+};
 use km_ipc::wire::{Edit, Format, Notice, ParamInfo, PluginDesc, Preset, Reply, Request};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -305,6 +308,38 @@ fn a_gain_change_applies_at_its_offset() {
         // Gain 0.5 -> 0.25: halving is exact in floating point.
         let expected: Vec<f32> = plain[64..].iter().map(|v| v * 0.5).collect();
         assert_eq!(halved[64..], expected, "{plugin:?}");
+    }
+}
+
+#[test]
+fn program_and_pressure_change_the_sound_on_their_frames() {
+    for &plugin in ALL {
+        let mut s = Session::start(plugin, 128);
+        // Quiet sets gain to a quarter. Channel pressure sets gain, key
+        // pressure changes only the velocity of the addressed voice.
+        let events = [
+            event(0, EV_NOTE_ON, 69, 1.0),
+            event(17, EV_PROGRAM_CHANGE, 0, 1.0),
+            event(43, EV_CHANNEL_PRESSURE, 0, 95.0 / 127.0),
+            event(63, EV_POLY_PRESSURE, 70, 0.0),
+            event(79, EV_POLY_PRESSURE, 69, 31.0 / 127.0),
+        ]
+        .map(|e| Event { chan: 12, ..e });
+        let [left, right] = s.run(&events);
+        assert_eq!(left, right, "{plugin:?}");
+        for (frame, sample) in left.into_iter().enumerate() {
+            let level = match frame {
+                0..17 => 0.5,
+                17..43 => 0.25,
+                43..79 => 95.0 / 127.0,
+                _ => 95.0 * 31.0 / (127.0 * 127.0),
+            };
+            let expected = level * (TAU * 440.0 * frame as f64 / f64::from(RATE)).cos();
+            assert!(
+                (f64::from(sample) - expected).abs() < 1e-6,
+                "{plugin:?}, frame {frame}, expected {expected}, heard {sample}"
+            );
+        }
     }
 }
 
