@@ -46,6 +46,7 @@ fn export_plays_a4(app: &App) {
     let (status, body) = app.post("/api/cmd", place);
     assert_eq!(status, 200, "{body}");
 
+    app.expand_rail("browser");
     app.click(&app.by_id("browser.search"));
     app.type_text("Audio export");
     app.key("Escape");

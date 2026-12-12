@@ -45,9 +45,11 @@ pub struct WindowState {
     pub view: View,
     pub browser: bool,
     pub detail: bool,
+    pub mixer: bool,
     pub band: bool,
     pub browser_width: f32,
-    pub detail_height: f32,
+    pub detail_height: Option<f32>,
+    pub mixer_height: Option<f32>,
     pub band_width: f32,
     pub timeline_zoom: f32,
     pub roll_zoom: f32,
@@ -57,11 +59,13 @@ impl Default for WindowState {
     fn default() -> Self {
         Self {
             view: View::Scenes,
-            browser: true,
-            detail: true,
-            band: true,
+            browser: false,
+            detail: false,
+            mixer: false,
+            band: false,
             browser_width: tokens::BROWSER_WIDTH,
-            detail_height: tokens::DETAIL_HEIGHT,
+            detail_height: None,
+            mixer_height: None,
             band_width: tokens::BAND_WIDTH,
             timeline_zoom: 1.0,
             roll_zoom: 1.0,
@@ -100,7 +104,14 @@ impl WindowState {
         }
         let defaults = Self::default();
         self.browser_width = bound(self.browser_width, BROWSER_WIDTH, defaults.browser_width);
-        self.detail_height = bound(self.detail_height, DETAIL_HEIGHT, defaults.detail_height);
+        self.detail_height = self
+            .detail_height
+            .filter(|h| h.is_finite())
+            .map(|h| h.clamp(*DETAIL_HEIGHT.start(), *DETAIL_HEIGHT.end()));
+        self.mixer_height = self
+            .mixer_height
+            .filter(|h| h.is_finite())
+            .map(|h| h.clamp(*DETAIL_HEIGHT.start(), *DETAIL_HEIGHT.end()));
         self.band_width = bound(self.band_width, BAND_WIDTH, defaults.band_width);
         self.timeline_zoom = bound(self.timeline_zoom, ZOOM, defaults.timeline_zoom);
         self.roll_zoom = bound(self.roll_zoom, ZOOM, defaults.roll_zoom);
@@ -131,7 +142,7 @@ mod tests {
         let defaults = WindowState::default();
         let state = WindowState {
             browser_width: f32::NAN,
-            detail_height: f32::MAX,
+            detail_height: Some(f32::MAX),
             band_width: -1.0,
             timeline_zoom: -10.0,
             roll_zoom: f32::INFINITY,
@@ -139,7 +150,7 @@ mod tests {
         }
         .bounded();
         assert_eq!(state.browser_width, defaults.browser_width);
-        assert_eq!(state.detail_height, *DETAIL_HEIGHT.end());
+        assert_eq!(state.detail_height, Some(*DETAIL_HEIGHT.end()));
         assert_eq!(state.band_width, *BAND_WIDTH.start());
         assert_eq!(state.timeline_zoom, *ZOOM.start());
         assert_eq!(state.roll_zoom, defaults.roll_zoom);
@@ -153,7 +164,9 @@ mod tests {
             detail: true,
             band: false,
             browser_width: 271.5,
-            detail_height: 301.25,
+            detail_height: Some(301.25),
+            mixer_height: Some(247.0),
+            mixer: false,
             band_width: 279.0,
             timeline_zoom: 2.0,
             roll_zoom: 1.5,

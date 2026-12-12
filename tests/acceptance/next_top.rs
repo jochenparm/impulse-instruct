@@ -63,6 +63,8 @@ fn ci_next_top_bar() {
     // The bar's frame (outer margin, hairline, inner margin: 10 points) lies
     // between its second row and the panels below, so a control that reaches
     // into it is cut. Each keeps the kit's button height (tokens::BUTTON_HEIGHT).
+    app.expand_rail("browser");
+    app.expand_rail("band");
     let below = app.by_id("panel.browser.resize").bounds.unwrap()[1];
     for id in [
         "history.undo",

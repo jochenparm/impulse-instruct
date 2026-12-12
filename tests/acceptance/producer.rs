@@ -101,6 +101,7 @@ pub fn choose_voice(app: &App) {
     let voice = config["tts_voices"][1]
         .as_str()
         .expect("a second configured voice");
+    app.expand_rail("band");
     app.click(&app.by_id("band.producer.settings"));
     app.click(&app.by_id("band.producer.voice"));
     app.click(&app.by_id(&format!("band.producer.voice.{voice}")));

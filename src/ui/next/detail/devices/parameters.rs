@@ -271,6 +271,7 @@ impl Panel {
             .trim_end()
             .to_owned();
         let caption = kit::KnobFace {
+            compact: false,
             readout: Some(&value),
             hover_keys: true,
             modulation: modulator.map(|m| (norm(p, m.min), norm(p, m.max))),
