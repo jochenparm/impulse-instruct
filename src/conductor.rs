@@ -1518,10 +1518,19 @@ impl Handle {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum ParameterStart {
+    #[default]
+    Bank,
+    Known(f64),
+    // A native editor can publish the new value before the conductor sees the edit.
+    Unknown,
+}
+
 #[derive(Default)]
 struct CommitOptions<'a> {
     bar: Option<u64>,
-    gesture_start: Option<f64>,
+    gesture_start: ParameterStart,
     expect: Option<&'a [Created]>,
     from_tick: Option<u64>,
     matches: Option<&'a dyn Fn(&Project) -> bool>,
@@ -2058,9 +2067,13 @@ impl Conductor {
                         at: At::Now,
                         cmds: vec![bind],
                     };
-                    self.commit_checked(tx, None, None, DEVICE_CHANGED, |project| {
-                        target.matches(project)
-                    });
+                    self.commit_checked(
+                        tx,
+                        None,
+                        ParameterStart::Bank,
+                        DEVICE_CHANGED,
+                        |project| target.matches(project),
+                    );
                 }
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
@@ -2076,7 +2089,8 @@ impl Conductor {
                 owns_parameter,
             } => {
                 if cursor == self.cursor_revision && self.still_open(Some(epoch), &tx, None) {
-                    self.commit_checked(tx, None, before, DEVICE_CHANGED, owns_parameter);
+                    let start = before.map_or(ParameterStart::Unknown, ParameterStart::Known);
+                    self.commit_checked(tx, None, start, DEVICE_CHANGED, owns_parameter);
                 }
             }
             Request::RecordTake {
@@ -2091,10 +2105,16 @@ impl Conductor {
                 let track = recording.track;
                 let tx = recording.transaction(number, clip);
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.commit_checked(tx, Some(reply), None, "The recorded track changed", |p| {
-                        p.track(track)
-                            .is_some_and(|t| Arc::ptr_eq(&t.allocation, &allocation))
-                    });
+                    self.commit_checked(
+                        tx,
+                        Some(reply),
+                        ParameterStart::Bank,
+                        "The recorded track changed",
+                        |p| {
+                            p.track(track)
+                                .is_some_and(|t| Arc::ptr_eq(&t.allocation, &allocation))
+                        },
+                    );
                 }
             }
             Request::TxChecked {
@@ -2142,9 +2162,13 @@ impl Conductor {
             Request::InsertParamGesture(target, tx, before) => {
                 if self.still_open(Some(target.epoch), &tx, None) {
                     let shared = self.shared.clone();
-                    self.commit_checked(tx, None, Some(before), DEVICE_CHANGED, |project| {
-                        target.matches(project, &shared)
-                    });
+                    self.commit_checked(
+                        tx,
+                        None,
+                        ParameterStart::Known(before),
+                        DEVICE_CHANGED,
+                        |project| target.matches(project, &shared),
+                    );
                 }
             }
             Request::TxExpecting(tx, reply, expect, epoch, stopped) => {
@@ -2780,7 +2804,8 @@ impl Conductor {
                 tx,
                 reply,
                 CommitOptions {
-                    gesture_start,
+                    gesture_start: gesture_start
+                        .map_or(ParameterStart::Bank, ParameterStart::Known),
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
                     matches: guard
@@ -3023,7 +3048,7 @@ impl Conductor {
         &self,
         tx: &Transaction,
         before: &mut Project,
-        gesture_start: Option<f64>,
+        gesture_start: ParameterStart,
     ) -> Result<Vec<knobs::Knob>, Refusal> {
         let mut knobs = Vec::new();
         for (index, cmd) in tx.cmds.iter().enumerate() {
@@ -3146,7 +3171,7 @@ impl Conductor {
         session: &Session,
         tx: &Transaction,
         at_tick: u64,
-        gesture_start: Option<f64>,
+        gesture_start: ParameterStart,
         expect: Option<&[Created]>,
         tracks: &mut Vec<Arc<()>>,
     ) -> Result<(Session, Applied, Vec<knobs::Knob>), Refusal> {
@@ -3174,7 +3199,7 @@ impl Conductor {
         &mut self,
         tx: Transaction,
         reply: Option<Reply>,
-        gesture_start: Option<f64>,
+        gesture_start: ParameterStart,
         changed: &'static str,
         matches: impl Fn(&Project) -> bool,
     ) {
@@ -3569,9 +3594,14 @@ impl Conductor {
                     continue;
                 }
                 let tracks = &mut tracks.borrow_mut();
-                if let Ok((_, applied, _)) =
-                    self.prepare(&session, tx, landing_bar, None, expect.as_deref(), tracks)
-                {
+                if let Ok((_, applied, _)) = self.prepare(
+                    &session,
+                    tx,
+                    landing_bar,
+                    ParameterStart::Bank,
+                    expect.as_deref(),
+                    tracks,
+                ) {
                     session = applied.session;
                     authors.push(tx.author.clone());
                 }

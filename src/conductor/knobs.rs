@@ -19,13 +19,12 @@ enum Start {
 }
 
 impl Knob {
-    pub fn new(slot: SlotKey, p: &ParamInfo, press: Option<f64>) -> Self {
-        let start = if let Some(value) = press.filter(|v| (p.min..=p.max).contains(v)) {
-            Start::Press(value)
-        } else if p.value.is_finite() && !p.assumed {
-            Start::Reported(p.value)
-        } else {
-            Start::Unknown
+    pub fn new(slot: SlotKey, p: &ParamInfo, press: super::ParameterStart) -> Self {
+        use super::ParameterStart;
+        let start = match press {
+            ParameterStart::Known(value) if (p.min..=p.max).contains(&value) => Start::Press(value),
+            ParameterStart::Bank if p.value.is_finite() && !p.assumed => Start::Reported(p.value),
+            _ => Start::Unknown,
         };
         Self {
             slot,
