@@ -265,10 +265,6 @@ impl Handle {
         let _ = self.inputs.send(Input::Heat(heat.clamp(0.0, 1.0)));
     }
 
-    pub fn adjust_section(&self, epoch: u64, start: u32, action: jam::Adjustment) {
-        self.adjust_section_when(epoch, self.status(|s| s.jam_generation), start, action);
-    }
-
     pub(crate) fn adjust_section_when(
         &self,
         epoch: u64,
@@ -1877,6 +1873,22 @@ impl Leader {
     }
 
     fn finish(&mut self, turn: Finished) {
+        if let Finished::Plan(generation, outcome)
+        | Finished::Compose(generation, _, outcome)
+        | Finished::Touch(generation, _, outcome) = &turn
+        {
+            // An edit may land before Stop while its reply is still in the inbox.
+            // Complete its project effects before checking which jam owns the result.
+            if outcome.applied {
+                self.band_changes(&outcome.effects, outcome.epoch);
+            }
+            if self.jam.is_none()
+                || *generation != self.jam_generation
+                || outcome.epoch != self.conductor.view().epoch()
+            {
+                return;
+            }
+        }
         match turn {
             Finished::Prompt(outcome, memory, reply) => {
                 // A conversation about the project before is not kept.
@@ -1891,14 +1903,7 @@ impl Leader {
                 }
                 self.say(outcome.lines);
             }
-            Finished::Plan(generation, outcome)
-            | Finished::Compose(generation, _, outcome)
-            | Finished::Touch(generation, _, outcome)
-                if self.jam.is_none()
-                    || generation != self.jam_generation
-                    || outcome.epoch != self.conductor.view().epoch() => {}
             Finished::Plan(_, outcome) => {
-                self.band_changes(&outcome.effects, outcome.epoch);
                 let plan = outcome.effects.iter().find_map(|e| match e {
                     Effect::Plan { scene, briefs } => Some((*scene, briefs.clone())),
                     _ => None,
@@ -1921,7 +1926,6 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Compose(_, player, outcome) => {
-                self.band_changes(&outcome.effects, outcome.epoch);
                 let view = self.conductor.view();
                 let scene = self.jam.as_ref().and_then(|jam| jam.next_scene);
                 if scene.is_some_and(|s| jam::composed(&view.session.project, s, &player)) {
@@ -1934,7 +1938,6 @@ impl Leader {
                 self.say(outcome.lines);
             }
             Finished::Touch(_, player, outcome) => {
-                self.band_changes(&outcome.effects, outcome.epoch);
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
             }

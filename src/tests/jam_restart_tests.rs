@@ -95,6 +95,21 @@ impl Band {
         assert!(self.jam().state.held);
     }
 
+    fn submit(&self, cmds: Vec<Command>) {
+        let tx = Transaction {
+            author: Author::User,
+            label: "test setup".into(),
+            at: At::Now,
+            cmds,
+        };
+        self.leader
+            .conductor
+            .submit(tx)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+    }
+
     fn next_worker(&mut self) -> Sender<Reply> {
         self.leader.play();
         self.replies
@@ -133,14 +148,14 @@ fn plan(scene: SceneId) -> Reply {
     ])
 }
 
-fn part() -> Reply {
-    calls(&[(
+fn part() -> (&'static str, serde_json::Value) {
+    (
         "write_part",
         json!({
             "track": 0, "name": "Backbeat", "bars": 1,
             "notes": [{ "start": 0, "len": 480, "pitch": 38 }]
         }),
-    )])
+    )
 }
 
 #[test]
@@ -196,7 +211,7 @@ fn old_player_reply_preserves_the_new_part_even_after_hold() {
         band.hold();
         Band::at_bar(&band.leader, old_switch + 1);
         let before = band.leader.conductor.view().session.project.rev;
-        band.answer(old_model, part());
+        band.answer(old_model, calls(&[part()]));
         let after = band.leader.conductor.view();
         assert_eq!(after.session.project.rev, before, "stopped jam held={held}");
         assert!(after.session.project.scene(A).unwrap().clips.is_empty());
@@ -206,7 +221,7 @@ fn old_player_reply_preserves_the_new_part_even_after_hold() {
         );
         assert_eq!(band.jam().failures, 0);
 
-        band.answer(new_model, part());
+        band.answer(new_model, calls(&[part()]));
         let after = band.leader.conductor.view();
         assert!(
             after
@@ -219,4 +234,83 @@ fn old_player_reply_preserves_the_new_part_even_after_hold() {
         );
         assert_eq!(band.jam().state.next, Next::Ready);
     }
+}
+
+#[test]
+fn a_landed_plan_releases_the_dismissed_player_only_in_its_project() {
+    for replaced in [false, true] {
+        let mut band = Band::new();
+        let model = band.next_worker();
+        model
+            .send(calls(&[
+                ("set_tempo", json!({ "bpm": 97 })),
+                ("dismiss_player", json!({ "name": "Drummer" })),
+                ("plan_section", json!({ "scene": A.0, "briefs": [] })),
+            ]))
+            .unwrap();
+        let done = band.completed();
+        assert_eq!(band.leader.conductor.view().session.project.tempo.bpm, 97.0);
+        band.restart();
+        if replaced {
+            open_other(&band.leader.conductor);
+        }
+        band.deliver(done);
+        band.submit(Vec::new()); // Wait for the release on the conductor queue.
+        let view = band.leader.conductor.view();
+        assert_eq!(
+            view.session.project.tracks[0].owner.as_deref(),
+            replaced.then_some("Drummer")
+        );
+        assert_eq!(band.jam().next_scene, None);
+    }
+}
+
+#[test]
+fn a_landed_part_keeps_its_sound_once_after_stop() {
+    let mut band = Band::new();
+    let home = std::env::temp_dir().join(format!("km-landed-part-{}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    band.leader.outside.home = home.clone();
+    band.leader.outside.state = Arc::new(|_, _| Ok(b"drums".to_vec()));
+    band.submit(vec![Command::SetInstrument {
+        track: TrackId(0),
+        plugin: Some("clap:drums".into()),
+    }]);
+    let planner = band.next_worker();
+    band.answer(planner, plan(A));
+    let player = band.next_worker();
+    player
+        .send(calls(&[
+            part(),
+            (
+                "save_sound",
+                json!({ "track": 0, "name": "Backbeat", "role": "drums", "tags": [] }),
+            ),
+        ]))
+        .unwrap();
+    let done = band.completed();
+    let view = band.leader.conductor.view();
+    assert!(
+        view.session
+            .project
+            .scene(A)
+            .unwrap()
+            .clips
+            .contains_key(&TrackId(0))
+    );
+    band.leader.set_jam(false, None);
+    band.deliver(done);
+    assert_eq!(
+        band.leader.sound_jobs.get(&TrackId(0)).map(VecDeque::len),
+        Some(0),
+        "expected a single save"
+    );
+    let saved = band.completed();
+    band.deliver(saved);
+    assert!(band.leader.sound_jobs.is_empty());
+    assert_eq!(
+        sounds::Sounds::at(&home).source("backbeat"),
+        Ok(sounds::Source::State(b"drums".to_vec()))
+    );
+    std::fs::remove_dir_all(&home).unwrap();
 }
