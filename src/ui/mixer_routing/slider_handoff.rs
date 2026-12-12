@@ -1,5 +1,5 @@
-//! egui hit-tests one pointer position per pass. Finish a Studio slider at its own
-//! release position before hit-testing the next press from the same input batch.
+//! egui hit-tests one pointer position per pass. Deliver Studio slider presses and
+//! releases at their own positions, even if a complete drag arrives between paints.
 
 use std::collections::VecDeque;
 
@@ -14,29 +14,34 @@ use egui::{
 struct Handoff {
     owner: Option<(PointerButton, Handle, u64)>,
     painted: Vec<(Id, Rect)>,
+    painted_project: Option<(Handle, u64)>,
     pending: VecDeque<(Event, Option<Id>)>,
 }
 
-pub(super) fn painted(rail: &Response) -> Rect {
+pub(super) fn painted(rail: &Response, handle: &Handle, epoch: u64) -> Rect {
     let rect = rail
         .ctx
         .layer_transform_to_global(rail.layer_id)
         .unwrap_or_default()
         * rail.interact_rect;
     if rail.enabled() && rail.ctx.viewport_id() == ViewportId::ROOT {
-        rail.ctx
-            .plugin_or_default::<Handoff>()
-            .lock()
-            .painted
-            .push((rail.id, rect));
+        let plugin = rail.ctx.plugin_or_default::<Handoff>();
+        let mut handoff = plugin.lock();
+        handoff.painted.push((rail.id, rect));
+        handoff
+            .painted_project
+            .get_or_insert_with(|| (handle.clone(), epoch));
     }
     rect
 }
 
 pub(super) fn watch(ui: &Ui, button: PointerButton, handle: &Handle, epoch: u64) {
     if ui.ctx().viewport_id() == ViewportId::ROOT {
-        ui.ctx().plugin_or_default::<Handoff>().lock().owner =
-            Some((button, handle.clone(), epoch));
+        let plugin = ui.ctx().plugin_or_default::<Handoff>();
+        let mut handoff = plugin.lock();
+        if handoff.pending.is_empty() {
+            handoff.owner = Some((button, handle.clone(), epoch));
+        }
     }
 }
 
@@ -89,37 +94,48 @@ impl Plugin for Handoff {
         if input.viewport_id != ViewportId::ROOT {
             return;
         }
-        if let Some((button, handle, epoch)) = self.owner.take() {
-            if !self.pending.is_empty() {
-                if handle.view().epoch() == epoch {
-                    self.next_gesture_step(input);
-                } else {
-                    // Drop stale activations. Deliver viewport lifecycle and input releases
-                    // in order so focus and held buttons do not leak across projects.
-                    let lifecycle = self.pending.drain(..).map(|(event, _)| event).filter(|e| {
-                        matches!(
-                            e,
-                            Event::WindowFocused(_)
-                                | Event::PointerGone
-                                | Event::Key { pressed: false, .. }
-                                | Event::PointerButton { pressed: false, .. }
-                        )
-                    });
-                    input.events.splice(..0, lifecycle);
-                }
-            } else if let Some(release) = input.events.iter().position(|event| {
-                matches!(event,
-                    Event::PointerButton { button: b, pressed: false, .. } if *b == button
+        let mut owner = self.owner.take();
+        if let Some((_, handle, epoch)) = &owner
+            && handle.view().epoch() != *epoch
+        {
+            // Release old buttons and propagate focus changes, without activating
+            // deferred edits in the new project.
+            let lifecycle = self.pending.drain(..).map(|(event, _)| event).filter(|e| {
+                matches!(
+                    e,
+                    Event::WindowFocused(_)
+                        | Event::PointerGone
+                        | Event::Key { pressed: false, .. }
+                        | Event::PointerButton { pressed: false, .. }
                 )
-            }) && input.events[release + 1..]
-                .iter()
-                .any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
-            {
-                // Preserve the complete suffix in order, including intervening keys and focus events.
-                self.defer(input.events.drain(release + 1..));
+            });
+            input.events.splice(..0, lifecycle);
+            owner = None;
+        }
+        let rail_press = |e: &Event| match e {
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                ..
+            } if target_at(&self.painted, *pos).is_some() => Some(*button),
+            _ => None,
+        };
+        if let Some((handle, epoch)) = self.painted_project.take()
+            && let Some(button) = input.events.iter().find_map(rail_press)
+        {
+            if handle.view().epoch() == epoch {
+                owner.get_or_insert((button, handle, epoch));
+            } else {
+                input.events.retain(|e| rail_press(e).is_none());
             }
+        }
+        if owner.is_some() {
+            // Stop the pass at the edge, including when a release is only
+            // followed by motion. egui must see its position unchanged.
+            self.next_gesture_step(input);
             if !self.pending.is_empty() {
-                self.owner = Some((button, handle, epoch));
+                self.owner = owner;
             }
         }
         self.painted.clear();
