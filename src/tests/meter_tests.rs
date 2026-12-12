@@ -653,3 +653,44 @@ fn an_edit_heard_at_once_while_a_line_is_prepared_shows_as_it_sounds() {
         }
     }
 }
+
+#[test]
+fn a_line_a_block_ends_on_keeps_its_tempo_until_it_plays() {
+    // A loop of 48 ticks at 120 BPM; 60 BPM is promised for the line at 96.
+    let session = edits([
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":48}}),
+        json!({"cmd":"play"}),
+    ]);
+    let (handle, mut ports) = held_at(session, 30.0);
+    let slower = json!({"cmd":"set_tempo","bpm":60.0});
+    assert_eq!(landed(&handle, At::NextBar, slower), Some(96));
+    // At 88 another edit waits for that line to pass.
+    handle.shared().clock.set(true, 88.0);
+    let later = handle.submit(Transaction {
+        author: Author::User,
+        label: "Swing".into(),
+        at: At::NextBar,
+        cmds: vec![Command::SetSwing { swing: 0.5 }],
+    });
+    let mut clock = Held::default();
+    clock.receive(&mut ports);
+    // A block ends exactly on the line, before its first sample.
+    let (mut state, mut out) = (RenderState::default(), Events::with_capacity(64));
+    state.play_from(88.0);
+    let (cur, next) = (clock.0.as_deref().unwrap(), clock.1.as_deref());
+    assert_eq!(
+        render_block(cur, next, &mut state, 200, RATE, &mut out),
+        None
+    );
+    assert_eq!(state.tick(), 96.0);
+    handle.shared().clock.set(true, 96.0);
+    // The conductor may serve the waiting edit before the next block.
+    let early = later.recv_timeout(Duration::from_millis(50));
+    clock.receive(&mut ports);
+    let (cur, next) = (clock.0.as_deref().unwrap(), clock.1.as_deref());
+    render_block(cur, next, &mut state, 100, RATE, &mut out);
+    assert_eq!(state.tick(), 98.0, "at the promised 60 BPM from 96");
+    assert!(early.is_err(), "the next edit waits until 96 has played");
+    handle.shared().clock.set(true, 98.0);
+    later.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+}

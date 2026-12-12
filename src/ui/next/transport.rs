@@ -323,7 +323,7 @@ mod tests {
 
         // One block crosses the bar: rendering has landed, but its audible anchor hasn't.
         set_anchor(Instant::now() + Duration::from_secs(3), 7679.0, 96.0);
-        clock.set(true, 7680.0);
+        clock.set(true, 7681.0);
         let deadline = Instant::now() + Duration::from_secs(3);
         let landed = loop {
             let view = handle.view();

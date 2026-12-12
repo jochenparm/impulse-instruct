@@ -570,7 +570,8 @@ fn upcoming_combines_the_queue_and_stays_visible_until_the_audible_bar() {
     );
     assert_eq!(before_bar.session.project, preview.project);
     assert_eq!(before_bar.project_at(3648.0).tempo.bpm, 120.0);
-    clock.set(true, 3840.0);
+    // A block that ends on the line has not played it yet; one past it has.
+    clock.set(true, 3840.5);
     wait_for_view(&handle, |v| v.upcoming.is_none());
     assert_eq!(handle.view().project_at(3840.0), &preview.project);
 }
