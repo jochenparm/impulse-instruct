@@ -550,7 +550,8 @@ fn finish(
     Ok(head)
 }
 
-fn create_parent(path: &Path) -> std::io::Result<()> {
+/// Make each new directory entry durable in its parent.
+pub(super) fn create_parent(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => return Ok(()),
         Ok(_) => {
