@@ -73,6 +73,7 @@ impl Payload {
                     _ => None,
                 };
                 let tick = match selection.cursor {
+                    Some(Cursor::TimelineInsert(tick)) => Some(tick),
                     Some(Cursor::Timeline(_, t)) => Some(match &selection.items {
                         Items::Placements(ps) => ps.iter().map(|(_, p)| p.end()).max()?,
                         Items::Time { end, .. } => u32::try_from(*end).ok()?,
