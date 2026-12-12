@@ -2403,3 +2403,60 @@ fn retrying_a_blocked_journal_preserves_each_landed_step() {
     p.close(WAIT).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_new_small_observation_supersedes_a_pending_large_sound_at_the_same_step() {
+    use crate::engine::supervisor::SettledState;
+    use crate::projects::{journal::LARGE_STATE_BYTES, sound::SoundUpdate};
+    let home = test_dir("passive-after-deferred");
+    let (h, p) = start(&home);
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
+    p.import(&input).unwrap();
+    p.bind_capture(
+        ENGINE,
+        Arc::new(|epoch, revision, _, _| {
+            Ok(crate::engine::supervisor::CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 3,
+                states: patch(1),
+                unavailable: Vec::new(),
+                _hold: None,
+            })
+        }),
+    );
+    let view = h.view();
+    let (slot, plugin, _) = patch(1).pop().unwrap();
+    h.settled_sound(SettledState {
+        engine_instance: ENGINE,
+        slot_instance: 17,
+        slot,
+        plugin,
+        sequence: 1,
+        epoch: view.epoch(),
+        revision: view.session.project.rev,
+        previous: Some(Arc::from([1])),
+        bytes: None,
+        deferred: Some(Arc::from(vec![9; LARGE_STATE_BYTES + 1])),
+    });
+    h.persist_sounds(
+        view.session.project.rev,
+        Some((ENGINE, 2)),
+        SoundUpdate::BeforeLoad(patch(1)),
+        None,
+    )
+    .recv_timeout(WAIT)
+    .unwrap()
+    .unwrap();
+    let boundary = h
+        .prepare_boundary(Some(view.epoch()))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(boundary.current_step, view.current_step);
+    assert_eq!(boundary.history_sounds.seeds(), patch(1));
+    p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
