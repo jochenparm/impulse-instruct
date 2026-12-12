@@ -973,7 +973,13 @@ pub fn apply(
             if owner.as_ref().is_some_and(String::is_empty) {
                 return invalid("an owner needs a name");
             }
-            project = edit_track(project, *track, |t| Ok(Track { owner, ..t }))?;
+            project = edit_track(project, *track, |mut t| {
+                if t.owner != owner {
+                    t.assignment = Arc::default();
+                    t.owner = owner;
+                }
+                Ok(t)
+            })?;
         }
         Command::SetStyle { player, style } => {
             let player = player.trim();

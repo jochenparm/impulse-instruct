@@ -46,7 +46,12 @@ pub(super) fn band(
             if !world.players.contains(&player) {
                 return Err(format!("there is no player {player}"));
             }
-            stage.effects.push(Effect::Dismiss { name: player });
+            stage
+                .effects
+                .push(Effect::Dismiss(crate::agent::jam::Dismissal::new(
+                    &stage.session.project,
+                    &player,
+                )));
             Ok(json!({ "ok": true }))
         }
         "plan_section" => {

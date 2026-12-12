@@ -693,6 +693,55 @@ fn a_sound_for_a_project_that_went_does_not_reach_the_one_opened() {
 }
 
 #[test]
+fn a_state_read_requires_the_original_project_and_instrument_allocation() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let before = rig.handle.view();
+    let instance = before.session.project.instrument(TRACK).unwrap().instance();
+    let capture = |epoch, instance| {
+        rig.supervisor
+            .instrument_state(TRACK, SINE, Some((epoch, instance)))
+    };
+    let loud = capture(before.epoch(), &instance).unwrap();
+    let quiet = sine_state(0.25, 0.0);
+    assert_ne!(loud, quiet);
+
+    let now = rig.open(
+        before.session.clone(),
+        vec![(
+            SlotKey::Instrument { track: TRACK },
+            SINE.into(),
+            quiet.clone(),
+        )],
+    );
+    assert!(capture(before.epoch(), &instance).is_err());
+    assert_eq!(capture(now, &instance).unwrap(), quiet);
+
+    rig.submit(vec![
+        Command::SetInstrument {
+            track: TRACK,
+            plugin: None,
+        },
+        Command::SetInstrument {
+            track: TRACK,
+            plugin: Some(SINE.into()),
+        },
+    ]);
+    let current = rig
+        .handle
+        .view()
+        .session
+        .project
+        .instrument(TRACK)
+        .unwrap()
+        .instance();
+    assert_ne!(current, instance);
+    assert!(capture(now, &instance).is_err());
+    assert_eq!(capture(now, &current).unwrap(), loud);
+}
+
+#[test]
 fn the_session_is_kept_before_a_plugin_starts() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

@@ -16,10 +16,11 @@ use super::listen;
 use super::outside::Outside;
 use super::tools::PluginInfo;
 use crate::command::NoteSpec;
+use crate::conductor;
 use crate::engine::bounce::{Patch, render_phrase};
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{ListenPoint, Listened, Preset};
-use crate::model::TrackId;
+use crate::model::{TrackId, mixer::InsertInstance};
 
 /// Length of the audition and of the live fallback, in seconds.
 pub(crate) const HEARD: f32 = 2.0;
@@ -380,9 +381,44 @@ pub fn keep(
     registry: &Registry,
     playing: bool,
     track: TrackId,
-    mut sound: Sound,
+    sound: Sound,
 ) -> Result<String, String> {
-    let state = (outside.state)(track, &sound.plugin)?;
+    keep_for(outside, registry, playing, track, sound, None)
+}
+
+pub(super) fn keep_for(
+    outside: &Outside,
+    registry: &Registry,
+    playing: bool,
+    track: TrackId,
+    mut sound: Sound,
+    owner: Option<(&conductor::Handle, u64, &InsertInstance)>,
+) -> Result<String, String> {
+    let check_source = || {
+        if let Some((conductor, epoch, instance)) = owner {
+            let view = conductor.view();
+            if view.epoch() != epoch {
+                return Err(conductor::REPLACED.to_string());
+            }
+            if view
+                .session
+                .project
+                .instrument(track)
+                .is_none_or(|i| i.instance() != *instance)
+            {
+                return Err(format!(
+                    "{track}'s instrument changed before the sound could be kept"
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_source()?;
+    let state = (outside.state)(
+        track,
+        &sound.plugin,
+        owner.map(|(_, epoch, instance)| (epoch, instance)),
+    )?;
     let heard = audition(registry, &sound.plugin, &state).or_else(|| {
         if playing {
             (outside.ears)(ListenPoint::Track(track), HEARD).ok()
@@ -397,6 +433,7 @@ pub fn keep(
             }
         }
     }
+    check_source()?;
     Sounds::at(&outside.home).save(&sound, &state)
 }
 
