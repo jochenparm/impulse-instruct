@@ -1,6 +1,5 @@
-//! Step 9: talking to the Producer in the new window. A clip spoken while F9
-//! is held is heard, carried out and answered aloud on the output; a silent
-//! one is refused.
+//! Step 9: hold F9 or the Talk button to speak to the Producer. A spoken
+//! request is carried out and answered aloud. A silent clip is refused.
 
 use serde_json::{Value, json};
 
@@ -72,7 +71,18 @@ fn ci_09_voice() {
 
     reset_meters(&app);
     let recording = app.start_recording();
-    say(&app, &sound::sine(330.0, 1.0));
+    app.resize(800, 500);
+    let talk = app.by_id("ask.talk");
+    app.drag_then(&talk, 0.0, 0.0, || {
+        app.until("the Talk button opens the microphone", 5.0, |a| {
+            (a.tree().by_id("ask.listening")?.name()? == "Listening").then_some(())
+        });
+        app.speak(&sound::sine(330.0, 1.0));
+        assert!(
+            app.tree().by_id("ask.listening").is_some(),
+            "recording ended while the Talk button was still down"
+        );
+    });
     app.until("the spoken tempo", 20.0, |a| {
         (tempo(a) == Some(97.0)).then_some(())
     });
