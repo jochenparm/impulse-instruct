@@ -70,6 +70,29 @@ fn press(ui: &mut Ui, id: &str, name: &str, button: Button<'_>, radius: u8) -> R
     })
 }
 
+/// Whether a click acts on `shown`, the target this control displays now. The
+/// target is captured when the pointer goes down; a press released after it
+/// changed is cancelled rather than applied to what replaced it.
+pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
+    response: &Response,
+    shown: T,
+) -> bool {
+    let id = response.id.with("pressed on");
+    let ctx = &response.ctx;
+    if response.is_pointer_button_down_on() {
+        if ctx.data(|d| d.get_temp::<T>(id)).is_none() {
+            ctx.data_mut(|d| d.insert_temp(id, shown));
+        }
+        return false;
+    }
+    let pressed = ctx.data_mut(|d| {
+        let pressed = d.get_temp::<T>(id);
+        d.remove::<T>(id);
+        pressed
+    });
+    response.clicked() && pressed.is_none_or(|pressed| pressed == shown)
+}
+
 pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {
     let button = Button::new(name).min_size(vec2(tokens::BUTTON_HEIGHT, tokens::BUTTON_HEIGHT));
     press(ui, id, name, button, tokens::RADIUS_PILL)
