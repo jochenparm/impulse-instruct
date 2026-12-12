@@ -321,8 +321,9 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     assert_eq!(landing, 3840);
     assert_eq!(view.session.project.tracks.len(), 2);
 
+    let mut detail = false;
     for (tick, landed) in [(3839.9, false), (3840.0, true)] {
-        let project = timeline.displayed_project(&view, tick, &mut selection);
+        let project = timeline.displayed_project(&view, tick, &mut selection, &mut detail);
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(Default::default(), |ui| {
