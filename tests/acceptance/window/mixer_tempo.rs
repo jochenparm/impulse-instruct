@@ -23,11 +23,14 @@ fn ci_11_tempo_change_and_drum_rows() {
     );
     let clip = created["created"][0]["clip"].as_u64().unwrap();
     let cell = assign_scene_cell(&app, track, clip);
-    // The timeline's draft starts at 120 BPM. Make the current song tempo different.
     command(&app, json!({"cmd":"set_tempo","bpm":100}));
     app.click(&app.by_id("view.timeline"));
     app.click(&app.by_id("timeline.arrange"));
     app.click(&app.by_id("timeline.tempo"));
+    app.click(&app.by_id("timeline.tempo.bpm"));
+    app.key("ctrl+a");
+    app.type_text("120");
+    app.key("Return");
     app.click(&app.by_id("timeline.tempo.set"));
     app.until("tempo changes at bar two", 5.0, |app| {
         let project = &get(app, "/api/project")["project"];
@@ -37,6 +40,7 @@ fn ci_11_tempo_change_and_drum_rows() {
     });
     let marker = app.by_id("timeline.tempo.marker.3840");
     assert_eq!(marker.name(), Some("120.0 BPM"));
+    app.shot("timeline-bar-two-tempo");
     app.click(&app.by_id("view.scenes"));
     app.click(&app.by_id(&cell));
     app.click(&app.by_id(&format!("clip.{clip}.steps")));

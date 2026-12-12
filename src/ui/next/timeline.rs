@@ -36,8 +36,7 @@ pub(super) struct Timeline {
     loop_anchor: Option<u32>,
     loop_region: LoopRegion,
     section_bars: u16,
-    tempo_bar: u32,
-    bpm: f64,
+    map: controls::MapEditor,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
 }
@@ -57,8 +56,7 @@ impl Default for Timeline {
                 end: crate::model::PPQ * 4,
             },
             section_bars: 1,
-            tempo_bar: 2,
-            bpm: 120.0,
+            map: controls::MapEditor::default(),
             message: String::new(),
             changes: Vec::new(),
         }
@@ -338,12 +336,6 @@ fn bar_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = (u64, f32)> {
     (first..=last).map(move |b| (b, axis.x(meter.tick_of_bar(b) as f64)))
 }
 
-fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
-    let first = (axis.first / f64::from(bar)).floor() as u32;
-    let last = ((axis.first + axis.span) / f64::from(bar)).ceil() as u32;
-    (first..=last).map(move |b| (b, axis.x(f64::from(b) * f64::from(bar))))
-}
-
 impl Timeline {
     fn overview(&mut self, ui: &mut Ui, axis: Axis, project: &Project, r: Rect) {
         let response = ui.interact(
@@ -362,6 +354,9 @@ impl Timeline {
                     .last()
                     .map_or(0.0, |c| f64::from(c.tick)),
             )
+            .max(project.meter_changes.last().map_or(0.0, |change| {
+                meter.tick_of_bar(u64::from(change.bar - 1)) as f64
+            }))
             .max(axis.first + axis.span)
             .max(meter.tick_of_bar(16) as f64);
         let all = Axis {
@@ -406,7 +401,6 @@ impl Timeline {
             Sense::click_and_drag(),
         );
         named(&response, "timeline.ruler", "Bars · drag to loop");
-        let bar = project.tempo.bar_ticks();
         let meter = project.meter();
         let grid = self.grid.snap(meter);
         let pointer = response.interact_pointer_pos().map(|pos| pos.x);
@@ -430,19 +424,20 @@ impl Timeline {
             let strip = Rect::from_min_max(rect.min, pos2(end, rect.top() + SPACE_XS));
             painter.rect_filled(strip, RADIUS_MARKER, TEXT_MUTED);
         }
-        let beat = bar / u32::from(project.tempo.num);
-        let beat_width = axis.x(f64::from(beat)) - axis.x(0.0);
-        if beat_width >= SPACE_SM {
-            for (_, x) in grid_lines(axis, beat) {
-                painter.vline(
-                    x,
-                    (r.bottom() - SPACE_XS)..=r.bottom(),
-                    Stroke::new(HAIRLINE, LINE_STRONG),
-                );
-            }
-        }
         let mut last_label = f32::NEG_INFINITY;
         for (b, x) in bar_lines(axis, meter) {
+            let at = meter.tick_of_bar(b);
+            let (num, den) = meter.signature_at(at);
+            let beat = u64::from(crate::model::PPQ * 4 / u32::from(den));
+            if axis.x((at + beat) as f64) - x >= SPACE_SM {
+                for n in 1..u64::from(num) {
+                    painter.vline(
+                        axis.x((at + n * beat) as f64),
+                        (r.bottom() - SPACE_XS)..=r.bottom(),
+                        Stroke::new(HAIRLINE, LINE_STRONG),
+                    );
+                }
+            }
             painter.vline(
                 x,
                 (r.bottom() - SPACE_SM)..=r.bottom(),
@@ -514,6 +509,21 @@ impl Timeline {
                 self.drag = None;
             }
         }
+    }
+
+    pub(super) fn selected_placement(
+        &self,
+        project: &Project,
+        track: TrackId,
+        clip: crate::model::ClipId,
+    ) -> Option<Placement> {
+        self.selected
+            .filter(|(id, p)| {
+                *id == track
+                    && p.clip == clip
+                    && project.track(track).is_some_and(|t| t.timeline.contains(p))
+            })
+            .map(|(_, p)| p)
     }
 
     fn select(&mut self, track: TrackId, p: Placement, selection: &mut Selection) {
