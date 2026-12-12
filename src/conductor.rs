@@ -448,6 +448,9 @@ pub struct View {
     pub(crate) restored_sounds: Option<Arc<Snapshot>>,
     /// Revision of the last successful history move. Ordinary edits leave it alone.
     pub(crate) cursor_revision: u64,
+    /// Monotonic handoff to this step, on the same clock as native editor gestures.
+    /// Zero until the first history move in this project.
+    pub(crate) cursor_started_ns: u64,
     pub log: Arc<Vec<LogEntry>>,
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
@@ -2667,7 +2670,8 @@ impl Conductor {
         self.last_tempo_landing = None;
         self.pending_bar = None;
         self.checkpoints = Arc::default();
-        self.history_notice = None;
+        self.history_notice = (self.cursor_status == CursorStatus::Restoring)
+            .then(|| "Project changed. Any pending plugin edits were discarded.".into());
         self.cursor_status = CursorStatus::Ready;
         self.restored_sounds = None;
         self.transport_source = None;
@@ -3569,7 +3573,7 @@ impl Conductor {
     }
 
     fn publish(&self) {
-        let view = View {
+        let mut view = View {
             effective_bpm: self.effective_bpm(),
             tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),
@@ -3602,9 +3606,20 @@ impl Conductor {
             checkpoints: Arc::clone(&self.checkpoints),
             restored_sounds: self.restored_sounds.clone(),
             cursor_revision: self.cursor_revision,
+            cursor_started_ns: 0,
             log: Arc::new(self.log.clone()),
             opened: self.opened.clone(),
         };
-        *self.shared.view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
+        let mut current = self.shared.view.write().unwrap_or_else(|e| e.into_inner());
+        // Timestamp the handoff under the publication lock. An ordinary edit or
+        // editor acknowledgement must not move the boundary past a new gesture.
+        if view.epoch() == current.epoch() {
+            view.cursor_started_ns = if view.cursor_revision == current.cursor_revision {
+                current.cursor_started_ns
+            } else {
+                km_ipc::handover::now_ns()
+            };
+        }
+        *current = Arc::new(view);
     }
 }
