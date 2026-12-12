@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct LaneFrame<'a> {
+    pub project: &'a Project,
     pub view: &'a View,
     pub upcoming: Option<&'a Upcoming>,
     pub handle: &'a Handle,
@@ -52,6 +53,19 @@ impl Timeline {
             &lane_response,
             &format!("timeline.track.{}.lane", track.id.0),
             &format!("{} placements", track.name),
+        );
+        use crate::ui::next::context::{self, Target};
+        context::show(
+            &lane_response,
+            frame.project,
+            |pos| {
+                Some(Target::Time(
+                    track.id,
+                    axis.at(pos.x) as u32,
+                    geometry::snap(axis.at(pos.x), grid),
+                ))
+            },
+            |_, _| {},
         );
         if let Some(band) = Band::start(&lane_response, frame.origin) {
             self.band = Some(band);
@@ -116,6 +130,12 @@ impl Timeline {
                 )
             });
             probe::identify(&body, &id);
+            context::show(
+                &body,
+                frame.project,
+                |pos| Some(Target::Placement(track.id, p, axis.at(pos.x) as u32)),
+                |ui, open| open.remove(ui, handle),
+            );
             let end = axis.x(f64::from(p.end()));
             let visible = rect.intersect(ui.clip_rect());
             let resize = resize_grip(visible, end).map(|grip| {

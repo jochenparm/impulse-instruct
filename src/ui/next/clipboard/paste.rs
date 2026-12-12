@@ -133,7 +133,7 @@ impl Payload {
                 let mut scenes: Vec<_> = p.scenes.iter().map(|s| s.id).collect();
                 let mut placed = BTreeMap::new();
                 let mut new_strips = BTreeMap::new();
-                for entry in entries {
+                for entry in entries.iter() {
                     let idx = base.checked_add(entry.track)?;
                     while tracks.len() <= idx {
                         let track = TrackId(allocate()?);

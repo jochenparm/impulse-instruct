@@ -575,18 +575,30 @@ pub(super) fn draw(
         && let DragPayload::Clip(c) = *payload
         && track.clips.iter().any(|v| v.id == c)
     {
-        assign(frame, scene, track, Some(c));
+        assign(frame, scene, track, Some(c), None);
     }
-    if current.is_some() {
-        r.context_menu(|ui| assign_menu(ui, frame, scene, track));
+    if let Some(cell) = cell {
+        crate::ui::next::context::show(
+            &r,
+            frame.project,
+            |_| Some(crate::ui::next::context::Target::Cell(cell)),
+            |ui, target| assign_menu(ui, frame, scene, track, Some(target)),
+        );
     } else {
-        egui::Popup::menu(&r).show(|ui| assign_menu(ui, frame, scene, track));
+        egui::Popup::menu(&r).show(|ui| assign_menu(ui, frame, scene, track, None));
     }
     Some((r, cell))
 }
 
-fn assign(frame: &Frame, scene: &Scene, track: &Track, clip: Option<ClipId>) {
-    frame.handle.user(
+fn assign(
+    frame: &Frame,
+    scene: &Scene,
+    track: &Track,
+    clip: Option<ClipId>,
+    open: Option<&crate::ui::next::context::Open>,
+) {
+    frame.menu_edit(
+        open,
         "Assign scene clip",
         Command::SetSceneClip {
             scene: scene.id,
@@ -595,11 +607,18 @@ fn assign(frame: &Frame, scene: &Scene, track: &Track, clip: Option<ClipId>) {
         },
     );
 }
-pub(super) fn lock(ui: &mut Ui, frame: &Frame, target: LockTarget, id: &str) {
+pub(super) fn lock(
+    ui: &mut Ui,
+    frame: &Frame,
+    target: LockTarget,
+    id: &str,
+    open: Option<&crate::ui::next::context::Open>,
+) {
     let locked = frame.project.is_locked(target);
     let label = if locked { "Unlock" } else { "Lock" };
     if named(ui.button(label), id).clicked() {
-        frame.handle.user(
+        frame.menu_edit(
+            open,
             label,
             if locked {
                 Command::Unlock { target }
@@ -611,14 +630,20 @@ pub(super) fn lock(ui: &mut Ui, frame: &Frame, target: LockTarget, id: &str) {
     }
 }
 
-fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
+fn assign_menu(
+    ui: &mut Ui,
+    frame: &Frame,
+    scene: &Scene,
+    track: &Track,
+    open: Option<&crate::ui::next::context::Open>,
+) {
     if named(
         ui.button("Add clip here"),
         &format!("scene.{}.track.{}.clip.add", scene.id.0, track.id.0),
     )
     .clicked()
     {
-        frame.create_clip(track, Some(scene));
+        frame.create_clip(track, Some(scene), open);
         ui.close();
     }
     if let Some(&clip) = scene.clips.get(&track.id) {
@@ -627,11 +652,10 @@ fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
             frame,
             LockTarget::Clip(clip),
             &format!("clip.{}.lock", clip.0),
+            open,
         );
         if named(ui.button("Remove clip"), &format!("clip.{}.remove", clip.0)).clicked() {
-            frame
-                .handle
-                .user("Remove clip", Command::RemoveClip { clip });
+            frame.menu_edit(open, "Remove clip", Command::RemoveClip { clip });
             ui.close();
         }
     }
@@ -646,7 +670,7 @@ fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
         )
         .clicked()
         {
-            assign(frame, scene, track, id);
+            assign(frame, scene, track, id, open);
             ui.close();
         }
     }
@@ -657,7 +681,7 @@ fn assign_menu(ui: &mut Ui, frame: &Frame, scene: &Scene, track: &Track) {
         )
         .clicked()
     {
-        frame.launch("Stop clip", Command::StopClip { track: track.id });
+        frame.launch_at("Stop clip", Command::StopClip { track: track.id }, open);
         ui.close();
     }
 }
