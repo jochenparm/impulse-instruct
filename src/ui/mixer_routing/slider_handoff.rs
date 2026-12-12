@@ -35,6 +35,25 @@ pub(super) fn painted(rail: &Response, handle: &Handle, epoch: u64) -> Rect {
     rect
 }
 
+/// egui clears its native drag on any button release. Only the original,
+/// still-displayed control may reclaim it while the initiating button stays down.
+pub(super) fn continue_drag(rail: &Response, owner: Option<PointerButton>) {
+    if let Some(owner) = owner
+        && rail.enabled()
+        && rail.ctx.drag_stopped_id() == Some(rail.id)
+        && rail.ctx.dragged_id().is_none()
+        && rail.ctx.input(|i| {
+            i.focused
+                && !i.key_pressed(egui::Key::Escape)
+                && i.pointer.button_down(owner)
+                && i.pointer.any_released()
+                && !i.pointer.button_released(owner)
+        })
+    {
+        rail.ctx.set_dragged_id(rail.id);
+    }
+}
+
 pub(super) fn watch(ui: &Ui, button: PointerButton, handle: &Handle, epoch: u64) {
     if ui.ctx().viewport_id() == ViewportId::ROOT {
         let plugin = ui.ctx().plugin_or_default::<Handoff>();
