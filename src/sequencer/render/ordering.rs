@@ -53,6 +53,7 @@ impl Queued {
         for group in list.chunk_by_mut(|a, b| target(a) == target(b)) {
             let mut keys = [false; 256];
             let mut pressed = false;
+            let mut after_pedal = false;
             let mut segment = 0;
             let mut floor = 0;
             for entry in group.iter_mut().filter(|e| e.order != 0) {
@@ -61,8 +62,11 @@ impl Queued {
                         keys[usize::from(pitch)] = true;
                         pressed = true;
                     }
-                    EventKind::NoteOff { pitch } if !keys[usize::from(pitch)] => {
-                        entry.order = 0;
+                    EventKind::Expression(e) if e.message.pedal().is_some() => after_pedal = true,
+                    EventKind::NoteOff { pitch } if !keys[usize::from(pitch)] && !after_pedal => {
+                        // The envelope pass sorts before all pedals have been admitted.
+                        entry.floor = 0;
+                        entry.segment = 0;
                         continue;
                     }
                     _ => {}
@@ -106,10 +110,9 @@ impl Queued {
         list.sort_unstable_by_key(|entry| {
             let e = entry.event;
             let (rank, order) = match e.kind {
-                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => {
-                    (LIVE_NOTE, 0)
-                }
-                EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
+                EventKind::NoteOn { .. } if entry.order != 0 => (LIVE_NOTE, 0),
+                // A pedal can precede a lift without moving it behind a retrigger.
+                EventKind::NoteOff { pitch } => (entry.floor, usize::from(pitch)),
                 EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
                     (4, 0)
                 }
