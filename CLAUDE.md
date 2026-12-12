@@ -180,7 +180,7 @@ POST /api/undo, /api/redo
 GET  /api/history               {"epoch", "current", "checkpoints": {name: step}, "steps": [{"id", "parent", "author", "label",
                                  "rev", "on_line", "branches", "last_child", "has_snapshot"}]}: every retained step, root first
 POST /api/history/goto           {"step": id} or {"checkpoint": "name"}, "epoch"?: {"step", "label"} of the step now current;
-                                 409 with the reason (unknown, current, no longer kept, another project open). Agents cannot move
+                                 409 with the conductor's reason (unknown or current step, state not in memory, another project open). Agents cannot move
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
 GET  /api/midi/studio            studio routes, clock ports and port profiles; PUT updates the supplied settings

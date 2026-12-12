@@ -150,7 +150,7 @@ async fn a_move_that_cannot_happen_is_refused_with_the_reason() {
         (
             json!({ "step": 999 }),
             409,
-            "there is no step 999 in this project's history".to_string(),
+            "step 999 is not in this project's history or is already current".to_string(),
         ),
         (
             json!({ "checkpoint": "Nope" }),
@@ -160,7 +160,7 @@ async fn a_move_that_cannot_happen_is_refused_with_the_reason() {
         (
             json!({ "step": current }),
             409,
-            format!("step {current} is the current one"),
+            format!("step {current} is not in this project's history or is already current"),
         ),
         (
             json!({ "step": other, "epoch": epoch + 1 }),
@@ -218,8 +218,8 @@ async fn a_step_whose_state_was_evicted_is_refused_with_the_reason() {
     assert_eq!(
         reply["error"],
         format!(
-            "step {} ({}) is no longer kept in memory",
-            evicted.id, evicted.label
+            "History step {} needs its saved snapshot from the project folder.",
+            evicted.id
         )
     );
 }
