@@ -40,7 +40,7 @@ impl Sounds {
             for (key, (_, plugin, _)) in owners {
                 let supplied = capture.states.remove(&key).filter(|(p, _)| p == plugin);
                 if unavailable.get(&key).is_some_and(|p| p == plugin) {
-                    if let Some(seed) = supplied {
+                    if let Some(seed) = supplied.filter(|(_, bytes)| !bytes.is_empty()) {
                         map.entry(key).or_insert(seed);
                     }
                 } else {

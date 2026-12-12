@@ -1574,6 +1574,63 @@ fn loading_another_plugin_applies_only_the_small_slot_updates() {
 }
 
 #[test]
+fn undo_uses_the_first_known_fallback_after_an_unavailable_empty_capture() {
+    use crate::engine::supervisor::CapturedStates;
+    let home = test_dir("folder-first-known-fallback");
+    let (conductor, projects) = start(&home);
+    let mut pad = full_content(1);
+    pad.states.clear();
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&pad, None, false).unwrap()).unwrap();
+    projects.import(&input).unwrap();
+    let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let helper = known.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            let mut states = patch(47);
+            if !helper.load(Ordering::Acquire) {
+                states[0].2.clear();
+            }
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                unavailable: vec![(states[0].0, states[0].1.clone())],
+                states,
+                _hold: None,
+            })
+        }),
+    );
+    projects
+        .checkpoint("Helper unavailable", Author::User)
+        .unwrap();
+    known.store(true, Ordering::Release);
+    projects
+        .checkpoint("Fallback available", Author::User)
+        .unwrap();
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    let view = conductor.view();
+    let restored = view
+        .restored_sounds
+        .as_ref()
+        .unwrap()
+        .seeds_for(&view.session.project);
+    let expected = patch(47).pop().unwrap();
+    assert_eq!(
+        restored.iter().find(|seed| seed.0 == expected.0),
+        Some(&expected)
+    );
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        std::fs::read(home.join("projects/Pad/states/instrument-0.state")).unwrap(),
+        [47]
+    );
+}
+
+#[test]
 fn a_confirmed_empty_checkpoint_stays_empty_when_the_helper_later_fails() {
     use crate::engine::supervisor::CapturedStates;
     let home = test_dir("folder-confirmed-empty");
