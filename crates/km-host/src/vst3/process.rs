@@ -742,12 +742,14 @@ fn note(event: &shm::Event, offset: i32) -> Event {
 }
 
 impl Processor for Vst3Processor {
-    fn process(&mut self, block: &mut Block<'_>) {
-        if !self.render(block) {
+    fn process(&mut self, block: &mut Block<'_>) -> bool {
+        let ok = self.render(block);
+        if !ok {
             for channel in &mut block.output {
                 channel.fill(0.0);
             }
         }
+        ok
     }
 }
 

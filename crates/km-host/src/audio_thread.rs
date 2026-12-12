@@ -6,8 +6,9 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use km_ipc::handover::{block, stage_done, wait_go};
-use km_ipc::shm::Chain;
+use km_ipc::handover::{Block, block, stage_done, wait_go};
+use km_ipc::shm::{Chain, EV_PARAM, Event, Transport};
+use rtrb::{Consumer, Producer, RingBuffer};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_setaffinity};
 
@@ -20,6 +21,9 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 pub struct AudioThread {
     quit: Arc<AtomicBool>,
     handle: JoinHandle<Box<dyn Processor>>,
+    controls: Producer<(Vec<Event>, Instant)>,
+    finished: Consumer<(Vec<Event>, bool)>,
+    awaiting_controls: bool,
     /// Whether the thread got real-time priority.
     pub realtime: bool,
 }
@@ -37,6 +41,9 @@ impl AudioThread {
         let quit = Arc::new(AtomicBool::new(false));
         let stop = quit.clone();
         let (promoted_tx, promoted_rx) = mpsc::channel();
+        let (controls, mut requests) = RingBuffer::<(Vec<Event>, Instant)>::new(1);
+        let (mut replies, finished) = RingBuffer::new(1);
+        let main = std::thread::current();
         // Taken here, before the app hears that activation succeeded: any
         // cycle it starts afterwards differs from this value.  (Read on the
         // audio thread instead, the first cycle could be mistaken for an
@@ -80,6 +87,25 @@ impl AudioThread {
                 let _ = promoted_tx.send(matches!(priority, Some(Ok(_))));
                 while !stop.load(Ordering::Relaxed) {
                     processor.service_control();
+                    if let Ok((events, deadline)) = requests.pop() {
+                        let transport = Transport {
+                            frames: 1,
+                            ..Transport::default()
+                        };
+                        let (mut left, mut right) = ([0.0], [0.0]);
+                        let mut private = Block {
+                            transport: &transport,
+                            events: &events,
+                            input: [&[0.0], &[0.0]],
+                            output: [&mut left, &mut right],
+                        };
+                        let ok = Instant::now() < deadline && processor.process(&mut private);
+                        // Only one request may be outstanding. Return its allocation to main.
+                        replies
+                            .push((events, ok))
+                            .expect("uncollected control block");
+                        main.unpark();
+                    }
                     let deadline = Instant::now() + QUIT_POLL;
                     let Some(cycle) = wait_go(&chain, stage, last, Duration::ZERO, Some(deadline))
                     else {
@@ -99,8 +125,46 @@ impl AudioThread {
         Ok(AudioThread {
             quit,
             handle,
+            controls,
+            finished,
+            awaiting_controls: false,
             realtime,
         })
+    }
+
+    /// Run controls on the processor's thread, even if its shared chain never wakes.
+    pub fn apply_parameters(&mut self, values: &[(u32, f64)]) -> Result<(), String> {
+        if self.awaiting_controls && self.finished.pop().is_err() {
+            return Err("the previous editor control block is still running".into());
+        }
+        let events = values
+            .iter()
+            .map(|&(id, value)| Event {
+                kind: EV_PARAM,
+                id,
+                value,
+                ..Event::default()
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        self.controls
+            .push((events, deadline))
+            .expect("no pending control block");
+        self.awaiting_controls = true;
+        loop {
+            if let Ok((_, ok)) = self.finished.pop() {
+                self.awaiting_controls = false;
+                return if ok {
+                    Ok(())
+                } else {
+                    Err("the plugin could not process its editor controls".into())
+                };
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out applying editor controls".into());
+            };
+            std::thread::park_timeout(left);
+        }
     }
 
     /// Stop the thread and get the processor back for deactivation on the

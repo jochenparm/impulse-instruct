@@ -107,7 +107,7 @@ impl SharedHandler<'_> for Shared {
 
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {
-        self.flush.store(true, Relaxed);
+        self.flush.store(true, Release);
     }
 }
 
@@ -833,9 +833,10 @@ impl Backend for ClapBackend {
         if self.instance.access_shared_handler(callback) {
             self.instance.call_on_main_thread_callback();
         }
+        let active = self.instance.is_active();
         let (flush, restart, closed, resize) = self.instance.access_shared_handler(|shared| {
             (
-                shared.flush.swap(false, Relaxed),
+                !active && shared.flush.swap(false, Acquire),
                 shared.restart.swap(false, Relaxed),
                 shared.editor_closed.swap(false, Relaxed),
                 shared.resize.swap(0, Relaxed),
@@ -844,7 +845,7 @@ impl Backend for ClapBackend {
         // Edits left in the ring at deactivation precede an inactive flush.
         self.edits.collect();
         host.notices.append(&mut self.edits.notices);
-        // An active plugin flushes on the audio thread, with its next block.
+        // An active plugin's audio worker also handles flushes between blocks.
         if flush
             && let (Some(params), Some(mut plugin)) =
                 (self.params, self.instance.inactive_plugin_handle())
@@ -1092,11 +1093,14 @@ impl ClapProcessor {
 
 impl Processor for ClapProcessor {
     fn service_control(&mut self) {
-        let pending = self.plugin.access_shared_handler(|h| {
+        let (pending, flush) = self.plugin.access_shared_handler(|h| {
             let requested = h.editor_flush.load(Acquire);
-            (requested != h.editor_flush_finished.load(Relaxed)).then_some(requested)
+            (
+                (requested != h.editor_flush_finished.load(Relaxed)).then_some(requested),
+                h.flush.load(Relaxed) && h.flush.swap(false, Acquire),
+            )
         });
-        if let Some(serial) = pending {
+        if flush || pending.is_some() {
             self.set_audio_thread(thread_token());
             if let Some(params) = self.params {
                 let mut edits = Edits::audio(&mut self.edits, &self.edit_stream);
@@ -1106,19 +1110,23 @@ impl Processor for ClapProcessor {
                     &mut OutputEvents::from_buffer(&mut edits),
                 );
             }
-            self.plugin.access_shared_handler(|h| {
-                h.editor_flush_finished.store(serial, Release);
-                h.main.unpark();
-            });
+            if let Some(serial) = pending {
+                self.plugin.access_shared_handler(|h| {
+                    h.editor_flush_finished.store(serial, Release);
+                    h.main.unpark();
+                });
+            }
         }
     }
 
-    fn process(&mut self, block: &mut Block<'_>) {
-        if self.render(block).is_none() {
+    fn process(&mut self, block: &mut Block<'_>) -> bool {
+        let ok = self.render(block).is_some();
+        if !ok {
             for out in &mut block.output {
                 out.fill(0.0);
             }
         }
+        ok
     }
 
     fn stop(&mut self) {

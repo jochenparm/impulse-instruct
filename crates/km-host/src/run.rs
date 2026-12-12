@@ -5,11 +5,12 @@
 //! connection, descriptors the plugin registered, and the next timer the
 //! plugin asked for.  Nothing here runs on the audio thread.
 
+use std::collections::BTreeMap;
 use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use km_ipc::shm::{Chain, LAYOUT};
+use km_ipc::shm::{Chain, LAYOUT, MAX_EVENTS};
 use km_ipc::wire::{Message, Notice, PROTOCOL, Reply, Request, read_frame, recv_fd, write_frame};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Signal, set_parent_process_death_signal};
@@ -339,6 +340,44 @@ impl Helper {
             Request::FlushEditorEdits => {
                 self.loaded()?.flush_editor_edits()?;
                 self.serve_plugin();
+                plain(Reply::Ok)
+            }
+            Request::ApplyEditorParameters { values } => {
+                if values.len() > MAX_EVENTS {
+                    return Err("too many parameters in one editor control block".into());
+                }
+                self.audio
+                    .as_mut()
+                    .ok_or("the plugin is inactive")?
+                    .apply_parameters(&values)?;
+                // This also updates separate VST3 controllers and pumps LV2 UI notifications.
+                let current: BTreeMap<_, _> = self
+                    .loaded()?
+                    .params()
+                    .into_iter()
+                    .map(|p| (p.id, p))
+                    .collect();
+                for (id, value) in values {
+                    let p = current
+                        .get(&id)
+                        .ok_or_else(|| format!("unknown editor parameter {id}"))?;
+                    // LV2 control ports use f32. VST3 may round on the trip through normalized units.
+                    // A stepped control can report the nearest legal position.
+                    let rounding = if p.steps == 0 {
+                        0.0
+                    } else {
+                        (p.max - p.min) / (2.0 * f64::from(p.steps))
+                    };
+                    let tolerance = rounding
+                        + value.abs() * f64::from(f32::EPSILON)
+                        + 4.0 * f64::EPSILON * p.min.abs().max(p.max.abs());
+                    if p.assumed || !p.value.is_finite() || (p.value - value).abs() > tolerance {
+                        return Err(format!(
+                            "editor parameter {id} reported {} after applying {value}",
+                            p.value
+                        ));
+                    }
+                }
                 plain(Reply::Ok)
             }
             Request::GetParams => {

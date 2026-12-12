@@ -152,6 +152,9 @@ pub struct MasterStrip {
 
 /// Everything the callback mixes; replaced whole by the supervisor.
 pub struct MixPlan {
+    /// Kept through the callback's last use of this plan. The supervisor can
+    /// take over an omitted insert's parameter delivery once its last plan retires.
+    pub(super) lifetime: Arc<()>,
     pub strips: Vec<Strip>,
     pub buses: Vec<BusStrip>,
     pub master: MasterStrip,
@@ -166,6 +169,7 @@ pub struct MixPlan {
 impl Default for MixPlan {
     fn default() -> Self {
         MixPlan {
+            lifetime: Arc::default(),
             strips: Vec::new(),
             buses: Vec::new(),
             master: MasterStrip {

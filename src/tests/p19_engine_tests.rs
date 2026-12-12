@@ -1942,3 +1942,178 @@ fn a_project_switch_keeps_the_last_sound_from_the_running_helper() {
     assert_eq!(rig.supervisor.project_states(rig.rev()).unwrap(), [second]);
     projects.close(Duration::from_secs(5)).unwrap();
 }
+
+fn cursor_insert() -> Option<(Rig, InsertId, String)> {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return None;
+    }
+    let mut rig = Rig::start(128, 50.0, a4_all_bar())?;
+    let name = format!("Insert cursor {}", rig.strip().pid.unwrap());
+    let title = format!("{name}: KM Test Sine");
+    rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
+    let insert = rig.insert_running(StripRef::Track { track: TRACK }, SINE);
+    Some((rig, insert, title))
+}
+
+fn helper_gain(supervisor: &Supervisor, slot: SlotKey) -> f64 {
+    supervisor
+        .slot_params(slot)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == 1)
+        .expect("sine gain")
+        .value
+}
+
+fn move_with_open_insert(rig: &mut Rig, slot: SlotKey, action: conductor::CursorAction) {
+    // Forward the conductor's actual completion to the supervisor. Wait until it
+    // publishes the destination mix plan before driving the first device block.
+    let (notify, published) = crossbeam_channel::bounded(1);
+    rig.handle
+        .after_cursor(Box::new(move |epoch, cursor, done| {
+            notify.send((epoch, cursor, done)).unwrap();
+        }));
+    let receipt = rig.handle.move_history(action);
+    let (epoch, cursor, done) = published.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.supervisor.after_cursor(epoch, cursor, done);
+    rig.supervisor.slot_params(slot).unwrap();
+    rig.wait_for("the open insert's history receipt", |_| !receipt.is_empty());
+    assert!(
+        receipt
+            .try_recv()
+            .unwrap()
+            .expect("the editor reached the selected step")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_cursor_receipt_restores_the_bypassed_insert_before_its_next_native_click() {
+    let Some((mut rig, insert, title)) = cursor_insert() else {
+        return;
+    };
+    let slot = SlotKey::Insert { insert };
+    let bypass = |bypass| Command::BypassInsert { insert, bypass };
+    let gain = |value| Command::SetInsertParam {
+        insert,
+        id: 1,
+        value,
+    };
+    // This step's saved override differs from both its opaque patch and the
+    // running source. The selected insert receives no audio while bypassed.
+    rig.submit(vec![bypass(true), gain(0.25)]);
+    let destination = rig.handle.view().current_step;
+    rig.sync();
+    rig.submit(vec![bypass(false), gain(0.5)]);
+    rig.sync();
+    rig.supervisor.slot_editor(slot, true).unwrap();
+    let window = sine_editor_id(&title);
+    assert_eq!(helper_gain(&rig.supervisor, slot), 0.5);
+
+    move_with_open_insert(&mut rig, slot, conductor::CursorAction::Undo);
+    let landed = rig.handle.view();
+    let restored = helper_gain(&rig.supervisor, slot);
+    // Click the old physical value. The sine only sends a Value when its
+    // knob moves, so an editor left at 0.5 would silently lose this edit.
+    sine_editor_button(&title, 128, true);
+    sine_editor_button(&title, 128, false);
+    assert_eq!(restored, 0.25, "helper gain when Undo reported success");
+    assert_eq!(landed.current_step, destination);
+    let effect = landed.session.project.insert(insert).unwrap().2;
+    assert!(effect.bypass);
+    assert_eq!(effect.params[&1], 0.25);
+    assert_eq!(sine_editor_id(&title), window);
+
+    let handle = rig.handle.clone();
+    rig.wait_for(
+        "the bypassed insert's native click to reach the project",
+        |_| {
+            handle
+                .view()
+                .session
+                .project
+                .insert(insert)
+                .unwrap()
+                .2
+                .params
+                .get(&1)
+                == Some(&0.5)
+        },
+    );
+    rig.submit(vec![bypass(false)]);
+    rig.sync();
+    assert_eq!(
+        rig.handle
+            .view()
+            .session
+            .project
+            .insert(insert)
+            .unwrap()
+            .2
+            .params[&1],
+        0.5
+    );
+    assert_eq!(helper_gain(&rig.supervisor, slot), 0.5);
+}
+
+#[test]
+fn a_cursor_receipt_restores_the_open_dormant_inserts_gain_on_redo() {
+    let Some((mut rig, insert, title)) = cursor_insert() else {
+        return;
+    };
+    let slot = SlotKey::Insert { insert };
+    // Undo will restore a running 0.5 helper. Redo must deliver 0.25 to
+    // that same editor after removing its only source of audio.
+    rig.submit(vec![
+        Command::SetInsertParam {
+            insert,
+            id: 1,
+            value: 0.25,
+        },
+        Command::SetInstrument {
+            track: TRACK,
+            plugin: None,
+        },
+    ]);
+    let destination = rig.handle.view().current_step;
+    rig.wait_for("the closed dormant insert to leave", |s| {
+        s.iter().all(|i| i.slot != slot)
+    });
+    assert!(
+        rig.handle
+            .undo()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_some()
+    );
+    rig.wait_for("Undo to restore the running insert", |s| {
+        s.iter()
+            .any(|i| i.slot == slot && i.state == SlotState::Running)
+    });
+    rig.supervisor.slot_editor(slot, true).unwrap();
+    let window = sine_editor_id(&title);
+    assert_eq!(helper_gain(&rig.supervisor, slot), 0.5);
+
+    move_with_open_insert(&mut rig, slot, conductor::CursorAction::Redo);
+    assert_eq!(
+        helper_gain(&rig.supervisor, slot),
+        0.25,
+        "helper gain when Redo reported success"
+    );
+    let landed = rig.handle.view();
+    assert_eq!(landed.current_step, destination);
+    assert!(
+        landed
+            .session
+            .project
+            .track(TRACK)
+            .unwrap()
+            .instrument
+            .is_none()
+    );
+    assert_eq!(
+        landed.session.project.insert(insert).unwrap().2.params[&1],
+        0.25
+    );
+    assert_eq!(sine_editor_id(&title), window);
+}

@@ -107,8 +107,9 @@ pub trait Backend {
 /// The audio-thread half of a hosted plugin.
 pub trait Processor: Send {
     /// Render one block: read `block.input` and `block.events`, write
-    /// `block.output`.  Must not block or allocate.
-    fn process(&mut self, block: &mut Block<'_>);
+    /// `block.output`. Return false if the block could not be processed.
+    /// Must not block or allocate.
+    fn process(&mut self, block: &mut Block<'_>) -> bool;
 
     /// Service out-of-band plugin work even when this stage receives no blocks.
     fn service_control(&mut self) {}

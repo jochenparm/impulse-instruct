@@ -18,13 +18,13 @@ use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use km_ipc::client::HelperClient;
-use km_ipc::handover::now_ns;
+use km_ipc::handover::{chain_idle, now_ns};
 use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
 pub use km_ipc::wire::Preset;
 use km_ipc::wire::{Edit, Notice, ParamInfo, Reply, Request};
@@ -391,6 +391,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         })
         .collect();
     MixPlan {
+        lifetime: Arc::default(),
         strips,
         buses,
         master: MasterStrip {
@@ -967,6 +968,7 @@ pub fn spawn_seeded(
     let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
         cursor_completions: Vec::new(),
+        failed_editor_controls: BTreeMap::new(),
         catalog: registry.list(),
         reconciled_revision: None,
         restored_cursor: None,
@@ -1054,6 +1056,11 @@ struct Slot {
     /// Earliest start (possibly unknown) and latest submitted value for each
     /// native edit this helper has yet to see applied on its cursor.
     submitted_edits: BTreeMap<u32, (Option<f64>, f64)>,
+    /// The latest queued mix plan which can send this insert an audio block.
+    audible_plan: Weak<()>,
+    /// The cycle observed after that plan retired. A late block may still be
+    /// running in the helper even after the callback returns the plan.
+    draining_cycle: Option<u32>,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
     latency: u32,
@@ -1093,6 +1100,8 @@ impl Slot {
             state: SlotState::Loading,
             message: None,
             helper: None,
+            audible_plan: Weak::new(),
+            draining_cycle: None,
             stage: None,
             latency: 0,
             editor: false,
@@ -1660,7 +1669,17 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
     wanted
 }
 
+/// Retain a negative receipt even when an I/O failure closes the editor
+/// before the conductor forwards its completion.
+struct EditorControlFailure {
+    destination: (u64, u64),
+    revision: u64,
+    helper_instance: u64,
+    why: String,
+}
+
 struct State {
+    failed_editor_controls: BTreeMap<SlotKey, EditorControlFailure>,
     cursor_completions: Vec<CursorCompletion>,
     /// The revision whose slot allocations have been reconciled with the running helpers.
     reconciled_revision: Option<u64>,
@@ -1713,14 +1732,13 @@ impl State {
                 }
             }
             let view = self.conductor.view();
-            let project = &view.session.project;
             self.sync(&view, &self.feeds());
             if !self.source_sealed(&view) {
                 self.discovered(&view);
                 self.watch(&view);
             }
             // Read again: an opening retires the feeds.
-            self.send_plan(project, &self.feeds());
+            self.send_plan(&view, &self.feeds());
             self.publish();
             self.finish_cursor_completions(&view);
             while self.plans.retired.pop().is_ok() {}
@@ -1734,25 +1752,28 @@ impl State {
         }
         let current = self.conductor.view();
         let destination = (current.epoch(), current.cursor_revision);
+        let failure = self
+            .failed_editor_controls
+            .values()
+            .find(|f| f.destination == destination);
         let ready = (view.epoch(), view.cursor_revision) == destination
-            && self.slots.iter().all(|(key, slot)| {
-                if !slot.editor || slot.state != SlotState::Running {
-                    return true;
-                }
-                // A bypassed insert takes its queued controls when it rejoins
-                // the chain. Its native gesture stream still crosses the cursor.
-                let bypassed = matches!(key, SlotKey::Insert { insert }
-                    if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass));
-                slot.cursor == view.cursor_revision
-                    && (bypassed || slot.parameters.project_applied())
+            && self.slots.values().all(|slot| {
+                !slot.editor
+                    || slot.state != SlotState::Running
+                    || (slot.cursor == view.cursor_revision && slot.parameters.project_applied())
             });
         for completion in self.cursor_completions.extract_if(.., |wait| {
-            (wait.epoch, wait.cursor) != destination || ready || Instant::now() >= wait.deadline
+            (wait.epoch, wait.cursor) != destination
+                || failure.is_some()
+                || ready
+                || Instant::now() >= wait.deadline
         }) {
             let result = if completion.epoch != destination.0 {
                 Err(conductor::REPLACED.into())
             } else if completion.cursor != destination.1 {
                 Err("another history step is now selected".into())
+            } else if let Some(failure) = failure {
+                Err(failure.why.clone())
             } else if ready {
                 Ok(())
             } else {
@@ -1810,6 +1831,8 @@ impl State {
             .iter()
             .any(|(key, spec)| self.slots.get(key).is_none_or(|slot| !slot.matches(spec)));
         let cursor = (view.epoch(), view.cursor_revision);
+        self.failed_editor_controls
+            .retain(|_, failure| failure.destination == cursor);
         let restore = view
             .restored_sounds
             .as_ref()
@@ -2404,8 +2427,65 @@ impl State {
             .collect()
     }
 
+    /// An editor can survive bypass or the loss of its track's source. Once
+    /// its last audible plan and block have retired, give its DSP worker the
+    /// same pending controls without sending audio through the insert.
+    fn service_inactive_editors(&mut self, view: &View) {
+        let project = &view.session.project;
+        let destination = (view.epoch(), view.cursor_revision);
+        for (key, slot) in &mut self.slots {
+            if !matches!(key, SlotKey::Insert { .. })
+                || !slot.editor
+                || slot.state != SlotState::Running
+                || slot.parameters.project_applied()
+                || slot.cursor != view.cursor_revision
+                || slot.audible_plan.strong_count() != 0
+                || self.failed_editor_controls.get(key).is_some_and(|failure| {
+                    failure.destination == destination
+                        && failure.revision == project.rev
+                        && failure.helper_instance == slot.helper_instance
+                })
+                || !slot.belongs_to(project, *key)
+            {
+                continue;
+            }
+            let chain = &self.chains[&slot.strip];
+            let started = chain.status.started.load(Ordering::Acquire);
+            let retiring = *slot.draining_cycle.get_or_insert(started);
+            if started == retiring && !chain_idle(&chain.chain, retiring) {
+                continue;
+            }
+            let bank = slot.parameters.clone();
+            let delivered = bank.deliver_inactive(|values| {
+                match slot.request(Request::ApplyEditorParameters { values }, &[])? {
+                    (Reply::Ok, _) => Ok(()),
+                    (reply, _) => Err(format!("unexpected editor parameter reply: {reply:?}")),
+                }
+            });
+            match delivered {
+                Ok(()) => {
+                    self.failed_editor_controls.remove(key);
+                }
+                Err(why) => {
+                    let why = format!("{} could not apply its editor controls: {why}", slot.name);
+                    log::warn!("engine: {why}");
+                    self.failed_editor_controls.insert(
+                        *key,
+                        EditorControlFailure {
+                            destination,
+                            revision: project.rev,
+                            helper_instance: slot.helper_instance,
+                            why,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Send the engine what it mixes, if that changed.
-    fn send_plan(&mut self, project: &Project, fed: &Feeds) {
+    fn send_plan(&mut self, view: &View, fed: &Feeds) {
+        let project = &view.session.project;
         for t in &project.tracks {
             if let Some(instrument) = &t.instrument
                 && let Some(slot) = self.slots.get_mut(&SlotKey::Instrument { track: t.id })
@@ -2470,7 +2550,11 @@ impl State {
         let epoch = self.opened.unwrap_or(0);
         let made_of = plan_inputs(epoch, project, &running, &taps, fed);
         // A full ring: the engine is not running; try again next time.
-        if self.sent == Some(made_of) || self.plans.plans.slots() == 0 {
+        if self.sent == Some(made_of) {
+            self.service_inactive_editors(view);
+            return;
+        }
+        if self.plans.plans.slots() == 0 {
             return;
         }
         let shared = self.conductor.shared();
@@ -2498,7 +2582,22 @@ impl State {
             .chain(plan.buses.iter().map(|b| ListenPoint::Bus(b.bus)))
             .chain([ListenPoint::Master])
             .collect();
+        let lifetime = Arc::downgrade(&plan.lifetime);
+        let audible_inserts: Vec<_> = plan
+            .strips
+            .iter()
+            .filter_map(|s| s.chain.as_ref())
+            .chain(plan.buses.iter().filter_map(|b| b.chain.as_ref()))
+            .chain(plan.master.chain.as_ref())
+            .flat_map(|chain| chain.stages.iter().filter_map(|stage| stage.insert))
+            .collect();
         if self.plans.plans.push(Box::new(plan)).is_ok() {
+            for insert in audible_inserts {
+                if let Some(slot) = self.slots.get_mut(&SlotKey::Insert { insert }) {
+                    slot.audible_plan = lifetime.clone();
+                    slot.draining_cycle = None;
+                }
+            }
             self.sent = Some(made_of);
             self.planned = planned;
         }
@@ -2571,7 +2670,7 @@ impl State {
             }
             // A full retired-plan ring can keep the callback from taking the current bank.
             while self.plans.retired.pop().is_ok() {}
-            self.send_plan(&view.session.project, &self.feeds());
+            self.send_plan(view, &self.feeds());
             let pending = self.slots.iter().find(|(key, slot)| {
                 target.is_none_or(|target| target == **key)
                     && slot.state == SlotState::Running
@@ -2826,7 +2925,7 @@ impl State {
             && self.reconciled_revision == Some(view.session.project.rev)
         {
             let fed = self.feeds();
-            self.send_plan(&view.session.project, &fed);
+            self.send_plan(&view, &fed);
         }
         self.publish();
         send();

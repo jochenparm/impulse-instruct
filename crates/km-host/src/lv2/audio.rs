@@ -305,13 +305,13 @@ impl Audio {
     /// out.  A control port holds one value per `run()`, so the block runs
     /// in pieces, split where a parameter on a control port changes.
     /// Allocates nothing and waits for nothing.
-    pub fn run(&mut self, s: &Shared, block: &mut Block<'_>) {
+    pub fn run(&mut self, s: &Shared, block: &mut Block<'_>) -> bool {
         let frames = block.output[0].len();
         if frames > self.max_frames {
             let [left, right] = &mut block.output;
             left.fill(0.0);
             right.fill(0.0);
-            return;
+            return false;
         }
         if s.main_in == 1 {
             let stereo = block.input[0].iter().zip(block.input[1]);
@@ -348,7 +348,7 @@ impl Audio {
                 let [left, right] = &mut block.output;
                 left.fill(0.0);
                 right.fill(0.0);
-                return;
+                return false;
             }
         }
 
@@ -382,6 +382,7 @@ impl Audio {
                 *seen = port.value;
             }
         }
+        true
     }
 
     /// Run frames `from..to` of the block; `false` if the plugin failed.
@@ -549,7 +550,7 @@ impl Audio {
 pub struct Lv2Processor(pub Arc<Shared>);
 
 impl Processor for Lv2Processor {
-    fn process(&mut self, block: &mut Block<'_>) {
+    fn process(&mut self, block: &mut Block<'_>) -> bool {
         // `try_lock` never waits.  The main thread holds the lock only where
         // LV2 forbids `run()` anyway: while it restores state.  Those blocks
         // are silent and their events are lost.
@@ -559,6 +560,7 @@ impl Processor for Lv2Processor {
                 for channel in &mut block.output {
                     channel.fill(0.0);
                 }
+                false
             }
         }
     }
