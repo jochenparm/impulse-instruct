@@ -198,11 +198,16 @@ class Replace(unittest.TestCase):
         ])
         words = "the input is in the Output, not Port_3"
         self.assertEqual(run(words, dict(ALICE, devices=["input", "in", "Output", "Port_3"])), words)
-        common = 'Client  40 : "Fixture synth" [Kernel]\n  Port   0 : "a" (RWe-)\n  Port   1 : "on" (RWe-)\n'
+        common = ('Client  40 : "Fixture synth" [Kernel]\n' + "".join(
+            f'  Port   {n} : "{label}" (RWe-)\n' for n, label in enumerate(["a", "on", "can", "my"])))
+        prose = ('A note is on a track. I can play my track now.\n'
+                 'Switch recording from "off" to "on". {"monitoring":"on"}\n')
         self.check([
-            ("A note is on a track.", "A note is on a track."),
-            ('Port   1 : "on" and   0 \'a               \', no port "on", Fixture synth:on',
-             'Port   1 : "<device>" and   0 \'<device>               \', no port "<device>", <device>:<device>'),
+            (prose, prose),
+            ('  Port   1 : "on" (RWe-)\n    1 \'on              \'\n 40:1    Fixture synth    on\n',
+             '  Port   1 : "<device>" (RWe-)\n    1 \'<device>              \'\n 40:1    <device>    <device>\n'),
+            ('output: on, no port "on", Fixture synth:on, the port on the left',
+             'output: <device>, no port "<device>", <device>:<device>, the port on the left'),
         ], dict(ALICE, devices=scrub["seq_clients"](common)))
 
     def test_network(self):
@@ -245,8 +250,11 @@ class Replace(unittest.TestCase):
         self.assertEqual(run(code), code)
         self.assertEqual(run(code + "-rw-r--r-- 1 u u 0 2026-12-11 11:58 a\n-rw-r--r-- 1 u u 0 2026-12-11 13:04 b\n"),
                          code + "-rw-r--r-- 1 u u 0 +0.000s a\n-rw-r--r-- 1 u u 0 +3960.000s b\n")
-        words = "Track 1 03:27, channel 1 20:10, v1.2.3 10:42\n"
+        words = "Track 1 03:27, Marker 1 03:27, channel 1 20:10, v1.2.3 10:42\n"
         self.assertEqual(run(words + "2026-12-11 11:58 a\nmei 12 12:03 b\n"), words + "+0.000s a\nmei 12 +300.000s b\n")
+        months = "12 maart 11:58 a\n12. Jän 12:03 b\nSept. 12 12:04 c\nMär 12 12:05 d\n"
+        self.assertEqual(run(months),
+                         "12 maart +0.000s a\n12. Jän +300.000s b\nSept. 12 +360.000s c\nMär 12 +420.000s d\n")
 
     def test_twelve_hour_clocks_follow_am_and_pm(self):
         listing = "12/12/2026  11:58 AM  one\n12/12/2026  12:02 PM  two\n12/12/2026   1:04 PM  three\n"
