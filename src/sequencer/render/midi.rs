@@ -175,10 +175,14 @@ impl State {
         let mut pending = [None; 2];
         for (&lane, points) in track.midi.iter() {
             let program = lane == MidiLane::Program;
-            let event = |tick, value| OutEvent {
-                frame: span.frame_of(origin + tick),
-                track: track.track,
-                kind: EventKind::from_midi(message(lane, value)).unwrap(),
+            let event = |tick: f64, value| {
+                let mut entry = Queued::from(OutEvent {
+                    frame: span.frame_of(origin + tick.max(window.start)),
+                    track: track.track,
+                    kind: EventKind::from_midi(message(lane, value)).unwrap(),
+                });
+                entry.restored = tick < window.start;
+                entry
             };
             if chase
                 && let MidiLane::Control {
@@ -193,22 +197,21 @@ impl State {
                     pass,
                 };
                 pending[usize::from(cc == 32)] = bank.chase(&window, |tick, value| {
-                    out.add(event(tick, value));
+                    out.admit(event(tick, value), false);
                 });
                 continue;
             }
             let mut emit = |tick, value| {
-                let event = event(tick, value);
-                if program && pending != [None; 2] {
-                    let mut entry = Queued::from(event);
+                let mut entry = event(tick, value);
+                if program {
                     entry.bank_after = std::mem::take(&mut pending);
-                    out.admit(entry, false);
-                } else if let EventKind::Expression(e) = event.kind
+                }
+                if let EventKind::Expression(e) = entry.event.kind
                     && let Some((_, cc, value)) = e.message.pedal()
                 {
-                    self.pedals.send(event, track.clip, launch, cc, value, out);
+                    self.pedals.send(entry, track.clip, launch, cc, value, out);
                 } else {
-                    out.add(event);
+                    out.admit(entry, false);
                 }
             };
             if chase
@@ -218,8 +221,8 @@ impl State {
                     .is_some_and(|p| f64::from(p.tick) > window.start)
             {
                 let end = f64::from(track.len);
-                sample(points, &(end - 1.0..end), true, program, |_, value| {
-                    emit(window.start, value);
+                sample(points, &(end - 1.0..end), true, program, |tick, value| {
+                    emit(tick - end, value);
                 });
             }
             sample(points, &window, chase, program, emit);
@@ -237,14 +240,20 @@ struct BankLane<'a> {
 }
 
 impl BankLane<'_> {
-    fn value(&self, mut tick: u32, pass: u64) -> Option<u8> {
+    fn value(&self, mut tick: u32, mut pass: u64) -> Option<(f64, u8)> {
         if pass > 0 && self.points.first()?.tick > tick {
             tick = self.len - 1;
+            pass -= 1;
         }
         let t = f64::from(tick);
         let mut held = None;
-        sample(self.points, &(t..t + 1.0), true, false, |_, value| {
-            held = Some(value as u8)
+        let offset = if pass < self.pass {
+            f64::from(self.len)
+        } else {
+            0.0
+        };
+        sample(self.points, &(t..t + 1.0), true, false, |tick, value| {
+            held = Some((tick - offset, value as u8))
         });
         held
     }
@@ -254,7 +263,11 @@ impl BankLane<'_> {
         let index = self.programs.partition_point(|p| f64::from(p.tick) < start);
         let at = self.value(window.start as u32, self.pass);
         let active = if index > 0 {
-            self.value(self.programs[index - 1].tick, self.pass)
+            // Both bank bytes belong to the same selection, even if only
+            // one was written on the program's tick.
+            let tick = self.programs[index - 1].tick;
+            self.value(tick, self.pass)
+                .map(|(_, value)| (f64::from(tick), value))
         } else if self.pass > 0
             && let Some(prev) =
                 self.programs[..self.programs.partition_point(|p| p.tick < self.len)].last()
@@ -263,11 +276,12 @@ impl BankLane<'_> {
         } else {
             at
         };
-        if let Some(value) = active {
-            emit(window.start, value.into());
+        if let Some((tick, value)) = active {
+            emit(tick, value.into());
         }
         sample(self.points, &(start..window.end), false, false, emit);
-        at.filter(|_| active != at)
+        let value = at?.1;
+        (active.map(|(_, v)| v) != Some(value)).then_some(value)
     }
 }
 
@@ -309,7 +323,7 @@ fn sample(
         while tick < limit {
             let value = line.map_or(point.value, |line| line.value(tick - point.tick));
             if (program || previous != Some(value)) && (tick >= begin || chase) {
-                send(f64::from(tick).max(window.start), value);
+                send(f64::from(tick), value);
             }
             previous = Some(value);
             if next.is_none() {
