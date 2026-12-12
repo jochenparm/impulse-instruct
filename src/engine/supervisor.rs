@@ -27,7 +27,7 @@ use km_ipc::client::HelperClient;
 use km_ipc::handover::now_ns;
 use km_ipc::shm::{Chain, MAX_FRAMES, MAX_STAGES};
 pub use km_ipc::wire::Preset;
-use km_ipc::wire::{Notice, ParamInfo, Reply, Request};
+use km_ipc::wire::{Edit, Notice, ParamInfo, Reply, Request};
 use serde::{Deserialize, Serialize};
 
 use super::listen::ListenRing;
@@ -71,6 +71,15 @@ const SETTLE: Duration = Duration::from_millis(100);
 pub enum SlotKey {
     Instrument { track: TrackId },
     Insert { insert: InsertId },
+}
+
+impl SlotKey {
+    fn overrides(self, project: &Project) -> Option<&BTreeMap<u32, f64>> {
+        match self {
+            Self::Instrument { track } => Some(&project.track(track)?.instrument.as_ref()?.params),
+            Self::Insert { insert } => project.insert(insert).map(|(_, _, i)| &i.params),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -987,7 +996,12 @@ struct Slot {
     cursor: u64,
     /// On a cursor change reapply destination overrides and restore known
     /// values for discarded editor gestures, even if they had no override.
-    cursor_edits: Option<BTreeSet<u32>>,
+    cursor_edits: Option<BTreeMap<u32, f64>>,
+    /// The start of an unfinished gesture survives a replacement parameter scan.
+    gesture_starts: BTreeMap<u32, Option<f64>>,
+    /// First trusted value and latest submitted value for each native edit
+    /// that this helper has yet to see applied on its cursor.
+    submitted_edits: BTreeMap<u32, (f64, f64)>,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
     latency: u32,
@@ -1016,6 +1030,8 @@ impl Slot {
             helper_instance: 0,
             cursor: 0,
             cursor_edits: None,
+            gesture_starts: BTreeMap::new(),
+            submitted_edits: BTreeMap::new(),
             strip,
             instance,
             plugin: plugin.into(),
@@ -1045,6 +1061,9 @@ impl Slot {
         self.state = state;
         self.message = Some(why.into());
         self.helper = None;
+        self.cursor_edits = None;
+        self.gesture_starts.clear();
+        self.submitted_edits.clear();
         self.notices_at_scan = 0;
         self.stage = None;
         self.editor = false;
@@ -1128,6 +1147,13 @@ impl Slot {
     }
 
     fn apply_notices(&mut self, key: SlotKey, conductor: &Handle, view: &View, now: Instant) {
+        if !self.submitted_edits.is_empty()
+            && let Some(desired) = key.overrides(&view.session.project)
+        {
+            self.submitted_edits.retain(|id, (_, sent)| {
+                desired.get(id) != Some(sent) || self.applied.get(id) != Some(sent)
+            });
+        }
         let notices = std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
         let mut closed = false;
         let mut refresh = false;
@@ -1146,7 +1172,8 @@ impl Slot {
                     self.dirty_since = Some(now);
                 }
                 Notice::ParamEdit { id, edit } => {
-                    if self.gestures.continues_source(id, edit) {
+                    let retired = self.gestures.continues_source(id, edit);
+                    if retired {
                         restore.insert(id);
                     } else {
                         restore.remove(&id);
@@ -1155,6 +1182,19 @@ impl Slot {
                     if let Some(before) = self.parameters.current(id) {
                         let before =
                             (index >= sampled && !self.parameters.assumed(id)).then_some(before);
+                        if !retired {
+                            match edit {
+                                Edit::Begin => {
+                                    self.gesture_starts.insert(id, before);
+                                }
+                                Edit::Value(_) => {
+                                    self.gesture_starts.entry(id).or_insert(before);
+                                }
+                                Edit::End => {
+                                    self.gesture_starts.remove(&id);
+                                }
+                            }
+                        }
                         if let Some(done) = self.gestures.edit(id, edit, before, now) {
                             completed.push(done);
                         }
@@ -1169,9 +1209,8 @@ impl Slot {
         for id in restore {
             let known = self.applied.get(&id).copied().or_else(|| {
                 self.parameters
-                    .get(id)
-                    .filter(|p| !p.assumed)
-                    .map(|p| p.value)
+                    .current(id)
+                    .filter(|_| !self.parameters.assumed(id))
             });
             if let Some(value) = known
                 && self.parameters.preview(id, value)
@@ -1179,7 +1218,15 @@ impl Slot {
                 self.parameters.project_changed();
             }
         }
+        let ended = completed.len();
         self.gestures.finish(now, closed, &mut completed);
+        if closed {
+            self.gesture_starts.clear();
+        } else {
+            for (id, _, _) in &completed[ended..] {
+                self.gesture_starts.remove(id);
+            }
+        }
         for (id, before, value) in completed {
             let Some(p) = self.parameters.get(id) else {
                 continue;
@@ -1197,6 +1244,13 @@ impl Slot {
                 SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
             };
             let label = format!("Set {}", p.name);
+            // Undo can win after watch sampled this view. The gesture is
+            // complete here even if the conductor subsequently refuses it.
+            if let Some((_, sent)) = self.submitted_edits.get_mut(&id) {
+                *sent = value;
+            } else if let Some(before) = before {
+                self.submitted_edits.insert(id, (before, value));
+            }
             conductor.native_edit(view, label, cmd, before);
         }
         self.rescan_parameters(refresh);
@@ -1214,9 +1268,21 @@ impl Slot {
                     Notice::ParamEdit { id, edit } => Some((*id, *edit)),
                     _ => None,
                 }));
-            self.cursor_edits
-                .get_or_insert_with(BTreeSet::new)
-                .extend(moved);
+            let restore = self.cursor_edits.get_or_insert_with(BTreeMap::new);
+            for (id, (before, _)) in std::mem::take(&mut self.submitted_edits) {
+                restore.entry(id).or_insert(before);
+            }
+            let starts = std::mem::take(&mut self.gesture_starts);
+            for id in moved {
+                let before = starts.get(&id).copied().unwrap_or_else(|| {
+                    self.parameters
+                        .current(id)
+                        .filter(|_| !self.parameters.assumed(id))
+                });
+                if let Some(before) = before {
+                    restore.entry(id).or_insert(before);
+                }
+            }
             discard_source_notices(notices, notices.len());
             self.notices_at_scan = 0;
             self.dirty_since = None;
@@ -1243,14 +1309,10 @@ impl Slot {
                 queued |= self.parameters.preview(*id, p.value);
             }
         }
-        for id in cursor_edits.into_iter().flatten() {
+        for (id, before) in cursor_edits.into_iter().flatten() {
             // With no project override on either cursor, an uncommitted editor
             // gesture restores the last known live value, including a MIDI ride.
-            if !desired.contains_key(&id)
-                && !self.applied.contains_key(&id)
-                && !self.parameters.assumed(id)
-                && let Some(before) = self.parameters.current(id)
-            {
+            if !desired.contains_key(&id) && !self.applied.contains_key(&id) {
                 queued |= self.parameters.preview(id, before);
             }
         }
@@ -1327,6 +1389,11 @@ impl Slot {
     }
 
     fn discard_native_edits(&mut self, received: usize) {
+        self.gesture_starts.clear();
+        self.submitted_edits.clear();
+        if let Some(edits) = &mut self.cursor_edits {
+            edits.clear();
+        }
         if let Some(helper) = &mut self.helper {
             let len = helper.notices.len();
             discard_source_notices(&mut helper.notices, received);
@@ -1602,16 +1669,7 @@ impl State {
             let Some(slot) = self.slots.get_mut(&key) else {
                 continue;
             };
-            let desired = match key {
-                SlotKey::Instrument { track } => session
-                    .project
-                    .track(track)
-                    .and_then(|track| track.instrument.as_ref())
-                    .map(|instrument| &instrument.params),
-                SlotKey::Insert { insert } => {
-                    session.project.insert(insert).map(|(_, _, i)| &i.params)
-                }
-            };
+            let desired = key.overrides(&session.project);
             // Reconcile calls this hook before the new revision's mix plan is published.
             if slot.state != SlotState::Running
                 || !slot.matches(&spec)
@@ -2903,6 +2961,182 @@ mod settled_tests {
         slot.helper = Some(helper);
         slot.state = SlotState::Running;
         Some(slot)
+    }
+
+    #[test]
+    fn a_gesture_drained_with_an_old_view_restores_the_live_knob_after_undo() {
+        check_drained_gesture(true);
+    }
+
+    #[test]
+    fn a_held_gesture_drained_before_undo_preserves_the_live_knob_on_release() {
+        check_drained_gesture(false);
+    }
+
+    fn check_drained_gesture(release_before_undo: bool) {
+        use crate::tests::engine_tests::p19::{sine_editor_button, sine_editor_id};
+        use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
+        use km_ipc::shm::Transport;
+
+        if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+            return;
+        }
+        let Some(mut slot) = sine_slot() else {
+            return;
+        };
+        let (chain, fd) = Chain::create().unwrap();
+        slot.helper()
+            .unwrap()
+            .activate(48_000, 128, 0, None, fd.as_fd())
+            .unwrap();
+        slot.refresh_parameters();
+        let live_gain = |slot: &mut Slot| {
+            let (Reply::Params { params }, _) = slot.request(Request::GetParams, &[]).unwrap()
+            else {
+                panic!("expected live plugin parameters")
+            };
+            params.into_iter().find(|p| p.id == 1).unwrap().value
+        };
+        assert_eq!(live_gain(&mut slot), 0.5);
+
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = TrackId(0);
+        handle.user(
+            "Track",
+            Command::AddTrack {
+                name: "Test".into(),
+                role: None,
+            },
+        );
+        handle.user(
+            "Instrument",
+            Command::SetInstrument {
+                track,
+                plugin: Some(slot.plugin.clone()),
+            },
+        );
+        handle
+            .shared()
+            .publish_controls(std::iter::once((track, slot.parameters.clone())));
+        handle.user("Tempo", Command::SetTempo { bpm: 149.0 });
+        let wait = Duration::from_secs(5);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        let source = handle.view();
+        slot.start_cursor(source.cursor_revision).unwrap();
+        slot.apply_parameters(&BTreeMap::new());
+        let title = format!("Old-view gain {}", slot.helper().unwrap().pid());
+        slot.open_editor(title.clone(), false).unwrap();
+        let xid = sine_editor_id(&title);
+        sine_editor_button(&title, 64, true);
+        let wait_edit = |slot: &mut Slot, edit| {
+            let deadline = Instant::now() + wait;
+            let notice = Notice::ParamEdit { id: 1, edit };
+            while !slot.helper().unwrap().notices.contains(&notice) {
+                slot.request(Request::FlushEditorEdits, &[]).unwrap();
+                assert!(
+                    Instant::now() < deadline,
+                    "plugin did not report {notice:?}"
+                );
+            }
+        };
+        let undo_tempo = || {
+            assert_eq!(
+                handle.undo().recv_timeout(wait).unwrap().as_deref(),
+                Some("Tempo")
+            )
+        };
+        if release_before_undo {
+            sine_editor_button(&title, 64, false);
+            wait_edit(&mut slot, Edit::End);
+            // Undo lands after the supervisor sampled the source but before it drains End.
+            undo_tempo();
+        } else {
+            wait_edit(&mut slot, Edit::Value(0.25));
+        }
+        assert_eq!(live_gain(&mut slot), 0.25);
+        slot.apply_notices(
+            SlotKey::Instrument { track },
+            &handle,
+            &source,
+            Instant::now(),
+        );
+        // The rescan reports the temporary knob position; only the original
+        // source bank knew the live value before the pointer went down.
+        slot.refresh_parameters();
+        assert_eq!(slot.parameters.current(1), Some(0.25));
+        if !release_before_undo {
+            undo_tempo();
+        }
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        let destination = handle.view();
+        let desired = &destination
+            .session
+            .project
+            .track(track)
+            .unwrap()
+            .instrument
+            .as_ref()
+            .unwrap()
+            .params;
+        assert!(desired.is_empty());
+        assert!(destination.redo.is_some());
+        slot.start_cursor(destination.cursor_revision).unwrap();
+        slot.apply_parameters(desired);
+
+        let run_block = |slot: &mut Slot, cycle| {
+            let mut events = Vec::with_capacity(2);
+            slot.parameters.drain(&mut events);
+            // SAFETY: this test is the only sender and waits for each block to finish.
+            unsafe {
+                write_transport(
+                    &chain,
+                    Transport {
+                        frames: 128,
+                        ..Default::default()
+                    },
+                );
+                write_events(&chain, 0, &events);
+            }
+            start_cycle(&chain, cycle, 0);
+            assert!(finish_cycle(
+                &chain,
+                cycle,
+                Duration::ZERO,
+                Some(Instant::now() + wait)
+            ));
+        };
+        run_block(&mut slot, 1);
+        assert_eq!(
+            live_gain(&mut slot),
+            0.5,
+            "Undo did not restore the live knob"
+        );
+        if !release_before_undo {
+            assert_eq!(sine_editor_id(&title), xid, "Undo replaced the held editor");
+            sine_editor_button(&title, 64, false);
+            wait_edit(&mut slot, Edit::End);
+            assert_eq!(
+                live_gain(&mut slot),
+                0.25,
+                "release did not write the source gain"
+            );
+            slot.apply_notices(
+                SlotKey::Instrument { track },
+                &handle,
+                &destination,
+                Instant::now(),
+            );
+            run_block(&mut slot, 2);
+            assert_eq!(
+                live_gain(&mut slot),
+                0.5,
+                "retired release changed the destination"
+            );
+        }
+        assert_eq!(
+            handle.redo().recv_timeout(wait).unwrap().as_deref(),
+            Some("Tempo")
+        );
     }
 
     #[test]
