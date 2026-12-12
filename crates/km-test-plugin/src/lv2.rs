@@ -119,16 +119,14 @@ unsafe extern "C" fn run(handle: LV2_Handle, frames: u32) {
                 instance.synth.render(&instance.params, &mut out[at..frame]);
                 at = frame;
             }
-            if e.body.type_ == instance.midi_event && e.body.size >= 3 {
-                let midi =
-                    unsafe { slice::from_raw_parts(event.add(size_of::<LV2_Atom_Event>()), 3) };
-                match (midi[0] & 0xF0, midi[2]) {
-                    (0x90, velocity) if velocity > 0 => {
-                        instance.synth.note_on(midi[1], f64::from(velocity) / 127.0);
-                    }
-                    (0x80 | 0x90, _) => instance.synth.note_off(midi[1]),
-                    _ => {}
-                }
+            if e.body.type_ == instance.midi_event && matches!(e.body.size, 2 | 3) {
+                let midi = unsafe {
+                    slice::from_raw_parts(
+                        event.add(size_of::<LV2_Atom_Event>()),
+                        e.body.size as usize,
+                    )
+                };
+                instance.synth.midi(&instance.params, midi);
             }
             let size = size_of::<LV2_Atom_Event>() + e.body.size as usize;
             event = unsafe { event.add(size.next_multiple_of(8)) };
