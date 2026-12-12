@@ -12,6 +12,8 @@
 //! only thing that carries over is the revision count.
 
 pub(crate) mod history;
+
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -38,7 +40,7 @@ use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
 use crate::model::routing::{Endpoint, Match};
 use crate::model::{
-    Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId,
+    Bus, BusId, Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId,
 };
 use crate::projects::journal::JournalEvent;
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
@@ -185,6 +187,43 @@ pub enum CursorAction {
     GoTo(u64),
 }
 
+/// A mixer control changes one field of the bus the user saw.
+#[derive(Clone, Copy)]
+pub enum BusMixEdit {
+    Gain(f32),
+    Pan(f32),
+    Mute(bool),
+}
+
+impl BusMixEdit {
+    fn resolve(self, target: &Bus, project: &Project) -> Option<Transaction> {
+        project
+            .buses
+            .iter()
+            .find(|live| Arc::ptr_eq(&live.allocation, &target.allocation))
+            .map(|live| self.transaction(live.id))
+    }
+
+    fn transaction(self, bus: BusId) -> Transaction {
+        let (label, gain, pan, mute) = match self {
+            Self::Gain(value) => ("Set bus gain", Some(value), None, None),
+            Self::Pan(value) => ("Set bus pan", None, Some(value), None),
+            Self::Mute(value) => ("Mute bus", None, None, Some(value)),
+        };
+        Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: label.into(),
+            cmds: vec![Command::SetBusMix {
+                bus,
+                gain,
+                pan,
+                mute,
+            }],
+        }
+    }
+}
+
 pub enum Request {
     SetClosing(bool, Sender<()>),
     PrepareBoundary(Option<u64>, Sender<Result<Arc<View>, &'static str>>),
@@ -228,6 +267,12 @@ pub enum Request {
         epoch: u64,
         matches: Box<dyn Fn(&Project) -> bool + Send>,
         changed: &'static str,
+        reply: Reply,
+    },
+    BusMix {
+        epoch: u64,
+        target: Arc<Bus>,
+        edit: BusMixEdit,
         reply: Reply,
     },
     /// Commit a mixer gesture only while the project still owns its original running insert.
@@ -859,6 +904,23 @@ impl Handle {
         outcome
     }
 
+    /// Edit the observed bus even if the sounding and prepared projects number it differently.
+    pub(crate) fn submit_bus_mix(
+        &self,
+        epoch: u64,
+        target: Arc<Bus>,
+        edit: BusMixEdit,
+    ) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::BusMix {
+            epoch,
+            target,
+            edit,
+            reply,
+        });
+        outcome
+    }
+
     /// Send a transaction that was prepared on a copy of the project, with
     /// what it created there (`expect`, in order).
     ///
@@ -1155,6 +1217,8 @@ struct CommitOptions<'a> {
     expect: Option<&'a [Created]>,
     from_tick: Option<u64>,
     matches: Option<&'a dyn Fn(&Project) -> bool>,
+    /// Rebuild this control's command using the sounding snapshot's bus id.
+    bus_mix: Option<(&'a Bus, BusMixEdit)>,
     stopped: Option<&'a AtomicBool>,
     /// What the tracks the transaction adds are given, as for [`Queued::tracks`].
     tracks: Option<&'a mut Vec<Arc<()>>>,
@@ -1589,6 +1653,29 @@ impl Conductor {
                             None,
                             Some(TargetGuard { changed, matches }),
                         );
+                    }
+                }
+            }
+            Request::BusMix {
+                epoch,
+                target,
+                edit,
+                reply,
+            } => {
+                if self.still_open(Some(epoch), &edit.transaction(target.id), Some(&reply)) {
+                    if let Some(tx) = edit.resolve(&target, &self.session.project) {
+                        self.commit(
+                            tx,
+                            Some(reply),
+                            CommitOptions {
+                                bus_mix: Some((&target, edit)),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        let _ = reply.send(Err(Refusal::Invalid(
+                            "The bus owning this control changed".into(),
+                        )));
                     }
                 }
             }
@@ -2382,6 +2469,7 @@ impl Conductor {
             expect,
             from_tick,
             matches,
+            bus_mix,
             stopped,
             tracks,
         } = options;
@@ -2474,13 +2562,17 @@ impl Conductor {
                 self.before_bar = None;
             } else if let Some(switch) = &mut self.before_bar
                 && matches.is_none_or(|accepts| accepts(&switch.before.project))
+                && let Some(replay_tx) = bus_mix
+                    .map_or(Some(Cow::Borrowed(&tx)), |(target, edit)| {
+                        edit.resolve(target, &switch.before.project).map(Cow::Owned)
+                    })
             {
                 let prepared = [&before.project, &self.session.project];
                 match replay_onto(
                     &switch.before,
                     prepared,
                     &applied.created,
-                    &tx,
+                    &replay_tx,
                     at_tick,
                     tracks,
                 ) {
