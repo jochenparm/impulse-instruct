@@ -2011,6 +2011,30 @@ impl Conductor {
                 && let Ok(mut replay) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
                 // An edit to an object first created on the bar affects only the later snapshot.
+                // One immediate connection belongs to both snapshots only if both created it.
+                for cmd in &tx.cmds {
+                    if let Command::SetSend {
+                        track,
+                        bus,
+                        level: Some(_),
+                    } = cmd
+                        && let Some(source) = self.session.project.send(*track, *bus)
+                        && source.is_new_since(&before.project, *track)
+                        && let Some(track_before) = replay
+                            .session
+                            .project
+                            .tracks
+                            .iter_mut()
+                            .find(|t| t.id == *track)
+                        && let Some(target) = Arc::make_mut(track_before)
+                            .sends
+                            .iter_mut()
+                            .find(|s| s.bus == *bus)
+                        && target.is_new_since(&switch.before.project, *track)
+                    {
+                        target.allocation.clone_from(&source.allocation);
+                    }
+                }
                 // An insert or bus created in both snapshots has one runtime identity.
                 for (actual, earlier) in applied.created.iter().zip(&replay.created) {
                     if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)

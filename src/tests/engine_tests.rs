@@ -564,10 +564,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     let dry = track(0, "Dry");
     let mut wet = track(1, "Wet");
     wet.inserts = vec![insert(10, false), insert(11, true)];
-    wet.sends = vec![Send {
-        bus: BusId(20),
-        level: 0.5,
-    }];
+    wet.sends = vec![Send::new(BusId(20), 0.5)];
     project.tracks = vec![std::sync::Arc::new(dry), std::sync::Arc::new(wet)];
     project.buses = vec![std::sync::Arc::new(Bus {
         id: BusId(20),

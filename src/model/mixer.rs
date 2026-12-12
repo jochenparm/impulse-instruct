@@ -73,11 +73,30 @@ impl Insert {
 }
 
 /// Part of a track's signal, after its fader and pan, to a bus.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Send {
     pub bus: BusId,
     /// Linear, 0..=2.
     pub level: f32,
+    /// Connections in Undo snapshots keep their owner. Reconnecting creates a fresh one.
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
+}
+
+impl Send {
+    pub fn new(bus: BusId, level: f32) -> Self {
+        Self {
+            bus,
+            level,
+            allocation: Arc::default(),
+        }
+    }
+
+    pub(crate) fn is_new_since(&self, project: &super::Project, track: TrackId) -> bool {
+        project
+            .send(track, self.bus)
+            .is_none_or(|previous| !Arc::ptr_eq(&previous.allocation, &self.allocation))
+    }
 }
 
 /// A group strip: what tracks send to it, through its inserts and fader,
