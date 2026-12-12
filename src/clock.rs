@@ -97,11 +97,20 @@ pub(crate) fn send_midi(
     epoch: u64,
     change: Option<(u32, u64)>,
 ) {
+    // A same-block tap must not spend the last slot on its press.
+    let mut releases = events.midi_release_reserve(ring.slots());
     for (owner, e) in events.midi_events(epoch, change) {
         if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. })
             || !has_midi_room(ring, e.kind)
         {
             continue;
+        }
+        if releases != 0 {
+            if e.kind.releases_notes() {
+                releases -= 1;
+            } else if ring.slots() <= releases {
+                continue;
+            }
         }
         let _ = ring.push(Timed {
             epoch: owner,

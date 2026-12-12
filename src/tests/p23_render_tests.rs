@@ -312,6 +312,66 @@ fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
 }
 
 #[test]
+fn a_tap_cannot_consume_the_wire_slot_needed_to_release_it_or_a_held_key() {
+    use crate::{clock::send_midi, midi::io::route, midi::seq::Addr};
+    use std::{collections::HashMap, time::Instant};
+
+    let snapshot = snap(120., 0., 128, vec![]);
+    let track = TrackId(0);
+    let dest = Some((Addr { client: 2, port: 0 }, 1));
+    let press = |pitch| EventKind::NoteOn { pitch, vel: 80 };
+    let up = |pitch| EventKind::NoteOff { pitch };
+    for held in [false, true] {
+        let mut out = Events::with_capacity(8);
+        let input = [press(63), up(63)]
+            .into_iter()
+            .chain(held.then_some(up(65)));
+        let live = input.map(|kind| {
+            (
+                snapshot.epoch,
+                OutEvent {
+                    frame: 0,
+                    track,
+                    kind,
+                },
+            )
+        });
+        render_with_live(
+            &snapshot,
+            None,
+            &mut RenderState::default(),
+            128,
+            48_000.,
+            &mut out,
+            live,
+        );
+        for slots in 1..=3 {
+            let mut sounding = HashMap::new();
+            if held {
+                route(&mut sounding, track, press(65), dest).unwrap();
+            }
+            let (mut ring, mut wire) = rtrb::RingBuffer::new(slots);
+            send_midi(
+                &mut ring,
+                &out,
+                Instant::now(),
+                48_000.,
+                snapshot.epoch,
+                None,
+            );
+            let mut played = Vec::new();
+            while let Ok(event) = wire.pop() {
+                if route(&mut sounding, event.track, event.kind, dest).is_some() {
+                    played.push(event.kind);
+                }
+            }
+            assert!(sounding.is_empty(), "held={held}, slots={slots}");
+            assert_eq!(played.contains(&press(63)), slots >= 2 + usize::from(held));
+        }
+    }
+}
+
+#[test]
 fn a_live_tap_releases_its_envelope_and_leaves_prior_key_ups_before_programs() {
     use crate::model::routing::Msg;
     let mut snapshot = snap(120.0, 0.0, 128, vec![]);
