@@ -331,7 +331,7 @@ impl Shell {
                         let button =
                             entry.button(ui, self.available(entry.action, view, projects), "menu");
                         let clicked = match entry.action {
-                            Action::Split | Action::Join => {
+                            Action::Split | Action::Join | Action::Duplicate => {
                                 let project = view.project_at(self.workspace.handle.clock().1);
                                 kit::clicked_on(
                                     &button,

@@ -76,7 +76,7 @@ pub struct Done {
     pub(crate) added_note: Option<u32>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
-    /// Owners installed by an agent turn or selected after a checked placement edit.
+    /// Owners installed by an agent turn or selected after a checked clip edit.
     pub(crate) committed_tracks: Vec<Arc<Track>>,
     /// Tracks whose instrument allocation was created by this transaction.
     pub(crate) installed_instruments: BTreeSet<TrackId>,
@@ -3056,10 +3056,12 @@ impl Conductor {
                 rev: self.session.project.rev,
                 committed_tracks: if expect.is_some()
                     || (matches.is_some()
-                        && matches!(
-                            tx.cmds.first(),
-                            Some(Command::SplitPlacement { .. } | Command::JoinPlacements { .. })
-                        )) {
+                        && (matches!(tx.cmds.first(), Some(Command::SplitPlacement { .. }))
+                            || applied
+                                .created
+                                .iter()
+                                .any(|c| matches!(c, Created::Clip(_)))))
+                {
                     self.session.project.tracks.clone()
                 } else {
                     Vec::new()

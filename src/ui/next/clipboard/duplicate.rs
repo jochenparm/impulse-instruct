@@ -1,6 +1,7 @@
 //! Duplicate uses the original material, without replacing the clipboard.
 use super::*;
 use crate::{
+    command::Created,
     conductor::{Done, Handle},
     model::{Placement, SceneId},
     ui::next::selection::Cell,
@@ -16,7 +17,40 @@ pub(super) struct Pending {
     before: EditSelection,
     after: EditSelection,
     reply: crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>,
-    rev: Option<u64>,
+    done: Option<Done>,
+}
+
+fn copies_survive(p: &Project, done: &Done, after: &EditSelection) -> bool {
+    if p.rev == done.rev {
+        return true;
+    }
+    if let Items::Clips(cells) = &after.items
+        && !cells.iter().all(|c| c.is_live(p))
+    {
+        return false;
+    }
+    done.created.iter().all(|created| {
+        let Created::Clip(id) = created else {
+            return true;
+        };
+        let Some((track, clip)) = p.clip(*id) else {
+            return false;
+        };
+        let Some(original) = done.committed_tracks.iter().find(|t| t.id == track.id) else {
+            return false;
+        };
+        // A time range can contain several placements of the same new clip.
+        Arc::ptr_eq(original, track)
+            || (original
+                .clips
+                .iter()
+                .any(|c| c.id == *id && c.same_instance(clip))
+                && original
+                    .timeline
+                    .iter()
+                    .filter(|x| x.clip == *id)
+                    .eq(track.timeline.iter().filter(|x| x.clip == *id)))
+    })
 }
 
 struct Plan {
@@ -197,7 +231,7 @@ impl Clipboard {
             before: selection.clone(),
             after,
             reply,
-            rev: None,
+            done: None,
         });
     }
 
@@ -205,9 +239,9 @@ impl Clipboard {
         let Some(pending) = &mut self.duplicate else {
             return false;
         };
-        if pending.rev.is_none() {
+        if pending.done.is_none() {
             match pending.reply.try_recv() {
-                Ok(Ok(done)) => pending.rev = Some(done.rev),
+                Ok(Ok(done)) => pending.done = Some(done),
                 Ok(Err(err)) => {
                     self.notice = Some((DUPLICATE, err.to_string()));
                     self.duplicate = None;
@@ -220,14 +254,15 @@ impl Clipboard {
                 }
             }
         }
-        if pending.rev.is_some_and(|rev| rev > p.rev) {
+        let done = pending.done.as_ref().unwrap();
+        if done.rev > p.rev {
             return false;
         }
+        let follow = selection.items == pending.before.items
+            && selection.focus == pending.before.focus
+            && copies_survive(p, done, &pending.after);
         let pending = self.duplicate.take().unwrap();
-        if pending.rev != Some(p.rev)
-            || selection.items != pending.before.items
-            || selection.focus != pending.before.focus
-        {
+        if !follow {
             return false;
         }
         selection.reconcile(|s| *s = pending.after);
