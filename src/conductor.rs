@@ -1122,10 +1122,16 @@ struct Queued {
     expect: Option<Vec<Created>>,
     /// Its request's stop, if it said so.
     stopped: Option<Arc<AtomicBool>>,
+    guard: Option<TargetGuard>,
     /// The allocations of the tracks it adds, in project order, from its first
     /// preview: every later preview and the landing give them, so a queued
     /// track is one track throughout, whatever its id.
     tracks: RefCell<Vec<Arc<()>>>,
+}
+
+struct TargetGuard {
+    changed: &'static str,
+    matches: Box<dyn Fn(&Project) -> bool + Send>,
 }
 
 struct BarSwitch {
@@ -1475,7 +1481,7 @@ impl Conductor {
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
-                    self.schedule((tx, reply, None, None), gesture_start);
+                    self.schedule((tx, reply, None, None), gesture_start, None);
                 }
             }
             Request::NativeEdit {
@@ -1497,7 +1503,15 @@ impl Conductor {
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.commit_checked(tx, Some(reply), None, changed, matches);
+                    if !(matches)(&self.session.project) {
+                        let _ = reply.send(Err(Refusal::Invalid(changed.into())));
+                    } else {
+                        self.schedule(
+                            (tx, Some(reply), None, None),
+                            None,
+                            Some(TargetGuard { changed, matches }),
+                        );
+                    }
                 }
             }
             Request::InsertParamGesture(target, tx, before) => {
@@ -1510,7 +1524,7 @@ impl Conductor {
             }
             Request::TxExpecting(tx, reply, expect, epoch, stopped) => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.schedule((tx, Some(reply), Some(expect), Some(stopped)), None);
+                    self.schedule((tx, Some(reply), Some(expect), Some(stopped)), None, None);
                 }
             }
             Request::Undo(reply, epoch, revision) => {
@@ -1773,7 +1787,12 @@ impl Conductor {
         self.last_rev
     }
 
-    fn schedule(&mut self, pending: Pending, gesture_start: Option<f64>) {
+    fn schedule(
+        &mut self,
+        pending: Pending,
+        gesture_start: Option<f64>,
+        guard: Option<TargetGuard>,
+    ) {
         let (tx, reply, expect, stopped) = pending;
         let (playing, tick) = self.shared.clock.get();
         let on_bar = tx.at == At::NextBar
@@ -1792,6 +1811,7 @@ impl Conductor {
                 reply,
                 expect,
                 stopped,
+                guard,
                 tracks: RefCell::default(),
             });
             self.pending_bar = Some(self.bar_target(tick).0);
@@ -1804,6 +1824,9 @@ impl Conductor {
                     gesture_start,
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
+                    matches: guard
+                        .as_ref()
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
                     ..Default::default()
                 },
             );
@@ -1937,14 +1960,26 @@ impl Conductor {
             reply,
             expect,
             stopped,
+            guard,
             tracks,
         }) = self.pending.pop_front()
         {
+            if let Some(guard) = &guard
+                && !(guard.matches)(&self.session.project)
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(Refusal::Invalid(guard.changed.into())));
+                }
+                continue;
+            }
             self.commit(
                 tx,
                 reply,
                 CommitOptions {
                     bar: target,
+                    matches: guard
+                        .as_ref()
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
                     tracks: Some(&mut tracks.into_inner()),
@@ -2423,9 +2458,19 @@ impl Conductor {
         let mut authors = switch.map(|s| s.authors.clone()).unwrap_or_default();
         if self.pending_bar == Some(landing_bar) {
             for Queued {
-                tx, expect, tracks, ..
+                tx,
+                expect,
+                guard,
+                tracks,
+                ..
             } in &self.pending
             {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !(g.matches)(&session.project))
+                {
+                    continue;
+                }
                 let tracks = &mut tracks.borrow_mut();
                 if let Ok((_, applied)) =
                     self.prepare(&session, tx, landing_bar, None, expect.as_deref(), tracks)
