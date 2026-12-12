@@ -509,6 +509,59 @@ fn mute_cuts_a_held_midi_note_at_the_switch_sample() {
     assert_eq!(events, vec![(0, true, 60), (250, false, 60)]);
 }
 
+#[test]
+fn bar_mute_releases_the_final_ratchet_on_the_first_frame_of_the_new_snapshot() {
+    let mut fast = n(1, BAR - 1, 1, 41);
+    fast.ratchet = 8;
+    let mut slow = n(2, BAR - 1, 1, 41);
+    slow.ratchet = 4;
+    slow.vel = 80;
+    let before = snap(388.0, 0.0, BAR, vec![fast, slow]);
+    let mut after = snap(388.0, 0.0, BAR, vec![n(3, 0, 1, 55)]);
+    after.muted.insert(TrackId(0));
+    after.switch_at = Some(u64::from(BAR));
+    after.tracks[0].track = TrackId(1);
+    after.tracks[0].launch = u64::from(BAR);
+
+    let run = |block| {
+        let mut state = RenderState::default();
+        state.play_from(f64::from(BAR - 9));
+        let mut out = Events::with_capacity(256);
+        let mut events = Vec::new();
+        let mut switched = None;
+        for start in (0..256).step_by(block as usize) {
+            let (current, next) = if switched.is_none() {
+                (&before, Some(&after))
+            } else {
+                (&after, None)
+            };
+            if let Some(frame) = render_block(current, next, &mut state, block, 44_100.0, &mut out)
+            {
+                switched = Some(start + frame);
+            }
+            assert_eq!(out.dropped, 0);
+            events.extend(out.as_slice().iter().map(|e| (start + e.frame, e.kind)));
+        }
+        assert_eq!(switched, Some(64));
+        assert_eq!(state.sounding(), 0);
+        events
+    };
+    let events = run(256);
+    assert_eq!(run(64), events);
+    let attack = EventKind::NoteOn {
+        pitch: 55,
+        vel: 100,
+    };
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(at, _)| *at == 64)
+            .copied()
+            .collect::<Vec<_>>(),
+        [(64, EventKind::NoteOff { pitch: 41 }), (64, attack)]
+    );
+}
+
 /// A one-lane automation of insert 5's parameter 1 in a 960-tick clip.
 fn automated(bpm: f64, points: &[(u32, f64)]) -> PlaybackSnapshot {
     use crate::model::{AutoPoint, Automation, InsertId, ParamTarget};
@@ -591,3 +644,242 @@ fn a_point_on_the_frame_a_block_starts_leaves_one_value_there() {
 
 #[path = "p23_render_tests.rs"]
 mod modulation;
+
+#[test]
+fn a_deferred_roll_release_keeps_the_last_live_key_up_in_a_full_block() {
+    use crate::clock::EVENTS;
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    let cur = snap(120.0, 0.0, BAR, vec![n(0, 0, 2, 41)]);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(EVENTS);
+    // Track 0 plays the roll. Fill the remaining tracks with held live keys.
+    let key = |i: usize, down| {
+        let pitch = (i % 128) as u8;
+        let kind = if down {
+            EventKind::NoteOn { pitch, vel: 100 }
+        } else {
+            EventKind::NoteOff { pitch }
+        };
+        (
+            cur.epoch,
+            OutEvent {
+                track: TrackId(1 + (i / 128) as u32),
+                frame: 0,
+                kind,
+            },
+        )
+    };
+    render_with_live(
+        &cur,
+        None,
+        &mut state,
+        128,
+        RATE,
+        &mut out,
+        (0..EVENTS).map(|i| key(i, true)),
+    );
+    assert_eq!(out.as_slice().len(), EVENTS);
+    assert!(out.as_slice().contains(&key(EVENTS - 1, true).1));
+
+    // All but one live key lift. Starting the clip note fills the last slot,
+    // leaving its release to share the following block with more live input.
+    state.play_from(0.0);
+    state.end_at(Some(4.0));
+    render_with_live(
+        &cur,
+        None,
+        &mut state,
+        128,
+        RATE,
+        &mut out,
+        (0..EVENTS - 1).map(|i| key(i, false)),
+    );
+    assert!(!state.playing);
+    assert!(out.as_slice().iter().any(|e| e.track == TrackId(0) && matches!(e.kind, EventKind::NoteOn { pitch: 41, .. })));
+
+    let last_key_up = key(EVENTS - 1, false);
+    let live = (0..EVENTS - 1).map(|i| key(i, true)).chain([last_key_up]);
+    render_with_live(&cur, None, &mut state, 128, RATE, &mut out, live);
+    let roll_up = OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind: EventKind::NoteOff { pitch: 41 },
+    };
+    let mut releases = Vec::from(out.as_slice());
+    for _ in 0..3 {
+        render_block(&cur, None, &mut state, 128, RATE, &mut out);
+        releases.extend_from_slice(out.as_slice());
+    }
+    for expected in [last_key_up.1, roll_up] {
+        assert_eq!(
+            releases
+                .iter()
+                .filter(|e| e.track == expected.track && e.kind == expected.kind)
+                .count(),
+            1,
+            "{expected:?}"
+        );
+    }
+}
+
+#[test]
+fn a_deferred_roll_release_leaves_a_reused_track_and_pitch_held_after_open() {
+    use crate::clock::{EVENTS, send_midi};
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    let mut before = snap(120.0, 0.0, BAR, vec![n(1, 0, 48, 41)]);
+    before.epoch = 7;
+    let mut after = snap(120.0, 0.0, BAR, vec![]);
+    after.epoch = 8;
+    let press = OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind: EventKind::NoteOn { pitch: 41, vel: 90 },
+    };
+    let lift = OutEvent {
+        kind: EventKind::NoteOff { pitch: 41 },
+        ..press
+    };
+    let other_lift = OutEvent {
+        track: TrackId(1),
+        kind: EventKind::NoteOff { pitch: 60 },
+        ..press
+    };
+    for (plan, expected) in [(before.epoch, lift), (after.epoch, press)] {
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(EVENTS);
+        state.play_from(0.0);
+        render_block(&before, None, &mut state, 8, 1920.0, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            &[OutEvent {
+                kind: EventKind::NoteOn {
+                    pitch: 41,
+                    vel: 100
+                },
+                ..press
+            }]
+        );
+
+        state.stop();
+        let live = std::iter::repeat_n((after.epoch, other_lift), EVENTS - 1)
+            .chain([(after.epoch, press)]);
+        let switched =
+            render_with_live(&before, Some(&after), &mut state, 8, 1920.0, &mut out, live);
+        assert_eq!(switched, Some(0));
+        let change = switched.map(|at| (at, after.epoch));
+        let (mut midi, mut receiver) = rtrb::RingBuffer::new(EVENTS + 1);
+        send_midi(
+            &mut midi,
+            &out,
+            std::time::Instant::now(),
+            1920.0,
+            before.epoch,
+            change,
+        );
+        let received: Vec<_> = std::iter::from_fn(|| receiver.pop().ok())
+            .filter(|e| e.track == press.track)
+            .map(|e| (e.epoch, e.kind))
+            .collect();
+        assert_eq!(
+            received,
+            [(before.epoch, lift.kind), (after.epoch, press.kind)]
+        );
+
+        let track_events: Vec<_> = out
+            .for_mix_plan(plan, before.epoch, change)
+            .iter()
+            .filter(|e| e.track == press.track)
+            .copied()
+            .collect();
+        assert_eq!(track_events, [expected]);
+
+        for _ in 0..3 {
+            render_block(&after, None, &mut state, 8, 1920.0, &mut out);
+            assert!(
+                !out.for_mix_plan(after.epoch, after.epoch, None)
+                    .iter()
+                    .any(|e| e.track == lift.track && e.kind == lift.kind)
+            );
+        }
+        render_with_live(
+            &after,
+            None,
+            &mut state,
+            8,
+            1920.0,
+            &mut out,
+            std::iter::once((after.epoch, lift)),
+        );
+        assert_eq!(out.for_mix_plan(after.epoch, after.epoch, None), &[lift]);
+    }
+}
+
+#[test]
+fn a_full_outgoing_plugin_plan_keeps_its_release_within_block_capacity() {
+    use crate::clock::EVENTS;
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    let mut before = snap(120.0, 0.0, BAR, vec![n(1, 0, 48, 41)]);
+    before.epoch = 7;
+    let mut after = snap(120.0, 0.0, BAR, vec![]);
+    after.epoch = 8;
+    after.switch_at = Some(12);
+    let incoming = OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind: EventKind::NoteOn {
+            pitch: 60,
+            vel: 100,
+        },
+    };
+    let lift = EventKind::NoteOff { pitch: 41 };
+
+    for (switch_plan, following_plan) in [(7, 7), (7, 8), (8, 8)] {
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(EVENTS);
+        state.play_from(0.0);
+        // At one tick per sample, the old note is still held at the switch four frames into the next block.
+        render_block(&before, None, &mut state, 8, 1920.0, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [OutEvent {
+                kind: EventKind::NoteOn { pitch: 41, .. },
+                ..
+            }]
+        ));
+
+        let live = std::iter::repeat_n((before.epoch, incoming), EVENTS);
+        let switched =
+            render_with_live(&before, Some(&after), &mut state, 8, 1920.0, &mut out, live);
+        assert_eq!(switched, Some(4));
+        let delivered = out.for_mix_plan(switch_plan, before.epoch, Some((4, after.epoch)));
+        assert!(delivered.len() <= EVENTS);
+        let first = delivered
+            .iter()
+            .filter(|e| e.track == incoming.track && e.kind == lift)
+            .count();
+        if switch_plan == before.epoch {
+            assert!(delivered.contains(&incoming));
+        } else {
+            assert!(delivered.is_empty());
+        }
+
+        render_block(&after, None, &mut state, 8, 1920.0, &mut out);
+        let delivered = out.for_mix_plan(following_plan, after.epoch, None);
+        let second = delivered
+            .iter()
+            .filter(|e| e.track == incoming.track && e.kind == lift)
+            .count();
+        assert!(delivered.len() <= EVENTS);
+        if following_plan == before.epoch {
+            assert_eq!(first + second, 1, "the outgoing plan keeps its release");
+        } else {
+            assert_eq!(
+                second, 0,
+                "the replacement cannot inherit a deferred release"
+            );
+        }
+    }
+}

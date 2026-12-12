@@ -276,6 +276,14 @@ struct Attack {
 /// are counted as dropped.
 pub struct Events {
     list: Vec<OutEvent>,
+    live_attacks: Vec<OutEvent>,
+    // Outgoing notes belong to the old plugin plan, even when both projects
+    // use the same track and pitch. MIDI sends these before new attacks.
+    retired: Vec<(u64, OutEvent)>,
+    // A mix plan can briefly outlive its snapshot. The plugin buffer still
+    // has its original limit, so finish that plan's cleanup as slots free up.
+    plan_epoch: u64,
+    plan_offs: Vec<OutEvent>,
     controls: Vec<OutEvent>,
     attacks: Vec<Attack>,
     pub dropped: u32,
@@ -285,6 +293,11 @@ impl Events {
     pub fn with_capacity(capacity: usize) -> Events {
         Events {
             list: Vec::with_capacity(capacity),
+            live_attacks: Vec::with_capacity(capacity),
+            // The current snapshot and one mid-block switch can each retire a project.
+            retired: Vec::with_capacity(2 * MAX_SOUNDING),
+            plan_epoch: 0,
+            plan_offs: Vec::with_capacity(MAX_SOUNDING),
             controls: Vec::with_capacity(capacity),
             attacks: Vec::with_capacity(capacity),
             dropped: 0,
@@ -337,6 +350,42 @@ impl Events {
         }
     }
 
+    fn add_live(
+        &mut self,
+        live: impl Iterator<Item = (u64, OutEvent)>,
+        epoch: u64,
+        pending_offs: &mut Vec<OutEvent>,
+    ) {
+        // A carried sequencer release must not consume a live key-up's slot.
+        // Admit the live releases, the carried releases, then new live attacks.
+        for (owner, event) in live {
+            if owner != epoch {
+                continue;
+            }
+            if !pending_offs.is_empty() && matches!(event.kind, EventKind::NoteOn { .. }) {
+                if self.live_attacks.len() < self.list.capacity() {
+                    self.live_attacks.push(event);
+                } else {
+                    self.dropped += 1;
+                }
+            } else {
+                self.add(event);
+            }
+        }
+        while self.list.len() < self.list.capacity()
+            && let Some(release) = pending_offs.pop()
+        {
+            self.push(release);
+        }
+        let take = self
+            .live_attacks
+            .len()
+            .min(self.list.capacity() - self.list.len());
+        self.list.extend_from_slice(&self.live_attacks[..take]);
+        self.dropped += (self.live_attacks.len() - take) as u32;
+        self.live_attacks.clear();
+    }
+
     /// Order by frame; at one frame notes end first, then parameters
     /// change, then notes start (with the new values).
     pub fn sort(&mut self) {
@@ -381,26 +430,77 @@ impl Events {
         &self.list
     }
 
-    /// The callback has already handed MIDI to the output clock. Only play
-    /// expression into a plugin plan belonging to its project. Old note-offs
-    /// still reach the plan during cleanup.
+    /// Deliver the departing project's releases before a replacement can play
+    /// the same key on the same physical port.
+    pub(crate) fn midi_events(
+        &self,
+        epoch: u64,
+        change: Option<(u32, u64)>,
+    ) -> impl Iterator<Item = (u64, OutEvent)> + '_ {
+        let mut playing = self.list.iter().copied().peekable();
+        let mut retired = self.retired.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            if let Some((_, release)) = retired.peek()
+                && playing.peek().is_none_or(|e| release.frame <= e.frame)
+            {
+                return retired.next();
+            }
+            playing
+                .next()
+                .map(|e| (epoch_at(e.frame, epoch, change), e))
+        })
+    }
+
+    /// MIDI has consumed its stream. Admit attacks and live expression for
+    /// this plan. Keep ordinary live key-ups and the plan's sequencer releases.
     pub(crate) fn for_mix_plan(
         &mut self,
         plan: u64,
         epoch: u64,
         change: Option<(u32, u64)>,
     ) -> &[OutEvent] {
-        if plan != epoch || change.is_some_and(|(_, next)| next != plan) {
+        let handover = change.is_some_and(|(_, next)| next != epoch);
+        if plan != epoch || handover {
             self.list.retain(|e| {
-                !matches!(e.kind, EventKind::Expression(_))
-                    || epoch_at(e.frame, epoch, change) == plan
+                let follows_epoch = match e.kind {
+                    EventKind::Expression(_) | EventKind::NoteOn { .. } => true,
+                    // Until the snapshot changes, a live key-up may be needed
+                    // by a plan already swapped in by the supervisor.
+                    EventKind::NoteOff { .. } => handover,
+                    _ => false,
+                };
+                !follows_epoch || epoch_at(e.frame, epoch, change) == plan
             });
+        }
+        if self.plan_epoch != plan {
+            self.plan_offs.clear();
+            self.plan_epoch = plan;
+        }
+        let count = self.list.len();
+        let take = self.plan_offs.len().min(self.list.capacity() - count);
+        self.list.extend(self.plan_offs.drain(..take));
+        for (owner, release) in self.retired.drain(..) {
+            if owner == plan {
+                if self.list.len() < self.list.capacity() {
+                    self.list.push(release);
+                } else {
+                    debug_assert!(self.plan_offs.len() < MAX_SOUNDING);
+                    self.plan_offs.push(OutEvent {
+                        frame: 0,
+                        ..release
+                    });
+                }
+            }
+        }
+        if self.list.len() != count {
+            Self::sort_slice(&mut self.list);
         }
         self.as_slice()
     }
 
     pub fn clear(&mut self) {
         self.list.clear();
+        self.retired.clear();
         self.controls.clear();
         self.dropped = 0;
     }
@@ -414,6 +514,16 @@ struct Sounding {
     pitch: u8,
     /// Song tick of its note-off.
     end: f64,
+}
+
+impl Sounding {
+    fn release(self, frame: u32) -> OutEvent {
+        OutEvent {
+            frame,
+            track: self.track,
+            kind: EventKind::NoteOff { pitch: self.pitch },
+        }
+    }
 }
 
 /// What the renderer carries from block to block.
@@ -434,6 +544,7 @@ pub struct RenderState {
     tps: f64,
     /// Where the song ends, if anywhere but its own end.
     end: Option<f64>,
+    epoch: u64,
     sounding: Vec<Sounding>,
     /// Releases the previous block could not emit, including on Stop.
     pending_offs: Vec<OutEvent>,
@@ -453,6 +564,7 @@ impl Default for RenderState {
             anchor_tick: 0.0,
             tps: 0.0,
             end: None,
+            epoch: 0,
             sounding: Vec::with_capacity(MAX_SOUNDING),
             pending_offs: Vec::with_capacity(MAX_SOUNDING),
             gates: modulation::Gates::default(),
@@ -462,6 +574,19 @@ impl Default for RenderState {
 }
 
 impl RenderState {
+    fn enter_project(&mut self, epoch: u64, frame: u32, out: &mut Events) {
+        if self.epoch == epoch {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.epoch, epoch);
+        let releases = self
+            .pending_offs
+            .drain(..)
+            .chain(self.sounding.drain(..).map(|note| note.release(0)));
+        out.retired
+            .extend(releases.map(|e| (previous, OutEvent { frame, ..e })));
+    }
+
     /// Start playing from song tick `tick`.
     pub fn play_from(&mut self, tick: f64) {
         self.release_modulators |= self.playing;
@@ -570,14 +695,11 @@ impl Span {
 
 fn note_off(state: &mut RenderState, at: usize, frame: u32, out: &mut Events) {
     let s = state.sounding.swap_remove(at);
-    let release = OutEvent {
-        frame,
-        track: s.track,
-        kind: EventKind::NoteOff { pitch: s.pitch },
-    };
+    let release = s.release(frame);
     if !out.push(release) {
         // Only emitted attacks enter sounding, and a full block admits no
         // new ones. At most MAX_SOUNDING releases can await the next block.
+        debug_assert!(state.pending_offs.len() < MAX_SOUNDING);
         state.pending_offs.push(OutEvent {
             frame: 0,
             ..release
@@ -905,20 +1027,16 @@ pub fn render_with_live(
     live: impl Iterator<Item = (u64, OutEvent)>,
 ) -> Option<u32> {
     out.clear();
-    while let Some(&release) = state.pending_offs.last() {
-        if !out.push(release) {
-            break;
-        }
-        state.pending_offs.pop();
-    }
     let at_start = next
         .filter(|n| !state.playing || n.switch_at.is_none_or(|t| t as f64 <= state.tick()))
         .unwrap_or(cur);
-    for (epoch, event) in live {
-        if epoch == at_start.epoch {
-            out.add(event);
-        }
+    state.enter_project(at_start.epoch, 0, out);
+    if !state.playing || std::mem::take(&mut state.release_on_seek) {
+        state
+            .pending_offs
+            .extend(state.sounding.drain(..).map(|s| s.release(0)));
     }
+    out.add_live(live, at_start.epoch, &mut state.pending_offs);
     let mut first = 0;
     if std::mem::take(&mut state.release_modulators) {
         modulation::release(cur, None, 0, out);
@@ -926,28 +1044,23 @@ pub fn render_with_live(
     if std::mem::take(&mut state.recheck_mutes) {
         release_changed(cur, state, state.tick().max(0.0) as u64, 0, out);
     }
-    if !state.playing || std::mem::take(&mut state.release_on_seek) {
-        while !state.sounding.is_empty() {
-            note_off(state, state.sounding.len() - 1, 0, out);
+    if !state.playing {
+        let snap = next.unwrap_or(cur);
+        if next.is_some() {
+            modulation::release(cur, next, 0, out);
         }
-        if !state.playing {
-            let snap = next.unwrap_or(cur);
-            if next.is_some() {
-                modulation::release(cur, next, 0, out);
-            }
-            let tps = ticks_per_sample(snap.tempo.bpm, sample_rate);
-            let span = Span {
-                from: state.idle_tick,
-                to: state.idle_tick + f64::from(frames) * tps,
-                frame: 0,
-                end: frames,
-                tps,
-            };
-            state.gates.render(snap, &span, &mut first, out, false);
-            state.idle_tick = span.to;
-            out.sort();
-            return next.map(|_| 0);
-        }
+        let tps = ticks_per_sample(snap.tempo.bpm, sample_rate);
+        let span = Span {
+            from: state.idle_tick,
+            to: state.idle_tick + f64::from(frames) * tps,
+            frame: 0,
+            end: frames,
+            tps,
+        };
+        state.gates.render(snap, &span, &mut first, out, false);
+        state.idle_tick = span.to;
+        out.sort();
+        return next.map(|_| 0);
     }
     let tps = ticks_per_sample(bpm_at(cur, state.tick()), sample_rate);
     if state.tps != tps {
@@ -1019,10 +1132,17 @@ pub fn render_with_live(
         }
         frame = to_frame;
         if let Some((n, at)) = switch {
-            modulation::release(snap, Some(n), frame.min(frames - 1), out);
+            if frame == frames {
+                // The first sample of the new snapshot belongs to the next
+                // block. Keep its exact tick so notes on the bar still start.
+                state.anchor(block_end, at, state.tps);
+                break;
+            }
+            state.enter_project(n.epoch, frame, out);
+            modulation::release(snap, Some(n), frame, out);
             snap = n;
-            release_changed(n, state, at as u64, frame.min(frames - 1), out);
-            switched = Some(frame.min(frames - 1));
+            release_changed(n, state, at as u64, frame, out);
+            switched = Some(frame);
             let tps = ticks_per_sample(bpm_at(n, at), sample_rate);
             state.anchor(block_start + u64::from(frame), at, tps);
         } else if let Some(at) = change {
