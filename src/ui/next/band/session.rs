@@ -10,15 +10,23 @@ use crate::{
     ui::probe,
 };
 
+pub(super) struct JamCard {
+    pub(super) running: bool,
+    pub(super) generation: u64,
+    pub(super) heat: f32,
+    pub(super) sections: Option<Sections>,
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     handle: &conductor::Handle,
     agent: &agent::Handle,
     view: &conductor::View,
-    running: bool,
-    heat: f32,
-    sections: Option<&Sections>,
+    jam: &JamCard,
 ) {
+    let running = jam.running;
+    let generation = jam.generation;
+    let sections = jam.sections.as_ref();
     card(ui, false, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Jam").strong());
@@ -30,10 +38,10 @@ pub(super) fn show(
             let action = if running { "Stop jam" } else { "Start jam" };
             super::wrap_action(ui, action);
             let jam = kit::pill(ui, "band.jam", action, running);
-            if kit::clicked_on(&jam, (view.epoch(), running))
+            if kit::clicked_on(&jam, (view.epoch(), generation, running))
                 && handle.view().epoch() == view.epoch()
             {
-                agent.jam_in(view.epoch(), !running);
+                agent.jam_when(view.epoch(), generation, !running);
             }
         });
         let project = &view.session.project;
@@ -98,7 +106,7 @@ pub(super) fn show(
             let label = ui.add(egui::Label::new(text).truncate());
             probe::identify(&label.on_hover_text(owed), "band.jam.owed");
         }
-        let mut percent = (heat * 100.0).round();
+        let mut percent = (jam.heat * 100.0).round();
         ui.horizontal_wrapped(|ui| {
             ui.label("Heat");
             ui.spacing_mut().slider_width = (ui.available_width() - tokens::SPACE_XXXL)
@@ -120,7 +128,7 @@ pub(super) fn show(
         let section = sections.filter(|s| running && s.can_adjust);
         let held = sections.is_some_and(|s| s.held);
         // Extend and Hold act on the section shown when pressed, or not at all.
-        let shown = section.map(|s| (view.epoch(), s.start_bar, s.current, held));
+        let shown = section.map(|s| (view.epoch(), generation, s.start_bar, s.current, held));
         ui.horizontal_wrapped(|ui| {
             let extend = ui
                 .add_enabled_ui(section.is_some() && !held, |ui| {
@@ -130,7 +138,12 @@ pub(super) fn show(
             if kit::clicked_on(&extend, shown)
                 && let Some(s) = section
             {
-                agent.adjust_section(view.epoch(), s.start_bar, Adjustment::Extend);
+                agent.adjust_section_when(
+                    view.epoch(),
+                    generation,
+                    s.start_bar,
+                    Adjustment::Extend,
+                );
             }
             let action = if held { "Release hold" } else { "Hold section" };
             super::wrap_action(ui, action);
@@ -142,7 +155,12 @@ pub(super) fn show(
             if kit::clicked_on(&hold, shown)
                 && let Some(s) = section
             {
-                agent.adjust_section(view.epoch(), s.start_bar, Adjustment::Hold(!held));
+                agent.adjust_section_when(
+                    view.epoch(),
+                    generation,
+                    s.start_bar,
+                    Adjustment::Hold(!held),
+                );
             }
         });
     });
@@ -176,7 +194,13 @@ mod tests {
         let screen = Screen::new(egui::vec2(400.0, 500.0));
         let draw = |events, running, sections: Option<&Sections>| {
             screen.frame(events, |ui| {
-                show(ui, &handle, &agent, &view, running, 0.5, sections)
+                let jam = JamCard {
+                    running,
+                    generation: 1,
+                    heat: 0.5,
+                    sections: sections.cloned(),
+                };
+                show(ui, &handle, &agent, &view, &jam)
             })
         };
         let (first, next) = (section(0, 1), section(8, 2));
@@ -206,6 +230,9 @@ mod tests {
         assert!(sent.try_recv().is_err(), "a Stop press started the jam");
         draw(press(at), false, None);
         draw(release(at), false, None);
-        assert!(matches!(sent.try_recv(), Ok(Input::Jam(true, Some(_)))));
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Input::Jam(true, Some((epoch, 1)))) if epoch == view.epoch()
+        ));
     }
 }

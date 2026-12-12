@@ -3,6 +3,9 @@
 // launch and a dismissed player's release, with another project opened in
 // between.  No network.
 
+#[path = "jam_control_tests.rs"]
+mod controls;
+
 use std::time::Duration;
 
 use serde_json::json;
@@ -144,3 +147,6 @@ fn a_player_dismissed_before_another_project_opened_keeps_its_tracks_there() {
     leader.release("Drummer", conductor.view().epoch());
     assert_eq!(owner(), None);
 }
+
+#[path = "jam_restart_tests.rs"]
+mod restart;
