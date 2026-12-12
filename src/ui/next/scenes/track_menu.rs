@@ -7,10 +7,16 @@ use crate::{
 use egui::Ui;
 use std::collections::BTreeSet;
 
-pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut Option<Selection>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    frame: &Frame<'_>,
+    track: &Track,
+    select: &mut Option<Selection>,
+    open: Option<&crate::ui::next::context::Open>,
+) {
     let track_id = track.id.0;
     if named(ui.button("Add clip"), &format!("track.{track_id}.clip.add")).clicked() {
-        frame.create_clip(track, None);
+        frame.create_clip(track, None, open);
         ui.close();
     }
     cells::lock(
@@ -18,6 +24,7 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut O
         frame,
         LockTarget::Track(track.id),
         &format!("track.{track_id}.lock"),
+        open,
     );
     let colors = ui.menu_button("Track colour", |ui| {
         egui::Grid::new(("track-colours", track.id)).show(ui, |ui| {
@@ -26,7 +33,8 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut O
                 if kit::track_chip(ui, &id, name, color, index == usize::from(track.color))
                     .clicked()
                 {
-                    frame.handle.user(
+                    frame.menu_edit(
+                        open,
                         "Change track colour",
                         Command::SetTrackColor {
                             track: track.id,
@@ -58,7 +66,7 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut O
             }
             if !assigned.contains(&clip.id) {
                 if named(ui.button("Launch"), &format!("clip.{id}.launch")).clicked() {
-                    frame.launch("Launch clip", Command::LaunchClip { clip: clip.id });
+                    frame.launch_at("Launch clip", Command::LaunchClip { clip: clip.id }, open);
                     ui.close();
                 }
                 cells::lock(
@@ -66,11 +74,10 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut O
                     frame,
                     LockTarget::Clip(clip.id),
                     &format!("clip.{id}.lock"),
+                    open,
                 );
                 if named(ui.button("Remove"), &format!("clip.{id}.remove")).clicked() {
-                    frame
-                        .handle
-                        .user("Remove clip", Command::RemoveClip { clip: clip.id });
+                    frame.menu_edit(open, "Remove clip", Command::RemoveClip { clip: clip.id });
                     ui.close();
                 }
             }
@@ -82,9 +89,11 @@ pub(super) fn show(ui: &mut Ui, frame: &Frame<'_>, track: &Track, select: &mut O
     )
     .clicked()
     {
-        frame
-            .handle
-            .user("Remove track", Command::RemoveTrack { track: track.id });
+        frame.menu_edit(
+            open,
+            "Remove track",
+            Command::RemoveTrack { track: track.id },
+        );
         ui.close();
     }
 }

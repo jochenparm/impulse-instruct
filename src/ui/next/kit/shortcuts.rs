@@ -233,12 +233,15 @@ pub(crate) fn pressed(ctx: &Context, clipboard_owns: impl Fn(&str) -> bool) -> V
 
 impl Entry {
     pub(crate) fn item(self, ui: &mut Ui, enabled: bool) -> bool {
+        self.item_in(ui, enabled, "menu")
+    }
+    pub(crate) fn item_in(self, ui: &mut Ui, enabled: bool, scope: &str) -> bool {
         let mut button = egui::Button::new(self.label);
         if let Some(key) = self.key {
             button = button.shortcut_text(ui.ctx().format_shortcut(&key));
         }
         let response = ui.add_enabled(enabled, button);
-        probe::identify(&response, &format!("menu.{}", self.id));
+        probe::identify(&response, &format!("{scope}.{}", self.id));
         if response.clicked() {
             ui.close();
             true

@@ -3,6 +3,7 @@ mod ask;
 mod band;
 mod browser;
 mod clipboard;
+mod context;
 mod detail;
 pub(crate) mod devices;
 mod gallery;
@@ -247,6 +248,7 @@ impl eframe::App for Shell {
                 .exact_size(tokens::TOP_HEIGHT + frame.total_margin().sum().y)
                 .frame(frame)
                 .show(root, |ui| self.header(ui, &view, projects.as_ref()));
+            context::begin(root.ctx(), &view, &self.workspace);
             layout::show(
                 root,
                 &mut self.window,
@@ -254,6 +256,7 @@ impl eframe::App for Shell {
                 &mut self.projects,
                 &view,
             );
+            context::finish(root.ctx(), &mut self.workspace, &view);
             self.workspace.devices.finish(root, &self.workspace.handle);
             if let Some((events, held)) = modal_input {
                 root.input_mut(|input| {
