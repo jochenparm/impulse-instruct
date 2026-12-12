@@ -170,7 +170,8 @@ POST /api/cmd                    {"cmd": "add_track", "name": "Bass", "role": "b
 POST /api/cmd                    {"label": "...", "at": "next_bar", "epoch": 0, "cmds": [ ... ]}   one transaction
 POST /api/cmd/{name}             one command by its name, its fields as the body (?label=..., ?at=next_bar)
 GET  /api/log?since=<rev>        log entries after a revision
-POST /mcp                        streamable HTTP MCP: every command as a tool, get_project, get_log, apply_transaction, the project tools
+POST /mcp                        streamable HTTP MCP: every command as a tool, get_project, get_log, apply_transaction, the project tools,
+                                 get_history and goto_step (as the two history routes)
 GET  /api/projects               {"current": {"name", "busy", "history_enabled", "history_off_reason", "checkpoints", "error"},
                                  "projects": [{"name", "modified", "error"}]}
 POST /api/projects/open          {"name"}; /new {}; /checkpoint {"name"}; /duplicate {"name"} (opens the copy);
