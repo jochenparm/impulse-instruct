@@ -276,7 +276,7 @@ fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact(
         .map(|i| {
             let frame = (i / 16) as u32;
             let pitch = 32 + (i % 16) as u8;
-            let kind = if frame % 2 == 0 {
+            let kind = if frame.is_multiple_of(2) {
                 EventKind::NoteOn { pitch, vel: 100 }
             } else {
                 EventKind::NoteOff { pitch }
@@ -315,6 +315,9 @@ fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact(
         assert_eq!(forward_midi(&plan.chain, 1, &events[6 + 128..]), count);
     }
     stage_done(&plan.chain, 1, 1);
+    for stage in &plan.chain.stages[..2] {
+        assert_eq!(stage.reset_notes.load(Ordering::Relaxed), 1);
+    }
     assert_eq!(
         wait_go(&plan.chain, 0, 0, Duration::ZERO, Some(cycle.deadline)),
         Some(1)
