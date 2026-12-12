@@ -218,12 +218,27 @@ pub(super) fn join(
     Ok(id)
 }
 
+/// How close two positions in ticks must be to be one: the same sum taken
+/// from another tick may differ in its last bits, never by a sample.
+const SAME_TICK: f64 = 1e-4;
+
+/// Why a join would change a note.
+const GRID: &str = "one clip would swing it on another grid";
+const ENDS: &str = "cut by its placement, it would end between ticks";
+
+/// `at` as a whole tick, if it is one.
+fn whole_tick(at: f64) -> Option<u32> {
+    let tick = at.round();
+    (tick >= 0.0 && (at - tick).abs() < SAME_TICK).then_some(tick as u32)
+}
+
 /// The notes of `clip` as placement `p` of `track` plays them with `swing`,
 /// for the one pass of a joined clip placed from tick `zero` to `end`: of
 /// each pass, the notes its condition and chance let play and the repeats
 /// that start and end inside the placement, as `render::start_notes` has
 /// them.  A note sounds alike in the joined clip or refuses the join: a
-/// whole one keeps its ratchet, the repeats of a cut one become notes.
+/// roll stays one as far as it plays whole from its start, other repeats
+/// become notes.
 fn sounding(
     clip: &Clip,
     p: Placement,
@@ -235,15 +250,13 @@ fn sounding(
     let (launch, stop) = (f64::from(p.start), f64::from(p.end()));
     let passes = u64::from(p.offset) / u64::from(len)
         ..(u64::from(p.offset) + u64::from(p.len)).div_ceil(u64::from(len));
-    // Note start `at` of the joined clip, if it is a tick from which the
-    // renderer plays repeats `slot` apart at `ticks`.
-    let lands = |at: f64, slot: f64, ticks: &[(u8, f64, f64)]| {
-        let swung = swing_tick(at, swing);
-        let alike = ticks
-            .iter()
-            .enumerate()
-            .all(|(r, &(_, tick, _))| f64::from(zero) + (swung + r as f64 * slot) == tick);
-        (at >= 0.0 && at.fract() == 0.0 && alike).then_some(at as u32)
+    // Whether the joined clip, from note start `at`, plays repeats `slot`
+    // apart at `ticks`.
+    let lands = |at: u32, slot: f64, ticks: &[(u8, f64, f64)]| {
+        let swung = swing_tick(f64::from(at), swing);
+        ticks.iter().enumerate().all(|(r, &(_, tick, _))| {
+            (f64::from(zero) + (swung + r as f64 * slot) - tick).abs() < SAME_TICK
+        })
     };
     let mut notes = Vec::new();
     for pass in passes {
@@ -270,36 +283,69 @@ fn sounding(
                 cond: Cond::ALWAYS,
                 ..*n
             };
-            let whole = repeats.len() == usize::from(ratchet)
-                && repeats
-                    .iter()
-                    .all(|&(_, tick, off)| off == (tick + sound).min(f64::from(end)));
-            if whole {
-                let Some(start) = lands(joined(f64::from(n.start)), slot, &repeats) else {
-                    return invalid(format!(
-                        "joining would move note {} of {} at tick {:.0}: one clip would \
-                         swing it on another grid",
-                        n.id, clip.id, repeats[0].1
-                    ));
+            let refused = |tick: f64, why: &str| {
+                invalid(format!(
+                    "joining would change note {} of {} at tick {tick:.0}: {why}",
+                    n.id, clip.id
+                ))
+            };
+            // The roll from its start as far as it plays whole stays a roll;
+            // a single repeat and what the placement cuts or enters late
+            // become notes of their own.
+            let natural =
+                |&&(_, tick, off): &&(u8, f64, f64)| off == (tick + sound).min(f64::from(end));
+            let whole = match repeats.first() {
+                Some(&(0, ..)) => repeats.iter().take_while(natural).count(),
+                _ => 0,
+            };
+            let rolled = if whole == usize::from(ratchet) || whole >= 2 {
+                whole
+            } else {
+                0
+            };
+            if rolled > 0 {
+                let tick = repeats[0].1;
+                let len = if rolled == usize::from(ratchet) {
+                    Some(n.len)
+                } else {
+                    whole_tick(rolled as f64 * slot)
                 };
-                notes.push(Note { start, ..decided });
-                continue;
-            }
-            for &(r, tick, off) in &repeats {
-                let at = joined(f64::from(n.start) + f64::from(r) * slot);
-                let held = off - tick;
-                let start = lands(at, 0.0, &[(r, tick, off)])
-                    .filter(|_| held >= 1.0 && held.fract() == 0.0 && tick + held == off);
+                let Some(len) = len else {
+                    return refused(tick, ENDS);
+                };
+                let slot = f64::from(len) / rolled as f64;
+                let start = whole_tick(joined(f64::from(n.start)))
+                    .filter(|&start| lands(start, slot, &repeats[..rolled]));
                 let Some(start) = start else {
-                    return invalid(format!(
-                        "joining would change note {} of {} at tick {:.0}: its placement \
-                         cuts it where one clip cannot, between ticks or off the swing",
-                        n.id, clip.id, tick
-                    ));
+                    return refused(tick, GRID);
                 };
                 notes.push(Note {
                     start,
-                    len: held as u32,
+                    len,
+                    ratchet: rolled as u8,
+                    ..decided
+                });
+            }
+            for &(r, tick, off) in &repeats[rolled..] {
+                let Some(start) = whole_tick(joined(f64::from(n.start) + f64::from(r) * slot))
+                else {
+                    return refused(tick, "cut by its placement, it would start between ticks");
+                };
+                let Some(held) = whole_tick(off - tick).filter(|&held| held >= 1) else {
+                    return refused(tick, ENDS);
+                };
+                if !lands(start, 0.0, &[(r, tick, off)]) {
+                    return refused(
+                        tick,
+                        match r {
+                            0 => GRID,
+                            _ => "cut from its roll, a repeat would be swung on its own",
+                        },
+                    );
+                }
+                notes.push(Note {
+                    start,
+                    len: held,
                     ratchet: 1,
                     ..decided
                 });
