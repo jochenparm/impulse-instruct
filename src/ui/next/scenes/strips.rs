@@ -2,9 +2,10 @@
 use super::kit::icon::Icon;
 use super::*;
 use crate::{
+    conductor::BusMixEdit,
     engine::supervisor::{Level, ListenPoint},
     model::{Bus, Send},
-    ui::mixer_routing::{BusLevel, pan_rail, submit_send_level},
+    ui::mixer_routing::{pan_rail, submit_send_level},
 };
 use egui::{PointerButton, RichText, Sense};
 
@@ -288,10 +289,10 @@ impl Mixer<'_> {
                             self.track_mix(tr, "Adjust gain", Some(gain), None, None, None)
                         }
                         Channel::Bus(b) => {
-                            BusLevel::Gain(gain).submit(
-                                &self.workspace.handle,
+                            self.workspace.handle.submit_bus_mix(
                                 self.view.epoch(),
                                 (*b).clone(),
+                                BusMixEdit::Gain(gain),
                             );
                         }
                         Channel::Master => self
@@ -321,10 +322,10 @@ impl Mixer<'_> {
                             self.track_mix(tr, "Adjust pan", None, Some(pan), None, None)
                         }
                         Channel::Bus(b) => {
-                            BusLevel::Pan(pan).submit(
-                                &self.workspace.handle,
+                            self.workspace.handle.submit_bus_mix(
                                 self.view.epoch(),
                                 (*b).clone(),
+                                BusMixEdit::Pan(pan),
                             );
                         }
                         Channel::Master => {}
@@ -397,22 +398,10 @@ impl Mixer<'_> {
                                 Icon::Mute,
                                 b.mix.mute,
                             ) {
-                                let bus = (*b).clone();
-                                let cmd = Command::SetBusMix {
-                                    bus: b.id,
-                                    gain: None,
-                                    pan: None,
-                                    mute: Some(!b.mix.mute),
-                                };
-                                self.workspace.handle.submit_checked(
+                                self.workspace.handle.submit_bus_mix(
                                     self.view.epoch(),
-                                    user_tx("Mute bus", cmd),
-                                    "The bus owning this control changed",
-                                    move |p| {
-                                        p.bus(bus.id).is_some_and(|b| {
-                                            Arc::ptr_eq(&b.allocation, &bus.allocation)
-                                        })
-                                    },
+                                    (*b).clone(),
+                                    BusMixEdit::Mute(!b.mix.mute),
                                 );
                             }
                         }
