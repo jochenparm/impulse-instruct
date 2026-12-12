@@ -15,6 +15,12 @@ enum Target {
     Marker(Marker),
 }
 
+pub(super) struct Menu {
+    before: Marker,
+    name: String,
+    epoch: u64,
+}
+
 pub(super) struct Drag {
     target: Target,
     epoch: u64,
@@ -164,6 +170,14 @@ impl Timeline {
             origin.or(loc.interact_pointer_pos()),
             grid,
         );
+        if loc.secondary_clicked() {
+            self.locator_menu = hit.map(|m| Menu {
+                before: m.clone(),
+                name: m.name.clone(),
+                epoch,
+            });
+        }
+        self.locator_actions(&loc, source);
         if loc.clicked()
             && let Some(m) = hit
         {
@@ -200,6 +214,72 @@ impl Timeline {
 }
 
 impl Timeline {
+    fn locator_actions(&mut self, response: &Response, source: &header::Source<'_>) {
+        let Some(menu) = &mut self.locator_menu else {
+            return;
+        };
+        let mut action = None;
+        egui::Popup::context_menu(response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                if menu.epoch != source.epoch || !source.project.markers.contains(&menu.before) {
+                    ui.close();
+                    return;
+                }
+                ui.label("Locator name");
+                let field = ui
+                    .text_edit_singleline(&mut menu.name)
+                    .accessible_name("Locator name");
+                probe::identify(&field, "timeline.marker.name");
+                let rename = ui
+                    .add_enabled_ui(
+                        !menu.name.trim().is_empty() && menu.name != menu.before.name,
+                        |ui| kit::button(ui, "timeline.marker.rename", "Rename"),
+                    )
+                    .inner;
+                if rename.clicked()
+                    || rename.enabled()
+                        && field.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    action = Some((
+                        "Rename locator",
+                        Command::RenameMarker {
+                            marker: menu.before.id,
+                            name: menu.name.clone(),
+                        },
+                    ));
+                }
+                if kit::button(ui, "timeline.marker.remove", "Remove locator").clicked() {
+                    action = Some((
+                        "Remove locator",
+                        Command::RemoveMarker {
+                            marker: menu.before.id,
+                        },
+                    ));
+                }
+                if action.is_some() {
+                    ui.close();
+                }
+            });
+        if let Some((label, cmd)) = action {
+            let before = menu.before.clone();
+            let tx = Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: label.into(),
+                cmds: vec![cmd],
+            };
+            self.changes.push(source.handle.submit_checked(
+                menu.epoch,
+                tx,
+                "Locator changed while its menu was open",
+                move |p| p.markers.contains(&before),
+            ));
+            self.locator_menu = None;
+        }
+    }
+
     fn flags<'a>(
         &self,
         ui: &Ui,
