@@ -27,8 +27,6 @@ const START_SECS: f64 = 90.0;
 pub struct Opts {
     /// Start a loopback OSC listener on a kernel-assigned port.
     pub osc: bool,
-    /// Shell to launch with `--ui` (`classic` or `next`).
-    pub ui: &'static str,
     /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
     pub plugins: Vec<PathBuf>,
     /// Every agent's model (`config.json`'s `roles`); `None` is the stand-in
@@ -47,7 +45,6 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             osc: false,
-            ui: "next",
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,
@@ -273,8 +270,6 @@ impl App {
         // callback for about two seconds.
         let mut args = vec![
             "--ui-test",
-            "--ui",
-            opts.ui,
             "--audio-device",
             "pulse",
             "--frames",

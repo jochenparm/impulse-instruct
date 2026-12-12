@@ -9,7 +9,6 @@ use serde_json::json;
 #[ignore = "drives a scripted Producer on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scene_proposal() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({ "producer": [
             {"calls": [["add_scene", {"name":"Bridge"}],
                        ["set_scene_clip", {"scene":3,"track":0,"clip":1}]]},
@@ -105,10 +104,7 @@ fn ci_next_scene_proposal() {
 #[test]
 #[ignore = "drives the track menu in a private window: scripts/acceptance.sh"]
 fn ci_next_track_colour_and_unassigned_clips() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let made = submit(
         &app,
         json!([
@@ -210,10 +206,7 @@ fn ci_next_track_colour_and_unassigned_clips() {
 #[test]
 #[ignore = "queues a live scene reassignment on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scene_reassignment_keeps_the_landed_clip() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let made = submit(
         &app,
         json!([

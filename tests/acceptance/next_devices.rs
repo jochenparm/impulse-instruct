@@ -1,16 +1,13 @@
-//! Editing a selected track's devices in the next shell.
+//! Editing a selected track's devices in the window.
 use serde_json::json;
 
 use crate::app::{App, Opts, SINE};
 use crate::producer::{log_since, project, rev, submit};
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_device_chain() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     app.fullscreen();
     const DELAY: &str = "clap:kapellmeister.test.delay";
     const PLAIN: &str = "clap:kapellmeister.test.plain";

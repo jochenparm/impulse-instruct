@@ -1,4 +1,4 @@
-//! Project commands through the shared menu and each shell's keyboard handling.
+//! Project commands through the menu and keyboard shortcuts.
 use std::os::unix::fs::symlink;
 
 use serde_json::{Value, json};
@@ -61,11 +61,10 @@ fn open(app: &App, display: &Display, name: &str) {
     ready(app, display, name);
 }
 
-fn project_menu(ui: &'static str) {
-    let app = App::start(Opts {
-        ui,
-        ..Opts::default()
-    });
+#[test]
+#[ignore = "drives the project menu on a virtual display: scripts/acceptance.sh"]
+fn ci_08_project_menu_next() {
+    let app = App::start(Opts::default());
     let display = Display::open();
     let original_name = listing(&app)["current"]["name"]
         .as_str()
@@ -152,16 +151,4 @@ fn project_menu(ui: &'static str) {
     ready(&app, &display, "Offline copy");
     assert_eq!(project(&app), variation);
     assert_eq!(listing(&app)["current"]["history_enabled"], false);
-}
-
-#[test]
-#[ignore = "drives the project menu on a virtual display: scripts/acceptance.sh"]
-fn ci_08_project_menu_classic() {
-    project_menu("classic");
-}
-
-#[test]
-#[ignore = "drives the project menu on a virtual display: scripts/acceptance.sh"]
-fn ci_08_project_menu_next() {
-    project_menu("next");
 }

@@ -1,6 +1,6 @@
 # Soft machine
 
-Kapellmeister’s next window uses the approved Soft machine design. Warm charcoal panels sit above a darker ground. Raised controls catch light at their top edge. Input fields, empty clip slots and fader rails are recessed. A track keeps its colour across the window. Violet outlines and countdowns identify work the agents have prepared.
+Kapellmeister’s window uses the approved Soft machine design. Warm charcoal panels sit above a darker ground. Raised controls catch light at their top edge. Input fields, empty clip slots and fader rails are recessed. A track keeps its colour across the window. Violet outlines and countdowns identify work the agents have prepared.
 
 The reference window is 1920 × 1080. All dimensions below are logical points before display scaling. The shared widget kit and view painters take their appearance from [the Rust tokens](../src/ui/next/tokens.rs).
 

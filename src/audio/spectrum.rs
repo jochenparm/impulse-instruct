@@ -76,8 +76,7 @@ pub fn log_bands(magnitudes: &[f32], bin_hz: f32, num_bands: usize) -> Vec<f32> 
 
 // ─── Huth temperature (warm/cold) from spectrum ──────────────────────────────
 // Magnitude-weighted average of the per-semitone warm/cold scalar.  Pure
-// function — caller supplies the 12-entry semitone table (the UI layer's
-// `theme::NOTE_TEMP`) so this stays in the audio crate without a UI dep.
+// function with a caller-supplied table of 12 semitone weights.
 
 /// Bins below this many dB above floor contribute zero weight.
 const TEMP_DB_THRESHOLD: f32 = -60.0;

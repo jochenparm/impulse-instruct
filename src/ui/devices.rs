@@ -4,11 +4,10 @@ use egui::{ComboBox, Ui};
 
 use crate::conductor::Handle;
 use crate::midi::{device, studio};
-use crate::ui::{midi_panel::MidiPanel, probe};
+use crate::ui::{next::kit, probe};
 
 #[derive(Default)]
 pub struct Devices {
-    modulators: super::modulators::Modulators,
     profiles: Option<Vec<String>>,
     selected: Option<String>,
     profile: Option<device::DeviceProfile>,
@@ -52,21 +51,14 @@ fn port_choice(port: &crate::midi::router::PortInfo) -> (String, &str) {
 }
 
 impl Devices {
-    pub fn show(&mut self, ui: &mut Ui, handle: &Handle) {
-        self.clock(ui, handle, MidiPanel::Classic);
-        self.parameters(ui, handle, MidiPanel::Classic);
-        ui.separator();
-        self.modulators.show(ui, handle);
-    }
-
-    pub(super) fn clock(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
+    pub(super) fn clock(&mut self, ui: &mut Ui, handle: &Handle) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
         let inputs = || ports.iter().filter(|p| p.input).map(port_choice);
         let outputs = || ports.iter().filter(|p| p.output).map(port_choice);
         let studio = shared.studio();
         let mut clock = studio.clock.clone();
-        style.heading(ui, "MIDI clock");
+        ui.heading("MIDI clock");
         picker(
             ui,
             "Follow clock from",
@@ -87,15 +79,13 @@ impl Devices {
                 .unwrap_or_default();
         }
     }
-    pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle, style: MidiPanel) {
+    pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle) {
         let shared = handle.shared();
         let ports = &shared.routing().ports;
         let outputs = || ports.iter().filter(|p| p.output).map(port_choice);
         let studio = shared.studio();
-        style.heading(ui, "Device parameters");
-        let refresh = style
-            .button(ui, "studio.profiles.reload", "Reload profiles")
-            .clicked();
+        ui.heading("Device parameters");
+        let refresh = kit::button(ui, "studio.profiles.reload", "Reload profiles").clicked();
         if self.profiles.is_none() || refresh {
             self.profiles = Some(
                 device::list_profiles(&device::profile_dir()).unwrap_or_else(|why| {

@@ -5,9 +5,8 @@
 ```bash
 cargo check                          # fast type-check, no binary
 cargo build -p kapellmeister -p km-host   # debug build of the app and its plugin helper
-cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link, --ui, --ui-test
-./start.sh                           # release build of app + plugin helper, then launch (the new window)
-./start.sh --ui classic              # the old window, until it is deleted
+cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link, --ui-test
+./start.sh                           # release build of app + plugin helper, then launch
 ./start.sh --dev                     # debug build + verbose log
 cargo test --workspace               # unit tests, no network/audio/display (builds km-host first)
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
@@ -64,17 +63,15 @@ Linux only.
 | `src/model/modulation.rs`, `src/midi/modulation.rs` | LFOs, seeded sample and hold, steps and note-triggered ADSR envelopes for plugin parameters and MIDI controllers. |
 | `src/midi/device.rs`, `src/ui/devices.rs` | Hardware parameter and program names, port profiles for the MIDI monitor, reviewed SysEx sends and the Devices panel. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
-| `src/ui/next/` | **The window** (`next::Shell`, the default): Scenes, Timeline, Stage and Studio views, the browser, the detail editors, the band and the ask line, the view, panels and zoom kept in `window.json` in the data folder (`state::WindowState`). |
-| `src/ui/mod.rs` | The old window (`Shell`), behind `--ui classic` until it is deleted, connects transport (tempo, time signature, swing), tracks (track and clip locks), piano roll (grid choice down to off the grid; the selected note's length, velocity, probability, ratchet and condition through `edit_notes`, which keeps note ids), step grid, clip automation, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. A dragged value is sent once, when the drag ends, so a gesture is one undo step. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/next/` | **The window** (`next::Shell`): Scenes, Timeline, Stage and Studio views, the browser, the detail editors, the band and the ask line, the view, panels and zoom kept in `window.json` in the data folder (`state::WindowState`). |
 | `src/ui/projects.rs` | The Project menu: new, open by name, checkpoint, duplicate as, rename, export and import through the desktop's file chooser (rfd); no unsaved mark and nothing to discard, and checkpoint disabled with the reason while the project keeps no history; every operation, edit and queued shortcut bound to the project the window showed. |
-| `src/ui/automation.rs` | Edits instrument and insert envelopes in plugin units through `SetAutomation`. It shares the timeline's tick geometry. |
-| `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. The window shows it as the **MIDI monitor** tab. |
-| `src/ui/routing.rs` | `routing::Routing::show`: the MIDI routing matrix (sources by destinations), project or studio routes, each route's state, switch and rules as JSON. The window shows it as the **MIDI routing** tab. |
-| `src/ui/mixer.rs`, `src/ui/meters.rs` | Track and bus stereo meters with a fixed master meter and engine status line. The mixer reads the same supervisor levels and engine stats as `GET /api/meters`. |
-| `src/ui/mixer_routing.rs` | `MixerRouting::show`: the selected track's inserts and sends, the buses and the master; a slider commits once on release, an insert parameter is heard while it moves. The window shows it as the **Mixer routing** tab. |
+| `src/ui/automation.rs` | Target selection and point edits for instrument and insert envelopes in Detail. |
+| `src/ui/monitor.rs` | Studio MIDI monitor with filters, statistics, capture, panic, record arming and bound controllers. |
+| `src/ui/routing.rs` | Studio MIDI routing matrix with project and studio routes, their switches and their rules. |
+| `src/ui/next/studio/mixer.rs`, `src/ui/meters.rs` | Studio displays the track, bus and master levels and engine statistics from the same sources as `GET /api/meters`. |
+| `src/ui/mixer_routing.rs` | Studio mixer routing for track inserts and sends, buses and the master. An insert parameter previews while the slider moves and commits once on release. |
 | `src/ui/probe.rs` | With `--ui-test`: egui's accessibility output (in egui only) read by a plugin's output hook into one `Snapshot` per frame (role, label, value, bounds in points, toggled, disabled; frame number, focus, scale) for `GET /api/ui/tree`. `mark(ui, id_salt, label, rect)` names a painted item; its label is formatted only while the tree is kept. |
-| `src/ui/theme.rs` | Grayscale palette - **all UI colours must satisfy R=G=B**. Huth *Farbige Noten* note colours are the only exception. See `docs/ui-design.md`. |
-| `src/ui/widgets/` | Knob, pan slider, step button, embossed button, LED, section header. |
+| `src/ui/next/kit/`, `src/ui/next/tokens.rs` | Shared controls and the Soft machine palette, spacing and typography. See `docs/ui-design.md`. |
 | `src/api/mod.rs`, `src/api/cmd.rs`, `src/api/engine.rs` | axum HTTP API (on by default, 127.0.0.1:8765): commands as the API's transactions; plugins, instruments and audio devices. |
 | `src/projects/mod.rs`, `src/projects/lifecycle.rs`, `src/projects/file.rs`, `src/api/projects.rs` | **Projects**: a project is a folder under its name in `~/.kapellmeister/projects/`, always saved: every landed change is written to it in the background (`journal.rs`). `projects::Handle` runs one operation at a time: `start` reopens the project named in `current-project` (else the first folder, else the old `autosave.kmproj` once as "Recovered", else a new "Untitled"); `open(name)`, `new_project`, `checkpoint(name)` (a tag on the commit of the revision it names, once that is on disk; without git the folder is written and the checkpoint refused with `CHECKPOINT_NEEDS_GIT`), `duplicate(name)` (folder and history, then the copy is open), `rename(name)`, `export` and `import` (paths, the window only), `close` (at exit and on SIGINT or SIGTERM: at most 3 s, then exit 130 or 143). `status()`: name, busy, history on or off with its reason, checkpoint names, the last write error; `list()`: folders and unconverted `<name>.kmproj` files, with why one cannot be opened. Such a file is converted when opened by name (first step "Imported from <name>.kmproj"; the file stays); a folder of the same name wins. Every refusal is a readable string; `in_epoch(epoch)` binds a delayed operation to the project it was asked for. `file.rs` (pure): the single-file format 1 for export, import and conversion, read back before written. HTTP, MCP and the Producer by name only. |
 | `src/projects/folder.rs` | A project as a folder of diffable text files (pure): `files` and `read`; paths by id (`tracks/<id>/track.json`, `tracks/<id>/clips/<id>.clip`, `states/<slot>.state`), the order of tracks and clips listed in `project.json` and `track.json`, `local/` never committed. `read` holds the result to `command::check`. |
@@ -147,7 +144,7 @@ significant code. Key rules:
 
 ## Crate versions (locked)
 
-- egui/eframe 0.37 - UI (panels attach to the root `Ui` via `App::ui`; translucent colours go through `theme::rgba_unmultiplied` / `theme::white_alpha`)
+- egui/eframe 0.37 - UI (panels attach to the root `Ui` via `App::ui`)
 - axum 0.8 - HTTP (route params use `/{param}`)
 - ureq 3 - HTTPS client for the model providers (one shared agent)
 - tungstenite 0.29 - blocking WebSocket client for Realtime speech

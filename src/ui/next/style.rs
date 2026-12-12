@@ -1,4 +1,4 @@
-//! Apply the Soft machine tokens to egui's standard widgets in the new shell.
+//! Apply the Soft machine tokens to egui's standard widgets in the window.
 use egui::{Context, FontId, Frame, Stroke, TextStyle, Theme, vec2};
 
 use super::tokens::*;

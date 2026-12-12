@@ -75,6 +75,23 @@ mod tests {
     use egui::{pos2, vec2};
 
     #[test]
+    fn musical_time_and_bar_edges_round_trip_after_scrolling_and_zooming() {
+        const BAR: u32 = 3840;
+        let rect = Rect::from_min_size(pos2(40.0, 0.0), vec2(256.0, 30.0));
+        for (start_bar, zoom) in [(0, 8.0), (12, 4.0), (2112, 1.0)] {
+            let first = start_bar * BAR;
+            let axis = Axis::new(f64::from(first), zoom, BAR, rect);
+            for fraction in [0.0, 0.25, 0.5, 1.0] {
+                let tick = f64::from(first) + axis.span * fraction;
+                assert_eq!(axis.at(axis.x(tick)), tick);
+            }
+            let boundary = axis.x(f64::from(first + BAR));
+            assert_eq!(axis.containing_bar(boundary - 0.25, BAR), first);
+            assert_eq!(axis.containing_bar(boundary, BAR), first + BAR);
+        }
+    }
+
+    #[test]
     fn zoom_preserves_the_time_under_an_off_centre_pointer() {
         let rect = Rect::from_min_size(pos2(190.0, 0.0), vec2(613.0, 50.0));
         let axis = Axis::new(7680.0, 1.0, 3840, rect);

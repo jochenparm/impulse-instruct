@@ -39,10 +39,7 @@ fn set_field(app: &App, id: &str, value: &str) {
 #[test]
 #[ignore = "runs the real window on the acceptance display"]
 fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let (track, clip) = track_and_clip(&app);
     let cell = assign_scene_cell(&app, track, clip);
     app.click(&app.by_id(&cell));
@@ -133,10 +130,7 @@ fn assert_locked(app: &App, lock: Value, command: Value, reason: &str) {
 #[test]
 #[ignore = "runs the real window and test instrument on the acceptance display"]
 fn ci_04_knob_clip_and_track_locks_refuse_api_edits() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let (track, clip) = track_and_clip(&app);
     command(
         &app,

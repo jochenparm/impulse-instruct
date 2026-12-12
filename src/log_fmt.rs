@@ -1,5 +1,5 @@
 // ─── log_fmt.rs ──────────────────────────────────────────────────────────────
-// ANSI colorization for the shell log — mirrors the in-UI log styling:
+// ANSI colorization for the terminal log:
 //   line-level grayscale by prefix/content (CHALK/HAZE/FOG/SMOKE/ASH) +
 //   per-note Huth *Farbige Noten* highlights.
 // Only emitted when stderr is a TTY; otherwise the output is plain ASCII.
@@ -9,14 +9,14 @@ use std::sync::OnceLock;
 
 const RESET: &str = "\x1b[0m";
 
-// Grayscale line colors — kept in sync with src/ui/theme.rs.
+// Grayscale line colors.
 const CHALK: &str = "\x1b[38;2;235;235;235m";
 const HAZE: &str = "\x1b[38;2;210;210;210m";
 const FOG: &str = "\x1b[38;2;175;175;175m";
 const SMOKE: &str = "\x1b[38;2;130;130;130m";
 const ASH: &str = "\x1b[38;2;90;90;90m";
 
-// Huth note colors — kept in sync with src/ui/theme.rs::NOTE_COLORS.
+// Huth pitch colors by semitone, starting at C.
 const NOTE_RGB: [(u8, u8, u8); 12] = [
     (0x33, 0x66, 0xDD), // C
     (0x22, 0x99, 0xBB), // C#

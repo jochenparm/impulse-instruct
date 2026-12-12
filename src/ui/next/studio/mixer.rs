@@ -90,5 +90,5 @@ pub(super) fn show(
             });
         });
     }
-    routing.show_in(ui, view, track_id, engine, handle, Some(style::panel()));
+    routing.show(ui, view, track_id, engine, handle, style::panel());
 }

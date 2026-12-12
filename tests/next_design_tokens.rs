@@ -1,4 +1,4 @@
-//! Keep visual values in the new shell's token module. Inspect Rust expressions:
+//! Keep visual values in the window's token module. Inspect Rust expressions:
 //! tempo, zoom and other domain numbers remain ordinary numbers.
 
 use std::{fs, path::Path};

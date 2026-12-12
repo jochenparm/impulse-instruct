@@ -63,7 +63,6 @@ pub fn heard(app: &App, shot: &str) -> f32 {
 /// Surge XT from `bundle` on a track, one bar of A4 launched and played.
 fn surge_sounds(bundle: &str, shot: &str) {
     let app = App::start(Opts {
-        ui: "next",
         plugins: vec![surge(bundle)],
         ..Opts::default()
     });

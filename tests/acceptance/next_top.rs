@@ -5,10 +5,9 @@ use crate::app::{App, Opts};
 use crate::window::command;
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_top_bar() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({ "producer": [
             { "calls": [["set_mix", { "track": 2, "gain": 0.7 }]] },
             { "text": "Darker bass." },

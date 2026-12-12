@@ -241,7 +241,7 @@ impl Projects {
         }
     }
 
-    /// The Project menu behind `button`; its entries and shortcuts are the same in both windows.
+    /// The Project menu behind `button`, with its entries and keyboard shortcuts.
     pub(super) fn menu(
         &mut self,
         ui: &mut Ui,

@@ -1,4 +1,4 @@
-//! Next-shell transport and the ask line's text focus.
+//! Transport and the ask line's text focus.
 use crate::app::{App, Opts};
 
 fn playing(app: &App) -> bool {
@@ -16,12 +16,9 @@ fn ask_has_focus(app: &App) -> bool {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_transport_by_id() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let play = app.by_id("transport.play");
     assert_eq!(play.role, "Button");
     assert!(!playing(&app));
@@ -87,12 +84,9 @@ fn ci_next_transport_by_id() {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_window_state() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     assert_eq!(app.by_id("view.scenes").toggled, Some(true));
     for name in ["timeline", "scenes", "stage", "studio"] {
         let id = format!("view.{name}");
@@ -162,10 +156,7 @@ fn ci_next_window_state() {
 #[test]
 #[ignore = "opens the component gallery on a virtual display: scripts/acceptance.sh"]
 fn ci_next_component_gallery() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     app.click(&app.by_id("view.studio"));
     assert_eq!(app.fullscreen(), (1920, 1080));
     app.click(&app.by_id("studio.gallery"));

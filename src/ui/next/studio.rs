@@ -1,11 +1,11 @@
-//! Studio shares the MIDI panels with the classic shell. Audio setup is global.
+//! Studio configures MIDI, mixer routing and the global audio output.
 mod audio;
 mod learn;
 mod mixer;
 mod track_output;
 
 use super::{Workspace, kit, style, tokens};
-use crate::ui::{devices::Devices, midi_panel::MidiPanel, monitor::MonitorPanel, routing::Routing};
+use crate::ui::{devices::Devices, monitor::MonitorPanel, routing::Routing};
 use egui::{ScrollArea, Ui};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,9 +71,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
             ui.spacing_mut().item_spacing.y = tokens::SPACE_SM;
             match studio.page {
                 Page::Monitor => card(ui, |ui| {
-                    studio
-                        .monitor
-                        .panel(ui, &view.session.project, handle, MidiPanel::Studio);
+                    studio.monitor.show(ui, &view.session.project, handle);
                 }),
                 Page::Routing => {
                     card(ui, |ui| {
@@ -84,20 +82,16 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                         crate::ui::probe::identify(&group.header_response, "studio.track-output");
                     });
                     card(ui, |ui| {
-                        studio
-                            .routing
-                            .panel(ui, &view.session.project, handle, MidiPanel::Studio);
+                        studio.routing.show(ui, &view.session.project, handle);
                     });
                 }
                 Page::Devices => {
                     pair(
                         ui,
                         |ui| studio.learn.show(ui, handle, view),
-                        |ui| studio.devices.clock(ui, handle, MidiPanel::Studio),
+                        |ui| studio.devices.clock(ui, handle),
                     );
-                    card(ui, |ui| {
-                        studio.devices.parameters(ui, handle, MidiPanel::Studio)
-                    });
+                    card(ui, |ui| studio.devices.parameters(ui, handle));
                 }
                 Page::Mixer => mixer::show(
                     ui,

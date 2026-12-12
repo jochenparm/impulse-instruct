@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Steps {
-    labels: step_grid::Steps,
+    labels: step_grid::RowLabels,
     paint: BTreeMap<(u32, u8), bool>,
     brush: Option<bool>,
     previous: Option<(u32, u8)>,

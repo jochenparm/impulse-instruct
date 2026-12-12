@@ -73,7 +73,6 @@ impl Mcp<'_> {
 fn ci_13_outside_control() {
     let app = App::start(Opts {
         osc: true,
-        ui: "next",
         ..Opts::default()
     });
     assert_eq!(app.get("/api/status").1["name"], "Kapellmeister");

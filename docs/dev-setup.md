@@ -136,7 +136,7 @@ so they share the display.
 `tests/acceptance` tests the real app the way a user meets it. It starts the
 binary cargo just built with `--ui-test` on a virtual display and a private
 PulseAudio server, with folders, a port and plugin search paths of its own;
-finds classic controls by name and new-window controls by stable ID in `GET /api/ui/tree`; clicks, drags and types through
+finds controls by stable ID, role or accessible name in `GET /api/ui/tree`; clicks, drags and types through
 XTest; and records the output to check pitch and level. Scenario names give
 their tier: `ci_` (the test plugin and the stand-in model, also in CI),
 `local_` (Surge XT on this machine) and `billed_` (a real model). Install the

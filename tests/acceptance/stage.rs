@@ -27,7 +27,6 @@ fn ci_next_stage_room() {
     // Drop is the third scene. Keys receives a brief but supplies no part;
     // the other two players' next clips already exist when the band starts.
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({
             "producer": [{"calls":[["plan_section",{"scene":2,"briefs":[{"player":"Keys","task":"Write suspended chords."}]}]]},
                          {"text":"Drop is next."}],

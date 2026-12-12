@@ -69,8 +69,8 @@ fn the_probe_keeps_each_frame_with_named_painted_items() {
     let latest = Latest::default();
     probe::install(&ctx, latest.clone());
     frame(&ctx, |ui| {
-        let mut playing = true;
-        crate::ui::widgets::button_emboss(ui, "PLAY", &mut playing);
+        use crate::ui::next::kit::{self, icon::Icon};
+        kit::icon_button(ui, "transport.play", "Play", Icon::Play, true);
         let at = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(5.0, 6.0));
         probe::mark(ui, ("note", 3), format_args!("Note {}", 69), at);
         // Half scrolled out on the left: only the part that shows counts.
@@ -85,7 +85,7 @@ fn the_probe_keeps_each_frame_with_named_painted_items() {
     let play = shot
         .nodes
         .iter()
-        .find(|n| n.label.as_deref() == Some("PLAY"));
+        .find(|n| n.id.as_deref() == Some("transport.play"));
     assert_eq!(
         play.map(|n| (n.role.as_str(), n.toggled)),
         Some(("Button", Some(true)))
