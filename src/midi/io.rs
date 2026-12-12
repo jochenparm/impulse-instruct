@@ -404,8 +404,10 @@ impl Routing {
         let view = handle.view();
         if self.epoch != view.epoch() || self.armed != view.session.perf.record {
             self.update(output, handle, &view, false);
-            self.follow_recording(&view);
         }
+        // Transport and track allocation can change between inputs without
+        // changing either the project epoch or the armed track number.
+        self.follow_recording(&view);
         view
     }
 
@@ -1048,7 +1050,7 @@ pub fn spawn(events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
 pub(crate) fn spawn_with_ports(
     mut events: Consumer<Timed>,
     handle: Handle,
-    ports: fn(Option<i32>) -> Result<Vec<PortInfo>, String>,
+    mut ports: impl FnMut(Option<i32>) -> Result<Vec<PortInfo>, String> + Send + 'static,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("midi-io".into())
@@ -1091,7 +1093,6 @@ pub(crate) fn spawn_with_ports(
                 output.out.wait(Duration::from_millis(1));
                 let previous_epoch = routing.epoch;
                 let mut view = routing.current_project(&output, &handle);
-                routing.follow_recording(&view);
                 while let Some(input) = output.out.read() {
                     match input {
                         Input::Changed => routing.rescan = true,
