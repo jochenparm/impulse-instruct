@@ -182,6 +182,10 @@ fn cancel_project_drag(ctx: &egui::Context) {
 }
 
 impl eframe::App for Shell {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.ask.observe_window(input);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let view = self.workspace.handle.view();
         let changed = self.epoch != view.epoch();

@@ -3,6 +3,9 @@
 use crossbeam_channel::Receiver;
 use egui::{PointerButton, Response, Ui};
 
+#[cfg(test)]
+mod tests;
+
 use super::next::kit::shortcuts::TALK;
 
 use crate::agent;
@@ -52,39 +55,63 @@ fn talk_key_held(input: &egui::InputState, was_held: bool, key_allowed: bool) ->
             .unwrap_or(was_held)
 }
 
-/// A different button's release can end egui's drag while the original press is still down.
-fn talk_pointer_button(talk: &Response, owner: Option<PointerButton>) -> Option<PointerButton> {
-    if !talk.enabled() {
-        return None;
-    }
-    if let Some(owner) = owner {
-        return talk
-            .ctx
-            .input(|i| i.pointer.button_down(owner))
-            .then_some(owner);
-    }
-    if !talk.is_pointer_button_down_on() {
-        return None;
-    }
+/// Track the original press through unrelated clicks and batched releases.
+fn talk_pointer_button(
+    talk: &Response,
+    owner: Option<PointerButton>,
+) -> (Option<PointerButton>, bool) {
     let rect = talk
         .ctx
         .layer_transform_to_global(talk.layer_id)
         .unwrap_or_default()
         * talk.interact_rect;
-    talk.ctx.input(|i| {
-        i.events.iter().find_map(|event| match event {
-            egui::Event::PointerButton {
-                pos,
-                button,
-                pressed: true,
-                ..
-            } if rect.contains(*pos) && i.pointer.button_down(*button) => Some(*button),
-            _ => None,
-        })
+    talk.ctx.input(|input| {
+        let released = owner.is_some_and(|button| input.pointer.button_released(button));
+        if !talk.enabled() || !input.focused {
+            return (None, released);
+        }
+        let mut held = owner;
+        for event in &input.events {
+            match event {
+                egui::Event::WindowFocused(false) => held = None,
+                egui::Event::PointerButton {
+                    button,
+                    pressed: false,
+                    ..
+                } if held == Some(*button) => held = None,
+                egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    pos,
+                    ..
+                } if held.is_none() && talk.is_pointer_button_down_on() && rect.contains(*pos) => {
+                    held = Some(*button);
+                }
+                _ => {}
+            }
+        }
+        (
+            held.filter(|button| input.pointer.button_down(*button)),
+            released,
+        )
     })
 }
 
 impl Talk {
+    /// A hidden viewport can skip painting and deliver its events together on restore.
+    /// Drop the open stream and its samples if the release may have gone to another window.
+    pub(super) fn observe_window(&mut self, input: &egui::RawInput) {
+        if !input.focused
+            || input.viewport().minimized == Some(true)
+            || input.events.contains(&egui::Event::WindowFocused(false))
+        {
+            self.take = None;
+            self.held = false;
+            self.key_held = false;
+            self.pointer_button = None;
+        }
+    }
+
     /// Capture while held and give the clip back on release.
     pub(super) fn press(
         &mut self,
@@ -96,9 +123,14 @@ impl Talk {
         let talk = ui.add(button.sense(egui::Sense::click_and_drag()));
         super::probe::identify(&talk, "ask.talk");
         let key_allowed = ui.memory(|m| m.is_above_modal_layer(talk.layer_id));
-        self.key_held =
-            ui.is_enabled() && ui.input(|i| talk_key_held(i, self.key_held, key_allowed));
-        self.pointer_button = talk_pointer_button(&talk, self.pointer_button);
+        self.key_held = ui.is_enabled()
+            && ui.input(|i| i.focused && talk_key_held(i, self.key_held, key_allowed));
+        let (button, released) = talk_pointer_button(&talk, self.pointer_button);
+        if released && !self.key_held {
+            clip = self.take.take().map(|take| take.stop());
+            self.held = false;
+        }
+        self.pointer_button = button;
         let held = self.pointer_button.is_some() || self.key_held;
         match (held, self.take.take()) {
             // Pressed: open the microphone, once.
