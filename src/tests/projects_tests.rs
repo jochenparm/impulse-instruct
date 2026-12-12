@@ -897,6 +897,89 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
 }
 
 #[test]
+fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
+    use super::journal_tests::{git_ok, git_out, wait_until};
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    if !have_git() {
+        return;
+    }
+    for clear in [false, true] {
+        let home = test_dir("confirmed-cursor-sound");
+        let (conductor, projects) = start(&home);
+        let file = home.join("Pad.kmproj");
+        std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+        projects.import(&file).unwrap();
+        let (slot, plugin, _) = patch(1).pop().unwrap();
+        let owner = plugin.clone();
+        projects.bind_capture(
+            ENGINE,
+            Arc::new(move |epoch, revision, at, _| {
+                if at == CaptureAt::CursorMove {
+                    return Err("source is no longer live".into());
+                }
+                Ok(CapturedStates {
+                    epoch,
+                    revision,
+                    engine_instance: ENGINE,
+                    sequence: 3,
+                    states: Vec::new(),
+                    unavailable: vec![(slot, owner.clone())],
+                    _hold: None,
+                })
+            }),
+        );
+        let view = conductor.view();
+        let send = |sequence, bytes, deferred| {
+            conductor.settled_sound(SettledState {
+                engine_instance: ENGINE,
+                sequence,
+                epoch: view.epoch(),
+                revision: view.session.project.rev,
+                slot,
+                slot_instance: 17,
+                plugin: plugin.clone(),
+                bytes,
+                deferred,
+            })
+        };
+        let length = crate::projects::journal::LARGE_STATE_BYTES + 1;
+        send(2, None, Some(Arc::from(vec![7; length])));
+        if clear {
+            send(3, Some(Vec::new()), None);
+        }
+        send(1, None, Some(Arc::from(vec![9; length + 2])));
+        edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+        let folder = home.join("projects/Pad");
+        wait_until("ordinary edit committed", WAIT, || {
+            git_out(&folder, &["log", "-1", "--format=%s"]).trim() == "Edit"
+        });
+        let sound = folder.join("states/instrument-0.state");
+        if clear {
+            assert!(!sound.exists());
+        } else {
+            assert_eq!(std::fs::read(&sound).unwrap(), [1]);
+        }
+        conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+        projects.close(WAIT).unwrap();
+        let undo = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
+        let parent = format!("{}^:states/instrument-0.state", undo.trim());
+        if clear {
+            assert!(!git_ok(&folder, &["cat-file", "-e", &parent]));
+            assert!(!sound.exists());
+        } else {
+            assert_eq!(
+                git_out(&folder, &["cat-file", "-s", &parent])
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap(),
+                length
+            );
+            assert_eq!(std::fs::read(&sound).unwrap(), vec![7; length]);
+        }
+    }
+}
+
+#[test]
 fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     use super::journal_tests::{git_out, wait_until};
     use crate::engine::supervisor::{CapturedStates, SettledState};

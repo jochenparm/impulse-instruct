@@ -148,10 +148,18 @@ impl SoundOrder {
 pub struct StoredSounds {
     pub(super) states: Vec<Seed>,
     pub(super) cleared: BTreeMap<SlotKey, String>,
+    pub(super) deferred: BTreeMap<SlotKey, (String, Arc<[u8]>)>,
 }
 
 impl StoredSounds {
+    pub(super) fn include_deferred(&mut self) {
+        for (slot, (plugin, bytes)) in std::mem::take(&mut self.deferred) {
+            self.set((slot, plugin, bytes.to_vec()));
+        }
+    }
+
     pub(super) fn set(&mut self, seed: Seed) {
+        self.deferred.remove(&seed.0);
         self.states.retain(|s| s.0 != seed.0);
         if seed.2.is_empty() {
             self.cleared.insert(seed.0, seed.1);
@@ -197,7 +205,7 @@ impl SoundUpdate {
     pub(super) fn apply(self, project: &Project, known: &mut StoredSounds) {
         let owners = super::file::slots(project);
         match self {
-            Self::Stored => {}
+            Self::Stored => known.include_deferred(),
             Self::Complete {
                 states,
                 unavailable,
@@ -219,9 +227,12 @@ impl SoundUpdate {
                     let state = if missing && cleared {
                         None
                     } else if missing {
-                        previous
+                        known
+                            .deferred
                             .remove(&slot)
-                            .filter(|s| s.1 == plugin)
+                            .filter(|(owner, _)| owner == plugin)
+                            .map(|(owner, bytes)| (slot, owner, bytes.to_vec()))
+                            .or_else(|| previous.remove(&slot).filter(|s| s.1 == plugin))
                             .or(captured)
                     } else {
                         captured
