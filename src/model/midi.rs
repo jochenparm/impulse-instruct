@@ -108,15 +108,15 @@ pub struct MidiPoint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Ramp {
+pub(crate) struct Ramp {
     from: i16,
     to: i16,
     len: u32,
-    offset: u32,
+    pub(crate) offset: u32,
 }
 
 impl Ramp {
-    fn value(self, elapsed: u32) -> i16 {
+    pub(crate) fn value(self, elapsed: u32) -> i16 {
         let t = i64::from(self.offset + elapsed);
         let len = i64::from(self.len);
         let value = i64::from(self.from) * (len - t) + i64::from(self.to) * t;
@@ -134,7 +134,7 @@ impl MidiPoint {
         }
     }
 
-    fn line(self, next: Self) -> Ramp {
+    pub(crate) fn line(self, next: Self) -> Ramp {
         let len = next.tick - self.tick;
         self.ramp
             .filter(|r| len <= r.len - r.offset && r.value(len) == next.value)

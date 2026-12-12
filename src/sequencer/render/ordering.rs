@@ -58,7 +58,7 @@ impl Queued {
                     || matches!(entry.event.kind, EventKind::NoteOff { .. });
                 if cut {
                     segment += 1;
-                    floor = if pressed { 8 } else { 6 };
+                    floor = if pressed { 9 } else { 7 };
                 }
                 entry.segment = segment;
                 entry.floor = floor;
@@ -88,24 +88,24 @@ impl Queued {
         list.sort_unstable_by_key(|entry| {
             let e = entry.event;
             let (rank, order) = match e.kind {
-                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => (8, 0),
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => (9, 0),
                 EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
                 EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
-                    (1, 0)
+                    (4, 0)
                 }
-                EventKind::Param { .. } => (2, 0),
+                EventKind::Param { .. } => (5, 0),
+                EventKind::ModParam { value: Some(_), .. } => (6, 0),
                 EventKind::Expression(expression) => {
                     let rank = match expression.message {
-                        Msg::Control { controller: 0, .. } => 3,
-                        Msg::Control { controller: 32, .. } => 4,
-                        Msg::Program { .. } => 5,
-                        _ => 6,
+                        Msg::Control { controller: 0, .. } => 1,
+                        Msg::Control { controller: 32, .. } => 2,
+                        Msg::Program { .. } => 3,
+                        _ => 7,
                     };
                     (rank, expression.order)
                 }
-                EventKind::ModParam { value: Some(_), .. }
-                | EventKind::ModCc { value: Some(_), .. } => (6, 0),
-                EventKind::NoteOn { pitch, .. } => (7, usize::from(pitch)),
+                EventKind::ModCc { value: Some(_), .. } => (7, 0),
+                EventKind::NoteOn { pitch, .. } => (8, usize::from(pitch)),
             };
             (
                 e.frame,

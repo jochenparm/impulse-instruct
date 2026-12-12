@@ -28,6 +28,7 @@ impl SongPlay {
         let mut length = 0;
         let mut boundaries = Vec::new();
         let mut lanes: BTreeMap<TrackId, Vec<TrackPlay>> = BTreeMap::new();
+        let mut midi = BTreeMap::new();
         for slot in &project.song.slots {
             if slot.bars == 0 {
                 continue;
@@ -52,6 +53,10 @@ impl SongPlay {
                             duration: None,
                             offset: 0,
                             automation: Arc::new(c.automation.clone()),
+                            midi: midi
+                                .entry(clip)
+                                .or_insert_with(|| Arc::new(c.midi_lanes()))
+                                .clone(),
                         });
                     }
                 }
@@ -74,6 +79,7 @@ impl SongPlay {
         let region = project.loop_region.filter(|r| r.start < r.end);
         let mut boundaries = Vec::new();
         let mut lanes = BTreeMap::new();
+        let mut midi = BTreeMap::new();
         for track in &project.tracks {
             if transport.overrides.contains(&track.id) || !track.mix.audible(any_solo) {
                 continue;
@@ -91,6 +97,10 @@ impl SongPlay {
                         offset: p.offset,
                         notes: clip.notes.clone(),
                         automation: Arc::new(clip.automation.clone()),
+                        midi: midi
+                            .entry(clip.id)
+                            .or_insert_with(|| Arc::new(clip.midi_lanes()))
+                            .clone(),
                     });
                 }
             }
