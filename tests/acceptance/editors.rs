@@ -82,6 +82,8 @@ fn ci_piano_roll_key_and_chords() {
         },
     );
 
+    app.shot("piano-roll-d-dorian");
+
     // Use the gap between the two painted seed notes. The keyboard row supplies
     // the pitch even when folding changes the vertical spacing of the grid.
     let click_pitch = |pitch| {
@@ -152,6 +154,20 @@ fn ci_piano_roll_key_and_chords() {
     app.until("one Undo removes exactly the stamped triad", 5.0, |a| {
         (notes(a) == before_chord && crate::producer::project(a)["key"] == key).then_some(())
     });
+    app.click(&app.by_id(&id("scale.root")));
+    app.click(&app.by_id(&id("scale.root.none")));
+    app.until(
+        "clearing the project key restores chromatic rows",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            (crate::producer::project(a)["key"].is_null()
+                && tree.by_id(&id("roll.pitch.61")).is_some()
+                && tree.by_id(&id("scale.fold"))?.disabled)
+                .then_some(())
+        },
+    );
+    assert_eq!(notes(&app), before_chord);
 }
 
 #[test]

@@ -70,6 +70,8 @@ Distinguish these states with both shape and text. Empty slots are recessed. Sto
 
 **Timeline and clip detail.** Reserve 208 points for track labels. The overview shows the visible range, with sections, bar ruler and tempo changes aligned to the lanes. Clips retain their track colour, name and miniature while they move. Continuous zoom keeps the pointer’s tick anchored. The piano roll, steps and automation share the selected clip. Show selection outlines, the edit grid, velocity or value lane and an inspector for multi-selection. A prepared change carries its author and landing bar. Draw its preview from the conductor’s upcoming project.
 
+In the piano roll, choosing a project key highlights the scale rows and gives root rows the track colour. Fold to scale shows just those pitches. New notes snap to the scale. The chord tool places the selected chord on the drawn root in one undo step.
+
 **Device detail and Studio.** Lay out the selected track’s instrument and insert cards in signal order. Show each parameter’s name and value. The knob arc follows the track colour, a dotted secondary arc shows modulation and an agent ring identifies a prepared change. Studio brings together MIDI monitoring, routing and devices.
 
 **Stage.** Use large current and next section names, a central numeric clock and one card per agent. A card names the part, its status and when it lands. The heat control changes the warmth behind the cards. Keep song position, countdowns and performance figures legible across the room.
