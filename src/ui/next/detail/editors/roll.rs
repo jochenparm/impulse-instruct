@@ -25,6 +25,7 @@ enum Motion {
 
 #[derive(Default)]
 pub(super) struct Roll {
+    previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
     pending: Option<(Field, f64)>,
     drawn: Option<Receiver<Result<Done, Refusal>>>,
@@ -174,7 +175,22 @@ impl Roll {
             return;
         }
         let axis = view.navigate(&response, rect, ctx, zoom, true);
-        let rows = Rows::sized(rect, view.low, tokens::SPACE_MD);
+        let mut rows = Rows::sized(rect, view.low, tokens::SPACE_MD);
+        // Keep a visible selection in view when the header or inspector takes another row.
+        // An explicit pitch scroll still wins, even while the panel is resizing.
+        if let Some((low, count)) = self.previous_pitch_rows
+            && rows.low == low
+            && rows.count < count
+            && let Some(high) = clip
+                .notes
+                .iter()
+                .filter(|n| selected_ids.contains(&n.id) && n.pitch >= low && n.pitch - low < count)
+                .map(|n| n.pitch)
+                .max()
+        {
+            rows.low = rows.low.max(high.saturating_sub(rows.count - 1));
+        }
+        self.previous_pitch_rows = Some((rows.low, rows.count));
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
