@@ -244,6 +244,14 @@ impl Payload {
                                 notes: material.clip.notes.iter().map(note_spec).collect(),
                             });
                         }
+                        for (lane, points) in material.clip.midi_lanes() {
+                            cmds.push(Command::SetMidiLane {
+                                clip: id,
+                                lane,
+                                points,
+                                allow_tail: true,
+                            });
+                        }
                         for (a, device) in material.clip.automation.iter().zip(&material.devices) {
                             let target = if let Some(inserts) = new_strips.get(&track) {
                                 ParamTarget {

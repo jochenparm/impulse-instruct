@@ -16,6 +16,9 @@ fn ci_edit_clipboard_cross_project() {
             {"cmd":"add_track","name":"Keys"},
             {"cmd":"add_clip","track":0,"name":"Answer","notes":[{"start":120,"len":240,"pitch":62,"vel":74,"prob":0.5,"ratchet":2}]},
             {"cmd":"set_automation","clip":1,"target":{"id":7},"points":[{"tick":480,"value":0.25}]},
+            {"cmd":"set_midi_lane","clip":1,"lane":{"kind":"cc","controller":74},"points":[
+                {"tick":120,"value":17,"shape":"linear"},{"tick":720,"value":94,"shape":"step"}
+            ]},
             {"cmd":"add_scene","name":"Verse"},
             {"cmd":"set_scene_clip","track":0,"scene":2,"clip":1},
             {"cmd":"add_clip","track":0,"name":"Turn","notes":[{"start":960,"len":480,"pitch":67}]},
@@ -67,7 +70,16 @@ fn ci_edit_clipboard_cross_project() {
             .iter()
             .find(|c| &c["id"] == id)
             .unwrap();
-        json!([clip["name"], clip["len"], clip["notes"], clip["automation"]])
+        if row == 0 {
+            assert_eq!(clip["midi"][1]["value"], 94);
+        }
+        json!([
+            clip["name"],
+            clip["len"],
+            clip["notes"],
+            clip["automation"],
+            clip["midi"]
+        ])
     };
     for row in 0..2 {
         assert_eq!(contents(&pasted, row), contents(&source, row));
