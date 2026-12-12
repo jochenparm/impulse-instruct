@@ -738,7 +738,11 @@ fn a_drag_in_the_clap_editor_is_one_gain_gesture() {
         let notices = helper.notices.iter();
         notices
             .filter_map(|n| match n {
-                Notice::ParamEdit { id, edit } if *id == gain => Some(*edit),
+                Notice::ParamEdit {
+                    id,
+                    edit,
+                    at_ns: Some(_),
+                } if *id == gain => Some(*edit),
                 _ => None,
             })
             .collect()
@@ -837,17 +841,14 @@ fn a_clap_replacement_keeps_native_edits_with_their_sound() {
         for _ in 0..2 {
             s.helper.request(Request::Ping, &[]).unwrap();
         }
-        let source_value = Notice::ParamEdit {
-            id: Plugin::Clap.param(0),
-            edit: Edit::Value(0.75),
+        let source_value = |n: &Notice| {
+            matches!(n, Notice::ParamEdit {
+            id, edit: Edit::Value(0.75), ..
+        } if *id == Plugin::Clap.param(0))
         };
         if success {
             assert!(
-                !s.helper
-                    .notices
-                    .iter()
-                    .skip(at_reply)
-                    .any(|n| n == &source_value),
+                !s.helper.notices.iter().skip(at_reply).any(source_value),
                 "old gain crossed the replacement reply"
             );
             if preset {
@@ -862,13 +863,12 @@ fn a_clap_replacement_keeps_native_edits_with_their_sound() {
             }
         } else {
             assert!(
-                s.helper.notices.contains(&source_value),
+                s.helper.notices.iter().any(source_value),
                 "failed replacement lost its source value"
             );
-            assert!(s.helper.notices.contains(&Notice::ParamEdit {
-                id: Plugin::Clap.param(0),
-                edit: Edit::End
-            }));
+            assert!(s.helper.notices.iter().any(|n| matches!(n,
+                Notice::ParamEdit { id, edit: Edit::End, at_ns: Some(_) }
+                    if *id == Plugin::Clap.param(0))));
         }
     }
 }

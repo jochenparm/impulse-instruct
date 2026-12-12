@@ -57,12 +57,9 @@ fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
     // The editor completes a gesture before GetParams can sample the replacement.
     sine_editor_button(&title, 192, true);
     sine_editor_button(&title, 192, false);
-    let end = Notice::ParamEdit {
-        id: 1,
-        edit: Edit::End,
-    };
     let deadline = Instant::now() + wait;
-    while !slot.helper().unwrap().notices.contains(&end) {
+    while !slot.helper().unwrap().notices.iter().any(|n| matches!(n,
+        Notice::ParamEdit { id: 1, edit: Edit::End, at_ns: Some(_) })) {
         slot.request(Request::FlushEditorEdits, &[]).unwrap();
         assert!(Instant::now() < deadline, "missing native gain release");
     }

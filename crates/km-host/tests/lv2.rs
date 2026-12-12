@@ -286,11 +286,8 @@ fn a_parameter_change_reaches_the_plugin_and_is_reported() {
     rig.run(SECOND / 8, &[set_param(bypass, 1.0)], silence);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(rig.params()[bypass as usize].value, 0.0);
-    let snapped_back = Notice::ParamEdit {
-        id: bypass,
-        edit: Edit::Value(0.0),
-    };
-    assert_eq!(rig.helper.notices.make_contiguous(), [snapped_back]);
+    assert!(matches!(rig.helper.notices.make_contiguous(),
+        [Notice::ParamEdit { id, edit: Edit::Value(0.0), at_ns: Some(_) }] if *id == bypass));
 }
 
 #[test]

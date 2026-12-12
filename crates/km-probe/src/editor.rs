@@ -296,7 +296,7 @@ fn drag(screen: &Screen, editor: &mut Editor) -> Result<(), String> {
                 .notices()?
                 .into_iter()
                 .filter_map(|n| match n {
-                    Notice::ParamEdit { id, edit } => Some((id, edit)),
+                    Notice::ParamEdit { id, edit, .. } => Some((id, edit)),
                     _ => None,
                 })
                 .collect();

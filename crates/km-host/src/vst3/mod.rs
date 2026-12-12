@@ -407,7 +407,7 @@ impl Backend for Vst3Backend {
 
     fn idle(&mut self, host: &mut Host) {
         self.sync_from_audio();
-        for (id, gesture) in self.handler.take_edits() {
+        for (id, gesture, at_ns) in self.handler.take_edits() {
             let edit = match gesture {
                 Gesture::Begin => Edit::Begin,
                 Gesture::Value(normalized) => {
@@ -416,7 +416,11 @@ impl Backend for Vst3Backend {
                 }
                 Gesture::End => Edit::End,
             };
-            host.notices.push(Notice::ParamEdit { id, edit });
+            host.notices.push(Notice::ParamEdit {
+                id,
+                edit,
+                at_ns: Some(at_ns),
+            });
             if edit == Edit::End {
                 host.notices.push(Notice::StateDirty);
             }
