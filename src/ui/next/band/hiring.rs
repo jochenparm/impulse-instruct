@@ -341,7 +341,7 @@ mod tests {
         let choose = |hiring: &mut Hiring| {
             let view = h.view();
             let track = view.session.project.track(KEYS).unwrap();
-            hiring.tracks.insert(KEYS, (track.name.clone(), track.role));
+            hiring.tracks.insert(KEYS, track.allocation.clone());
         };
         // An empty transaction lands after anything the release sent.
         let owner = || {
