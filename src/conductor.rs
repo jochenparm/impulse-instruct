@@ -1210,6 +1210,8 @@ pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
 
 /// Give the tracks `after` holds and `before` does not, in their order, the
 /// allocations in `tracks`; a track beyond them adds its own to `tracks`.
+// shortcut: pairs by order, which holds while every command that adds tracks
+// appends them (AddTrack, ImportMidi); pair by command position once one inserts.
 fn adopt_track_allocations(before: &Project, after: &mut Project, tracks: &mut Vec<Arc<()>>) {
     let added = after.tracks.iter_mut().filter(|t| {
         !before
