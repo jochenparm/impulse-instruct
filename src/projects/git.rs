@@ -485,7 +485,7 @@ impl Git {
         self.reference("refs/heads/main")
     }
 
-    fn reference(&self, reference: &str) -> Result<Option<String>, Fail> {
+    pub(super) fn reference(&self, reference: &str) -> Result<Option<String>, Fail> {
         let out = self.run(&["for-each-ref", "--format=%(objectname)", reference])?;
         let oid = String::from_utf8_lossy(&out).trim().to_owned();
         if !oid.is_empty() {

@@ -2217,3 +2217,189 @@ fn branches_checkpoints_and_redo_choices_survive_a_restart() {
         "4"
     );
 }
+
+#[test]
+fn an_unreadable_past_step_leaves_the_checked_cursor_available() {
+    use super::journal_tests::git_out;
+    use crate::conductor::CursorAction;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("cold-damaged-step");
+    let (h, p) = start(&home);
+    let folder = home.join("projects").join(p.status().name);
+    let root = h.view().current_step;
+    edit(&h, vec![Command::SetTempo { bpm: 101.0 }]);
+    let old = h.view().current_step;
+    p.checkpoint("Old", Author::User).unwrap();
+    let blob = git_out(&folder, &["rev-parse", "HEAD:project.json"]);
+    edit(&h, vec![Command::SetTempo { bpm: 111.0 }]);
+    let cursor = h.view().current_step;
+    p.close(WAIT).unwrap();
+    drop((h, p));
+    let blob = blob.trim();
+    std::fs::remove_file(
+        folder
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]),
+    )
+    .unwrap();
+
+    let (h, p) = start(&home);
+    let v = h.view();
+    assert_eq!(v.current_step, cursor);
+    assert_eq!(v.session.project.tempo.bpm, 111.0);
+    assert_eq!(v.checkpoints["Old"], old);
+    assert!(
+        v.history_tree
+            .iter()
+            .all(|s| s.has_snapshot == (s.id == cursor))
+    );
+    let reason = h
+        .move_history(CursorAction::GoTo(old))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap_err();
+    assert!(reason.contains(&format!("History step {old} could not be loaded")));
+    assert!(reason.contains("project.json"), "{reason}");
+    assert_eq!(h.view().history_notice.as_deref(), Some(reason.as_str()));
+    assert_eq!(h.view().current_step, cursor);
+    assert_eq!(h.view().session.project.tempo.bpm, 111.0);
+    assert!(
+        h.move_history(CursorAction::GoTo(root))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(h.view().current_step, root);
+    p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_before_load_observation_updates_only_the_current_step() {
+    use super::journal_tests::git_out;
+    use crate::projects::sound::SoundUpdate;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("passive-sound");
+    let (h, p) = start(&home);
+    let folder = home.join("projects").join(p.status().name);
+    edit(
+        &h,
+        vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:test.synth".into()),
+            },
+        ],
+    );
+    p.checkpoint("Before loading", Author::User).unwrap();
+    let head = git_out(&folder, &["rev-parse", "HEAD"]);
+    let state = |h: &Conductor| {
+        let v = h.view();
+        (
+            v.session.project.rev,
+            v.current_step,
+            v.history_tree.len(),
+            v.undo.clone(),
+        )
+    };
+    let observe = |h: &Conductor, bytes: Vec<u8>| {
+        let (slot, plugin, _) = patch(1).pop().unwrap();
+        h.persist_sounds(
+            h.view().session.project.rev,
+            None,
+            SoundUpdate::BeforeLoad(vec![(slot, plugin, bytes)]),
+            None,
+        )
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    };
+    let before = state(&h);
+    observe(&h, vec![7]);
+    assert_eq!(state(&h), before);
+    assert_eq!(h.view().history_sounds.seeds(), patch(7));
+    assert_eq!(
+        std::fs::read(folder.join("states/instrument-0.state")).unwrap(),
+        [7]
+    );
+    p.close(WAIT).unwrap();
+    drop((h, p));
+    let (h, p) = start(&home);
+    assert_eq!(h.view().checkpoints["Before loading"], before.1);
+    assert_eq!(h.view().current_step, before.1);
+    assert_eq!(h.view().history_sounds.seeds(), patch(7));
+    let reopened = state(&h);
+    observe(&h, Vec::new());
+    assert_eq!(state(&h), reopened);
+    assert!(!folder.join("states/instrument-0.state").exists());
+    p.close(WAIT).unwrap();
+    drop((h, p));
+    let (h, p) = start(&home);
+    assert_eq!(h.view().current_step, before.1);
+    assert!(h.view().history_sounds.seeds().is_empty());
+    assert_eq!(git_out(&folder, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+        before.2.to_string()
+    );
+    observe(&h, vec![4]);
+    p.close(WAIT).unwrap();
+    drop((h, p));
+    std::fs::write(folder.join("states/instrument-0.state"), [5]).unwrap();
+    let (h, p) = start(&home);
+    assert_eq!(h.view().history_sounds.seeds(), patch(5));
+    assert_ne!(h.view().current_step, before.1);
+    assert_eq!(h.view().undo.as_deref(), Some("Edited outside"));
+    p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn retrying_a_blocked_journal_preserves_each_landed_step() {
+    use super::journal_tests::{git_out, wait_until};
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("blocked-history");
+    let (h, p) = start(&home);
+    let folder = home.join("projects").join(p.status().name);
+    p.checkpoint("Start", Author::User).unwrap();
+    let pending = folder.join("local/write-set");
+    std::fs::write(&pending, b"blocked").unwrap();
+    let mut steps = Vec::new();
+    for bpm in [101.0, 111.0, 121.0] {
+        edit(&h, vec![Command::SetTempo { bpm }]);
+        steps.push((h.view().current_step, bpm));
+    }
+    wait_until("writer error", WAIT, || p.status().error.is_some());
+    assert_eq!(h.view().session.project.tempo.bpm, 121.0);
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(h.view().session.project.tempo.bpm, 111.0);
+    edit(&h, vec![Command::SetTempo { bpm: 131.0 }]);
+    let branch = h.view().current_step;
+    std::fs::remove_file(pending).unwrap();
+    p.close(WAIT).unwrap();
+    drop((h, p));
+    let (h, p) = start(&home);
+    assert_eq!(h.view().current_step, branch);
+    assert_eq!(
+        git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+        "5"
+    );
+    for (id, bpm) in steps {
+        h.go_to(id).recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().session.project.tempo.bpm, bpm);
+    }
+    p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

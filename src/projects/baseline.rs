@@ -32,7 +32,11 @@ fn digest(files: &Files) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub(super) fn between(original: &Files, observed: &Files) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn between(
+    original: &Files,
+    observed: &Files,
+    replaces: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let mut values = BTreeMap::new();
     for (path, bytes) in tracked(observed) {
         if original.get(path) != Some(bytes) {
@@ -44,7 +48,7 @@ pub(super) fn between(original: &Files, observed: &Files) -> Result<Option<Vec<u
             values.insert(path.clone(), None);
         }
     }
-    if values.is_empty() {
+    if values.is_empty() && !replaces {
         return Ok(None);
     }
     serde_json::to_vec(&BeforeImage {
@@ -75,6 +79,32 @@ pub(super) fn apply(files: &mut Files) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Recognize a materialized before-image only if the journal's ref vouches for it.
+pub(super) fn matches_cursor(
+    git: &super::git::Git,
+    oid: &str,
+    mut tree: Files,
+    disk: &Files,
+) -> Result<bool, super::git::Fail> {
+    if tracked(&tree).eq(tracked(disk)) {
+        return Ok(true);
+    }
+    let Some(local) = disk.get(FILE) else {
+        return Ok(false);
+    };
+    let reference = format!("{REFS}/{oid}");
+    let Some(blob) = git.reference(&reference)? else {
+        return Ok(false);
+    };
+    let saved = git.run(&["cat-file", "blob", &blob])?;
+    if &saved != local {
+        return Ok(false);
+    }
+    tree.insert(FILE.into(), saved);
+    apply(&mut tree)?;
+    Ok(tracked(&tree).eq(tracked(disk)))
 }
 
 /// A checkpoint or local performance change at this same step keeps the original Git tree.

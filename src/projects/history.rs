@@ -233,42 +233,26 @@ impl Catalog {
         Ok(Snapshot::new(content.project, content.states))
     }
 
-    pub fn opened(&self, git: &Git) -> Result<Option<SavedHistory>, Fail> {
-        let Some(cursor) = self.cursor else {
-            return Ok(None);
-        };
-        let mut warm: BTreeSet<_> = self
+    /// The folder supplies the cursor. Other steps load on the journal worker when selected.
+    pub fn opened(&self) -> Option<SavedHistory> {
+        let cursor = self.cursor?;
+        let records = self
             .nodes
-            .keys()
-            .rev()
-            .take(crate::conductor::UNDO_DEPTH)
-            .copied()
-            .collect();
-        warm.insert(cursor);
-        if let Some((&root, _)) = self.nodes.iter().find(|(_, n)| n.parent.is_none()) {
-            warm.insert(root);
-        }
-        let mut records = Vec::with_capacity(self.nodes.len());
-        for (&id, n) in &self.nodes {
-            let snapshot = if warm.contains(&id) && id != cursor {
-                Some(self.snapshot(git, id)?)
-            } else {
-                None
-            };
-            records.push(StepRecord {
+            .iter()
+            .map(|(&id, n)| StepRecord {
                 id,
                 parent: n.parent,
                 author: n.author.clone(),
                 label: n.label.clone(),
                 rev: n.rev,
                 last_child: self.choices.get(&id).copied(),
-                snapshot,
-            });
-        }
-        Ok(Some(SavedHistory {
+                snapshot: None,
+            })
+            .collect();
+        Some(SavedHistory {
             records,
             cursor,
             checkpoints: self.checkpoints.clone(),
-        }))
+        })
     }
 }

@@ -32,6 +32,31 @@ impl Sounds {
             .collect()
     }
 
+    pub(crate) fn stored(mut self) -> Self {
+        if self.0.values().any(|(_, bytes)| bytes.is_empty()) {
+            Arc::make_mut(&mut self.0).retain(|_, (_, bytes)| !bytes.is_empty());
+        }
+        self
+    }
+
+    /// Reuse the unchanged state of each slot when the writer freezes another revision.
+    pub(crate) fn replace_stored(&mut self, seeds: Vec<Seed>) {
+        let map = seeds
+            .into_iter()
+            .filter(|(_, _, bytes)| !bytes.is_empty())
+            .map(|(key, plugin, bytes)| {
+                let sound = match self.0.get(&key) {
+                    Some((owner, previous)) if *owner == plugin && previous.as_ref() == bytes => {
+                        previous.clone()
+                    }
+                    _ => Arc::from(bytes),
+                };
+                (key, (plugin, sound))
+            })
+            .collect();
+        self.0 = Arc::new(map);
+    }
+
     fn update(&mut self, project: &Project, mut capture: CapturedSounds) {
         let map = Arc::make_mut(&mut self.0);
         let owners = all_slots(project);
@@ -65,15 +90,18 @@ impl Sounds {
         &self,
         project: &Project,
         update: &crate::projects::sound::SoundUpdate,
-    ) -> Option<Self> {
+    ) -> Option<PreparedSounds> {
         let captured = CapturedSounds::from_update(update)?;
         let mut next = self.clone();
         next.update(project, captured);
-        (next != *self).then_some(next)
+        Some(PreparedSounds {
+            before: self.clone(),
+            changed: (next != *self).then_some(next),
+        })
     }
 
     /// Keep a sound only if the new project still has the same allocation in that slot.
-    fn keep(&mut self, before: &Project, after: &Project) {
+    pub(crate) fn keep(&mut self, before: &Project, after: &Project) {
         if self.0.is_empty() {
             return;
         }
@@ -104,6 +132,32 @@ impl Sounds {
     }
 }
 
+/// Complete captures are compared off the conductor. Sparse observations can arrive
+/// at the same revision and must be applied to the latest observation of other slots.
+pub struct PreparedSounds {
+    before: Sounds,
+    changed: Option<Sounds>,
+}
+
+impl PreparedSounds {
+    pub(super) fn resolve(
+        self,
+        current: &Sounds,
+        project: &Project,
+        update: &crate::projects::sound::SoundUpdate,
+    ) -> Result<Option<Sounds>, String> {
+        if Arc::ptr_eq(&self.before.0, &current.0) {
+            Ok(self.changed)
+        } else if matches!(update, crate::projects::sound::SoundUpdate::BeforeLoad(_)) {
+            Ok(current
+                .after_capture(project, update)
+                .and_then(|capture| capture.changed))
+        } else {
+            Err("The project changed during capture".into())
+        }
+    }
+}
+
 /// The capture thread shares the blobs before sending the conductor its receipt.
 pub struct CapturedSounds {
     states: SlotSounds,
@@ -124,6 +178,10 @@ impl CapturedSounds {
         Some(Self {
             states: states
                 .iter()
+                .filter(|(_, _, bytes)| {
+                    unavailable.is_some()
+                        || crate::projects::journal::keep_state(bytes.len(), false)
+                })
                 .map(|(key, plugin, bytes)| (*key, (plugin.clone(), Arc::from(bytes.as_slice()))))
                 .collect(),
             unavailable,
@@ -458,6 +516,69 @@ mod tests {
             "synth".into(),
             bytes,
         )
+    }
+
+    #[test]
+    fn observations_prepared_at_the_same_revision_keep_both_slots() {
+        let session = Session {
+            project: project(),
+            ..Session::default()
+        };
+        let tx = Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Second synth".into(),
+            cmds: vec![
+                Command::AddTrack {
+                    name: "Lead".into(),
+                    role: None,
+                },
+                Command::SetInstrument {
+                    track: TrackId(1),
+                    plugin: Some("synth".into()),
+                },
+            ],
+        };
+        let project = apply_tx(session, &tx, 0).unwrap().session.project;
+        let a = seed(vec![2]);
+        let b = (
+            SlotKey::Instrument { track: TrackId(1) },
+            "synth".into(),
+            vec![3],
+        );
+        let first = SoundUpdate::BeforeLoad(vec![a.clone()]);
+        let second = SoundUpdate::BeforeLoad(vec![b.clone()]);
+        let original = Sounds::default();
+        let pending = original.after_capture(&project, &second).unwrap();
+        let current = original
+            .after_capture(&project, &first)
+            .unwrap()
+            .resolve(&original, &project, &first)
+            .unwrap()
+            .unwrap();
+        let merged = pending
+            .resolve(&current, &project, &second)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.seeds(), vec![a, b]);
+    }
+
+    #[test]
+    fn queued_revisions_share_unchanged_sound_bytes() {
+        let (slot, _, _) = seed(vec![]);
+        let other = SlotKey::Instrument { track: TrackId(1) };
+        let mut stored = Sounds::from_seeds(vec![
+            seed(vec![9; LARGE_STATE_BYTES]),
+            (other, "lead".into(), vec![1]),
+        ]);
+        let first = stored.clone();
+        stored.replace_stored(vec![
+            seed(vec![9; LARGE_STATE_BYTES]),
+            (other, "lead".into(), vec![2]),
+        ]);
+        assert!(Arc::ptr_eq(&first.0[&slot].1, &stored.0[&slot].1));
+        assert_eq!(&*first.0[&other].1, &[1]);
+        assert_eq!(&*stored.0[&other].1, &[2]);
     }
 
     #[test]
