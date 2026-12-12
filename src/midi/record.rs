@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::command::{MAX_CLIP_TICKS, NoteSpec};
-use crate::model::TrackId;
+use crate::model::{Meter, TrackId, bar_ticks};
 
 /// Notes as they were played: start, end, key, velocity (ticks may be
 /// fractions; a count-in may make them negative).
@@ -40,19 +40,20 @@ impl Take {
         }
     }
 
-    /// The take as a clip of whole `bar`s: it starts on the bar its first
-    /// note starts in, its notes in clip ticks (at least one tick long),
-    /// keys still held end at `end`.  `None` without a note.  A take
-    /// longer than the longest clip keeps what fits.
-    pub fn finish(mut self, end: f64, bar: u32) -> Option<(u32, Vec<NoteSpec>)> {
+    /// The take as a clip of whole bars of the project's time signature: it
+    /// starts on the line of the bar (of `bars`) its first note starts in,
+    /// its notes in clip ticks (at least one tick long), keys still held end
+    /// at `end`.  `None` without a note.  A take longer than the longest clip
+    /// keeps what fits.
+    pub fn finish(mut self, end: f64, bars: Meter<'_>) -> Option<(u32, Vec<NoteSpec>)> {
         let held: Vec<(u8, (f64, u8))> = self.held.drain().collect();
         for (key, (start, velocity)) in held {
             self.notes.push((start, end.max(start), key, velocity));
         }
         self.notes
             .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        let bar = bar.max(1);
-        let origin = (self.notes.first()?.0 / f64::from(bar)).floor() * f64::from(bar);
+        let bar = bar_ticks(bars.num, bars.den);
+        let origin = bars.bar_start(self.notes.first()?.0.max(0.0) as u64) as f64;
         let longest = MAX_CLIP_TICKS / bar * bar;
         let notes: Vec<NoteSpec> = self
             .notes

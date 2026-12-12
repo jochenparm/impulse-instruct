@@ -492,26 +492,23 @@ fn the_time_left_runs_out_at_the_bar_line_and_only_while_playing() {
     let ms = |left: Option<Duration>| left.map(|d| d.as_millis());
     let steady = |from: f64, to: f64| (to - from).max(0.0) / 1920.0;
     assert_eq!(
-        ms(until_bar(Some(playing), after(1700), (1, 3840), steady)),
+        ms(until_bar(Some(playing), after(1700), 3840, steady)),
         Some(300)
     );
     assert_eq!(
-        ms(until_bar(Some(playing), after(2500), (1, 3840), steady)),
+        ms(until_bar(Some(playing), after(2500), 3840, steady)),
         Some(0)
     );
     assert_eq!(
-        ms(until_bar(Some(playing), after(1700), (2, 3840), steady)),
+        ms(until_bar(Some(playing), after(1700), 7680, steady)),
         Some(2300)
     );
     let stopped = Anchor {
         rate: 0.0,
         ..playing
     };
-    assert_eq!(
-        until_bar(Some(stopped), after(500), (1, 3840), steady),
-        None
-    );
-    assert_eq!(until_bar(None, after(500), (1, 3840), steady), None);
+    assert_eq!(until_bar(Some(stopped), after(500), 3840, steady), None);
+    assert_eq!(until_bar(None, after(500), 3840, steady), None);
 }
 
 #[test]
@@ -542,7 +539,7 @@ fn the_time_left_to_a_bar_line_follows_a_ramp() {
         end: None,
     };
     let view = handle.view();
-    let left = until_bar(Some(heard), at, (4, 3840), |from, to| {
+    let left = until_bar(Some(heard), at, 4 * 3840, |from, to| {
         view.seconds_between(from, to)
     });
     let expected = 60.0 / 960.0 * 30_720.0 / 90.0 * 1.5f64.ln();

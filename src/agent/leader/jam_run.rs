@@ -67,14 +67,11 @@ impl Leader {
                 stopped.clone(),
             );
         }
-        let bar = if playing {
-            (tick / f64::from(tempo.bar_ticks())) as u32
-        } else {
-            0
-        };
+        let bars = view.session.project.bars(&view.session.perf);
+        let at = if playing { tick.max(0.0) as u64 } else { 0 };
         let state = JamState {
-            section_start: bar,
-            section_bars: section_bars(self.heat, tempo.bpm, tempo.num),
+            section_start: bars.bar_of(at) as u32,
+            section_bars: section_bars(self.heat, tempo.bpm, bars.signature_at(at).0),
             ..JamState::default()
         };
         self.jam_generation += 1;
@@ -110,10 +107,12 @@ impl Leader {
         let view = self.conductor.view();
         let project = &view.session.project;
         let tempo = project.tempo;
+        let bars = project.bars(&view.session.perf);
+        let at = tick.max(0.0) as u64;
         let clock = JamClock {
-            bar: (tick / f64::from(tempo.bar_ticks())) as u32,
+            bar: bars.bar_of(at) as u32,
             bpm: tempo.bpm,
-            beats_per_bar: tempo.num,
+            beats_per_bar: bars.signature_at(at).0,
         };
         let guards = Guards {
             affordable: within_budget(

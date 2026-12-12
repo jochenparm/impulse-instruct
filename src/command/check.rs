@@ -27,6 +27,22 @@ pub fn check(project: &Project) -> Result<(), String> {
         }
         last = change.tick;
     }
+    let mut last = 1;
+    for change in &project.meter_changes {
+        let signature = Tempo {
+            num: change.num,
+            den: change.den,
+            ..project.tempo
+        };
+        if change.bar <= last || tempo(&signature).is_err() {
+            return Err(format!(
+                "meter changes come after bar 1, one a bar, in order, in a time signature: \
+                 not {}/{} at bar {}",
+                change.num, change.den, change.bar
+            ));
+        }
+        last = change.bar;
+    }
     for track in &project.tracks {
         self::track(project, track).map_err(|why| format!("{}: {why}", track.id))?;
     }

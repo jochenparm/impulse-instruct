@@ -12,7 +12,7 @@ use crate::command::digest::{LogEntry, summarize};
 use crate::command::{At, Author, Command, Session, Transaction};
 use crate::conductor::{Shared, View};
 use crate::engine::params::Parameters;
-use crate::model::{Project, SceneId, Track, TrackId};
+use crate::model::{Meter, Project, SceneId, Track, TrackId};
 
 use super::PRODUCER;
 use super::schedule::{JamState, Next};
@@ -118,7 +118,13 @@ impl Jam {
         }
     }
 
-    pub(super) fn sections(&mut self, project: &Project, playing: bool, tick: f64) -> Sections {
+    pub(super) fn sections(
+        &mut self,
+        project: &Project,
+        bars: Meter<'_>,
+        playing: bool,
+        tick: f64,
+    ) -> Sections {
         if let Some(launch) = &self.launching {
             match launch.landing.get() {
                 Some(Some(at)) if !playing || tick >= *at as f64 => {
@@ -127,9 +133,7 @@ impl Jam {
                 Some(None) => {}
                 landing => {
                     let switch_bar = match landing {
-                        Some(Some(at)) => (at / u64::from(project.tempo.bar_ticks()))
-                            .min(u64::from(u32::MAX))
-                            as u32,
+                        Some(Some(at)) => bars.bar_of(*at).min(u64::from(u32::MAX)) as u32,
                         _ => launch.bar,
                     };
                     return Sections {
