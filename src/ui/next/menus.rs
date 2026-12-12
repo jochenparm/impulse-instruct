@@ -57,11 +57,12 @@ impl ShortcutSheet {
                 let groups: Vec<_> = shortcuts::GROUPS
                     .iter()
                     .filter_map(|&group| {
-                        let rows: Vec<_> = shortcuts::entries()
-                            .filter(|e| e.group == group)
-                            .filter_map(|e| Some((e, ctx.format_shortcut(&e.key?))))
+                        let rows: Vec<_> = shortcuts::bindings(group)
+                            .map(|binding| (binding, binding.keycap(ctx)))
                             .filter(|(e, key)| {
-                                format!("{} {key}", e.label).to_lowercase().contains(&query)
+                                format!("{} {key} {}", e.label, e.key.logical_key.name())
+                                    .to_lowercase()
+                                    .contains(&query)
                             })
                             .collect();
                         (!rows.is_empty()).then_some((group, rows))
@@ -94,7 +95,7 @@ impl ShortcutSheet {
             self.open = false;
         }
     }
-    fn group(ui: &mut Ui, name: &str, rows: &[(shortcuts::Entry, String)]) {
+    fn group(ui: &mut Ui, name: &str, rows: &[(shortcuts::Binding, String)]) {
         super::style::inner_card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong(name);

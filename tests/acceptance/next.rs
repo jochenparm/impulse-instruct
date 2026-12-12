@@ -294,6 +294,25 @@ fn ci_window_menus_and_shortcuts() {
         },
     );
     app.shot("filtered-shortcuts");
+    for (query, expected) in [
+        ("Ask", "help.view.ask"),
+        ("Ctrl+K", "help.view.ask"),
+        ("push-to-talk", "help.view.talk"),
+        ("F9", "help.view.talk"),
+        ("Search the library", "help.view.search"),
+        ("Slash", "help.view.search"),
+        ("/", "help.view.search"),
+    ] {
+        app.key("ctrl+a");
+        app.type_text(query);
+        app.until(&format!("{query} finds {expected}"), 5.0, |app| {
+            let tree = app.tree();
+            (tree.by_id("help.shortcuts.filter")?.value.as_deref() == Some(query)
+                && tree.by_id(expected).is_some()
+                && tree.by_id("help.edit.undo").is_none())
+            .then_some(())
+        });
+    }
     app.click(&app.by_id("help.shortcuts.close"));
     // The File button remains in the tree underneath the modal. Wait until hit testing
     // also uses a frame with the sheet closed before sending the one File click.

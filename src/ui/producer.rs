@@ -1,7 +1,9 @@
 //! Push-to-talk capture and session spend for the window.
 
 use crossbeam_channel::Receiver;
-use egui::{Key, Ui};
+use egui::Ui;
+
+use super::next::kit::shortcuts::TALK;
 
 use crate::agent;
 use crate::audio::capture::{self, Capture, Recording};
@@ -26,6 +28,29 @@ pub fn spend_line(spent_usd: f64, budget_usd: f64) -> String {
     }
 }
 
+/// The modifiers on the initial press decide who owns F9 until release.
+fn talk_key_held(input: &egui::InputState, was_held: bool, key_allowed: bool) -> bool {
+    let shortcut = TALK.key;
+    input.key_down(shortcut.logical_key)
+        && input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } if *key == shortcut.logical_key => {
+                    Some(key_allowed && modifiers.matches_exact(shortcut.modifiers))
+                }
+                _ => None,
+            })
+            .unwrap_or(was_held)
+}
+
 impl Talk {
     /// Capture while held and give the clip back on release.
     pub(super) fn press(
@@ -36,23 +61,9 @@ impl Talk {
         let (mut level, mut clip) = (None, None);
         let talk = ui.add(button);
         super::probe::identify(&talk, "ask.talk");
-        // A modal owns any F9 press started behind it until that press is released.
         let key_allowed = ui.memory(|m| m.is_above_modal_layer(talk.layer_id));
-        self.key_held = ui.is_enabled()
-            && ui.input(|input| {
-                let press = input.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: Key::F9,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
-                });
-                input.key_down(Key::F9) && if press { key_allowed } else { self.key_held }
-            });
+        self.key_held =
+            ui.is_enabled() && ui.input(|i| talk_key_held(i, self.key_held, key_allowed));
         let held = ui.is_enabled() && (talk.is_pointer_button_down_on() || self.key_held);
         match (held, self.take.take()) {
             // Pressed: open the microphone, once.
