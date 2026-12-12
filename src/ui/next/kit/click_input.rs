@@ -12,6 +12,7 @@ struct ClickInput {
     pending: VecDeque<(Event, Option<Origin>)>,
     held: bool,
     buttons: DragButtons,
+    press_serial: u64,
 }
 
 /// egui ends a drag on any button release. Keep secondary edges out of an
@@ -47,6 +48,12 @@ impl DragButtons {
             }
         }
     }
+}
+
+/// Consecutive presses differ by one even when two clicks arrive in one frame.
+/// A cancellation leaves a gap so a double-click cannot span a focus change.
+pub(in crate::ui::next) fn press_serial(ctx: &Context) -> u64 {
+    ctx.plugin_or_default::<ClickInput>().lock().press_serial
 }
 
 /// The native layer, widgets and semantic targets under a deferred press.
@@ -367,6 +374,19 @@ impl Plugin for ClickInput {
         // Every input hook reads the previous paint, even if it runs after ours.
         if ui.ctx().viewport_id() == ViewportId::ROOT {
             self.painted.clear();
+            // Count the events actually delivered after the input hooks split a batch,
+            // including presses on widgets that don't use a double-click action.
+            ui.input(|i| {
+                if !i.focused && !self.focus_loss_queued() {
+                    self.press_serial += 1;
+                }
+                for event in &i.events {
+                    if cancels(event) || matches!(event, Event::PointerButton { pressed: true, .. })
+                    {
+                        self.press_serial += 1;
+                    }
+                }
+            });
         }
     }
 
