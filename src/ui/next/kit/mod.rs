@@ -113,7 +113,8 @@ pub fn clicked_target<T: Clone + PartialEq + Send + Sync + 'static>(
     epoch: u64,
     shown: T,
 ) -> Option<T> {
-    press_target(response, epoch, shown, response.clicked())
+    press_target(response, epoch, shown, egui::PointerButton::Primary)
+        .filter(|_| response.clicked())
 }
 
 /// Pointer events hit the last painted frame. Keep its target through release,
@@ -122,12 +123,11 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
     response: &Response,
     epoch: u64,
     shown: T,
-    active: bool,
+    button: egui::PointerButton,
 ) -> Option<T> {
     let shown = (epoch, shown);
     let ctx = &response.ctx;
     let frame = ctx.cumulative_frame_nr();
-    let primary = egui::PointerButton::Primary;
     // A release can be followed by the next press in the same frame. Egui
     // reports both the completed click and the new button-down owner.
     let (fresh_click, fresh_down, held, released) = ctx.input(|i| {
@@ -136,10 +136,11 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
         let mut released = false;
         for event in &i.events {
             if let egui::Event::PointerButton {
-                button: egui::PointerButton::Primary,
+                button: edge,
                 pressed,
                 ..
             } = event
+                && *edge == button
             {
                 if !pressed {
                     // Egui keeps the earlier widget's click if a subsequent
@@ -150,13 +151,14 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
                 down = *pressed;
             }
         }
-        (click, down, i.pointer.primary_down(), released)
+        (click, down, i.pointer.button_down(button), released)
     });
-    let non_pointer_click = response.clicked() && !response.clicked_by(primary);
+    let non_pointer_click =
+        response.clicked() && !response.clicked_by(egui::PointerButton::Primary);
     let from_hold = !non_pointer_click
         && !fresh_click
-        && (response.clicked_by(primary)
-            || response.drag_stopped_by(primary)
+        && (response.clicked_by(button)
+            || response.drag_stopped_by(button)
             || (!fresh_down && (held || released)));
     let pass = ctx.cumulative_pass_nr();
     let cancelled = click_input::cancelled(ctx);
@@ -191,7 +193,7 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
             // A fresh press or click, or keyboard/accessibility activation.
             &target.previous
         };
-        let captured = if active && (non_pointer_click || !cancelled) && origin == &target.current {
+        let captured = if (non_pointer_click || !cancelled) && origin == &target.current {
             origin.clone()
         } else {
             None
