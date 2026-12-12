@@ -868,6 +868,35 @@ fn ci_next_timeline_range_across_preview_landing() {
     let range = |track| format!("timeline.track.{track}.range");
     let preview = format!("timeline.preview.{top}.0");
     let live = format!("timeline.placement.{top}.0");
+
+    // Measure both ends of the control drag in the same stopped layout.
+    let (from, dy) = app.until(
+        "the original placement and both empty Timeline lanes",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            if tree.by_id(&live)?.name() != Some("Original") {
+                return None;
+            }
+            let from = tree.by_id(&middle_lane)?;
+            let to = tree.by_id(&lower_lane)?;
+            Some((from.clone(), to.center()?.1 - from.center()?.1))
+        },
+    );
+    app.drag(&from, 140.0, dy);
+    let selected = app.until("the range painted on both tracks", 5.0, |app| {
+        let tree = app.tree();
+        tree.by_id(&range(middle))?;
+        tree.by_id(&range(lower))?;
+        Some(tree)
+    });
+    assert!(selected.by_id(&range(top)).is_none());
+    app.click(&from);
+    app.until("the lane click clears both ranges", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&range(middle)).is_none() && tree.by_id(&range(lower)).is_none()).then_some(())
+    });
+
     play_from_first_beat(&app);
     with_queued_replacement(&app, top, b, len, || {
         let lane = app.until("middle lane below the queued clip", 8.0, |app| {
@@ -884,7 +913,12 @@ fn ci_next_timeline_range_across_preview_landing() {
             });
         });
     });
-    let tree = app.tree();
+    // Ranges are painted one frame after the release commits the selection.
+    let released = app.tree().frame;
+    let tree = app.until("the selection drawn after release", 5.0, |app| {
+        let tree = app.tree();
+        (tree.frame > released).then_some(tree)
+    });
     assert!(
         tree.by_id(&range(lower)).is_none(),
         "horizontal drag selected Lower"
@@ -894,12 +928,4 @@ fn ci_next_timeline_range_across_preview_landing() {
         "horizontal drag selected Top"
     );
     app.click(&app.by_id("transport.stop"));
-
-    let from = app.by_id(&middle_lane);
-    let dy = app.by_id(&lower_lane).center().unwrap().1 - from.center().unwrap().1;
-    app.drag(&from, 140.0, dy);
-    let tree = app.tree();
-    assert!(tree.by_id(&range(middle)).is_some());
-    assert!(tree.by_id(&range(lower)).is_some());
-    assert!(tree.by_id(&range(top)).is_none());
 }
