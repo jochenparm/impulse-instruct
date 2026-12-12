@@ -277,6 +277,8 @@ struct Attack {
 pub struct Events {
     list: Vec<OutEvent>,
     live_attacks: Vec<OutEvent>,
+    // Key and pedal releases from a route whose snapshot has already left.
+    late_live_releases: Vec<(u64, OutEvent)>,
     // Outgoing notes belong to the old plugin plan, even when both projects
     // use the same track and pitch. MIDI sends these before new attacks.
     retired: Vec<(u64, OutEvent)>,
@@ -294,6 +296,7 @@ impl Events {
         Events {
             list: Vec::with_capacity(capacity),
             live_attacks: Vec::with_capacity(capacity),
+            late_live_releases: Vec::with_capacity(capacity),
             // The current snapshot and one mid-block switch can each retire a project.
             retired: Vec::with_capacity(2 * MAX_SOUNDING),
             plan_epoch: 0,
@@ -360,6 +363,16 @@ impl Events {
         // Admit the live releases, the carried releases, then new live attacks.
         for (owner, event) in live {
             if owner != epoch {
+                let releases = matches!(event.kind, EventKind::NoteOff { .. })
+                    || matches!(event.kind, EventKind::Expression(e) if e.releases_notes());
+                if owner < epoch && releases {
+                    if self.late_live_releases.len() < self.late_live_releases.capacity() {
+                        self.late_live_releases
+                            .push((owner, OutEvent { frame: 0, ..event }));
+                    } else {
+                        self.dropped += 1;
+                    }
+                }
                 continue;
             }
             if !pending_offs.is_empty() && matches!(event.kind, EventKind::NoteOn { .. }) {
@@ -439,7 +452,7 @@ impl Events {
     ) -> impl Iterator<Item = (u64, OutEvent)> + '_ {
         let mut playing = self.list.iter().copied().peekable();
         let mut retired = self.retired.iter().copied().peekable();
-        std::iter::from_fn(move || {
+        let sequenced = std::iter::from_fn(move || {
             if let Some((_, release)) = retired.peek()
                 && playing.peek().is_none_or(|e| release.frame <= e.frame)
             {
@@ -448,7 +461,8 @@ impl Events {
             playing
                 .next()
                 .map(|e| (epoch_at(e.frame, epoch, change), e))
-        })
+        });
+        self.late_live_releases.iter().copied().chain(sequenced)
     }
 
     /// MIDI has consumed its stream. Admit attacks and live expression for
@@ -466,7 +480,7 @@ impl Events {
                     EventKind::Expression(_) | EventKind::NoteOn { .. } => true,
                     // Until the snapshot changes, a live key-up may be needed
                     // by a plan already swapped in by the supervisor.
-                    EventKind::NoteOff { .. } => handover,
+                    EventKind::NoteOff { .. } => handover || plan < epoch,
                     _ => false,
                 };
                 !follows_epoch || epoch_at(e.frame, epoch, change) == plan
@@ -476,6 +490,18 @@ impl Events {
             self.plan_offs.clear();
             self.plan_epoch = plan;
         }
+        // A late live release belongs to a plan older than the active snapshot.
+        // Its notes have already been filtered out above. Give the release
+        // precedence over parameter events that still fit either plan.
+        self.late_live_releases.retain(|(owner, _)| *owner == plan);
+        let late = self.late_live_releases.len();
+        let keep = self.list.capacity() - late;
+        if self.list.len() > keep {
+            self.dropped += (self.list.len() - keep) as u32;
+            self.list.truncate(keep);
+        }
+        self.list
+            .extend(self.late_live_releases.drain(..).map(|(_, e)| e));
         let count = self.list.len();
         let take = self.plan_offs.len().min(self.list.capacity() - count);
         self.list.extend(self.plan_offs.drain(..take));
@@ -492,7 +518,7 @@ impl Events {
                 }
             }
         }
-        if self.list.len() != count {
+        if late > 0 || self.list.len() != count {
             Self::sort_slice(&mut self.list);
         }
         self.as_slice()
@@ -501,6 +527,7 @@ impl Events {
     pub fn clear(&mut self) {
         self.list.clear();
         self.retired.clear();
+        self.late_live_releases.clear();
         self.controls.clear();
         self.dropped = 0;
     }

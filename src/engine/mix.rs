@@ -386,6 +386,81 @@ mod tests {
     use km_ipc::handover::{block, stage_done, wait_go};
 
     #[test]
+    fn retired_live_route_releases_only_its_mix_plan_on_open() {
+        use crate::engine::{Engine, plan_rings};
+        use crate::midi::io::queue_live;
+        use crate::sequencer::render::compile_playback;
+
+        let track = TrackId(0);
+        let source_key = EventKind::NoteOn { pitch: 60, vel: 90 };
+        let new_key = EventKind::NoteOn { pitch: 60, vel: 75 };
+        let release = EventKind::NoteOff { pitch: 60 };
+        let new_release = EventKind::NoteOff { pitch: 64 };
+        let event = |kind| OutEvent {
+            frame: 0,
+            track,
+            kind,
+        };
+        for (plan, already_switched) in [(7, false), (8, false), (7, true), (8, true)] {
+            let expected = if plan == 7 {
+                &[event(release)][..]
+            } else {
+                &[event(new_release), event(new_key)][..]
+            };
+            let (handle, clock, _) =
+                crate::conductor::spawn(Default::default(), Box::new(|_| true));
+            let shared = handle.shared().clone();
+            let mut live = shared.take_live_in().unwrap();
+            let (to_midi, mut midi) = rtrb::RingBuffer::new(16);
+            let mut engine = Engine::new(48_000., clock, shared, plan_rings().1, to_midi);
+            let mut snapshot = compile_playback(&Default::default(), &Default::default(), None);
+            snapshot.epoch = 7;
+            engine.cur = Some(Box::new(snapshot.clone()));
+            engine.plan.epoch = 7;
+            assert!(queue_live(&mut live, 7, track, source_key));
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), &[event(source_key)]);
+            assert_eq!(midi.pop().unwrap().kind, source_key);
+
+            // Routing retires the held key, then the new project plays the same pitch.
+            snapshot.epoch = 8;
+            engine.next = Some(Box::new(snapshot));
+            engine.plan.epoch = plan;
+            if already_switched {
+                engine.run_block(64, Instant::now());
+                assert!(engine.events.as_slice().is_empty());
+                assert!(midi.pop().is_err());
+            }
+            assert!(queue_live(&mut live, 7, track, release));
+            assert!(queue_live(&mut live, 8, track, new_key));
+            assert!(queue_live(&mut live, 8, track, new_release));
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), expected, "plan {plan}");
+            let timed: Vec<_> = std::iter::from_fn(|| midi.pop().ok())
+                .map(|e| (e.epoch, e.track, e.kind))
+                .collect();
+            assert_eq!(
+                timed,
+                [
+                    (7, track, release),
+                    (8, track, new_release),
+                    (8, track, new_key)
+                ]
+            );
+
+            engine.plan.epoch = 8;
+            engine.run_block(64, Instant::now());
+            assert!(engine.events.as_slice().is_empty());
+            assert!(midi.pop().is_err());
+            assert!(queue_live(&mut live, 8, track, release));
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), &[event(release)]);
+            let off = midi.pop().unwrap();
+            assert_eq!((off.epoch, off.track, off.kind), (8, track, release));
+        }
+    }
+
+    #[test]
     fn expressive_midi_skips_another_projects_mix_plan_during_handover() {
         use crate::engine::{Engine, plan_rings};
         use crate::sequencer::render::compile_playback;

@@ -79,6 +79,53 @@ fn a_note_off_follows_its_note_on_even_after_the_output_changed() {
 }
 
 #[test]
+fn a_delayed_old_key_up_spares_the_new_projects_hardware_note() {
+    use crate::midi::io::{track_notes_in, track_output};
+
+    let a = Addr {
+        client: 20,
+        port: 0,
+    };
+    let b = Addr {
+        client: 21,
+        port: 0,
+    };
+    let press = |velocity| Msg::NoteOn {
+        channel: 2,
+        key: 60,
+        velocity,
+    };
+    let lift = Msg::NoteOff {
+        channel: 2,
+        key: 60,
+        velocity: 0,
+    };
+    for dest in [b, a] {
+        let mut epoch = 7;
+        let mut sounding = HashMap::new();
+        let mut send = |owner, message, addr| {
+            let mut sent = Vec::new();
+            if track_notes_in(&mut epoch, &mut sounding, owner, |addr, msg| {
+                sent.push((addr, msg))
+            }) {
+                let kind = EventKind::from_midi(message).unwrap();
+                sent.extend(track_output(
+                    &mut sounding,
+                    TrackId(0),
+                    kind,
+                    Some((addr, 2)),
+                ));
+            }
+            sent
+        };
+        assert_eq!(send(7, press(90), a), [(a, press(90))]);
+        assert_eq!(send(8, press(75), dest), [(a, lift), (dest, press(75))]);
+        assert!(send(7, lift, dest).is_empty());
+        assert_eq!(send(8, lift, dest), [(dest, lift)]);
+    }
+}
+
+#[test]
 fn instants_map_onto_queue_time() {
     let now = Instant::now();
     let origin = (now, Duration::from_secs(10));
