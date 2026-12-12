@@ -229,6 +229,10 @@ mod tests {
         let (handle, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
         let (writer, events) = crossbeam_channel::unbounded();
         handle.attach_journal(writer);
+        let (entered, editor) = crossbeam_channel::unbounded();
+        handle.after_cursor(Box::new(move |epoch, cursor, done| {
+            entered.send((epoch, cursor, done)).unwrap();
+        }));
         let moves = Moves::default();
         let wait = Duration::from_secs(5);
         let edit = |bpm| {
@@ -289,6 +293,16 @@ mod tests {
             // The conductor drains journal completions between acknowledged requests.
             for _ in 0..2 {
                 handle.set_closing(false).recv_timeout(wait).unwrap();
+            }
+            if superseded {
+                assert!(editor.is_empty());
+            } else {
+                let (epoch, cursor, done) = editor.recv_timeout(wait).unwrap();
+                let view = handle.view();
+                assert_eq!(view.current_step, target);
+                assert_eq!((epoch, cursor), (view.epoch(), view.cursor_revision));
+                assert_eq!(receipt(), pending);
+                done(Ok(()));
             }
             let result = receipt();
             if superseded {

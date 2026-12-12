@@ -1663,6 +1663,85 @@ fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
 }
 
 #[test]
+fn a_native_click_immediately_after_redo_reaches_the_restored_cursor() {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let pid = rig.strip().pid.unwrap();
+    let name = format!("Redo click {pid}");
+    let title = format!("{name}: KM Test Sine");
+    rig.submit(vec![
+        Command::RenameTrack { track: TRACK, name },
+        Command::SetParam {
+            track: TRACK,
+            plugin: SINE.into(),
+            id: 1,
+            value: 0.5,
+        },
+    ]);
+    rig.submit(vec![Command::SetTempo { bpm: 149.0 }]);
+    let wait = Duration::from_secs(5);
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+    rig.supervisor.editor(TRACK, true).unwrap();
+    expect_committed_gain(&mut rig, 0.5);
+    let editor = sine_editor_id(&title);
+
+    // Keep the supervisor on the source until the conductor has restored the
+    // destination. The test drives its own device, so no blocks run meanwhile.
+    let source = rig.handle.view();
+    let (parked, entered) = crossbeam_channel::bounded(1);
+    let (resume, release) = crossbeam_channel::bounded(1);
+    rig.supervisor
+        .after_cursor(source.epoch(), source.cursor_revision, move |ready| {
+            parked.send(ready).unwrap();
+            release.recv_timeout(wait).expect("release source");
+        });
+    entered.recv_timeout(wait).unwrap().unwrap();
+    let redo = rig.handle.redo();
+    // Drain the conductor's queue without waiting for the editor's move receipt.
+    rig.handle.set_closing(false).recv_timeout(wait).unwrap();
+    let destination = rig.handle.view();
+    assert_eq!(destination.session.project.tempo.bpm, 149.0);
+    let (done, ready) = crossbeam_channel::bounded(1);
+    rig.supervisor.after_cursor(
+        destination.epoch(),
+        destination.cursor_revision,
+        move |result| done.send(result).unwrap(),
+    );
+    assert!(matches!(
+        ready.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    ));
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + wait;
+    loop {
+        match ready.try_recv() {
+            Ok(result) => break result.expect("the editor reached the destination"),
+            Err(crossbeam_channel::TryRecvError::Empty) => drop(rig.run(1)),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => panic!("supervisor stopped"),
+        }
+        assert!(Instant::now() < deadline, "editor never reached Redo");
+    }
+    assert!(redo.recv_timeout(wait).unwrap().is_some());
+
+    // Send the click before any parameter query or additional device block.
+    sine_editor_button(&title, 192, true);
+    sine_editor_button(&title, 192, false);
+    let handle = rig.handle.clone();
+    rig.wait_for("the post-Redo native click to reach the project", |_| {
+        let view = handle.view();
+        let track = view.session.project.track(TRACK).unwrap();
+        track.instrument.as_ref().unwrap().params.get(&1) == Some(&0.75)
+    });
+    expect_committed_gain(&mut rig, 0.75);
+    assert_eq!(rig.strip().pid, Some(pid));
+    assert_eq!(sine_editor_id(&title), editor);
+}
+
+#[test]
 fn a_cursor_that_leaves_an_insert_dormant_keeps_its_open_editor() {
     if std::env::var("KM_XVFB").as_deref() != Ok("1") {
         return;
