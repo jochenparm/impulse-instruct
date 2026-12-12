@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::app::{App, Opts};
+use crate::app::{App, Held, Opts};
 use crate::producer::{
     ask_next, assert_real_model, assert_stand_in, billed, choose_voice, tempo,
     until_sounded_and_quiet,
@@ -21,12 +21,17 @@ fn script() -> Value {
     })
 }
 
-/// Holds F9 while `samples` go into the microphone.
-fn say(app: &App, samples: &[f32]) {
-    let _talk = app.hold("F9");
+fn hold_talk(app: &App) -> Held<'_> {
+    let talk = app.hold("F9");
     app.until("the microphone to listen", 5.0, |a| {
         (a.tree().by_id("ask.listening")?.name()? == "Listening").then_some(())
     });
+    talk
+}
+
+/// Holds F9 while `samples` go into the microphone.
+fn say(app: &App, samples: &[f32]) {
+    let _talk = hold_talk(app);
     app.speak(samples);
 }
 
@@ -44,7 +49,20 @@ fn ci_09_voice() {
     });
     choose_voice(&app);
 
-    say(&app, &vec![0.0; sound::RATE as usize]);
+    // Shift+F9 is reserved for Record. Releasing Shift mid-chord still belongs to Record.
+    let shift = app.hold("shift");
+    let f9 = app.hold("F9");
+    assert!(app.tree().by_id("ask.listening").is_none());
+    drop(shift);
+    assert!(app.tree().by_id("ask.listening").is_none());
+    drop(f9);
+
+    {
+        let _talk = hold_talk(&app);
+        let _shift = app.hold("shift");
+        assert_eq!(app.by_id("ask.listening").name(), Some("Listening"));
+        app.speak(&vec![0.0; sound::RATE as usize]);
+    }
     // The ask line says why, as the outcome of that talk attempt.
     app.until("the silent clip refused at the line", 10.0, |a| {
         let why = a.tree().by_id("ask.error")?.name()?.to_owned();

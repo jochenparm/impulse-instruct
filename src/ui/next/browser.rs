@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use egui::{Align2, Button, FontId, Key, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2};
+use egui::{Align2, Button, FontId, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 
 use self::catalog::{Catalog, Group, Item};
 use self::preview::Render;
@@ -549,7 +549,7 @@ pub(super) fn show(
     if !ui.ctx().text_edit_focused()
         && !projects.has_dialog()
         && !egui::Popup::is_any_open(ui.ctx())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Slash))
+        && ui.input_mut(|i| i.consume_shortcut(&super::kit::shortcuts::SEARCH.key))
     {
         search.request_focus();
     }
