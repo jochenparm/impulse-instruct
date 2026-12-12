@@ -120,8 +120,19 @@ impl Band {
             .expect("model's first round")
     }
 
-    fn completed(&self) -> Finished {
-        self.finished.recv_timeout(WAIT).expect("worker completion")
+    fn completed(&mut self) -> Finished {
+        if self.leader.turns > 1 {
+            // Restart tests deliberately leave another worker blocked on its reply.
+            return self.finished.recv_timeout(WAIT).expect("overlapping turns");
+        }
+        assert_eq!(self.leader.turns, 1);
+        // Leave the only sender with the worker. Wait for its result even on a
+        // slow sound save, and fail on disconnect if it exits without sending.
+        let (done, next) = unbounded();
+        self.leader.done = done;
+        std::mem::replace(&mut self.finished, next)
+            .recv()
+            .expect("worker exited without completing")
     }
 
     fn deliver(&mut self, done: Finished) {
@@ -403,6 +414,7 @@ fn a_landed_part_keeps_its_sound_once_after_stop() {
         "expected a single save"
     );
     let saved = band.completed();
+    assert!(matches!(saved, Finished::Sound(TrackId(0), _)));
     band.deliver(saved);
     assert!(band.leader.sound_jobs.is_empty());
     assert_eq!(
