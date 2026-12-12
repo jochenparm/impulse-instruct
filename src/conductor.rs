@@ -1547,6 +1547,14 @@ struct TempoLanding {
     had_markers: bool,
 }
 
+impl BarSwitch {
+    /// Whether the clock at `tick` has played the line: a block that ends
+    /// on it has not, and the snapshot promised for it still waits there.
+    fn played(&self, tick: f64) -> bool {
+        tick > self.tick as f64
+    }
+}
+
 pub type HistoryOutcome = Result<Option<String>, String>;
 
 #[derive(Clone)]
@@ -2783,10 +2791,7 @@ impl Conductor {
     }
 
     fn retire_bar(&mut self, playing: bool, tick: f64) -> bool {
-        let Some(switch) = self
-            .before_bar
-            .take_if(|s| !playing || tick >= s.tick as f64)
-        else {
+        let Some(switch) = self.before_bar.take_if(|s| !playing || s.played(tick)) else {
             return false;
         };
         // The published render position is the end of the block. The tempo anchor is
