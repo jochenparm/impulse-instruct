@@ -1952,6 +1952,9 @@ impl Conductor {
             }
             None => None,
         };
+        if let crate::projects::sound::SoundUpdate::BeforeLoad(states) = update {
+            self.history.observe_before_load(states);
+        }
         if let Some(sounds) = changed {
             if self.history.has_deferred()
                 && !matches!(update, crate::projects::sound::SoundUpdate::BeforeLoad(_))
