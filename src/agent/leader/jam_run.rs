@@ -69,9 +69,10 @@ impl Leader {
         }
         let bars = view.session.project.bars(&view.session.perf);
         let at = if playing { tick.max(0.0) as u64 } else { 0 };
+        let start = bars.bar_of(at) as u32;
         let state = JamState {
-            section_start: bars.bar_of(at) as u32,
-            section_bars: section_bars(self.heat, tempo.bpm, bars.signature_at(at).0),
+            section_start: start,
+            section_bars: section_bars(self.heat, tempo.bpm, quarters(&view, start)),
             ..JamState::default()
         };
         self.jam_generation += 1;
@@ -112,7 +113,6 @@ impl Leader {
         let clock = JamClock {
             bar: bars.bar_of(at) as u32,
             bpm: tempo.bpm,
-            beats_per_bar: bars.signature_at(at).0,
         };
         let guards = Guards {
             affordable: within_budget(
@@ -172,7 +172,8 @@ impl Leader {
         match directive {
             Directive::Plan => {
                 let mut model = (self.models)(Role::Producer, PRODUCER);
-                let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
+                let next = quarters(view, jam.state.switch_bar());
+                let bars = section_bars(self.heat, clock.bpm, next);
                 let opening = jam::plan_opening(&session, self.heat, bars) + &self.edits(PRODUCER);
                 self.event(Event::Started {
                     agent: PRODUCER.into(),
@@ -289,7 +290,7 @@ impl Leader {
                 });
             }
             Directive::Launch { at_bar } => {
-                let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
+                let bars = section_bars(self.heat, clock.bpm, quarters(view, at_bar));
                 let scene = jam
                     .next_scene
                     .and_then(|id| session.project.scene(id))
@@ -365,4 +366,11 @@ impl Leader {
             jam.failures = 0;
         }
     }
+}
+
+/// The length of bar `bar` (from 0) as the clock counts, in quarter notes:
+/// what a section starting there lasts a bar.
+fn quarters(view: &conductor::View, bar: u32) -> f64 {
+    let bars = view.session.project.bars(&view.session.perf);
+    bars.ticks_per_bar(u64::from(bar)) as f64 / f64::from(crate::model::PPQ)
 }

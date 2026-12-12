@@ -16,11 +16,7 @@ fn players() -> Vec<String> {
 }
 
 fn clock(bar: u32) -> JamClock {
-    JamClock {
-        bar,
-        bpm: 120.0,
-        beats_per_bar: 4,
-    }
+    JamClock { bar, bpm: 120.0 }
 }
 
 fn fine() -> Guards {
@@ -60,31 +56,39 @@ fn touch(player: &str) -> Directive {
 
 #[test]
 fn sections_get_shorter_with_heat_in_whole_phrases() {
-    assert_eq!(section_bars(0.0, 120.0, 4), 32);
-    assert_eq!(section_bars(0.5, 120.0, 4), 20);
+    assert_eq!(section_bars(0.0, 120.0, 4.0), 32);
+    assert_eq!(section_bars(0.5, 120.0, 4.0), 20);
     assert_eq!(
-        section_bars(1.0, 90.0, 4),
+        section_bars(1.0, 90.0, 4.0),
         12,
         "8 bars at 90 BPM are 21 s: too short"
     );
-    assert!(section_bars(0.3, 120.0, 4) > section_bars(0.8, 120.0, 4));
+    assert!(section_bars(0.3, 120.0, 4.0) > section_bars(0.8, 120.0, 4.0));
     for heat in [0.0, 0.25, 0.7, 1.0, 9.0, -1.0] {
-        assert_eq!(section_bars(heat, 128.0, 4) % 4, 0);
+        assert_eq!(section_bars(heat, 128.0, 4.0) % 4, 0);
     }
 }
 
 #[test]
 fn a_section_never_lasts_less_than_thirty_seconds() {
-    for (bpm, beats) in [(174.0, 4), (240.0, 4), (120.0, 3), (60.0, 4), (300.0, 7)] {
-        let bars = section_bars(1.0, bpm, beats);
-        let seconds = f64::from(bars) * f64::from(beats) * 60.0 / bpm;
+    // Bars in quarter notes: 4/4, 3/4, 7/8 (3.5) and 7/4.
+    for (bpm, quarters) in [
+        (174.0, 4.0),
+        (240.0, 4.0),
+        (120.0, 3.0),
+        (120.0, 3.5),
+        (60.0, 4.0),
+        (300.0, 7.0),
+    ] {
+        let bars = section_bars(1.0, bpm, quarters);
+        let seconds = f64::from(bars) * quarters * 60.0 / bpm;
         assert!(
             seconds >= 30.0,
-            "{bars} bars at {bpm} BPM in {beats} last {seconds:.1} s"
+            "{bars} bars at {bpm} BPM of {quarters} quarters last {seconds:.1} s"
         );
     }
     assert!(
-        section_bars(1.0, 0.0, 0) >= 4,
+        section_bars(1.0, 0.0, 0.0) >= 4,
         "nonsense tempo must not panic or return 0"
     );
 }

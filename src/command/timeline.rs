@@ -292,7 +292,7 @@ pub(super) fn insert_time(
         }
     }
     let (from, by) = (u64::from(at), u64::from(len));
-    move_meter(project, |t| Some(if t >= from { t + by } else { t }), None);
+    move_meter(project, |t| Some(if t >= from { t + by } else { t }), None)?;
     if let Some(region) = &mut project.loop_region {
         // A loop that ends at `at` stays; one that reaches past it grows.
         if region.start >= at {
@@ -381,7 +381,7 @@ pub(super) fn delete_time(
             _ => None,
         },
         Some((*cut.start(), held)),
-    );
+    )?;
     let pull = |tick: u32| match tick {
         t if t <= from => t,
         t if t >= end => t - len,
@@ -404,12 +404,13 @@ pub(super) fn delete_time(
 /// Move the meter changes with the time around them: `moved` says where a
 /// change's bar line goes (none once cut away), and `resume` is a signature
 /// taken up at a tick unless it holds there already. Each change starts on
-/// the first bar line at or after where it lands.
+/// the first bar line at or after where it lands; one that lands past the
+/// last bar there can be is refused.
 fn move_meter(
     project: &mut Project,
     moved: impl Fn(u64) -> Option<u64>,
     resume: Option<(u64, (u8, u8))>,
-) {
+) -> Result<(), Refusal> {
     let old = project.meter();
     let mut wanted: Vec<(u64, (u8, u8), bool)> = (project.meter_changes.iter())
         .filter_map(|c| {
@@ -442,11 +443,12 @@ fn move_meter(
                     den: d,
                 });
             }
-            Err(_) => {}
+            Err(_) => return invalid("a meter change would move past the last bar"),
         }
     }
     (project.tempo.num, project.tempo.den) = (num, den);
     project.meter_changes = changes;
+    Ok(())
 }
 
 /// The marker commands.  Markers are the arrangement's, so every author may

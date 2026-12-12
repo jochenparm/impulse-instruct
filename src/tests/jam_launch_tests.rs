@@ -150,5 +150,43 @@ fn a_player_dismissed_before_another_project_opened_keeps_its_tracks_there() {
     assert_eq!(owner(), None);
 }
 
+#[test]
+fn a_section_in_seven_eight_lasts_at_least_thirty_seconds() {
+    // The band in 7/8 at 120 BPM, as hot as it goes: a bar is 1.75 s.
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    let mut setup = band();
+    setup
+        .cmds
+        .insert(0, crate::command::Command::SetMeter { num: 7, den: 8 });
+    conductor.submit(setup).recv_timeout(WAIT).unwrap().unwrap();
+    // Just before the line of bar 5, where a four-bar section ends.
+    conductor.shared().clock.set(true, 4.0 * 3360.0 - 100.0);
+    let mut leader = leader(&conductor);
+    leader.heat = 1.0;
+    leader.jam = Some(Jam {
+        epoch: conductor.view().epoch(),
+        state: JamState {
+            section_bars: 4,
+            next: Next::Ready,
+            ..JamState::default()
+        },
+        next_scene: Some(SceneId(4)),
+        ..Jam::default()
+    });
+    let (directives, clock, view) = leader.decide().unwrap();
+    assert_eq!(directives, [Directive::Launch { at_bar: 4 }]);
+    for directive in directives {
+        leader.carry_out(directive, &clock, &view);
+    }
+    let started = Instant::now();
+    while landed(&leader).is_none() {
+        assert!(started.elapsed() < WAIT, "the conductor never answered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let section = conductor.view().session.project.tracks[0].timeline[0];
+    let seconds = f64::from(section.len) / 1920.0;
+    assert!(seconds >= 30.0, "{seconds} s");
+}
+
 #[path = "jam_restart_tests.rs"]
 mod restart;

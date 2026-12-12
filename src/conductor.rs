@@ -1884,7 +1884,12 @@ impl Conductor {
 
     /// The bar a new snapshot can still reach and whether it is time to send it.
     fn bar_target(&self, tick: f64) -> (u64, bool) {
-        let bars = (self.session.project).bars(&self.session.perf);
+        // The bars still sounding choose the line: an edit prepared for a
+        // bar line ahead (a meter change among them) has not landed yet.
+        let sounding = (self.before_bar.as_ref())
+            .filter(|s| tick < s.tick as f64)
+            .map_or(&self.session, |s| &s.before);
+        let bars = (sounding.project).bars(&sounding.perf);
         let bar = bars.next_bar(tick);
         let rate = self
             .shared

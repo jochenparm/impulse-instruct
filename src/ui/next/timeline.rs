@@ -338,10 +338,11 @@ fn bar_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = (u64, f32)> {
     (first..=last).map(move |b| (b, axis.x(meter.tick_of_bar(b) as f64)))
 }
 
-fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
-    let first = (axis.first / f64::from(bar)).floor() as u32;
-    let last = ((axis.first + axis.span) / f64::from(bar)).ceil() as u32;
-    (first..=last).map(move |b| (b, axis.x(f64::from(b) * f64::from(bar))))
+/// The beat lines in view: within each bar, the beats of its signature.
+fn beat_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = f32> {
+    let bars = bar_lines(axis, meter).map(|(bar, _)| bar);
+    bars.flat_map(move |bar| geometry::beats(meter, bar).skip(1))
+        .map(move |tick| axis.x(tick as f64))
 }
 
 impl Timeline {
@@ -433,7 +434,7 @@ impl Timeline {
         let beat = bar / u32::from(project.tempo.num);
         let beat_width = axis.x(f64::from(beat)) - axis.x(0.0);
         if beat_width >= SPACE_SM {
-            for (_, x) in grid_lines(axis, beat) {
+            for x in beat_lines(axis, meter) {
                 painter.vline(
                     x,
                     (r.bottom() - SPACE_XS)..=r.bottom(),

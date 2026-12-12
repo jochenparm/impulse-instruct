@@ -17,7 +17,6 @@ fn queue_scene(leader: &mut Leader) -> Arc<OnceLock<Option<u64>>> {
     let clock = JamClock {
         bar: 0,
         bpm: tempo.bpm,
-        beats_per_bar: tempo.num,
     };
     leader.carry_out(Directive::Launch { at_bar: 1 }, &clock, &view);
     let jam = leader.jam.as_ref().unwrap();
