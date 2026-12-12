@@ -1,5 +1,6 @@
 //! Clip MIDI uses the track's output channel. Each lane has one value per tick.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -93,6 +94,26 @@ pub struct MidiPoint {
     pub shape: MidiShape,
 }
 
+impl MidiPoint {
+    /// Chase an ordered lane without inventing a value before its first point.
+    pub(crate) fn at(points: &[Self], tick: u32) -> Option<Self> {
+        let next = points.partition_point(|p| p.tick <= tick);
+        let last = *points.get(next.checked_sub(1)?)?;
+        let value = match (last.shape, points.get(next)) {
+            (MidiShape::Linear, Some(to)) => {
+                let part = f64::from(tick - last.tick) / f64::from(to.tick - last.tick);
+                (f64::from(last.value) + part * f64::from(to.value - last.value)).round() as i16
+            }
+            _ => last.value,
+        };
+        Some(Self {
+            tick,
+            value,
+            ..last
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiEvent {
     pub lane: MidiLane,
@@ -107,6 +128,14 @@ impl MidiEvent {
 }
 
 impl Clip {
+    pub(crate) fn midi_lanes(&self) -> BTreeMap<MidiLane, Vec<MidiPoint>> {
+        let mut lanes = BTreeMap::<_, Vec<_>>::new();
+        for event in self.midi.iter() {
+            lanes.entry(event.lane).or_default().push(event.point);
+        }
+        lanes
+    }
+
     pub fn midi_lane(&self, lane: MidiLane) -> impl Iterator<Item = MidiPoint> + '_ {
         self.midi
             .iter()
