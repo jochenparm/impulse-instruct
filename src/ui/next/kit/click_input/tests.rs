@@ -1,0 +1,202 @@
+use super::super::clicked_on;
+use super::*;
+use egui::{Modifiers, Sense, pos2, vec2};
+
+const LAUNCH: Pos2 = pos2(20.0, 25.0);
+const NEIGHBOR: Pos2 = pos2(54.0, 25.0);
+const EMPTY: Pos2 = pos2(190.0, 30.0);
+
+fn edge(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+struct Screen {
+    ctx: Context,
+    launches: Vec<u8>,
+    neighbors: usize,
+    overlay_clicks: usize,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let mut screen = Self {
+            ctx: Context::default(),
+            launches: Vec::new(),
+            neighbors: 0,
+            overlay_clicks: 0,
+        };
+        screen.frame(1, false, vec![]);
+        screen.frame(1, false, vec![]);
+        screen
+    }
+
+    fn frame(&mut self, shown: u8, overlay: bool, events: Vec<Event>) {
+        let mut out = self.ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 120.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let press = |ui: &Ui, at: Pos2, name| {
+                    ui.interact(
+                        Rect::from_center_size(at, vec2(25.0, 30.0)),
+                        ui.make_persistent_id(name),
+                        Sense::click_and_drag(),
+                    )
+                };
+                if clicked_on(&press(ui, LAUNCH, "launch"), shown) {
+                    self.launches.push(shown);
+                }
+                if press(ui, NEIGHBOR, "neighbor").clicked() {
+                    self.neighbors += 1;
+                }
+                if overlay {
+                    egui::Modal::new(Id::unique("cover")).show(ui.ctx(), |ui| {
+                        let shield = ui.interact(
+                            Rect::EVERYTHING,
+                            ui.make_persistent_id("shield"),
+                            Sense::click(),
+                        );
+                        if shield.clicked() {
+                            self.overlay_clicks += 1;
+                        }
+                    });
+                }
+            },
+        );
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn a_complete_click_uses_its_own_position_before_motion() {
+    for (from, to, launches, neighbors) in [
+        (LAUNCH, NEIGHBOR, vec![1], 0),
+        (NEIGHBOR, LAUNCH, vec![], 1),
+        (EMPTY, LAUNCH, vec![], 0),
+    ] {
+        let mut s = Screen::new();
+        s.frame(
+            1,
+            false,
+            vec![
+                Event::PointerMoved(from),
+                edge(from, true),
+                edge(from, false),
+                Event::PointerMoved(to),
+            ],
+        );
+        assert_eq!((s.launches, s.neighbors), (launches, neighbors));
+    }
+}
+
+#[test]
+fn a_held_release_and_another_click_do_not_launch_a_reassigned_clip() {
+    for restore in [false, true] {
+        let mut s = Screen::new();
+        s.frame(
+            1,
+            false,
+            vec![Event::PointerMoved(LAUNCH), edge(LAUNCH, true)],
+        );
+        s.frame(2, false, vec![]);
+        let shown = if restore {
+            s.frame(1, false, vec![]);
+            1
+        } else {
+            2
+        };
+        s.frame(
+            shown,
+            false,
+            vec![
+                edge(LAUNCH, false),
+                Event::PointerMoved(NEIGHBOR),
+                edge(NEIGHBOR, true),
+                edge(NEIGHBOR, false),
+                Event::PointerMoved(LAUNCH),
+            ],
+        );
+        assert!(s.launches.is_empty());
+        assert_eq!(s.neighbors, 1);
+        s.frame(
+            shown,
+            false,
+            vec![
+                Event::PointerMoved(LAUNCH),
+                edge(LAUNCH, true),
+                edge(LAUNCH, false),
+            ],
+        );
+        assert_eq!(s.launches, vec![shown]);
+    }
+}
+
+#[test]
+fn a_queued_press_rejects_a_replacement_or_new_overlay() {
+    for overlay in [false, true] {
+        let mut s = Screen::new();
+        s.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        s.frame(
+            1,
+            false,
+            vec![Event::PointerMoved(NEIGHBOR), edge(NEIGHBOR, true)],
+        );
+        let shown = if overlay { 1 } else { 2 };
+        s.frame(
+            shown,
+            overlay,
+            vec![
+                edge(NEIGHBOR, false),
+                Event::PointerMoved(LAUNCH),
+                edge(LAUNCH, true),
+                edge(LAUNCH, false),
+            ],
+        );
+        s.frame(shown, overlay, vec![]);
+        assert!(s.launches.is_empty());
+        assert_eq!(s.overlay_clicks, 0);
+        assert_eq!(s.neighbors, 1);
+    }
+}
+
+#[test]
+fn a_cancelled_held_press_does_not_activate_on_release() {
+    for cancel in [
+        Event::WindowFocused(false),
+        Event::PointerGone,
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+    ] {
+        let mut s = Screen::new();
+        s.frame(
+            1,
+            false,
+            vec![Event::PointerMoved(LAUNCH), edge(LAUNCH, true)],
+        );
+        s.frame(1, false, vec![cancel.clone()]);
+        s.frame(
+            1,
+            false,
+            vec![
+                Event::WindowFocused(true),
+                Event::PointerMoved(LAUNCH),
+                edge(LAUNCH, false),
+            ],
+        );
+        assert!(s.launches.is_empty(), "{cancel:?} activated the old press");
+        s.frame(1, false, vec![edge(LAUNCH, true), edge(LAUNCH, false)]);
+        assert_eq!(s.launches, vec![1]);
+    }
+}

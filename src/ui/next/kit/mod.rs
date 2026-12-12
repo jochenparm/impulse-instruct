@@ -1,5 +1,6 @@
 //! Named controls shared by the Soft machine views.
 
+mod click_input;
 pub mod font;
 pub mod icon;
 mod keycap;
@@ -72,6 +73,8 @@ fn press(ui: &mut Ui, id: &str, name: &str, button: Button<'_>, radius: u8) -> R
 
 #[derive(Clone)]
 struct ClickTarget<T> {
+    last_pass: u64,
+    generation: u64,
     frame: u64,
     previous: Option<T>,
     current: Option<T>,
@@ -112,14 +115,22 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
         (click, down, i.pointer.primary_down())
     });
     let clicked = response.clicked();
-    ctx.data_mut(|d| {
+    let pass = ctx.cumulative_pass_nr();
+    let cancelled = click_input::cancelled(ctx);
+    let (active, generation) = ctx.data_mut(|d| {
         let target =
             d.get_temp_mut_or_insert_with(response.id.with("click target"), || ClickTarget {
                 frame,
+                generation: pass,
+                last_pass: pass,
                 previous: None,
                 current: None,
                 pressed: None,
             });
+        if target.current.as_ref() != Some(&shown) || target.last_pass + 1 < pass {
+            target.generation = pass;
+        }
+        target.last_pass = pass;
         if target.frame != frame {
             target.previous = target.current.take().filter(|_| target.frame + 1 == frame);
             target.frame = frame;
@@ -128,23 +139,31 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
             }
         }
         target.current = response.enabled().then_some(shown);
+        if cancelled {
+            target.pressed = None;
+        }
         let click_origin = if pointer_click && !fresh_click {
             &target.pressed
         } else {
             // A complete click in this batch, or keyboard/accessibility activation.
             &target.previous
         };
-        let activate = clicked && target.current.is_some() && click_origin == &target.current;
+        let activate = clicked
+            && !(pointer_click && cancelled)
+            && target.current.is_some()
+            && click_origin == &target.current;
         // Egui identifies the pressed widget on release. Remember what each
         // control displayed, including when another release shared this frame.
-        if fresh_down {
+        if fresh_down && !cancelled {
             target.pressed = target.previous.clone();
         }
         if !held || target.pressed != target.current {
             target.pressed = None;
         }
-        activate
-    })
+        (activate, target.generation)
+    });
+    click_input::painted(response, generation);
+    active
 }
 
 pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {
