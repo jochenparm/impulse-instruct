@@ -128,15 +128,6 @@ fn rate(sample_rate: u32, frames: Option<u32>) -> String {
     format!("{khz} kHz / {frames}")
 }
 
-/// Warnings and errors among the newest `new` of `lines`.
-fn problems(lines: &[console::Line], new: u64) -> usize {
-    let new = usize::try_from(new).unwrap_or(usize::MAX).min(lines.len());
-    lines[lines.len() - new..]
-        .iter()
-        .filter(|l| l.level <= log::Level::Warn)
-        .count()
-}
-
 /// The project card; with `words`, also its name and whether it is saved.
 /// Then the width the words take in the card, shown or not.
 fn project_card(ui: &Ui, status: &projects::Status, words: bool) -> (egui::Button<'static>, f32) {
@@ -422,13 +413,10 @@ impl Shell {
 /// The console log behind a button that counts warnings and errors since it was last opened.
 fn log_button(ui: &mut Ui) {
     let id = Id::unique("log.state");
-    let pushed = console::pushed();
-    // (lines seen when last opened, pushed count the cached count is for, that count)
-    let (mut seen, cached_at, mut count) =
-        ui.data_mut(|d| *d.get_temp_mut_or_default::<(u64, u64, usize)>(id));
-    if cached_at != pushed {
-        count = problems(&console::lines(), pushed.saturating_sub(seen));
-    }
+    let problems = console::problems();
+    // Warnings and errors there were when the log was last opened.
+    let seen = ui.data_mut(|d| *d.get_temp_mut_or_default::<u64>(id));
+    let count = problems.saturating_sub(seen);
     let label = if count == 0 {
         String::new()
     } else {
@@ -469,10 +457,8 @@ fn log_button(ui: &mut Ui) {
                 });
         });
     if shown.is_some() {
-        seen = pushed;
-        count = 0;
+        ui.data_mut(|d| d.insert_temp(id, problems));
     }
-    ui.data_mut(|d| d.insert_temp(id, (seen, pushed, count)));
 }
 
 #[cfg(test)]
@@ -587,24 +573,5 @@ mod tests {
     fn the_rate_reads_in_kilohertz_and_frames() {
         assert_eq!(rate(48_000, Some(256)), "48 kHz / 256");
         assert_eq!(rate(44_100, None), "44.1 kHz / auto");
-    }
-
-    #[test]
-    fn the_log_counts_warnings_and_errors_among_new_lines() {
-        let line = |level| console::Line {
-            level,
-            text: String::new(),
-        };
-        let lines = [
-            line(log::Level::Error),
-            line(log::Level::Info),
-            line(log::Level::Warn),
-            line(log::Level::Debug),
-        ];
-        assert_eq!(problems(&lines, 0), 0);
-        assert_eq!(problems(&lines, 2), 1);
-        assert_eq!(problems(&lines, 4), 2);
-        // More new lines than the console keeps: all of them are new.
-        assert_eq!(problems(&lines, 99), 2);
     }
 }

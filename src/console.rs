@@ -18,6 +18,8 @@ pub struct Line {
 static LINES: Mutex<VecDeque<Line>> = Mutex::new(VecDeque::new());
 /// Lines ever pushed, so a viewer can tell when to repaint.
 static PUSHED: AtomicU64 = AtomicU64::new(0);
+/// Warnings and errors ever pushed: kept apart from the lines, which drop off.
+static PROBLEMS: AtomicU64 = AtomicU64::new(0);
 
 /// Add a line to the console.
 pub fn push(level: log::Level, text: impl Into<String>) {
@@ -30,11 +32,19 @@ pub fn push(level: log::Level, text: impl Into<String>) {
         text: text.into(),
     });
     PUSHED.fetch_add(1, Ordering::Relaxed);
+    if level <= log::Level::Warn {
+        PROBLEMS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Lines ever pushed.
 pub fn pushed() -> u64 {
     PUSHED.load(Ordering::Relaxed)
+}
+
+/// Warnings and errors ever pushed, also those no longer kept.
+pub fn problems() -> u64 {
+    PROBLEMS.load(Ordering::Relaxed)
 }
 
 /// A copy of the lines the console keeps, oldest first.
@@ -100,8 +110,23 @@ pub fn init(level: log::LevelFilter) {
 
 #[cfg(test)]
 mod tests {
-    use super::shows;
+    use super::{KEEP, lines, problems, push, shows};
     use log::Level;
+
+    #[test]
+    fn a_warning_stays_counted_after_newer_lines_push_it_out() {
+        let opened = problems();
+        push(Level::Warn, "first");
+        for _ in 0..=KEEP {
+            push(Level::Info, "later");
+        }
+        assert!(lines().iter().all(|l| l.text == "later"));
+        assert_eq!(problems() - opened, 1);
+        let opened = problems();
+        assert_eq!(problems() - opened, 0);
+        push(Level::Error, "again");
+        assert_eq!(problems() - opened, 1);
+    }
 
     #[test]
     fn the_clipboard_library_shows_only_its_errors() {
