@@ -40,67 +40,76 @@ fn a_secondary_drag_stays_with_its_original_insert_until_release() {
     check_slider(Change::ReplaceWhileHeld, PointerButton::Secondary);
 }
 
-/// Replace the top slider, attempt the stale gesture, then make a fresh edit.
-fn check_slider(change: Change, physical: PointerButton) {
-    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
-    let wait = Duration::from_secs(2);
-    let submit = |cmds| {
-        handle
-            .submit(Transaction {
-                author: Author::User,
-                label: "test".into(),
-                at: At::Now,
-                cmds,
+fn submit(handle: &conductor::Handle, cmds: Vec<Command>) -> conductor::Done {
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            label: "test".into(),
+            at: At::Now,
+            cmds,
+        })
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap()
+}
+
+fn publish(
+    handle: &conductor::Handle,
+    insert: crate::model::InsertId,
+    first: u32,
+) -> InsertParamTarget {
+    let bank = Arc::new(Parameters::new(
+        "clap:fx".into(),
+        [first, first + 1]
+            .map(|id| ParamInfo {
+                id,
+                name: format!("Gain {id}"),
+                min: 0.0,
+                max: 1.0,
+                value: 0.5,
+                steps: 2,
+                ..Default::default()
             })
-            .recv_timeout(wait)
-            .unwrap()
-            .unwrap()
-    };
-    let publish = |insert, first: u32| {
-        let bank = Arc::new(Parameters::new(
-            "clap:fx".into(),
-            [first, first + 1]
-                .map(|id| ParamInfo {
-                    id,
-                    name: format!("Gain {id}"),
-                    min: 0.0,
-                    max: 1.0,
-                    value: 0.5,
-                    steps: 2,
-                    ..Default::default()
-                })
-                .into(),
-        ));
-        let view = handle.view();
-        let project = &view.session.project;
-        handle
-            .shared()
-            .publish_insert_controls(project, [(insert, bank.clone())].into_iter());
-        InsertParamTarget {
-            epoch: view.epoch(),
-            strip: StripRef::Master,
-            insert,
-            instance: project.insert(insert).unwrap().2.instance(),
-            bank,
-        }
-    };
-    let install = || {
-        let strip = StripRef::Master;
-        let plugin = "clap:fx";
-        let done = submit(vec![Command::AddInsert {
+            .into(),
+    ));
+    let view = handle.view();
+    let project = &view.session.project;
+    handle
+        .shared()
+        .publish_insert_controls(project, [(insert, bank.clone())].into_iter());
+    InsertParamTarget {
+        epoch: view.epoch(),
+        strip: StripRef::Master,
+        insert,
+        instance: project.insert(insert).unwrap().2.instance(),
+        bank,
+    }
+}
+
+fn install(handle: &conductor::Handle) -> InsertParamTarget {
+    let strip = StripRef::Master;
+    let plugin = "clap:fx";
+    let done = submit(
+        handle,
+        vec![Command::AddInsert {
             strip,
             plugin: plugin.into(),
             at: None,
-        }]);
-        let [Created::Insert(insert)] = done.created[..] else {
-            panic!("expected one new insert")
-        };
-        publish(insert, 1)
+        }],
+    );
+    let [Created::Insert(insert)] = done.created[..] else {
+        panic!("expected one new insert")
     };
-    let ctx = Context::default();
-    ctx.enable_accesskit();
+    publish(handle, insert, 1)
+}
+
+/// Real insert sliders, in display order, and their native AccessKit identities.
+fn frame_rows<'a>(
+    ctx: &'a Context,
+    handle: &'a conductor::Handle,
+) -> impl FnMut(&InsertParamTarget, Vec<Event>) -> Vec<(egui::accesskit::NodeId, Rect)> + 'a {
     let mut panel = MixerRouting::default();
-    let mut frame = |target: &InsertParamTarget, events| {
+    move |target, events| {
         let mut output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 300.0))),
@@ -109,28 +118,41 @@ fn check_slider(change: Change, physical: PointerButton) {
             },
             |ui| {
                 ui.push_id(("insert", target.insert), |ui| {
-                    panel.params(ui, &handle, target.clone())
+                    panel.params(ui, handle, target.clone())
                 });
-                panel.finish_drag(ui, &handle);
+                panel.finish_drag(ui, handle);
             },
         );
         output.textures_delta.clear();
         let update = output.platform_output.accesskit_update.unwrap();
-        let node = update
+        let mut rows: Vec<_> = update
             .nodes
             .iter()
             .filter(|(_, n)| n.role() == egui::accesskit::Role::Slider)
-            .min_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
-            .unwrap();
-        let b = node.1.bounds().unwrap();
-        (
-            node.0,
-            Rect::from_min_max(
-                Pos2::new(b.x0 as f32, b.y0 as f32),
-                Pos2::new(b.x1 as f32, b.y1 as f32),
-            ),
-        )
-    };
+            .map(|(id, node)| {
+                let b = node.bounds().unwrap();
+                (
+                    *id,
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        rows
+    }
+}
+
+/// Replace the top slider, attempt the stale gesture, then make a fresh edit.
+fn check_slider(change: Change, physical: PointerButton) {
+    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut rows = frame_rows(&ctx, &handle);
+    let mut frame = |target: &InsertParamTarget, events| rows(target, events)[0];
     let button = |pos, pressed| Event::PointerButton {
         pos,
         button: physical,
@@ -138,7 +160,7 @@ fn check_slider(change: Change, physical: PointerButton) {
         modifiers: Default::default(),
     };
 
-    let original = install();
+    let original = install(&handle);
     let (old_node, bounds) = frame(&original, vec![]);
     let thumb = bounds.center();
     let end = Pos2::new(bounds.right() - 1.0, thumb.y);
@@ -150,10 +172,10 @@ fn check_slider(change: Change, physical: PointerButton) {
     }
 
     let replacement = match change {
-        Change::RescanBeforePressFrame => publish(original.insert, 2),
+        Change::RescanBeforePressFrame => publish(&handle, original.insert, 2),
         _ => {
             assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
-            install()
+            install(&handle)
         }
     };
     assert_eq!(replacement.insert, original.insert);
@@ -170,7 +192,7 @@ fn check_slider(change: Change, physical: PointerButton) {
     assert_eq!(original.bank.value(0), 0.5);
     frame(&replacement, vec![button(end, false)]);
     // The empty transaction waits behind the queued release without changing the model.
-    submit(vec![]);
+    submit(&handle, vec![]);
     let after = handle.view();
     let saved = |view: &conductor::View| {
         view.session
@@ -205,10 +227,10 @@ fn check_slider(change: Change, physical: PointerButton) {
         modifiers: Default::default(),
     };
     frame(&replacement, vec![other_button(true), other_button(false)]);
-    submit(vec![]);
+    submit(&handle, vec![]);
     assert_eq!(handle.view().history_cursor, after.history_cursor);
     frame(&replacement, vec![button(end, false)]);
-    submit(vec![]);
+    submit(&handle, vec![]);
     let fresh = handle.view();
     assert_eq!(saved(&fresh), Some(1.0));
     assert_eq!(fresh.history_cursor, after.history_cursor + 1);
@@ -226,10 +248,10 @@ fn check_slider(change: Change, physical: PointerButton) {
     };
     let set = |node| action(node, Action::SetValue, Some(ActionData::NumericValue(0.0)));
     let (new_node, _) = frame(&replacement, vec![set(old_node)]);
-    submit(vec![]);
+    submit(&handle, vec![]);
     assert_eq!(saved(&handle.view()), Some(0.5));
     frame(&replacement, vec![set(new_node)]);
-    submit(vec![]);
+    submit(&handle, vec![]);
     assert_eq!(saved(&handle.view()), Some(0.0));
     frame(&replacement, vec![action(new_node, Action::Focus, None)]);
     frame(
@@ -242,6 +264,142 @@ fn check_slider(change: Change, physical: PointerButton) {
             modifiers: Default::default(),
         }],
     );
-    submit(vec![]);
+    submit(&handle, vec![]);
     assert_eq!(saved(&handle.view()), Some(0.5));
+}
+
+#[test]
+fn same_frame_handoff_between_insert_parameters_uses_each_release_position() {
+    check_handoff(true, PointerButton::Primary, PointerButton::Primary);
+    check_handoff(true, PointerButton::Secondary, PointerButton::Primary);
+}
+
+#[test]
+fn same_frame_handoff_preserves_a_fresh_secondary_parameter_drag() {
+    check_handoff(true, PointerButton::Primary, PointerButton::Secondary);
+}
+
+#[test]
+fn separate_frame_handoff_preserves_each_insert_edit() {
+    check_handoff(false, PointerButton::Primary, PointerButton::Secondary);
+}
+
+fn check_handoff(grouped: bool, a: PointerButton, b: PointerButton) {
+    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let target = install(&handle);
+    let history = handle.view().history_cursor;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut frame = frame_rows(&ctx, &handle);
+    let rows = frame(&target, vec![]);
+    let a_rail = rows[0].1;
+    let b_rail = rows[1].1;
+    let event = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let press = |pos, button| vec![Event::PointerMoved(pos), event(pos, button, true)];
+    let at = |r: Rect, x| Pos2::new(x, r.center().y);
+    let a_preview = at(a_rail, a_rail.left() + 1.0);
+    let a_release = at(a_rail, a_rail.right() - 1.0);
+    let b_press = at(b_rail, b_rail.left() + 1.0);
+    let b_release = at(b_rail, b_rail.right() - 1.0);
+    frame(&target, press(a_rail.center(), a));
+    frame(&target, vec![Event::PointerMoved(a_preview)]);
+    assert_eq!(target.bank.value(0), 0.0);
+    // A ends on the right, while B begins on the left. Both coordinates
+    // are physically meaningful even when both transitions reach one UI pass.
+    let mut release = vec![Event::PointerMoved(a_release), event(a_release, a, false)];
+    if grouped {
+        release.extend(press(b_press, b));
+        frame(&target, release);
+    } else {
+        frame(&target, release);
+        frame(&target, press(b_press, b));
+    }
+    submit(&handle, vec![]);
+    let saved = |id| {
+        handle
+            .view()
+            .session
+            .project
+            .insert(target.insert)
+            .unwrap()
+            .2
+            .params
+            .get(&id)
+            .copied()
+    };
+    assert_eq!(
+        saved(1),
+        Some(1.0),
+        "the first parameter must use its physical release position"
+    );
+    assert_eq!(handle.view().history_cursor, history + 1);
+    frame(&target, vec![Event::PointerMoved(b_release)]);
+    assert_eq!(
+        target.bank.value(1),
+        1.0,
+        "the second parameter owns its live preview"
+    );
+    frame(&target, vec![event(b_release, b, false)]);
+    submit(&handle, vec![]);
+    assert_eq!((saved(1), saved(2)), (Some(1.0), Some(1.0)));
+    assert_eq!(handle.view().history_cursor, history + 2);
+    for expected in [(Some(1.0), Some(0.5)), (Some(0.5), None)] {
+        handle
+            .undo()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!((saved(1), saved(2)), expected);
+    }
+}
+
+#[test]
+fn same_frame_handoff_does_not_press_a_replacement_insert() {
+    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let old = install(&handle);
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut frame = frame_rows(&ctx, &handle);
+    let rows = frame(&old, vec![]);
+    let a = rows[0].1.center();
+    let b = rows[1].1.center();
+    let end = Pos2::new(rows[1].1.right() - 1.0, b.y);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(&old, vec![Event::PointerMoved(a), button(a, true)]);
+    handle
+        .undo()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let replacement = install(&handle);
+    assert_eq!(old.insert, replacement.insert);
+    let cursor = handle.view().history_cursor;
+    // The operator released and pressed on the old bank. Its replacement
+    // first appears in the pass that dispatches these two events.
+    frame(
+        &replacement,
+        vec![button(a, false), Event::PointerMoved(b), button(b, true)],
+    );
+    frame(&replacement, vec![Event::PointerMoved(end)]);
+    frame(&replacement, vec![button(end, false)]);
+    submit(&handle, vec![]);
+    assert_eq!(replacement.bank.value(1), 0.5);
+    assert_eq!(handle.view().history_cursor, cursor);
+
+    frame(&replacement, vec![Event::PointerMoved(b), button(b, true)]);
+    frame(&replacement, vec![Event::PointerMoved(end)]);
+    frame(&replacement, vec![button(end, false)]);
+    submit(&handle, vec![]);
+    assert_eq!(replacement.bank.value(1), 1.0);
+    assert_eq!(handle.view().history_cursor, cursor + 1);
 }
