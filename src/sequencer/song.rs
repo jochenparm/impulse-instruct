@@ -147,8 +147,6 @@ impl SongPlay {
         self.cycle(tick).map(|(_, within)| within)
     }
 
-    /// Where song tick `tick` falls in the song (a fractional position),
-    /// and for a looped song the song tick at which that pass ends.
     /// The bars as the clock counts song ticks while this song plays: those
     /// of `meter` (in song positions) from where it started, on every pass
     /// of its loop.
@@ -160,6 +158,8 @@ impl SongPlay {
         }
     }
 
+    /// Where song tick `tick` falls in the song (a fractional position),
+    /// and for a looped song the song tick at which that pass ends.
     pub fn place(&self, tick: f64) -> Option<(f64, Option<f64>)> {
         let whole = tick.max(0.0).floor();
         let (base, within) = self.cycle(whole as u64)?;
