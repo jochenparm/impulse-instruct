@@ -3,7 +3,6 @@
 // costs, the say tool, and a spoken line and a spoken prompt through the
 // band leader with a stand-in for the provider and the engine.  No network.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -217,7 +216,7 @@ fn a_turn_offers_say_while_a_voice_is_chosen() {
             &Outside::new(None, "/nonexistent".into()).without_provider(),
             &mut memory,
             "hello",
-            &AtomicBool::new(false),
+            &Default::default(),
         );
     }
     let offered = offered.lock().unwrap();

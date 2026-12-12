@@ -1,5 +1,5 @@
 //! Named hardware changes through an agent turn. Each test has its own studio.
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ fn prompt(handle: &Handle, outside: &Outside, args: Value, last: Reply) -> (bool
         outside,
         &mut Memory::default(),
         "set the colour",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     let Some(Item::Results(results)) = backend.seen.get(1).and_then(|items| items.last()) else {
         panic!("no model tool results");
@@ -137,7 +137,7 @@ fn producer_discovers_installed_profiles_and_named_parameter_limits() {
             outside,
             &mut Memory::default(),
             "Which hardware controls are available?",
-            &AtomicBool::new(false),
+            &Default::default(),
         );
         let [Item::User(opening)] = backend.seen[0].as_slice() else {
             panic!("missing Producer opening");

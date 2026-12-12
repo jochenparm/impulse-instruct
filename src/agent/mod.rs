@@ -480,7 +480,7 @@ pub fn take_turn(
     outside: &Outside,
     job: &Job<'_>,
     opening: String,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Outcome {
     let author = Author::Agent(job.agent.into());
     // A turn is for the project it started on: if another one is opened
@@ -712,8 +712,10 @@ pub fn take_turn(
             at: job.at,
             cmds: cmds.clone(),
         };
+        // A stop that comes while the transaction waits for its bar line
+        // still keeps it from landing.
         match conductor
-            .submit_expecting(tx, created.clone(), epoch)
+            .submit_stoppable(tx, created.clone(), epoch, cancel.clone())
             .recv_timeout(COMMIT_WAIT)
         {
             Ok(Ok(done)) => landed = Ok(done.landing_bar),
@@ -773,7 +775,7 @@ pub fn prompt_turn(
     outside: &Outside,
     memory: &mut Memory,
     prompt: &str,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Outcome {
     let turn = (conductor, plugins, outside, memory, prompt, cancel);
     prompt_turn_in(None, backend, turn, &AtomicBool::new(false))
@@ -791,7 +793,7 @@ fn prompt_turn_in(
         &Outside,
         &mut Memory,
         &str,
-        &AtomicBool,
+        &Arc<AtomicBool>,
     ),
     listening: &AtomicBool,
 ) -> Outcome {
@@ -1351,7 +1353,7 @@ impl Leader {
                 &outside,
                 &mut memory,
                 &prompt[..],
-                &*cancel.0,
+                &cancel.0,
             );
             let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &listening);
             Finished::Prompt(outcome, memory, reply)
@@ -1465,7 +1467,7 @@ impl Leader {
             return;
         }
         let conductor = self.conductor.clone();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let (plugins, outside) = (plugins(&self.registry), self.outside.clone());
         let session = session.clone();
         match directive {

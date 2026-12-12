@@ -5,7 +5,7 @@
 
 use std::f32::consts::TAU;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -682,7 +682,7 @@ fn a_turn_that_only_keeps_a_sound_still_carries_it_out() {
         &Outside::new(None, "/nonexistent".into()),
         &mut Memory::default(),
         "keep this bass",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     assert!(outcome.applied);
     assert!(matches!(
