@@ -864,3 +864,5 @@ fn a_stationary_range_cannot_gain_the_track_below_its_endpoint() {
         }
     }
 }
+
+mod split_join;

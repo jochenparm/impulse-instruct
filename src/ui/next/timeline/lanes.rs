@@ -110,7 +110,7 @@ impl Timeline {
                     geometry::snap(axis.at(pos.x), grid),
                 ))
             },
-            |_, _| {},
+            |ui, open| open.placements(ui, handle, self),
         );
         if let Some(band) = Band::start(&lane_response, frame.origin) {
             self.band = Some(LaneBand {
@@ -182,8 +182,16 @@ impl Timeline {
             context::show(
                 &body,
                 frame.project,
-                |pos| Some(Target::Placement(track.id, p, axis.at(pos.x) as u32)),
-                |ui, open| open.remove(ui, handle),
+                |pos| {
+                    let tick = axis.at(pos.x);
+                    Some(Target::Placement(
+                        track.id,
+                        p,
+                        tick as u32,
+                        geometry::snap(tick, grid),
+                    ))
+                },
+                |ui, open| open.placements(ui, handle, self),
             );
             let end = axis.x(f64::from(p.end()));
             let visible = rect.intersect(ui.clip_rect());
