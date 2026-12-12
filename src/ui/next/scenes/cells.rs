@@ -428,7 +428,7 @@ pub(super) fn draw(
         );
         let glyph = play.with_max_y(rect.top() + t::SPACE_XL);
         triangle(&ui, glyph, ink, active.is_some());
-        if r.clicked() {
+        if kit::clicked_on(&r, (frame.view.epoch(), c.id)) {
             frame.launch("Launch clip", Command::LaunchClip { clip: c.id });
         }
         body.min.x = play.right();
