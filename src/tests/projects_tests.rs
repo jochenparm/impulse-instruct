@@ -2604,3 +2604,82 @@ fn a_reopened_leaf_remains_the_redo_choice_after_undo_and_another_reopen() {
     assert_eq!(after, (latest, 123.0));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_cold_redo_restores_its_chosen_edit_when_a_capture_adds_a_sibling() {
+    use crate::conductor::{CursorAction, history::Snapshot};
+    use crate::projects::journal::JournalEvent;
+
+    let (h, _ports, _) = conductor::spawn(super::project_file_tests::full(), Box::new(|_| true));
+    let (journal, events) = crossbeam_channel::unbounded();
+    h.attach_journal(journal);
+    h.sound_engine(1);
+    h.set_closing(false).recv_timeout(WAIT).unwrap();
+    let root = h.view().current_step;
+    edit(&h, vec![Command::SetTempo { bpm: 151.0 }]);
+    let chosen = h.view();
+    let snapshot = Snapshot::new(
+        chosen.session.project.clone(),
+        chosen.history_sounds.seeds(),
+    );
+    for i in 0..=crate::conductor::UNDO_DEPTH {
+        edit(
+            &h,
+            vec![Command::SetTempo {
+                bpm: 105.0 + (i % 40) as f64,
+            }],
+        );
+    }
+    let leaf = h.view().current_step;
+    h.go_to(root).recv_timeout(WAIT).unwrap().unwrap();
+    let source = h.view().session.project.clone();
+
+    // Start a real departing-capture request, then return to the still-warm root
+    // while the journal is handling earlier writes. Its original Redo is cold.
+    let (writer, _captures) = crossbeam_channel::unbounded();
+    h.cursor_writer(writer);
+    h.go_to(leaf).recv_timeout(WAIT).unwrap().unwrap();
+    h.go_to(root).recv_timeout(WAIT).unwrap().unwrap();
+    let redo = h.move_history(CursorAction::Redo);
+    let mut capture = None;
+    let load = loop {
+        match events.recv_timeout(WAIT).unwrap() {
+            JournalEvent::Departing { extra, .. } if extra.parent == root => capture = Some(extra),
+            JournalEvent::LoadStep(id, done) => {
+                assert_eq!(id, chosen.current_step);
+                break done;
+            }
+            _ => {}
+        }
+    };
+    // The writer returns replies in its original FIFO order. Only the new
+    // capture is warm; its project has the root's tempo, not the chosen edit.
+    let capture = capture.unwrap();
+    let different_child = capture.id;
+    (capture.done)(Snapshot::new(source, patch(7)));
+    load(Ok(snapshot));
+    let label = chosen
+        .history_tree
+        .iter()
+        .find(|step| step.id == chosen.current_step)
+        .unwrap()
+        .label
+        .clone();
+    assert_eq!(redo.recv_timeout(WAIT).unwrap().unwrap(), Some(label));
+    let view = h.view();
+    assert_eq!(view.current_step, chosen.current_step);
+    assert_eq!(view.session.project.tempo.bpm, 151.0);
+    assert_eq!(
+        view.history_tree
+            .iter()
+            .find(|step| step.id == different_child)
+            .unwrap()
+            .parent,
+        Some(root)
+    );
+    h.go_to(different_child)
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.view().history_sounds.seeds(), patch(7));
+}
