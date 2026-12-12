@@ -201,14 +201,12 @@ pub(super) fn show(
                         .scenes
                         .iter()
                         .find(|s| s.clips.get(&track.id) == Some(id));
-                    workspace.selection.cell(
-                        Cell {
-                            track: track.id,
-                            clip: *id,
-                            scene: scene.map(|s| s.id),
-                        },
-                        false,
-                    );
+                    let cell = Cell {
+                        track: track.id,
+                        clip: *id,
+                        scene: scene.map(|s| s.id),
+                    };
+                    workspace.selection.reconcile(|s| s.cell(cell, false));
                     window.detail = true;
                 }
             }

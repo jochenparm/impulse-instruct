@@ -36,6 +36,7 @@ impl Steps {
         selection: &mut super::EditSelection,
     ) {
         let clip = ctx.clip;
+        selection.retain_clip_items(clip);
         let outer = ui.available_rect_before_wrap();
         let label_width = tokens::METER_LENGTH.min(outer.width() / 4.0);
         let area = Rect::from_min_max(pos2(outer.left() + label_width, outer.top()), outer.max);

@@ -1,7 +1,7 @@
 //! The window's focused object, edit selection and paste position.
 pub(super) mod band;
 use super::Selection;
-use crate::model::{ClipId, ParamTarget, Placement, Project, SceneId, TrackId};
+use crate::model::{Clip, ClipId, ParamTarget, Placement, Project, SceneId, TrackId};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +71,44 @@ pub(super) struct EditSelection {
 impl EditSelection {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// A frame refresh or delayed command reply may change the selected items.
+    /// Only a new user gesture may replace an explicitly chosen insertion point.
+    pub fn reconcile(&mut self, update: impl FnOnce(&mut Self)) {
+        let cursor = self.cursor;
+        update(self);
+        if matches!(cursor, Some(Cursor::TimelineInsert(..))) {
+            self.cursor = cursor;
+        }
+    }
+
+    pub fn retain_clip_items(&mut self, clip: &Clip) {
+        match &mut self.items {
+            Items::Notes {
+                clip: selected,
+                ids,
+            } if *selected == clip.id && !ids.is_empty() => {
+                *ids = clip
+                    .notes
+                    .iter()
+                    .filter(|n| ids.contains(&n.id))
+                    .map(|n| n.id)
+                    .collect();
+            }
+            Items::Points {
+                clip: selected,
+                target,
+                ticks,
+            } if *selected == clip.id && !ticks.is_empty() => {
+                if let Some(lane) = clip.automation.iter().find(|lane| lane.target == *target) {
+                    ticks.retain(|tick| lane.points.binary_search_by_key(tick, |p| p.tick).is_ok());
+                } else {
+                    ticks.clear();
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn track(&mut self, track: TrackId) {

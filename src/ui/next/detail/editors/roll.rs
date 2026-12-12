@@ -172,24 +172,14 @@ impl Roll {
         selection: &mut super::EditSelection,
     ) {
         let clip = ctx.clip;
+        selection.retain_clip_items(clip);
         let layout_key = (ctx.key, self.tools.folded);
         if self.last_key.replace(layout_key) != Some(layout_key) {
             self.cancel_gesture();
         }
-        let original = selection.note_ids(clip.id);
-        let mut selected_ids = original.clone();
-        let mut cursor = None;
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
             self.motion = None;
-        }
-        if !selected_ids.is_empty() {
-            selected_ids = clip
-                .notes
-                .iter()
-                .filter(|n| selected_ids.contains(&n.id))
-                .map(|n| n.id)
-                .collect();
         }
         self.edits.retain(|edit| {
             match edit.reply.try_recv() {
@@ -197,7 +187,14 @@ impl Roll {
                     if edit.select_created
                         && let Some(id) = done.added_note
                     {
-                        selected_ids = BTreeSet::from([id]);
+                        let at = clip
+                            .notes
+                            .iter()
+                            .find(|n| n.id == id)
+                            .map_or(0, |n| n.start);
+                        selection.reconcile(|s| {
+                            s.notes(ctx.track.id, clip.id, at, BTreeSet::from([id]))
+                        });
                     }
                 }
                 Ok(Err(reason)) => self.draw_error = Some(reason.to_string()),
@@ -215,6 +212,9 @@ impl Roll {
                 &ctx.id("draw.error"),
             );
         }
+        let original = selection.note_ids(clip.id);
+        let mut selected_ids = original.clone();
+        let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0

@@ -54,25 +54,33 @@ impl Automation {
         zoom: &mut f32,
         selection: &mut super::EditSelection,
     ) {
-        let previous = (self.lane.target(), self.lane.selected_tick());
-        let Some((points, info)) = self.lane.controls(ui, ctx.track, ctx.clip, ctx.handle) else {
+        selection.retain_clip_items(ctx.clip);
+        let previous = self.lane.target();
+        let Some(controls) = self.lane.controls(ui, ctx.track, ctx.clip, ctx.handle) else {
             return;
         };
+        let points = controls.points;
+        let info = controls.info;
         let target = self
             .lane
             .target()
             .expect("controls return a lane with a target");
         let tick = self.lane.selected_tick();
-        if std::mem::take(&mut self.select_on_open)
-            || (previous.0.is_some() && previous != (Some(target), tick))
-        {
-            selection.points(
+        let pick = |s: &mut super::EditSelection| {
+            s.points(
                 ctx.track.id,
                 ctx.clip.id,
                 target,
                 self.lane.draft().tick,
                 tick.into_iter().collect(),
             );
+        };
+        if std::mem::take(&mut self.select_on_open) || controls.picked {
+            pick(selection);
+        } else if previous != Some(target)
+            && matches!(&selection.items, crate::ui::next::selection::Items::Points { clip, target: lane, .. } if *clip == ctx.clip.id && Some(*lane) == previous)
+        {
+            selection.reconcile(pick);
         }
         let mut selected = selection.point_ticks(ctx.clip.id, target);
         // Show the point loaded in the inspector until the user takes a canvas selection.
