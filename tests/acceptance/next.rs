@@ -135,6 +135,17 @@ fn ci_next_window_state() {
                 .then_some(())
         });
     }
+    // restart kills the process without a normal window close.
+    app.until("the resized and closed panels saved", 5.0, |app| {
+        let bytes = std::fs::read(app.dir.join("data/window.json")).ok()?;
+        let state: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        (state["view"] == "timeline"
+            && state["detail_height"].is_number()
+            && ["browser", "band", "detail"]
+                .iter()
+                .all(|key| state[*key] == false))
+        .then_some(())
+    });
     app.restart();
     assert_eq!(
         app.by_id("view.timeline").toggled,
