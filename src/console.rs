@@ -53,17 +53,16 @@ pub fn lines() -> Vec<Line> {
     lines.iter().cloned().collect()
 }
 
+/// What the clipboard library says at every start on a desktop without the
+/// data-control protocol: it falls back to X11, which works.
+const CLIPBOARD_FALLBACK: &str = "Tried to initialize the wayland data control protocol clipboard";
+
 /// Whether a record belongs in the console: this program's own records, and
-/// warnings or errors from anything. The clipboard library warns at every
-/// start on a desktop without the data-control protocol that it falls back
-/// to X11, which works: only its errors show.
-pub fn shows(target: &str, level: log::Level) -> bool {
-    let worst = if target.starts_with("arboard") {
-        log::Level::Error
-    } else {
-        log::Level::Warn
-    };
-    target.starts_with("kapellmeister") || level <= worst
+/// warnings or errors from anything but the clipboard library's fallback
+/// notice.
+pub fn shows(target: &str, level: log::Level, text: &str) -> bool {
+    let fallback = target.starts_with("arboard") && text.starts_with(CLIPBOARD_FALLBACK);
+    target.starts_with("kapellmeister") || (level <= log::Level::Warn && !fallback)
 }
 
 struct Tee(env_logger::Logger);
@@ -78,8 +77,9 @@ impl log::Log for Tee {
             return;
         }
         self.0.log(record);
-        if shows(record.target(), record.level()) {
-            push(record.level(), record.args().to_string());
+        let text = record.args().to_string();
+        if shows(record.target(), record.level(), &text) {
+            push(record.level(), text);
         }
     }
 
@@ -129,10 +129,17 @@ mod tests {
     }
 
     #[test]
-    fn the_clipboard_library_shows_only_its_errors() {
-        assert!(!shows("arboard::platform::linux", Level::Warn));
-        assert!(shows("arboard::platform::linux", Level::Error));
-        assert!(shows("wgpu_core::device", Level::Warn));
-        assert!(shows("kapellmeister::agent", Level::Debug));
+    fn the_clipboard_library_hides_only_its_start_up_fallback_notice() {
+        // arboard 3.7.0's words and module paths.
+        let fallback = "Tried to initialize the wayland data control protocol clipboard, \
+            but failed. Falling back to the X11 clipboard protocol. The error was: none";
+        assert!(!shows("arboard::platform::linux", Level::Warn, fallback));
+        let timeout = "Could not hand the clipboard contents over to the clipboard manager. \
+            The request timed out.";
+        assert!(shows("arboard::platform::linux::x11", Level::Warn, timeout));
+        assert!(shows("arboard::platform::linux", Level::Error, "failed"));
+        assert!(shows("wgpu_core::device", Level::Warn, fallback));
+        assert!(shows("kapellmeister::agent", Level::Debug, "a step"));
+        assert!(!shows("wgpu_core::device", Level::Info, "a step"));
     }
 }
