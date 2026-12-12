@@ -162,7 +162,7 @@ impl Synth {
             [0x80..=0x9f, key, _] => self.note_off(key),
             [0xa0..=0xaf, key, value] => self.pressure(key, unit(value)),
             [0xc0..=0xcf, program, ..] => params.program(usize::from(program)),
-            [0xd0..=0xdf, value, ..] => params.set(GAIN, unit(value)),
+            [0xb0..=0xbf, 7, value] | [0xd0..=0xdf, value, ..] => params.set(GAIN, unit(value)),
             _ => {}
         }
     }

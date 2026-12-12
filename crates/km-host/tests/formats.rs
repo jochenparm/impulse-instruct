@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
 use km_ipc::shm::{
-    Chain, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_POLY_PRESSURE,
+    Chain, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_POLY_PRESSURE,
     EV_PROGRAM_CHANGE, Event, Transport,
 };
 use km_ipc::wire::{Edit, Format, Notice, ParamInfo, PluginDesc, Preset, Reply, Request};
@@ -323,6 +323,7 @@ fn program_and_pressure_change_the_sound_on_their_frames() {
             event(43, EV_CHANNEL_PRESSURE, 0, 95.0 / 127.0),
             event(63, EV_POLY_PRESSURE, 70, 0.0),
             event(79, EV_POLY_PRESSURE, 69, 31.0 / 127.0),
+            event(97, EV_CC, 7, 64.0 / 127.0),
         ]
         .map(|e| Event { chan: 12, ..e });
         let [left, right] = s.run(&events);
@@ -332,7 +333,8 @@ fn program_and_pressure_change_the_sound_on_their_frames() {
                 0..17 => 0.5,
                 17..43 => 0.25,
                 43..79 => 95.0 / 127.0,
-                _ => 95.0 * 31.0 / (127.0 * 127.0),
+                79..97 => 95.0 * 31.0 / (127.0 * 127.0),
+                _ => 64.0 * 31.0 / (127.0 * 127.0),
             };
             let expected = level * (TAU * 440.0 * frame as f64 / f64::from(RATE)).cos();
             assert!(

@@ -68,10 +68,10 @@ fn wait_for_release(app: &App, kb: &Keyboard, pitch: u8, velocity: u8) {
     });
 }
 
-fn take_notes(state: &Value, track: i64) -> Option<&Vec<Value>> {
+fn recorded_take(state: &Value, track: i64) -> Option<&Value> {
     let tracks = state["project"]["tracks"].as_array()?;
     let clips = tracks.iter().find(|t| t["id"] == track)?["clips"].as_array()?;
-    clips.iter().find(|c| c["name"] == "Take 1")?["notes"].as_array()
+    clips.iter().find(|c| c["name"] == "Take 1")
 }
 
 fn play_and_record(opts: Opts, instrument: &str) {
@@ -149,25 +149,43 @@ fn play_and_record(opts: Opts, instrument: &str) {
             && tree.by_id("transport.position")?.name()? != "1.1.000")
             .then_some(())
     });
+    if instrument == SINE {
+        let dest = keyboard.subscriber(receiver).expect("app input port");
+        keyboard.control_to(dest, 0, 7, 95);
+        app.until("keyboard volume reached the live instrument", 5.0, |app| {
+            let (_, params) = app.get(&format!("/api/engine/params?track={armed}"));
+            let gain = params.as_array()?.iter().find(|p| p["name"] == "gain")?;
+            ((gain["value"].as_f64()? - 95.0 / 127.0).abs() < 1e-6).then_some(())
+        });
+    }
     for (pitch, velocity) in [(61, 87), (64, 101)] {
         keyboard.note_to(receiver, pitch, velocity, 250);
         wait_for_release(&app, &keyboard, pitch, velocity);
     }
     app.click(&app.by_id("transport.stop"));
-    let notes = app.until("recorded take", 5.0, |app| {
+    let take = app.until("recorded take", 5.0, |app| {
         let state = get(app, "/api/project");
         if state["performance"]["playing"] != false {
             return None;
         }
-        take_notes(&state, armed).cloned()
+        recorded_take(&state, armed).cloned()
     });
+    if instrument == SINE {
+        let changes = take["midi"].as_array().expect("recorded controller");
+        let lane = json!({"kind":"cc","controller":7});
+        let volume: Vec<_> = changes.iter().filter(|e| e["lane"] == lane).collect();
+        assert_eq!(volume.len(), 1);
+        assert_eq!(volume[0]["value"], 95);
+        assert_eq!(volume[0]["shape"], "step");
+    }
+    let notes = take["notes"].as_array().expect("recorded notes");
     let played: Vec<_> = notes
         .iter()
         .map(|n| (n["pitch"].as_u64().unwrap(), n["vel"].as_u64().unwrap()))
         .collect();
     assert_eq!(played, [(61, 87), (64, 101)]);
     // At the project's 120 BPM each 250 ms note lasts 480 ticks.
-    for note in &notes {
+    for note in notes {
         let ticks = note["len"].as_u64().unwrap();
         assert!(
             (360..=600).contains(&ticks),
