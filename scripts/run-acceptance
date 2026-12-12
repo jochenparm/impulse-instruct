@@ -66,17 +66,23 @@ async def stop(child):
         await asyncio.wait_for(child.wait(), max(0, escalate + 2 - time.monotonic()))
 
 
-async def end(child):
-    """`stop`, carried to its end even when the run is cancelled meanwhile; then the cancel."""
-    stopping = asyncio.ensure_future(stop(child))
+async def finish(*tasks):
+    """Wait for every one of `tasks`, however often the run is cancelled meanwhile; then the cancel."""
     cancelled = False
-    while not stopping.done():
+    while not all(task.done() for task in tasks):
         try:
-            await asyncio.shield(stopping)
+            await asyncio.wait(tasks)
         except asyncio.CancelledError:
             cancelled = True
     if cancelled:
         raise asyncio.CancelledError
+
+
+async def end(child):
+    """`stop`, carried to its end even when the run is cancelled meanwhile."""
+    stopping = asyncio.ensure_future(stop(child))
+    await finish(stopping)
+    stopping.result()
 
 
 async def threads(child, stream):
@@ -230,7 +236,14 @@ async def main():
                 print(log.read_text(errors="replace"), flush=True)
             return name, verdict, elapsed
 
-    results = await asyncio.gather(*(execute(name) for name in cases))
+    tasks = [asyncio.ensure_future(execute(name)) for name in cases]
+    try:
+        results = await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        # Every running scenario finishes its stop, side by side, before the run ends:
+        # the event loop's shutdown would otherwise cancel the stops still under way.
+        await finish(*tasks)
+        raise
     # Keep the app's timing and spend, but record the process verdict even if a
     # scenario fails before constructing its app or after dropping it.
     lines = report.read_text().splitlines()
