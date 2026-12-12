@@ -284,6 +284,11 @@ pub enum Request {
     /// Reply: its label, if anything moved; a step no longer retained moves nothing.
     GoTo(u64, Sender<Option<String>>, Option<u64>),
     MoveHistory(CursorAction, u64, Sender<Result<Option<String>, String>>),
+    WatchHistory(
+        CursorAction,
+        u64,
+        tokio::sync::watch::Sender<Option<HistoryOutcome>>,
+    ),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -1081,6 +1086,18 @@ impl Handle {
         rx
     }
 
+    pub(crate) fn watch_history(
+        &self,
+        action: CursorAction,
+    ) -> tokio::sync::watch::Receiver<Option<HistoryOutcome>> {
+        let (reply, result) = tokio::sync::watch::channel(None);
+        let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
+        let _ = self
+            .requests
+            .send(Request::WatchHistory(action, epoch, reply));
+        result
+    }
+
     /// Replace the window wakeup called after each newly opened project is
     /// published. It runs on the conductor thread and should return promptly.
     pub fn on_project_opened(&self, wake: impl Fn() + Send + 'static) {
@@ -1286,10 +1303,13 @@ struct BarSwitch {
     authors: Vec<Author>,
 }
 
+pub type HistoryOutcome = Result<Option<String>, String>;
+
 #[derive(Clone)]
 enum CursorReply {
     Label(Sender<Option<String>>),
     Detailed(Sender<Result<Option<String>, String>>),
+    Watched(tokio::sync::watch::Sender<Option<HistoryOutcome>>),
 }
 
 impl CursorReply {
@@ -1300,6 +1320,9 @@ impl CursorReply {
             }
             Self::Detailed(reply) => {
                 let _ = reply.send(result);
+            }
+            Self::Watched(reply) => {
+                reply.send_replace(Some(result));
             }
         }
     }
@@ -1786,6 +1809,9 @@ impl Conductor {
                 None,
                 Some(CursorReply::Detailed(reply)),
             ),
+            Request::WatchHistory(action, epoch, reply) => {
+                self.request_cursor(action, Some(epoch), None, Some(CursorReply::Watched(reply)))
+            }
             Request::CheckpointNamed {
                 epoch,
                 step,
