@@ -343,10 +343,12 @@ impl Handle {
         // A forked child can still hold this file description until exec.
         // Release ownership after the writer stops, even while that copy exists.
         op.owner
-            .take()
+            .as_ref()
             .expect("an active operation holds the project selection")
             .unlock()
-            .map_err(|why| format!("Could not release the project selection: {why}"))
+            .map_err(|why| format!("Could not release the project selection: {why}"))?;
+        op.owner.take();
+        Ok(())
     }
 
     fn active(&self) -> OpenFolder {
@@ -419,15 +421,33 @@ impl Handle {
 
 #[cfg(test)]
 #[test]
-fn closing_releases_the_project_selection_despite_an_inherited_descriptor() {
+fn close_reopens_the_saved_project_while_both_lock_descriptors_are_inherited() {
+    use std::os::fd::BorrowedFd;
+
     let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
     let start = || {
         let conductor = conductor::spawn(Default::default(), Box::new(|_| true)).0;
         Handle::start(conductor, home.clone())
     };
     let projects = start().unwrap();
-    // A forked child refers to the same open file description until exec closes its copy.
-    let inherited = projects
+    let wait = Duration::from_secs(8);
+    let name = projects.status().name;
+    projects
+        .0
+        .conductor
+        .submit(crate::command::Transaction {
+            label: "Tempo".into(),
+            author: Author::User,
+            at: crate::command::At::Now,
+            cmds: vec![crate::command::Command::SetTempo { bpm: 149.0 }],
+        })
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+
+    // dup retains the same open file descriptions as fork, without inheriting
+    // pipes or locks belonging to other tests running in this process.
+    let selection = projects
         .0
         .operations
         .lock()
@@ -436,16 +456,36 @@ fn closing_releases_the_project_selection_despite_an_inherited_descriptor() {
         .unwrap()
         .try_clone()
         .unwrap();
+    let lock_path = projects
+        .active()
+        .journal
+        .status()
+        .dir
+        .join("local/journal.lock");
+    let fd = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .find(|entry| std::fs::read_link(entry.path()).is_ok_and(|path| path == lock_path))
+        .expect("the running writer holds the folder lock")
+        .file_name();
+    // SAFETY: this project's writer owns the descriptor until we call close below.
+    let folder = unsafe { BorrowedFd::borrow_raw(fd.to_str().unwrap().parse().unwrap()) }
+        .try_clone_to_owned()
+        .unwrap();
     let reason = start()
         .err()
         .expect("a running instance owns the selection");
     assert!(reason.contains("used by another instance"), "{reason}");
-    let wait = Duration::from_secs(8);
     projects.close(wait).unwrap();
     let reopened = start().unwrap();
-    drop(inherited);
+    let status = reopened.status();
+    let bpm = reopened.0.conductor.view().session.project.tempo.bpm;
+    drop((selection, folder));
     reopened.close(wait).unwrap();
     std::fs::remove_dir_all(home).unwrap();
+    assert_eq!(status.name, name);
+    assert_eq!(status.error, None);
+    assert_eq!(bpm, 149.0);
 }
 
 #[cfg(test)]
