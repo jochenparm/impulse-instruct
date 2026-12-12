@@ -117,22 +117,7 @@ pub(super) fn show(
     } = workspace;
     let tick = handle.clock().1.max(0.0);
     let playhead = view.timeline_position(tick as u64);
-    timeline.changes.retain(|reply| match reply.try_recv() {
-        Ok(Ok(done)) => {
-            if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                selection.reconcile(|s| s.track(*track));
-                state.detail = true;
-            }
-            false
-        }
-        Ok(Err(err)) => {
-            timeline.message = err.to_string();
-            false
-        }
-        Err(crossbeam_channel::TryRecvError::Empty) => true,
-        _ => false,
-    });
-    let project = timeline.displayed_project(view, tick, selection);
+    let project = view.project_at(tick);
     timeline.retain_drag(project, ui.ctx());
 
     egui::ScrollArea::vertical()
@@ -480,12 +465,28 @@ impl Timeline {
 
     // A prepared edit can already be in the conductor's session while the window
     // still shows the preceding bar. Keep its menu and selection on the same frame.
-    fn displayed_project<'v>(
+    pub(super) fn displayed_project<'v>(
         &mut self,
         view: &'v View,
         tick: f64,
         selection: &mut EditSelection,
+        detail: &mut bool,
     ) -> &'v Project {
+        self.changes.retain(|reply| match reply.try_recv() {
+            Ok(Ok(done)) => {
+                if let Some(crate::command::Created::Track(track)) = done.created.first() {
+                    selection.reconcile(|s| s.track(*track));
+                    *detail = true;
+                }
+                false
+            }
+            Ok(Err(err)) => {
+                self.message = err.to_string();
+                false
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => true,
+            _ => false,
+        });
         let project = view.project_at(tick);
         if self.changes.is_empty()
             && let Items::Placements(placements) = &selection.items
