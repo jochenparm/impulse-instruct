@@ -70,6 +70,8 @@ struct ProjectDoc {
     modulators: Vec<Modulation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tempo_changes: Vec<TempoChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    meter_changes: Vec<crate::model::MeterChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<crate::model::Key>,
     /// The tracks in the project's order (their folders are by id).
@@ -239,6 +241,14 @@ fn format_project(project: &Project) -> Result<Vec<u8>, String> {
             &mut first,
             "tempo_changes",
             &project.tempo_changes,
+        )?;
+    }
+    if !project.meter_changes.is_empty() {
+        push_array_field(
+            &mut out,
+            &mut first,
+            "meter_changes",
+            &project.meter_changes,
         )?;
     }
     if let Some(key) = &project.key {
@@ -555,6 +565,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
         bindings: project_doc.bindings,
         modulators: project_doc.modulators,
         tempo_changes: project_doc.tempo_changes,
+        meter_changes: project_doc.meter_changes,
         key: project_doc.key,
         next_id: project_doc.next_id,
         rev: 0,

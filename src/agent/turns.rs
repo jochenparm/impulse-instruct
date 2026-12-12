@@ -72,13 +72,10 @@ impl Due {
 
     /// How long until that bar line; none while the transport is stopped.
     fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
-        let bar_ticks = conductor.view().session.project.tempo.bar_ticks();
-        turn::until_bar(
-            conductor.shared().clock.anchor(),
-            Instant::now(),
-            self.bar(),
-            bar_ticks,
-        )
+        let view = conductor.view();
+        let bars = view.session.project.bars(&view.session.perf);
+        let line = bars.tick_of_bar(u64::from(self.bar()));
+        turn::until_bar(conductor.shared().clock.anchor(), Instant::now(), line)
     }
 
     /// Too near for a turn to start: it could not finish a round in time.
@@ -154,11 +151,16 @@ pub fn take_turn(
                     .into(),
             ),
             (true, true) => {
-                // At the tempo heard now: a song's own change or an outside clock.
-                let bar_ticks = f64::from(project.tempo.bar_ticks());
-                let rate = (conductor.shared().clock.anchor().map(|a| a.rate))
-                    .filter(|&rate| rate > 0.0)
-                    .unwrap_or(project.tempo.bpm * f64::from(crate::model::PPQ) / 60.0);
+                // At the tempo heard now (a song's own change or an outside
+                // clock), in the bar playing now.
+                let anchor = conductor.shared().clock.anchor().filter(|a| a.rate > 0.0);
+                let bars = project.bars(perf);
+                let now = anchor.map_or(0, |a| a.tick.max(0.0) as u64);
+                let bar_ticks = bars.ticks_per_bar(bars.bar_of(now)) as f64;
+                let rate = anchor.map_or(
+                    project.tempo.bpm * f64::from(crate::model::PPQ) / 60.0,
+                    |a| a.rate,
+                );
                 (outside.ears)(at, seconds).map(|heard| (heard, (bar_ticks / rate) as f32))
             }
         }

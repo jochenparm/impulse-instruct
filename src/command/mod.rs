@@ -440,6 +440,16 @@ pub enum Command {
         num: u8,
         den: u8,
     },
+    /// From bar `bar` of the song on (counted from 1, of the song chain, or
+    /// of the timeline while it plays), play in `num`/`den`; both null remove
+    /// the change at that bar. Bar 1 has the project's time signature
+    /// (set_meter). Outside a song the project's time signature holds.
+    SetMeterChange {
+        #[schemars(range(min = 2))]
+        bar: u32,
+        num: Option<u8>,
+        den: Option<u8>,
+    },
     /// 0 = straight; 1 puts the off-beat sixteenth at 75 % of its pair.
     SetSwing {
         swing: f32,
@@ -1286,6 +1296,38 @@ pub fn apply(
                 den: *den,
                 ..project.tempo
             };
+        }
+        Command::SetMeterChange { bar, num, den } => {
+            if *bar < 2 {
+                return invalid(
+                    "a meter change starts after bar 1: set_meter sets the time signature there",
+                );
+            }
+            let at = project.meter_changes.partition_point(|c| c.bar < *bar);
+            let here = (project.meter_changes.get(at)).is_some_and(|c| c.bar == *bar);
+            match (num, den) {
+                (Some(num), Some(den))
+                    if !(1..=32).contains(num) || ![1, 2, 4, 8, 16].contains(den) =>
+                {
+                    return invalid(format!("{num}/{den} is not a time signature"));
+                }
+                (Some(num), Some(den)) => {
+                    let change = crate::model::MeterChange {
+                        bar: *bar,
+                        num: *num,
+                        den: *den,
+                    };
+                    match here {
+                        true => project.meter_changes[at] = change,
+                        false => project.meter_changes.insert(at, change),
+                    }
+                }
+                (None, None) if here => {
+                    project.meter_changes.remove(at);
+                }
+                (None, None) => return invalid(format!("there is no meter change at bar {bar}")),
+                _ => return invalid("a time signature needs both num and den"),
+            }
         }
         Command::SetSwing { swing } => {
             if !(0.0..=1.0).contains(swing) {

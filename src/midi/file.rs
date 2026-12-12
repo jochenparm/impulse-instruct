@@ -561,6 +561,12 @@ impl<'a> Writer<'a> {
                     {
                         continue;
                     }
+                    // The project's own meter changes replace the file's later ones.
+                    TrackEventKind::Meta(MetaMessage::TimeSignature(..))
+                        if tick > 0 && !project.meter_changes.is_empty() =>
+                    {
+                        continue;
+                    }
                     TrackEventKind::Meta(MetaMessage::EndOfTrack) => continue,
                     other => other,
                 };
@@ -632,6 +638,7 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
         .collect::<Result<_, _>>()?;
     if let [file] = parsed.as_slice()
         && project.tempo_changes.is_empty()
+        && project.meter_changes.is_empty()
         && untouched(project, project.midi_files[0].first_id, file)
     {
         return Ok(raw.into_iter().next().unwrap());
@@ -707,6 +714,21 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
             TrackEventKind::Meta(MetaMessage::TimeSignature(
                 project.tempo.num,
                 project.tempo.den.trailing_zeros() as u8,
+                24,
+                8,
+            )),
+        ));
+    }
+    // Where the song changes time signature, on its bar lines.
+    let meter = project.meter();
+    for change in &project.meter_changes {
+        let at = INTERNAL.map(scale, meter.tick_of_bar(u64::from(change.bar) - 1))?;
+        master.push((
+            at,
+            1,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(
+                change.num,
+                change.den.trailing_zeros() as u8,
                 24,
                 8,
             )),

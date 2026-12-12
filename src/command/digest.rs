@@ -411,6 +411,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             format!("removed the tempo change at tick {tick} of the song")
         }
         Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
+        Command::SetMeterChange {
+            bar,
+            num: Some(num),
+            den: Some(den),
+        } => format!("set the time signature to {num}/{den} from bar {bar} of the song"),
+        Command::SetMeterChange { bar, .. } => {
+            format!("removed the meter change at bar {bar} of the song")
+        }
         Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),
         Command::SetBrief { text } if text.trim().is_empty() => "cleared the brief".into(),
         Command::SetBrief { .. } => "rewrote the brief".into(),
@@ -575,6 +583,7 @@ pub fn digest_since(log: &[LogEntry], since: u64, viewer: &Author) -> String {
 pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) -> String {
     let t = &project.tempo;
     let bar = t.bar_ticks();
+    let song = project.meter();
     let mut out = format!(
         "Tempo {} BPM, {}/{}, swing {:.2}, {}. Revision {}.\n",
         t.bpm,
@@ -591,11 +600,11 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             .tempo_changes
             .iter()
             .map(|c| {
-                let at = position(u64::from(c.tick), bar);
+                let at = song.position(u64::from(c.tick));
                 let (from, bpm) = std::mem::replace(&mut before, (c.tick, c.bpm));
                 if c.ramp && bpm != c.bpm {
                     let way = if c.bpm > bpm { "rising" } else { "falling" };
-                    let from = position(u64::from(from), bar);
+                    let from = song.position(u64::from(from));
                     format!(
                         "{bpm} BPM {way} to {} BPM from {from} to {at} (tick {})",
                         c.bpm, c.tick
@@ -606,6 +615,12 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             })
             .collect();
         out += &format!("Tempo changes in the song: {}.\n", changes.join(", "));
+    }
+    if !project.meter_changes.is_empty() {
+        let changes: Vec<String> = (project.meter_changes.iter())
+            .map(|c| format!("{}/{} from bar {}", c.num, c.den, c.bar))
+            .collect();
+        out += &format!("Meter changes in the song: {}.\n", changes.join(", "));
     }
     if let Some(key) = project.key {
         out += &format!("Key: {key}.\n");
