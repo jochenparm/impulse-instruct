@@ -12,7 +12,7 @@ use crate::{
     music,
     ui::piano_roll::{Drag, Field, Gesture, note_edit},
 };
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{
     Align2, DragValue, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
@@ -24,6 +24,11 @@ enum Motion {
     Box(Pos2),
 }
 
+struct PitchEdit {
+    reply: Receiver<Result<Done, Refusal>>,
+    select_created: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Roll {
     pub tools: scale::Tools,
@@ -31,7 +36,7 @@ pub(super) struct Roll {
     selected: BTreeSet<u32>,
     motion: Option<Motion>,
     pending: Option<(Field, f64)>,
-    drawn: Option<Receiver<Result<Done, Refusal>>>,
+    edits: Vec<PitchEdit>,
     draw_error: Option<String>,
 }
 
@@ -182,19 +187,24 @@ impl Roll {
                 .map(|n| n.id)
                 .collect();
         }
-        if let Some(reply) = &self.drawn
-            && let Ok(result) = reply.try_recv()
-        {
-            match result {
-                Ok(done) => {
-                    if let Some(id) = done.added_note {
+        self.edits.retain(|edit| {
+            match edit.reply.try_recv() {
+                Ok(Ok(done)) => {
+                    if edit.select_created
+                        && let Some(id) = done.added_note
+                    {
                         self.selected = BTreeSet::from([id]);
                     }
                 }
-                Err(reason) => self.draw_error = Some(reason.to_string()),
+                Ok(Err(reason)) => self.draw_error = Some(reason.to_string()),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => {
+                    self.draw_error =
+                        Some("The conductor closed before confirming the edit.".into())
+                }
             }
-            self.drawn = None;
-        }
+            false
+        });
         if let Some(reason) = &self.draw_error {
             crate::ui::probe::identify(
                 &ui.colored_label(tokens::METER_HOT, reason),
@@ -270,7 +280,11 @@ impl Roll {
             )
         });
         if let Some(p) = primary_press(&response).filter(|p| rect.contains(*p)) {
-            self.drawn = None;
+            // A new gesture owns selection. Retain all earlier replies so a
+            // refused pitch edit can still explain why no notes were changed.
+            for edit in &mut self.edits {
+                edit.select_created = false;
+            }
             self.pending = None;
             self.motion = if mods.shift {
                 Some(Motion::Box(p))
@@ -470,7 +484,8 @@ impl Roll {
                     }
                 }
                 Motion::Notes(drag) => {
-                    if let Some(mut cmd) = drag.edit(clip, cell(rect.clamp(p))) {
+                    let to = cell(rect.clamp(p));
+                    if let Some(mut cmd) = drag.edit(clip, to) {
                         let mut preview = None;
                         match &mut cmd {
                             Command::MoveNotes {
@@ -550,29 +565,42 @@ impl Roll {
                         }
                         if released
                             && (matches!(drag.gesture, Gesture::Draw) || response.drag_stopped())
-                        {
-                            if matches!(drag.gesture, Gesture::Draw) {
-                                let reply = ctx.handle.submit(Transaction {
-                                    author: Author::User,
-                                    at: At::Now,
-                                    label: if matches!(cmd, Command::StampChord { .. }) {
-                                        "Stamp chord"
-                                    } else {
-                                        "Draw note"
-                                    }
-                                    .into(),
-                                    cmds: vec![cmd],
-                                });
-                                self.draw_error = None;
-                                self.drawn = Some(reply);
-                            } else if !matches!(
+                            && !matches!(
                                 cmd,
                                 Command::MoveNotes {
                                     ticks: 0,
                                     semitones: 0,
                                     ..
                                 }
-                            ) {
+                            )
+                        {
+                            let drawing = matches!(drag.gesture, Gesture::Draw);
+                            if drawing
+                                || matches!(drag.gesture, Gesture::Move(_)) && to.1 != drag.from.1
+                            {
+                                let key = ctx.key;
+                                let label = match cmd {
+                                    Command::StampChord { .. } => "Stamp chord",
+                                    Command::AddNotes { .. } => "Draw note",
+                                    _ => "Edit piano roll",
+                                };
+                                let reply = ctx.handle.submit_checked(
+                                    ctx.epoch,
+                                    Transaction {
+                                        author: Author::User,
+                                        at: At::Now,
+                                        label: label.into(),
+                                        cmds: vec![cmd],
+                                    },
+                                    "The project key changed. Repeat the pitch edit.",
+                                    move |project| project.key == key,
+                                );
+                                self.draw_error = None;
+                                self.edits.push(PitchEdit {
+                                    reply,
+                                    select_created: drawing,
+                                });
+                            } else {
                                 ctx.handle.user("Edit piano roll", cmd);
                             }
                         }
