@@ -57,8 +57,13 @@ fn transact(handle: &Handle, cmds: Vec<Command>) -> Done {
 
 fn setup() -> (Handle, ClockPorts) {
     let (h, ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    empty_clip(&h);
+    (h, ports)
+}
+
+fn empty_clip(h: &Handle) {
     transact(
-        &h,
+        h,
         vec![
             Command::AddTrack {
                 name: "Keys".into(),
@@ -73,7 +78,6 @@ fn setup() -> (Handle, ClockPorts) {
             },
         ],
     );
-    (h, ports)
 }
 
 fn note(start: u32, len: u32, pitch: u8) -> NoteSpec {
@@ -223,6 +227,7 @@ fn draw_confirmation_waits_for_the_displayed_note_before_setting_the_paste_curso
     let ctx = Context::default();
     ctx.enable_accesskit();
     let mut editors = Editors::default();
+    editors.roll.draw = true;
     editors.roll.tools.folded = true;
     let mut draw = |view: &View, events, selection: &mut EditSelection| {
         clip_frame(
@@ -274,6 +279,7 @@ fn same_frame_clicks_draw_their_own_note_and_paint_a_step() {
     let ctx = Context::default();
     ctx.enable_accesskit();
     let mut editors = Editors::default();
+    editors.roll.draw = true;
     let stale = h.view();
     frame(&ctx, &mut editors, &h, &stale, vec![]);
     let other = transact(
@@ -898,6 +904,7 @@ fn check_stale_pitch_gesture(action: PitchGesture) {
     let ctx = Context::default();
     ctx.enable_accesskit();
     let mut editors = Editors::default();
+    editors.roll.draw = true;
     editors.roll.tools.chord = (action == PitchGesture::Chord).then_some(ChordQuality::Major);
     let shown = h.view();
     let before = shown
@@ -1234,6 +1241,95 @@ fn the_drawn_playhead_follows_clip_time_across_splits_and_wraps() {
         let [a, _, b, _] = line.bounds.unwrap();
         assert!(((a + b) / 2.0 - expected).abs() <= f64::from(tokens::STROKE_WIDTH));
     }
+}
+
+#[test]
+fn pointer_pair_after_an_unrelated_click_creates_once_together_or_apart() {
+    for together in [true, false] {
+        let (h, _ports) = setup();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut editors = Editors::default();
+        let view = h.view();
+        let mut paint = |events| frame(&ctx, &mut editors, &h, &view, events);
+        paint(vec![]);
+        paint(click(pos2(180.0, 120.0)));
+        let pos = pos2(340.0, 120.0);
+        if together {
+            paint([click(pos), click(pos)].concat());
+        } else {
+            paint(click(pos));
+            paint(click(pos));
+        }
+        // A third click can arrive before the first edit is painted.
+        paint(click(pos));
+        transact(&h, vec![Command::Stop]);
+        let current = h.view();
+        let notes = &current.session.project.clip(ClipId(1)).unwrap().1.notes;
+        assert_eq!(notes.len(), 1, "same packet = {together}");
+    }
+}
+
+#[test]
+fn a_draw_does_not_follow_the_clip_number_across_undo() {
+    let (h, _ports) = setup();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    editors.toggle_draw();
+    let shown = h.view();
+    frame(&ctx, &mut editors, &h, &shown, vec![]);
+    let at = pos2(340.0, 120.0);
+    frame(
+        &ctx,
+        &mut editors,
+        &h,
+        &shown,
+        vec![Event::PointerMoved(at), pointer(at, true)],
+    );
+    h.undo()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    empty_clip(&h);
+    let replacement = h.view();
+    assert!(
+        !shown
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .same_instance(replacement.session.project.clip(ClipId(1)).unwrap().1)
+    );
+    frame(&ctx, &mut editors, &h, &shown, vec![pointer(at, false)]);
+    transact(&h, vec![Command::Stop]);
+    let current = h.view();
+    assert_eq!(current.undo, replacement.undo);
+    assert!(
+        current
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .is_empty()
+    );
+    frame(&ctx, &mut editors, &h, &current, vec![]);
+    frame(&ctx, &mut editors, &h, &current, click(at));
+    transact(&h, vec![Command::Stop]);
+    assert_eq!(
+        h.view()
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .len(),
+        1
+    );
 }
 
 mod keys;
