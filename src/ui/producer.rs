@@ -157,3 +157,42 @@ impl Talk {
         &self.error
     }
 }
+
+#[test]
+fn the_initial_f9_press_owns_talk_until_release() {
+    use egui::{Context, Event, Key, Modifiers, RawInput};
+
+    let f9 = |pressed, modifiers| Event::Key {
+        key: Key::F9,
+        physical_key: Some(Key::F9),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    for (at_press, during_hold, talks) in [
+        (Modifiers::SHIFT, Modifiers::NONE, false),
+        (Modifiers::NONE, Modifiers::SHIFT, true),
+    ] {
+        let ctx = Context::default();
+        let mut held = false;
+        let mut frame = |events| {
+            ctx.begin_pass(RawInput {
+                events,
+                ..Default::default()
+            });
+            let down = ctx.input(|i| i.key_down(Key::F9));
+            held = ctx.input(|i| talk_key_held(i, held, true));
+            ctx.end_pass().textures_delta.clear();
+            (down, held)
+        };
+        let press = vec![Event::ModifiersChanged(at_press), f9(true, at_press)];
+        assert_eq!(frame(press), (true, talks), "F9 press");
+        let change_shift = vec![Event::ModifiersChanged(during_hold)];
+        assert_eq!(frame(change_shift), (true, talks), "only Shift changed");
+        assert_eq!(
+            frame(vec![f9(false, during_hold)]),
+            (false, false),
+            "F9 release"
+        );
+    }
+}
