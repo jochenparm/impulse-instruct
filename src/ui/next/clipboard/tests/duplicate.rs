@@ -195,3 +195,112 @@ fn the_copy_is_selected_after_an_unrelated_edit_but_not_after_recreation() {
         }
     }
 }
+
+fn with_empty_lane() -> (Session, TrackId, ClipId) {
+    let source = source();
+    let track = TrackId(source.project.next_id);
+    let clip = ClipId(track.0 + 1);
+    let s = apply(
+        source,
+        vec![
+            Command::AddTrack {
+                name: "Rest".into(),
+                role: None,
+            },
+            Command::AddClip {
+                track,
+                name: None,
+                bars: Some(1),
+                launch: None,
+                notes: None,
+            },
+        ],
+    );
+    (s, track, clip)
+}
+
+#[test]
+fn duplicate_reserves_the_rests_on_every_selected_lane() {
+    let (source, track, clip) = with_empty_lane();
+    let mut selection = EditSelection::default();
+    // The second placement sits exactly in the leading rest of the proposed copy.
+    selection.time(vec![TRACK], 0, 1920);
+    assert!(!Clipboard::can_duplicate(&source.project, &selection));
+
+    let source = apply(
+        source,
+        vec![Command::PlaceClip {
+            clip,
+            start: 3600,
+            len: 120,
+            offset: None,
+        }],
+    );
+    selection.time(vec![TRACK], 720, 2640);
+    assert!(Clipboard::can_duplicate(&source.project, &selection));
+    selection.time(vec![TRACK, track], 720, 2640);
+    assert!(!Clipboard::can_duplicate(&source.project, &selection));
+    let (h, _ports, _worker) = conductor::spawn(source, Box::new(|_| true));
+    let mut clipboard = Clipboard::default();
+    let before = h.view();
+    clipboard.duplicate_at(&h, before.epoch(), &before.session.project, &selection);
+    let after = settle(&h);
+    assert_eq!(after.history_cursor, before.history_cursor);
+    assert_eq!(after.session.project.tracks, before.session.project.tracks);
+}
+
+#[test]
+fn a_delayed_duplicate_selects_the_range_only_if_its_rests_are_still_empty() {
+    for (other_lane, start, follow) in [
+        (false, 3600, false),
+        (true, 3600, false),
+        (false, 4560, true),
+    ] {
+        let (source, track, clip) = with_empty_lane();
+        let (h, _ports, _worker) = conductor::spawn(source, Box::new(|_| true));
+        let before = h.view();
+        let mut selection = EditSelection::default();
+        selection.time(vec![TRACK, track], 720, 2640);
+        let initial = selection.clone();
+        let mut clipboard = Clipboard::default();
+        clipboard.duplicate_at(&h, before.epoch(), &before.session.project, &selection);
+        let copied = settle(&h);
+        assert_eq!(copied.history_cursor, before.history_cursor + 1);
+        assert!(!clipboard.finish_duplicate(&before.session.project, &mut selection));
+        h.submit(Transaction {
+            author: Author::Api,
+            at: At::Now,
+            label: "Place another clip".into(),
+            cmds: vec![Command::PlaceClip {
+                clip: if other_lane { clip } else { CLIP },
+                start,
+                len: 120,
+                offset: Some(12),
+            }],
+        })
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+        let after = settle(&h);
+        assert_eq!(
+            clipboard.finish_duplicate(&after.session.project, &mut selection),
+            follow
+        );
+        if follow {
+            assert!(matches!(
+                selection.items,
+                Items::Time {
+                    start: 2640,
+                    end: 4560,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(selection, initial);
+            assert!(!Clipboard::can_duplicate(
+                &after.session.project,
+                &selection
+            ));
+        }
+    }
+}
