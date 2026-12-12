@@ -11,8 +11,9 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::*;
-use crate::command::apply_tx;
+use crate::command::{Session, apply_tx};
 use crate::conductor::spawn;
+use crate::model::SceneId;
 
 const WAIT: Duration = Duration::from_secs(5);
 const BAR: f64 = 3840.0;
