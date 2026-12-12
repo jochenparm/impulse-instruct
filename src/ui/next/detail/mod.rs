@@ -19,7 +19,7 @@ pub(super) fn show(
     workspace: &mut Workspace,
     frame_view: &View,
 ) {
-    match workspace.selection {
+    match workspace.selection.focus {
         Selection::Clip(track, clip) => {
             editors::show(ui, state, workspace, track, clip, frame_view)
         }
@@ -50,11 +50,17 @@ fn tab_clip(selection: Selection, view: &View, track: &Track, tick: f64) -> Opti
 }
 
 /// The two detail views of one track at `tick`, then its colour.
-fn tabs(ui: &mut Ui, selection: &mut Selection, view: &View, track: &Track, tick: f64) {
-    let shown = matches!(selection, Selection::Clip(..));
-    let clip = tab_clip(*selection, view, track, tick);
+fn tabs(
+    ui: &mut Ui,
+    selection: &mut super::selection::EditSelection,
+    view: &View,
+    track: &Track,
+    tick: f64,
+) {
+    let shown = matches!(selection.focus, Selection::Clip(..));
+    let clip = tab_clip(selection.focus, view, track, tick);
     if kit::pill(ui, "detail.devices", "Device chain", !shown).clicked() {
-        *selection = Selection::Track(track.id);
+        selection.track(track.id);
     }
     let open = ui
         .add_enabled_ui(clip.is_some(), |ui| {
@@ -64,7 +70,14 @@ fn tabs(ui: &mut Ui, selection: &mut Selection, view: &View, track: &Track, tick
     if open.clicked()
         && let Some(clip) = clip
     {
-        *selection = Selection::Clip(track.id, clip);
+        selection.cell(
+            super::selection::Cell {
+                track: track.id,
+                clip,
+                scene: None,
+            },
+            false,
+        );
     }
     let (swatch, _) = ui.allocate_exact_size(Vec2::splat(tokens::SPACE_MD), Sense::hover());
     ui.painter().rect_filled(

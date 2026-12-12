@@ -33,7 +33,6 @@ struct PitchEdit {
 pub(super) struct Roll {
     pub tools: scale::Tools,
     last_key: Option<(Option<crate::model::Key>, bool)>,
-    selected: BTreeSet<u32>,
     motion: Option<Motion>,
     show_inspector: bool,
     pending: Option<(Field, f64)>,
@@ -170,21 +169,25 @@ impl Roll {
         view: &mut Viewport,
         zoom: &mut f32,
         snap: u32,
+        selection: &mut super::EditSelection,
     ) {
         let clip = ctx.clip;
         let layout_key = (ctx.key, self.tools.folded);
         if self.last_key.replace(layout_key) != Some(layout_key) {
             self.cancel_gesture();
         }
+        let original = selection.note_ids(clip.id);
+        let mut selected_ids = original.clone();
+        let mut cursor = None;
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
             self.motion = None;
         }
-        if !self.selected.is_empty() {
-            self.selected = clip
+        if !selected_ids.is_empty() {
+            selected_ids = clip
                 .notes
                 .iter()
-                .filter(|n| self.selected.contains(&n.id))
+                .filter(|n| selected_ids.contains(&n.id))
                 .map(|n| n.id)
                 .collect();
         }
@@ -194,7 +197,7 @@ impl Roll {
                     if edit.select_created
                         && let Some(id) = done.added_note
                     {
-                        self.selected = BTreeSet::from([id]);
+                        selected_ids = BTreeSet::from([id]);
                     }
                 }
                 Ok(Err(reason)) => self.draw_error = Some(reason.to_string()),
@@ -223,7 +226,7 @@ impl Roll {
         // A press can change the selection. Keep the keys under the pointer
         // until release, then give the inspector its new space.
         if self.motion.is_none() {
-            self.show_inspector = !self.selected.is_empty() || available >= inspector + octave;
+            self.show_inspector = !selected_ids.is_empty() || available >= inspector + octave;
         }
         let height = if self.show_inspector {
             (available - inspector).max(octave.min(available))
@@ -291,17 +294,16 @@ impl Roll {
                 edit.select_created = false;
             }
             self.pending = None;
-            self.motion = if mods.shift {
-                Some(Motion::Box(p))
-            } else if let Some((n, r)) = hit(p) {
-                if mods.command {
-                    if !self.selected.remove(&n.id) {
-                        self.selected.insert(n.id);
+            self.motion = if let Some((n, r)) = hit(p) {
+                cursor = Some(n.start);
+                if mods.command || mods.shift {
+                    if !selected_ids.remove(&n.id) {
+                        selected_ids.insert(n.id);
                     }
                     None
                 } else {
-                    if !self.selected.contains(&n.id) {
-                        self.selected = BTreeSet::from([n.id]);
+                    if !selected_ids.contains(&n.id) {
+                        selected_ids = BTreeSet::from([n.id]);
                     }
                     let gesture = if resize_handle(axis, &n, r).is_some_and(|edge| edge.contains(p))
                     {
@@ -315,9 +317,13 @@ impl Roll {
                         grid: snap,
                     }))
                 }
+            } else if mods.shift {
+                cursor = Some(cell(p).0 / snap * snap);
+                Some(Motion::Box(p))
             } else {
-                self.selected.clear();
+                selected_ids.clear();
                 let (tick, pitch) = cell(p);
+                cursor = Some(tick / snap * snap);
                 let pitch = ctx
                     .key
                     .map_or(pitch, |k| music::snap_to_scale(pitch, k.root, k.scale));
@@ -339,7 +345,7 @@ impl Roll {
                 },
             );
         }
-        if !self.selected.is_empty()
+        if !selected_ids.is_empty()
             && !self.tools.open
             && !ui.ctx().text_edit_focused()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -349,7 +355,7 @@ impl Roll {
                 "Remove selected notes",
                 Command::RemoveNotes {
                     clip: clip.id,
-                    ids: self.selected.iter().copied().collect(),
+                    ids: selected_ids.iter().copied().collect(),
                 },
             );
         }
@@ -358,7 +364,7 @@ impl Roll {
             let Some(r) = note_rect(&rows, axis, n) else {
                 continue;
             };
-            let selected = self.selected.contains(&n.id);
+            let selected = selected_ids.contains(&n.id);
             let shape = r.shrink2(vec2(
                 tokens::HAIRLINE.min(r.width() / 4.0),
                 tokens::HAIRLINE,
@@ -485,7 +491,7 @@ impl Roll {
                         StrokeKind::Inside,
                     );
                     if released {
-                        self.selected = box_notes(clip, &rows, axis, border);
+                        selected_ids.extend(box_notes(clip, &rows, axis, border));
                     }
                 }
                 Motion::Notes(drag) => {
@@ -499,14 +505,14 @@ impl Roll {
                                 semitones,
                                 ..
                             } => {
-                                *ids = self.selected.iter().copied().collect();
+                                *ids = selected_ids.iter().copied().collect();
                                 let anchor = match drag.gesture {
                                     Gesture::Move(note) => ctx.key.map(|key| (note.pitch, key)),
                                     _ => None,
                                 };
                                 (*ticks, *semitones) =
-                                    movement(clip, &self.selected, *ticks, *semitones, anchor);
-                                for n in clip.notes.iter().filter(|n| self.selected.contains(&n.id))
+                                    movement(clip, &selected_ids, *ticks, *semitones, anchor);
+                                for n in clip.notes.iter().filter(|n| selected_ids.contains(&n.id))
                                 {
                                     let moved = Note {
                                         start: (i64::from(n.start) + *ticks) as u32,
@@ -616,17 +622,28 @@ impl Roll {
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.motion = None;
         }
+        if selected_ids != original || cursor.is_some() {
+            let at = cursor
+                .or_else(|| {
+                    clip.notes
+                        .iter()
+                        .find(|n| selected_ids.contains(&n.id))
+                        .map(|n| n.start)
+                })
+                .unwrap_or(0);
+            selection.notes(ctx.track.id, clip.id, at, selected_ids.clone());
+        }
         if self.show_inspector {
-            self.inspector(ui, ctx);
+            self.inspector(ui, ctx, &selected_ids);
         }
     }
 
-    fn inspector(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
+    fn inspector(&mut self, ui: &mut Ui, ctx: &ClipView<'_>, selected_ids: &BTreeSet<u32>) {
         let notes: Vec<_> = ctx
             .clip
             .notes
             .iter()
-            .filter(|n| self.selected.contains(&n.id))
+            .filter(|n| selected_ids.contains(&n.id))
             .collect();
         crate::ui::next::style::inner_card().show(ui, |ui| {
             ui.set_width(ui.available_width());

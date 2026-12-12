@@ -21,6 +21,7 @@ mod x11;
 
 mod band;
 mod browser;
+mod clipboard;
 mod clock;
 mod editors;
 mod midi;

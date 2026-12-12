@@ -12,6 +12,8 @@ pub(crate) enum Action {
     Export,
     Midi,
     AudioSetup,
+    Copy,
+    Paste,
     Undo,
     Redo,
     AddTrack,
@@ -54,6 +56,8 @@ impl Action {
             Self::Export => ("File", "file.audio", "Export audio…", None),
             Self::Midi => ("File", "file.midi", "MIDI files…", None),
             Self::AudioSetup => ("File", "file.setup", "Audio setup", None),
+            Self::Copy => ("Edit", "edit.copy", "Copy", key(CMD, Key::C)),
+            Self::Paste => ("Edit", "edit.paste", "Paste", key(CMD, Key::V)),
             Self::Undo => ("Edit", "edit.undo", "Undo", key(CMD, Key::Z)),
             Self::Redo => ("Edit", "edit.redo", "Redo", key(SHIFT_CMD, Key::Z)),
             Self::AddTrack => ("Create", "create.track", "Add track", key(CMD, Key::T)),
@@ -111,6 +115,8 @@ const ACTIONS: &[Action] = &[
     Action::AudioSetup,
     Action::Undo,
     Action::Redo,
+    Action::Copy,
+    Action::Paste,
     Action::AddTrack,
     Action::AddScene,
     Action::SwitchView,
@@ -125,10 +131,23 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
 }
 
 /// Remove repeats as well as the initial press so a held Space never reaches a focused button.
-pub(crate) fn pressed(ctx: &Context) -> Vec<Action> {
+pub(crate) fn pressed(ctx: &Context, clipboard_owns: impl Fn(&str) -> bool) -> Vec<Action> {
     ctx.input_mut(|input| {
         let mut actions = Vec::new();
         input.events.retain(|event| {
+            // Native window backends translate the platform's shortcuts into clipboard events.
+            match event {
+                Event::Copy => {
+                    actions.push(Action::Copy);
+                    return false;
+                }
+                Event::Paste(text) if clipboard_owns(text) => {
+                    actions.push(Action::Paste);
+                    return false;
+                }
+                _ => {}
+            }
+
             let Event::Key {
                 key,
                 modifiers,

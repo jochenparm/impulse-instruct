@@ -2,6 +2,7 @@
 mod ask;
 mod band;
 mod browser;
+mod clipboard;
 mod detail;
 pub(crate) mod devices;
 mod gallery;
@@ -14,6 +15,7 @@ mod preview;
 mod scenes;
 #[cfg(test)]
 mod screen_tests;
+mod selection;
 mod stage;
 pub mod state;
 mod studio;
@@ -45,7 +47,8 @@ struct Workspace {
     handle: conductor::Handle,
     engine: EngineApi,
     agent: agent::Handle,
-    selection: Selection,
+    selection: selection::EditSelection,
+    clipboard: clipboard::Clipboard,
     editors: detail::Editors,
     gallery: gallery::Gallery,
     studio: studio::Studio,
@@ -102,7 +105,8 @@ impl Shell {
                 handle: handle.in_epoch(epoch),
                 engine,
                 agent,
-                selection: Selection::None,
+                selection: Default::default(),
+                clipboard: Default::default(),
                 editors: detail::Editors::default(),
                 gallery: gallery::Gallery::default(),
                 studio: studio::Studio::default(),
@@ -145,7 +149,9 @@ impl eframe::App for Shell {
         if changed {
             self.epoch = view.epoch();
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
-            self.workspace.selection = Selection::None;
+            self.workspace.selection.clear();
+            self.workspace.clipboard.reset_feedback();
+            self.workspace.editors = Default::default();
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
             self.workspace.devices = Default::default();
@@ -195,6 +201,7 @@ impl eframe::App for Shell {
             self.workspace.devices.finish(root, &self.workspace.handle);
         }
         self.sheet.show(root.ctx());
+        self.workspace.clipboard.finish(root.ctx());
         if let Some(projects) = projects {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }
