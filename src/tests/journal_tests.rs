@@ -496,10 +496,12 @@ fn undo_and_redo_restore_dormant_insert_sounds_in_the_folder() {
         // An ordinary edit must keep the restored bytes without a plugin helper to supply them.
         change("Tempo", Command::SetTempo { bpm: 149.0 });
         check_files(true);
+        let writer_head = journal.status().head_oid;
+        assert_eq!(writer_head.is_some(), mode == "tracked", "{mode} writer");
         journal.close(None, WRITER_WAIT);
 
         let reopened = reopen_repo_with(&dir, &git_bin).unwrap().unwrap();
-        assert_eq!(reopened.head_oid.is_some(), mode == "tracked");
+        assert_eq!(reopened.head_oid, writer_head);
         assert_eq!(reopened.content.project.tempo.bpm, 149.0);
         assert_eq!(reopened.content.project.tracks[0].inserts, *inserts);
         assert_eq!(reopened.content.states, sounds);
