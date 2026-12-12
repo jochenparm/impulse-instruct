@@ -409,6 +409,15 @@ pub struct Upcoming {
     pub authors: Vec<Author>,
 }
 
+/// Whether native editors have adopted the selected history step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CursorStatus {
+    #[default]
+    Ready,
+    Restoring,
+    Failed,
+}
+
 /// What readers see.
 #[derive(Clone, Debug, Default)]
 pub struct View {
@@ -431,6 +440,7 @@ pub struct View {
     pub history_tree: Arc<Vec<StepInfo>>,
     /// Stable step id at the cursor. The project epoch scopes this id.
     pub current_step: u64,
+    pub(crate) cursor_status: CursorStatus,
     pub history_notice: Option<String>,
     pub(crate) history_sounds: history::Sounds,
     /// Names of durable checkpoints and the steps they identify.
@@ -1596,8 +1606,14 @@ impl CursorReply {
     }
 }
 
-enum JournalReply {
+enum HistoryReply {
     Loaded(LoadedStep),
+    Editors {
+        epoch: u64,
+        cursor: u64,
+        reply: Option<CursorReply>,
+        result: HistoryOutcome,
+    },
     Source {
         epoch: u64,
         parent: u64,
@@ -1617,8 +1633,8 @@ struct LoadedStep {
 }
 
 struct Conductor {
-    loaded_tx: Sender<JournalReply>,
-    loaded: Receiver<JournalReply>,
+    history_tx: Sender<HistoryReply>,
+    history_rx: Receiver<HistoryReply>,
     closing_since: Option<u64>,
     tempo_source: Option<(ClockSource, f64)>,
     transport_source: Option<ClockSource>,
@@ -1639,6 +1655,7 @@ struct Conductor {
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
     cursor_revision: u64,
+    cursor_status: CursorStatus,
     /// Bar-line transactions waiting for their bar, each with what it is
     /// expected to create, if it said so.
     pending: VecDeque<Queued>,
@@ -1676,7 +1693,7 @@ pub fn spawn_with_registry(
 
 fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, JoinHandle<()>) {
     let (requests_tx, requests) = unbounded();
-    let (loaded_tx, loaded) = unbounded();
+    let (history_tx, history_rx) = unbounded();
     let (to_clock, from_conductor) = RingBuffer::new(RING);
     let (retire, retired) = RingBuffer::new(RING);
     let (midi_requests, midi_inbox) = bounded(256);
@@ -1702,8 +1719,8 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
         edit_epoch: None,
     };
     let mut conductor = Conductor {
-        loaded,
-        loaded_tx,
+        history_rx,
+        history_tx,
         tempo_source: None,
         transport_source: None,
         song: None,
@@ -1714,6 +1731,7 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
         shared,
         last_rev: session.project.rev,
         cursor_revision: 0,
+        cursor_status: CursorStatus::Ready,
         history_notice: None,
         history: ProjectHistory::new(&session.project, Vec::new(), "New project", false),
         session,
@@ -1912,10 +1930,16 @@ impl Conductor {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            while let Ok(loaded) = self.loaded.try_recv() {
-                match loaded {
-                    JournalReply::Loaded(load) => self.install_loaded(load),
-                    JournalReply::Source {
+            while let Ok(update) = self.history_rx.try_recv() {
+                match update {
+                    HistoryReply::Loaded(load) => self.install_loaded(load),
+                    HistoryReply::Editors {
+                        epoch,
+                        cursor,
+                        reply,
+                        result,
+                    } => self.finish_cursor(epoch, cursor, reply, result),
+                    HistoryReply::Source {
                         epoch,
                         parent,
                         step,
@@ -1925,7 +1949,7 @@ impl Conductor {
                         self.history.add_capture(parent, step, rev, snapshot);
                         self.publish();
                     }
-                    JournalReply::Source { .. } => {}
+                    HistoryReply::Source { .. } => {}
                 }
             }
             while self.retired.pop().is_ok() {}
@@ -2380,12 +2404,12 @@ impl Conductor {
                         Ok(Some(result))
                     }
                     Err(crate::history_tree::Refusal::Evicted(id)) if self.journal.is_some() => {
-                        let loaded = self.loaded_tx.clone();
+                        let loaded = self.history_tx.clone();
                         let epoch = self.epoch();
                         let revision = self.session.project.rev;
                         let respond = reply.clone();
                         let callback = Box::new(move |state| {
-                            let _ = loaded.send(JournalReply::Loaded(LoadedStep {
+                            let _ = loaded.send(HistoryReply::Loaded(LoadedStep {
                                 id,
                                 epoch,
                                 revision,
@@ -2466,14 +2490,49 @@ impl Conductor {
     }
 
     fn reply_to_cursor(&self, reply: Option<CursorReply>, result: HistoryOutcome) {
-        let Some(reply) = reply else { return };
-        match (&self.after_cursor, result) {
-            (Some(notify), Ok(Some(label))) => notify(
-                self.epoch(),
-                self.cursor_revision,
-                Box::new(move |ready| reply.send(ready.map(|()| Some(label)))),
-            ),
-            (_, result) => reply.send(result),
+        match (&self.after_cursor, result, reply) {
+            (Some(notify), Ok(Some(label)), reply) => {
+                let updates = self.history_tx.clone();
+                let (epoch, cursor) = (self.epoch(), self.cursor_revision);
+                notify(
+                    epoch,
+                    cursor,
+                    Box::new(move |ready| {
+                        let _ = updates.send(HistoryReply::Editors {
+                            epoch,
+                            cursor,
+                            reply,
+                            result: ready.map(|()| Some(label)),
+                        });
+                    }),
+                );
+            }
+            (_, result, Some(reply)) => reply.send(result),
+            _ => {}
+        }
+    }
+
+    fn finish_cursor(
+        &mut self,
+        epoch: u64,
+        cursor: u64,
+        reply: Option<CursorReply>,
+        result: HistoryOutcome,
+    ) {
+        // An older move still owes its caller a reply, but cannot mark the
+        // next selection or a different project ready.
+        if (epoch, cursor) == (self.epoch(), self.cursor_revision) {
+            self.cursor_status = match &result {
+                Ok(_) => CursorStatus::Ready,
+                Err(why) => {
+                    self.history_notice = Some(why.clone());
+                    CursorStatus::Failed
+                }
+            };
+            self.publish();
+        }
+        if let Some(reply) = reply {
+            reply.send(result);
         }
     }
 
@@ -2609,6 +2668,7 @@ impl Conductor {
         self.pending_bar = None;
         self.checkpoints = Arc::default();
         self.history_notice = None;
+        self.cursor_status = CursorStatus::Ready;
         self.restored_sounds = None;
         self.transport_source = None;
         // Revisions go on counting: nothing may take the new project for
@@ -3352,9 +3412,9 @@ impl Conductor {
                 let id = self.history.reserve_capture();
                 let epoch = self.epoch();
                 let rev = self.session.project.rev;
-                let results = self.loaded_tx.clone();
+                let results = self.history_tx.clone();
                 let done = Box::new(move |snapshot| {
-                    let _ = results.send(JournalReply::Source {
+                    let _ = results.send(HistoryReply::Source {
                         epoch,
                         parent,
                         step: id,
@@ -3375,6 +3435,11 @@ impl Conductor {
         let project = snapshot.project.clone();
         self.restored_sounds = self.sounds.stamp().map(|_| Arc::new(snapshot));
         self.cursor_revision = self.last_rev;
+        self.cursor_status = if self.after_cursor.is_some() {
+            CursorStatus::Restoring
+        } else {
+            CursorStatus::Ready
+        };
         let perf = &mut self.session.perf;
         perf.active.retain(|track, active| {
             project
@@ -3531,6 +3596,7 @@ impl Conductor {
             history_cursor: self.history.position,
             history_tree: Arc::clone(&self.history.steps),
             current_step: self.history.cursor(),
+            cursor_status: self.cursor_status,
             history_notice: self.history_notice.clone(),
             history_sounds: self.history.sounds.clone(),
             checkpoints: Arc::clone(&self.checkpoints),
