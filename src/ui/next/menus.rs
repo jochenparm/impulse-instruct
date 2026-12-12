@@ -132,6 +132,12 @@ impl Shell {
     ) -> bool {
         match action {
             Action::Notes(_) => self.note_target_visible(),
+            Action::Draw => {
+                self.window.detail
+                    && self.window.view.supports_detail()
+                    && matches!(self.detail_target(view), Some(super::Selection::Clip(..)))
+                    && self.workspace.editors.piano_roll()
+            }
             Action::AddLocator => self.window.view == View::Timeline,
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
@@ -182,6 +188,7 @@ impl Shell {
             Action::Paste => {
                 self.workspace.paste_selection(view);
             }
+            Action::Draw => self.workspace.editors.toggle_draw(),
             Action::Notes(action) => self.notes.run(
                 action,
                 handle,
