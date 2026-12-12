@@ -59,7 +59,7 @@ impl ShortcutSheet {
                 }
                 probe::identify(&search, "help.shortcuts.filter");
                 let query = self.query.to_lowercase();
-                let groups: Vec<_> = shortcuts::GROUPS
+                let groups: Vec<_> = shortcuts::SHEET_GROUPS
                     .iter()
                     .filter_map(|&group| {
                         let rows: Vec<_> = shortcuts::bindings(group)
@@ -135,6 +135,12 @@ impl Shell {
     ) -> bool {
         match action {
             Action::Notes(_) => self.note_target_visible(),
+            Action::SelectNotes => {
+                self.window.detail
+                    && self.window.view.supports_detail()
+                    && self.workspace.editors.shows_notes()
+                    && matches!(self.detail_target(view), Some(super::Selection::Clip(..)))
+            }
             Action::Duplicate => {
                 self.note_target_visible()
                     || (matches!(
@@ -146,7 +152,7 @@ impl Shell {
                         &self.workspace.selection,
                     ))
             }
-            Action::Draw => {
+            Action::Draw | Action::Grid(_) => {
                 self.window.detail
                     && self.window.view.supports_detail()
                     && matches!(self.detail_target(view), Some(super::Selection::Clip(..)))
@@ -217,6 +223,22 @@ impl Shell {
                 }
             }
             Action::Draw => self.workspace.editors.toggle_draw(),
+            Action::Grid(change) => self.workspace.editors.adjust_grid(change),
+            Action::SelectNotes => {
+                let selection = &mut self.workspace.selection;
+                let project = view.project_at(handle.clock().1);
+                if let super::Selection::Clip(track, id) = selection.focus
+                    && let Some((_, clip)) = project.clip(id)
+                    && let Some(first) = clip.notes.first()
+                {
+                    selection.notes(
+                        track,
+                        id,
+                        first.start,
+                        clip.notes.iter().map(|n| n.id).collect(),
+                    );
+                }
+            }
             Action::Duplicate if !self.note_target_visible() => {
                 self.workspace.clipboard.duplicate_at(
                     handle,
@@ -231,6 +253,7 @@ impl Shell {
                 view.epoch(),
                 view.project_at(handle.clock().1),
                 &self.workspace.selection,
+                self.workspace.editors.note_step(),
             ),
             Action::Undo => drop(handle.undo()),
             Action::Redo => drop(handle.redo()),
@@ -313,9 +336,11 @@ impl Shell {
             && !ctx.text_edit_focused()
             && !egui::Popup::is_any_open(&ctx)
         {
-            for action in shortcuts::pressed(&ctx, self.note_target_visible(), |text| {
-                self.workspace.clipboard.owns_text(text)
-            }) {
+            for action in shortcuts::pressed(
+                &ctx,
+                |action| self.available(action, view, projects),
+                |text| self.workspace.clipboard.owns_text(text),
+            ) {
                 self.perform(&ctx, action, view, projects);
                 if self.sheet.open || self.notes.is_open() {
                     break;

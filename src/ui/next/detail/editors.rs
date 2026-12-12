@@ -15,7 +15,7 @@ use crate::{
     conductor::{Handle, View},
     model::{Clip, ClipId, SIXTEENTH, Track, TrackId},
     ui::{
-        next::{clip_meter::ClipMeter, kit, tokens},
+        next::{clip_meter::ClipMeter, kit, kit::shortcuts::GridAction, tokens},
         piano_roll::GRIDS,
         probe,
     },
@@ -32,11 +32,46 @@ enum Mode {
     Automation,
 }
 
+#[derive(Clone, Copy)]
+struct Grid {
+    step: u32,
+    snap: bool,
+}
+
+impl Grid {
+    fn ticks(self) -> u32 {
+        if self.snap { self.step } else { 1 }
+    }
+
+    fn choose(&mut self, ticks: u32) {
+        self.snap = ticks != 1;
+        if self.snap {
+            self.step = ticks;
+        }
+    }
+
+    fn adjust(&mut self, action: GridAction) {
+        let next = match action {
+            GridAction::Toggle => {
+                self.snap = !self.snap;
+                return;
+            }
+            GridAction::Narrow => self.step / 2,
+            GridAction::Widen => self.step * 2,
+        };
+        // Keep straight divisions straight and triplets in the triplet family.
+        if GRIDS.iter().any(|&(_, ticks)| ticks == next) {
+            self.step = next;
+        }
+        self.snap = true;
+    }
+}
+
 pub(in crate::ui::next) struct Editors {
     active: Option<(u64, Arc<()>)>,
     mode: Mode,
     viewport: Viewport,
-    grid: u32,
+    grid: Grid,
     ghosts: ghosts::Ghosts,
     roll: roll::Roll,
     steps: steps::Steps,
@@ -53,7 +88,10 @@ impl Default for Editors {
             active: None,
             mode: Mode::Roll,
             viewport: Viewport::new(48),
-            grid: SIXTEENTH,
+            grid: Grid {
+                step: SIXTEENTH,
+                snap: true,
+            },
             ghosts: Default::default(),
             roll: Default::default(),
             steps: Default::default(),
@@ -72,6 +110,18 @@ impl Editors {
 
     pub(in crate::ui::next) fn piano_roll(&self) -> bool {
         self.mode == Mode::Roll
+    }
+
+    pub(in crate::ui::next) fn note_step(&self) -> u32 {
+        if self.piano_roll() {
+            self.grid.ticks()
+        } else {
+            SIXTEENTH
+        }
+    }
+
+    pub(in crate::ui::next) fn adjust_grid(&mut self, action: GridAction) {
+        self.grid.adjust(action);
     }
 
     pub(in crate::ui::next) fn toggle_draw(&mut self) {
@@ -390,16 +440,24 @@ pub(super) fn show(
                         );
                     }
                     if editors.mode == Mode::Roll {
-                        let name = GRIDS.into_iter().find(|(_, n)| n == grid).unwrap().0;
+                        let name = GRIDS
+                            .into_iter()
+                            .find(|&(_, n)| n == grid.ticks())
+                            .unwrap()
+                            .0;
                         let combo = egui::ComboBox::from_id_salt("snap")
                             .selected_text(format!("Grid {name}"))
                             .show_ui(ui, |ui| {
                                 for (n, ticks) in GRIDS {
-                                    control(
-                                        ui.selectable_value(grid, ticks, n),
+                                    if control(
+                                        ui.selectable_label(grid.ticks() == ticks, n),
                                         &ctx.id(&format!("view.grid.{ticks}")),
                                         n,
-                                    );
+                                    )
+                                    .clicked()
+                                    {
+                                        grid.choose(ticks);
+                                    }
                                 }
                             });
                         control(combo.response, &ctx.id("view.grid"), "Snap grid");
@@ -423,7 +481,7 @@ pub(super) fn show(
                             &ctx,
                             viewport,
                             &mut state.roll_zoom,
-                            *grid,
+                            grid.ticks(),
                             selection,
                         )
                     }
