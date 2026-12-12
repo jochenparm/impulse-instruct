@@ -50,6 +50,21 @@ impl Origin {
         };
         let old = candidates(&self.widgets);
         let new = candidates(&now.widgets);
+        // A direct click wins over every nearby widget on this layer. Compare
+        // the stack at the pointer, including drag surfaces that can cover a
+        // button. A label outside the button can move without taking the hit.
+        if old
+            .iter()
+            .any(|w| w.sense.senses_click() && w.interact_rect.contains(at))
+        {
+            let direct = |w: &&egui::WidgetRect| w.interact_rect.contains(at);
+            let identity = |w: &egui::WidgetRect| (w.id, w.sense);
+            return old
+                .iter()
+                .filter(direct)
+                .map(identity)
+                .eq(new.iter().filter(direct).map(identity));
+        }
         old.len() == new.len()
             && old.iter().zip(&new).all(|(a, b)| {
                 a.id == b.id
@@ -141,10 +156,24 @@ fn cancels(e: &Event) -> bool {
 }
 
 pub(super) fn cancelled(ctx: &Context) -> bool {
-    ctx.input(|i| !i.focused || i.events.iter().any(cancels))
+    let (focused, cancel) = ctx.input(|i| (i.focused, i.events.iter().any(cancels)));
+    // RawInput already reports the new focus while earlier clicks can still
+    // be in flight. Cancel on the pass that delivers the actual focus loss.
+    cancel
+        || (!focused
+            && !ctx
+                .plugin_or_default::<ClickInput>()
+                .lock()
+                .focus_loss_queued())
 }
 
 impl ClickInput {
+    fn focus_loss_queued(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|(e, _)| matches!(e, Event::WindowFocused(false)))
+    }
+
     fn defer(&mut self, ctx: &Context, events: Vec<Event>) {
         for event in events {
             // A cancellation can still withdraw a press that has never reached egui.
@@ -221,9 +250,17 @@ impl Plugin for ClickInput {
         if input.viewport_id != ViewportId::ROOT {
             return;
         }
-        if !input.focused {
-            self.pending.retain(|(e, _)| primary(e) != Some(true));
-            self.held = false;
+        if !input.focused
+            && !self.pending.is_empty()
+            && !self.focus_loss_queued()
+            && !input
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(false)))
+        {
+            // Some backends only update the focus flag. Order that change
+            // after the previous packet and before any newly supplied edges.
+            self.defer(ctx, vec![Event::WindowFocused(false)]);
         }
         if self.pending.is_empty() {
             if let Some(cut) = boundary(input.events.iter())
