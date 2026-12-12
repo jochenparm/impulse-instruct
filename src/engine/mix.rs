@@ -450,6 +450,11 @@ mod tests {
 
             engine.plan.epoch = 8;
             engine.run_block(64, Instant::now());
+            if plan == 7 {
+                assert_eq!(engine.events.as_slice(), &[event(new_key)]);
+                assert!(midi.pop().is_err());
+                engine.run_block(64, Instant::now());
+            }
             assert!(engine.events.as_slice().is_empty());
             assert!(midi.pop().is_err());
             assert!(queue_live(&mut live, 8, track, release));
@@ -541,7 +546,12 @@ mod tests {
             engine.take_messages();
             engine.run_block(64, Instant::now());
             assert_eq!(engine.events.as_slice(), &[source_key]);
-            assert_eq!(output.pop().unwrap().kind, source_key.kind);
+            let mut midi_events = || {
+                std::iter::from_fn(|| output.pop().ok())
+                    .map(|timed| (timed.epoch, timed.track, timed.kind))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(midi_events(), [(old, track, source_key.kind)]);
 
             let new = handle
                 .open(replacement, Vec::new(), Author::Api, "Open replacement")
@@ -556,14 +566,10 @@ mod tests {
                     && engine.clock.live.peek().is_ok()
                     && engine.clock.from_conductor.peek().is_ok()
             });
-            let mut clock_space = None;
-            if plan_first {
-                // A full clock retirement ring blocks snapshot adoption while the
-                // supervisor's independent plan queue can still deliver its plan.
-                let (mut full, reader) = rtrb::RingBuffer::new(1);
-                assert!(full.push(engine.cur.clone().unwrap()).is_ok());
-                engine.clock.retire = full;
-                clock_space = Some(reader);
+            // The replacement plays the same pitch before both queues reach its epoch.
+            arrive(press(47));
+            until(|| engine.clock.live.slots() == 2);
+            let mut publish_plan = || {
                 assert!(
                     supervisor
                         .plans
@@ -573,8 +579,16 @@ mod tests {
                         }))
                         .is_ok()
                 );
-                arrive(press(47));
-                until(|| engine.clock.live.slots() == 2);
+            };
+            let mut clock_space = None;
+            if plan_first {
+                // A full clock retirement ring blocks snapshot adoption while the
+                // supervisor's independent plan queue can still deliver its plan.
+                let (mut full, reader) = rtrb::RingBuffer::new(1);
+                assert!(full.push(engine.cur.clone().unwrap()).is_ok());
+                engine.clock.retire = full;
+                clock_space = Some(reader);
+                publish_plan();
             }
             engine.take_messages();
             if plan_first {
@@ -585,46 +599,45 @@ mod tests {
                 assert_eq!(engine.next.as_ref().unwrap().epoch, new);
                 assert_eq!(engine.plan.epoch, old);
             }
-            engine.run_block(64, Instant::now());
             let off = event(EventKind::NoteOff { pitch: 67 });
-            let expected = if plan_first {
-                &[][..]
-            } else {
-                std::slice::from_ref(&off)
-            };
-            assert_eq!(engine.events.as_slice(), expected);
-            let release = output.pop().unwrap();
-            assert_eq!(
-                (release.epoch, release.track, release.kind),
-                (old, track, off.kind)
-            );
-            assert!(output.pop().is_err());
-
+            let new_key = event(EventKind::from_midi(press(47)).unwrap());
+            let old_release = (old, track, off.kind);
+            let new_attack = (new, track, new_key.kind);
+            engine.run_block(64, Instant::now());
             if let Some(mut space) = clock_space {
-                // The new press waited behind the departing release. Once the
-                // clock adopts the replacement, the same pitch starts exactly once.
-                space.pop().unwrap();
-                engine.take_messages();
-                assert_eq!(engine.next.as_ref().unwrap().epoch, new);
-                engine.run_block(64, Instant::now());
-                let new_key = event(EventKind::from_midi(press(47)).unwrap());
-                assert_eq!(engine.events.as_slice(), &[new_key]);
-                let sent = output.pop().unwrap();
-                assert_eq!((sent.epoch, sent.kind), (new, new_key.kind));
-                engine.run_block(64, Instant::now());
                 assert!(engine.events.as_slice().is_empty());
-                assert!(output.pop().is_err());
-                arrive(Msg::NoteOff {
-                    channel: 0,
-                    key: 67,
-                    velocity: 0,
-                });
-                until(|| engine.clock.live.peek().is_ok());
-                engine.run_block(64, Instant::now());
+                assert_eq!(midi_events(), [old_release]);
+                space.pop().unwrap();
+            } else {
                 assert_eq!(engine.events.as_slice(), &[off]);
-                let sent = output.pop().unwrap();
-                assert_eq!((sent.epoch, sent.kind), (new, off.kind));
+                assert_eq!(midi_events(), [old_release, new_attack]);
+                publish_plan();
             }
+
+            // The plugin starts the held replacement key exactly once. MIDI sends
+            // it here only when its snapshot also waited for this callback.
+            engine.take_messages();
+            assert_eq!(engine.plan.epoch, new);
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), &[new_key]);
+            if plan_first {
+                assert_eq!(midi_events(), [new_attack]);
+            } else {
+                assert!(midi_events().is_empty());
+            }
+            engine.run_block(64, Instant::now());
+            assert!(engine.events.as_slice().is_empty());
+            assert!(midi_events().is_empty());
+
+            arrive(Msg::NoteOff {
+                channel: 0,
+                key: 67,
+                velocity: 0,
+            });
+            until(|| engine.clock.live.peek().is_ok());
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), &[off]);
+            assert_eq!(midi_events(), [(new, track, off.kind)]);
         }
     }
 

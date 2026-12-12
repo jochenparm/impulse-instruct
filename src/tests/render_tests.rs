@@ -883,3 +883,105 @@ fn a_full_outgoing_plugin_plan_keeps_its_release_within_block_capacity() {
         }
     }
 }
+
+mod held_live_keys {
+    use super::*;
+    use crate::model::routing::Msg;
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    const PRESS: EventKind = EventKind::NoteOn { pitch: 67, vel: 47 };
+    const LOUD: EventKind = EventKind::NoteOn { pitch: 67, vel: 93 };
+    const UP: EventKind = EventKind::NoteOff { pitch: 67 };
+
+    /// Check one callback at a time, keeping the renderer and the pending input across blocks.
+    fn blocks(capacity: usize) -> impl FnMut(u64, u64, &[EventKind], &[EventKind]) {
+        let mut snapshot = snap(120.0, 0.0, BAR, vec![]);
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(capacity);
+        move |epoch, plan, input, expected| {
+            snapshot.epoch = epoch;
+            out.set_mix_plan(plan);
+            let live = input.iter().map(|&kind| {
+                (
+                    epoch,
+                    OutEvent {
+                        frame: 0,
+                        track: TrackId(0),
+                        kind,
+                    },
+                )
+            });
+            render_with_live(&snapshot, None, &mut state, 64, RATE, &mut out, live);
+            // MIDI transmits each physical input during this block, including during handover.
+            let midi: Vec<_> = out
+                .midi_events(epoch, None)
+                .map(|(owner, e)| (owner, e.kind))
+                .collect();
+            assert_eq!(midi.len(), input.len());
+            for &kind in input {
+                assert!(
+                    midi.contains(&(epoch, kind)),
+                    "MIDI lost {kind:?}: {midi:?}"
+                );
+            }
+            let plugin: Vec<_> = out
+                .for_mix_plan(plan, epoch, None)
+                .iter()
+                .map(|e| e.kind)
+                .collect();
+            assert_eq!(plugin, expected, "snapshot {epoch}, plan {plan}");
+        }
+    }
+
+    #[test]
+    fn only_a_key_still_held_at_plan_adoption_starts_and_uses_its_latest_velocity() {
+        let mut block = blocks(8);
+        block(8, 7, &[PRESS, UP], &[]);
+        block(8, 8, &[], &[]);
+        block(9, 8, &[PRESS, UP, LOUD], &[]);
+        block(9, 9, &[], &[LOUD]);
+        block(9, 9, &[], &[]);
+        block(9, 9, &[UP], &[UP]);
+        // A release or retrigger in the adoption block supersedes the pending press.
+        block(10, 9, &[PRESS], &[]);
+        block(10, 10, &[UP], &[UP]);
+        block(11, 10, &[PRESS], &[]);
+        block(11, 11, &[LOUD], &[LOUD]);
+        block(11, 11, &[], &[]);
+    }
+
+    #[test]
+    fn held_keys_respect_all_notes_off_and_survive_a_pedal_release() {
+        for (controller, should_sound) in [(120, false), (123, false), (64, true)] {
+            let mut block = blocks(2);
+            let cc = EventKind::from_midi(Msg::Control {
+                channel: 0,
+                controller,
+                value: 0,
+            })
+            .unwrap();
+            block(8, 7, &[PRESS], &[]);
+            block(8, 7, &[cc], &[]);
+            block(8, 8, &[], if should_sound { &[PRESS] } else { &[] });
+        }
+    }
+
+    #[test]
+    fn a_superseded_project_releases_pending_capacity_for_the_next_project() {
+        let mut block = blocks(1);
+        block(8, 7, &[PRESS], &[]);
+        block(9, 7, &[LOUD], &[]);
+        block(9, 9, &[], &[LOUD]);
+        block(9, 9, &[], &[]);
+    }
+
+    #[test]
+    fn a_full_first_plan_block_releases_a_key_before_admitting_a_held_attack() {
+        let mut block = blocks(1);
+        let other_up = EventKind::NoteOff { pitch: 69 };
+        block(8, 7, &[PRESS], &[]);
+        block(8, 8, &[other_up], &[other_up]);
+        block(8, 8, &[], &[PRESS]);
+        block(8, 8, &[], &[]);
+    }
+}
