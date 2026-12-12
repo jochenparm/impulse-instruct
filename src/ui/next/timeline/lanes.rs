@@ -36,7 +36,7 @@ enum BandTargets {
 }
 
 impl BandTargets {
-    fn at(area: Rect, rows: &[(&Track, Rect)], axis: Axis, grid: u32, extend: bool) -> Self {
+    fn at(area: Rect, rows: &[(&Track, Rect)], axis: Axis, grid: Snap<'_>, extend: bool) -> Self {
         if !extend {
             let tracks = rows
                 .iter()
