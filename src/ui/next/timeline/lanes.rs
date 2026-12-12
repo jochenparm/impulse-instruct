@@ -227,8 +227,7 @@ impl Timeline {
                         .track(track.id)
                         .is_some_and(|t| t.timeline.contains(&p))
                     {
-                        let edited = self.edit(handle, view.epoch(), track.id, clip, p, moved);
-                        selection.placement(track.id, edited, false);
+                        self.edit(handle, view.epoch(), track.id, clip, p, moved);
                     } else {
                         self.message = "This placement changed during the drag.".into();
                     }
@@ -507,6 +506,7 @@ mod tests {
             cond: Default::default(),
         };
         let clip = Clip {
+            allocation: Default::default(),
             id: ClipId(1),
             name: "Loop".into(),
             len: 3840,

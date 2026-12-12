@@ -1082,6 +1082,7 @@ pub fn apply(
             let id = ClipId(project.next_id);
             project.next_id += 1;
             let empty = Clip {
+                allocation: Default::default(),
                 id,
                 name: name.clone().unwrap_or_else(|| format!("Clip {}", id.0)),
                 len: len as u32,

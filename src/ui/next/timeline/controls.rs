@@ -2,6 +2,11 @@ use super::super::state::ZOOM;
 use super::*;
 use egui::DragValue;
 
+pub(super) struct LoopDraft {
+    saved: Option<LoopRegion>,
+    region: LoopRegion,
+}
+
 impl Timeline {
     fn add_track(&mut self, handle: &Handle, project: &Project, window: &WindowState) {
         self.cancel_track_focus();
@@ -78,6 +83,8 @@ impl Timeline {
         let playing_timeline = view.session.perf.playing
             && view.session.perf.song.as_ref().is_some_and(|s| s.timeline);
         let bar = project.tempo.bar_ticks();
+        // Only a submenu drawn again this frame keeps its unfinished draft.
+        let previous_loop_draft = self.loop_draft.take();
         ui.horizontal_wrapped(|ui| {
             if kit::icon_button(
                 ui,
@@ -122,7 +129,10 @@ impl Timeline {
             if kit::button(ui, "track.add", "+ Track").clicked() {
                 self.add_track(handle, project, state);
             }
-            let menu = ui.menu_button("Arrange", |ui| {
+            let form = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let arrange = egui::containers::menu::MenuButton::new("Arrange").config(form);
+            let (menu, _) = arrange.ui(ui, |ui| {
                 ui.set_min_width(TIMELINE_LABEL_WIDTH);
                 ui.horizontal(|ui| {
                     let mut first = (self.first / f64::from(bar)).floor() as u32 + 1;
@@ -225,34 +235,50 @@ impl Timeline {
                 });
                 probe::identify(&changes.response, "timeline.tempo");
                 let loop_menu = ui.menu_button("Loop", |ui| {
+                    let mut draft = previous_loop_draft.unwrap_or(LoopDraft {
+                        saved: project.loop_region,
+                        region: project
+                            .loop_region
+                            .unwrap_or(LoopRegion { start: 0, end: bar }),
+                    });
                     field(
                         ui,
                         "timeline.loop.start",
                         "From tick",
-                        DragValue::new(&mut self.loop_region.start),
+                        DragValue::new(&mut draft.region.start),
                     );
                     field(
                         ui,
                         "timeline.loop.end",
                         "To tick",
-                        DragValue::new(&mut self.loop_region.end),
+                        DragValue::new(&mut draft.region.end),
                     );
-                    ui.add_enabled_ui(self.loop_region.start < self.loop_region.end, |ui| {
-                        if kit::button(ui, "timeline.loop.set", "Set loop").clicked() {
-                            handle.user(
-                                "Set loop",
-                                Command::SetLoopRegion {
-                                    region: Some(self.loop_region),
+                    let set = ui
+                        .add_enabled_ui(draft.region.start < draft.region.end, |ui| {
+                            kit::button(ui, "timeline.loop.set", "Set loop").clicked()
+                        })
+                        .inner;
+                    let clear = draft.saved.is_some()
+                        && kit::button(ui, "timeline.loop.clear", "Clear loop").clicked();
+                    if set || clear {
+                        let region = set.then_some(draft.region);
+                        if region != draft.saved {
+                            let saved = draft.saved;
+                            self.changes.push(handle.submit_checked(
+                                view.epoch(),
+                                Transaction {
+                                    author: Author::User,
+                                    at: At::Now,
+                                    label: if set { "Set loop" } else { "Clear loop" }.into(),
+                                    cmds: vec![Command::SetLoopRegion { region }],
                                 },
-                            );
-                            ui.close();
+                                "Loop changed while the menu was open",
+                                move |p| p.loop_region == saved,
+                            ));
                         }
-                    });
-                    if project.loop_region.is_some()
-                        && kit::button(ui, "timeline.loop.clear", "Clear loop").clicked()
-                    {
-                        handle.user("Clear loop", Command::SetLoopRegion { region: None });
                         ui.close();
+                    } else {
+                        self.loop_draft = Some(draft);
                     }
                 });
                 probe::identify(&loop_menu.response, "timeline.loop");
@@ -261,7 +287,7 @@ impl Timeline {
                 });
                 probe::identify(&placement.response, "timeline.placement");
             });
-            probe::identify(&menu.response, "timeline.arrange");
+            probe::identify(&menu, "timeline.arrange");
         });
     }
 
@@ -335,7 +361,7 @@ impl Timeline {
         {
             let (track, p) = (*track, *p);
             if kit::button(ui, "timeline.placement.edit", "Move / resize").clicked() {
-                let edited = self.edit(
+                self.edit(
                     handle,
                     epoch,
                     track,
@@ -347,7 +373,6 @@ impl Timeline {
                         ..p
                     },
                 );
-                selection.placement(track, edited, false);
                 ui.close();
             }
             if kit::button(ui, "timeline.placement.remove", "Remove").clicked() {

@@ -38,13 +38,14 @@ pub(super) struct Timeline {
     ruler_drag: Option<locators::Drag>,
     locator_menu: Option<locators::Menu>,
     marker_press: Option<crate::model::Marker>,
-    loop_region: LoopRegion,
+    loop_draft: Option<controls::LoopDraft>,
     section_bars: u16,
     tempo_bar: u32,
     bpm: f64,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
     committed: Vec<Done>,
+    placement_edits: Vec<PlacementEdit>,
     added_track: Option<TrackAddition>,
 }
 
@@ -67,16 +68,14 @@ impl Default for Timeline {
             ruler_drag: None,
             locator_menu: None,
             marker_press: None,
-            loop_region: LoopRegion {
-                start: 0,
-                end: crate::model::PPQ * 4,
-            },
+            loop_draft: None,
             section_bars: 1,
             tempo_bar: 2,
             bpm: 120.0,
             message: String::new(),
             changes: Vec::new(),
             committed: Vec::new(),
+            placement_edits: Vec::new(),
             added_track: None,
         }
     }
@@ -117,6 +116,26 @@ struct Drag {
     original: Placement,
     edit: Edit,
     origin: f32,
+}
+
+struct PlacementEdit {
+    track: TrackId,
+    clip: Arc<Clip>,
+    old: Placement,
+    new: Placement,
+    fields: (u32, u32),
+    reply: crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>,
+    committed: Option<u64>,
+}
+
+impl PlacementEdit {
+    fn visible_in(&self, project: &Project) -> bool {
+        project.clip(self.new.clip).is_some_and(|(owner, clip)| {
+            owner.id == self.track
+                && clip.same_instance(&self.clip)
+                && owner.timeline.contains(&self.new)
+        })
+    }
 }
 
 pub(super) fn show(
@@ -441,10 +460,11 @@ impl Timeline {
         // pending for selection purposes until a frame includes its revision.
         self.committed
             .retain(|done| view.session.project.rev < done.rev);
+        self.finish_placement_edits(view, tick, selection);
         let old_cursor = selection.cursor;
         selection.retain_live_items(
             view.project_at(tick),
-            self.changes.is_empty() && self.committed.is_empty(),
+            self.changes.is_empty() && self.committed.is_empty() && self.placement_edits.is_empty(),
         );
         if old_cursor != selection.cursor {
             self.follow_placement(selection);
@@ -505,6 +525,54 @@ impl Timeline {
         }));
     }
 
+    fn finish_placement_edits(&mut self, view: &View, tick: f64, selection: &mut EditSelection) {
+        use crossbeam_channel::TryRecvError;
+
+        self.placement_edits.retain_mut(|edit| {
+            let still_selected = selection.focus == Selection::Clip(edit.track, edit.old.clip)
+                && matches!(&selection.items, Items::Placements(ps) if ps.as_slice() == [(edit.track, edit.old)]);
+            let follows_source = selection.cursor == Some(Cursor::Timeline(edit.track, u64::from(edit.old.start)));
+            let same_fields = (self.cursor, self.len) == edit.fields;
+            let rev = match edit.committed {
+                Some(rev) => rev,
+                None => match edit.reply.try_recv() {
+                    Ok(Ok(done)) => {
+                        edit.committed = Some(done.rev);
+                        done.rev
+                    }
+                    Ok(Err(err)) => {
+                        self.message = err.to_string();
+                        if still_selected && follows_source && same_fields {
+                            (self.cursor, self.len) = (edit.old.start, edit.old.len);
+                        }
+                        return false;
+                    }
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                },
+            };
+            if !still_selected {
+                return false;
+            }
+            // The frame can predate the reply, or still show the preceding bar.
+            if view.session.project.rev < rev {
+                return true;
+            }
+            if edit.visible_in(view.project_at(tick)) {
+                // An explicit paste position is independent of the selected placement.
+                let cursor = selection.cursor;
+                selection.placement(edit.track, edit.new, false);
+                if !follows_source {
+                    selection.cursor = cursor;
+                } else if same_fields {
+                    (self.cursor, self.len) = (edit.new.start, edit.new.len);
+                }
+                return false;
+            }
+            edit.visible_in(&view.session.project)
+        });
+    }
+
     fn edit(
         &mut self,
         handle: &Handle,
@@ -513,7 +581,7 @@ impl Timeline {
         clip: &Arc<Clip>,
         old: Placement,
         new: Placement,
-    ) -> Placement {
+    ) {
         // A move or the right edge keeps the offset; the left edge moves it
         // with the start, so the notes stay where they sound.
         let offset = if new.end() == old.end() && new.start != old.start {
@@ -539,7 +607,7 @@ impl Timeline {
         };
         let observed = Arc::clone(clip);
         self.message.clear();
-        self.changes.push(handle.submit_checked(
+        let reply = handle.submit_checked(
             epoch,
             tx,
             "The clip changed before the placement edit.",
@@ -548,9 +616,15 @@ impl Timeline {
                     .clip(old.clip)
                     .is_some_and(|(owner, live)| owner.id == track && Arc::ptr_eq(live, &observed))
             },
-        ));
-        self.cursor = new.start;
-        self.len = new.len;
-        new
+        );
+        self.placement_edits.push(PlacementEdit {
+            track,
+            clip: Arc::clone(clip),
+            old,
+            new,
+            fields: (self.cursor, self.len),
+            reply,
+            committed: None,
+        });
     }
 }

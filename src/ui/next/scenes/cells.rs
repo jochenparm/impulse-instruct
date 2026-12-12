@@ -990,6 +990,7 @@ mod tests {
         let id = ClipId(3);
         let scene = SceneId(4);
         let clip = Arc::new(Clip {
+            allocation: Default::default(),
             id,
             name: "Arrival".into(),
             len: 3840,
