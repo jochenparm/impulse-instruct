@@ -386,6 +386,52 @@ mod tests {
     use km_ipc::handover::{block, stage_done, wait_go};
 
     #[test]
+    fn expressive_midi_skips_another_projects_mix_plan_during_handover() {
+        use crate::engine::{Engine, plan_rings};
+        use crate::sequencer::render::compile_playback;
+
+        let (handle, clock, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+        let shared = handle.shared().clone();
+        let mut live = shared.take_live_in().unwrap();
+        let (to_midi, mut midi) = rtrb::RingBuffer::new(16);
+        let mut engine = Engine::new(48_000., clock, shared, plan_rings().1, to_midi);
+        let mut snapshot = compile_playback(&Default::default(), &Default::default(), None);
+        snapshot.epoch = 7;
+        engine.cur = Some(Box::new(snapshot.clone()));
+        snapshot.epoch = 8;
+        engine.plan.epoch = 8;
+        let program = EventKind::from_midi(Msg::Program {
+            channel: 0,
+            program: 48,
+        })
+        .unwrap();
+        let off = EventKind::NoteOff { pitch: 60 };
+        for epoch in [7, 8] {
+            if epoch == 8 {
+                engine.next = Some(Box::new(snapshot.clone()));
+            }
+            for kind in [program, off] {
+                assert!(crate::midi::io::queue_live(
+                    &mut live,
+                    epoch,
+                    TrackId(0),
+                    kind
+                ));
+            }
+            engine.run_block(64, Instant::now());
+            // Both belong to the snapshot for the hardware clock.
+            assert_eq!(midi.pop().unwrap().kind, off);
+            let timed = midi.pop().unwrap();
+            assert_eq!((timed.epoch, timed.kind), (epoch, program));
+            // The mix plan arrived before its snapshot. Release notes during
+            // cleanup, but only select a program when the plan owns the input.
+            let for_plugin = engine.events.as_slice();
+            assert_eq!(for_plugin[0].kind, off);
+            assert_eq!(for_plugin.iter().any(|e| e.kind == program), epoch == 8);
+        }
+    }
+
+    #[test]
     fn expressive_midi_reaches_the_instrument_stage_in_plugin_units() {
         let track = TrackId(7);
         // A nonzero source channel follows live notes onto instrument channel zero.

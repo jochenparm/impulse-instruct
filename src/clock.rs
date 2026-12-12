@@ -66,11 +66,8 @@ pub(crate) fn send_midi(
         {
             continue;
         }
-        let epoch = change
-            .filter(|(frame, _)| e.frame >= *frame)
-            .map_or(epoch, |(_, new)| new);
         let _ = ring.push(Timed {
-            epoch,
+            epoch: crate::sequencer::render::epoch_at(e.frame, epoch, change),
             due: due(heard, u64::from(e.frame), rate),
             track: e.track,
             kind: e.kind,

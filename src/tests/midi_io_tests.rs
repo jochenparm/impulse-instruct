@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::midi::io::{Port, find_port, queue_time, route};
-use crate::midi::seq::Addr;
+use crate::midi::seq::{Addr, Message};
 use crate::model::TrackId;
 use crate::model::routing::Msg;
 use crate::sequencer::render::EventKind;
@@ -53,10 +53,10 @@ fn a_note_off_follows_its_note_on_even_after_the_output_changed() {
         route(&mut sounding, track, on, Some((a, 2))),
         Some((
             a,
-            Msg::NoteOn {
+            Message::NoteOn {
                 channel: 2,
-                key: 60,
-                velocity: 90
+                pitch: 60,
+                vel: 90
             }
         ))
     );
@@ -66,10 +66,9 @@ fn a_note_off_follows_its_note_on_even_after_the_output_changed() {
         route(&mut sounding, track, off, Some((b, 5))),
         Some((
             a,
-            Msg::NoteOff {
+            Message::NoteOff {
                 channel: 2,
-                key: 60,
-                velocity: 0
+                pitch: 60
             }
         ))
     );
@@ -167,8 +166,13 @@ fn expressive_midi_keeps_bank_program_and_controller_order_on_the_tracks_output_
             (event.due, event.epoch, event.track),
             (now, snap.epoch, track)
         );
-        assert_eq!(route(&mut sounding, track, event.kind, None), None);
-        let (addr, message) = route(&mut sounding, track, event.kind, Some((dest, 4))).unwrap();
+        assert_eq!(
+            crate::midi::io::track_output(&mut sounding, track, event.kind, None),
+            None
+        );
+        let (addr, message) =
+            crate::midi::io::track_output(&mut sounding, track, event.kind, Some((dest, 4)))
+                .unwrap();
         assert_eq!(addr, dest);
         messages.push(message);
     }

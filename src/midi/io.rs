@@ -19,7 +19,7 @@ use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
-use super::seq::{Addr, Client, Input};
+use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
 use crate::command::{At, Author, Command, Refusal, Transaction};
@@ -109,37 +109,42 @@ pub fn route(
     track: TrackId,
     kind: EventKind,
     dest: Option<(Addr, u8)>,
-) -> Option<(Addr, Msg)> {
+) -> Option<(Addr, Message)> {
     match kind {
         EventKind::NoteOn { pitch, vel } => {
             let (addr, channel) = dest?;
             sounding.insert((track, pitch), (addr, channel));
             Some((
                 addr,
-                Msg::NoteOn {
+                Message::NoteOn {
                     channel,
-                    key: pitch,
-                    velocity: vel,
+                    pitch,
+                    vel,
                 },
             ))
         }
         EventKind::NoteOff { pitch } => {
             let (addr, channel) = sounding.remove(&(track, pitch))?;
-            Some((
-                addr,
-                Msg::NoteOff {
-                    channel,
-                    key: pitch,
-                    velocity: 0,
-                },
-            ))
+            Some((addr, Message::NoteOff { channel, pitch }))
         }
+        _ => None,
+    }
+}
+
+/// A track's expressive MIDI uses its current output and channel. Notes keep
+/// their original release destination through `route`.
+pub(crate) fn track_output(
+    sounding: &mut Sounding,
+    track: TrackId,
+    kind: EventKind,
+    dest: Option<(Addr, u8)>,
+) -> Option<(Addr, Msg)> {
+    match kind {
         EventKind::Expression(expression) => {
             let (addr, channel) = dest?;
             Some((addr, expression.message().on_channel(channel)))
         }
-        // Modulated CCs have their own output state; plugin parameters stay local.
-        EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. } => None,
+        _ => route(sounding, track, kind, dest).map(|(addr, note)| (addr, note.into())),
     }
 }
 
@@ -1127,7 +1132,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         .and_then(|t| t.midi_out.as_ref())
                         .and_then(|m| Some((output.resolve(&m.port)?, m.channel)));
                     if let Some((addr, message)) =
-                        route(&mut output.sounding, ev.track, ev.kind, dest)
+                        track_output(&mut output.sounding, ev.track, ev.kind, dest)
                     {
                         let at = queue_time(output.origin, ev.due);
                         if let Err(e) = output.out.send_at(addr, at, message) {

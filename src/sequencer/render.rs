@@ -255,6 +255,13 @@ pub struct OutEvent {
     pub kind: EventKind,
 }
 
+/// Project owning an event when a block spans a snapshot handover.
+pub(crate) fn epoch_at(frame: u32, before: u64, change: Option<(u32, u64)>) -> u64 {
+    change
+        .filter(|(at, _)| frame >= *at)
+        .map_or(before, |(_, after)| after)
+}
+
 /// A fixed-capacity event list: pushing never allocates; when full, events
 /// are counted as dropped.
 pub struct Events {
@@ -338,6 +345,24 @@ impl Events {
 
     pub fn as_slice(&self) -> &[OutEvent] {
         &self.list
+    }
+
+    /// The callback has already handed MIDI to the output clock. Only play
+    /// expression into a plugin plan belonging to its project. Old note-offs
+    /// still reach the plan during cleanup.
+    pub(crate) fn for_mix_plan(
+        &mut self,
+        plan: u64,
+        epoch: u64,
+        change: Option<(u32, u64)>,
+    ) -> &[OutEvent] {
+        if plan != epoch || change.is_some_and(|(_, next)| next != plan) {
+            self.list.retain(|e| {
+                !matches!(e.kind, EventKind::Expression(_))
+                    || epoch_at(e.frame, epoch, change) == plan
+            });
+        }
+        self.as_slice()
     }
 
     pub fn clear(&mut self) {
