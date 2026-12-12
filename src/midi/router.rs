@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::rules::{self, Held};
+use super::rules::{self, Held, HeldControl};
 use super::seq::Addr;
 use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
 use crate::model::{ParamTarget, Project, TrackId};
@@ -98,7 +98,7 @@ pub enum End {
 
 impl End {
     /// Track instruments merge MIDI channels. Hardware and virtual ports retain them.
-    fn pedal_channel(&self, channel: u8) -> Option<u8> {
+    fn control_channel(&self, channel: u8) -> Option<u8> {
         (!matches!(self, Self::Track(_))).then_some(channel)
     }
 }
@@ -309,7 +309,7 @@ impl Table {
             }
             produced.clear();
             rules::process(&live.rules, notes, msg, &mut produced);
-            if notes.orphan_pedal_up(msg, &produced) {
+            if notes.orphan_release(msg, &produced) {
                 continue;
             }
             for m in produced.drain(..) {
@@ -322,15 +322,15 @@ impl Table {
                     // Reset All Controllers reaches every player on this destination channel.
                     for (key, _) in self.live.iter().filter(|(_, l)| l.to == live.to) {
                         if let Some(state) = held.get_mut(key) {
-                            state.reset_pedals(live.to.pedal_channel(channel));
+                            state.reset_controls(live.to.control_channel(channel));
                         }
                     }
                 }
-                if let Some((channel, controller, value)) = m.pedal() {
+                if let Some((channel, controller, down)) = HeldControl::of(m) {
                     held.get_mut(key)
                         .unwrap()
-                        .observe_pedal(channel, controller, value);
-                    if value < 64 && self.pedal_held(held, &live.to, channel, controller) {
+                        .observe_control(channel, controller, down);
+                    if !down && self.control_held(held, &live.to, channel, controller) {
                         continue;
                     }
                 }
@@ -339,19 +339,19 @@ impl Table {
         }
     }
 
-    fn pedal_held(
+    fn control_held(
         &self,
         held: &BTreeMap<Key, Held>,
         to: &End,
         channel: u8,
-        controller: u8,
+        controller: HeldControl,
     ) -> bool {
-        let channel = to.pedal_channel(channel);
+        let channel = to.control_channel(channel);
         self.live.iter().any(|(key, route)| {
             route.to == *to
                 && held
                     .get(key)
-                    .is_some_and(|h| h.holds_pedal(channel, controller))
+                    .is_some_and(|h| h.holds_control(channel, controller))
         })
     }
 
@@ -375,7 +375,7 @@ impl Table {
                 if live.rules != new.rules
                     && let Some(state) = held.get_mut(key)
                 {
-                    retired.push((live, state.retire_rule_pedals()));
+                    retired.push((live, state.retire_rule_controls()));
                 }
                 continue;
             }
@@ -384,7 +384,7 @@ impl Table {
             }
         }
         held.retain(|key, _| next.live.contains_key(key));
-        let mut released_pedals = BTreeSet::new();
+        let mut released_controls = BTreeSet::new();
         let surviving: BTreeSet<_> = held.keys().cloned().collect();
         for (old, mut notes) in retired {
             for (key, _) in next.live.iter().filter(|(_, l)| l.from == old.from) {
@@ -396,10 +396,10 @@ impl Table {
             let mut ends = Vec::new();
             notes.release_all(&mut ends);
             for msg in ends {
-                if let Some((channel, controller, _)) = msg.pedal() {
-                    let output_channel = old.to.pedal_channel(channel);
-                    if next.pedal_held(held, &old.to, channel, controller)
-                        || !released_pedals.insert((old.to.clone(), output_channel, controller))
+                if let Some((channel, controller, _)) = HeldControl::of(msg) {
+                    let output_channel = old.to.control_channel(channel);
+                    if next.control_held(held, &old.to, channel, controller)
+                        || !released_controls.insert((old.to.clone(), output_channel, controller))
                     {
                         continue;
                     }

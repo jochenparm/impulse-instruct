@@ -196,6 +196,96 @@ fn cc(channel: u8, controller: u8, value: u8) -> Msg {
 }
 
 #[test]
+fn disarm_and_rearm_centre_only_an_outstanding_bend() {
+    use crate::model::TrackId;
+
+    let tracks = [TrackId(3), TrackId(4)];
+    let ports = [keystation(24)];
+    let from = End::Port(ports[0].addr());
+    let old = Table::compile(&[], &[], &ports, &tracks, Some(tracks[0]));
+    let bend = |value| Msg::PitchBend { channel: 9, value };
+    for arm in [None, Some(tracks[1])] {
+        let next = Table::compile(&[], &[], &ports, &tracks, arm);
+        for value in [-8192, 8191] {
+            let mut held = BTreeMap::new();
+            let mut out = Vec::new();
+            old.deliver(&mut held, &from, bend(value), &mut out);
+            assert_eq!(out, [(End::Track(tracks[0]), bend(value))]);
+            out.clear();
+            old.retire(&next, false, &mut held, &mut out);
+            assert_eq!(out, [(End::Track(tracks[0]), bend(0))]);
+            out.clear();
+            next.deliver(&mut held, &from, bend(0), &mut out);
+            assert!(out.is_empty(), "old release reached the new track");
+            if let Some(track) = arm {
+                next.deliver(&mut held, &from, bend(value), &mut out);
+                next.deliver(&mut held, &from, bend(0), &mut out);
+                next.retire(&Table::default(), false, &mut held, &mut out);
+                assert_eq!(
+                    out,
+                    [
+                        (End::Track(track), bend(value)),
+                        (End::Track(track), bend(0))
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_retiring_keyboard_does_not_centre_a_shared_track_until_the_last_owner_leaves() {
+    use crate::model::TrackId;
+
+    let tracks = [TrackId(3)];
+    let ports = [keystation(24), keystation(25)];
+    let both = Table::compile(&[], &[], &ports, &tracks, Some(tracks[0]));
+    let one = Table::compile(&[], &[], &ports[1..], &tracks, Some(tracks[0]));
+    for reset in [false, true] {
+        let mut held = BTreeMap::new();
+        let mut out = Vec::new();
+        for (port, channel) in ports.iter().zip([2, 3]) {
+            both.deliver(
+                &mut held,
+                &End::Port(port.addr()),
+                Msg::PitchBend {
+                    channel,
+                    value: 500,
+                },
+                &mut out,
+            );
+        }
+        out.clear();
+        both.retire(&one, false, &mut held, &mut out);
+        assert!(out.is_empty());
+        if reset {
+            one.deliver(
+                &mut held,
+                &End::Port(ports[1].addr()),
+                cc(3, 121, 0),
+                &mut out,
+            );
+            out.clear();
+        }
+        one.retire(&Table::default(), false, &mut held, &mut out);
+        if reset {
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(
+                out,
+                [(
+                    End::Track(tracks[0]),
+                    Msg::PitchBend {
+                        channel: 3,
+                        value: 0
+                    }
+                )]
+            );
+        }
+    }
+}
+
+#[test]
 fn rearming_releases_held_pedals_after_key_up_and_spares_the_new_track() {
     use crate::model::TrackId;
 
