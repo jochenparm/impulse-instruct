@@ -42,12 +42,55 @@ fn fallback_range(points: &[AutoPoint], preview: &Preview<'_>) -> (f64, f64) {
 #[derive(Default)]
 pub(super) struct Automation {
     lane: Lane,
+    pub select_on_open: bool,
+    band: Option<crate::ui::next::selection::band::Band>,
 }
 impl Automation {
-    pub fn show(&mut self, ui: &mut Ui, ctx: &ClipView<'_>, view: &mut Viewport, zoom: &mut f32) {
-        let Some((points, info)) = self.lane.controls(ui, ctx.track, ctx.clip, ctx.handle) else {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &ClipView<'_>,
+        view: &mut Viewport,
+        zoom: &mut f32,
+        selection: &mut super::EditSelection,
+    ) {
+        let opened = std::mem::take(&mut self.select_on_open);
+        selection.retain_clip_items(ctx.clip);
+        let previous = self.lane.target();
+        let Some(controls) = self.lane.controls(ui, ctx.track, ctx.clip, ctx.handle) else {
             return;
         };
+        let points = controls.points;
+        let info = controls.info;
+        let target = self
+            .lane
+            .target()
+            .expect("controls return a lane with a target");
+        let tick = self.lane.selected_tick();
+        let pick = |s: &mut super::EditSelection| {
+            s.points(
+                ctx.track.id,
+                ctx.clip.id,
+                target,
+                self.lane.draft().tick,
+                tick.into_iter().collect(),
+            );
+        };
+        if opened || controls.picked {
+            pick(selection);
+        } else if previous != Some(target)
+            && matches!(&selection.items, crate::ui::next::selection::Items::Points { clip, target: lane, .. } if *clip == ctx.clip.id && Some(*lane) == previous)
+        {
+            selection.reconcile(pick);
+        }
+        let mut selected = selection.point_ticks(ctx.clip.id, target);
+        // Show the point loaded in the inspector until the user takes a canvas selection.
+        if !matches!(
+            selection.cursor,
+            Some(crate::ui::next::selection::Cursor::Lane(..))
+        ) {
+            selected.extend(tick);
+        }
         let info = info.as_ref();
         let preview = preview(ctx.upcoming, self.lane.target(), points);
         if matches!(preview, Preview::Removed) {
@@ -62,7 +105,7 @@ impl Automation {
             crate::ui::probe::identify(&removal, &ctx.id("automation.preview.remove"));
         }
         let size = ui.available_size();
-        let (outer, response) = ui.allocate_exact_size(size, Sense::click());
+        let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let area = outer.shrink(tokens::SPACE_XS);
         if !area.is_positive() {
             return;
@@ -108,7 +151,7 @@ impl Automation {
             if !area.contains(at) {
                 continue;
             }
-            let selected = self.lane.selected_tick() == Some(p.tick);
+            let selected = selected.contains(&p.tick);
             painter.circle_filled(at, tokens::SPACE_XS, ctx.color);
             if selected {
                 painter.circle_stroke(
@@ -135,8 +178,23 @@ impl Automation {
                 .filter(|(_, distance)| *distance <= tokens::SPACE_SM)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((p, _)) = near {
+                if ui.input(|i| i.modifiers.shift) {
+                    if !selected.remove(&p.tick) {
+                        selected.insert(p.tick);
+                    }
+                } else {
+                    selected = std::collections::BTreeSet::from([p.tick]);
+                }
+                selection.points(ctx.track.id, ctx.clip.id, target, p.tick, selected.clone());
                 self.lane.place(p, true);
             } else {
+                selection.points(
+                    ctx.track.id,
+                    ctx.clip.id,
+                    target,
+                    axis.tick(area, at.x, ctx.clip.len),
+                    Default::default(),
+                );
                 let fraction = ((area.bottom() - at.y) / area.height()).clamp(0.0, 1.0);
                 let value = info.map_or_else(
                     || min + f64::from(fraction) * (max - min),
@@ -150,6 +208,37 @@ impl Automation {
                     false,
                 );
             }
+        }
+        use crate::ui::next::selection::band::Band;
+        if let Some(band) = Band::start(&response, area.min) {
+            self.band = Some(band);
+        }
+        if let Some(band) = self.band
+            && let Some((bounds, released)) = band.bounds(ui, area.min, area)
+        {
+            Band::paint(ui, bounds);
+            if released {
+                if !band.extend {
+                    selected.clear();
+                }
+                selected.extend(
+                    points
+                        .iter()
+                        .filter(|p| bounds.contains(position(**p)))
+                        .map(|p| p.tick),
+                );
+                selection.points(
+                    ctx.track.id,
+                    ctx.clip.id,
+                    target,
+                    axis.tick(area, bounds.left(), ctx.clip.len),
+                    selected,
+                );
+                self.band = None;
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.band = None;
         }
         let draft = self.lane.draft();
         if self

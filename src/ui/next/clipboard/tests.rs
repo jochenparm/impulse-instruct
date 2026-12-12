@@ -1,0 +1,686 @@
+use super::*;
+use crate::{
+    command::{Session, apply_tx},
+    model::{InsertId, Placement, StripRef},
+};
+use std::collections::BTreeSet;
+
+const TRACK: TrackId = TrackId(0);
+const CLIP: ClipId = ClipId(1);
+
+fn apply(s: Session, cmds: Vec<Command>) -> Session {
+    apply_tx(
+        s,
+        &Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Edit".into(),
+            cmds,
+        },
+        0,
+    )
+    .unwrap()
+    .session
+}
+fn source() -> Session {
+    apply(
+        Session::default(),
+        vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            Command::AddClip {
+                track: TRACK,
+                name: Some("Phrase".into()),
+                bars: Some(1),
+                launch: None,
+                notes: Some(vec![
+                    NoteSpec {
+                        start: 240,
+                        len: 200,
+                        pitch: 52,
+                        vel: Some(72),
+                        prob: Some(0.5),
+                        ratchet: Some(2),
+                        cond: None,
+                    },
+                    NoteSpec {
+                        start: 720,
+                        len: 300,
+                        pitch: 57,
+                        vel: None,
+                        prob: None,
+                        ratchet: None,
+                        cond: None,
+                    },
+                ]),
+            },
+            Command::AddInsert {
+                strip: StripRef::Track { track: TRACK },
+                plugin: "clap:delay".into(),
+                at: None,
+            },
+            Command::SetAutomation {
+                clip: CLIP,
+                target: ParamTarget {
+                    insert: Some(InsertId(2)),
+                    id: 7,
+                },
+                points: vec![
+                    AutoPoint {
+                        tick: 120,
+                        value: 0.25,
+                    },
+                    AutoPoint {
+                        tick: 480,
+                        value: 0.75,
+                    },
+                ],
+            },
+            Command::PlaceClip {
+                clip: CLIP,
+                start: 480,
+                len: 960,
+                offset: Some(120),
+            },
+            Command::PlaceClip {
+                clip: CLIP,
+                start: 1920,
+                len: 480,
+                offset: None,
+            },
+        ],
+    )
+}
+
+#[test]
+fn pasting_an_intersection_keeps_relative_silence_offsets_and_shared_material() {
+    let source = source();
+    let mut selected = EditSelection::default();
+    selected.time(vec![TRACK], 720, 2160);
+    let copied = Payload::copy(&source.project, &selected.items).unwrap();
+    selected.timeline_cursor(TRACK, 3840);
+    let cmds = copied.plan(&source.project, &selected).unwrap();
+    let p = apply(source.clone(), cmds).project;
+    let track = p.track(TRACK).unwrap();
+    let pasted = &track.timeline[2..];
+    let id = track.clips.last().unwrap().id;
+    assert_ne!(id, CLIP);
+    assert_eq!(
+        pasted,
+        [
+            Placement {
+                clip: id,
+                start: 3840,
+                len: 720,
+                offset: 360
+            },
+            Placement {
+                clip: id,
+                start: 5040,
+                len: 240,
+                offset: 0
+            }
+        ]
+    );
+    assert_eq!(
+        track.clips.last().unwrap().automation,
+        source.project.clip(CLIP).unwrap().1.automation
+    );
+
+    // In a fresh track the insert is re-created and the lane follows its new numeric ID.
+    selected.clear();
+    let dest = apply(
+        Session::default(),
+        vec![
+            Command::AddScene { name: "One".into() },
+            Command::AddScene { name: "Two".into() },
+        ],
+    );
+    let cmds = copied.plan(&dest.project, &selected).unwrap();
+    let fresh = apply(dest, cmds).project;
+    let added = &fresh.tracks[0];
+    assert_ne!(added.inserts[0].id, InsertId(2));
+    assert_eq!(
+        added.clips[0].automation[0].target.insert,
+        Some(added.inserts[0].id)
+    );
+}
+
+#[test]
+fn note_and_point_pastes_shift_material_preserve_neighbours_and_respect_locks() {
+    let s = source();
+    let mut selected = EditSelection::default();
+    selected.notes(TRACK, CLIP, 1200, BTreeSet::from([1, 2]));
+    let notes = Payload::copy(&s.project, &selected.items).unwrap();
+    let copied = apply(s.clone(), notes.plan(&s.project, &selected).unwrap());
+    let ns = &copied.project.clip(CLIP).unwrap().1.notes;
+    assert_eq!(
+        (
+            ns[2].start,
+            ns[2].pitch,
+            ns[2].vel,
+            ns[2].prob,
+            ns[2].ratchet
+        ),
+        (1200, 52, 72, 0.5, 2)
+    );
+    assert_eq!(ns[3].start, 1680);
+    let target = ParamTarget {
+        insert: Some(InsertId(2)),
+        id: 7,
+    };
+    selected.points(TRACK, CLIP, target, 960, BTreeSet::from([120, 480]));
+    let points = Payload::copy(&s.project, &selected.items).unwrap();
+    let p = apply(s.clone(), points.plan(&s.project, &selected).unwrap()).project;
+    assert_eq!(
+        p.clip(CLIP).unwrap().1.automation[0]
+            .points
+            .iter()
+            .map(|p| (p.tick, p.value))
+            .collect::<Vec<_>>(),
+        [(120, 0.25), (480, 0.75), (960, 0.25), (1320, 0.75)]
+    );
+    for target in [LockTarget::Clip(CLIP), LockTarget::Track(TRACK)] {
+        let locked = apply(s.clone(), vec![Command::Lock { target }]);
+        assert!(points.plan(&locked.project, &selected).is_none());
+        assert!(notes.plan(&locked.project, &selected).is_none());
+    }
+}
+
+#[test]
+fn paste_refuses_a_later_lock_and_another_project_even_with_reused_ids() {
+    let source = source();
+    let (handle, _ports, _worker) = crate::conductor::spawn(source.clone(), Box::new(|_| true));
+    let before = handle.view();
+    let mut selection = EditSelection::default();
+    selection.notes(TRACK, CLIP, 1600, BTreeSet::from([1]));
+    let p = &before.session.project;
+    let cmds = Payload::copy(p, &selection.items)
+        .unwrap()
+        .plan(p, &selection)
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(2);
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Lock".into(),
+            cmds: vec![Command::Lock {
+                target: LockTarget::Clip(CLIP),
+            }],
+        })
+        .recv_timeout(timeout)
+        .unwrap()
+        .unwrap();
+    let result = submit_paste(&handle, before.epoch(), p, cmds.clone())
+        .recv_timeout(timeout)
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(handle.view().undo.as_deref(), Some("Lock"));
+    handle
+        .open(source, vec![], Author::User, "Replace")
+        .recv_timeout(timeout)
+        .unwrap();
+    let result = submit_paste(&handle, before.epoch(), p, cmds)
+        .recv_timeout(timeout)
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        handle
+            .view()
+            .session
+            .project
+            .clip(CLIP)
+            .unwrap()
+            .1
+            .notes
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn copying_a_time_range_keeps_the_pass_of_a_conditional_note() {
+    let source = apply(Session::default(), serde_json::from_value(serde_json::json!([
+        {"cmd":"add_track","name":"Bass"},
+        {"cmd":"add_clip","track":0,"notes":[{"start":0,"len":60,"pitch":42,"cond":{"a":2,"b":2}}]},
+        {"cmd":"place_clip","clip":1,"start":0,"len":7680}
+    ])).unwrap());
+    let mut selection = EditSelection::default();
+    selection.time(vec![TRACK], 3840, 7680);
+    let copied = Payload::copy(&source.project, &selection.items).unwrap();
+    selection.timeline_cursor(TRACK, 7680);
+    let pasted = apply(
+        source.clone(),
+        copied.plan(&source.project, &selection).unwrap(),
+    );
+    let placement = pasted.project.tracks[0].timeline.last().unwrap();
+    let clip = pasted.project.clip(placement.clip).unwrap().1;
+    assert_eq!(placement.offset, clip.len);
+    assert!(!clip.notes[0].cond.plays(0));
+    assert!(
+        clip.notes[0]
+            .cond
+            .plays(u64::from(placement.offset / clip.len))
+    );
+}
+
+#[test]
+fn copying_a_time_range_refuses_an_unrepresentable_trimmed_offset() {
+    let source = apply(
+        source(),
+        vec![Command::PlaceClip {
+            clip: CLIP,
+            start: 3840,
+            len: 1920,
+            offset: Some(u32::MAX - 480),
+        }],
+    );
+    let mut selection = EditSelection::default();
+    selection.time(vec![TRACK], 4320, 5760);
+    let exact = Payload::copy(&source.project, &selection.items).unwrap();
+    selection.timeline_cursor(TRACK, 7680);
+    let pasted = apply(
+        source.clone(),
+        exact.plan(&source.project, &selection).unwrap(),
+    );
+    assert_eq!(
+        pasted.project.tracks[0].timeline.last().unwrap().offset,
+        u32::MAX
+    );
+    selection.time(vec![TRACK], 4321, 5760);
+    assert!(Payload::copy(&source.project, &selection.items).is_none());
+}
+
+fn clipboard_window(source: Session, ctx: egui::Context, name: &str) -> crate::ui::next::Shell {
+    use crate::{agent, api::EngineApi, conductor, ui::next::Shell};
+
+    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
+    let engine = EngineApi {
+        data_dir: std::env::temp_dir().join(format!("km-clipboard-{name}-{}", std::process::id())),
+        ..Default::default()
+    };
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
+    );
+    Shell::new(ctx, None, handle, engine, agent)
+}
+
+#[test]
+fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(
+        Session::default(),
+        serde_json::from_value(json!([
+            {"cmd": "add_track","name":"Bass"},
+            {"cmd": "add_clip","track":0,"name":"Old"},
+            {"cmd": "add_clip","track":0,"name":"Survivor"},
+            {"cmd": "add_scene","name":"Intro"},
+            {"cmd": "add_scene","name":"Verse"},
+            {"cmd": "set_scene_clip","track":0,"scene":3,"clip":1},
+            {"cmd": "set_scene_clip","track":0,"scene":4,"clip":2}
+        ]))
+        .unwrap(),
+    );
+    let cell = |scene, clip| Cell {
+        track: TRACK,
+        scene: Some(SceneId(scene)),
+        clip: ClipId(clip),
+    };
+    let (old, survivor) = (cell(3, 1), cell(4, 2));
+    let mut shell = clipboard_window(source, egui::Context::default(), "scenes");
+    let handle = shell.workspace.handle.clone();
+    let work = &mut shell.workspace;
+    work.selection.cell(old, false);
+    assert!(work.copy_selection(&handle.view()));
+    work.selection.cells(vec![old, survivor], false);
+
+    let unassign = |scene| {
+        handle
+            .submit(Transaction {
+                cmds: vec![Command::SetSceneClip {
+                    scene: SceneId(scene),
+                    track: TRACK,
+                    clip: None,
+                }],
+                label: "Unassign".into(),
+                author: Author::Api,
+                at: At::Now,
+            })
+            .recv()
+            .unwrap()
+            .unwrap();
+        handle.view()
+    };
+    let view = unassign(3);
+    assert!(view.session.project.clip(old.clip).is_some());
+    assert!(!work.can_copy_selection(&view));
+    work.selection.retain_live_cells(&view.session.project);
+    assert_eq!(work.selection.focus, Selection::Clip(TRACK, survivor.clip));
+    assert_eq!(
+        work.selection.cursor,
+        Some(Cursor::Scene(TRACK, SceneId(4)))
+    );
+    assert!(work.can_copy_selection(&view));
+    assert!(work.copy_selection(&view));
+
+    let dest = Session::default();
+    let cmds = work
+        .clipboard
+        .payload
+        .as_ref()
+        .unwrap()
+        .plan(&dest.project, &EditSelection::default())
+        .unwrap();
+    let pasted = apply(dest, cmds).project;
+    assert_eq!(pasted.tracks[0].clips.len(), 1);
+    assert_eq!(pasted.tracks[0].clips[0].name, "Survivor");
+    let view = unassign(4);
+    work.selection.retain_live_cells(&view.session.project);
+    assert_eq!(work.selection, EditSelection::default());
+    assert!(!work.can_copy_selection(&view));
+}
+
+#[test]
+fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(Session::default(), serde_json::from_value(json!([
+        {"cmd":"add_track","name":"Bass"},{"cmd":"add_track","name":"Keys"},
+        {"cmd":"add_clip","track":0,"name":"Pulse"},{"cmd":"add_clip","track":1,"name":"Arp"},
+        {"cmd":"add_scene","name":"First"},{"cmd":"set_scene_clip","track":0,"scene":4,"clip":2},
+        {"cmd":"set_scene_clip","track":1,"scene":4,"clip":3}
+    ])).unwrap());
+    let scene = SceneId(4);
+    let cell = |track, clip| Cell {
+        track: TrackId(track),
+        clip: ClipId(clip),
+        scene: Some(scene),
+    };
+    let bass = cell(0, 2);
+    let keys = cell(1, 3);
+    let mut selected = EditSelection::default();
+    selected.cells(vec![bass, keys], false);
+    let copied = Payload::copy(&source.project, &Items::Clips(vec![bass])).unwrap();
+    let tick = 23_040;
+    selected.choose_insertion(&source.project, tick);
+
+    let unassign = |cell: Cell| Command::SetSceneClip {
+        scene,
+        track: cell.track,
+        clip: None,
+    };
+    for (removed, remaining) in [(keys, bass), (bass, keys)] {
+        let changed = apply(source.clone(), vec![unassign(removed)]);
+        let mut current = selected.clone();
+        current.retain_live_cells(&changed.project);
+        assert_eq!(current.items, Items::Clips(vec![remaining]));
+        assert_eq!(
+            current.focus,
+            Selection::Clip(remaining.track, remaining.clip)
+        );
+        let check = |s: &Session, selection: &EditSelection| {
+            let pasted = apply(s.clone(), copied.plan(&s.project, selection).unwrap());
+            assert_eq!(pasted.project.scenes, s.project.scenes);
+            let placements = &pasted.project.track(bass.track).unwrap().timeline;
+            assert_eq!(placements.len(), 1);
+            assert_eq!(placements[0].start, tick);
+            assert!(
+                pasted
+                    .project
+                    .track(keys.track)
+                    .unwrap()
+                    .timeline
+                    .is_empty()
+            );
+        };
+        check(&changed, &current);
+
+        let empty = apply(changed, vec![unassign(remaining)]);
+        current.retain_live_cells(&empty.project);
+        assert_eq!(current.items, Items::None);
+        assert_eq!(current.focus, Selection::None);
+        check(&empty, &current);
+
+        let missing = apply(empty, vec![Command::RemoveTrack { track: bass.track }]);
+        assert!(copied.plan(&missing.project, &current).is_none());
+    }
+}
+
+fn draw_frame(ctx: &egui::Context, shell: &mut crate::ui::next::Shell, events: Vec<egui::Event>) {
+    let mut frame = eframe::Frame::_new_kittest();
+    let input = egui::RawInput {
+        events,
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 960.0),
+        )),
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame))
+        .textures_delta
+        .clear();
+}
+
+#[test]
+fn studio_copy_reconciles_placements_against_the_displayed_project() {
+    use crate::ui::next::state::View as Tab;
+
+    let session = source();
+    let placements = session.project.tracks[0].timeline.to_vec();
+    let ctx = egui::Context::default();
+    let mut shell = clipboard_window(session, ctx.clone(), "placements");
+    let handle = shell.workspace.handle.clone();
+    let remove = |p: Placement| {
+        handle
+            .submit(Transaction {
+                cmds: vec![Command::RemovePlacement {
+                    track: TRACK,
+                    start: p.start,
+                    expected: Some(p),
+                }],
+                author: Author::Api,
+                at: At::Now,
+                label: "Remove placement".into(),
+            })
+            .recv()
+            .unwrap()
+            .unwrap();
+    };
+
+    shell.window.view = Tab::Studio;
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, BTreeSet::from([1]));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    shell
+        .workspace
+        .selection
+        .placements(placements.iter().map(|&p| (TRACK, p)).collect(), false);
+    remove(placements[1]);
+    // A pending Timeline edit can keep the gesture selection until its receipt.
+    let pending = shell.workspace.selection.clone();
+    assert!(shell.workspace.can_copy_selection(&handle.view()));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    assert_eq!(shell.workspace.selection, pending);
+
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, BTreeSet::from([1]));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    shell.workspace.selection = pending;
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
+        panic!("Copy left the previous notes on the clipboard");
+    };
+    let [entry] = entries.as_slice() else {
+        panic!("Copy must keep one placement");
+    };
+    let Location::Timeline { start, len, offset } = entry.location else {
+        panic!("expected Timeline placement");
+    };
+    assert_eq!(
+        (start, len, offset),
+        (0, placements[0].len, placements[0].offset)
+    );
+    assert_eq!(
+        shell.workspace.selection.items,
+        Items::Placements(vec![(TRACK, placements[0])])
+    );
+
+    remove(placements[0]);
+    draw_frame(&ctx, &mut shell, vec![]);
+    assert_eq!(shell.workspace.selection.items, Items::None);
+    assert!(!shell.workspace.can_copy_selection(&handle.view()));
+}
+
+#[test]
+fn paste_availability_checks_every_occupied_destination_scene_slot() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(
+        Session::default(),
+        serde_json::from_value(json!([
+            {"cmd":"add_track","name":"Bass"}, {"cmd":"add_clip","track":0,"name":"First"},
+            {"cmd":"add_clip","track":0,"name":"Second"},
+            {"cmd":"add_scene","name":"Intro"}, {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","track":0,"scene":3,"clip":1},
+            {"cmd":"set_scene_clip","track":0,"scene":4,"clip":2}
+        ]))
+        .unwrap(),
+    );
+    let mut shell = clipboard_window(source, egui::Context::default(), "scene-paste");
+    let work = &mut shell.workspace;
+    let handle = work.handle.clone();
+    work.selection.cells(
+        vec![
+            Cell {
+                track: TRACK,
+                scene: Some(SceneId(3)),
+                clip: CLIP,
+            },
+            Cell {
+                track: TRACK,
+                scene: Some(SceneId(4)),
+                clip: ClipId(2),
+            },
+        ],
+        false,
+    );
+    assert!(work.copy_selection(&handle.view()));
+    work.selection.scene_cursor(TRACK, SceneId(3));
+    let shown = handle.view();
+    assert!(work.can_paste_selection(&shown));
+    let before_lock = work
+        .clipboard
+        .payload
+        .as_ref()
+        .unwrap()
+        .plan(&shown.session.project, &work.selection)
+        .unwrap();
+    handle
+        .submit(Transaction {
+            cmds: vec![Command::Lock {
+                target: LockTarget::Clip(ClipId(2)),
+            }],
+            author: Author::User,
+            at: At::Now,
+            label: "Lock second slot".into(),
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert!(!work.can_paste_selection(&handle.view()));
+    assert!(!work.paste_selection(&handle.view()));
+    assert!(
+        submit_paste(&handle, shown.epoch(), &shown.session.project, before_lock)
+            .recv()
+            .unwrap()
+            .is_err()
+    );
+    work.selection.scene_cursor(TRACK, SceneId(4));
+    assert!(!work.can_paste_selection(&handle.view()));
+    work.selection.timeline_cursor(TRACK, 0);
+    assert!(work.can_paste_selection(&handle.view()));
+}
+
+#[test]
+fn studio_copy_keeps_surviving_notes_and_automation_points() {
+    let session = source();
+    let lane = &session.project.tracks[0].clips[0].automation[0];
+    let (target, keep) = (lane.target, lane.points[1]);
+    let ctx = egui::Context::default();
+    let mut shell = clipboard_window(session, ctx.clone(), "editor-items");
+    shell.window.view = crate::ui::next::state::View::Studio;
+    let handle = shell.workspace.handle.clone();
+    handle
+        .submit(Transaction {
+            cmds: vec![
+                Command::RemoveNotes {
+                    clip: CLIP,
+                    ids: vec![1],
+                },
+                Command::SetAutomation {
+                    clip: CLIP,
+                    target,
+                    points: vec![keep],
+                },
+            ],
+            author: Author::Api,
+            at: At::Now,
+            label: "Remove a note and point".into(),
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, [1, 2].into());
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    let Some(Payload::Notes(notes)) = &shell.workspace.clipboard.payload else {
+        panic!("expected surviving note");
+    };
+    assert_eq!(notes.len(), 1);
+    assert_eq!((notes[0].start, notes[0].pitch), (0, 57));
+    assert_eq!(shell.workspace.selection.note_ids(CLIP), [2].into());
+
+    shell
+        .workspace
+        .selection
+        .points(TRACK, CLIP, target, 0, [120, keep.tick].into());
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    let Some(Payload::Points { points, .. }) = &shell.workspace.clipboard.payload else {
+        panic!("expected surviving point");
+    };
+    assert_eq!(points.as_slice(), [AutoPoint { tick: 0, ..keep }]);
+    assert_eq!(
+        shell.workspace.selection.point_ticks(CLIP, target),
+        [keep.tick].into()
+    );
+
+    shell
+        .workspace
+        .selection
+        .time(vec![TrackId(99), TRACK], 480, 1440);
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    assert!(
+        matches!(&shell.workspace.selection.items, Items::Time {tracks, start:480, end:1440} if tracks==&[TRACK])
+    );
+    assert!(
+        matches!(&shell.workspace.clipboard.payload, Some(Payload::Clips { entries, .. })
+        if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
+    );
+}

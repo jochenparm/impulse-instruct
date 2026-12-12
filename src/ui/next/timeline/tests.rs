@@ -235,6 +235,7 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
     let bar = project.tempo.bar_ticks();
     let axis = Axis::new(0.0, 1.0, bar, r);
     let at = pos2(axis.x(0.75 * f64::from(bar)), r.center().y);
+    let mut selection = EditSelection::default();
     let mut timeline = Timeline {
         cursor: bar * 2,
         ..Timeline::default()
@@ -256,12 +257,13 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
                 events,
                 ..Default::default()
             },
-            |ui| timeline.ruler(ui, axis, r, &project, &handle),
+            |ui| timeline.ruler(ui, axis, r, &project, &handle, &mut selection),
         )
         .textures_delta
         .clear();
     }
     assert_eq!(timeline.cursor, 0);
+    assert_eq!(selection.cursor, Some(Cursor::TimelineInsert(None, 0)));
 }
 
 #[test]
@@ -294,11 +296,11 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     let initial = handle.view();
     let bass = TrackId(0);
     let placed = initial.session.project.tracks[0].timeline[0];
-    let selection = Selection::Clip(bass, placed.clip);
-    let mut timeline = Timeline {
-        selected: Some((bass, placed)),
-        ..Timeline::default()
-    };
+    let mut selection = EditSelection::default();
+    selection.placement(bass, placed, false);
+    selection.choose_insertion(&initial.session.project, 23_040);
+    let insertion = selection.cursor;
+    let mut timeline = Timeline::default();
 
     // The conductor prepares the next bar before the playhead actually crosses it.
     handle.shared().clock.set(true, 3648.0);
@@ -319,12 +321,14 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     assert_eq!(landing, 3840);
     assert_eq!(view.session.project.tracks.len(), 2);
 
+    let mut detail = false;
     for (tick, landed) in [(3839.9, false), (3840.0, true)] {
-        let project = timeline.displayed_project(&view, tick, selection);
+        timeline.refresh_selection(&view, tick, &mut selection, &mut detail);
+        let project = view.project_at(tick);
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            timeline.placements(ui, &handle, view.epoch(), project, selection)
+            timeline.placements(ui, &handle, view.epoch(), project, &mut selection)
         });
         out.textures_delta.clear();
         let tree = out.platform_output.accesskit_update.unwrap();
@@ -333,7 +337,8 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
         assert_eq!(visible("timeline.placement.place"), !landed);
         assert_eq!(visible("timeline.placement.edit"), !landed);
         assert_eq!(visible("timeline.placement.remove"), !landed);
-        assert_eq!(timeline.selected.is_some(), !landed);
+        assert_eq!(selection.has_placement(bass, placed), !landed);
+        assert_eq!(selection.cursor, insertion);
     }
 }
 
@@ -389,4 +394,49 @@ fn an_edit_keeps_the_material_where_it_sounds() {
     assert_eq!(edit(&left(-960)), (2400, 4320, 1440));
     // Never before the clip's own start.
     assert_eq!(edit(&left(-2000)), (400, 6320, 0));
+}
+
+#[test]
+fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_it() {
+    use serde_json::json;
+
+    let (handle, _clock, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960}
+        ]),
+    );
+    let before = handle.view();
+    let track = &before.session.project.tracks[0];
+    let old = track.timeline[0];
+    let (_, clip) = before.session.project.clip(old.clip).unwrap();
+    let mut timeline = Timeline::default();
+    let mut selection = EditSelection::default();
+    let mut detail = true;
+    let moved = timeline.edit(
+        &handle,
+        before.epoch(),
+        track.id,
+        clip,
+        old,
+        Placement { start: 2880, ..old },
+    );
+    selection.placement(track.id, moved, false);
+    // A newer displayed frame can also include another writer's subsequent edit.
+    external_edit(&handle, json!([{"cmd":"set_tempo","bpm":97.0}]));
+    let after = handle.view();
+    assert!(after.session.project.tracks[0].timeline.contains(&moved));
+    for frame in [&before, &after] {
+        timeline.refresh_selection(frame, 0.0, &mut selection, &mut detail);
+        assert!(selection.has_placement(track.id, moved));
+    }
+    external_edit(
+        &handle,
+        json!([{"cmd":"remove_placement","track":0,"start":2880}]),
+    );
+    timeline.refresh_selection(&handle.view(), 0.0, &mut selection, &mut detail);
+    assert!(!selection.has_placement(track.id, moved));
 }

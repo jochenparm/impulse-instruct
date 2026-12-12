@@ -9,6 +9,7 @@ impl Timeline {
         project: &Project,
         handle: &Handle,
         playhead: Option<u64>,
+        selection: &mut EditSelection,
     ) {
         let height = SPACE_XS * 2.0 + SPACE_XL + ROW_HEIGHT * 3.0;
         let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -70,7 +71,7 @@ impl Timeline {
             start = end;
         }
         let ruler = row("Bars", ROW_HEIGHT);
-        self.ruler(ui, axis, ruler, project, handle);
+        self.ruler(ui, axis, ruler, project, handle, selection);
         paint.hline(ruler.x_range(), ruler.bottom(), Stroke::new(HAIRLINE, LINE));
         let tempo = row("Tempo", ROW_HEIGHT);
         tempo_changes(ui, axis, tempo, project);

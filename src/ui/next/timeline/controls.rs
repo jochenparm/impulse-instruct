@@ -9,7 +9,7 @@ impl Timeline {
         handle: &Handle,
         project: &Project,
         view: &View,
-        selection: Selection,
+        selection: &mut EditSelection,
     ) {
         let playing_timeline = view.session.perf.playing
             && view.session.perf.song.as_ref().is_some_and(|s| s.timeline);
@@ -214,21 +214,25 @@ impl Timeline {
         handle: &Handle,
         epoch: u64,
         project: &Project,
-        selection: Selection,
+        selection: &mut EditSelection,
     ) {
-        field(
+        if field(
             ui,
             "timeline.placement.start",
             "Start tick",
             DragValue::new(&mut self.cursor),
-        );
+        )
+        .changed()
+        {
+            selection.choose_insertion(project, self.cursor);
+        }
         field(
             ui,
             "timeline.placement.length",
             "Length",
             DragValue::new(&mut self.len).range(1..=u32::MAX),
         );
-        if let Selection::Clip(track, clip) = selection
+        if let Selection::Clip(track, clip) = selection.focus
             && project
                 .clip(clip)
                 .is_some_and(|(owner, _)| owner.id == track)
@@ -268,11 +272,13 @@ impl Timeline {
             });
             probe::identify(&menu.response, &format!("timeline.clips.{}", track.id.0));
         }
-        if let Some((track, p)) = self.selected
+        if let Items::Placements(placements) = &selection.items
+            && let [(track, p)] = placements.as_slice()
             && let Some((_, clip)) = project.clip(p.clip)
         {
+            let (track, p) = (*track, *p);
             if kit::button(ui, "timeline.placement.edit", "Move / resize").clicked() {
-                self.edit(
+                let edited = self.edit(
                     handle,
                     epoch,
                     track,
@@ -284,6 +290,7 @@ impl Timeline {
                         ..p
                     },
                 );
+                selection.placement(track, edited, false);
                 ui.close();
             }
             if kit::button(ui, "timeline.placement.remove", "Remove").clicked() {

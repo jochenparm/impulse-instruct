@@ -8,6 +8,7 @@ mod tests;
 
 use super::{
     Selection, Workspace, kit,
+    selection::{Cursor, EditSelection, Items, band::Band},
     state::{DragPayload, WindowState, ZOOM},
     tokens::*,
 };
@@ -30,7 +31,7 @@ pub(super) struct Timeline {
     grid: Grid,
     cursor: u32,
     len: u32,
-    selected: Option<(TrackId, Placement)>,
+    band: Option<Band>,
     drag: Option<Drag>,
     loop_anchor: Option<u32>,
     loop_region: LoopRegion,
@@ -39,6 +40,7 @@ pub(super) struct Timeline {
     bpm: f64,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
+    committed: Vec<Done>,
 }
 
 impl Default for Timeline {
@@ -48,7 +50,7 @@ impl Default for Timeline {
             grid: Grid::Bar,
             cursor: 0,
             len: crate::model::PPQ * 4,
-            selected: None,
+            band: None,
             drag: None,
             loop_anchor: None,
             loop_region: LoopRegion {
@@ -60,6 +62,7 @@ impl Default for Timeline {
             bpm: 120.0,
             message: String::new(),
             changes: Vec::new(),
+            committed: Vec::new(),
         }
     }
 }
@@ -116,28 +119,13 @@ pub(super) fn show(
     } = workspace;
     let tick = handle.clock().1.max(0.0);
     let playhead = view.timeline_position(tick as u64);
-    timeline.changes.retain(|reply| match reply.try_recv() {
-        Ok(Ok(done)) => {
-            if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                *selection = Selection::Track(*track);
-                state.detail = true;
-            }
-            false
-        }
-        Ok(Err(err)) => {
-            timeline.message = err.to_string();
-            false
-        }
-        Err(crossbeam_channel::TryRecvError::Empty) => true,
-        _ => false,
-    });
-    let project = timeline.displayed_project(view, tick, *selection);
+    let project = view.project_at(tick);
     timeline.retain_drag(project, ui.ctx());
 
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, project, view, *selection);
+            timeline.toolbar(ui, state, handle, project, view, selection);
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -167,7 +155,7 @@ pub(super) fn show(
                 axis = Axis::new(timeline.first, state.timeline_zoom, bar, lanes);
             }
             timeline.first = axis.first;
-            timeline.header(ui, axis, project, handle, playhead);
+            timeline.header(ui, axis, project, handle, playhead, selection);
             let upcoming = view
                 .upcoming
                 .as_ref()
@@ -201,9 +189,12 @@ pub(super) fn show(
                 bar,
                 grid: timeline.grid.ticks(bar, project.tempo.num),
                 agent_preview,
+                origin: ui.max_rect().min,
             };
+            let mut rows = Vec::new();
             for track in &project.tracks {
                 let (head, lane) = row(ui, labels, "", CLIP_HEIGHT);
+                rows.push((track.as_ref(), lane));
                 let name = ui.interact(
                     head,
                     ui.scope_id().with(("timeline.track", track.id)),
@@ -213,10 +204,9 @@ pub(super) fn show(
                 super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {
                     state.detail = true;
-                    *selection = Selection::Track(track.id);
-                    timeline.selected = None;
+                    selection.track(track.id);
                 }
-                let selected = matches!(*selection, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
+                let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
                 lanes::track_header(ui, head, track, selected, &name);
                 state.detail |=
                     timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
@@ -252,6 +242,7 @@ pub(super) fn show(
                     );
                 }
             }
+            timeline.finish_band(ui, axis, &rows, &frame, selection);
             if let Some(upcoming) = upcoming {
                 for track in upcoming
                     .project
@@ -389,7 +380,15 @@ impl Timeline {
         }
     }
 
-    fn ruler(&mut self, ui: &mut Ui, axis: Axis, r: Rect, project: &Project, handle: &Handle) {
+    fn ruler(
+        &mut self,
+        ui: &mut Ui,
+        axis: Axis,
+        r: Rect,
+        project: &Project,
+        handle: &Handle,
+        selection: &mut EditSelection,
+    ) {
         let response = ui.interact(
             r,
             ui.scope_id().with("timeline.ruler"),
@@ -462,28 +461,51 @@ impl Timeline {
             && let Some(x) = pointer
         {
             self.cursor = axis.containing_bar(x, bar);
+            selection.choose_insertion(project, self.cursor);
         }
     }
 
     // A prepared edit can already be in the conductor's session while the window
     // still shows the preceding bar. Keep its menu and selection on the same frame.
-    fn displayed_project<'v>(
+    pub(super) fn refresh_selection(
         &mut self,
-        view: &'v View,
+        view: &View,
         tick: f64,
-        selection: Selection,
-    ) -> &'v Project {
-        let project = view.project_at(tick);
-        if self.selected.is_some_and(|(t, p)| {
-            selection != Selection::Clip(t, p.clip)
-                || (self.changes.is_empty()
-                    && project
-                        .track(t)
-                        .is_none_or(|track| !track.timeline.contains(&p)))
-        }) {
-            self.selected = None;
+        selection: &mut EditSelection,
+        detail: &mut bool,
+    ) {
+        self.changes.retain(|reply| match reply.try_recv() {
+            Ok(Ok(done)) => {
+                self.committed.push(done);
+                false
+            }
+            Ok(Err(err)) => {
+                self.message = err.to_string();
+                false
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => true,
+            _ => false,
+        });
+        // A reply may arrive after the shell captured this frame. Keep the edit
+        // pending for selection purposes until a frame includes its revision.
+        self.committed.retain(|done| {
+            if view.session.project.rev < done.rev {
+                return true;
+            }
+            if let Some(crate::command::Created::Track(track)) = done.created.first() {
+                selection.reconcile(|s| s.track(*track));
+                *detail = true;
+            }
+            false
+        });
+        let old_cursor = selection.cursor;
+        selection.retain_live_items(
+            view.project_at(tick),
+            self.changes.is_empty() && self.committed.is_empty(),
+        );
+        if old_cursor != selection.cursor {
+            self.follow_placement(selection);
         }
-        project
     }
 
     /// Only the original gesture may move this placement. Its release frame still
@@ -505,11 +527,21 @@ impl Timeline {
         }
     }
 
-    fn select(&mut self, track: TrackId, p: Placement, selection: &mut Selection) {
-        *selection = Selection::Clip(track, p.clip);
-        self.selected = Some((track, p));
-        self.cursor = p.start;
-        self.len = p.len;
+    #[cfg(test)]
+    pub(super) fn placement_fields(&self) -> (u32, u32) {
+        (self.cursor, self.len)
+    }
+
+    fn follow_placement(&mut self, selection: &EditSelection) {
+        if let Some(Cursor::Timeline(track, tick)) = selection.cursor
+            && let Items::Placements(placements) = &selection.items
+            && let Some((_, p)) = placements
+                .iter()
+                .find(|(t, p)| *t == track && u64::from(p.start) == tick)
+        {
+            self.cursor = p.start;
+            self.len = p.len;
+        }
     }
 
     fn command(&mut self, handle: &Handle, label: &str, cmds: Vec<Command>) {
@@ -530,7 +562,7 @@ impl Timeline {
         clip: &Arc<Clip>,
         old: Placement,
         new: Placement,
-    ) {
+    ) -> Placement {
         // A move or the right edge keeps the offset; the left edge moves it
         // with the start, so the notes stay where they sound.
         let offset = if new.end() == old.end() && new.start != old.start {
@@ -566,8 +598,8 @@ impl Timeline {
                     .is_some_and(|(owner, live)| owner.id == track && Arc::ptr_eq(live, &observed))
             },
         ));
-        self.selected = Some((track, new));
         self.cursor = new.start;
         self.len = new.len;
+        new
     }
 }

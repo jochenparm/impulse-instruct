@@ -1,12 +1,15 @@
 //! Clip launcher. The grid scrolls in two dimensions. Its row labels, track
 //! headers and channel strips follow just the axis they share with the cells.
 mod cells;
+#[cfg(test)]
+mod selection_tests;
 mod song;
 mod strips;
 mod track_menu;
 
 use super::{
     Selection, Workspace, kit,
+    selection::{Cell, EditSelection, band::Band},
     state::{DragPayload, WindowState},
     tokens as t,
 };
@@ -33,6 +36,7 @@ struct State {
     rename: Option<(SceneId, String)>,
     cache: cells::Cache,
     edits: strips::Edits,
+    band: Option<Band>,
 }
 
 struct Frame<'a> {
@@ -191,7 +195,18 @@ pub(super) fn show(
                     && let Some(Created::Clip(id)) = done.created.first()
                     && let Some((track, _)) = current.session.project.clip(*id)
                 {
-                    workspace.selection = Selection::Clip(track.id, *id);
+                    let scene = current
+                        .session
+                        .project
+                        .scenes
+                        .iter()
+                        .find(|s| s.clips.get(&track.id) == Some(id));
+                    let cell = Cell {
+                        track: track.id,
+                        clip: *id,
+                        scene: scene.map(|s| s.id),
+                    };
+                    workspace.selection.reconcile(|s| s.cell(cell, false));
                     window.detail = true;
                 }
             }
@@ -328,6 +343,17 @@ pub(super) fn show(
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
             ui.set_min_size(vec2(pitch * (n + 1) as f32, row * rows.len() as f32));
+            let background = ui.interact(
+                ui.clip_rect(),
+                ui.make_persistent_id("scene-grid-background"),
+                egui::Sense::click_and_drag(),
+            );
+            if let Some(band) = Band::start(&background, origin) {
+                state.band = Some(band);
+            } else if background.clicked() {
+                workspace.selection.clear();
+            }
+            let mut cells = Vec::new();
             let tracks = visible(viewport.left(), viewport.width(), pitch, n);
             let visible_rows = visible(viewport.top(), viewport.height(), row, rows.len());
             for ri in visible_rows.clone() {
@@ -338,19 +364,51 @@ pub(super) fn show(
                         origin + vec2(ti as f32 * pitch, ri as f32 * row),
                         vec2(pitch - t::SPACE_XS, t::CLIP_HEIGHT),
                     );
-                    if ui.is_rect_visible(rect)
-                        && let Some(s) = cells::draw(
-                            ui,
-                            rect,
-                            scene,
-                            track,
-                            &frame,
-                            &mut state.cache,
-                            workspace.selection,
-                        )
-                    {
-                        select = Some(s);
+                    if !ui.is_rect_visible(rect) {
+                        continue;
                     }
+                    if let Some((response, cell)) = cells::draw(
+                        ui,
+                        rect,
+                        scene,
+                        track,
+                        &frame,
+                        &mut state.cache,
+                        &workspace.selection,
+                    ) {
+                        if let Some(cell) = cell {
+                            cells.push((
+                                cell,
+                                rect.with_max_y(response.rect.bottom())
+                                    .intersect(ui.clip_rect()),
+                            ));
+                            if response.clicked() {
+                                let extend = ui.input(|i| i.modifiers.shift);
+                                workspace.selection.cell(cell, extend);
+                                window.detail |= !extend;
+                            }
+                        } else if let Some(band) = Band::start(&response, origin) {
+                            state.band = Some(band);
+                        } else if response.clicked() {
+                            workspace.selection.scene_cursor(track.id, scene.id);
+                        }
+                    }
+                }
+            }
+            if let Some(band) = state.band {
+                if let Some((rect, released)) = band.bounds(ui, origin, ui.clip_rect()) {
+                    Band::paint(ui, rect);
+                    if released {
+                        let hits = cells
+                            .into_iter()
+                            .filter(|(_, area)| area.intersects(rect))
+                            .map(|(cell, _)| cell)
+                            .collect();
+                        workspace.selection.cells(hits, band.extend);
+                        state.band = None;
+                    }
+                } else {
+                    state.band = None;
                 }
             }
             (origin, visible_rows, tracks)
@@ -450,7 +508,7 @@ pub(super) fn show(
             );
             continue;
         }
-        let selected = matches!(workspace.selection,Selection::Track(id)|Selection::Clip(id,_) if id==track.id);
+        let selected = matches!(workspace.selection.focus,Selection::Track(id)|Selection::Clip(id,_) if id==track.id);
         let head = heading.with_max_y(top - t::SPACE_XS);
         let chip = track_header(&header, head, track, selected, &frame, &mut select);
         super::receive_track_plugin(&chip, project, track.id, &workspace.engine, handle);
@@ -482,7 +540,18 @@ pub(super) fn show(
         }
     }
     if let Some(selected) = select {
-        workspace.selection = selected;
+        match selected {
+            Selection::Track(track) => workspace.selection.track(track),
+            Selection::Clip(track, clip) => workspace.selection.cell(
+                Cell {
+                    track,
+                    clip,
+                    scene: None,
+                },
+                false,
+            ),
+            Selection::None => workspace.selection.clear(),
+        }
         window.detail = true;
     }
     if let Some(pending) = frame.created.take() {
@@ -636,7 +705,8 @@ mod tests {
             handle: handle.in_epoch(captured.epoch()),
             engine,
             agent,
-            selection: Selection::None,
+            selection: Default::default(),
+            clipboard: Default::default(),
             gallery: Default::default(),
             studio: Default::default(),
             timeline: Default::default(),

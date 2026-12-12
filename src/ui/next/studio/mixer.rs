@@ -14,13 +14,13 @@ use egui::Ui;
 pub(super) fn show(
     ui: &mut Ui,
     routing: &mut MixerRouting,
-    selection: &mut Selection,
+    selection: &mut crate::ui::next::selection::EditSelection,
     view: &View,
     engine: &EngineApi,
     handle: &Handle,
 ) {
     let project = &view.session.project;
-    let selected = match *selection {
+    let selected = match selection.focus {
         Selection::Track(id) | Selection::Clip(id, _) => Some(id),
         Selection::None => None,
     };
@@ -57,7 +57,7 @@ pub(super) fn show(
                     .clicked()
                     {
                         track_id = Some(track.id);
-                        *selection = Selection::Track(track.id);
+                        selection.track(track.id);
                     }
                     meter(ui, &prefix, &track.name, ListenPoint::Track(track.id));
                 });

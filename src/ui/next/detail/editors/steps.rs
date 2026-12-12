@@ -16,17 +16,27 @@ pub(super) struct Steps {
     labels: step_grid::RowLabels,
     paint: BTreeMap<(u32, u8), bool>,
     brush: Option<bool>,
+    selection_origin: Option<egui::Pos2>,
     previous: Option<(u32, u8)>,
 }
 impl Steps {
     pub fn cancel_gesture(&mut self) {
+        self.selection_origin = None;
         self.brush = None;
         self.previous = None;
         self.paint.clear();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, ctx: &ClipView<'_>, view: &mut Viewport, zoom: &mut f32) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &ClipView<'_>,
+        view: &mut Viewport,
+        zoom: &mut f32,
+        selection: &mut super::EditSelection,
+    ) {
         let clip = ctx.clip;
+        selection.retain_clip_items(clip);
         let outer = ui.available_rect_before_wrap();
         let label_width = tokens::METER_LENGTH.min(outer.width() / 4.0);
         let area = Rect::from_min_max(pos2(outer.left() + label_width, outer.top()), outer.max);
@@ -64,8 +74,12 @@ impl Steps {
         });
         if let Some(p) = primary_press(&response).filter(|p| area.contains(*p)) {
             let at = cell(p);
-            self.brush = Some(!on.contains_key(&at));
-            self.previous = Some(at);
+            if ui.input(|i| i.modifiers.shift) {
+                self.selection_origin = Some(p);
+            } else {
+                self.brush = Some(!on.contains_key(&at));
+                self.previous = Some(at);
+            }
         }
         if let (Some(brush), Some(p), Some(prev)) = (self.brush, current, self.previous) {
             let at = cell(area.clamp(p));
@@ -80,6 +94,38 @@ impl Steps {
             self.previous = Some(at);
         }
         let painter = ui.painter_at(area);
+        let mut ids = selection.note_ids(clip.id);
+        if let Some((from, to)) = self.selection_origin.zip(current) {
+            let bounds = Rect::from_two_pos(from, area.clamp(to));
+            painter.rect_stroke(
+                bounds,
+                tokens::RADIUS_MARKER,
+                Stroke::new(tokens::HAIRLINE, tokens::TEXT),
+                StrokeKind::Inside,
+            );
+            if released {
+                let (s1, p1) = cell(from);
+                let (s2, p2) = cell(area.clamp(to));
+                if s1 == s2 && p1 == p2 {
+                    if let Some(n) = on.get(&(s1, p1))
+                        && !ids.remove(&n.id)
+                    {
+                        ids.insert(n.id);
+                    }
+                } else {
+                    ids.extend(
+                        clip.notes
+                            .iter()
+                            .filter(|n| {
+                                (s1.min(s2)..=s1.max(s2)).contains(&(n.start / SIXTEENTH))
+                                    && (p1.min(p2)..=p1.max(p2)).contains(&n.pitch)
+                            })
+                            .map(|n| n.id),
+                    );
+                }
+                selection.notes(ctx.track.id, clip.id, s1.min(s2) * SIXTEENTH, ids.clone());
+            }
+        }
         for pitch in rows.low..=rows.low + rows.count - 1 {
             let row = rows.rect(pitch).unwrap();
             let label = Rect::from_min_max(
@@ -128,6 +174,14 @@ impl Steps {
                         shape,
                         tokens::RADIUS_MARKER,
                         Stroke::new(tokens::HAIRLINE, fill),
+                        StrokeKind::Inside,
+                    );
+                }
+                if note.is_some_and(|n| ids.contains(&n.id)) {
+                    painter.rect_stroke(
+                        shape,
+                        tokens::RADIUS_MARKER,
+                        Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
                         StrokeKind::Inside,
                     );
                 }

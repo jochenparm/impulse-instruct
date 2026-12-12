@@ -88,6 +88,8 @@ impl Shell {
         projects: Option<&projects::Handle>,
     ) -> bool {
         match action {
+            Action::Copy => self.workspace.can_copy_selection(view),
+            Action::Paste => self.workspace.can_paste_selection(view),
             Action::Undo => view.undo.is_some(),
             Action::Redo => view.redo.is_some(),
             Action::Detail => self.window.view.supports_detail(),
@@ -125,6 +127,12 @@ impl Shell {
                     };
                     self.projects.request(ctx, projects, request);
                 }
+            }
+            Action::Copy => {
+                self.workspace.copy_selection(view);
+            }
+            Action::Paste => {
+                self.workspace.paste_selection(view);
             }
             Action::Undo => drop(handle.undo()),
             Action::Redo => drop(handle.redo()),
@@ -191,7 +199,8 @@ impl Shell {
             && !ctx.text_edit_focused()
             && !egui::Popup::is_any_open(&ctx)
         {
-            for action in shortcuts::pressed(&ctx) {
+            for action in shortcuts::pressed(&ctx, |text| self.workspace.clipboard.owns_text(text))
+            {
                 self.perform(&ctx, action, view, projects);
             }
         }
