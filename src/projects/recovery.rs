@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::file::Content;
-use super::folder::{Files, is_local, read};
+use super::folder::{Files, read};
 use super::git::{Fail, Git, INIT_PENDING, Owner, git_supported, owner, probe};
 use super::journal::{DEFAULT_GIT_TIMEOUT, parse_commit_message};
 use super::transaction::{self, project_path};
@@ -120,7 +120,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             let mut changed = true;
             if let Some(old) = head.as_deref() {
                 let tree = git.read_tree(old)?;
-                changed = tree.iter().ne(disk.iter().filter(|(p, _)| !is_local(p)));
+                changed = !super::baseline::matches_cursor(git, old, tree, &disk)?;
                 let msg = git.run(&[
                     "log",
                     "-1",

@@ -311,7 +311,7 @@ pub enum Request {
     PersistJournal {
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::Sounds>,
+        history: Option<history::PreparedSounds>,
         accepted: Sender<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         checkpoint: Option<(String, Author)>,
@@ -321,7 +321,7 @@ pub enum Request {
         path: std::path::PathBuf,
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::Sounds>,
+        history: Option<history::PreparedSounds>,
         accepted: Sender<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         reply: Sender<Result<(), String>>,
@@ -1935,22 +1935,49 @@ impl Conductor {
         &mut self,
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::Sounds>,
+        history: Option<history::PreparedSounds>,
         accepted: Sender<(u64, u64)>,
         mut event: JournalEvent,
     ) -> Result<(), String> {
-        if self.session.project.rev != rev
-            || !self.sounds.accepts(stamp)
-            || (history.is_some() && self.history.has_deferred())
-        {
+        if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
             return Err("The project changed during capture".into());
         }
-        if let Some(sounds) = history {
+        let update = match &event {
+            JournalEvent::Persist { states, .. } | JournalEvent::Duplicate { states, .. } => states,
+            _ => unreachable!("captured write"),
+        };
+        let changed = match history {
+            Some(prepared) => {
+                prepared.resolve(&self.history.sounds, &self.session.project, update)?
+            }
+            None => None,
+        };
+        if let Some(sounds) = changed {
+            if self.history.has_deferred()
+                && !matches!(update, crate::projects::sound::SoundUpdate::BeforeLoad(_))
+            {
+                return Err("The project changed during capture".into());
+            }
             self.history.sounds = sounds;
-            self.sound_step("Capture plugin sounds".into());
             match &mut event {
+                JournalEvent::Persist {
+                    states: crate::projects::sound::SoundUpdate::BeforeLoad(_),
+                    ..
+                } => {
+                    let snapshot = Snapshot {
+                        project: self.session.project.clone(),
+                        sounds: self.history.sounds.clone(),
+                    };
+                    let id = self.history.cursor();
+                    self.history.hydrate(id, snapshot.clone());
+                    if let Some(held) = self.history.before_at_boundary.get_mut(&id) {
+                        *held = snapshot;
+                    }
+                    self.publish();
+                }
                 JournalEvent::Persist { session, .. } | JournalEvent::Duplicate { session, .. } => {
-                    **session = self.session.clone()
+                    self.sound_step("Capture plugin sounds".into());
+                    **session = self.session.clone();
                 }
                 _ => unreachable!("captured write"),
             }

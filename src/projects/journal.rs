@@ -21,6 +21,7 @@ pub use super::recovery::{Recovered, reopen_repo, reopen_repo_with};
 use super::sound::{SoundUpdate, StoredSounds};
 use crate::command::digest::LogEntry;
 use crate::command::{Author, Session};
+use crate::conductor::history::Sounds;
 use crate::engine::supervisor::{Seed, SettledState};
 
 /// Plugin states larger than 1 MiB commit only at checkpoints (a save, an
@@ -210,7 +211,7 @@ impl Journal {
             prev_files: Files::new(),
             known: StoredSounds::default(),
             resume_blocked: false,
-            committed_states: Vec::new(),
+            committed_states: Sounds::default(),
             states_given: false,
             opened_early: false,
             head_oid: None,
@@ -412,7 +413,9 @@ enum QueuedWrite {
 struct QueuedStep {
     step: JournalStep,
     entry: LogEntry,
-    next: Files,
+    // Models share their tracks and clips. Ordinary edits also share the committed sounds.
+    session: Box<Session>,
+    states: Sounds,
     restored: bool,
     opening: bool,
 }
@@ -441,7 +444,7 @@ struct Worker {
     known: StoredSounds,
     resume_blocked: bool,
     /// The states the folder holds: large ones lag until a checkpoint.
-    committed_states: Vec<Seed>,
+    committed_states: Sounds,
     /// States came with an event before the folder was read back.
     states_given: bool,
     /// A project was opened before the folder was read back.
@@ -478,7 +481,7 @@ impl Worker {
                     entry,
                     opened,
                     restored,
-                    step,
+                    mut step,
                 } => {
                     if opened.is_some() && self.reopening {
                         // Only the conductor’s accepted Open can resume this suspended writer.
@@ -507,16 +510,17 @@ impl Worker {
                         self.known.deferred.clear();
                         self.known.cleared.clear();
                         self.known.states = kept(&session.project, &states);
-                        self.committed_states = self.known.states.clone();
+                        self.committed_states
+                            .replace_stored(self.known.states.clone());
                         self.states_given = true;
                         self.opened_early |= !self.recovered;
                     }
-                    if let Some(sounds) = step.as_ref().and_then(|step| step.sounds.as_ref()) {
+                    if let Some(sounds) = step.as_mut().and_then(|step| step.sounds.take()) {
                         self.known = StoredSounds::default();
                         for seed in sounds.seeds() {
                             self.known.set(seed);
                         }
-                        self.committed_states = self.known.states.clone();
+                        self.committed_states = sounds.stored();
                         self.states_given = true;
                     }
                     self.playing = session.perf.playing;
@@ -562,7 +566,8 @@ impl Worker {
                                     parent: Some(extra.parent),
                                     sounds: None,
                                 };
-                                self.committed_states = self.known.states.clone();
+                                self.committed_states
+                                    .replace_stored(self.known.states.clone());
                                 let result = self.record_step(
                                     step,
                                     own_entry(rev, "Capture plugin sounds"),
@@ -620,7 +625,7 @@ impl Worker {
                 }
                 JournalEvent::History(reply) => {
                     let result = if self.history_enabled && (self.writable() || self.reopening) {
-                        self.catalog.opened(&self.git).map_err(String::from)
+                        Ok(self.catalog.opened())
                     } else {
                         Ok(None)
                     };
@@ -746,17 +751,13 @@ impl Worker {
         restored: bool,
     ) -> Result<(), Fail> {
         let session = self.last_session.as_ref().expect("landed session");
-        let content = Content::of(
-            &session.project,
-            &session.perf,
-            self.committed_states.clone(),
-        );
         self.pending_steps.push_back(QueuedWrite::Step(QueuedStep {
             step,
             entry,
             opening,
             restored,
-            next: super::folder::files(&content)?,
+            session: Box::new(session.clone()),
+            states: self.committed_states.clone(),
         }));
         self.drain_steps()
     }
@@ -794,11 +795,11 @@ impl Worker {
         id: u64,
         snapshot: &crate::conductor::history::Snapshot,
     ) -> Result<(), Fail> {
-        let mut effective = super::folder::files(&Content::of(
-            &snapshot.project,
-            &Default::default(),
-            snapshot.sounds.seeds(),
-        ))?;
+        let mut states = snapshot.sounds.seeds();
+        // An explicitly empty engine sound clears the state file.
+        states.retain(|(_, _, bytes)| !bytes.is_empty());
+        let mut effective =
+            super::folder::files(&Content::of(&snapshot.project, &Default::default(), states))?;
         let timestamp = self.opts.timestamp.unwrap_or_else(unix_now);
         let entry = own_entry(snapshot.project.rev, "Plugin starting state");
         if !self.history_enabled {
@@ -824,20 +825,25 @@ impl Worker {
             }
             return result;
         }
-        if self.catalog.cursor != Some(id) {
-            // A large previous sound may become durable after a different edit has landed.
-            let oid = self.catalog.oid(id)?.to_owned();
-            let original = self.git.read_tree(&oid)?;
-            if let Some(bytes) = super::baseline::between(&original, &effective)? {
-                self.git.store_before_image(&oid, bytes)?;
-                self.catalog.before_images.insert(oid);
-            }
-            return Ok(());
-        }
-        let Some(bytes) = super::baseline::between(&self.prev_files, &effective)? else {
+        let oid = self.catalog.oid(id)?.to_owned();
+        let original = self.git.read_tree(&oid)?;
+        let replaces = self.catalog.before_images.contains(&oid);
+        let Some(bytes) = super::baseline::between(&original, &effective, replaces)? else {
             return Ok(());
         };
-        let mut next = self.prev_files.clone();
+        if self.catalog.cursor != Some(id) {
+            // A large previous sound may become durable after a different edit has landed.
+            self.git.store_before_image(&oid, bytes)?;
+            self.catalog.before_images.insert(oid);
+            return Ok(());
+        }
+        let mut next = effective;
+        next.extend(
+            self.prev_files
+                .iter()
+                .filter(|(p, _)| is_local(p))
+                .map(|(p, b)| (p.clone(), b.clone())),
+        );
         next.insert(super::baseline::FILE.into(), bytes);
         let result = super::transaction::write_step(
             &self.git,
@@ -861,7 +867,8 @@ impl Worker {
         let QueuedStep {
             step,
             entry,
-            next,
+            session,
+            states,
             restored,
             opening,
         } = pending;
@@ -875,22 +882,24 @@ impl Worker {
                 self.suspend_history_until_open();
             }
         }
+        if self.history_enabled && self.catalog.cursor == Some(step.id) {
+            return Ok(());
+        }
+        let content = Content::of(&session.project, &session.perf, states.seeds());
+        let mut next = super::folder::files(&content)?;
         if !self.history_enabled {
             let write = super::transaction::write_offline(
                 &self.git,
                 &self.prev_files,
-                next,
+                &next,
                 entry,
                 self.opts.timestamp.unwrap_or_else(unix_now),
                 step.id,
             );
             if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
-                self.prev_files.clone_from(next);
+                self.prev_files = next;
             }
             return write;
-        }
-        if self.catalog.cursor == Some(step.id) {
-            return Ok(());
         }
         if *opening && step.parent.is_none() {
             step.parent = self.catalog.cursor;
@@ -925,14 +934,14 @@ impl Worker {
         let write = super::transaction::write_step(
             &self.git,
             &self.prev_files,
-            next,
+            &next,
             self.head_oid.as_deref(),
             entry,
             self.opts.timestamp.unwrap_or_else(unix_now),
             operation,
         );
         if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
-            self.prev_files.clone_from(next);
+            self.prev_files = next;
         }
         match write {
             Ok(Some(oid)) => {
@@ -969,7 +978,8 @@ impl Worker {
             self.head_oid = rec.head_oid.clone();
             // What the folder holds, unless a project opened meanwhile.
             if !self.opened_early {
-                self.committed_states = rec.content.states.clone();
+                self.committed_states
+                    .replace_stored(rec.content.states.clone());
             }
             if !self.states_given {
                 self.known.states = rec.content.states.clone();
@@ -1034,9 +1044,10 @@ impl Worker {
         let Some(session) = self.last_session.clone() else {
             return;
         };
-        let committed = kept(&session.project, &self.committed_states);
+        let committed = kept(&session.project, &self.committed_states.seeds());
         self.known.states = kept(&session.project, &self.known.states);
-        self.committed_states = pick_states(&committed, &self.known.states, false);
+        self.committed_states
+            .replace_stored(pick_states(&committed, &self.known.states, false));
         let entry = match entries.len() {
             1 => entries.remove(0),
             _ => fold_entries(&entries),
@@ -1066,11 +1077,12 @@ impl Worker {
             return;
         };
         self.known.include_deferred();
-        let all = pick_states(&self.committed_states, &self.known.states, true);
-        if all == self.committed_states {
+        let stored = self.committed_states.seeds();
+        let all = pick_states(&stored, &self.known.states, true);
+        if all == stored {
             return;
         }
-        self.committed_states = all;
+        self.committed_states.replace_stored(all);
         self.commit(&session, &own_entry(self.last_rev, label));
     }
 
@@ -1098,7 +1110,7 @@ impl Worker {
                 .deferred
                 .retain(|slot, (plugin, _)| belongs(slot, plugin));
             self.known.states.retain(|s| belongs(&s.0, &s.1));
-            self.committed_states.retain(|s| belongs(&s.0, &s.1));
+            self.committed_states.keep(&previous.project, project);
         }
     }
 
@@ -1119,9 +1131,10 @@ impl Worker {
         };
         self.known.set((event.slot, event.plugin, bytes));
         self.states_given = true;
-        let next = pick_states(&self.committed_states, &self.known.states, false);
-        if next != self.committed_states {
-            self.committed_states = next;
+        let stored = self.committed_states.seeds();
+        let next = pick_states(&stored, &self.known.states, false);
+        if next != stored {
+            self.committed_states.replace_stored(next);
             self.commit(
                 &session.clone(),
                 &own_entry(self.last_rev, "Update plugin sounds"),
@@ -1328,19 +1341,43 @@ impl Worker {
                 .outcome()
                 .and(Err("The project is waiting for recovery".into()));
         }
-        self.drain_steps()?;
-        self.retry_pending()?;
+        let force = !matches!(states, SoundUpdate::BeforeLoad(_));
+        if force {
+            self.drain_steps()?;
+            self.retry_pending()?;
+        }
         let rev = session.project.rev;
         self.last_rev = rev;
-        let force = !matches!(states, SoundUpdate::BeforeLoad(_));
         states.apply(&session.project, &mut self.known);
-        self.committed_states = pick_states(&self.committed_states, &self.known.states, force);
+        let stored = self.committed_states.seeds();
+        let committed = pick_states(&stored, &self.known.states, force);
+        if committed != stored {
+            self.committed_states.replace_stored(committed);
+            if !force && let Some(id) = self.live_step {
+                // A passive observation belongs to this step. The worker's snapshot
+                // contains only sounds already eligible for writing at this boundary.
+                let snapshot = crate::conductor::history::Snapshot {
+                    project: session.project.clone(),
+                    sounds: self.committed_states.clone(),
+                };
+                self.pending_steps
+                    .push_back(QueuedWrite::Learned(id, Box::new(snapshot)));
+            }
+        }
         self.states_given = true;
         self.last_session = Some(session.clone());
+        if !force {
+            if !self.pending_steps.is_empty() {
+                let result = self.drain_steps();
+                self.record_outcome(result);
+                self.outcome()?;
+            }
+            self.retry_pending()?;
+        }
         let content = Content::of(
             &session.project,
             &session.perf,
-            self.committed_states.clone(),
+            self.committed_states.seeds(),
         );
         let mut next = super::folder::files(&content)?;
         super::baseline::retain_at_cursor(&self.prev_files, &mut next)?;
@@ -1382,7 +1419,7 @@ impl Worker {
         let content = Content::of(
             &session.project,
             &session.perf,
-            self.committed_states.clone(),
+            self.committed_states.seeds(),
         );
         let mut next = super::folder::files(&content)?;
         super::baseline::retain_at_cursor(&self.prev_files, &mut next)?;

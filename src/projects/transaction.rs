@@ -122,15 +122,16 @@ impl Intent {
                 return Err("Missing source for a history move".to_owned());
             }
         }
-        if matches!(
+        if (matches!(
             self.step,
             Some(StepWrite::Local | StepWrite::Learned { .. })
-        ) && (self.parent.is_none()
-            || self
-                .writes
-                .iter()
-                .chain(&self.removes)
-                .any(|p| !is_local(p)))
+        ) && self.parent.is_none())
+            || (matches!(self.step, Some(StepWrite::Local))
+                && self
+                    .writes
+                    .iter()
+                    .chain(&self.removes)
+                    .any(|p| !is_local(p)))
         {
             return Err("Invalid local history update".into());
         }
@@ -194,7 +195,15 @@ pub(super) fn write(
     entry: &LogEntry,
     timestamp: u64,
 ) -> Result<Option<String>, Fail> {
-    let intent = Intent::from_files(prev, next, parent, entry, timestamp, history, false);
+    let intent = Intent::from_files(
+        prev,
+        next,
+        parent,
+        entry,
+        timestamp,
+        history,
+        history && prev.contains_key(super::baseline::FILE),
+    );
     publish(git, &intent, next)
 }
 
@@ -207,7 +216,10 @@ pub(super) fn write_step(
     timestamp: u64,
     step: StepWrite,
 ) -> Result<Option<String>, Fail> {
-    let mut intent = Intent::from_files(prev, next, parent, entry, timestamp, true, false);
+    // A learned value may already be visible in the folder but absent from the parent commit.
+    let full_index =
+        matches!(step, StepWrite::Land { .. }) && prev.contains_key(super::baseline::FILE);
+    let mut intent = Intent::from_files(prev, next, parent, entry, timestamp, true, full_index);
     intent.format = 4;
     intent.step = Some(step);
     publish(git, &intent, next)

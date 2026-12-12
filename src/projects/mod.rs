@@ -490,11 +490,12 @@ fn an_evicted_step_loads_off_the_conductor_and_cannot_replace_a_new_edit() {
     };
     edit(91.0);
     let old = conductor.view().current_step;
+    // Give each durable step its own deadline as the warm history fills.
+    let journal = projects.active().journal;
     for n in 0..=conductor::UNDO_DEPTH {
         edit(100.0 + (n % 40) as f64);
+        journal.flush(wait).unwrap();
     }
-    let journal = projects.active().journal;
-    journal.flush(wait).unwrap();
     let view = conductor.view();
     assert!(
         !view
