@@ -193,6 +193,29 @@ impl Timeline {
         });
     }
 
+    pub(super) fn create_clip(
+        &mut self,
+        frame: &LaneFrame<'_>,
+        selection: &EditSelection,
+        track: TrackId,
+        start: u32,
+    ) {
+        use super::super::selection::create;
+        self.message.clear();
+        self.arrangement = Some(Pending {
+            selection: selection.clone(),
+            starts: vec![(track, start)],
+            reply: create::submit(
+                frame.handle,
+                frame.view.epoch(),
+                frame.project,
+                track,
+                create::Destination::Bar(start),
+            ),
+            done: None,
+        });
+    }
+
     pub(super) fn finish_arrangement(&mut self, project: &Project, selection: &mut EditSelection) {
         use crossbeam_channel::TryRecvError;
         let Some(mut pending) = self.arrangement.take() else {
@@ -218,6 +241,8 @@ impl Timeline {
         if pending.selection.focus != selection.focus
             || pending.selection.items != selection.items
             || matches!(selection.items, Items::Time { .. })
+            || (matches!(selection.items, Items::None)
+                && pending.selection.cursor != selection.cursor)
         {
             return;
         }

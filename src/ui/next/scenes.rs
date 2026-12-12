@@ -10,13 +10,13 @@ mod track_menu;
 
 use super::{
     Selection, Workspace, kit,
-    selection::{Cell, EditSelection, band::Band},
+    selection::{Cell, EditSelection, band::Band, create},
     state::{DragPayload, WindowState},
     tokens as t,
 };
 use crate::{
     agent::jam::Sections,
-    command::{At, Author, Command, Created, Refusal, Transaction},
+    command::{At, Author, Command, Refusal, Transaction},
     conductor::{Done, Handle, View},
     model::{Clip, ClipId, Project, Scene, SceneId, Track, TrackId},
     ui::probe,
@@ -28,10 +28,16 @@ use std::{
     sync::{Arc, Weak},
 };
 
+#[derive(Clone)]
+struct Creation {
+    cell: Cell,
+    reply: crossbeam_channel::Receiver<Result<Done, Refusal>>,
+}
+
 #[derive(Clone, Default)]
 struct State {
     epoch: u64,
-    pending: Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>,
+    pending: Option<(EditSelection, Creation)>,
     error: Option<String>,
     immediate: bool,
     rename: Option<(SceneId, String)>,
@@ -49,7 +55,7 @@ struct Frame<'a> {
     section_at: Option<Landing>,
     handle: &'a Handle,
     at: At,
-    created: std::cell::RefCell<Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>>,
+    created: std::cell::RefCell<Option<Creation>>,
 }
 
 /// The same time is shown in the header, row and cells for a proposal.
@@ -86,35 +92,19 @@ impl Frame<'_> {
         scene: Option<&Scene>,
         open: Option<&super::context::Open>,
     ) {
-        let clip = ClipId(self.view.session.project.next_id);
-        let mut cmds = vec![Command::AddClip {
+        let cell = Cell {
             track: track.id,
-            name: None,
-            bars: None,
-            notes: None,
-            launch: Some(false),
-        }];
-        if let Some(s) = scene {
-            cmds.push(Command::SetSceneClip {
-                scene: s.id,
-                track: track.id,
-                clip: Some(clip),
-            });
-        }
-        // Refuse the whole edit if a concurrent creator has consumed this ID.
-        let tx = Transaction {
-            author: Author::User,
-            at: At::Now,
-            label: "Add clip".into(),
-            cmds,
+            scene: scene.map(|s| s.id),
+            clip: ClipId(self.project.next_id),
         };
-        let result = match open {
-            Some(target) => target.submit(self.handle, tx),
-            None => self
-                .handle
-                .submit_expecting(tx, vec![Created::Clip(clip)], self.view.epoch()),
+        let dest = cell
+            .scene
+            .map_or(create::Destination::Unassigned, create::Destination::Slot);
+        let reply = match open {
+            Some(target) => target.submit(self.handle, dest.transaction(self.project, track.id)),
+            None => create::submit(self.handle, self.view.epoch(), self.project, track.id, dest),
         };
-        self.created.replace(Some(result));
+        self.created.replace(Some(Creation { cell, reply }));
     }
     fn launch(&self, label: &str, cmd: Command) {
         self.launch_at(label, cmd, None);
@@ -212,32 +202,26 @@ pub(super) fn show(
             epoch: frame_view.epoch(),
             ..State::default()
         };
-    } else if let Some(result) = state.pending.as_ref().and_then(|r| r.try_recv().ok()) {
-        state.pending = None;
-        match result {
-            Ok(done) => {
+    } else if let Some((issued, request)) = state.pending.take() {
+        use crossbeam_channel::TryRecvError;
+        match request.reply.try_recv() {
+            Ok(Ok(done)) if workspace.selection == issued => {
                 // Publication precedes the reply, but can follow this frame's snapshot.
                 let current = workspace.handle.view();
+                let p = &current.session.project;
                 if current.epoch() == frame_view.epoch()
-                    && let Some(Created::Clip(id)) = done.created.first()
-                    && let Some((track, _)) = current.session.project.clip(*id)
+                    && request.cell.is_live(p)
+                    && create::survives(p, &done, request.cell.clip)
                 {
-                    let scene = current
-                        .session
-                        .project
-                        .scenes
-                        .iter()
-                        .find(|s| s.clips.get(&track.id) == Some(id));
-                    let cell = Cell {
-                        track: track.id,
-                        clip: *id,
-                        scene: scene.map(|s| s.id),
-                    };
-                    workspace.selection.reconcile(|s| s.cell(cell, false));
+                    workspace
+                        .selection
+                        .reconcile(|s| s.cell(request.cell, false));
                     window.detail = true;
                 }
             }
-            Err(err) => state.error = Some(err.to_string()),
+            Ok(Err(err)) => state.error = Some(err.to_string()),
+            Err(TryRecvError::Empty) => state.pending = Some((issued, request)),
+            Ok(Ok(_)) | Err(TryRecvError::Disconnected) => {}
         }
     }
     state.cache.refresh(frame_view, project);
@@ -398,6 +382,12 @@ pub(super) fn show(
                                 workspace.selection.cell(cell, extend);
                                 window.detail |= !extend;
                             }
+                        } else if create::double_click(&response, frame_view.epoch(), project, None)
+                            .is_some()
+                        {
+                            workspace.selection.scene_cursor(track.id, scene.id);
+                            frame.create_clip(track, Some(scene), None);
+                            egui::Popup::close_all(ui.ctx());
                         } else if let Some(band) = Band::start(&response, origin) {
                             state.band = Some(band);
                         } else if response.clicked() {
@@ -526,7 +516,7 @@ pub(super) fn show(
         window.detail = true;
     }
     if let Some(pending) = frame.created.take() {
-        state.pending = Some(pending);
+        state.pending = Some((workspace.selection.clone(), pending));
         state.error = None;
     }
     ui.advance_cursor_after_rect(avail);
@@ -740,7 +730,7 @@ mod tests {
         let state: State = ctx
             .data_mut(|d| d.get_temp(Id::unique("scenes.view.state")))
             .unwrap();
-        let reply = state.pending.unwrap().recv_timeout(wait).unwrap();
+        let reply = state.pending.unwrap().1.reply.recv_timeout(wait).unwrap();
         assert!(matches!(reply,Err(Refusal::Invalid(reason)) if reason==conductor::REPLACED));
         assert!(handle.view().session.project.tracks[0].clips.is_empty());
         assert!(handle.view().session.project.scenes[0].clips.is_empty());

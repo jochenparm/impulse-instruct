@@ -119,11 +119,27 @@ impl Timeline {
                 reached: None,
             });
         }
+        let create = super::super::selection::create::double_click(
+            &lane_response,
+            view.epoch(),
+            frame.project,
+            Some(axis),
+        );
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
         {
             self.cursor = axis.containing_bar(pos.x, meter);
             selection.timeline_cursor(track.id, u64::from(self.cursor));
+            if let Some(pos) = create
+                && self.arrangement.is_none()
+            {
+                self.create_clip(
+                    frame,
+                    selection,
+                    track.id,
+                    axis.containing_bar(pos.x, meter),
+                );
+            }
             open_detail = true;
         }
         if let Some(payload) = lane_response.dnd_release_payload::<DragPayload>()
