@@ -835,7 +835,7 @@ pub fn swing_tick(tick: f64, swing: f32) -> f64 {
 pub(crate) const FRAME_EPSILON: f64 = 1e-6;
 
 /// The span of song ticks `[from, to)`, block frames `[frame, end)`; `from`
-/// sounds on (fractional) frame `origin`, which rounds up to `frame`.
+/// sounds on (fractional) frame `origin`, inside `frame`.
 struct Span {
     from: f64,
     to: f64,
@@ -1329,7 +1329,9 @@ pub fn render_with_live(
             state.anchor((block_start + u64::from(frame)) as f64, at, pace);
             (from, origin) = (at, f64::from(frame));
         } else if let Some(at) = change {
-            // The tempo changes course on the exact sample it is reached.
+            // The tempo changes course on the exact sample it is reached;
+            // what follows sounds from the frame that sample falls in, as
+            // without the change, even the block's last.
             let exact = span.at(at);
             state.anchor(
                 block_start as f64 + exact,
@@ -1337,6 +1339,7 @@ pub fn render_with_live(
                 pace_at(snap, at, sample_rate),
             );
             (from, origin) = (at, exact);
+            frame = ((exact + FRAME_EPSILON) as u32).min(frames - 1);
         }
     }
     if state.playing {
