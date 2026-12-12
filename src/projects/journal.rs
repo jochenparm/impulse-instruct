@@ -190,7 +190,7 @@ impl Journal {
         let worker = Worker {
             pending_steps: Default::default(),
             live_step: None,
-            resume_on_open: false,
+            resume: Resume::Automatic,
             catalog: Default::default(),
             git: Git {
                 bin: opts.git_bin.clone(),
@@ -210,7 +210,6 @@ impl Journal {
             missed: Vec::new(),
             prev_files: Files::new(),
             known: StoredSounds::default(),
-            resume_blocked: false,
             committed_states: Sounds::default(),
             states_given: false,
             opened_early: false,
@@ -410,6 +409,15 @@ enum QueuedWrite {
     Learned(u64, Box<crate::conductor::history::Snapshot>),
 }
 
+enum Resume {
+    Automatic,
+    /// The folder is frozen at this step while the conductor can keep editing.
+    Blocked {
+        base: Option<u64>,
+    },
+    OnOpen,
+}
+
 struct QueuedStep {
     step: JournalStep,
     entry: LogEntry,
@@ -423,7 +431,7 @@ struct QueuedStep {
 struct Worker {
     pending_steps: std::collections::VecDeque<QueuedWrite>,
     live_step: Option<u64>,
-    resume_on_open: bool,
+    resume: Resume,
     catalog: super::history::Catalog,
     git: Git,
     opts: JournalOpts,
@@ -442,7 +450,6 @@ struct Worker {
     prev_files: Files,
     /// Every plugin's state as last known.
     known: StoredSounds,
-    resume_blocked: bool,
     /// The states the folder holds: large ones lag until a checkpoint.
     committed_states: Sounds,
     /// States came with an event before the folder was read back.
@@ -486,8 +493,7 @@ impl Worker {
                     if opened.is_some() && self.reopening {
                         // Only the conductor’s accepted Open can resume this suspended writer.
                         self.reopening = false;
-                        self.resume_blocked = false;
-                        self.resume_on_open = false;
+                        self.resume = Resume::Automatic;
                         self.read_only = false;
                         self.last_session = None;
                         self.missed.clear();
@@ -527,9 +533,8 @@ impl Worker {
                     self.last_rev = entry.rev;
                     self.last_session = Some(*session);
                     self.live_step = step.as_ref().map(|s| s.id);
-                    if let Some(step) = step.filter(|_| self.history_enabled && self.writable()) {
-                        let outcome = self.record_step(step, entry, opening, restored);
-                        self.record_outcome(outcome);
+                    if let Some(step) = step.filter(|_| self.tracks_steps()) {
+                        self.record_step(step, entry, opening, restored);
                     } else {
                         let mut entries = vec![entry];
                         if rx.len() >= FOLD_AT {
@@ -557,10 +562,7 @@ impl Worker {
                                 source.project.clone(),
                                 self.known.states.clone(),
                             );
-                            if self.history_enabled
-                                && self.writable()
-                                && self.live_step == Some(extra.parent)
-                            {
+                            if self.tracks_steps() && self.live_step == Some(extra.parent) {
                                 let step = JournalStep {
                                     id: extra.id,
                                     parent: Some(extra.parent),
@@ -568,13 +570,12 @@ impl Worker {
                                 };
                                 self.committed_states
                                     .replace_stored(self.known.states.clone());
-                                let result = self.record_step(
+                                self.record_step(
                                     step,
                                     own_entry(rev, "Capture plugin sounds"),
                                     false,
                                     false,
                                 );
-                                self.record_outcome(result);
                             }
                             (extra.done)(snapshot);
                         }
@@ -632,10 +633,7 @@ impl Worker {
                     let _ = reply.send(result);
                 }
                 JournalEvent::Learned(id, snapshot) => {
-                    self.pending_steps
-                        .push_back(QueuedWrite::Learned(id, snapshot));
-                    let outcome = self.drain_steps();
-                    self.record_outcome(outcome);
+                    self.enqueue(QueuedWrite::Learned(id, snapshot));
                 }
                 JournalEvent::LoadStep(id, done) => {
                     done(if self.history_enabled {
@@ -743,15 +741,9 @@ impl Worker {
         Ok(())
     }
 
-    fn record_step(
-        &mut self,
-        step: JournalStep,
-        entry: LogEntry,
-        opening: bool,
-        restored: bool,
-    ) -> Result<(), Fail> {
+    fn record_step(&mut self, step: JournalStep, entry: LogEntry, opening: bool, restored: bool) {
         let session = self.last_session.as_ref().expect("landed session");
-        self.pending_steps.push_back(QueuedWrite::Step(QueuedStep {
+        self.enqueue(QueuedWrite::Step(QueuedStep {
             step,
             entry,
             opening,
@@ -759,7 +751,14 @@ impl Worker {
             session: Box::new(session.clone()),
             states: self.committed_states.clone(),
         }));
-        self.drain_steps()
+    }
+
+    fn enqueue(&mut self, write: QueuedWrite) {
+        self.pending_steps.push_back(write);
+        if self.writable() {
+            let result = self.drain_steps();
+            self.record_outcome(result);
+        }
     }
 
     fn drain_steps(&mut self) -> Result<(), Fail> {
@@ -1178,7 +1177,13 @@ impl Worker {
     }
 
     fn writable(&self) -> bool {
-        self.recovered && !self.read_only && !self.resume_blocked
+        self.recovered && !self.read_only && !matches!(self.resume, Resume::Blocked { .. })
+    }
+
+    fn tracks_steps(&self) -> bool {
+        self.recovered
+            && !self.read_only
+            && (self.history_enabled || matches!(self.resume, Resume::Blocked { .. }))
     }
 
     fn outcome(&self) -> Result<(), String> {
@@ -1494,7 +1499,7 @@ impl Worker {
 
     fn check_history(&mut self) {
         if self.history_enabled
-            || self.resume_on_open
+            || matches!(self.resume, Resume::OnOpen)
             || !self.recovered
             || self.read_only
             || Instant::now() < self.retry_at
@@ -1510,6 +1515,12 @@ impl Worker {
         if !git_supported(version) {
             return;
         }
+        // All retries must validate the cursor from before the first failed read.
+        // A later live step can be several edits (or an Undo) away from that base.
+        let base = match self.resume {
+            Resume::Blocked { base } => base,
+            _ => self.live_step,
+        };
         match recover(&self.git, true) {
             Ok((snapshot, files)) => {
                 let head = snapshot.and_then(|s| s.head_oid);
@@ -1517,7 +1528,7 @@ impl Worker {
                     match self.git.checkpoints() {
                         Ok(names) => names,
                         Err(fail) => {
-                            self.resume_blocked = true;
+                            self.resume = Resume::Blocked { base };
                             self.record_outcome(Err(fail));
                             return;
                         }
@@ -1529,24 +1540,31 @@ impl Worker {
                     return;
                 }
                 if let Err(fail) = self.load_catalog(head.as_deref()) {
-                    self.resume_blocked = true;
+                    self.resume = Resume::Blocked { base };
                     self.record_outcome(Err(fail));
                     return;
                 }
                 self.head_oid = head;
-                if self.live_step.is_some() && self.live_step != self.catalog.cursor {
+                if base.is_some() && base != self.catalog.cursor {
                     self.suspend_history_until_open();
                     return;
                 }
                 self.history_enabled = true;
-                self.resume_blocked = false;
-                self.record_outcome(Ok(()));
+                self.resume = Resume::Automatic;
+                let replay = self.drain_steps();
+                self.record_outcome(replay.clone());
+                if !self.history_enabled {
+                    return;
+                }
                 let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
                 status.history_enabled = true;
                 status.history_off_reason = None;
                 status.git_version = Some(version);
                 status.checkpoints = checkpoints;
                 drop(status);
+                if replay.is_err() {
+                    return;
+                }
                 let missed = std::mem::take(&mut self.missed);
                 if !missed.is_empty() {
                     self.commit_landed(missed);
@@ -1557,7 +1575,7 @@ impl Worker {
                 self.record_outcome(Err(Fail::Error(why)));
             }
             Err(Halt::Failed(fail)) => {
-                self.resume_blocked = true;
+                self.resume = Resume::Blocked { base };
                 self.record_outcome(Err(fail));
             }
         }
@@ -1565,8 +1583,7 @@ impl Worker {
 
     fn suspend_history_until_open(&mut self) {
         self.history_off("Reopen the project to use its restored history. Edits continue to be saved in the project folder.".into());
-        self.resume_blocked = false;
-        self.resume_on_open = true;
+        self.resume = Resume::OnOpen;
         self.status
             .write()
             .unwrap_or_else(|e| e.into_inner())
