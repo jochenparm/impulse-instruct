@@ -99,9 +99,15 @@ async def threads(child, stream):
     try:
         await asyncio.wait_for(ps.wait(), 5)
     except asyncio.TimeoutError:
-        # Reading a stuck process's command line can block: leave ps behind.
-        with contextlib.suppress(ProcessLookupError):
-            ps.kill()
+        pass
+    finally:
+        if ps.returncode is None:
+            # Late, or cut short by a cancel. Reading a stuck process's command
+            # line can block ps even against SIGKILL: then it is left behind.
+            with contextlib.suppress(ProcessLookupError):
+                ps.kill()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(ps.wait(), 1)
 
 
 def contact_sheet(run):
