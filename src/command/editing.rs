@@ -1,4 +1,5 @@
-//! Everyday clip edits: duplicate, quantize, transpose, humanize and split.
+//! Everyday clip edits: duplicate, quantize, transpose, humanize, split and
+//! fold to the project's scale.
 //! Each keeps note ids, so a selection survives the edit.
 
 use std::sync::Arc;
@@ -103,6 +104,19 @@ pub(super) fn apply(
             project = edit_clip(project, author, *clip, |_| Ok(first))?;
             project = beside(project, track, *clip, second)?;
             created = Some(Created::Clip(id));
+        }
+        Command::FoldToScale { clip, ids } => {
+            let Some(key) = project.key else {
+                return invalid("the project has no key to fold into: set_key first");
+            };
+            project = edit_clip(project, author, *clip, |c| {
+                each_note(c, ids.as_deref(), |n| {
+                    Ok(Note {
+                        pitch: crate::music::snap_to_scale(n.pitch, key.root, key.scale),
+                        ..n
+                    })
+                })
+            })?;
         }
         _ => unreachable!("not one of the clip edits: {cmd:?}"),
     }

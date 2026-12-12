@@ -6,8 +6,10 @@ use serde_json::json;
 
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::digest::describe;
-use crate::command::{Applied, At, Author, Command, Refusal, Session, Transaction, apply_tx};
-use crate::model::{Key, Project};
+use crate::command::{
+    Applied, At, Author, Command, NoteSpec, Refusal, Session, Transaction, apply_tx,
+};
+use crate::model::{ClipId, Key, LockTarget, Project, TrackId};
 use crate::music::Scale;
 
 fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, Refusal> {
@@ -22,6 +24,54 @@ fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, 
 
 fn key(root: u8, scale: Scale) -> Key {
     Key { root, scale }
+}
+
+fn note(start: u32, pitch: u8) -> NoteSpec {
+    NoteSpec {
+        start,
+        len: 240,
+        pitch,
+        vel: None,
+        prob: None,
+        ratchet: None,
+        cond: None,
+    }
+}
+
+/// Track 0 and its clip 1 "A" holding `pitches` a sixteenth apart (notes 1,
+/// 2, ...), in `key`.
+fn clip_in(key: Option<Key>, pitches: &[u8]) -> Session {
+    let notes = (0..).step_by(240).zip(pitches).map(|(t, &p)| note(t, p));
+    let cmds = vec![
+        Command::AddTrack {
+            name: "Keys".into(),
+            role: None,
+        },
+        Command::AddClip {
+            track: TrackId(0),
+            name: Some("A".into()),
+            bars: None,
+            notes: Some(notes.collect()),
+            launch: None,
+        },
+        Command::SetKey { key },
+    ];
+    run(Session::default(), Author::User, cmds).unwrap().session
+}
+
+/// Clip 1's notes as (id, pitch), by id.
+fn pitches(session: &Session) -> Vec<(u32, u8)> {
+    let (_, clip) = session.project.clip(ClipId(1)).unwrap();
+    let mut notes: Vec<_> = clip.notes.iter().map(|n| (n.id, n.pitch)).collect();
+    notes.sort_unstable();
+    notes
+}
+
+fn fold(ids: Option<Vec<u32>>) -> Command {
+    Command::FoldToScale {
+        clip: ClipId(1),
+        ids,
+    }
 }
 
 #[test]
@@ -111,4 +161,80 @@ fn every_expected_scale_is_there_with_its_degrees() {
         assert_eq!(scale.intervals(), degrees, "{name}");
         assert_eq!(scale.name(), name.replace('_', " "));
     }
+}
+
+#[test]
+fn folding_moves_each_note_to_the_nearest_pitch_of_the_scale() {
+    // C major pentatonic: C D E G A.  F is nearer E, F# nearer G, B nearer
+    // the C above.
+    let s = clip_in(Some(key(0, Scale::MajorPentatonic)), &[65, 66, 71, 60]);
+    assert_eq!(
+        describe(&fold(None), &s.project),
+        "folded every note of clip 1 \"A\" into C major pentatonic"
+    );
+    let done = run(s, Author::User, vec![fold(None)]).unwrap();
+    assert!(done.edited);
+    assert_eq!(pitches(&done.session), [(1, 64), (2, 67), (3, 72), (4, 60)]);
+}
+
+#[test]
+fn a_note_halfway_between_two_goes_down() {
+    // D major: D E F# G A B C#.  F, C and D# each lie halfway.
+    let s = clip_in(Some(key(2, Scale::Major)), &[65, 60, 63]);
+    let done = run(s, Author::User, vec![fold(None)]).unwrap();
+    assert_eq!(pitches(&done.session), [(1, 64), (2, 59), (3, 62)]);
+}
+
+#[test]
+fn only_the_named_notes_fold_and_an_unknown_one_is_refused() {
+    let s = clip_in(Some(key(0, Scale::Major)), &[61, 63]);
+    let done = run(s.clone(), Author::User, vec![fold(Some(vec![2]))]).unwrap();
+    assert_eq!(pitches(&done.session), [(1, 61), (2, 62)]);
+    assert_eq!(
+        describe(&fold(Some(vec![2])), &s.project),
+        "folded 1 notes of clip 1 \"A\" into C major"
+    );
+    let refused = run(s, Author::User, vec![fold(Some(vec![2, 9]))]);
+    assert_eq!(
+        refused.unwrap_err(),
+        Refusal::Invalid("clip 1 has no note 9".into())
+    );
+}
+
+#[test]
+fn folding_without_a_key_is_refused_with_why() {
+    let s = clip_in(None, &[61]);
+    let refused = run(s, Author::User, vec![fold(None)]);
+    assert!(
+        matches!(&refused, Err(Refusal::Invalid(why)) if why.contains("no key")),
+        "{refused:?}"
+    );
+}
+
+/// `s` with track 0 given to the player "Keys".
+fn owned(mut s: Session) -> Session {
+    let mut track = crate::model::Track::clone(&s.project.tracks[0]);
+    track.owner = Some("Keys".into());
+    s.project.tracks[0] = std::sync::Arc::new(track);
+    s
+}
+
+#[test]
+fn a_player_folds_only_its_own_clips_and_no_locked_one() {
+    let s = owned(clip_in(Some(key(0, Scale::Major)), &[61]));
+    for other in ["Bass", "Producer"] {
+        let refused = run(s.clone(), Author::Agent(other.into()), vec![fold(None)]);
+        assert!(matches!(refused, Err(Refusal::NotYours { .. })), "{other}");
+    }
+    let done = run(s.clone(), Author::Agent("Keys".into()), vec![fold(None)]).unwrap();
+    assert_eq!(pitches(&done.session), [(1, 60)]);
+    let lock = Command::Lock {
+        target: LockTarget::Clip(ClipId(1)),
+    };
+    let locked = run(s, Author::User, vec![lock]).unwrap().session;
+    let refused = run(locked, Author::Agent("Keys".into()), vec![fold(None)]);
+    assert_eq!(
+        refused.unwrap_err(),
+        Refusal::Locked(LockTarget::Clip(ClipId(1)))
+    );
 }
