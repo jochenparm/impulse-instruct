@@ -418,3 +418,18 @@ fn inserting_time_refuses_to_push_a_meter_change_past_the_last_bar() {
     let insert = serde_json::from_value(json!({"cmd":"insert_time","at":0,"len":3840})).unwrap();
     assert!(apply(s, &insert, &Author::User, 0).is_err());
 }
+
+#[test]
+fn inserting_part_of_a_bar_keeps_two_meter_changes_that_round_to_one_bar() {
+    // 3/4 at bar 2 and 7/8 at bar 3; a quarter before both moves 3/4 onto
+    // the line of bar 3 (7680) and 7/8 onto that same line.
+    let s = edits([
+        json!({"cmd":"set_meter_change","bar":2,"num":3,"den":4}),
+        json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8}),
+    ]);
+    let later = edit(s, json!({"cmd":"insert_time","at":0,"len":960}));
+    let kept: Vec<(u32, u8, u8)> = (later.project.meter_changes.iter())
+        .map(|c| (c.bar, c.num, c.den))
+        .collect();
+    assert_eq!(kept, [(3, 3, 4), (4, 7, 8)], "both, in order");
+}
