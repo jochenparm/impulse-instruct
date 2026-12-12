@@ -63,6 +63,7 @@ pub(super) fn list_projects(world: &World<'_>) -> Result<String, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
     let status = projects.status();
     let history = match (status.history_enabled, &status.history_off_reason) {
+        _ if status.history_pending => "history pending".into(),
         (true, _) if status.checkpoints.is_empty() => "history on, no checkpoints".into(),
         (true, _) => format!("history on, checkpoints: {}", status.checkpoints.join(", ")),
         (false, Some(why)) => format!("history off: {why}"),

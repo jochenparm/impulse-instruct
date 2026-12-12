@@ -107,7 +107,6 @@ async fn projects_are_named_checkpointed_and_opened_over_http() {
     assert_eq!(listed["projects"][0]["name"], first.as_str(), "{listed}");
     assert_eq!(listed["current"]["checkpoints"], json!([]));
     assert!(listed["current"].get("dirty").is_none(), "{listed}");
-    let history = listed["current"]["history_enabled"].as_bool().unwrap();
 
     add_track(&conductor, "Bass");
     let (status, renamed) = post(&app, "rename", json!({ "name": "First" })).await;
@@ -127,6 +126,8 @@ async fn projects_are_named_checkpointed_and_opened_over_http() {
 
     let (status, checkpoint) = post(&app, "checkpoint", json!({ "name": "Bass in" })).await;
     let (_, listed) = send(&app, "GET", "/api/projects", None).await;
+    assert_eq!(listed["current"]["history_pending"], false);
+    let history = listed["current"]["history_enabled"].as_bool().unwrap();
     if history {
         assert_eq!(status, StatusCode::OK, "{checkpoint}");
         assert_eq!(listed["current"]["checkpoints"], json!(["Bass in"]));

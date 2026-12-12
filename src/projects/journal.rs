@@ -108,6 +108,7 @@ pub enum JournalEvent {
 pub struct JournalStatus {
     pub dir: PathBuf,
     pub history_enabled: bool,
+    pub history_pending: bool,
     pub git_version: Option<(u32, u32)>,
     pub history_off_reason: Option<String>,
     /// Why the journal writes nothing now: a git that gave no answer (until
@@ -168,26 +169,40 @@ impl Journal {
     /// the folder's owner and its lock are looked at here; git and the
     /// reading back run on the journal thread.
     pub fn start_with(dir: PathBuf, opts: JournalOpts) -> JournalHandle {
+        Self::launch(dir.clone(), opts, None).unwrap_or_else(|why| {
+            log::warn!("journal: {why}");
+            dormant_handle(dir, why)
+        })
+    }
+
+    pub(super) fn stage(
+        dir: PathBuf,
+        initial: &Content,
+        label: &str,
+    ) -> Result<JournalHandle, String> {
+        Self::launch(dir, JournalOpts::default(), Some((initial, label)))
+    }
+
+    fn launch(
+        dir: PathBuf,
+        opts: JournalOpts,
+        initial: Option<(&Content, &str)>,
+    ) -> Result<JournalHandle, String> {
         if let Owner::Foreign(why) = owner(&dir) {
-            log::warn!("journal: {why}; the journal leaves it alone");
-            return dormant_handle(dir, why);
+            return Err(why);
         }
-        let lock = match try_lock_folder(&dir) {
-            Ok(lock) => lock,
-            Err(why) => {
-                log::warn!("journal: {why}");
-                return dormant_handle(dir, why);
-            }
-        };
+        let lock = try_lock_folder(&dir)?;
+        let staged = initial.is_some();
         let status = Arc::new(RwLock::new(JournalStatus {
             dir: dir.clone(),
+            history_pending: staged,
             ..JournalStatus::default()
         }));
         let (tx, rx) = unbounded();
         let (done_tx, done) = bounded::<()>(0);
         let recovered = Arc::new(OnceLock::new());
         let cancelled = Arc::new(AtomicBool::new(false));
-        let worker = Worker {
+        let mut worker = Worker {
             pending_steps: Default::default(),
             live_step: None,
             resume: Resume::Automatic,
@@ -220,28 +235,25 @@ impl Journal {
             last_rev: 0,
             deferred: None,
         };
-        let spawned = std::thread::Builder::new()
+        if let Some((content, label)) = initial {
+            worker.prev_files = super::folder::files(content)?;
+            super::transaction::stage_first(&worker.git, &worker.prev_files, &own_entry(0, label))?;
+        }
+        let worker = std::thread::Builder::new()
             .name("journal".into())
             .spawn(move || {
                 let _done = done_tx;
-                worker.run(rx, lock);
-            });
-        let worker = match spawned {
-            Ok(worker) => worker,
-            Err(e) => {
-                log::error!("journal: failed to spawn background thread: {e}");
-                let dir = status.read().unwrap_or_else(|e| e.into_inner()).dir.clone();
-                return dormant_handle(dir, "failed to spawn journal thread".into());
-            }
-        };
-        JournalHandle {
+                worker.run(rx, lock, staged);
+            })
+            .map_err(|e| format!("failed to spawn journal thread: {e}"))?;
+        Ok(JournalHandle {
             tx,
             status,
             recovered,
             cancelled,
             done,
             worker: Arc::new(Mutex::new(Some(worker))),
-        }
+        })
     }
 }
 
@@ -284,27 +296,6 @@ impl JournalHandle {
         result
             .recv_timeout(DEFAULT_GIT_TIMEOUT)
             .map_err(|e| e.to_string())?
-    }
-
-    pub(super) fn initialize(&self, content: &Content, label: &str) -> Result<(), String> {
-        let session = Session {
-            project: content.project.clone(),
-            perf: content.perf.clone(),
-        };
-        self.tx
-            .send(JournalEvent::Landed {
-                session: Box::new(session),
-                entry: own_entry(0, label),
-                opened: Some(content.states.clone()),
-                restored: false,
-                step: Some(JournalStep {
-                    id: 0,
-                    parent: None,
-                    sounds: None,
-                }),
-            })
-            .map_err(|e| e.to_string())?;
-        self.flush(DEFAULT_GIT_TIMEOUT)
     }
 
     pub(super) fn rename_to(&self, path: &std::path::Path) -> Result<(), String> {
@@ -466,8 +457,10 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: Receiver<JournalEvent>, lock: std::fs::File) {
-        self.open();
+    fn run(mut self, rx: Receiver<JournalEvent>, lock: std::fs::File, mut staged: bool) {
+        if !staged {
+            self.open();
+        }
         let mut close_reply = None;
         while !self.git.cancelled.load(Ordering::Acquire) {
             let ev = match self.deferred.take() {
@@ -475,12 +468,20 @@ impl Worker {
                 None => match rx.recv_timeout(STATE_POLL) {
                     Ok(ev) => ev,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.idle(&rx);
+                        if !staged {
+                            self.idle(&rx);
+                        }
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 },
             };
+            // A staged folder has no prior history. Let installation inspect
+            // and rename it before Git starts on Open or an explicit flush.
+            if staged && matches!(ev, JournalEvent::Landed { .. } | JournalEvent::Flush(_)) {
+                staged = false;
+                self.open();
+            }
             self.check_history();
             match ev {
                 JournalEvent::Landed {
@@ -702,6 +703,7 @@ impl Worker {
             }
         }
         status.history_enabled = self.history_enabled;
+        status.history_pending &= self.history_enabled;
         drop(status);
         self.try_recover();
     }
@@ -709,6 +711,9 @@ impl Worker {
     fn try_recover(&mut self) {
         match recover(&self.git, self.history_enabled) {
             Ok((rec, files)) => {
+                if !self.prev_files.is_empty() && self.check_live_model(&files).is_err() {
+                    return;
+                }
                 self.prev_files = files;
                 if let Err(fail) =
                     self.load_catalog(rec.as_ref().and_then(|r| r.head_oid.as_deref()))
@@ -1013,11 +1018,16 @@ impl Worker {
         {
             let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
             status.stalled = None;
+            status.history_pending = false;
             status.head_oid = self.head_oid.clone();
         }
         let missed = std::mem::take(&mut self.missed);
         if !missed.is_empty() {
             self.commit_landed(missed);
+        }
+        if !self.pending_steps.is_empty() {
+            let result = self.drain_steps();
+            self.record_outcome(result);
         }
     }
 
@@ -1191,7 +1201,8 @@ impl Worker {
     }
 
     fn tracks_steps(&self) -> bool {
-        self.recovered
+        // A newly opened project already allocates step IDs while its root retries.
+        (self.recovered || self.opened_early)
             && !self.read_only
             && (self.history_enabled || matches!(self.resume, Resume::Blocked { .. }))
     }

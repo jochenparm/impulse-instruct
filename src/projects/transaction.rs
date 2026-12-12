@@ -253,6 +253,27 @@ fn publish(git: &Git, intent: &Intent, next: &Files) -> Result<Option<String>, F
     finish(git, intent.history, &pending, intent, false)
 }
 
+/// A new folder can be opened as soon as its files are durable. The writer
+/// resumes this same write set on first Open, including after a crash.
+pub(super) fn stage_first(git: &Git, files: &Files, entry: &LogEntry) -> Result<(), Fail> {
+    let mut intent = Intent::from_files(
+        &Files::new(),
+        files,
+        None,
+        entry,
+        super::recovery::unix_now(),
+        true,
+        true,
+    );
+    intent.format = 4;
+    intent.step = Some(StepWrite::Land {
+        id: 0,
+        parent: None,
+    });
+    let pending = prepare_intent(git, &intent, files)?;
+    apply_files(git, &pending, &intent, false, false)
+}
+
 fn prepare_intent(git: &Git, intent: &Intent, next: &Files) -> Result<std::path::PathBuf, Fail> {
     let pending = git.dir.join(PENDING);
     intent.validate()?;
