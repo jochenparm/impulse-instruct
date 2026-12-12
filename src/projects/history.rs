@@ -16,6 +16,7 @@ pub struct SavedHistory {
 #[derive(Default)]
 pub(super) struct Catalog {
     nodes: BTreeMap<u64, Node>,
+    pub before_images: BTreeSet<String>,
     pub cursor: Option<u64>,
     choices: BTreeMap<u64, u64>,
     checkpoints: BTreeMap<String, u64>,
@@ -65,6 +66,16 @@ impl Catalog {
         let mut next_legacy = 0u64;
         let mut ids = BTreeMap::new();
         let mut result = Self::default();
+        let observed = git.run(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=3)",
+            super::baseline::REFS,
+        ])?;
+        for name in observed.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+            result
+                .before_images
+                .insert(super::transaction::oid(name.to_vec())?);
+        }
         for &[oid, parents, name, email, message] in rows {
             let oid = super::transaction::oid(oid.as_bytes().to_vec())?;
             let parent = parents
@@ -206,8 +217,19 @@ impl Catalog {
         self.cursor = Some(id);
     }
 
+    pub fn files(&self, git: &Git, id: u64) -> Result<super::folder::Files, Fail> {
+        let oid = self.oid(id)?;
+        let mut files = git.read_tree(oid)?;
+        if self.before_images.contains(oid) {
+            let reference = format!("{}/{oid}", super::baseline::REFS);
+            let bytes = git.run(&["cat-file", "blob", &reference])?;
+            files.insert(super::baseline::FILE.into(), bytes);
+        }
+        Ok(files)
+    }
+
     pub fn snapshot(&self, git: &Git, id: u64) -> Result<Snapshot, Fail> {
-        let content = super::folder::read(&git.read_tree(self.oid(id)?)?)?;
+        let content = super::folder::read(&self.files(git, id)?)?;
         Ok(Snapshot::new(content.project, content.states))
     }
 

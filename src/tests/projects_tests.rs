@@ -1940,6 +1940,196 @@ fn undoing_track_removal_restores_its_last_confirmed_large_sound() {
 }
 
 #[test]
+fn the_first_observed_knob_value_survives_reopen_without_moving_its_checkpoint() {
+    use super::journal_tests::git_out;
+    use crate::engine::params::Parameters;
+    use km_ipc::wire::ParamInfo;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("durable-knob-before");
+    let (h, p) = start(&home);
+    let folder = home.join("projects").join(p.status().name);
+    edit(
+        &h,
+        vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("clap:lead".into()),
+            },
+        ],
+    );
+    let earlier = h.view().current_step;
+    p.checkpoint("First take", Author::User).unwrap();
+    let head = git_out(&folder, &["rev-parse", "HEAD"]);
+    let bank = Arc::new(Parameters::new(
+        "clap:lead".into(),
+        vec![ParamInfo {
+            id: 9,
+            min: 0.0,
+            max: 100.0,
+            value: 25.0,
+            automatable: true,
+            ..Default::default()
+        }],
+    ));
+    h.shared()
+        .publish_controls(std::iter::once((TrackId(0), bank)));
+    edit(
+        &h,
+        vec![Command::SetParam {
+            track: TrackId(0),
+            plugin: "clap:lead".into(),
+            id: 9,
+            value: 85.0,
+        }],
+    );
+    let edited = h.view().current_step;
+    p.close(WAIT).unwrap();
+    let (h, p) = start(&home);
+    assert_eq!(h.view().current_step, edited);
+    let knob = |h: &Conductor| {
+        h.view().session.project.tracks[0]
+            .instrument
+            .as_ref()
+            .unwrap()
+            .params
+            .get(&9)
+            .copied()
+    };
+    assert_eq!(knob(&h), Some(85.0));
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(h.view().current_step, earlier);
+    assert_eq!(knob(&h), Some(25.0));
+    p.checkpoint("Heard", Author::User).unwrap();
+    assert_eq!(git_out(&folder, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+        "3"
+    );
+    assert_eq!(git_out(&folder, &["status", "--porcelain"]), "");
+    p.close(WAIT).unwrap();
+    let (h, p) = start(&home);
+    assert_eq!(knob(&h), Some(25.0));
+    assert_eq!(h.view().checkpoints["First take"], earlier);
+    p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn the_first_observed_previous_sound_survives_cold_undo_and_a_folder_only_reopen() {
+    use super::journal_tests::{git_out, wait_until};
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    if !have_git() {
+        return;
+    }
+    for size in [1, crate::projects::journal::LARGE_STATE_BYTES + 1] {
+        let home = test_dir("durable-sound-before");
+        let (h, p) = start(&home);
+        let folder = home.join("projects").join(p.status().name);
+        let (slot, plugin, _) = patch(7).pop().unwrap();
+        edit(
+            &h,
+            vec![
+                Command::AddTrack {
+                    name: "Lead".into(),
+                    role: None,
+                },
+                Command::SetInstrument {
+                    track: TrackId(0),
+                    plugin: Some(plugin.clone()),
+                },
+            ],
+        );
+        let earlier = h.view().current_step;
+        p.checkpoint("Instrument", Author::User).unwrap();
+        let first = git_out(&folder, &["rev-parse", "HEAD"]);
+        let previous = vec![7u8; size];
+        let expected = vec![(slot, plugin.clone(), previous.clone())];
+        let owner = plugin.clone();
+        p.bind_capture(
+            ENGINE,
+            Arc::new(move |epoch, revision, at, _| {
+                if at == CaptureAt::CursorMove {
+                    return Err("source is no longer live".into());
+                }
+                Ok(CapturedStates {
+                    epoch,
+                    revision,
+                    engine_instance: ENGINE,
+                    sequence: 1,
+                    states: vec![],
+                    unavailable: vec![(slot, owner.clone())],
+                    _hold: None,
+                })
+            }),
+        );
+        let v = h.view();
+        h.settled_sound(SettledState {
+            previous: Some(Arc::from(previous)),
+            engine_instance: ENGINE,
+            sequence: 1,
+            epoch: v.epoch(),
+            revision: v.session.project.rev,
+            slot,
+            slot_instance: 1,
+            plugin,
+            bytes: Some(vec![8]),
+            deferred: None,
+        });
+        wait_until("reported sound", WAIT, || h.view().current_step != earlier);
+        wait_until("reported sound written", WAIT, || {
+            git_out(&folder, &["log", "-1", "--format=%s"]).trim() == "Update plugin sounds"
+        });
+        let recorded = git_out(
+            &folder,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/kapellmeister/before",
+            ],
+        );
+        assert_eq!(
+            recorded.is_empty(),
+            size > crate::projects::journal::LARGE_STATE_BYTES
+        );
+        p.close(WAIT).unwrap();
+        let (h, p) = start(&home);
+        assert_eq!(h.view().history_sounds.seeds(), patch(8));
+        h.undo().recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().current_step, earlier);
+        assert!(
+            h.view().history_sounds.seeds() == expected,
+            "previous sound was not restored"
+        );
+        p.close(WAIT).unwrap();
+        let plain = crate::projects::journal::reopen_repo_with(&folder, &home.join("missing-git"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            plain.content.states == expected,
+            "the folder lost the previous sound"
+        );
+        assert_eq!(git_out(&folder, &["rev-parse", "HEAD"]), first);
+        assert_eq!(
+            git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+            "3"
+        );
+        let (h, p) = start(&home);
+        assert!(
+            h.view().history_sounds.seeds() == expected,
+            "previous sound was not restored"
+        );
+        p.close(WAIT).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
 fn branches_checkpoints_and_redo_choices_survive_a_restart() {
     use super::journal_tests::git_out;
     if !have_git() {

@@ -440,6 +440,11 @@ pub(super) fn validate_manifest(bytes: &[u8]) -> Result<(), String> {
 /// Read a project folder back into a validated [`Content`], holding the
 /// project to [`check`].
 pub fn read(files: &Files) -> Result<Content, String> {
+    if files.contains_key(super::baseline::FILE) {
+        let mut effective = files.clone();
+        super::baseline::apply(&mut effective)?;
+        return read(&effective);
+    }
     let meta_bytes = files
         .get(META_FILE)
         .ok_or_else(|| format!("missing {META_FILE}"))?;
