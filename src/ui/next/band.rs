@@ -15,11 +15,40 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Band {
+    pub(super) hovering: bool,
     hiring: hiring::Hiring,
     producer: producer::Settings,
 }
 
 impl Band {
+    pub(super) fn folded(ui: &mut Ui, agent: &agent::Handle, view: &conductor::View) -> bool {
+        let players = jam::band(&view.session.project);
+        let mut open = false;
+        ScrollArea::vertical()
+            .id_salt("band.avatars")
+            .show(ui, |ui| {
+                for name in std::iter::once(PRODUCER).chain(players.iter().map(String::as_str)) {
+                    let activity = agent.status(|s| s.activity(name));
+                    let (label, color) = activity_label(activity);
+                    let title = format!("{name} · {label}");
+                    let r = ui
+                        .add_sized(
+                            egui::Vec2::splat(tokens::BUTTON_HEIGHT),
+                            egui::Button::new(name.chars().next().unwrap_or('?').to_string())
+                                .corner_radius(tokens::RADIUS_PILL),
+                        )
+                        .accessible_name(&title)
+                        .on_hover_text(&title);
+                    let dot = r.rect.right_bottom() - egui::Vec2::splat(tokens::SPACE_XS);
+                    ui.painter()
+                        .circle_filled(dot, tokens::RADIUS_MARKER as f32, color);
+                    probe::identify(&r, &format!("band.folded.{name}"));
+                    open |= r.clicked();
+                }
+            });
+        open
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -257,15 +286,19 @@ fn line(ui: &mut Ui, id: &str, text: impl Into<egui::WidgetText>) {
     probe::identify(&ui.label(text), id);
 }
 
-fn status(ui: &mut Ui, id: &str, activity: Activity) {
-    let (word, ink): (&str, Color32) = match activity {
+fn activity_label(activity: Activity) -> (&'static str, Color32) {
+    match activity {
         Activity::Idle => ("Idle", tokens::TEXT_MUTED),
         Activity::Answering => ("Answering", tokens::AGENT_TEXT),
         Activity::Planning => ("Planning", tokens::AGENT_TEXT),
         Activity::Composing => ("Composing", tokens::AGENT_TEXT),
         Activity::Touching => ("Adjusting", tokens::AGENT_TEXT),
         Activity::Listening => ("Listening", tokens::AGENT_TEXT),
-    };
+    }
+}
+
+fn status(ui: &mut Ui, id: &str, activity: Activity) {
+    let (word, ink) = activity_label(activity);
     kit::status_pill(ui, id, word, ink);
 }
 

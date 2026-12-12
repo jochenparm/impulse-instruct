@@ -117,7 +117,10 @@ fn ci_next_scenes() {
     let track = tracks[0];
     let select = id(scenes[0], track, "select");
     let launch = id(scenes[0], track, "launch");
-    app.click(&app.by_id("layout.panel.detail"));
+    let detail = app.by_id("layout.panel.detail");
+    if detail.toggled == Some(true) {
+        app.click(&detail);
+    }
     let body = app.until(
         "the closed detail panel and populated clip body are drawn",
         5.0,
@@ -167,6 +170,7 @@ fn ci_next_scenes() {
         },
     );
     assert!(playing(&app, track, clips[tracks.len()]));
+    app.mixer();
     for (field, cmd) in [("mute", "mute"), ("solo", "solo"), ("arm", "arm")] {
         app.click(&app.by_id(&format!("mixer.track.{track}.{field}")));
         let p = app.get("/api/project").1;
@@ -197,22 +201,26 @@ fn ci_next_scenes() {
             < 1.0
     );
     app.shot("scenes-playing");
-    let divider = app.by_id("panel.detail.resize");
-    app.drag(&divider, 0.0, -140.0);
+    let divider = app.by_id("panel.mixer.resize");
+    let before = bounds(&divider)[1];
+    app.drag(&divider, 0.0, -90.0);
     app.until(
-        "the entire track selector fits above the expanded Detail",
+        "the enlarged mixer shows its whole track selector",
         5.0,
         |app| {
             let t = app.tree();
             let viewport = bounds(t.find("Kick mixer viewport")?);
             let selector = bounds(t.by_id(&format!("mixer.track.{track}.select"))?);
-            let detail = bounds(t.by_id("panel.detail.resize")?);
-            (selector[1] >= viewport[1] && selector[3] <= viewport[3] && viewport[3] <= detail[3])
-                .then_some(())
+            let grip = bounds(t.by_id("panel.mixer.resize")?);
+            (grip[1] < before
+                && selector[1] >= viewport[1]
+                && selector[3] <= viewport[3]
+                && t.by_id("panel.detail.resize").is_none())
+            .then_some(())
         },
     );
-    app.shot("scenes-expanded-detail");
-    app.drag(&app.by_id("panel.detail.resize"), 0.0, 140.0);
+    app.shot("scenes-expanded-mixer");
+    app.drag(&app.by_id("panel.mixer.resize"), 0.0, 90.0);
     command(&app, json!({"cmd":"stop"}));
     let empty = id(scenes[0], tracks[4], "select");
     app.click(&app.by_id(&empty));
@@ -276,6 +284,7 @@ fn stress(app: &App, initial_tracks: &[u64], initial_scenes: &[u64]) {
             .collect();
         command(app, json!({"cmds":assigned}));
     }
+    app.mixer();
     let tree = app.until("the full stress project reaches the window", 5.0, |app| {
         let tree = app.tree();
         let launch = tree.by_id(&id(scenes[0], tracks[0], "launch"))?;
@@ -328,18 +337,20 @@ fn stress(app: &App, initial_tracks: &[u64], initial_scenes: &[u64]) {
     let middle = id(scenes[2], track, "select");
     let master = bounds(&app.by_id("mixer.master.gain"));
     let old_left = bounds(&app.by_id(&id(scenes[2], tracks[1], "launch")))[0];
+    let strip = format!("mixer.track.{}.select", tracks[1]);
+    let strip_left = bounds(&app.by_id(&strip))[0];
     {
         let _shift = app.hold("shift");
         app.scroll_down(&app.by_id(&middle));
     }
     app.until(
-        "the second column and its strip follow horizontal scroll together",
+        "scrolling the clip grid leaves the mixer in place",
         5.0,
         |app| {
             let tree = app.tree();
             let launch = bounds(tree.by_id(&id(scenes[2], tracks[1], "launch"))?)[0];
-            let strip = bounds(tree.by_id(&format!("mixer.track.{}.select", tracks[1]))?)[0];
-            (launch < old_left - 1.0 && (strip - launch).abs() <= 8.0).then_some(())
+            let x = bounds(tree.by_id(&strip)?)[0];
+            (launch < old_left - 1.0 && x == strip_left).then_some(())
         },
     );
     assert_eq!(bounds(&app.by_id("mixer.master.gain")), master);
@@ -412,6 +423,7 @@ fn ci_next_scenes_interrupted_fader() {
         "track",
     );
     let id = format!("mixer.track.{}.gain", tracks[0]);
+    app.mixer();
     let fader = app.by_id(&id);
     let initial = fader.value.as_deref().expect("fader exposes its gain");
     app.drag_then(&fader, 0.0, 28.0, || {
@@ -420,12 +432,15 @@ fn ci_next_scenes_interrupted_fader() {
             Some(initial),
             "held fader has a draft gain"
         );
-        app.key("Tab");
-        app.until("Timeline opens while the pointer is held", 5.0, |app| {
-            (app.tree().by_id("view.timeline")?.toggled == Some(true)).then_some(())
+        app.key("ctrl+alt+m");
+        app.until("the mixer closes while the pointer is held", 5.0, |app| {
+            app.tree()
+                .by_id("panel.mixer.resize")
+                .is_none()
+                .then_some(())
         });
     });
-    app.key("Tab");
+    app.mixer();
     assert_eq!(
         app.get("/api/project").1["project"]["tracks"][0]["mix"]["gain"],
         1.0
@@ -433,8 +448,147 @@ fn ci_next_scenes_interrupted_fader() {
     assert_eq!(
         app.by_id(&id).value.as_deref(),
         Some(initial),
-        "a release outside Scenes discards the drag"
+        "a release outside the mixer discards the drag"
     );
+}
+
+#[test]
+#[ignore = "drives track sends and return faders on the private display: scripts/acceptance.sh"]
+fn ci_next_mixer_returns() {
+    let app = App::start(Opts::default());
+    let tracks = create(
+        &app,
+        vec![
+            json!({"cmd":"add_track","name":"Bass"}),
+            json!({"cmd":"add_track","name":"Lead"}),
+        ],
+        "track",
+    );
+    let buses = create(
+        &app,
+        vec![
+            json!({"cmd":"add_bus","name":"Plate"}),
+            json!({"cmd":"add_bus","name":"Echo"}),
+        ],
+        "bus",
+    );
+    let (bass, lead) = (tracks[0], tracks[1]);
+    let (plate, echo) = (buses[0], buses[1]);
+    app.mixer();
+    let ids = [
+        format!("mixer.track.{bass}.gain"),
+        format!("mixer.track.{lead}.gain"),
+        format!("mixer.bus.{plate}.gain"),
+        format!("mixer.bus.{echo}.gain"),
+        "mixer.master.gain".into(),
+    ];
+    let faders = ids.map(|id| bounds(&app.by_id(&id)));
+    for pair in faders.windows(2) {
+        assert!(pair[0][2] < pair[1][0], "separate channel faders: {pair:?}");
+        assert_eq!(
+            (pair[0][1], pair[0][3]),
+            (pair[1][1], pair[1][3]),
+            "gain ranges line up"
+        );
+    }
+    let send = format!("mixer.track.{bass}.send.{echo}.level");
+    app.drag(&app.by_id(&send), 0.0, -32.0);
+    app.until("the bass knob connects only its Echo send", 5.0, |app| {
+        let p = app.get("/api/project").1;
+        let s = &p["project"]["tracks"][0]["sends"];
+        (s.as_array()?.len() == 1
+            && s[0]["bus"] == echo
+            && s[0]["level"].as_f64()? > 0.0
+            && p["project"]["tracks"][1]["sends"].as_array()?.is_empty())
+        .then_some(())
+    });
+    let gain = format!("mixer.bus.{echo}.gain");
+    let pan = format!("mixer.bus.{echo}.pan");
+    app.drag(&app.by_id(&gain), 0.0, 24.0);
+    app.drag(&app.by_id(&pan), 25.0, 0.0);
+    app.click(&app.by_id(&format!("mixer.bus.{echo}.mute")));
+    app.until("only Echo changed gain, pan and mute", 5.0, |app| {
+        let p = app.get("/api/project").1;
+        let returns = &p["project"]["buses"];
+        let dest = &returns[1]["mix"];
+        (returns[0]["mix"]["gain"] == 1.0
+            && returns[0]["mix"]["pan"] == 0.0
+            && returns[0]["mix"]["mute"] == false
+            && dest["gain"].as_f64()? < 1.0
+            && dest["pan"].as_f64()? > 0.0
+            && dest["mute"] == true)
+            .then_some(())
+    });
+    app.drag_then(&app.by_id(&send), 0.0, -27.0, || {
+        command(
+            &app,
+            json!({"cmd":"set_send","track":bass,"bus":echo,"level":null}),
+        );
+        command(
+            &app,
+            json!({"cmd":"set_send","track":bass,"bus":echo,"level":0.4}),
+        );
+    });
+    assert_eq!(
+        app.get("/api/project").1["project"]["tracks"][0]["sends"][0]["level"],
+        0.4,
+        "releasing the old knob preserves the reconnected route"
+    );
+    let retired = create(
+        &app,
+        vec![json!({"cmd":"add_bus","name":"Temporary"})],
+        "bus",
+    )[0];
+    let held = format!("mixer.bus.{retired}.gain");
+    app.drag_with(
+        &app.by_id(&held),
+        0.0,
+        28.0,
+        || {
+            assert_eq!(app.post("/api/undo", Value::Null).0, 200);
+            app.until("the original return leaves the mixer", 5.0, |app| {
+                app.tree().by_id(&held).is_none().then_some(())
+            });
+            assert_eq!(
+                create(
+                    &app,
+                    vec![json!({"cmd":"add_bus","name":"Replacement"})],
+                    "bus"
+                ),
+                [retired]
+            );
+            app.until(
+                "the replacement return appears under its reused ID",
+                5.0,
+                |app| (app.tree().by_id(&held)?.name() == Some("Replacement gain")).then_some(()),
+            );
+        },
+        || {},
+    );
+    let p = app.get("/api/project").1;
+    let replacement = p["project"]["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == retired)
+        .unwrap();
+    assert_eq!(
+        replacement["mix"]["gain"], 1.0,
+        "a press on the removed return cannot move its replacement"
+    );
+    app.key("Tab");
+    app.until(
+        "the same mixer occupies the Timeline's bottom",
+        5.0,
+        |app| {
+            let t = app.tree();
+            (t.by_id("view.timeline")?.toggled == Some(true)
+                && t.by_id("panel.mixer.resize").is_some()
+                && t.by_id(&pan).is_some())
+            .then_some(())
+        },
+    );
+    app.shot("mixer-returns");
 }
 
 #[test]

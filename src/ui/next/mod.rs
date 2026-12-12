@@ -82,6 +82,7 @@ pub struct Shell {
     projects: Projects,
     epoch: u64,
     previous_input_held: bool,
+    last_detail_target: Option<Selection>,
     transport: transport::Transport,
     ask: ask::Line,
     sheet: menus::ShortcutSheet,
@@ -121,11 +122,47 @@ impl Shell {
             projects: Projects::default(),
             epoch,
             previous_input_held: false,
+            last_detail_target: None,
             transport: transport::Transport::default(),
             ask: ask::Line::default(),
             sheet: Default::default(),
             api,
         }
+    }
+
+    fn detail_target(&self, view: &conductor::View) -> Option<Selection> {
+        use selection::Items;
+        let selection = &self.workspace.selection;
+        let project = view.project_at(self.workspace.handle.clock().1);
+        match &selection.items {
+            Items::Time { .. } => return None,
+            Items::Clips(cells) if cells.len() != 1 => return None,
+            Items::Placements(placements) if placements.len() != 1 => return None,
+            Items::None if selection.cursor.is_some() => return None,
+            _ => {}
+        }
+        match selection.focus {
+            Selection::Track(id) if project.track(id).is_some() => Some(selection.focus),
+            Selection::Clip(track, id)
+                if project.clip(id).is_some_and(|(owner, _)| owner.id == track) =>
+            {
+                Some(selection.focus)
+            }
+            _ => None,
+        }
+    }
+
+    fn follow_detail(&mut self, view: &conductor::View) {
+        let target = self.detail_target(view);
+        if target.is_none() {
+            self.window.detail = false;
+        } else if target != self.last_detail_target && !self.window.mixer {
+            self.window.detail = true;
+        }
+        if self.window.detail {
+            self.window.mixer = false;
+        }
+        self.last_detail_target = target;
     }
 
     fn write_window(&mut self, closing: bool) {
@@ -151,6 +188,7 @@ impl eframe::App for Shell {
             self.epoch = view.epoch();
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection.clear();
+            self.last_detail_target = None;
             self.workspace.clipboard.reset_feedback();
             self.workspace.editors = Default::default();
             self.workspace.timeline = timeline::Timeline::default();
@@ -175,6 +213,7 @@ impl eframe::App for Shell {
             &mut self.workspace.selection,
             &mut self.window.detail,
         );
+        self.follow_detail(&view);
         super::discard_previous_input(root, changed, &mut self.previous_input_held);
         let playing = view.session.perf.playing;
         root.ctx()
