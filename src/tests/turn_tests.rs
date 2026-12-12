@@ -486,6 +486,7 @@ fn the_time_left_runs_out_at_the_bar_line_and_only_while_playing() {
         at,
         tick: 0.0,
         rate: 1920.0,
+        end: None,
     };
     let after = |ms| at + Duration::from_millis(ms);
     let ms = |left: Option<Duration>| left.map(|d| d.as_millis());
