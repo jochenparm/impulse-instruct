@@ -632,6 +632,19 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
         tick: 360,
         value: 0.75,
     };
+    let mut selection = super::EditSelection::default();
+    let mut editors = Editors::default();
+    editors.automation.select_on_open = true;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let empty = handle.view();
+    clip_frame(&ctx, &handle, &empty, vec![], None, |ui, data| {
+        editors
+            .automation
+            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+    });
+    selection.choose_insertion(&empty.session.project, 23_040);
+    let initial_insertion = selection.cursor;
     transact(
         &handle,
         vec![Command::SetAutomation {
@@ -641,11 +654,16 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
         }],
     );
     let original = handle.view();
-    let mut selection = super::EditSelection::default();
-    let mut editors = Editors::default();
+    clip_frame(&ctx, &handle, &original, vec![], None, |ui, data| {
+        editors
+            .automation
+            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+    });
+    assert_eq!(
+        selection.cursor, initial_insertion,
+        "a newly available lane is a passive update"
+    );
     editors.automation.select_on_open = true;
-    let ctx = Context::default();
-    ctx.enable_accesskit();
     clip_frame(&ctx, &handle, &original, vec![], None, |ui, data| {
         editors
             .automation
