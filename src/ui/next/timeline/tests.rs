@@ -719,3 +719,118 @@ fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_i
     timeline.refresh_selection(&handle.view(), 0.0, &mut selection, &mut window);
     assert!(!selection.has_placement(track.id, moved));
 }
+
+#[test]
+fn a_stationary_range_cannot_gain_the_track_below_its_endpoint() {
+    use crate::{command::Session, conductor};
+    use egui::{Context, Event, RawInput};
+    use serde_json::json;
+
+    let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Top"},
+            {"cmd":"add_track","name":"Middle"},
+            {"cmd":"add_track","name":"End"},
+            {"cmd":"add_track","name":"Untouched"},
+            {"cmd":"add_clip","track":2,"name":"End clip"},
+            {"cmd":"place_clip","clip":4,"start":960,"len":960},
+            {"cmd":"add_clip","track":3,"name":"Untouched clip"},
+            {"cmd":"place_clip","clip":5,"start":960,"len":960}
+        ]),
+    );
+    let view = handle.view();
+    let project = &view.session.project;
+    let frame = LaneFrame {
+        project,
+        view: &view,
+        upcoming: None,
+        handle: &handle,
+        bar: 3840,
+        grid: 240,
+        agent_preview: false,
+        origin: egui::Pos2::ZERO,
+    };
+    for shift in [false, true] {
+        for landing in [false, true] {
+            let ctx = Context::default();
+            let mut timeline = Timeline::default();
+            let mut selection = EditSelection::default();
+            let mut paint = |events, preview| {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let mut rows = Vec::new();
+                    let axis = Axis {
+                        first: 0.0,
+                        span: 3840.0,
+                        rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)),
+                    };
+                    for (i, track) in project.tracks.iter().enumerate() {
+                        // The preview below Middle occupies one row until it lands.
+                        let row = i + usize::from(preview && i >= 2);
+                        let lane = Rect::from_min_size(
+                            pos2(0.0, 20.0 + 60.0 * row as f32),
+                            vec2(400.0, 50.0),
+                        );
+                        rows.push((track.as_ref(), lane));
+                        timeline.lane(
+                            ui,
+                            Axis { rect: lane, ..axis },
+                            track,
+                            &frame,
+                            &mut selection,
+                        );
+                    }
+                    timeline.finish_band(ui, axis, &rows, &frame, &mut selection);
+                })
+                .textures_delta
+                .clear();
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            };
+            let start = pos2(50.0, 45.0);
+            let end = pos2(250.0, 225.0);
+            paint(
+                vec![Event::ModifiersChanged(egui::Modifiers {
+                    shift,
+                    ..Default::default()
+                })],
+                true,
+            );
+            paint(vec![Event::PointerMoved(start), button(start, true)], true);
+            paint(vec![Event::PointerMoved(end)], true);
+            paint(vec![], !landing);
+            paint(vec![button(end, false)], !landing);
+
+            if landing {
+                assert_eq!(
+                    selection.items,
+                    Items::None,
+                    "layout changed under the endpoint, shift={shift}"
+                );
+            } else if shift {
+                let end = &project.tracks[2];
+                assert_eq!(
+                    selection.items,
+                    Items::Placements(vec![(end.id, end.timeline[0])])
+                );
+            } else {
+                let Items::Time { tracks, .. } = &selection.items else {
+                    panic!("no time range")
+                };
+                assert_eq!(tracks, &[TrackId(0), TrackId(1), TrackId(2)]);
+            }
+        }
+    }
+}

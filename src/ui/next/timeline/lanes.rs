@@ -22,6 +22,51 @@ impl LaneFrame<'_> {
     }
 }
 
+pub(super) struct LaneBand {
+    track: TrackId,
+    band: Band,
+    // Rectangle in content coordinates and the items it covered on the last frame.
+    reached: Option<(Rect, BandTargets)>,
+}
+
+#[derive(PartialEq)]
+enum BandTargets {
+    Time(Vec<TrackId>, u32, u32),
+    Placements(Vec<(TrackId, Placement)>),
+}
+
+impl BandTargets {
+    fn at(area: Rect, rows: &[(&Track, Rect)], axis: Axis, grid: u32, extend: bool) -> Self {
+        if !extend {
+            let tracks = rows
+                .iter()
+                .filter(|(_, lane)| area.intersects(*lane))
+                .map(|(track, _)| track.id)
+                .collect();
+            let start = geometry::snap(axis.at(area.left()), grid);
+            let end = geometry::snap(axis.at(area.right()), grid);
+            return Self::Time(tracks, start, end);
+        }
+        let mut hits = Vec::new();
+        for &(track, lane) in rows {
+            let blocks = lane.shrink2(egui::Vec2::Y * SPACE_XS);
+            if area.intersects(blocks) {
+                hits.extend(
+                    track
+                        .timeline
+                        .iter()
+                        .filter(|p| {
+                            interval(axis, blocks, f64::from(p.start), f64::from(p.end()))
+                                .is_some_and(|block| area.intersects(block))
+                        })
+                        .map(|&p| (track.id, p)),
+                );
+            }
+        }
+        Self::Placements(hits)
+    }
+}
+
 impl Timeline {
     pub(super) fn lane(
         &mut self,
@@ -68,7 +113,11 @@ impl Timeline {
             |_, _| {},
         );
         if let Some(band) = Band::start(&lane_response, frame.origin) {
-            self.band = Some((track.id, band));
+            self.band = Some(LaneBand {
+                track: track.id,
+                band,
+                reached: None,
+            });
         }
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
@@ -257,14 +306,15 @@ impl Timeline {
         frame: &LaneFrame<'_>,
         selection: &mut EditSelection,
     ) {
-        let Some((pressed_track, band)) = self.band else {
+        let Some(mut drag) = self.band.take() else {
             return;
         };
         // A queued preview can move the pressed lane out from under the anchor.
+        let band = drag.band;
         let anchor = band.anchor(frame.origin);
         let anchored = rows
             .iter()
-            .any(|(track, lane)| track.id == pressed_track && lane.contains(anchor));
+            .any(|(track, lane)| track.id == drag.track && lane.contains(anchor));
         let clip = rows
             .iter()
             .fold(Rect::NOTHING, |bounds, (_, lane)| bounds.union(*lane))
@@ -273,40 +323,38 @@ impl Timeline {
             .then(|| band.bounds(ui, frame.origin, clip))
             .flatten()
         else {
-            self.band = None;
             return;
         };
-        Band::paint(ui, area);
-        if released {
-            self.band = None;
-            if band.extend {
-                let mut hits = Vec::new();
-                for &(track, lane) in rows {
-                    let blocks = lane.shrink2(egui::Vec2::Y * SPACE_XS);
-                    if !area.intersects(blocks) {
-                        continue;
-                    }
-                    hits.extend(
-                        track
-                            .timeline
-                            .iter()
-                            .filter(|p| {
-                                interval(axis, blocks, f64::from(p.start), f64::from(p.end()))
-                                    .is_some_and(|block| area.intersects(block))
-                            })
-                            .map(|&p| (track.id, p)),
-                    );
+        let targets_at = |area| BandTargets::at(area, rows, axis, frame.grid, band.extend);
+        let origin = frame.origin.to_vec2();
+        // Recheck the rectangle already traced before accepting more motion or a release.
+        // A preview can move rows at the far end even when the press stays on its track.
+        let targets = match drag.reached.take() {
+            Some((prior, expected)) => {
+                let prior = prior.translate(origin);
+                if targets_at(prior) != expected {
+                    return;
                 }
+                if prior == area {
+                    expected
+                } else {
+                    targets_at(area)
+                }
+            }
+            None => targets_at(area),
+        };
+        Band::paint(ui, area);
+        if !released {
+            drag.reached = Some((area.translate(-origin), targets));
+            self.band = Some(drag);
+            return;
+        }
+        match targets {
+            BandTargets::Placements(hits) => {
                 selection.placements(hits, true);
                 self.follow_placement(selection);
-            } else {
-                let tracks = rows
-                    .iter()
-                    .filter(|(_, lane)| area.intersects(*lane))
-                    .map(|(track, _)| track.id)
-                    .collect();
-                let start = geometry::snap(axis.at(area.left()), frame.grid);
-                let end = geometry::snap(axis.at(area.right()), frame.grid);
+            }
+            BandTargets::Time(tracks, start, end) => {
                 self.cursor = start;
                 selection.time(tracks, u64::from(start), u64::from(end));
             }
