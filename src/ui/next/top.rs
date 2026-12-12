@@ -202,8 +202,7 @@ impl Shell {
                     let menu = self.projects.menu(ui, p, card);
                     if !split.name {
                         // The mark alone still names the project.
-                        let name = status.name.as_deref().unwrap_or("Untitled");
-                        let name = format!("{name}, {}", saved(&status));
+                        let name = format!("{}, {}", status.name, folder_status(&status));
                         let card = menu.response;
                         card.ctx
                             .accesskit_node_builder(card.id, |n| n.set_label(name.as_str()));
