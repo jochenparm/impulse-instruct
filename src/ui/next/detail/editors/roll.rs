@@ -33,6 +33,7 @@ struct PitchEdit {
 pub(super) struct Roll {
     pub tools: scale::Tools,
     last_key: Option<(Option<crate::model::Key>, bool)>,
+    previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
     show_inspector: bool,
     pending: Option<(Field, f64)>,
@@ -174,6 +175,7 @@ impl Roll {
         let layout_key = (ctx.key, self.tools.folded);
         if self.last_key.replace(layout_key) != Some(layout_key) {
             self.cancel_gesture();
+            self.previous_pitch_rows = None;
         }
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
@@ -249,7 +251,37 @@ impl Roll {
             .filter(|_| self.tools.folded)
             .map(|key| music::scale_notes(key.root, key.scale));
         let axis = view.navigate(&response, rect, ctx, zoom, true, folded.as_deref());
-        let rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
+        let mut rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
+        // A shorter grid keeps the highest formerly visible selected pitch in view.
+        // Old and new bounds are MIDI pitches, even when the display skips scale degrees.
+        let high = rows.pitch(rect.left_top());
+        if let Some((old_low, old_high)) = self.previous_pitch_rows
+            && rows.low == old_low
+            && high < old_high
+            && let Some(pitch) = clip
+                .notes
+                .iter()
+                .filter(|n| selected_ids.contains(&n.id))
+                .map(|n| n.pitch)
+                .filter(|&p| p > high && p <= old_high)
+                .filter(|p| {
+                    folded
+                        .as_ref()
+                        .is_none_or(|all| all.binary_search(p).is_ok())
+                })
+                .max()
+        {
+            let below = rows.count - 1;
+            let low = folded.as_ref().map_or_else(
+                || pitch - below,
+                |all| {
+                    let index = all.partition_point(|&p| p < pitch);
+                    all[index - usize::from(below)]
+                },
+            );
+            rows = Rows::for_pitches(rect, low, tokens::SPACE_MD, folded.as_deref());
+        }
+        self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
