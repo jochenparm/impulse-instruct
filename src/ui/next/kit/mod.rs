@@ -12,6 +12,7 @@ mod tests;
 
 use super::tokens;
 use crate::ui::probe;
+pub(super) use click_input::press_serial;
 pub(in crate::ui) use click_input::{DragButtons, guarded_targets};
 use egui::{
     Button, Color32, Id, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
@@ -105,7 +106,7 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
     response: &Response,
     shown: T,
 ) -> bool {
-    clicked_target(response, 0, shown).is_some()
+    press_target(response, shown, egui::PointerButton::Primary).is_some() && response.clicked()
 }
 
 /// Call on every paint. A click returns the target the user pressed.
@@ -114,7 +115,8 @@ pub fn clicked_target<T: Clone + PartialEq + Send + Sync + 'static>(
     epoch: u64,
     shown: T,
 ) -> Option<T> {
-    press_target(response, epoch, shown, egui::PointerButton::Primary)
+    press_target(response, (epoch, shown), egui::PointerButton::Primary)
+        .map(|(_, target)| target)
         .filter(|_| response.clicked())
 }
 
@@ -122,11 +124,9 @@ pub fn clicked_target<T: Clone + PartialEq + Send + Sync + 'static>(
 /// even if egui receives both edges while painting a replacement.
 pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
     response: &Response,
-    epoch: u64,
     shown: T,
     button: egui::PointerButton,
 ) -> Option<T> {
-    let shown = (epoch, shown);
     let ctx = &response.ctx;
     let frame = ctx.cumulative_frame_nr();
     // A release can be followed by the next press in the same frame. Egui
@@ -210,7 +210,7 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
         (captured, target.generation)
     });
     click_input::painted(response, generation, button);
-    captured.map(|(_, pressed)| pressed)
+    captured
 }
 
 pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {

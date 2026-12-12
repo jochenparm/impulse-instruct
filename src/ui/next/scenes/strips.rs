@@ -78,7 +78,7 @@ impl Edits {
                     .unwrap_or(PointerButton::Primary)
             })
         });
-        let Some(owner) = kit::press_target(&response, self.epoch, owner, button) else {
+        let Some((_, owner)) = kit::press_target(&response, (self.epoch, owner), button) else {
             crate::ui::mixer_routing::forget_pan_click(&response);
             return None;
         };
