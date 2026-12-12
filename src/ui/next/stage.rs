@@ -208,9 +208,8 @@ fn scene_name<'a>(scene: Option<&'a Scene>, fallback: &'a str) -> &'a str {
 impl Stage<'_> {
     fn current_scene(&self) -> Option<&Scene> {
         let jam = self.band.sections.as_ref()?.current;
-        // What sounds, whoever launched it; the jam's own until a switch lands.
         self.project
-            .scene(sounding(self.view, self.project, self.tick, jam).or(jam)?)
+            .scene(sounding(self.view, self.project, self.tick, jam)?)
     }
 
     fn next_scene(&self) -> Option<&Scene> {
@@ -578,23 +577,30 @@ impl Stage<'_> {
     }
 }
 
-/// The scene that sounds at `tick`: each of its clips has landed and plays.
-/// Of several, the one launched last, then the fullest, then the jam's own.
+/// Prefer the latest launch, then the fullest scene, then the jam's own scene.
+/// Keep the jam title until clips land. An unresolved tie has no scene name.
 fn sounding(view: &View, project: &Project, tick: u64, jam: Option<SceneId>) -> Option<SceneId> {
-    project
+    let mut best = None;
+    let mut current = jam;
+    for scene in project
         .scenes
         .iter()
-        .filter_map(|scene| {
-            let launches = scene.clips.iter().map(|(track, clip)| {
-                view.active_at(*track, tick)
-                    .filter(|a| a.clip == *clip && a.launch <= tick)
-                    .map(|a| a.launch)
-            });
-            let last = launches.collect::<Option<Vec<_>>>()?.into_iter().max()?;
-            Some((last, scene.clips.len(), jam == Some(scene.id), scene.id))
-        })
-        .max()
-        .map(|(.., id)| id)
+        .filter(|scene| !scene.clips.is_empty())
+    {
+        let last = scene.clips.iter().try_fold(0, |last, (track, clip)| {
+            let active = view.active_at(*track, tick)?;
+            (active.clip == *clip && active.launch <= tick).then(|| last.max(active.launch))
+        });
+        let Some(last) = last else { continue };
+        let rank = (last, scene.clips.len(), jam == Some(scene.id));
+        if best.is_none_or(|previous| rank > previous) {
+            best = Some(rank);
+            current = Some(scene.id);
+        } else if best == Some(rank) {
+            current = None;
+        }
+    }
+    current
 }
 
 fn last_change<'a>(view: &'a View, name: &str) -> Option<&'a str> {
@@ -844,12 +850,12 @@ mod tests {
         let (agent, _sent) = agent::Handle::detached();
         let workspace = workspace(&handle, agent);
         let screen = Screen::new(vec2(1000.0, 700.0));
-        let stage = |tick, current, next| {
+        let stage = |tick, current: Option<_>, next| {
             handle.shared().clock.set(true, tick);
             workspace.agent.show(|s| {
                 s.jam = true;
                 s.sections = Some(Sections {
-                    current: Some(SceneId(current)),
+                    current: current.map(SceneId),
                     next: Some(SceneId(next)),
                     switch_bar: 1,
                     ..Sections::default()
@@ -860,12 +866,26 @@ mod tests {
             let name = |id: &str| shown[id].label.clone().unwrap();
             (name("stage.current"), name("stage.next"))
         };
-        assert_eq!(stage(BAR - 50.0, 4, 5), ("A".into(), "B".into()));
-        assert_eq!(stage(BAR + 10.0, 5, 7), ("C".into(), "D".into()));
+        assert_eq!(stage(BAR - 50.0, Some(4), 5), ("A".into(), "B".into()));
+        assert_eq!(stage(BAR + 10.0, Some(5), 7), ("C".into(), "D".into()));
         // The user's scene holds the jam's section and more: the fuller one sounds.
         handle.shared().clock.set(true, 2.0 * BAR - 100.0);
         submit(At::NextBar, json!([{ "cmd": "launch_scene", "scene": 10 }]));
-        assert_eq!(stage(2.0 * BAR + 10.0, 6, 7), ("Full".into(), "D".into()));
+        let tick = 2.0 * BAR + 10.0;
+        assert_eq!(stage(tick, Some(6), 7), ("Full".into(), "D".into()));
+
+        // Both scenes now describe exactly the same playing clips.
+        submit(
+            At::Now,
+            json!([
+                { "cmd": "add_scene", "name": "Full copy" },
+                { "cmd": "set_scene_clip", "scene": 11, "track": 0, "clip": 3 },
+                { "cmd": "set_scene_clip", "scene": 11, "track": 8, "clip": 9 }
+            ]),
+        );
+        assert_eq!(stage(tick, None, 7), ("Live clips".into(), "D".into()));
+        assert_eq!(stage(tick, Some(4), 7), ("Live clips".into(), "D".into()));
+        assert_eq!(stage(tick, Some(10), 7), ("Full".into(), "D".into()));
     }
 
     #[test]
