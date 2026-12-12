@@ -464,9 +464,13 @@ impl ProjectHistory {
     pub fn move_cursor(
         &mut self,
         action: CursorAction,
+        loaded_step: Option<u64>,
     ) -> Result<(Snapshot, String, String), Refusal> {
         let old = self.cursor();
-        let (id, state) = match action {
+        // A disk read already selected its step. A later source capture can
+        // change the preferred Redo child while the snapshot is in flight.
+        let destination = loaded_step.map_or(action, CursorAction::GoTo);
+        let (id, state) = match destination {
             CursorAction::Undo => self.tree.undo()?,
             CursorAction::Redo => self.tree.redo()?,
             CursorAction::GoTo(id) => (id, self.tree.go_to(id)?),
