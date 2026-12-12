@@ -6,7 +6,6 @@
 pub(crate) mod automation;
 mod bounce;
 pub mod devices;
-pub mod icon;
 pub(crate) mod instrument;
 mod meters;
 mod midi_file;

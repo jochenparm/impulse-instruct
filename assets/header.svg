@@ -1,89 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="240" viewBox="0 0 800 240">
-  <!-- Background: #0C0C0C (R=G=B=12) -->
-  <rect width="800" height="240" fill="#0C0C0C"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="208" viewBox="0 0 800 208" role="img" aria-labelledby="name">
+  <title id="name">Kapellmeister</title>
+  <defs>
+    <linearGradient id="face" x2=".28" y2="1">
+      <stop stop-color="#35312c"/>
+      <stop offset="1" stop-color="#211e1b"/>
+    </linearGradient>
+  </defs>
 
-  <!-- Title -->
-  <text x="400" y="52"
-        font-family="'Courier New', Courier, monospace"
-        font-size="36" fill="#B8B8B8" letter-spacing="8" text-anchor="middle">KAPELLMEISTER</text>
+  <rect x="1" y="1" width="798" height="206" rx="25" fill="#211e1b" stroke="#3a3530" stroke-width="2"/>
 
-  <!-- Tagline -->
-  <text x="400" y="78"
-        font-family="'Courier New', Courier, monospace"
-        font-size="11" fill="#383838" letter-spacing="3" text-anchor="middle">an AI-first MIDI sequencer and plugin host</text>
+  <g id="metronome" transform="translate(32 47) scale(.445)">
+    <rect x="5" y="6" width="246" height="246" rx="53" fill="#161412"/>
+    <rect x="5" y="4" width="246" height="241" rx="53" fill="url(#face)" stroke="#4a443d" stroke-width="2"/>
+    <path d="M66 189 98 68 Q101 56 113 56 H131 Q143 56 146 68 L178 189 Q181 201 168 201 H76 Q63 201 66 189Z" fill="#d9785b"/>
+    <path d="M84 178 112 72 Q113 69 117 69 H128 L100 178Z" fill="#e5a06e"/>
+    <path d="M120 169 184 75" stroke="#211e1b" stroke-width="23" stroke-linecap="round"/>
+    <path d="M120 169 184 75" stroke="#f3eee7" stroke-width="10" stroke-linecap="round"/>
+    <rect x="-12" y="-17" width="24" height="34" rx="5" transform="translate(165 103) rotate(34)" fill="#f3eee7"/>
+    <circle cx="120" cy="169" r="13" fill="#211e1b"/>
+    <circle cx="120" cy="169" r="6" fill="#cdb89c"/>
+  </g>
 
-  <!-- Horizontal rule: #282828 (R=G=B=40) -->
-  <line x1="60" y1="90" x2="740" y2="90" stroke="#282828" stroke-width="1"/>
+  <!-- Wordmark outlined from the bundled DM Sans so the drawing stays self-contained. -->
+  <g fill="#f3eee7" transform="translate(167 123) scale(.056 -.056)">
+      <path transform="translate(0)" d="M45 0V700H167V416L430 700H580L274 375L587 0H436L167 320V0Z"/>
+      <path transform="translate(557)" d="M203 -12Q144 -12 105.5 8.5Q67 29 48.5 63.0Q30 97 30 138Q30 186 54.5 220.5Q79 255 127.0 274.5Q175 294 246 294H373Q373 334 361.5 360.5Q350 387 326.5 399.5Q303 412 269 412Q228 412 198.0 392.5Q168 373 161 332H42Q47 387 77.5 426.0Q108 465 157.5 486.5Q207 508 269 508Q341 508 391.5 484.0Q442 460 468.5 414.5Q495 369 495 305V0H394L381 79H377Q362 56 343.5 39.0Q325 22 303.0 11.0Q281 0 256.0 -6.0Q231 -12 203 -12ZM240 84Q270 84 293.0 94.5Q316 105 332.5 123.5Q349 142 358.0 166.0Q367 190 369 216H259Q223 216 200.5 207.0Q178 198 168.0 183.0Q158 168 158 148Q158 128 168.0 113.5Q178 99 196.5 91.5Q215 84 240 84Z"/>
+      <path transform="translate(1070)" d="M45 -200V496H147L154 407H158Q178 439 206.0 461.5Q234 484 269.0 496.0Q304 508 344 508Q415 508 467.5 474.0Q520 440 548.5 381.5Q577 323 577 248Q577 173 548.5 114.5Q520 56 466.5 22.0Q413 -12 338 -12Q277 -12 234.0 12.0Q191 36 167 69V-200ZM310 88Q354 88 386.5 108.5Q419 129 436.5 164.5Q454 200 454 248Q454 295 436.5 330.5Q419 366 386.5 386.5Q354 407 310 407Q267 407 234.0 386.5Q201 366 183.0 330.5Q165 295 165 248Q165 200 183.0 164.5Q201 129 234.0 108.5Q267 88 310 88Z"/>
+      <path transform="translate(1655)" d="M280 -12Q205 -12 147.5 20.5Q90 53 57.5 110.5Q25 168 25 245Q25 323 57.0 382.0Q89 441 146.5 474.5Q204 508 281 508Q355 508 410.0 475.5Q465 443 496.0 389.0Q527 335 527 267Q527 257 526.5 244.5Q526 232 525 219H113V297H404Q401 350 366.5 381.0Q332 412 281 412Q244 412 212.5 396.0Q181 380 163.0 346.5Q145 313 145 262V233Q145 187 162.5 154.5Q180 122 211.0 104.5Q242 87 279 87Q320 87 347.5 105.5Q375 124 389 155H512Q499 108 466.5 70.0Q434 32 387.0 10.0Q340 -12 280 -12Z"/>
+      <path transform="translate(2185)" d="M45 0V700H167V0Z"/>
+      <path transform="translate(2380)" d="M45 0V700H167V0Z"/>
+      <path transform="translate(2575)" d="M40 0V496H146L157 413H161Q184 461 225.0 484.5Q266 508 319 508Q357 508 388.0 497.5Q419 487 443.0 465.5Q467 444 483 409H487Q514 457 556.0 482.5Q598 508 661 508Q717 508 759.0 482.5Q801 457 824.0 406.5Q847 356 847 281V0H727V270Q727 336 701.0 370.5Q675 405 620 405Q586 405 560.0 390.5Q534 376 519.0 345.5Q504 315 504 270V0H383V270Q383 336 357.5 370.5Q332 405 278 405Q247 405 220.5 387.5Q194 370 178.0 337.0Q162 304 162 256V0Z"/>
+      <path transform="translate(3440)" d="M280 -12Q205 -12 147.5 20.5Q90 53 57.5 110.5Q25 168 25 245Q25 323 57.0 382.0Q89 441 146.5 474.5Q204 508 281 508Q355 508 410.0 475.5Q465 443 496.0 389.0Q527 335 527 267Q527 257 526.5 244.5Q526 232 525 219H113V297H404Q401 350 366.5 381.0Q332 412 281 412Q244 412 212.5 396.0Q181 380 163.0 346.5Q145 313 145 262V233Q145 187 162.5 154.5Q180 122 211.0 104.5Q242 87 279 87Q320 87 347.5 105.5Q375 124 389 155H512Q499 108 466.5 70.0Q434 32 387.0 10.0Q340 -12 280 -12Z"/>
+      <path transform="translate(3970)" d="M56 0V496H178V0ZM117 568Q83 568 61.5 588.5Q40 609 40 640Q40 671 61.5 691.5Q83 712 117 712Q151 712 172.5 691.5Q194 671 194 640Q194 610 172.5 589.0Q151 568 117 568Z"/>
+      <path transform="translate(4187)" d="M244 -12Q180 -12 130.0 9.5Q80 31 50.5 69.0Q21 107 15 157H137Q142 137 154.5 119.5Q167 102 189.0 90.5Q211 79 243 79Q272 79 291.0 87.5Q310 96 319.0 109.5Q328 123 328 139Q328 159 315.0 171.5Q302 184 277.0 193.0Q252 202 218 211Q187 220 154.0 230.0Q121 240 93.5 255.5Q66 271 49.5 295.5Q33 320 33 357Q33 399 56.5 433.0Q80 467 124.5 487.5Q169 508 230 508Q317 508 369.5 467.5Q422 427 431 354H316Q311 384 288.5 400.0Q266 416 230 416Q192 416 171.5 401.0Q151 386 151 364Q151 349 163.5 338.0Q176 327 200.0 319.5Q224 312 259 301Q311 287 354.0 271.0Q397 255 423.0 227.5Q449 200 449 151Q450 104 425.0 67.0Q400 30 354.0 9.0Q308 -12 244 -12Z"/>
+      <path transform="translate(4639)" d="M258 0Q208 0 170.0 16.0Q132 32 111.0 69.0Q90 106 90 170V401H5V496H90L104 627H212V496H347V401H212V169Q212 129 228.0 114.0Q244 99 283 99H343V0Z"/>
+      <path transform="translate(4975)" d="M280 -12Q205 -12 147.5 20.5Q90 53 57.5 110.5Q25 168 25 245Q25 323 57.0 382.0Q89 441 146.5 474.5Q204 508 281 508Q355 508 410.0 475.5Q465 443 496.0 389.0Q527 335 527 267Q527 257 526.5 244.5Q526 232 525 219H113V297H404Q401 350 366.5 381.0Q332 412 281 412Q244 412 212.5 396.0Q181 380 163.0 346.5Q145 313 145 262V233Q145 187 162.5 154.5Q180 122 211.0 104.5Q242 87 279 87Q320 87 347.5 105.5Q375 124 389 155H512Q499 108 466.5 70.0Q434 32 387.0 10.0Q340 -12 280 -12Z"/>
+      <path transform="translate(5505)" d="M40 0V496H144L155 388H159Q182 440 207.5 466.0Q233 492 266.0 500.0Q299 508 342 508V380H309Q274 380 246.0 371.5Q218 363 199.5 345.5Q181 328 171.5 300.5Q162 273 162 234V0Z"/>
+  </g>
 
-  <!--
-    Piano keyboard: 2 octaves C3–C5, 15 white keys.
-    White key: width=35, gap=1 → stride=36. Height=88. rx=2.
-    Black key: width=20, height=54. rx=1. stroke="#000000" stroke-width="1".
-    All positions are RELATIVE to the group translate(130, 100).
-    Black key left = gap_center − 10 = n*36 + 35.5 − 10 = n*36 + 25.5 → floor to n*36+25.
-      C#: 25, D#: 61, F#: 133, G#: 169, A#: 205 (octave 4: each +252)
-  -->
-  <g transform="translate(130, 100)">
-
-    <!-- ── White keys (drawn first, behind black keys) ── -->
-    <rect x="0"   y="0" width="35" height="88" rx="2" fill="#3366DD" stroke="#000000" stroke-width="1"/><!-- C3  -->
-    <rect x="36"  y="0" width="35" height="88" rx="2" fill="#33AA66" stroke="#000000" stroke-width="1"/><!-- D3  -->
-    <rect x="72"  y="0" width="35" height="88" rx="2" fill="#DDCC22" stroke="#000000" stroke-width="1"/><!-- E3  -->
-    <rect x="108" y="0" width="35" height="88" rx="2" fill="#EE8822" stroke="#000000" stroke-width="1"/><!-- F3  -->
-    <rect x="144" y="0" width="35" height="88" rx="2" fill="#EE3366" stroke="#000000" stroke-width="1"/><!-- G3  -->
-    <rect x="180" y="0" width="35" height="88" rx="2" fill="#9966CC" stroke="#000000" stroke-width="1"/><!-- A3  -->
-    <rect x="216" y="0" width="35" height="88" rx="2" fill="#4433AA" stroke="#000000" stroke-width="1"/><!-- B3  -->
-    <rect x="252" y="0" width="35" height="88" rx="2" fill="#3366DD" stroke="#000000" stroke-width="1"/><!-- C4  -->
-    <rect x="288" y="0" width="35" height="88" rx="2" fill="#33AA66" stroke="#000000" stroke-width="1"/><!-- D4  -->
-    <rect x="324" y="0" width="35" height="88" rx="2" fill="#DDCC22" stroke="#000000" stroke-width="1"/><!-- E4  -->
-    <rect x="360" y="0" width="35" height="88" rx="2" fill="#EE8822" stroke="#000000" stroke-width="1"/><!-- F4  -->
-    <rect x="396" y="0" width="35" height="88" rx="2" fill="#EE3366" stroke="#000000" stroke-width="1"/><!-- G4  -->
-    <rect x="432" y="0" width="35" height="88" rx="2" fill="#9966CC" stroke="#000000" stroke-width="1"/><!-- A4  -->
-    <rect x="468" y="0" width="35" height="88" rx="2" fill="#4433AA" stroke="#000000" stroke-width="1"/><!-- B4  -->
-    <rect x="504" y="0" width="35" height="88" rx="2" fill="#3366DD" stroke="#000000" stroke-width="1"/><!-- C5  -->
-
-    <!-- ── White key note labels (bottom of each key) ── -->
-    <text x="17"  y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">C3</text>
-    <text x="53"  y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">D</text>
-    <text x="89"  y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">E</text>
-    <text x="125" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">F</text>
-    <text x="161" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">G</text>
-    <text x="197" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">A</text>
-    <text x="233" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">B</text>
-    <text x="269" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">C4</text>
-    <text x="305" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">D</text>
-    <text x="341" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">E</text>
-    <text x="377" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">F</text>
-    <text x="413" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">G</text>
-    <text x="449" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">A</text>
-    <text x="485" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">B</text>
-    <text x="521" y="83" font-family="monospace" font-size="8" fill="#0C0C0C" opacity="0.55" text-anchor="middle">C5</text>
-
-    <!-- ── Black keys (drawn on top of white keys) ── -->
-    <!-- Octave 3: C#=25, D#=61, F#=133, G#=169, A#=205 -->
-    <rect x="25"  y="0" width="20" height="54" rx="1" fill="#2299BB" stroke="#000000" stroke-width="1"/><!-- C#3 -->
-    <rect x="61"  y="0" width="20" height="54" rx="1" fill="#88CC22" stroke="#000000" stroke-width="1"/><!-- D#3 -->
-    <rect x="133" y="0" width="20" height="54" rx="1" fill="#DD4422" stroke="#000000" stroke-width="1"/><!-- F#3 -->
-    <rect x="169" y="0" width="20" height="54" rx="1" fill="#CC1144" stroke="#000000" stroke-width="1"/><!-- G#3 -->
-    <rect x="205" y="0" width="20" height="54" rx="1" fill="#7744BB" stroke="#000000" stroke-width="1"/><!-- A#3 -->
-    <!-- Octave 4: add 252 -->
-    <rect x="277" y="0" width="20" height="54" rx="1" fill="#2299BB" stroke="#000000" stroke-width="1"/><!-- C#4 -->
-    <rect x="313" y="0" width="20" height="54" rx="1" fill="#88CC22" stroke="#000000" stroke-width="1"/><!-- D#4 -->
-    <rect x="385" y="0" width="20" height="54" rx="1" fill="#DD4422" stroke="#000000" stroke-width="1"/><!-- F#4 -->
-    <rect x="421" y="0" width="20" height="54" rx="1" fill="#CC1144" stroke="#000000" stroke-width="1"/><!-- G#4 -->
-    <rect x="457" y="0" width="20" height="54" rx="1" fill="#7744BB" stroke="#000000" stroke-width="1"/><!-- A#4 -->
-
-    <!-- ── Black key note labels (near bottom of black key) ── -->
-    <text x="35"  y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">C#</text>
-    <text x="71"  y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">D#</text>
-    <text x="143" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">F#</text>
-    <text x="179" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">G#</text>
-    <text x="215" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">A#</text>
-    <text x="287" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">C#</text>
-    <text x="323" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">D#</text>
-    <text x="395" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">F#</text>
-    <text x="431" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">G#</text>
-    <text x="467" y="49" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">A#</text>
-
+  <g id="sequence" transform="translate(525 56)">
+    <rect x="0" y="0" width="235" height="96" rx="13" fill="#161412"/>
+    <path d="M14 32h207M14 64h207" stroke="#2a2723"/>
+    <path d="M47 8v80m48-80v80m48-80v80m48-80v80" stroke="#2a2723" stroke-dasharray="2 4"/>
+    <g fill="#d9785b">
+      <rect x="12" y="17" width="28" height="7" rx="3.5"/>
+      <rect x="60" y="11" width="20" height="7" rx="3.5"/>
+      <rect x="84" y="17" width="15" height="7" rx="3.5"/>
+      <rect x="108" y="14" width="39" height="7" rx="3.5"/>
+    </g>
+    <g fill="#8dbbd0">
+      <rect x="36" y="42" width="50" height="7" rx="3.5"/>
+      <rect x="96" y="50" width="16" height="7" rx="3.5"/>
+      <rect x="120" y="42" width="37" height="7" rx="3.5"/>
+    </g>
+    <g fill="#98b27e">
+      <rect x="12" y="74" width="58" height="7" rx="3.5"/>
+      <rect x="84" y="79" width="17" height="7" rx="3.5"/>
+      <rect x="108" y="74" width="49" height="7" rx="3.5"/>
+    </g>
+    <g fill="none" stroke="#ad66ef" stroke-width="1.5">
+      <rect x="179" y="15" width="38" height="7" rx="3.5"/>
+      <rect x="191" y="38" width="26" height="7" rx="3.5"/>
+      <rect x="179" y="77" width="38" height="7" rx="3.5"/>
+    </g>
+    <path d="M167 4V92" stroke="#f3eee7" stroke-width="2"/>
+    <path d="M162 3h10v4l-5 5-5-5Z" fill="#f3eee7"/>
   </g>
 </svg>
