@@ -148,14 +148,54 @@ impl Drag {
 }
 
 impl Timeline {
-    pub(super) fn locators(
+    pub(in crate::ui::next) fn add_at_cursor(&mut self, handle: &Handle, project: &Project) {
+        self.command(
+            handle,
+            "Add locator",
+            vec![Command::AddMarker {
+                tick: self.cursor,
+                name: format!("Locator {}", project.markers.len() + 1),
+            }],
+        );
+    }
+
+    pub(super) fn locator_context(
         &mut self,
-        ui: &Ui,
+        response: &Response,
         axis: Axis,
-        markers: Rect,
-        brace: Rect,
         source: &header::Source<'_>,
     ) {
+        if response.secondary_clicked()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let grid = self
+                .grid
+                .ticks(source.project.tempo.bar_ticks(), source.project.tempo.num);
+            self.locator_at = Some((source.epoch, geometry::snap(axis.at(p.x), grid)));
+        }
+        response.context_menu(|ui| {
+            let Some((epoch, tick)) = self.locator_at else {
+                ui.close();
+                return;
+            };
+            if epoch != source.epoch {
+                ui.close();
+                return;
+            }
+            let entry = super::super::kit::shortcuts::Action::AddLocator.entry();
+            if kit::button(ui, "timeline.marker.add", entry.label)
+                .on_hover_text(entry.tip(ui.ctx()))
+                .clicked()
+            {
+                self.cursor = tick;
+                self.add_at_cursor(source.handle, source.project);
+                self.locator_at = None;
+                ui.close();
+            }
+        });
+    }
+
+    pub(super) fn locators(&mut self, ui: &Ui, axis: Axis, source: &header::Source<'_>) {
         let header::Source {
             project,
             handle,
@@ -164,15 +204,9 @@ impl Timeline {
         let grid = self
             .grid
             .ticks(project.tempo.bar_ticks(), project.tempo.num);
-        let loc = ui.interact(
-            markers,
-            ui.scope_id().with("timeline.markers"),
-            Sense::click_and_drag(),
-        );
-        named(
-            &loc,
-            "timeline.markers",
-            "Locators · select a flag or drag it to move",
+        let brace = Rect::from_min_max(
+            pos2(axis.rect.left(), axis.rect.top() + SPACE_LG),
+            pos2(axis.rect.right(), axis.rect.top() + SPACE_XL),
         );
         let lp = ui.interact(
             brace,
@@ -184,56 +218,20 @@ impl Timeline {
             "timeline.loop.brace",
             "Loop brace · drag to create, move or resize",
         );
-        let origin = ui.input(|i| i.pointer.press_origin());
+        self.locator_context(&lp, axis, source);
         let tick = ui.ctx().pointer_latest_pos().map(|pos| axis.at(pos.x));
-        let pressed = ui.input(|i| i.pointer.primary_pressed());
         if self.ruler_drag.as_ref().is_some_and(|d| d.epoch != epoch) {
             self.ruler_drag = None;
         }
-        let hit = self.flags(
-            ui,
-            Axis {
-                rect: markers,
-                ..axis
-            },
-            project,
-            origin.or(loc.interact_pointer_pos()),
-            grid,
-        );
-        if ui.input(|i| i.pointer.secondary_pressed()) {
-            self.marker_press = hit
-                .filter(|_| loc.is_pointer_button_down_on() || loc.secondary_clicked())
-                .cloned();
-        }
-        if loc.secondary_clicked() {
-            self.locator_menu = self
-                .marker_press
-                .take()
-                .filter(|before| hit.is_some_and(|m| m.same_target(before)))
-                .map(|before| Menu {
-                    name: before.name.clone(),
-                    before,
-                    epoch,
-                });
-        }
-        self.locator_actions(&loc, source);
-        if loc.clicked()
-            && let Some(m) = hit
+        let flag_stopped = self.flags(ui, axis, source, grid);
+        if lp.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && let Some(p) = lp.interact_pointer_pos()
         {
-            self.cursor = m.tick;
-        }
-        if pressed && let Some(p) = origin {
-            let target = if loc.is_pointer_button_down_on() {
-                hit.map(|m| Target::Marker(m.clone()))
-            } else if lp.is_pointer_button_down_on() {
-                let part = Part::at(axis, p.x, project.loop_region);
-                Some(Target::Loop(project.loop_region, part))
-            } else {
-                None
-            };
-            self.ruler_drag = target.map(|target| Drag {
+            let part = Part::at(axis, p.x, project.loop_region);
+            self.ruler_drag = Some(Drag {
                 epoch,
-                target,
+                target: Target::Loop(project.loop_region, part),
                 origin: axis.at(p.x),
             });
         }
@@ -241,7 +239,7 @@ impl Timeline {
         if let Some(region) = draft.or(project.loop_region) {
             paint_brace(ui, axis, brace, region);
         }
-        if (lp.drag_stopped() || loc.drag_stopped())
+        if (lp.drag_stopped() || flag_stopped)
             && let Some(d) = self.ruler_drag.take()
             && let Some(tick) = tick
         {
@@ -308,18 +306,11 @@ impl Timeline {
         }
     }
 
-    fn flags<'a>(
-        &self,
-        ui: &Ui,
-        axis: Axis,
-        project: &'a Project,
-        pointer: Option<egui::Pos2>,
-        grid: u32,
-    ) -> Option<&'a Marker> {
+    fn flags(&mut self, ui: &Ui, axis: Axis, source: &header::Source<'_>, grid: u32) -> bool {
         let row = axis.rect;
+        let mut stopped = false;
         let paint = ui.painter_at(row);
-        let mut hit = None;
-        for m in &project.markers {
+        for m in &source.project.markers {
             let at = match (&self.ruler_drag, ui.ctx().pointer_latest_pos()) {
                 (Some(d), Some(p)) if matches!(&d.target, Target::Marker(old) if old.same_target(m)) => {
                     d.marker_tick(m, axis.at(p.x), grid)
@@ -335,7 +326,7 @@ impl Timeline {
                 pos2(x, row.top()),
                 pos2(
                     (x + galley.size().x + SPACE_SM * 2.0).min(row.right()),
-                    row.bottom() - SPACE_XS,
+                    row.top() + SPACE_LG,
                 ),
             );
             paint.rect_filled(flag, RADIUS_MARKER, CONTROL);
@@ -345,12 +336,48 @@ impl Timeline {
                 galley,
                 TEXT,
             );
-            marker(ui, &format!("timeline.marker.{}", m.id.0), &m.name, flag);
-            if pointer.is_some_and(|p| flag.contains(p)) {
-                hit = Some(m);
+            let id = format!("timeline.marker.{}", m.id.0);
+            let flag = ui.interact(flag, ui.scope_id().with(&id), Sense::click_and_drag());
+            named(&flag, &id, &m.name);
+            if flag.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.primary_pressed())
+                && let Some(p) = flag.interact_pointer_pos()
+            {
+                self.ruler_drag = Some(Drag {
+                    epoch: source.epoch,
+                    target: Target::Marker(m.clone()),
+                    origin: axis.at(p.x),
+                });
             }
+            if (flag.is_pointer_button_down_on() || flag.secondary_clicked())
+                && ui.input(|i| i.pointer.secondary_pressed())
+            {
+                self.marker_press = Some(m.clone());
+            }
+            if flag.secondary_clicked() {
+                self.locator_menu = self
+                    .marker_press
+                    .take()
+                    .filter(|before| m.same_target(before))
+                    .map(|before| Menu {
+                        name: before.name.clone(),
+                        before,
+                        epoch: source.epoch,
+                    });
+            }
+            if self
+                .locator_menu
+                .as_ref()
+                .is_some_and(|mnu| mnu.before.id == m.id)
+            {
+                self.locator_actions(&flag, source);
+            }
+            if flag.clicked() {
+                self.cursor = m.tick;
+            }
+            stopped |= flag.drag_stopped();
         }
-        hit
+        stopped
     }
 }
 
@@ -375,11 +402,7 @@ impl Part {
 fn paint_brace(ui: &Ui, axis: Axis, brace: Rect, region: LoopRegion) {
     if let Some(rect) = interval(axis, brace, f64::from(region.start), f64::from(region.end)) {
         let paint = ui.painter_at(brace);
-        paint.hline(
-            rect.x_range(),
-            rect.center().y,
-            Stroke::new(STROKE_WIDTH, TEXT_MUTED),
-        );
+        paint.rect_filled(rect, RADIUS_MARKER, LINE_STRONG);
         marker(ui, "timeline.loop.region", "Move loop", rect);
         for (id, x, name) in [
             ("start", axis.x(region.start), "Loop start"),

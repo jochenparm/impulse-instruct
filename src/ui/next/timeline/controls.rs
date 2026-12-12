@@ -1,4 +1,3 @@
-use super::super::state::ZOOM;
 use super::*;
 use egui::DragValue;
 
@@ -74,7 +73,7 @@ impl Timeline {
     pub(super) fn toolbar(
         &mut self,
         ui: &mut Ui,
-        state: &mut WindowState,
+        state: &WindowState,
         handle: &Handle,
         project: &Project,
         view: &View,
@@ -114,18 +113,6 @@ impl Timeline {
                 }
             });
             probe::identify(&menu.response, "timeline.snap");
-            for (id, name, factor) in [
-                ("timeline.zoom.out", "−", 0.8),
-                ("timeline.zoom.in", "+", 1.25),
-            ] {
-                if kit::button(ui, id, name)
-                    .on_hover_text(if factor < 1.0 { "Zoom out" } else { "Zoom in" })
-                    .clicked()
-                {
-                    state.timeline_zoom =
-                        (state.timeline_zoom * factor).clamp(*ZOOM.start(), *ZOOM.end());
-                }
-            }
             if kit::button(ui, "track.add", "+ Track").clicked() {
                 self.add_track(handle, project, state);
             }
@@ -134,34 +121,6 @@ impl Timeline {
             let arrange = egui::containers::menu::MenuButton::new("Arrange").config(form);
             let (menu, _) = arrange.ui(ui, |ui| {
                 ui.set_min_width(TIMELINE_LABEL_WIDTH);
-                ui.horizontal(|ui| {
-                    let mut first = (self.first / f64::from(bar)).floor() as u32 + 1;
-                    if field(
-                        ui,
-                        "timeline.viewport.first",
-                        "First bar",
-                        DragValue::new(&mut first).range(1..=(u32::MAX / bar).max(1)),
-                    )
-                    .changed()
-                    {
-                        self.first = f64::from((first - 1) * bar);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    let mut bars = 8.0 / state.timeline_zoom;
-                    if field(
-                        ui,
-                        "timeline.viewport.bars",
-                        "Bars shown",
-                        DragValue::new(&mut bars)
-                            .range((8.0 / *ZOOM.end())..=(8.0 / *ZOOM.start()))
-                            .speed(0.1),
-                    )
-                    .changed()
-                    {
-                        state.timeline_zoom = 8.0 / bars;
-                    }
-                });
                 let section = ui.menu_button("Append section", |ui| {
                     field(
                         ui,

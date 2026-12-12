@@ -120,6 +120,7 @@ impl Shell {
         projects: Option<&projects::Handle>,
     ) -> bool {
         match action {
+            Action::AddLocator => self.window.view == View::Timeline,
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
             Action::Undo => view.undo.is_some(),
@@ -178,6 +179,10 @@ impl Shell {
                     role: None,
                 },
             ),
+            Action::AddLocator => self
+                .workspace
+                .timeline
+                .add_at_cursor(handle, view.project_at(handle.clock().1)),
             Action::AddScene => handle.user(
                 "Add scene",
                 Command::AddScene {
