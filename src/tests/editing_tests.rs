@@ -727,3 +727,183 @@ fn split_clip_refuses_a_tick_outside_the_clip_and_follows_owners_and_locks() {
     ));
     assert!(run(s, Author::User, at(960)).is_ok());
 }
+
+// ─── inserting and deleting time ─────────────────────────────────────────────
+
+/// Track 0 with clip 1 placed over 0..3840 and 7680..11520, the tempo 100
+/// from 3840 and 140 from 9600, and the loop over 1920..9600.
+fn song() -> Session {
+    edit(
+        Session::default(),
+        json!([
+            { "cmd": "add_track", "name": "Keys" },
+            { "cmd": "add_clip", "track": 0 },
+            { "cmd": "place_clip", "clip": 1, "start": 0, "len": 3840 },
+            { "cmd": "place_clip", "clip": 1, "start": 7680, "len": 3840 },
+            { "cmd": "set_tempo_change", "tick": 3840, "bpm": 100 },
+            { "cmd": "set_tempo_change", "tick": 9600, "bpm": 140 },
+            { "cmd": "set_loop_region", "region": { "start": 1920, "end": 9600 } },
+        ]),
+    )
+}
+
+/// (start, len, offset) of track 0's placements, the tempo changes, the
+/// project's tempo and the loop region.
+type Times = (
+    Vec<(u32, u32, u32)>,
+    Vec<(u32, f64)>,
+    f64,
+    Option<(u32, u32)>,
+);
+
+fn times(s: &Session) -> Times {
+    let p = &s.project;
+    (
+        p.tracks[0]
+            .timeline
+            .iter()
+            .map(|p| (p.start, p.len, p.offset))
+            .collect(),
+        p.tempo_changes.iter().map(|c| (c.tick, c.bpm)).collect(),
+        p.tempo.bpm,
+        p.loop_region.map(|r| (r.start, r.end)),
+    )
+}
+
+fn time(s: Session, cmd: &str, at: u32, len: u32) -> Session {
+    let field = if cmd == "insert_time" { "at" } else { "from" };
+    edit(s, json!([{ "cmd": cmd, field: at, "len": len }]))
+}
+
+#[test]
+fn inserted_time_moves_what_follows_and_splits_a_placement_across_it() {
+    assert_eq!(
+        times(&time(song(), "insert_time", 1920, 960)),
+        (
+            vec![(0, 1920, 0), (2880, 1920, 1920), (8640, 3840, 0)],
+            vec![(4800, 100.0), (10560, 140.0)],
+            120.0,
+            Some((2880, 10560))
+        )
+    );
+    // At a placement's end nothing is split, and the loop around it grows.
+    assert_eq!(
+        times(&time(song(), "insert_time", 3840, 960)),
+        (
+            vec![(0, 3840, 0), (8640, 3840, 0)],
+            vec![(4800, 100.0), (10560, 140.0)],
+            120.0,
+            Some((1920, 10560))
+        )
+    );
+    // What sounded after the point sounds as late as the time inserted.
+    let before = heard(&arranged(), 8000);
+    let after = heard(&time(arranged(), "insert_time", 2880, 960), 9000);
+    let moved: Vec<_> = before
+        .into_iter()
+        .map(|(frame, e)| (if frame >= 2880 { frame + 960 } else { frame }, e))
+        .collect();
+    assert_eq!(after, moved);
+}
+
+#[test]
+fn deleted_time_cuts_what_lies_inside_and_keeps_the_tempo_after_the_cut() {
+    assert_eq!(
+        times(&time(song(), "delete_time", 1920, 7680)),
+        (
+            vec![(0, 1920, 0), (1920, 1920, 1920)],
+            vec![(1920, 140.0)],
+            120.0,
+            None
+        )
+    );
+    // From the song's start, the tempo that played after the cut becomes
+    // the project's.
+    assert_eq!(
+        times(&time(song(), "delete_time", 0, 3840)),
+        (
+            vec![(3840, 3840, 0)],
+            vec![(5760, 140.0)],
+            100.0,
+            Some((0, 5760))
+        )
+    );
+    // A cut inside one placement leaves its two ends side by side.
+    assert_eq!(
+        times(&time(song(), "delete_time", 2000, 1000)).0,
+        [(0, 2000, 0), (2000, 840, 3000), (6680, 3840, 0)]
+    );
+    // A cut where the tempo does not change adds no change.
+    assert_eq!(
+        times(&time(song(), "delete_time", 4000, 1000)).1,
+        [(3840, 100.0), (8600, 140.0)]
+    );
+}
+
+#[test]
+fn time_refuses_nothing_to_insert_or_delete_and_running_past_the_end() {
+    let s = song();
+    for cmd in [
+        json!([{ "cmd": "insert_time", "at": 0, "len": 0 }]),
+        json!([{ "cmd": "delete_time", "from": 0, "len": 0 }]),
+        json!([{ "cmd": "delete_time", "from": u32::MAX, "len": 2 }]),
+    ] {
+        assert!(
+            refusal(&s, Author::User, cmd.clone()).contains("at least one tick"),
+            "{cmd}"
+        );
+    }
+    let far = edit(
+        s,
+        json!([{ "cmd": "place_clip", "clip": 1, "start": u32::MAX - 1000, "len": 500 }]),
+    );
+    assert_eq!(
+        refusal(
+            &far,
+            Author::User,
+            json!([{ "cmd": "insert_time", "at": 0, "len": 960 }])
+        ),
+        "the timeline would run past its end"
+    );
+}
+
+#[test]
+fn the_producer_moves_every_track_in_time_a_player_only_its_own_and_locks_hold() {
+    let s = edit(
+        two_placements(),
+        json!([
+            { "cmd": "add_track", "name": "Drums" },
+            { "cmd": "add_clip", "track": 3 },
+            { "cmd": "place_clip", "clip": 4, "start": 0, "len": 3840 },
+            { "cmd": "set_owner", "track": 0, "owner": "Pianist" },
+            { "cmd": "set_owner", "track": 3, "owner": "Drummer" },
+        ]),
+    );
+    for cmd in ["insert_time", "delete_time"] {
+        let field = if cmd == "insert_time" { "at" } else { "from" };
+        let early = json!([{ "cmd": cmd, field: 0, "len": 960 }]);
+        let late = json!([{ "cmd": cmd, field: 5000, "len": 960 }]);
+        assert!(
+            run(s.clone(), agent("Producer"), early.clone()).is_ok(),
+            "{cmd}"
+        );
+        assert!(
+            refusal(&s, agent("Pianist"), early.clone()).contains("belongs to Drummer"),
+            "{cmd}"
+        );
+        assert!(
+            run(s.clone(), agent("Pianist"), late).is_ok(),
+            "{cmd}: only its own move"
+        );
+        let lock = json!([{ "cmd": "lock", "target": { "kind": "track", "id": 3 } }]);
+        let locked = edit(s.clone(), lock);
+        assert!(
+            matches!(
+                run(locked.clone(), agent("Producer"), early.clone()),
+                Err(Refusal::Locked(LockTarget::Track(TrackId(3))))
+            ),
+            "{cmd}"
+        );
+        assert!(run(locked, Author::User, early).is_ok(), "{cmd}");
+    }
+}

@@ -431,6 +431,12 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             "joined the placements from tick {from} to tick {to} on {} into one clip",
             track_name(*track)
         ),
+        Command::InsertTime { at, len } => {
+            format!("inserted {len} ticks of time at tick {at} of the timeline")
+        }
+        Command::DeleteTime { from, len } => {
+            format!("deleted {len} ticks of time from tick {from} of the timeline")
+        }
         Command::SetLoopRegion { region } => match region {
             Some(r) => format!("looped timeline ticks {} to {}", r.start, r.end),
             None => "turned off the timeline loop".into(),
