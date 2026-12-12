@@ -520,6 +520,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
                     .collect();
                 Ok(Arc::new(Track {
                     id: doc.id,
+                    allocation: Default::default(),
                     name: doc.name,
                     color: doc.color,
                     role: doc.role,

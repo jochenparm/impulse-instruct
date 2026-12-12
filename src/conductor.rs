@@ -2086,9 +2086,21 @@ impl Conductor {
                         target.allocation.clone_from(&source.allocation);
                     }
                 }
-                // An insert or bus created in both snapshots has one runtime identity.
+                // A track, insert or bus created in both snapshots has one identity,
+                // even where the queued bar numbered it differently.
                 for (actual, earlier) in applied.created.iter().zip(&replay.created) {
-                    if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
+                    if let (Created::Track(id), Created::Track(earlier)) = (actual, earlier)
+                        && let Some(track) = self.session.project.track(*id)
+                        && let Some(before) = replay
+                            .session
+                            .project
+                            .tracks
+                            .iter_mut()
+                            .find(|t| t.id == *earlier)
+                    {
+                        Arc::make_mut(before).allocation = track.allocation.clone();
+                    } else if let (Created::Insert(id), Created::Insert(earlier)) =
+                        (actual, earlier)
                         && let Some((_, _, insert)) = self.session.project.insert(*id)
                         && let Some(slot) = replay.session.project.insert_mut(*earlier)
                     {

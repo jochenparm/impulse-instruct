@@ -236,6 +236,11 @@ impl StripMix {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
+    /// Edits and undo snapshots retain the allocation; a new track receives
+    /// its own, even under an id an undone track had. Its unit value keeps
+    /// equality structural. See [`Project::track_by_allocation`].
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
     pub name: String,
     /// Index into the track palette.
     #[serde(
@@ -291,6 +296,7 @@ impl Track {
     pub fn new(id: TrackId, name: String, role: Role) -> Self {
         Self {
             id,
+            allocation: Arc::default(),
             name,
             color: 0,
             role,
@@ -521,6 +527,15 @@ impl Project {
     }
     pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+
+    /// The track with this allocation, whatever id it has here: the same
+    /// track can be numbered differently before and after a queued bar, and
+    /// an id can belong to a replacement after an undo.
+    pub(crate) fn track_by_allocation(&self, allocation: &Arc<()>) -> Option<&Arc<Track>> {
+        self.tracks
+            .iter()
+            .find(|t| Arc::ptr_eq(&t.allocation, allocation))
     }
 
     pub(crate) fn instrument(&self, track: TrackId) -> Option<&Instrument> {
