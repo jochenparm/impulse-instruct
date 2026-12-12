@@ -56,6 +56,23 @@ the user has.
 cargo test style   # the catalogue parses and resolves
 ```
 
+## Posting evidence publicly
+
+Run anything you paste into a review or issue comment through
+`scripts/scrub` first:
+
+```bash
+cargo test 2>&1 | scripts/scrub --trim 40 > public.txt
+scripts/scrub --check app.log    # only say whether it would pass
+```
+
+It turns home and checkout paths, user, host and device names, addresses,
+process numbers and times of day into placeholders. It refuses rather than
+leak: if a key or token, a home path or a dollar amount is still there, it
+prints nothing and exits with 2. It cannot know everything that identifies
+you, so read the result before posting. Never paste keys, spend, or anything
+about people. Its tests: `python3 -I scripts/test-scrub.py`.
+
 ## Questions or issues
 
 Open an issue with steps to reproduce, or a use case for a feature request.
