@@ -921,6 +921,11 @@ fn a_clap_replacement_keeps_native_edits_with_their_sound() {
                         .any(|n| matches!(n, Notice::ParamsChanged)),
                     "new preset rescan was lost"
                 );
+            } else {
+                assert!(
+                    s.helper.notices.iter().take(at_reply).any(source_value),
+                    "the supervisor needs the flushed gesture before the state reply"
+                );
             }
         } else {
             assert!(

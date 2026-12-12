@@ -377,13 +377,13 @@ impl Backend for Vst3Backend {
         state::save(&self.component, &self.controller)
     }
 
-    fn set_state(&mut self, blob: &[u8]) -> Result<(), String> {
+    fn set_state(&mut self, blob: &[u8]) -> Result<Vec<Notice>, String> {
         // Older automation must not overwrite what is restored.
         self.sync_from_audio();
         state::restore(&self.component, &self.controller, blob)?;
         // "Values changed" in answer to our own restore is no news.
         self.handler.forget_restart(kParamValuesChanged);
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {
