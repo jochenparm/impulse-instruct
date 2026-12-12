@@ -387,3 +387,94 @@ fn guarded_agent_card_undo_refuses_a_later_deferred_sound() {
         .unwrap();
     assert_eq!(saved.seeds(), vec![(slot, "synth".to_owned(), bytes)]);
 }
+
+#[test]
+fn a_deferred_sound_arriving_during_a_cold_move_stays_on_its_source() {
+    use crate::command::{Command, Session};
+    use crate::conductor::{CursorAction, history::Snapshot, spawn};
+    use crate::engine::supervisor::{SettledState, SlotKey};
+    use crate::model::TrackId;
+    use crate::projects::journal::{JournalEvent, LARGE_STATE_BYTES};
+    use std::{sync::Arc, time::Duration};
+
+    let wait = Duration::from_secs(5);
+    let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    let (journal, events) = crossbeam_channel::unbounded();
+    handle.attach_journal(journal);
+    handle.sound_engine(1);
+    let edit = |label: &str, cmds: Vec<Command>| {
+        handle
+            .submit(super::journal_tests::tx_by(Author::User, label, cmds))
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+    };
+    let track = TrackId(0);
+    let slot = SlotKey::Instrument { track };
+    edit(
+        "Bass",
+        vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track,
+                plugin: Some("synth".into()),
+            },
+        ],
+    );
+    let settle = |sequence, bytes, deferred| {
+        let view = handle.view();
+        handle.settled_sound(SettledState {
+            engine_instance: 1,
+            sequence,
+            epoch: view.epoch(),
+            revision: view.session.project.rev,
+            slot,
+            slot_instance: 1,
+            plugin: "synth".into(),
+            previous: None,
+            bytes,
+            deferred,
+        });
+        // A FIFO acknowledgement without a storage boundary or revision change.
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+    };
+    settle(1, Some(vec![1]), None);
+    let cold = handle.view();
+    let snapshot = Snapshot::new(cold.session.project.clone(), cold.history_sounds.seeds());
+    assert_eq!(cold.history_sounds.seeds()[0].2, [1]);
+    for n in 0..=crate::conductor::UNDO_DEPTH {
+        edit(
+            "Tempo",
+            vec![Command::SetTempo {
+                bpm: 100.0 + (n % 40) as f64,
+            }],
+        );
+    }
+
+    let from = handle.view().current_step;
+    let going = handle.move_history(CursorAction::GoTo(cold.current_step));
+    let load = loop {
+        if let JournalEvent::LoadStep(id, done) = events.recv_timeout(wait).unwrap() {
+            assert_eq!(id, cold.current_step);
+            break done;
+        }
+    };
+    settle(2, None, Some(Arc::from(vec![7; LARGE_STATE_BYTES + 1])));
+    load(Ok(snapshot));
+    let reason = going.recv_timeout(wait).unwrap().unwrap_err();
+    assert!(reason.contains("Another edit landed"), "{reason}");
+    let captured = handle.view();
+    let step = captured
+        .history_tree
+        .iter()
+        .find(|step| step.id == captured.current_step)
+        .unwrap();
+    assert_eq!(step.parent, Some(from));
+    assert_eq!(
+        captured.history_sounds.seeds()[0].2,
+        vec![7; LARGE_STATE_BYTES + 1]
+    );
+}

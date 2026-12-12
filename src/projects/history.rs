@@ -127,7 +127,7 @@ impl Catalog {
             ids.insert(oid.clone(), id);
             result.insert(id, parent, oid, author, label, rev);
         }
-        result.cursor = Some(*ids.get(head).ok_or("Missing project cursor".to_owned())?);
+        let cursor = *ids.get(head).ok_or("Missing project cursor".to_owned())?;
         for (name, oid) in tags {
             let id = ids
                 .get(&oid)
@@ -147,6 +147,8 @@ impl Catalog {
                 }
             }
         }
+        // A landed edit can advance main beyond the last saved cursor move.
+        result.moved(cursor, result.choices_at(cursor));
         Ok(result)
     }
 
