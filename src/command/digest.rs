@@ -359,35 +359,35 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::DuplicateClip { clip } => format!("duplicated {}", clip_name(*clip)),
         Command::Quantize {
             clip,
-            notes,
+            ids,
             grid,
             strength,
             ends,
         } => format!(
             "quantized {} in {} to {grid} ticks at {:.0} %{}",
-            which(notes),
+            which(ids),
             clip_name(*clip),
             strength * 100.0,
             if *ends { ", ends too" } else { "" }
         ),
         Command::Transpose {
             clip,
-            notes,
+            ids,
             semitones,
         } => format!(
             "transposed {} in {} by {semitones} semitones",
-            which(notes),
+            which(ids),
             clip_name(*clip)
         ),
         Command::Humanize {
             clip,
-            notes,
+            ids,
             timing,
             velocity,
             ..
         } => format!(
             "humanized {} in {} by up to {timing} ticks and {velocity} velocity",
-            which(notes),
+            which(ids),
             clip_name(*clip)
         ),
         Command::SplitClip { clip, at } => format!("split {} at tick {at}", clip_name(*clip)),
@@ -477,8 +477,8 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
 }
 
 /// The notes an edit names: some by id, or all of them.
-fn which(notes: &Option<Vec<u32>>) -> String {
-    match notes {
+fn which(ids: &Option<Vec<u32>>) -> String {
+    match ids {
         Some(ids) => format!("{} notes", ids.len()),
         None => "every note".into(),
     }

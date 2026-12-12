@@ -381,7 +381,7 @@ pub enum Command {
     Quantize {
         clip: ClipId,
         /// Ids of the notes to quantize; every note when absent.
-        notes: Option<Vec<u32>>,
+        ids: Option<Vec<u32>>,
         #[schemars(range(min = 1))]
         grid: u32,
         #[schemars(range(min = 0.0, max = 1.0))]
@@ -392,7 +392,7 @@ pub enum Command {
     Transpose {
         clip: ClipId,
         /// Ids of the notes to transpose; every note when absent.
-        notes: Option<Vec<u32>>,
+        ids: Option<Vec<u32>>,
         semitones: i32,
     },
     /// Loosen notes: each start moves by up to `timing` ticks and each
@@ -402,7 +402,7 @@ pub enum Command {
     Humanize {
         clip: ClipId,
         /// Ids of the notes to humanize; every note when absent.
-        notes: Option<Vec<u32>>,
+        ids: Option<Vec<u32>>,
         timing: u32,
         velocity: u8,
         seed: u32,

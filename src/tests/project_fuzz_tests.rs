@@ -239,12 +239,12 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
                       "color": rng.next(u32::from(crate::model::TRACK_COLORS) + 1) }),
         67 => json!({ "cmd": "duplicate_clip", "clip": clip }),
         // A grid of nothing and a strength past 1 now and then are refused.
-        68 => json!({ "cmd": "quantize", "clip": clip, "notes": some.clone(),
+        68 => json!({ "cmd": "quantize", "clip": clip, "ids": some.clone(),
                       "grid": rng.of(&[json!(0), json!(1), json!(240), json!(960), json!(7000)]),
                       "strength": f64::from(rng.next(6)) / 4.0, "ends": on }),
-        69 => json!({ "cmd": "transpose", "clip": clip, "notes": some.clone(),
+        69 => json!({ "cmd": "transpose", "clip": clip, "ids": some.clone(),
                       "semitones": i64::from(rng.next(49)) - 24 }),
-        70 => json!({ "cmd": "humanize", "clip": clip, "notes": some.clone(),
+        70 => json!({ "cmd": "humanize", "clip": clip, "ids": some.clone(),
                       "timing": rng.next(2000), "velocity": rng.next(128), "seed": rng.next(1000) }),
         71 => {
             let start = rng.next(8) * 3840;
