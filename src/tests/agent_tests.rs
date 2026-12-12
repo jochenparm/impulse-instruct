@@ -493,6 +493,36 @@ fn stopping_a_producer_edit_waiting_for_its_bar_prevents_the_commit() {
 }
 
 #[test]
+fn stopping_a_producer_edit_waiting_for_its_bar_takes_it_out_of_what_comes_next() {
+    let handle = conductor();
+    user(&handle, "Play", Command::Play);
+    handle.shared().clock.set(true, 1_000.0);
+    let agents = two_requests(
+        &handle,
+        vec![
+            calls(&[("set_tempo", json!({ "bpm": 97 }))]).into(),
+            says("Changed.").into(),
+        ],
+    );
+    let asked = agents.ask("set the tempo to 97");
+    let deadline = std::time::Instant::now() + WAIT;
+    while handle.view().upcoming.is_none() {
+        assert!(std::time::Instant::now() < deadline, "the queued tempo");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    asked.cancel.cancel();
+    // The bar line is never reached: the stop alone ends the turn.
+    let (landed, lines) = asked.answer.recv_timeout(WAIT).unwrap();
+    assert!(!landed, "{lines:?}");
+    assert_eq!(notes(&lines), ["Cancelled; nothing was changed."]);
+    assert!(
+        handle.view().upcoming.is_none(),
+        "the stopped edit still comes"
+    );
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+}
+
+#[test]
 fn stopping_a_waiting_request_leaves_the_running_one_alone() {
     let handle = conductor();
     let agents = two_requests(
