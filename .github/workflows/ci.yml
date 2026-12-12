@@ -115,6 +115,11 @@ jobs:
           path: ${{ runner.temp }}/bundles
       - name: Run compiled suites with their matching helper
         run: |
+          # Keep disposable project writes off the runner disk. The fixtures execute Git scripts.
+          fixtures=$(mktemp -d /tmp/km-unit.XXXXXXXX)
+          sudo mount -t tmpfs -o "size=512M,mode=0700,uid=$(id -u),nodev,nosuid,exec" tmpfs "$fixtures"
+          trap 'sudo umount "$fixtures" && rmdir "$fixtures"' EXIT
+          export TMPDIR="$fixtures"
           for suite in workspace lv2; do
             tar -xf "$RUNNER_TEMP/bundles/$suite.tar"
             python3 .github/ci/test-bundles.py run "$suite"
