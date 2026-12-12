@@ -18,7 +18,7 @@ use crate::conductor;
 use crate::engine::supervisor::SlotKey;
 use crate::model::TrackId;
 use crate::projects::file::Content;
-use crate::projects::journal::{Journal, JournalEvent, JournalOpts, reopen_repo};
+use crate::projects::journal::{Journal, JournalEvent, JournalHandle, JournalOpts, reopen_repo};
 
 fn project_with_sound() -> (Session, Vec<crate::engine::supervisor::Seed>) {
     let setup = tx_by(
@@ -1528,10 +1528,33 @@ fn retry_history_read(blocked_arg: &str) {
     journal.flush(wait).unwrap();
     let file = dir.join("project.json");
     let before = std::fs::read(&file).unwrap();
+    let fault = block_history_read(&root, &journal, blocked_arg);
+    let queued = edits.next().unwrap();
+    tx.send(landed(queued.clone(), 2, "Queued")).unwrap();
+    assert!(journal.flush(wait).is_err());
+    assert!(!journal.status().history_enabled);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    std::fs::remove_file(fault).unwrap();
+    wait_until("queued edit saved after history inspection", wait, || {
+        journal.status().history_enabled && std::fs::read(&file).unwrap() != before
+    });
+    journal.flush(wait).unwrap();
+    assert!(git_out(&dir, &["log", "-1", "--format=%s", "main"]).contains("Queued"));
+    checkpoint_after_recovery(&journal, queued);
+    journal.close(None, wait);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn block_history_read(
+    root: &Path,
+    journal: &JournalHandle,
+    blocked_arg: &str,
+) -> std::path::PathBuf {
     let fault = root.join("blocked-argument");
     std::fs::write(&fault, format!("{blocked_arg}\n")).unwrap();
     write_script(
-        &root,
+        root,
         "returning-git",
         r#"#!/bin/sh
 fault="${0%/*}/blocked-argument"
@@ -1547,33 +1570,34 @@ fi
 exec git "$@"
 "#,
     );
-    wait_until("injected history read failure", wait, || {
-        journal
-            .status()
-            .last_error
-            .is_some_and(|why| why.contains("history read failed"))
-    });
-    let queued = edits.next().unwrap();
-    tx.send(landed(queued.clone(), 2, "Queued")).unwrap();
-    assert!(journal.flush(wait).is_err());
-    assert!(!journal.status().history_enabled);
-    assert_eq!(std::fs::read(&file).unwrap(), before);
+    wait_until(
+        "injected history read failure",
+        Duration::from_secs(8),
+        || {
+            journal
+                .status()
+                .last_error
+                .is_some_and(|why| why.contains("history read failed"))
+        },
+    );
+    fault
+}
 
-    std::fs::remove_file(fault).unwrap();
-    wait_until("queued edit saved after history inspection", wait, || {
-        journal.status().history_enabled && std::fs::read(&file).unwrap() != before
-    });
-    journal.flush(wait).unwrap();
-    assert!(git_out(&dir, &["log", "-1", "--format=%s", "main"]).contains("Queued"));
+fn checkpoint_after_recovery(journal: &JournalHandle, session: Session) {
     let (reply, result) = crossbeam_channel::bounded(1);
-    tx.send(JournalEvent::Persist {
-        session: Box::new(queued),
-        states: crate::projects::sound::SoundUpdate::Stored,
-        checkpoint: Some(("Saved again".into(), Author::User)),
-        reply,
-    })
-    .unwrap();
-    result.recv_timeout(wait).unwrap().unwrap();
+    journal
+        .sender()
+        .send(JournalEvent::Persist {
+            session: Box::new(session),
+            states: crate::projects::sound::SoundUpdate::Stored,
+            checkpoint: Some(("Saved again".into(), Author::User)),
+            reply,
+        })
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(8))
+        .unwrap()
+        .unwrap();
     assert!(
         journal
             .status()
@@ -1581,6 +1605,133 @@ exec git "$@"
             .iter()
             .any(|name| name == "Saved again")
     );
+}
+
+#[test]
+fn recovering_history_replays_each_conductor_step_in_order() {
+    for query in [
+        "refs/tags/checkpoints/",
+        "--glob=refs/kapellmeister/lines/*",
+    ] {
+        queue_conductor_steps(query, false);
+    }
+}
+
+#[test]
+fn recovering_history_rejects_an_unrelated_cursor_with_identical_files() {
+    queue_conductor_steps("--glob=refs/kapellmeister/lines/*", true);
+}
+
+fn queue_conductor_steps(query: &str, change_head: bool) {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("git-resume-steps");
+    let dir = root.join("project");
+    let wait = Duration::from_secs(10);
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: root.join("returning-git"),
+            ..Default::default()
+        },
+    );
+    let (h, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    h.attach_journal(journal.sender());
+    h.open(Session::default(), Vec::new(), Author::Api, "Open")
+        .recv_timeout(wait)
+        .unwrap();
+    let tempo = |bpm| {
+        h.submit(tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo { bpm }],
+        ))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+        h.view().current_step
+    };
+    let base = tempo(111.0);
+    journal.flush(wait).unwrap();
+    let file = dir.join("project.json");
+    let disk_tempo = || {
+        let project: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        project["tempo"]["bpm"].as_f64().unwrap()
+    };
+    assert_eq!(disk_tempo(), 111.0);
+    let saved = std::fs::read(&file).unwrap();
+    let fault = block_history_read(&root, &journal, query);
+    let first = tempo(122.0);
+    let last = tempo(133.0);
+    assert!(
+        journal
+            .flush(wait)
+            .unwrap_err()
+            .contains("history read failed")
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+    if change_head {
+        // Even a step numbered like the newest queued edit is not the base we saved.
+        git_out(
+            &dir,
+            &[
+                "-c",
+                "user.name=Writer",
+                "-c",
+                "user.email=w@x",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                &format!("External change\n\nExternal change\n\nRevision: 70\nStep: {last}"),
+            ],
+        );
+    }
+    let head = git_out(&dir, &["rev-parse", "main"]);
+    std::fs::remove_file(fault).unwrap();
+    wait_until("history inspected again", wait, || {
+        let status = journal.status();
+        status.history_enabled
+            || status
+                .history_off_reason
+                .is_some_and(|s| s.contains("Reopen"))
+    });
+    if change_head {
+        assert!(!journal.status().history_enabled);
+        assert_eq!(git_out(&dir, &["rev-parse", "main"]), head);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+    } else {
+        journal.flush(wait).unwrap();
+        assert_eq!(disk_tempo(), 133.0);
+        assert_eq!(git_out(&dir, &["rev-parse", "main~2"]), head);
+        for (reference, id) in [("main~2", base), ("main~1", first), ("main", last)] {
+            let message = git_out(&dir, &["log", "-1", "--format=%B", reference]);
+            assert!(
+                message.trim_end().ends_with(&format!("Step: {id}")),
+                "{message}"
+            );
+        }
+        checkpoint_after_recovery(&journal, h.view().session.clone());
+        assert_eq!(
+            git_out(
+                &dir,
+                &["rev-parse", "refs/tags/checkpoint/Saved%20again^{}"]
+            ),
+            git_out(&dir, &["rev-parse", "main"])
+        );
+        for (id, bpm) in [(first, 122.0), (last, 133.0)] {
+            h.go_to(id).recv_timeout(wait).unwrap().unwrap();
+            journal.flush(wait).unwrap();
+            assert_eq!(disk_tempo(), bpm);
+        }
+    }
     journal.close(None, wait);
+    let recovered = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(
+        recovered.content.project.tempo.bpm,
+        if change_head { 111.0 } else { 133.0 }
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
