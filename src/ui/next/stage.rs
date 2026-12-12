@@ -217,7 +217,7 @@ impl Stage<'_> {
     }
 
     fn bar(&self) -> u64 {
-        self.view.bars(self.project).bar_of(self.tick)
+        self.view.bars(self.tick as f64).bar_of(self.tick)
     }
 
     fn countdown(&self) -> String {
@@ -265,11 +265,9 @@ impl Stage<'_> {
     }
 
     fn clock(&self, ui: &mut Ui) {
-        let bars = self.view.bars(self.project);
-        let bar = bars.bar_of(self.tick);
+        let bars = self.view.bars(self.tick as f64);
         let (num, den) = bars.signature_at(self.tick);
-        let beats = u64::from(num);
-        let beat = (self.tick - bars.tick_of_bar(bar)) * beats / bars.ticks_per_bar(bar) + 1;
+        let beat = bars.beat_at(self.tick);
         style::panel()
             .inner_margin(t::SPACE_MD as i8)
             .show(ui, |ui| {

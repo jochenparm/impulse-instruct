@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::render::TrackPlay;
-use crate::model::{Meter, Project, SongTransport, TrackId};
+use crate::model::{Cycle, Meter, Project, SongTransport, TrackId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongPlay {
@@ -14,6 +14,8 @@ pub struct SongPlay {
     pub looped: bool,
     pub timeline: bool,
     loop_from: u64,
+    /// The loop's passes in the song's bars, worked out once here.
+    cycle: Option<Cycle>,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
 }
@@ -71,12 +73,14 @@ impl SongPlay {
             bars += u64::from(slot.bars);
             length = meter.tick_of_bar(bars);
         }
+        let looped = project.song.looped;
         (length > 0).then_some(Self {
             start: transport.start,
             length,
-            looped: project.song.looped,
+            looped,
             timeline: false,
             loop_from: 0,
+            cycle: looped.then(|| meter.looped(0, length).cycle).flatten(),
             boundaries,
             lanes,
         })
@@ -112,12 +116,16 @@ impl SongPlay {
         }
         boundaries.sort_unstable();
         boundaries.dedup();
+        let length = u64::from(region.map_or_else(|| project.timeline_end(), |r| r.end));
+        let loop_from = region.map_or(0, |r| u64::from(r.start));
+        let meter = project.meter();
         Self {
             start: transport.start,
-            length: u64::from(region.map_or_else(|| project.timeline_end(), |r| r.end)),
-            loop_from: region.map_or(0, |r| u64::from(r.start)),
+            length,
+            loop_from,
             looped: region.is_some(),
             timeline: true,
+            cycle: region.and_then(|_| meter.looped(loop_from, length).cycle),
             boundaries,
             lanes,
         }
@@ -147,7 +155,7 @@ impl SongPlay {
     pub fn bars<'a>(&self, meter: Meter<'a>) -> Meter<'a> {
         Meter {
             start: self.start,
-            cycle: self.looped.then_some((self.loop_from, self.length)),
+            cycle: self.cycle,
             ..meter
         }
     }

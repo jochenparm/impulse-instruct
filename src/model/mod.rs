@@ -16,7 +16,7 @@ pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
 pub mod meter;
-pub use meter::{Meter, MeterChange};
+pub use meter::{Cycle, Meter, MeterChange};
 pub mod tempo;
 pub use tempo::tempo_at;
 
