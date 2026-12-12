@@ -1,0 +1,363 @@
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::{editing_tests::edit, timeline_tests::rendered};
+use crate::command::Session;
+use crate::model::{AutoPoint, Automation, ParamTarget, TrackId, routing::Msg};
+use crate::sequencer::render::{EventKind, Events, RenderState, compile_playback, render_block};
+
+fn keys() -> Session {
+    edit(
+        Session::default(),
+        json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"bars":1,"notes":[{"start":0,"len":12,"pitch":60}]},
+            {"cmd":"launch_clip","clip":1},
+            {"cmd":"play"}
+        ]),
+    )
+}
+
+fn lane(kind: Value, points: Value) -> Value {
+    json!({"cmd":"set_midi_lane","clip":1,"lane":kind,"points":points})
+}
+
+fn cc(controller: u8, value: u8) -> Msg {
+    Msg::Control {
+        channel: 0,
+        controller,
+        value,
+    }
+}
+
+fn expression(kind: EventKind) -> Option<Msg> {
+    match kind {
+        EventKind::Expression(e) => Some(e.message()),
+        _ => None,
+    }
+}
+
+fn messages(s: &Session, block: u32, ticks: u32) -> Vec<(u32, Msg)> {
+    rendered(s, block, ticks)
+        .into_iter()
+        .filter_map(|(at, k)| Some((at, expression(k)?)))
+        .collect()
+}
+
+#[test]
+fn bank_then_program_then_automation_then_expression_then_note() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(
+                json!({"kind":"cc","controller":74}),
+                json!([{"tick":0,"value":65}])
+            ),
+            lane(json!({"kind":"program"}), json!([{"tick":0,"value":12}])),
+            lane(
+                json!({"kind":"cc","controller":32}),
+                json!([{"tick":0,"value":5}])
+            ),
+            lane(
+                json!({"kind":"cc","controller":0}),
+                json!([{"tick":0,"value":4}])
+            ),
+            lane(
+                json!({"kind":"channel_pressure"}),
+                json!([{"tick":0,"value":85}])
+            ),
+            lane(
+                json!({"kind":"poly_pressure","key":60}),
+                json!([{"tick":0,"value":27}])
+            )
+        ]),
+    );
+    let mut snap = compile_playback(&s.project, &s.perf, None);
+    snap.tracks[0].automation = Arc::new(vec![Automation {
+        target: ParamTarget {
+            insert: None,
+            id: 8,
+        },
+        points: vec![AutoPoint {
+            tick: 0,
+            value: 0.75,
+        }],
+    }]);
+    let mut state = RenderState::default();
+    state.play_from(0.);
+    let mut events = Events::with_capacity(16);
+    render_block(&snap, None, &mut state, 128, 48_000., &mut events);
+    let block = events.as_slice();
+    assert_eq!(block.len(), 8);
+    assert!(block.iter().all(|e| e.track == TrackId(0) && e.frame == 0));
+    assert_eq!(expression(block[0].kind), Some(cc(0, 4)));
+    assert_eq!(expression(block[1].kind), Some(cc(32, 5)));
+    assert_eq!(
+        expression(block[2].kind),
+        Some(Msg::Program {
+            channel: 0,
+            program: 12
+        })
+    );
+    assert!(matches!(
+        block[3].kind,
+        EventKind::Param {
+            id: 8,
+            value: 0.75,
+            ..
+        }
+    ));
+    assert_eq!(expression(block[4].kind), Some(cc(74, 65)));
+    assert_eq!(
+        expression(block[5].kind),
+        Some(Msg::ChannelPressure {
+            channel: 0,
+            value: 85
+        })
+    );
+    assert_eq!(
+        expression(block[6].kind),
+        Some(Msg::PolyPressure {
+            channel: 0,
+            key: 60,
+            value: 27
+        })
+    );
+    assert!(matches!(block[7].kind, EventKind::NoteOn { pitch: 60, .. }));
+}
+
+#[test]
+fn linear_messages_obey_the_64th_grid_and_only_changed_midi_values_sound() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(
+                json!({"kind":"cc","controller":2}),
+                json!([
+                    {"tick":5,"value":10,"shape":"linear"},
+                    {"tick":125,"value":12},
+                    {"tick":135,"value":12},
+                    {"tick":140,"value":11}
+                ])
+            ),
+            lane(
+                json!({"kind":"pitch_bend"}),
+                json!([
+                    {"tick":0,"value":-8192,"shape":"linear"},
+                    {"tick":120,"value":8191}
+                ])
+            )
+        ]),
+    );
+    let bend = |value| Msg::PitchBend { channel: 0, value };
+    for block in [1, 17, 64, 256] {
+        assert_eq!(
+            messages(&s, block, 200),
+            [
+                (0, bend(-8192)),
+                (5, cc(2, 10)),
+                (30, bend(-4096)),
+                (35, cc(2, 11)),
+                (60, bend(-1)),
+                (90, bend(4095)),
+                (95, cc(2, 12)),
+                (120, bend(8191)),
+                (140, cc(2, 11))
+            ],
+            "block {block}"
+        );
+    }
+}
+
+#[test]
+fn a_seek_chases_known_values_before_the_first_note_and_stop_sends_no_controllers() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(json!({"kind":"cc","controller":11}), json!([{"tick":60,"value":21},{"tick":180,"value":65}])),
+            lane(json!({"kind":"cc","controller":12}), json!([{"tick":240,"value":73}])),
+            {"cmd":"add_notes","clip":1,"notes":[{"start":120,"len":32,"pitch":64}]}
+        ]),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(16);
+    for _ in 0..2 {
+        state.play_from(120.);
+        render_block(&snap, None, &mut state, 16, 1920., &mut out);
+        assert_eq!(out.as_slice().len(), 2);
+        assert_eq!(expression(out.as_slice()[0].kind), Some(cc(11, 21)));
+        assert!(matches!(
+            out.as_slice()[1].kind,
+            EventKind::NoteOn { pitch: 64, .. }
+        ));
+        state.stop();
+        render_block(&snap, None, &mut state, 16, 1920., &mut out);
+        assert!(
+            out.as_slice()
+                .iter()
+                .all(|e| matches!(e.kind, EventKind::NoteOff { .. }))
+        );
+    }
+}
+
+#[test]
+fn timeline_offsets_and_nonzero_loop_starts_chase_each_lane_on_the_landing_sample() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(json!({"kind":"cc","controller":7}), json!([{"tick":10,"value":1},{"tick":130,"value":2},{"tick":230,"value":3}])),
+            {"cmd":"place_clip","clip":1,"start":100,"offset":100,"len":640},
+            {"cmd":"set_loop_region","region":{"start":150,"end":300}},
+            {"cmd":"play_timeline"}
+        ]),
+    );
+    for block in [1, 83, 512] {
+        assert_eq!(
+            messages(&s, block, 512),
+            [
+                (100, cc(7, 1)),
+                (130, cc(7, 2)),
+                (230, cc(7, 3)),
+                (300, cc(7, 2)),
+                (380, cc(7, 3)),
+                (450, cc(7, 2))
+            ],
+            "block {block}"
+        );
+    }
+}
+
+#[test]
+fn the_second_half_keeps_the_ramp_grid_when_the_cut_is_between_samples() {
+    let source = edit(
+        keys(),
+        json!([lane(
+            json!({"kind":"cc","controller":11}),
+            json!([{"tick":0,"value":0,"shape":"linear"},{"tick":300,"value":100}])
+        )]),
+    );
+    let s = edit(
+        source.clone(),
+        json!([
+            {"cmd":"split_clip","clip":1,"at":107},
+            {"cmd":"launch_clip","clip":2}
+        ]),
+    );
+    let expected: Vec<_> = messages(&source, 257, 320)
+        .into_iter()
+        .filter(|(tick, _)| *tick >= 107)
+        .map(|(tick, msg)| (tick - 107, msg))
+        .collect();
+    for block in [1, 13, 64, 256] {
+        let heard = messages(&s, block, 213);
+        assert_eq!(heard[0], (0, cc(11, 36)));
+        assert_eq!(&heard[1..], expected);
+    }
+
+    // Editing the endpoint replaces the cut line, including its sampling grid.
+    let (_, cut) = s.project.clip(crate::model::ClipId(2)).unwrap();
+    let lane = crate::model::MidiLane::Control { controller: 11 };
+    let mut points: Vec<_> = cut.midi_lane(lane).collect();
+    points[1].value = 0;
+    let edited = edit(
+        s,
+        json!([{"cmd":"set_midi_lane","clip":2,"lane":lane,"points":points}]),
+    );
+    assert_eq!(
+        messages(&edited, 13, 40),
+        [(0, cc(11, 36)), (30, cc(11, 30))]
+    );
+}
+
+#[test]
+fn repeated_placements_share_the_compiled_lanes() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(json!({"kind":"program"}), json!([{"tick":0,"value":7}])),
+            {"cmd":"place_clip","clip":1,"start":0,"len":3840},
+            {"cmd":"place_clip","clip":1,"start":3840,"len":3840},
+            {"cmd":"play_timeline"}
+        ]),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let lane = &snap.song.as_ref().unwrap().lanes[&TrackId(0)];
+    assert!(Arc::ptr_eq(&lane[0].midi, &lane[1].midi));
+}
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_loopback_clip_expression_uses_the_tracks_channel_before_the_attack() {
+    use crate::command::{At, Author, Command, Transaction};
+    use crate::midi::seq::{Client, Input};
+    use std::time::{Duration, Instant};
+
+    let peer = Client::open("km clip expression").unwrap();
+    let (handle, ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let (output, events) = rtrb::RingBuffer::new(4096);
+    crate::clock::spawn(ports, handle.shared().clone(), output);
+    crate::midi::io::spawn(events, handle.clone());
+    let channel = 8;
+    let port = format!("{}:{}", peer.client(), peer.input_port());
+    let cmds = [
+        json!({"cmd":"add_track","name":"Keys"}),
+        json!({"cmd":"set_midi_out","track":0,"port":port,"channel":channel}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"launch":true,"notes":[{"start":240,"len":120,"pitch":62,"vel":90}]}),
+        lane(json!({"kind":"channel_pressure"}),json!([{"tick":240,"value":82}])),
+        lane(json!({"kind":"program"}),json!([{"tick":240,"value":31}])),
+        lane(json!({"kind":"cc","controller":0}),json!([{"tick":240,"value":3}])),
+        lane(json!({"kind":"cc","controller":32}),json!([{"tick":240,"value":9}])),
+        lane(json!({"kind":"pitch_bend"}),json!([{"tick":240,"value":-201}])),
+        lane(json!({"kind":"poly_pressure","key":62}),json!([{"tick":240,"value":26}])),
+        json!({"cmd":"play"}),
+    ].into_iter().map(|cmd| serde_json::from_value(cmd).unwrap()).collect();
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            label: "Play clip".into(),
+            at: At::Now,
+            cmds,
+        })
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut heard = Vec::new();
+    while heard.len() < 7 {
+        assert!(Instant::now() < deadline, "received {heard:?}");
+        if let Some(Input::Midi { msg, .. }) = peer.read() {
+            heard.push(msg);
+        } else {
+            peer.wait(Duration::from_millis(2));
+        }
+    }
+    handle.user("Stop", Command::Stop);
+    assert_eq!(
+        heard,
+        [
+            cc(0, 3).on_channel(channel),
+            cc(32, 9).on_channel(channel),
+            Msg::Program {
+                channel,
+                program: 31
+            },
+            Msg::PitchBend {
+                channel,
+                value: -201
+            },
+            Msg::ChannelPressure { channel, value: 82 },
+            Msg::PolyPressure {
+                channel,
+                key: 62,
+                value: 26
+            },
+            Msg::NoteOn {
+                channel,
+                key: 62,
+                velocity: 90
+            },
+        ]
+    );
+}

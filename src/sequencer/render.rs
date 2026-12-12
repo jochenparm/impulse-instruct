@@ -9,6 +9,7 @@
 //! from the pass it is on, and note-offs come from a table of sounding notes,
 //! so no edit can leave a note hanging.
 
+mod midi;
 mod modulation;
 mod ordering;
 mod tempo;
@@ -17,13 +18,14 @@ use ordering::Queued;
 use tempo::next_tempo_change;
 pub use tempo::{bpm_at, pace_at, samples_between};
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::model::routing::Msg;
 use crate::model::tempo::{KNOTS, Knot, Pace};
 use crate::model::{
-    Automation, ClipId, InsertId, ModTarget, Modulation, Note, PPQ, Performance, Project,
-    SIXTEENTH, Tempo, TrackId,
+    Automation, ClipId, InsertId, MidiLane, MidiPoint, ModTarget, Modulation, Note, PPQ,
+    Performance, Project, SIXTEENTH, Tempo, TrackId,
 };
 use crate::sequencer::prob_hit;
 
@@ -45,6 +47,7 @@ pub struct TrackPlay {
     pub offset: u32,
     pub notes: Arc<Vec<Note>>,
     pub automation: Arc<Vec<Automation>>,
+    pub midi: Arc<BTreeMap<MidiLane, Vec<MidiPoint>>>,
 }
 
 /// Everything the renderer reads; replaced whole, never edited in place.
@@ -113,6 +116,7 @@ pub fn compile_playback(
                 offset: 0,
                 notes: clip.notes.clone(),
                 automation: Arc::new(clip.automation.clone()),
+                midi: Arc::new(clip.midi_lanes()),
             })
         })
         .collect();
@@ -687,6 +691,7 @@ pub struct RenderState {
     pub(crate) recheck_mutes: bool,
     release_modulators: bool,
     release_on_seek: bool,
+    chase_midi: bool,
     pub playing: bool,
     /// Samples rendered since playback started.
     sample: u64,
@@ -714,6 +719,7 @@ impl Default for RenderState {
             recheck_mutes: false,
             release_modulators: false,
             release_on_seek: false,
+            chase_midi: false,
             playing: false,
             sample: 0,
             anchor_at: 0.0,
@@ -746,6 +752,7 @@ impl RenderState {
             return;
         }
         let previous = std::mem::replace(&mut self.epoch, epoch);
+        self.chase_midi = true;
         let releases = self
             .pending_offs
             .drain(..)
@@ -760,6 +767,7 @@ impl RenderState {
         self.release_modulators |= self.playing;
         self.gates.clear();
         self.release_on_seek = !self.sounding.is_empty();
+        self.chase_midi = true;
         self.playing = true;
         self.sample = 0;
         self.anchor_at = 0.0;
@@ -970,8 +978,8 @@ fn note_on(
     }
 }
 
-/// Emit the note-ons of `track` in the span, then nothing else.
-fn start_notes(
+/// Emit controller samples and note attacks for each pass inside the span.
+fn play_clip(
     track: &TrackPlay,
     launch: u64,
     swing: f32,
@@ -1004,6 +1012,8 @@ fn start_notes(
         if lo >= hi {
             continue;
         }
+        let chase = pass == first && (state.chase_midi || launch >= span.from);
+        midi::render(track, pass_start, lo..hi, chase, span, out);
         for note in track.notes.iter() {
             if !note.cond.plays(pass)
                 || !prob_hit(note.prob, note.id as usize, pass as u32, track.track.0)
@@ -1128,8 +1138,9 @@ fn render_span(
     let Some(song) = &snap.song else {
         for track in &snap.tracks {
             automate(track, track.launch, span, out);
-            start_notes(track, track.launch, swing, span, state, out);
+            play_clip(track, track.launch, swing, span, state, out);
         }
+        state.chase_midi = false;
         end_notes(span, state, out);
         state.gates.render(snap, span, first, out, true);
         return None;
@@ -1144,7 +1155,8 @@ fn render_span(
             .next_boundary(tick)
             .map_or(span.to, |b| span.to.min(b as f64));
         let frame = span.frame_of(from);
-        if song.timeline && song.wraps_at(tick) && from == tick as f64 {
+        let wrapped = song.timeline && song.wraps_at(tick) && from == tick as f64;
+        if wrapped {
             for i in (0..state.sounding.len()).rev() {
                 if song.lanes.contains_key(&state.sounding[i].track) {
                     note_off(state, i, frame, out);
@@ -1172,15 +1184,17 @@ fn render_span(
                 .is_none()
             {
                 automate(t, t.launch, &piece, out);
-                start_notes(t, t.launch, swing, &piece, state, out);
+                play_clip(t, t.launch, swing, &piece, state, out);
             }
         }
+        state.chase_midi |= wrapped;
         for lane in song.lanes.values() {
             if let Some((t, launch)) = song.active(lane, tick) {
                 automate(t, launch, &piece, out);
-                start_notes(t, launch, swing, &piece, state, out);
+                play_clip(t, launch, swing, &piece, state, out);
             }
         }
+        state.chase_midi = false;
         end_notes(&piece, state, out);
         state.gates.render(snap, &piece, first, out, true);
         from = to;
