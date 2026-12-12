@@ -444,7 +444,7 @@ fn paste_refuses_a_later_lock_and_another_project_even_with_reused_ids() {
         .recv_timeout(timeout)
         .unwrap()
         .unwrap();
-    let result = submit_paste(&handle, before.epoch(), p, cmds.clone())
+    let result = submit_edit(&handle, before.epoch(), p, cmds.clone(), PASTE)
         .recv_timeout(timeout)
         .unwrap();
     assert!(result.is_err());
@@ -453,7 +453,7 @@ fn paste_refuses_a_later_lock_and_another_project_even_with_reused_ids() {
         .open(source, vec![], Author::User, "Replace")
         .recv_timeout(timeout)
         .unwrap();
-    let result = submit_paste(&handle, before.epoch(), p, cmds)
+    let result = submit_edit(&handle, before.epoch(), p, cmds, PASTE)
         .recv_timeout(timeout)
         .unwrap();
     assert!(result.is_err());
@@ -878,10 +878,16 @@ fn paste_availability_checks_every_occupied_destination_scene_slot() {
     assert!(!work.can_paste_selection(&handle.view()));
     assert!(!work.paste_selection(&handle.view()));
     assert!(
-        submit_paste(&handle, shown.epoch(), &shown.session.project, before_lock)
-            .recv()
-            .unwrap()
-            .is_err()
+        submit_edit(
+            &handle,
+            shown.epoch(),
+            &shown.session.project,
+            before_lock,
+            PASTE
+        )
+        .recv()
+        .unwrap()
+        .is_err()
     );
     work.selection.scene_cursor(TRACK, SceneId(4));
     assert!(!work.can_paste_selection(&handle.view()));
@@ -1149,4 +1155,5 @@ fn paste_availability_checks_the_destination_parameter_of_points_and_clips() {
     }
 }
 
+mod duplicate;
 mod expression;

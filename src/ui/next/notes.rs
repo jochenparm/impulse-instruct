@@ -1,7 +1,10 @@
 //! Selection edits keep the clip and note set shown when the action began.
 use super::{
     Selection, Workspace, clipboard,
-    kit::{self, shortcuts::NoteAction},
+    kit::{
+        self,
+        shortcuts::{Action, NoteAction},
+    },
     selection::{EditSelection, Items},
     style, tokens,
 };
@@ -61,7 +64,7 @@ impl Actions {
 
     pub fn run(
         &mut self,
-        action: NoteAction,
+        action: Action,
         handle: &Handle,
         epoch: u64,
         project: &Project,
@@ -83,7 +86,7 @@ impl Actions {
             ids: ids.iter().copied().collect(),
         };
         let (label, cmds, duplicate) = match action {
-            NoteAction::Quantize => {
+            Action::Notes(NoteAction::Quantize) => {
                 self.draft = Some(Quantize {
                     target,
                     grid: SIXTEENTH,
@@ -92,7 +95,7 @@ impl Actions {
                 });
                 return;
             }
-            NoteAction::Duplicate => {
+            Action::Duplicate => {
                 let Some(cmds) = clipboard::duplicate_notes(project, selection) else {
                     self.error = Some("The selected notes cannot be duplicated here.".into());
                     return;
@@ -103,7 +106,7 @@ impl Actions {
                     Some((selection.clone(), original.clone())),
                 )
             }
-            NoteAction::Delete => (
+            Action::Notes(NoteAction::Delete) => (
                 "Remove selected notes",
                 vec![Command::RemoveNotes {
                     clip: *clip,
@@ -111,7 +114,7 @@ impl Actions {
                 }],
                 None,
             ),
-            NoteAction::Transpose(interval) => (
+            Action::Notes(NoteAction::Transpose(interval)) => (
                 "Transpose notes",
                 vec![Command::Transpose {
                     clip: *clip,
@@ -120,6 +123,7 @@ impl Actions {
                 }],
                 None,
             ),
+            _ => return,
         };
         self.submit(handle, target, label, cmds, duplicate);
     }

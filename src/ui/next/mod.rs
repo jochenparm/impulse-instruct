@@ -223,6 +223,14 @@ impl eframe::App for Shell {
             &mut self.workspace.selection,
             &mut self.window,
         );
+        if self.workspace.clipboard.finish_duplicate(
+            view.project_at(self.workspace.handle.clock().1),
+            &mut self.workspace.selection,
+        ) {
+            self.workspace
+                .timeline
+                .follow_placement(&self.workspace.selection);
+        }
         self.follow_detail(&view);
         super::discard_previous_input(root, changed, &mut self.previous_input_held);
         let playing = view.session.perf.playing;

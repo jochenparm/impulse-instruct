@@ -5,6 +5,7 @@ use super::{
         self,
         shortcuts::{self, Action},
     },
+    selection::Items,
     state::View,
     tokens,
 };
@@ -134,6 +135,17 @@ impl Shell {
     ) -> bool {
         match action {
             Action::Notes(_) => self.note_target_visible(),
+            Action::Duplicate => {
+                self.note_target_visible()
+                    || (matches!(
+                        (self.window.view, &self.workspace.selection.items),
+                        (View::Scenes, Items::Clips(_))
+                            | (View::Timeline, Items::Placements(_) | Items::Time { .. })
+                    ) && super::clipboard::Clipboard::can_duplicate(
+                        view.project_at(self.workspace.handle.clock().1),
+                        &self.workspace.selection,
+                    ))
+            }
             Action::Draw => {
                 self.window.detail
                     && self.window.view.supports_detail()
@@ -205,7 +217,15 @@ impl Shell {
                 }
             }
             Action::Draw => self.workspace.editors.toggle_draw(),
-            Action::Notes(action) => self.notes.run(
+            Action::Duplicate if !self.note_target_visible() => {
+                self.workspace.clipboard.duplicate_at(
+                    handle,
+                    view.epoch(),
+                    view.project_at(handle.clock().1),
+                    &self.workspace.selection,
+                )
+            }
+            Action::Notes(_) | Action::Duplicate => self.notes.run(
                 action,
                 handle,
                 view.epoch(),
