@@ -823,11 +823,24 @@ mod tests {
         draw(release(at));
         assert!(sent.try_recv().is_err(), "stopped the replacement jam");
 
+        for combined in [false, true] {
+            let mut events = press(at);
+            workspace.agent.show(|s| s.jam_generation += 2);
+            if combined {
+                events.extend(release(at));
+            }
+            draw(events);
+            if !combined {
+                draw(release(at));
+            }
+            assert!(sent.try_recv().is_err(), "queued press stopped the new jam");
+        }
+
         draw(press(at));
         draw(release(at));
         assert!(matches!(
             sent.try_recv(),
-            Ok(Input::Jam(false, Some((epoch, 3)))) if epoch == view.epoch()
+            Ok(Input::Jam(false, Some((epoch, 7)))) if epoch == view.epoch()
         ));
     }
 

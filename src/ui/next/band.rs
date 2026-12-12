@@ -339,6 +339,20 @@ mod tests {
                 "{id} acted on the replacement jam"
             );
 
+            for combined in [false, true] {
+                // Both inputs can be waiting when the next frame first sees the new jam.
+                let mut events = press(at);
+                agent.show(|s| s.jam_generation += 2);
+                if combined {
+                    events.extend(release(at));
+                }
+                draw(events);
+                if !combined {
+                    draw(release(at));
+                }
+                assert!(sent.try_recv().is_err(), "{id} accepted a queued press");
+            }
+
             draw(press(at));
             draw(release(at));
             let (epoch, generation) = match (sent.try_recv().expect(id), adjustment) {
