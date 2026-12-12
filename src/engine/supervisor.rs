@@ -441,6 +441,7 @@ struct SlotIntent {
 }
 
 enum Ask {
+    AfterCursor(CursorCompletion),
     Editor(
         SlotKey,
         Option<SlotIntent>,
@@ -481,6 +482,13 @@ enum Ask {
     StatesFor(u64, Vec<SlotOwner>, Sender<Result<Vec<Seed>, String>>),
     /// The project the states are of ([`View::epoch`]), and the states.
     Restore(u64, Vec<Seed>, Sender<Result<Restored, String>>),
+}
+
+struct CursorCompletion {
+    epoch: u64,
+    cursor: u64,
+    deadline: Instant,
+    done: Box<dyn FnOnce(Result<(), String>) + Send>,
 }
 
 /// The storage operations that require every plugin's current bytes, regardless of size.
@@ -548,6 +556,29 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
+    /// Enqueue completion of a published history move. A surviving editor must
+    /// finish its source gestures and take the destination controls before a
+    /// successful reply can prompt the next native gesture.
+    /// The callback runs on the supervisor, or immediately if it has stopped.
+    pub fn after_cursor(
+        &self,
+        epoch: u64,
+        cursor: u64,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        let completion = CursorCompletion {
+            epoch,
+            cursor,
+            deadline: Instant::now() + REQUEST_TIMEOUT,
+            done: Box::new(done),
+        };
+        if let Err(crossbeam_channel::SendError(Ask::AfterCursor(completion))) =
+            self.asks.send(Ask::AfterCursor(completion))
+        {
+            (completion.done)(Err("the engine has stopped".into()));
+        }
+    }
+
     /// Feed `track` sound from outside the plugins (speech, say): what the
     /// input pushes plays through the track's inserts, fader, pan and
     /// sends, as long as the track has no instrument.  One input a track;
@@ -920,6 +951,7 @@ pub fn spawn_seeded(
     let meters = Arc::new(Mutex::new(Meters::new()));
     let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
+        cursor_completions: Vec::new(),
         catalog: registry.list(),
         reconciled_revision: None,
         restored_cursor: None,
@@ -1614,6 +1646,7 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
 }
 
 struct State {
+    cursor_completions: Vec<CursorCompletion>,
     /// The revision whose slot allocations have been reconciled with the running helpers.
     reconciled_revision: Option<u64>,
     restored_cursor: Option<(u64, u64)>,
@@ -1657,7 +1690,12 @@ impl State {
             match inbox.recv_timeout(TICK) {
                 Ok(ask) => self.answer(ask),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    for completion in self.cursor_completions.drain(..) {
+                        (completion.done)(Err("the engine has stopped".into()));
+                    }
+                    return;
+                }
             }
             let view = self.conductor.view();
             let project = &view.session.project;
@@ -1669,8 +1707,43 @@ impl State {
             // Read again: an opening retires the feeds.
             self.send_plan(project, &self.feeds());
             self.publish();
+            self.finish_cursor_completions(&view);
             while self.plans.retired.pop().is_ok() {}
             self.leaving.retain(|(since, _)| since.elapsed() < GRACE);
+        }
+    }
+
+    fn finish_cursor_completions(&mut self, view: &View) {
+        if self.cursor_completions.is_empty() {
+            return;
+        }
+        let current = self.conductor.view();
+        let destination = (current.epoch(), current.cursor_revision);
+        let ready = (view.epoch(), view.cursor_revision) == destination
+            && self.slots.iter().all(|(key, slot)| {
+                if !slot.editor || slot.state != SlotState::Running {
+                    return true;
+                }
+                // A bypassed insert takes its queued controls when it rejoins
+                // the chain. Its native gesture stream still crosses the cursor.
+                let bypassed = matches!(key, SlotKey::Insert { insert }
+                    if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass));
+                slot.cursor == view.cursor_revision
+                    && (bypassed || slot.parameters.project_applied())
+            });
+        for completion in self.cursor_completions.extract_if(.., |wait| {
+            (wait.epoch, wait.cursor) != destination || ready || Instant::now() >= wait.deadline
+        }) {
+            let result = if completion.epoch != destination.0 {
+                Err(conductor::REPLACED.into())
+            } else if completion.cursor != destination.1 {
+                Err("another history step is now selected".into())
+            } else if ready {
+                Ok(())
+            } else {
+                Err("a plugin editor did not reach the history step".into())
+            };
+            (completion.done)(result);
         }
     }
 
@@ -2602,6 +2675,10 @@ impl State {
         let replaced = |epoch: Option<u64>| epoch.is_some_and(|e| e != open);
 
         let send: Box<dyn FnOnce()> = match ask {
+            Ask::AfterCursor(completion) => {
+                self.cursor_completions.push(completion);
+                return;
+            }
             Ask::Editor(key, _, open, reply) => {
                 let title = self.title(key);
                 let result = self
