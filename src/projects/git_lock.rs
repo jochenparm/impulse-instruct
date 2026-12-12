@@ -26,7 +26,12 @@ fn paths(dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let line = rel
         .strip_prefix("refs/kapellmeister/lines/")
         .is_some_and(|id| id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit()));
-    if !matches!(rel, "index" | "refs/heads/main") && !tag && !line {
+    let observed = rel
+        .strip_prefix("refs/kapellmeister/before/")
+        .is_some_and(|oid| {
+            matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    if !matches!(rel, "index" | "refs/heads/main") && !tag && !line && !observed {
         return Err("Invalid pending Git publication".into());
     }
     let repo = dir.join(".git");

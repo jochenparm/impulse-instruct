@@ -1643,9 +1643,14 @@ impl Conductor {
                 if self
                     .sounds
                     .settled(&event, self.epoch(), self.session.project.rev)
-                    && self.history.settle(&self.session.project, &event)
                 {
-                    self.sound_step("Update plugin sounds".into());
+                    if let Some(before) = self.history.learn_previous(&self.session.project, &event)
+                    {
+                        self.learn_history(before);
+                    }
+                    if self.history.settle(&event) {
+                        self.sound_step("Update plugin sounds".into());
+                    }
                 }
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
@@ -1891,7 +1896,19 @@ impl Conductor {
         }
     }
 
+    fn learn_history(&mut self, snapshot: Snapshot) {
+        let id = self.history.cursor();
+        if let Some(held) = self.history.before_at_boundary.get_mut(&id) {
+            *held = snapshot;
+        } else {
+            self.emit_journal(JournalEvent::Learned(id, Box::new(snapshot)));
+        }
+    }
+
     fn finish_deferred_sounds(&mut self) {
+        for (id, before) in std::mem::take(&mut self.history.before_at_boundary) {
+            self.emit_journal(JournalEvent::Learned(id, Box::new(before)));
+        }
         if let Some(label) = self.history.finish_deferred(&self.session.project) {
             self.sound_step(label);
         }
@@ -2474,6 +2491,22 @@ impl Conductor {
                     session.project.rev = self.last_rev + 1;
                 }
                 self.last_rev = session.project.rev;
+                if self.journal.is_some()
+                    && tx.cmds.iter().any(|c| {
+                        matches!(
+                            c,
+                            Command::SetModulator { .. }
+                                | Command::SetParam { .. }
+                                | Command::SetInsertParam { .. }
+                        )
+                    })
+                    && before.project != self.session.project
+                {
+                    self.learn_history(Snapshot {
+                        project: before.project.clone(),
+                        sounds: self.history.sounds.clone(),
+                    });
+                }
                 self.history.edit(
                     tx.author.clone(),
                     &tx.label,
