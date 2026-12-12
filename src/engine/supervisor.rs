@@ -1043,6 +1043,7 @@ impl StripChain {
 struct PendingEdits {
     since: u64,
     edits: VecDeque<Notice>,
+    failed: bool,
 }
 
 impl PendingEdits {
@@ -1056,9 +1057,12 @@ impl PendingEdits {
                 return true;
             }
             left -= 1;
-            if let Notice::ParamEdit { at_ns, .. } = notice
-                && at_ns.is_none_or(|t| t >= self.since)
-            {
+            let hold = match notice {
+                Notice::ParamEdit { at_ns, .. } => at_ns.is_none_or(|t| t >= self.since),
+                Notice::EditorClosed => !self.edits.is_empty(),
+                _ => false,
+            };
+            if hold {
                 self.edits.push_back(notice.clone());
                 return false;
             }
@@ -1287,12 +1291,22 @@ impl Slot {
         let mut notices =
             std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
         let mut replayed = 0;
+        let mut restore = BTreeSet::new();
         match view.cursor_status {
             conductor::CursorStatus::Restoring => {
                 self.pending_edits.hold(&mut notices, usize::MAX);
             }
-            conductor::CursorStatus::Failed => self.pending_edits.edits.clear(),
-            conductor::CursorStatus::Ready => {
+            conductor::CursorStatus::Failed if self.pending_edits.failed => {
+                self.pending_edits.failed = false;
+                let cancelled = std::mem::take(&mut self.pending_edits.edits);
+                if cancelled.contains(&Notice::EditorClosed) {
+                    self.editor = false;
+                }
+                restore = self
+                    .gestures
+                    .cursor_moved(cancelled.iter().filter_map(parameter_edit));
+            }
+            conductor::CursorStatus::Failed | conductor::CursorStatus::Ready => {
                 replayed = self.pending_edits.edits.len();
                 if replayed != 0 {
                     self.pending_edits.edits.append(&mut notices);
@@ -1300,17 +1314,16 @@ impl Slot {
                 }
             }
         }
-        let mut closed = false;
         let mut refresh = false;
         let mut completed = Vec::new();
-        let mut restore = BTreeSet::new();
         let mut values = BTreeMap::new();
         let scanned = self.scanned_edits.as_mut().map(std::mem::take);
         for (index, notice) in notices.into_iter().enumerate() {
             match notice {
                 Notice::EditorClosed => {
                     self.editor = false;
-                    closed = true;
+                    self.gestures.finish(now, true, &mut completed);
+                    self.gesture_starts.clear();
                 }
                 Notice::StateDirty => self.dirty_since = Some(now),
                 Notice::ParamsChanged => {
@@ -1376,13 +1389,9 @@ impl Slot {
             }
         }
         let ended = completed.len();
-        self.gestures.finish(now, closed, &mut completed);
-        if closed {
-            self.gesture_starts.clear();
-        } else {
-            for (id, _, _) in &completed[ended..] {
-                self.gesture_starts.remove(id);
-            }
+        self.gestures.finish(now, false, &mut completed);
+        for (id, _, _) in &completed[ended..] {
+            self.gesture_starts.remove(id);
         }
         for (id, before, value) in completed {
             let Some(p) = self.parameters.get(id) else {
@@ -1431,6 +1440,10 @@ impl Slot {
                 }
             }
             let previous = std::mem::take(&mut self.pending_edits.edits);
+            if previous.contains(&Notice::EditorClosed) {
+                self.editor = false;
+            }
+            self.pending_edits.failed = false;
             self.pending_edits.since = view.cursor_started_ns;
             self.pending_edits.hold(notices, usize::MAX);
             let moved = self.gestures.cursor_moved(
@@ -1821,32 +1834,44 @@ impl State {
         }
         let current = self.conductor.view();
         let destination = (current.epoch(), current.cursor_revision);
-        let failure = self
-            .failed_editor_controls
-            .values()
-            .find(|f| f.destination == destination);
-        let ready = (view.epoch(), view.cursor_revision) == destination
-            && self.slots.values().all(|slot| {
-                !slot.editor
-                    || slot.state != SlotState::Running
-                    || (slot.cursor == view.cursor_revision && slot.parameters.project_applied())
-            });
+        let failed = |key: &SlotKey, slot: &Slot| {
+            self.failed_editor_controls.get(key).filter(|failure| {
+                failure.destination == destination
+                    && failure.helper_instance == slot.helper_instance
+            })
+        };
+        let ready = |slot: &Slot| {
+            !slot.editor
+                || slot.state != SlotState::Running
+                || (slot.cursor == destination.1 && slot.parameters.project_applied())
+        };
+        // A failed editor must not cut short adoption by a healthy neighbour.
+        let settled = (view.epoch(), view.cursor_revision) == destination
+            && self
+                .slots
+                .iter()
+                .all(|(key, slot)| ready(slot) || failed(key, slot).is_some());
         for completion in self.cursor_completions.extract_if(.., |wait| {
-            (wait.epoch, wait.cursor) != destination
-                || failure.is_some()
-                || ready
-                || Instant::now() >= wait.deadline
+            (wait.epoch, wait.cursor) != destination || settled || Instant::now() >= wait.deadline
         }) {
             let result = if completion.epoch != destination.0 {
                 Err(conductor::REPLACED.into())
             } else if completion.cursor != destination.1 {
                 Err("another history step is now selected".into())
-            } else if let Some(failure) = failure {
-                Err(failure.why.clone())
-            } else if ready {
-                Ok(())
             } else {
-                Err("a plugin editor did not reach the history step".into())
+                let mut result = if settled {
+                    Ok(())
+                } else {
+                    Err("a plugin editor did not reach the history step".into())
+                };
+                for (key, slot) in &mut self.slots {
+                    let failure = failed(key, slot);
+                    slot.pending_edits.failed = failure.is_some() || !ready(slot);
+                    if let Some(failure) = failure {
+                        result = Err(failure.why.clone());
+                    }
+                }
+                result
             };
             (completion.done)(result);
         }
@@ -2450,6 +2475,13 @@ impl State {
                 }
             }
             let now = Instant::now();
+            if view.cursor_status == conductor::CursorStatus::Failed
+                && slot.pending_edits.failed
+                && !slot.pending_edits.edits.is_empty()
+            {
+                // Permit one delivery of the restored knobs after cancellation.
+                self.failed_editor_controls.remove(key);
+            }
             slot.apply_notices(*key, &self.conductor, view, now);
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
                 && slot.parameters.project_applied()
@@ -3473,6 +3505,154 @@ mod settled_tests {
             },
         );
         track
+    }
+
+    #[test]
+    fn a_failed_or_superseded_editor_returns_to_the_destination_knob() {
+        for superseded in [false, true] {
+            let Some(mut slot) = sine_slot() else { return };
+            let (_chain, fd) = Chain::create().unwrap();
+            slot.helper()
+                .unwrap()
+                .activate(48_000, 128, 0, None, fd.as_fd())
+                .unwrap();
+            slot.refresh_parameters();
+            let (handle, _ports, _thread) =
+                conductor::spawn(Default::default(), Box::new(|_| true));
+            let track = add_test_instrument(&handle, &slot);
+            let key = SlotKey::Instrument { track };
+            let wait = Duration::from_secs(3);
+            handle.user("Tempo", Command::SetTempo { bpm: 149.0 });
+            assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+            let mut view = (*handle.view()).clone();
+            view.cursor_status = conductor::CursorStatus::Restoring;
+            slot.start_cursor(&view).unwrap();
+            slot.apply_parameters(&BTreeMap::new());
+            let gain = |slot: &mut Slot| {
+                let (Reply::Params { params }, _) = slot.request(Request::GetParams, &[]).unwrap()
+                else {
+                    panic!("missing gain")
+                };
+                params.into_iter().find(|p| p.id == 1).unwrap().value
+            };
+            assert_eq!(gain(&mut slot), 0.5);
+            // The editor already changed the running plugin, before the
+            // supervisor was allowed to commit that edit on the destination.
+            slot.request(
+                Request::ApplyEditorParameters {
+                    values: vec![(1, 0.75)],
+                },
+                &[],
+            )
+            .unwrap();
+            assert_eq!(gain(&mut slot), 0.75);
+            for edit in [Edit::Begin, Edit::Value(0.75), Edit::End] {
+                slot.helper().unwrap().notices.push_back(Notice::ParamEdit {
+                    id: 1,
+                    edit,
+                    at_ns: Some(view.cursor_started_ns),
+                });
+            }
+            slot.apply_notices(key, &handle, &view, Instant::now());
+            assert_eq!(slot.pending_edits.edits.len(), 3);
+            if superseded {
+                assert!(handle.redo().recv_timeout(wait).unwrap().is_some());
+                slot.start_cursor(&handle.view()).unwrap();
+                slot.apply_parameters(&BTreeMap::new());
+            } else {
+                slot.pending_edits.failed = true;
+                view.cursor_status = conductor::CursorStatus::Failed;
+                slot.apply_notices(key, &handle, &view, Instant::now());
+            }
+            let bank = slot.parameters.clone();
+            bank.deliver_inactive(|values| {
+                slot.request(Request::ApplyEditorParameters { values }, &[])
+                    .map(|_| ())
+            })
+            .unwrap();
+            assert_eq!(gain(&mut slot), 0.5);
+            assert!(slot.pending_edits.edits.is_empty());
+            handle.set_closing(false).recv_timeout(wait).unwrap();
+            assert!(
+                key.overrides(&handle.view().session.project)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(handle.view().redo.is_some(), !superseded);
+        }
+    }
+
+    #[test]
+    fn a_close_during_restore_ends_the_held_gesture_at_its_place_in_the_batch() {
+        check_restored_gesture(true);
+    }
+
+    #[test]
+    fn another_editors_failure_does_not_cancel_a_successfully_restored_gesture() {
+        check_restored_gesture(false);
+    }
+
+    fn check_restored_gesture(close: bool) {
+        let Some(mut slot) = sine_slot() else { return };
+        slot.refresh_parameters();
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = add_test_instrument(&handle, &slot);
+        let key = SlotKey::Instrument { track };
+        let wait = Duration::from_secs(3);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        handle
+            .shared()
+            .publish_controls(std::iter::once((track, slot.parameters.clone())));
+        let mut view = (*handle.view()).clone();
+        view.cursor_status = conductor::CursorStatus::Restoring;
+        slot.start_cursor(&view).unwrap();
+        slot.apply_parameters(&BTreeMap::new());
+        slot.editor = true;
+        let notice = |edit| Notice::ParamEdit {
+            id: 1,
+            edit,
+            at_ns: Some(view.cursor_started_ns),
+        };
+        let notices = &mut slot.helper().unwrap().notices;
+        notices.extend([notice(Edit::Begin), notice(Edit::Value(0.75))]);
+        if close {
+            notices.push_back(Notice::EditorClosed);
+            notices.extend([notice(Edit::Begin), notice(Edit::Value(0.25))]);
+        } else {
+            notices.push_back(notice(Edit::End));
+        }
+        let now = Instant::now();
+        slot.apply_notices(key, &handle, &view, now);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        assert_eq!(handle.view().session.project.rev, view.session.project.rev);
+        view.cursor_status = if close {
+            conductor::CursorStatus::Ready
+        } else {
+            conductor::CursorStatus::Failed
+        };
+        slot.apply_notices(key, &handle, &view, now);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        assert_eq!(
+            handle.view().session.project.rev,
+            view.session.project.rev + 1
+        );
+        assert_eq!(
+            key.overrides(&handle.view().session.project).unwrap()[&1],
+            0.75
+        );
+        if close {
+            slot.helper().unwrap().notices.push_back(Notice::ParamEdit {
+                id: 1,
+                edit: Edit::End,
+                at_ns: None,
+            });
+            slot.apply_notices(key, &handle, &handle.view(), now);
+            handle.set_closing(false).recv_timeout(wait).unwrap();
+            assert_eq!(
+                key.overrides(&handle.view().session.project).unwrap()[&1],
+                0.25
+            );
+        }
     }
 
     #[test]
