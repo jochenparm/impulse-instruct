@@ -540,3 +540,103 @@ fn ci_next_roll_ghost_notes() {
         .then_some(())
     });
 }
+
+/// The lowest and highest pitch rows the roll's keyboard shows.
+fn pitch_rows(tree: &crate::tree::Tree, clip: u64) -> Option<(u64, u64)> {
+    let prefix = format!("clip.{clip}.roll.pitch.");
+    let pitches: Vec<u64> = tree
+        .nodes
+        .iter()
+        .filter_map(|n| n.id.as_deref()?.strip_prefix(&prefix)?.parse().ok())
+        .collect();
+    Some((*pitches.iter().min()?, *pitches.iter().max()?))
+}
+
+#[test]
+#[ignore = "drives the piano-roll keyboard on a virtual display with the ALSA sequencer"]
+fn ci_piano_roll_keyboard() {
+    let app = App::start(Opts::default());
+    let (_, screen_height) = app.fullscreen();
+    let track = keys_track(&app);
+    let clip = open_clip(&app, track, "Phrase", "Verse");
+    let id = |suffix: &str| format!("clip.{clip}.{suffix}");
+    let row = |pitch: u64| id(&format!("roll.pitch.{pitch}"));
+    let keyboard = app.by_id(&id("roll.keyboard"));
+    let (low, high) = app.until("the roll opens three rows below its first note", 5.0, |a| {
+        let tree = a.tree();
+        let value = tree.by_id(&id("roll.keyboard"))?.value.clone()?;
+        pitch_rows(&tree, clip).filter(|rows| rows.0 == 57 && value.starts_with("A3 to "))
+    });
+
+    // Pull the keys down by six and a half rows: six higher rows come into view.
+    let [_, top, _, bottom] = app.by_id(&row(low)).bounds.unwrap();
+    app.drag(&keyboard, 0.0, (bottom - top) * 6.5);
+    let raised = app.until("dragging the keyboard shows higher pitches", 5.0, |a| {
+        pitch_rows(&a.tree(), clip).filter(|rows| rows.0 != low)
+    });
+    assert_eq!(raised, (low + 6, high + 6));
+
+    // A key plays through the track's instrument and draws nothing.
+    let pitch = raised.0 + 2;
+    let before = by_id(&clips_on(&app, track), clip).clone();
+    app.click(&app.by_id(&row(pitch)));
+    app.until(
+        "the pressed key's note starts and ends on the track",
+        5.0,
+        |a| {
+            let (_, log) = a.get("/api/midi/monitor?since=0");
+            let kinds: Vec<_> = log
+                .as_array()?
+                .iter()
+                .filter(|e| {
+                    e["client"] == kapellmeister::midi::monitor::TRACK_CLIENT
+                        && e["port"] == track
+                        && e["dir"] == "out"
+                        && e["msg"]["key"] == pitch
+                })
+                .map(|e| e["msg"]["type"].clone())
+                .collect();
+            (kinds == [json!("note_on"), json!("note_off")]).then_some(())
+        },
+    );
+    assert_eq!(by_id(&clips_on(&app, track), clip), &before);
+
+    for _ in 0..3 {
+        app.scroll_down(&app.by_id(&id("roll.keyboard")));
+    }
+    let lowered = app.until(
+        "the wheel over the keyboard shows lower pitches",
+        5.0,
+        |a| pitch_rows(&a.tree(), clip).filter(|rows| rows.0 < raised.0),
+    );
+    assert_eq!(
+        lowered.1 - lowered.0,
+        high - low,
+        "the keyboard keeps its rows"
+    );
+
+    // For the look: D Dorian in an expanded Detail, then a small window.
+    command(
+        &app,
+        json!({"cmd":"set_key","key":{"root":2,"scale":"dorian"}}),
+    );
+    let splitter = app.by_id("panel.detail.resize");
+    let height = f64::from(screen_height) / app.tree().pixels_per_point;
+    let (_, top) = splitter.center().unwrap();
+    if top > height * 0.55 {
+        app.drag(&splitter, 0.0, height * 0.55 - top);
+    }
+    let rooted = |a: &App| {
+        let tree = a.tree();
+        let (low, high) = pitch_rows(&tree, clip)?;
+        let names = (low..=high).filter_map(|p| tree.by_id(&row(p))?.name().map(str::to_owned));
+        (high - low >= 12 && names.filter(|n| n.ends_with(" · root")).count() >= 1).then_some(())
+    };
+    app.until("an octave of D Dorian on the keyboard", 5.0, rooted);
+    app.shot("roll-keyboard-1920");
+    app.resize(800, 500);
+    app.until("the keyboard in the small window", 5.0, |a| {
+        a.tree().by_id(&id("roll.keyboard")).map(|_| ())
+    });
+    app.shot("roll-keyboard-800");
+}
