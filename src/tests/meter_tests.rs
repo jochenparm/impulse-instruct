@@ -1,0 +1,353 @@
+//! Meter changes: bar math across them, the command, where bar-line edits
+//! land, a jam's sections, MIDI files and rendering with a ramp.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::command::{At, Author, Command, Session, Transaction, apply, apply_tx, digest};
+use crate::model::tempo::seconds_between;
+use crate::model::{Meter, MeterChange, Project, SongTransport, TrackId};
+use crate::sequencer::render::{
+    EventKind, Events, FRAME_EPSILON, RenderState, compile_playback, render_block,
+};
+
+const BAR: u64 = 3840;
+const RATE: f64 = 48_000.0;
+/// 4/4 for bars 1 and 2, 7/8 for bars 3 and 4, 3/4 from bar 5: bars start
+/// on 0, 3840, 7680, 11040, 14400, 17280.
+const CHANGES: [MeterChange; 2] = [
+    MeterChange {
+        bar: 3,
+        num: 7,
+        den: 8,
+    },
+    MeterChange {
+        bar: 5,
+        num: 3,
+        den: 4,
+    },
+];
+
+fn meter(start: u64) -> Meter<'static> {
+    Meter {
+        num: 4,
+        den: 4,
+        changes: &CHANGES,
+        start,
+    }
+}
+
+fn edit(s: Session, value: Value) -> Session {
+    apply(s, &serde_json::from_value(value).unwrap(), &Author::User, 0)
+        .unwrap()
+        .0
+}
+
+fn edits(values: impl IntoIterator<Item = Value>) -> Session {
+    values.into_iter().fold(Session::default(), edit)
+}
+
+#[test]
+fn bars_positions_and_bar_lines_run_through_four_four_seven_eight_and_three_four() {
+    let m = meter(0);
+    let starts = [0, 3840, 7680, 11_040, 14_400, 17_280];
+    for (bar, &tick) in starts.iter().enumerate() {
+        assert_eq!(m.tick_of_bar(bar as u64), tick, "bar {bar}");
+        assert_eq!(m.bar_of(tick), bar as u64);
+        assert_eq!(m.bar_start(tick + 1), tick);
+    }
+    let lengths: Vec<u64> = (0..6).map(|b| m.ticks_per_bar(b)).collect();
+    assert_eq!(lengths, [3840, 3840, 3360, 3360, 2880, 2880]);
+    assert_eq!(m.bar_of(11_039), 2);
+    assert_eq!(m.next_bar(7680.0), 11_040, "strictly after a bar line");
+    assert_eq!(m.next_bar(14_399.5), 14_400);
+    assert_eq!(m.next_bar(-5.0), 0);
+    assert_eq!(m.signature_at(12_000), (7, 8));
+    assert_eq!(m.signature_at(20_000), (3, 4));
+    assert_eq!(m.position(11_040 + 960 + 5), "4.2.005");
+    assert_eq!(m.position(14_400), "5.1.000");
+    // A song that starts on bar 3 of the clock: its bar 3 is the clock's 5th.
+    let late = meter(2 * BAR);
+    assert_eq!(late.bar_of(BAR), 1, "before the song, the project's bars");
+    assert_eq!(late.tick_of_bar(4), 2 * BAR + 7680);
+    assert_eq!(late.next_bar(2.0 * BAR as f64 + 7680.0), 2 * BAR + 11_040);
+    // One that starts mid-bar cuts the bar it starts in short.
+    let mid = meter(1000);
+    assert_eq!(mid.next_bar(500.0), 1000);
+    assert_eq!(mid.bar_of(1000), 1);
+    assert_eq!(mid.tick_of_bar(3), 1000 + 7680);
+}
+
+#[test]
+fn meter_changes_are_set_replaced_removed_and_read_by_agents() {
+    let s = edits([
+        json!({"cmd":"set_meter_change","bar":5,"num":3,"den":4}),
+        json!({"cmd":"set_meter_change","bar":3,"num":5,"den":8}),
+        json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8}),
+    ]);
+    assert_eq!(s.project.meter_changes, CHANGES);
+    let summary = digest::summarize(&s.project, &s.perf, None);
+    assert!(
+        summary.contains("Meter changes in the song: 7/8 from bar 3, 3/4 from bar 5."),
+        "{summary}"
+    );
+    let cmd = |value| serde_json::from_value::<Command>(value).unwrap();
+    let set = cmd(json!({"cmd":"set_meter_change","bar":17,"num":7,"den":8}));
+    assert_eq!(
+        digest::describe(&set, &s.project),
+        "set the time signature to 7/8 from bar 17 of the song"
+    );
+    for refused in [
+        json!({"cmd":"set_meter_change","bar":1,"num":3,"den":4}),
+        json!({"cmd":"set_meter_change","bar":0,"num":3,"den":4}),
+        json!({"cmd":"set_meter_change","bar":4,"num":5,"den":3}),
+        json!({"cmd":"set_meter_change","bar":4,"num":5,"den":null}),
+        json!({"cmd":"set_meter_change","bar":4,"num":null,"den":null}),
+    ] {
+        assert!(
+            apply(s.clone(), &cmd(refused.clone()), &Author::User, 0).is_err(),
+            "{refused}"
+        );
+    }
+    let s = edit(
+        s,
+        json!({"cmd":"set_meter_change","bar":5,"num":null,"den":null}),
+    );
+    assert_eq!(s.project.meter_changes, CHANGES[..1]);
+    // A file holds them in order; one without them reads as before.
+    let mut project = s.project.clone();
+    project.meter_changes = vec![CHANGES[1], CHANGES[0]];
+    assert!(crate::command::check::check(&project).is_err());
+    let written = serde_json::to_value(Project::default()).unwrap();
+    assert!(written.get("meter_changes").is_none());
+}
+
+/// A song playing the timeline from tick 0 at `tick`, 7/8 from bar 3.
+fn playing_at(tick: f64, song: bool) -> (crate::conductor::Handle, crate::conductor::ClockPorts) {
+    let mut session = edits([json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8})]);
+    session.perf.playing = true;
+    session.perf.song = song.then(|| SongTransport {
+        timeline: true,
+        ..SongTransport::default()
+    });
+    let (handle, ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+    handle.shared().clock.set(true, tick);
+    (handle, ports)
+}
+
+fn landing(
+    (handle, _ports): (crate::conductor::Handle, crate::conductor::ClockPorts),
+) -> Option<u64> {
+    let done = handle
+        .submit(Transaction {
+            author: Author::User,
+            label: "Swing".into(),
+            at: At::NextBar,
+            cmds: vec![Command::SetSwing { swing: 0.5 }],
+        })
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    done.landing_bar
+}
+
+#[test]
+fn a_bar_line_edit_lands_on_the_bar_line_of_the_meter_playing() {
+    // In bar 3 (7/8), 100 ticks before its end; in 4/4 the line would be 11520.
+    assert_eq!(landing(playing_at(10_940.0, true)), Some(11_040));
+    // Outside a song the project's time signature holds.
+    assert_eq!(landing(playing_at(11_420.0, false)), Some(11_520));
+}
+
+#[test]
+fn a_jam_section_of_bars_spans_the_ticks_of_its_meter() {
+    // The timeline ends after two bars of 4/4; 7/8 from bar 3.
+    let s = edits([
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A"}),
+        json!({"cmd":"place_clip","clip":1,"start":0,"len":2 * BAR}),
+        json!({"cmd":"add_scene","name":"Next"}),
+        json!({"cmd":"set_scene_clip","scene":2,"track":0,"clip":1}),
+        json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8}),
+        json!({"cmd":"play"}),
+    ]);
+    let launch = crate::agent::jam::launch(crate::model::SceneId(2), "Next", 4);
+    let s = apply_tx(s, &launch, 2 * BAR).unwrap().session;
+    let placed = s.project.track(TrackId(0)).unwrap().timeline[1];
+    assert_eq!((placed.start, placed.len), (7680, 4 * 3360));
+    // The jam counts the section from bar 2 (from 0) to its switch bar 6.
+    let state = crate::agent::schedule::JamState {
+        section_start: 2,
+        section_bars: 4,
+        ..Default::default()
+    };
+    let bars = s.project.bars(&s.perf);
+    assert_eq!(
+        bars.tick_of_bar(u64::from(state.switch_bar())),
+        u64::from(placed.end())
+    );
+}
+
+#[test]
+fn inserting_and_deleting_time_keep_meter_changes_on_their_music() {
+    let s = edits([
+        json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8}),
+        json!({"cmd":"set_meter_change","bar":5,"num":3,"den":4}),
+    ]);
+    // Two bars of 4/4 before bar 3: the changes move two bars on.
+    let later = edit(
+        s.clone(),
+        json!({"cmd":"insert_time","at":3840,"len":2 * BAR}),
+    );
+    let bars: Vec<u32> = later.project.meter_changes.iter().map(|c| c.bar).collect();
+    assert_eq!(bars, [5, 7]);
+    // Cutting bars 2 and 3 resumes in 7/8 where the cut was, then 3/4.
+    let cut = edit(
+        s,
+        json!({"cmd":"delete_time","from":3840,"len":3840 + 3360}),
+    );
+    assert_eq!(
+        cut.project.meter_changes,
+        [
+            MeterChange {
+                bar: 2,
+                num: 7,
+                den: 8
+            },
+            MeterChange {
+                bar: 3,
+                num: 3,
+                den: 4
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_midi_file_carries_the_meter_changes_and_keeps_them_through_a_round_trip() {
+    use midly::{MetaMessage, Smf, TrackEventKind};
+    let s = edits([
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A","notes":[{"start":0,"len":100,"pitch":40}]}),
+        json!({"cmd":"place_clip","clip":1,"start":0,"len":6 * BAR}),
+        json!({"cmd":"set_meter_change","bar":3,"num":7,"den":8}),
+        json!({"cmd":"set_meter_change","bar":5,"num":3,"den":4}),
+    ]);
+    let meters = |bytes: &[u8]| {
+        let smf = Smf::parse(bytes).unwrap();
+        let ppq = match smf.header.timing {
+            midly::Timing::Metrical(ppq) => u32::from(ppq.as_int()),
+            midly::Timing::Timecode(..) => panic!("metrical expected"),
+        };
+        let mut found = Vec::new();
+        for track in &smf.tracks {
+            let mut at = 0;
+            for event in track {
+                at += event.delta.as_int();
+                if let TrackEventKind::Meta(MetaMessage::TimeSignature(num, den, ..)) = event.kind {
+                    found.push((at * 960 / ppq, num, 1u8 << den));
+                }
+            }
+        }
+        found
+    };
+    let bytes = crate::midi::file::export(&s.project).unwrap();
+    let expected = [(0, 4, 4), (7680, 7, 8), (14_400, 3, 4)];
+    assert_eq!(meters(&bytes), expected);
+    let mut imported = Project::default();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+    crate::midi::file::import(&mut imported, &data).unwrap();
+    assert_eq!(crate::midi::file::export(&imported).unwrap(), bytes);
+    let renamed = edit(
+        Session {
+            project: imported,
+            ..Session::default()
+        },
+        json!({"cmd":"rename_track","track":0,"name":"Low"}),
+    );
+    assert_eq!(
+        meters(&crate::midi::file::export(&renamed.project).unwrap()),
+        expected
+    );
+    // The project's own meter changes replace the file's.
+    let own = edit(
+        renamed,
+        json!({"cmd":"set_meter_change","bar":4,"num":5,"den":8}),
+    );
+    assert_eq!(
+        meters(&crate::midi::file::export(&own.project).unwrap()),
+        [(0, 4, 4), (3 * 3840, 5, 8)]
+    );
+}
+
+#[test]
+fn link_takes_the_bar_playing_as_its_quantum() {
+    use crate::sync::runtime::bar_beats;
+    assert_eq!(bar_beats(meter(0), 1920.0), (4.0, 2.0));
+    // A beat into bar 4 (7/8): bars of 3.5 beats, each on a multiple of 3.5.
+    assert_eq!(bar_beats(meter(0), 12_000.0), (3.5, 3.0 * 3.5 + 1.0));
+}
+
+#[test]
+fn a_take_starts_on_the_bar_line_of_the_meter_it_was_played_in() {
+    let mut take = crate::midi::record::Take::new(TrackId(0));
+    take.note_on(12_000.0, 60, 100);
+    take.note_off(12_100.0, 60);
+    let (_, notes) = take.finish(12_100.0, meter(0)).unwrap();
+    // Bar 4 (7/8) starts on 11040; in 4/4 the line would be 11520.
+    assert_eq!(notes[0].start, 12_000 - 11_040);
+}
+
+#[test]
+fn a_song_chain_in_two_meters_renders_exactly_through_a_ramp() {
+    // Slot 1: two bars (4/4, then 7/8 from bar 2); slot 2 launches on the
+    // line of bar 3, at 3840 + 3360. The tempo ramps from 90 to 150 throughout.
+    let s = edits([
+        json!({"cmd":"set_tempo","bpm":90.0}),
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A","notes":[{"start":0,"len":100,"pitch":40}]}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"B","notes":[{"start":0,"len":100,"pitch":50},{"start":480,"len":100,"pitch":51}]}),
+        json!({"cmd":"add_scene","name":"One"}),
+        json!({"cmd":"set_scene_clip","scene":3,"track":0,"clip":1}),
+        json!({"cmd":"add_scene","name":"Two"}),
+        json!({"cmd":"set_scene_clip","scene":4,"track":0,"clip":2}),
+        json!({"cmd":"set_song","slots":[{"scene":3,"bars":2},{"scene":4,"bars":2}],"looped":false}),
+        json!({"cmd":"set_meter_change","bar":2,"num":7,"den":8}),
+        json!({"cmd":"set_tempo_change","tick":13_920,"bpm":150.0,"ramp":true}),
+        json!({"cmd":"play_song"}),
+    ]);
+    let changes = &s.project.tempo_changes;
+    let snap = compile_playback(&s.project, &s.perf, None);
+    // The plugins' transport reads the bar it is in from the snapshot.
+    assert_eq!(snap.bars().signature_at(8000), (7, 8));
+    let frame = |tick: u64| {
+        (seconds_between(changes, 90.0, 0.0, tick as f64) * RATE + FRAME_EPSILON) as u64
+    };
+    let expected: Vec<(u64, u8)> = [
+        (0, 40),
+        (3840, 40),
+        (7200, 50),
+        (7680, 51),
+        (11_040, 50),
+        (11_520, 51),
+    ]
+    .into_iter()
+    .map(|(tick, pitch)| (frame(tick), pitch))
+    .collect();
+    let mut out = Events::with_capacity(64);
+    for block in [64, 77, 1000] {
+        let mut state = RenderState::default();
+        state.play_from(0.0);
+        let mut ons = Vec::new();
+        while state.playing {
+            let at = state.sample();
+            render_block(&snap, None, &mut state, block, RATE, &mut out);
+            ons.extend(out.as_slice().iter().filter_map(|e| match e.kind {
+                EventKind::NoteOn { pitch, .. } => Some((at + u64::from(e.frame), pitch)),
+                _ => None,
+            }));
+        }
+        assert_eq!(ons, expected, "block {block}");
+    }
+}

@@ -1270,12 +1270,6 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
     (handle, ports, thread)
 }
 
-/// The first bar line strictly after `tick`.
-pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
-    let bar = f64::from(bar_ticks);
-    ((tick / bar).floor() + 1.0) as u64 * u64::from(bar_ticks)
-}
-
 /// Give the tracks `after` holds and `before` does not, in their order, the
 /// allocations in `tracks`; a track beyond them adds its own to `tracks`.
 // shortcut: pairs by order, which holds while every command that adds tracks
@@ -1890,8 +1884,8 @@ impl Conductor {
 
     /// The bar a new snapshot can still reach and whether it is time to send it.
     fn bar_target(&self, tick: f64) -> (u64, bool) {
-        let bar_ticks = self.session.project.tempo.bar_ticks();
-        let bar = next_bar(tick, bar_ticks);
+        let bars = (self.session.project).bars(&self.session.perf);
+        let bar = bars.next_bar(tick);
         let rate = self
             .shared
             .clock
@@ -1901,7 +1895,7 @@ impl Conductor {
             .unwrap_or(self.effective_bpm() * f64::from(PPQ) / 60.0);
         let ahead = Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
         if ahead < MIN_LEAD {
-            (bar + u64::from(bar_ticks), false)
+            (bars.next_bar(bar as f64), false)
         } else {
             (bar, ahead <= LEAD)
         }

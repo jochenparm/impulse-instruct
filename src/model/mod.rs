@@ -15,6 +15,8 @@ pub use modulation::{ModTarget, Modulation, Modulator};
 pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
+pub mod meter;
+pub use meter::{Meter, MeterChange};
 pub mod tempo;
 pub use tempo::tempo_at;
 
@@ -499,6 +501,10 @@ pub struct Project {
     /// order of their ticks; before the first, `tempo` holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_changes: Vec<TempoChange>,
+    /// Where a playing song changes time signature, in order of their bars;
+    /// before the first, `tempo`'s holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meter_changes: Vec<MeterChange>,
     /// The id the next track, clip, scene, insert, bus, route or marker gets.
     pub next_id: u32,
     /// Bumped once by every change.
@@ -506,6 +512,31 @@ pub struct Project {
 }
 
 impl Project {
+    /// The song's bars, in song positions (of the chain or the timeline).
+    pub fn meter(&self) -> Meter<'_> {
+        Meter {
+            num: self.tempo.num,
+            den: self.tempo.den,
+            changes: &self.meter_changes,
+            start: 0,
+        }
+    }
+
+    /// The bars as the clock counts song ticks while `perf` plays: those of
+    /// its song from where it started, else the project's time signature.
+    pub fn bars(&self, perf: &Performance) -> Meter<'_> {
+        match &perf.song {
+            Some(song) => Meter {
+                start: song.start,
+                ..self.meter()
+            },
+            None => Meter {
+                changes: &[],
+                ..self.meter()
+            },
+        }
+    }
+
     pub fn timeline_end(&self) -> u32 {
         self.tracks
             .iter()

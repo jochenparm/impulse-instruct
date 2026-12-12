@@ -17,7 +17,7 @@ fn a_partial_launch_stays_next_until_its_confirmed_bar() {
         }),
         ..Jam::default()
     };
-    let requested = jam.sections(&project, true, (7 * bar) as f64);
+    let requested = jam.sections(&project, project.meter(), true, (7 * bar) as f64);
     assert_eq!(requested.current, Some(a));
     assert_eq!(requested.next, Some(b));
     assert_eq!(requested.owed, ["Bassist"]);
@@ -25,12 +25,12 @@ fn a_partial_launch_stays_next_until_its_confirmed_bar() {
 
     // The conductor received the launch too late for bar 8.
     landing.set(Some(9 * bar)).unwrap();
-    let accepted = jam.sections(&project, true, (8 * bar) as f64);
+    let accepted = jam.sections(&project, project.meter(), true, (8 * bar) as f64);
     assert_eq!(accepted.switch_bar, 9);
     assert_eq!(accepted.current, Some(a));
     assert_eq!(accepted.next, Some(b));
     assert_eq!(accepted.owed, ["Bassist"]);
-    let playing = jam.sections(&project, true, (9 * bar) as f64);
+    let playing = jam.sections(&project, project.meter(), true, (9 * bar) as f64);
     assert_eq!(playing.current, Some(b));
     assert_eq!(playing.next, None);
     assert!(playing.owed.is_empty());
@@ -59,7 +59,7 @@ fn a_refused_launch_keeps_the_current_section_and_reveals_the_new_plan() {
         },
         ..Jam::default()
     };
-    let sections = jam.sections(&project, true, 0.0);
+    let sections = jam.sections(&project, project.meter(), true, 0.0);
     assert_eq!(sections.current, Some(SceneId(1)));
     assert_eq!(sections.next, Some(SceneId(3)));
     assert_eq!(sections.switch_bar, 24);
@@ -119,4 +119,30 @@ fn holding_a_section_keeps_its_parts_pending_until_release() {
         [Directive::Launch { at_bar: 18 }]
     );
     assert_eq!(jam.due.load(Ordering::Acquire), 18);
+}
+
+#[test]
+fn a_launch_that_lands_after_a_meter_change_names_its_bar() {
+    // 7/8 from bar 3: the bar after it starts on 7680 + 2 * 3360.
+    let project = Project {
+        meter_changes: vec![crate::model::MeterChange {
+            bar: 3,
+            num: 7,
+            den: 8,
+        }],
+        ..Project::default()
+    };
+    let mut jam = Jam {
+        current_scene: Some(SceneId(1)),
+        launching: Some(Launch {
+            scene: SceneId(2),
+            start_bar: 0,
+            bar: 4,
+            owed: Vec::new(),
+            landing: Arc::new(OnceLock::from(Some(7680 + 2 * 3360))),
+        }),
+        ..Jam::default()
+    };
+    let sections = jam.sections(&project, project.meter(), true, 7680.0);
+    assert_eq!(sections.switch_bar, 4);
 }

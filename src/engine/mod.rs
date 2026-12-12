@@ -36,7 +36,7 @@ use rtrb::{Consumer, Producer};
 use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
-use crate::model::{PPQ, bar_ticks};
+use crate::model::PPQ;
 use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, bpm_at, render_with_live};
 
 /// Share of a block's period the engine waits for the chains.
@@ -328,7 +328,6 @@ impl Engine {
         let fall = meter::fall(frames as f64 / sr);
         let start_tick = self.state.tick();
         let start_sample = self.state.sample();
-        let tempo = cur.tempo;
         // The tempo this block starts at: the playing song's, if it has
         // changes.
         let bpm = bpm_at(cur, start_tick);
@@ -370,8 +369,10 @@ impl Engine {
         let change = switched.zip(next.map(|n| n.epoch));
         crate::clock::send_midi(&mut self.midi, &self.events, heard, sr, cur.epoch, change);
 
-        let bar = f64::from(bar_ticks(tempo.num, tempo.den));
-        let bar_index = (start_tick / bar).floor();
+        let bars = cur.bars();
+        let at = start_tick.max(0.0) as u64;
+        let bar_index = bars.bar_of(at);
+        let (sig_num, sig_den) = bars.signature_at(at);
         let transport = Transport {
             flags: if self.state.playing {
                 TRANSPORT_PLAYING
@@ -382,10 +383,10 @@ impl Engine {
             sample_pos: start_sample as i64,
             tempo: bpm,
             beat: start_tick / f64::from(PPQ),
-            bar_beat: bar_index * bar / f64::from(PPQ),
+            bar_beat: bars.tick_of_bar(bar_index) as f64 / f64::from(PPQ),
             bar: bar_index as i32,
-            sig_num: u16::from(tempo.num),
-            sig_den: u16::from(tempo.den),
+            sig_num: u16::from(sig_num),
+            sig_den: u16::from(sig_den),
         };
         self.cycle = self.cycle.wrapping_add(1).max(1);
         // The chains run one after another on this thread's core (see

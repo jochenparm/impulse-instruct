@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use crate::command::{At, Author, Command, Created, Refusal, Session, Transaction};
-use crate::conductor::{ClockMsg, ClockPorts, Handle, next_bar, spawn};
+use crate::conductor::{ClockMsg, ClockPorts, Handle, spawn};
 use crate::model::{ClipId, LockTarget, TrackId};
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -280,6 +280,7 @@ fn last_snapshot(
 
 #[test]
 fn bar_lines_are_found_strictly_ahead() {
+    let next_bar = |tick, _| crate::model::Project::default().meter().next_bar(tick);
     assert_eq!(next_bar(0.0, 3840), 3840);
     assert_eq!(next_bar(3839.9, 3840), 3840);
     assert_eq!(next_bar(3840.0, 3840), 7680);

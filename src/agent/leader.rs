@@ -211,7 +211,8 @@ impl Leader {
                     Ok(Input::Section { epoch, generation, start, action }) => {
                         let view = self.conductor.view();
                         if generation == self.jam_generation && epoch == self.epoch && epoch == view.epoch() && let Some(jam) = &mut self.jam {
-                            let bar = (self.conductor.clock().1 / f64::from(view.session.project.tempo.bar_ticks())) as u32;
+                            let bars = view.session.project.bars(&view.session.perf);
+                            let bar = bars.bar_of(self.conductor.clock().1.max(0.0) as u64) as u32;
                             jam.adjust(start, bar, action);
                         }
                     }
@@ -282,14 +283,15 @@ impl Leader {
     fn publish(&mut self) {
         let view = self.conductor.view();
         let project = &view.session.project;
+        let bars = project.bars(&view.session.perf);
         let players = jam::band(project);
         let (playing, tick) = self.conductor.clock();
         let sections = self
             .jam
             .as_mut()
-            .map(|jam| jam.sections(project, playing, tick));
+            .map(|jam| jam.sections(project, bars, playing, tick));
         let section = self.jam.as_ref().map_or(String::new(), |jam| {
-            let bar = (tick / f64::from(project.tempo.bar_ticks())) as u32;
+            let bar = bars.bar_of(tick.max(0.0) as u64) as u32;
             let state = &jam.state;
             let next = match &state.next {
                 Next::Unplanned => "planning",
