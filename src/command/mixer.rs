@@ -215,13 +215,15 @@ pub(super) fn apply(
                 check_gain(*level)?;
             }
             project = edit_track(project, *track, |mut t| {
-                t.sends.retain(|s| s.bus != *bus);
                 if let Some(level) = level {
-                    t.sends.push(crate::model::Send {
-                        bus: *bus,
-                        level: *level,
-                    });
+                    if let Some(send) = t.sends.iter_mut().find(|s| s.bus == *bus) {
+                        send.level = *level;
+                    } else {
+                        t.sends.push(crate::model::Send::new(*bus, *level));
+                    }
                     t.sends.sort_by_key(|s| s.bus);
+                } else {
+                    t.sends.retain(|s| s.bus != *bus);
                 }
                 Ok(t)
             })?;

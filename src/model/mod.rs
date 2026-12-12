@@ -467,6 +467,10 @@ impl Project {
         self.buses.iter().find(|b| b.id == id)
     }
 
+    pub(crate) fn send(&self, track: TrackId, bus: BusId) -> Option<&Send> {
+        self.track(track)?.sends.iter().find(|s| s.bus == bus)
+    }
+
     /// The inserts of a strip; `None` if it does not exist.
     pub fn inserts(&self, strip: StripRef) -> Option<&[Insert]> {
         match strip {

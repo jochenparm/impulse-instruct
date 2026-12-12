@@ -16,7 +16,7 @@ use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::{Done, Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
-use crate::model::{Bus, BusId, Insert, InsertId, MAX_INSERTS, Project, StripRef, Track, TrackId};
+use crate::model::{Bus, Insert, InsertId, MAX_INSERTS, Project, Send, StripRef, Track, TrackId};
 use crate::ui::{
     midi_panel::MidiPanel,
     next::{kit, tokens},
@@ -27,9 +27,10 @@ use crate::ui::{
 /// A slider being dragged, committed once when it is let go.
 enum Drag {
     Send {
+        epoch: u64,
         track: TrackId,
-        bus: BusId,
-        level: f32,
+        target: Send,
+        level: Option<f32>,
     },
     Bus {
         epoch: u64,
@@ -559,20 +560,31 @@ impl MixerRouting {
                     let Some(send) = send else {
                         return;
                     };
-                    let mut level = match self.drag {
+                    let held = match &self.drag {
                         Some(Drag::Send {
+                            epoch,
                             track: t,
-                            bus: b,
+                            target,
                             level,
-                        }) if t == track.id && b == bus.id => level,
-                        _ => send.level,
+                        }) if *epoch == seen.epoch
+                            && *t == track.id
+                            && Arc::ptr_eq(&target.allocation, &send.allocation) =>
+                        {
+                            Some(*level)
+                        }
+                        _ => None,
                     };
+                    let mut level = held.flatten().unwrap_or(send.level);
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
-                    if identified(seen.slider(ui, fader), &format!("{prefix}.level")).changed() {
+                    let rail = identified(seen.slider(ui, fader), &format!("{prefix}.level"));
+                    if (self.drag.is_none() && rail.is_pointer_button_down_on())
+                        || (rail.changed() && (self.drag.is_none() || held.is_some()))
+                    {
                         self.drag = Some(Drag::Send {
+                            epoch: seen.epoch,
                             track: track.id,
-                            bus: bus.id,
-                            level,
+                            target: send.clone(),
+                            level: rail.changed().then_some(level),
                         });
                     }
                     ui.label(format!("{:.0}%", level * 100.0));
@@ -653,8 +665,26 @@ impl MixerRouting {
             return;
         };
         match drag {
-            Drag::Send { track, bus, level } => {
-                handle.user("Set send", Command::SetSendLevel { track, bus, level });
+            Drag::Send {
+                epoch,
+                track,
+                target,
+                level,
+            } => {
+                if let Some(level) = level {
+                    let bus = target.bus;
+                    let tx = Transaction {
+                        author: Author::User,
+                        at: At::Now,
+                        label: "Set send".into(),
+                        cmds: vec![Command::SetSendLevel { track, bus, level }],
+                    };
+                    handle.submit_checked(epoch, tx, "The send was disconnected", move |project| {
+                        project
+                            .send(track, bus)
+                            .is_some_and(|send| Arc::ptr_eq(&target.allocation, &send.allocation))
+                    });
+                }
             }
             Drag::Bus {
                 epoch,
@@ -685,6 +715,7 @@ impl MixerRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::BusId;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
 
     #[test]
@@ -835,5 +866,117 @@ mod tests {
             }],
         );
         assert!(pan > 0.0);
+    }
+
+    #[test]
+    fn a_send_fader_release_belongs_to_the_original_connection() {
+        for (reconnect, press_at_thumb) in [(false, false), (true, false), (true, true)] {
+            let (handle, _ports, _thread) =
+                crate::conductor::spawn(Default::default(), Box::new(|_| true));
+            let submit = |label: &str, cmds: Vec<Command>| {
+                handle
+                    .submit(Transaction {
+                        author: Author::Api,
+                        at: At::Now,
+                        label: label.into(),
+                        cmds,
+                    })
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+            };
+            let connection = |level| Command::SetSend {
+                track: TrackId(0),
+                bus: BusId(1),
+                level,
+            };
+            submit(
+                "Set up",
+                vec![
+                    Command::AddTrack {
+                        name: "Bass".into(),
+                        role: None,
+                    },
+                    Command::AddBus {
+                        name: "Hall".into(),
+                    },
+                    connection(Some(1.0)),
+                ],
+            );
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut mixer = MixerRouting::default();
+            let mut frame = |events| {
+                let view = handle.view();
+                let project = &view.session.project;
+                let seen = Seen {
+                    epoch: view.epoch(),
+                    plugins: &[],
+                    status: &[],
+                    supervisor: None,
+                    handle: &handle,
+                    style: MidiPanel::Studio,
+                };
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        mixer.sends(ui, project, &project.tracks[0], &seen);
+                        mixer.finish_drag(ui, &handle);
+                    },
+                );
+                out.textures_delta.clear();
+                let tree = out.platform_output.accesskit_update.unwrap();
+                tree.nodes.iter().find_map(|(_, node)| {
+                    (node.author_id() == Some("mixer.track.0.send.1.level"))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let bounds = frame(vec![]).unwrap();
+            let point = |fraction| {
+                Pos2::new(
+                    (bounds.x0 + (bounds.x1 - bounds.x0) * fraction) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                )
+            };
+            let start = point(if press_at_thumb { 0.5 } else { 0.75 });
+            let end = point(0.9);
+            frame(vec![Event::PointerMoved(start), button(start, true)]);
+            submit("Disconnect", vec![connection(None)]);
+            assert!(frame(vec![]).is_none());
+            if reconnect {
+                submit("Reconnect", vec![connection(Some(0.4))]);
+                assert!(frame(vec![]).is_some());
+            }
+            let before = handle.view();
+            frame(vec![Event::PointerMoved(end)]);
+            frame(vec![button(end, false)]);
+            // Wait behind the release in the conductor queue without editing the project.
+            submit("Read barrier", vec![]);
+            let after = handle.view();
+            let sends = &after.session.project.tracks[0].sends;
+            assert_eq!(sends.first().map(|s| s.level), reconnect.then_some(0.4));
+            assert_eq!(after.history_cursor, before.history_cursor);
+            assert_eq!(after.session.project.rev, before.session.project.rev);
+
+            if reconnect {
+                frame(vec![Event::PointerMoved(end), button(end, true)]);
+                frame(vec![button(end, false)]);
+                submit("Read barrier", vec![]);
+                let fresh = handle.view();
+                assert!(fresh.session.project.tracks[0].sends[0].level > 1.5);
+                assert_eq!(fresh.history_cursor, after.history_cursor + 1);
+                assert_eq!(fresh.session.project.rev, after.session.project.rev + 1);
+            }
+        }
     }
 }

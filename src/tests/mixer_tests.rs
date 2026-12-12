@@ -250,6 +250,76 @@ fn releasing_a_send_fader_cannot_reconnect_a_removed_send() {
 }
 
 #[test]
+fn send_connections_keep_their_owners_on_either_side_of_a_pending_bar() {
+    use crate::model::Send;
+    use std::{sync::Arc, time::Duration};
+
+    let wait = Duration::from_secs(2);
+    let (h, _ports, _) = crate::conductor::spawn(session(), Box::new(|_| true));
+    let (track, bus) = (TRACK, BusId(2));
+    let route = |level| Command::SetSend { track, bus, level };
+    let apply = |at, cmds| {
+        h.submit(Transaction {
+            author: Author::User,
+            label: "test".into(),
+            at,
+            cmds,
+        })
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap()
+    };
+    let sides = || {
+        let view = h.view();
+        [3648.0, 3840.0].map(|tick| view.project_at(tick).send(track, bus).unwrap().clone())
+    };
+    apply(
+        At::Now,
+        vec![
+            Command::AddBus {
+                name: "Hall".into(),
+            },
+            Command::Play,
+        ],
+    );
+    h.shared().clock.set(true, 3648.0);
+    apply(At::NextBar, vec![Command::SetTempo { bpm: 115.0 }]);
+    apply(At::Now, vec![route(Some(0.25))]);
+    let [live, prepared] = sides();
+    assert!(Arc::ptr_eq(&live.allocation, &prepared.allocation));
+
+    // Saving preserves the route and level. Loading starts a fresh gesture owner.
+    let saved = serde_json::to_value(&live).unwrap();
+    assert_eq!(saved, serde_json::json!({"bus": 2, "level": 0.25}));
+    let loaded: Send = serde_json::from_value(saved).unwrap();
+    assert_eq!(loaded, live);
+    assert!(!Arc::ptr_eq(&live.allocation, &loaded.allocation));
+
+    apply(At::NextBar, vec![route(None), route(Some(0.25))]);
+    let [old, new] = sides();
+    assert!(Arc::ptr_eq(&old.allocation, &live.allocation));
+    assert!(!Arc::ptr_eq(&old.allocation, &new.allocation));
+    apply(At::Now, vec![route(Some(0.5))]);
+    let [old_edited, new_edited] = sides();
+    assert!(Arc::ptr_eq(&old.allocation, &old_edited.allocation));
+    assert!(Arc::ptr_eq(&new.allocation, &new_edited.allocation));
+
+    // One immediate reconnect now replaces both routes, despite their different owners.
+    apply(At::Now, vec![route(None), route(Some(0.75))]);
+    let [now, later] = sides();
+    assert!(Arc::ptr_eq(&now.allocation, &later.allocation));
+    assert!(!Arc::ptr_eq(&now.allocation, &new.allocation));
+    assert!(!Arc::ptr_eq(&now.allocation, &old.allocation));
+
+    h.undo().recv_timeout(wait).unwrap().unwrap();
+    let restored = h.view().session.project.send(track, bus).unwrap().clone();
+    assert!(Arc::ptr_eq(&restored.allocation, &new.allocation));
+    h.redo().recv_timeout(wait).unwrap().unwrap();
+    let restored = h.view().session.project.send(track, bus).unwrap().clone();
+    assert!(Arc::ptr_eq(&restored.allocation, &now.allocation));
+}
+
+#[test]
 fn the_master_gain_is_checked() {
     let s = user(session(), vec![Command::SetMasterGain { gain: 0.5 }]).session;
     assert_eq!(s.project.master.gain, 0.5);
