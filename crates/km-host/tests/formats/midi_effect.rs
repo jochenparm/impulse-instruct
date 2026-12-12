@@ -74,6 +74,49 @@ fn exercise(effects: &[Plugin], synth: Plugin) {
         silent.iter().all(|&x| x == 0.),
         "{effects:?} into {synth:?}"
     );
+    if effects.len() == 1 {
+        // Fill both producers. At each sample the transposer must preserve
+        // an attack immediately followed by its release on the same key.
+        use km_ipc::shm::MAX_EVENTS;
+        let pairs = (0..MAX_EVENTS)
+            .map(|i| Event {
+                kind: if i % 2 == 0 { EV_NOTE_ON } else { EV_NOTE_OFF },
+                offset: (i / 8) as u32,
+                key: 24 + ((i / 2) % 70) as u8,
+                chan: ((i / 2) % 16) as u8,
+                value: if i % 2 == 0 { 1. } else { 0. },
+                ..Event::default()
+            })
+            .collect::<Vec<_>>();
+        let params = pairs
+            .iter()
+            .map(|e| event(e.offset, EV_PARAM, synth.param(0), 0.5))
+            .collect::<Vec<_>>();
+        assert!(cycle(&pairs, &params).iter().all(|v| *v == 0.), "{synth:?}");
+        assert!(cycle(&[], &[]).iter().all(|v| *v == 0.), "{synth:?}");
+    }
+
+    let press = |time, kind, value| Event {
+        chan: 9,
+        ..event(time, kind, key, value)
+    };
+    cycle(
+        &[
+            press(1, EV_NOTE_ON, 1.),
+            press(17, EV_POLY_PRESSURE, 31. / 127.),
+            press(19, EV_NOTE_OFF, 0.),
+        ],
+        &[],
+    );
+    let stage = &s.chain.stages[0];
+    assert_eq!(stage.n_in.load(Relaxed), 3);
+    // SAFETY: run_from waited for this cycle. No further cycle is started.
+    let pressure = unsafe { (*stage.events_ptr())[1] };
+    assert_eq!(
+        (pressure.kind, pressure.key, pressure.chan, pressure.offset),
+        (EV_POLY_PRESSURE, 69, 9, 17)
+    );
+    assert!((pressure.value - 31. / 127.).abs() < 1e-6);
 }
 
 #[test]

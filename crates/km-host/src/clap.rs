@@ -667,6 +667,7 @@ impl Backend for ClapBackend {
             inputs,
             outputs,
             events: EventBuffer::with_capacity(MAX_STAGE_EVENTS),
+            voices: midi::Voices::new(self.desc.is_midi_effect),
             dialects,
             edits,
             edit_stream: self.edits.stream.clone(),
@@ -934,6 +935,7 @@ struct ClapProcessor {
     input_ports: AudioPorts,
     output_ports: AudioPorts,
     events: EventBuffer,
+    voices: midi::Voices,
     dialects: NoteDialects,
     edits: rtrb::Producer<StampedEdit>,
     edit_stream: Arc<EditStream>,
@@ -1091,6 +1093,7 @@ impl ClapProcessor {
         let mut out_events = midi::ProcessEvents {
             edits: Edits::audio(&mut self.edits, &self.edit_stream),
             midi,
+            voices: &mut self.voices,
         };
         plugin
             .process(

@@ -238,6 +238,7 @@ pub struct Shared {
     pub atom_out: Vec<u32>,
     /// Which atom input takes MIDI, `patch:Set` and the transport.
     pub midi: Option<usize>,
+    pub midi_out: Option<usize>,
     pub patch: Option<usize>,
     pub time: Option<usize>,
     pub audio_in: usize,
@@ -461,11 +462,12 @@ impl Audio {
             return false;
         }
 
-        // Every event the plugin sent; each run refills the buffers.
-        for (seq, &port) in self.seq_out.iter().zip(&s.atom_out) {
+        // The chain connects one MIDI port. All Atom ports still feed the editor.
+        for (index, (seq, &port)) in self.seq_out.iter().zip(&s.atom_out).enumerate() {
             for e in seq.iter() {
                 let atom = e.event.body;
                 if midi.enabled()
+                    && Some(index) == s.midi_out
                     && atom.type_ == u.midi
                     && let Ok(frame) = usize::try_from(e.event.time_in_frames)
                     && frame < to - from
