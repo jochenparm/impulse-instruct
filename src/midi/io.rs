@@ -24,7 +24,7 @@ use super::rules::Held;
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
-use crate::command::{At, Author, Command, Refusal, Transaction};
+use crate::command::Refusal;
 use crate::conductor::{ClockSource, Done, Handle, Shared, View};
 use crate::model::ParamTarget;
 use crate::model::routing::{Binding, Endpoint, Kind, Match, Msg, Range, Route};
@@ -318,7 +318,7 @@ struct Routing {
     learning: Option<(u64, LearnTarget)>,
     /// What is being recorded, and where the song was last heard.
     epoch: u64,
-    take: Option<Take>,
+    take: Option<(Arc<()>, Take)>,
     take_end: f64,
     takes: u32,
     /// The conductor's answer to the last take's clip, until it comes.
@@ -892,16 +892,11 @@ impl Routing {
 
     /// Live input and releases from retired routes both belong in the take.
     fn deliver(&mut self, client: &Client, to: &End, msg: Msg, when: Instant) {
-        if let (End::Track(track), Some(take)) = (to, self.take.as_mut())
+        if let (End::Track(track), Some((_, take))) = (to, self.take.as_mut())
             && take.track == *track
             && let Some(anchor) = self.shared.clock.anchor()
         {
-            let tick = anchor.tick_at(when);
-            match msg {
-                Msg::NoteOn { key, velocity, .. } => take.note_on(tick, key, velocity),
-                Msg::NoteOff { key, .. } => take.note_off(tick, key),
-                _ => {}
-            }
+            take.record(anchor.tick_at(when), msg);
         }
         self.send(client, to, msg);
     }
@@ -921,35 +916,29 @@ impl Routing {
     /// into a clip when the song stops or the arming changes.
     fn follow_take(&mut self, view: &View) {
         let playing = view.session.perf.playing;
-        let recording = view.session.perf.record.filter(|_| playing);
+        let recording = view
+            .session
+            .perf
+            .record
+            .filter(|_| playing)
+            .and_then(|id| view.session.project.track(id));
         if let Some(anchor) = self.shared.clock.anchor().filter(|_| playing) {
             self.take_end = anchor.tick_at(Instant::now());
         }
-        if self.take.as_ref().map(|t| t.track) == recording {
+        if let (Some((owner, take)), Some(track)) = (&self.take, recording)
+            && take.track == track.id
+            && Arc::ptr_eq(owner, &track.allocation)
+        {
             return;
         }
-        if let Some(take) = self.take.take() {
-            let track = take.track;
+        if let Some((owner, take)) = self.take.take() {
             let grid = view.session.project.bars(&view.session.perf);
-            if let Some((bars, notes)) = take.finish(self.take_end, grid) {
+            if let Some(clip) = take.finish(self.take_end, grid) {
                 self.takes += 1;
-                let add = Command::AddClip {
-                    track,
-                    name: Some(format!("Take {}", self.takes)),
-                    bars: Some(bars),
-                    notes: Some(notes),
-                    launch: None,
-                };
-                let tx = Transaction {
-                    author: Author::User,
-                    label: "Record".into(),
-                    at: At::Now,
-                    cmds: vec![add],
-                };
-                self.landing = Some(self.handle.submit_in(self.epoch, tx));
+                self.landing = Some(self.handle.record_take(self.epoch, owner, self.takes, clip));
             }
         }
-        self.take = recording.map(Take::new);
+        self.take = recording.map(|t| (t.allocation.clone(), Take::new(t.id)));
     }
 
     fn send(&mut self, client: &Client, to: &End, msg: Msg) {
@@ -1052,7 +1041,15 @@ fn publish_offline(shared: &Shared, project: &Project) {
 
 /// Run the MIDI thread.  Without an ALSA sequencer it logs why and
 /// discards events.
-pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
+pub fn spawn(events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
+    spawn_with_ports(events, handle, scan_ports)
+}
+
+pub(crate) fn spawn_with_ports(
+    mut events: Consumer<Timed>,
+    handle: Handle,
+    ports: fn(Option<i32>) -> Result<Vec<PortInfo>, String>,
+) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("midi-io".into())
         .spawn(move || {
@@ -1161,7 +1158,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 }
                 let rescan = std::mem::take(&mut routing.rescan);
                 if rescan {
-                    match scan_ports(Some(output.out.client())) {
+                    match ports(Some(output.out.client())) {
                         Ok(ports) => routing.ports = ports,
                         Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
                     }

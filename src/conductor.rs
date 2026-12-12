@@ -35,6 +35,7 @@ use crate::history::Step;
 use crate::history_tree::StepInfo;
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
+use crate::midi::record::Recording;
 use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
@@ -285,6 +286,13 @@ pub enum Request {
     /// whole if it would create anything else here, if another project is
     /// open by now, or if the stop is set.
     TxExpecting(Transaction, Reply, Vec<Created>, u64, Arc<AtomicBool>),
+    RecordTake {
+        epoch: u64,
+        allocation: Arc<()>,
+        number: u32,
+        recording: Recording,
+        reply: Reply,
+    },
     /// An immediate edit of something observed in the window or controller.
     TxChecked {
         tx: Transaction,
@@ -1015,6 +1023,24 @@ impl Handle {
         let (reply, outcome) = bounded(1);
         let tx = Request::Tx(tx, Some(reply), None, Some(epoch));
         let _ = self.requests.send(tx);
+        outcome
+    }
+
+    pub(crate) fn record_take(
+        &self,
+        epoch: u64,
+        allocation: Arc<()>,
+        number: u32,
+        recording: Recording,
+    ) -> Receiver<Result<Done, Refusal>> {
+        let (reply, outcome) = bounded(1);
+        let _ = self.requests.send(Request::RecordTake {
+            epoch,
+            allocation,
+            number,
+            recording,
+            reply,
+        });
         outcome
     }
 
@@ -1884,6 +1910,24 @@ impl Conductor {
             } => {
                 if cursor == self.cursor_revision && self.still_open(Some(epoch), &tx, None) {
                     self.commit_checked(tx, None, before, DEVICE_CHANGED, owns_parameter);
+                }
+            }
+            Request::RecordTake {
+                epoch,
+                allocation,
+                number,
+                recording,
+                reply,
+            } => {
+                // Other edits can allocate IDs between the last key-up and this request.
+                let clip = crate::model::ClipId(self.session.project.next_id);
+                let track = recording.track;
+                let tx = recording.transaction(number, clip);
+                if self.still_open(Some(epoch), &tx, Some(&reply)) {
+                    self.commit_checked(tx, Some(reply), None, "The recorded track changed", |p| {
+                        p.track(track)
+                            .is_some_and(|t| Arc::ptr_eq(&t.allocation, &allocation))
+                    });
                 }
             }
             Request::TxChecked {

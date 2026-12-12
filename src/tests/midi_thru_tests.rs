@@ -359,9 +359,10 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
     let _alone = alone();
     use crate::conductor::Anchor;
     use crate::midi::io::MidiRequest;
-    use crate::model::TrackId;
     use crate::model::routing::Msg;
-    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    use crate::model::{MidiLane, MidiPoint, MidiShape, TrackId};
+    use crate::sequencer::render::EventKind;
+    let (handle, mut clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let shared = handle.shared().clone();
     let submit = |cmds: Vec<Command>| {
         let tx = Transaction {
@@ -391,7 +392,8 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         },
     ]);
     let (_events, from_clock) = rtrb::RingBuffer::new(16);
-    crate::midi::io::spawn(from_clock, handle.clone());
+    // The armed track would also record traffic from connected keyboards.
+    crate::midi::io::spawn_with_ports(from_clock, handle.clone(), |_| Ok(Vec::new()));
     wait_for(&shared, "live route", |s| {
         s.routes.first().is_some_and(|r| r.live)
     });
@@ -405,7 +407,12 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         end: None,
     });
     submit(vec![Command::Play]);
-    std::thread::sleep(Duration::from_millis(50));
+    let pending = || {
+        shared
+            .take_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    wait_for(&shared, "armed take", |_| pending());
     let play = |msg: Msg, ms: u64| MidiRequest::Arrive {
         from: keys.clone(),
         msgs: vec![msg],
@@ -423,20 +430,65 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
             velocity: 0,
         },
     );
-    for (msg, ms) in [
+    let events = [
+        (
+            Msg::Program {
+                channel: 2,
+                program: 9,
+            },
+            125,
+        ),
+        (
+            Msg::Control {
+                channel: 1,
+                controller: 11,
+                value: 96,
+            },
+            250,
+        ),
         (on(60), 500),
+        (
+            Msg::PolyPressure {
+                channel: 0,
+                key: 60,
+                value: 36,
+            },
+            625,
+        ),
         (off(60), 750),
+        (
+            Msg::PitchBend {
+                channel: 0,
+                value: -4096,
+            },
+            875,
+        ),
         (on(64), 1_000),
         (off(64), 1_125),
-    ] {
+        (
+            Msg::ChannelPressure {
+                channel: 3,
+                value: 72,
+            },
+            1_250,
+        ),
+    ];
+    for (msg, ms) in events {
         shared.midi(play(msg, ms)).unwrap();
     }
-    std::thread::sleep(Duration::from_millis(50));
-    let pending = || {
-        shared
-            .take_pending
-            .load(std::sync::atomic::Ordering::Acquire)
-    };
+    // Stop only after the real router has forwarded the final controller.
+    let until = Instant::now() + Duration::from_secs(2);
+    for (msg, _) in events {
+        let event = loop {
+            if let Ok((_, event)) = clock.live.pop() {
+                break event;
+            }
+            assert!(Instant::now() < until, "missing {msg:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(event.track, TrackId(0));
+        assert_eq!(Some(event.kind), EventKind::from_midi(msg));
+    }
     assert!(pending(), "the take holds notes");
     // Stop, and open another project before the MIDI thread can look:
     // the open waits for the take.  A stop leaves the revision as it is.
@@ -477,6 +529,18 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         .collect();
     assert_eq!(notes, [(960, 480, 60, 100), (1_920, 240, 64, 100)]);
     assert_eq!(clip.len, 3_840, "one bar");
+    for (lane, tick, value) in [
+        (MidiLane::Program, 240, 9),
+        (MidiLane::Control { controller: 11 }, 480, 96),
+        (MidiLane::PolyPressure { key: 60 }, 1_200, 36),
+        (MidiLane::PitchBend, 1_680, -4_096),
+        (MidiLane::ChannelPressure, 2_400, 72),
+    ] {
+        assert_eq!(
+            clip.midi_lane(lane).collect::<Vec<_>>(),
+            [MidiPoint::new(tick, value, MidiShape::Step)]
+        );
+    }
     while pending() {
         assert!(Instant::now() < until, "the landed take stayed pending");
         std::thread::sleep(Duration::from_millis(5));
@@ -727,7 +791,7 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
         end: None,
     });
     let (_events, from_clock) = rtrb::RingBuffer::new(16);
-    crate::midi::io::spawn(from_clock, handle.clone());
+    crate::midi::io::spawn_with_ports(from_clock, handle.clone(), |_| Ok(Vec::new()));
     wait_for(shared, "A's recording route", |s| {
         s.routes.first().is_some_and(|r| r.live)
     });
