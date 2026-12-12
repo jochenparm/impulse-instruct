@@ -48,7 +48,7 @@ fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
     let view = handle.view();
     let key = SlotKey::Instrument { track };
     assert!(key.overrides(&view.session.project).unwrap().is_empty());
-    slot.start_cursor(view.cursor_revision).unwrap();
+    slot.start_cursor(&view).unwrap();
     let title = format!("Replacement gain {}", slot.helper().unwrap().pid());
     slot.open_editor(title.clone(), false).unwrap();
     replace(&mut slot);
@@ -87,7 +87,7 @@ fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
         );
         let view = handle.view();
         let desired = key.overrides(&view.session.project).unwrap();
-        slot.start_cursor(view.cursor_revision).unwrap();
+        slot.start_cursor(&view).unwrap();
         slot.apply_parameters(desired);
         let cycle = Cycle {
             number,
