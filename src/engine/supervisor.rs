@@ -254,6 +254,8 @@ pub type Feeds = BTreeMap<TrackId, Arc<PcmRing>>;
 
 /// A running plugin of a chain, for [`mix_plan`].
 pub struct RunningStage {
+    /// Stable through parameter rescans, unique to this helper launch.
+    pub helper_instance: u64,
     /// `None` for the instrument.
     pub insert: Option<InsertId>,
     pub slot: usize,
@@ -279,6 +281,7 @@ fn chain_plan(
 ) -> Option<(ChainPlan, usize)> {
     let r = running.iter().find(|r| r.strip == strip)?;
     let stage = |s: &RunningStage| Stage {
+        helper_instance: s.helper_instance,
         slot: s.slot,
         parameters: s.parameters.clone(),
         insert: s.insert,
@@ -2317,6 +2320,7 @@ impl State {
                     .filter(|(_, s)| s.strip == *strip && s.state == SlotState::Running)
                     .filter_map(|(key, s)| {
                         Some(RunningStage {
+                            helper_instance: s.helper_instance,
                             insert: match key {
                                 SlotKey::Instrument { .. } => None,
                                 SlotKey::Insert { insert } => Some(*insert),
