@@ -1343,8 +1343,7 @@ impl Worker {
         }
         let force = !matches!(states, SoundUpdate::BeforeLoad(_));
         if force {
-            self.drain_steps()?;
-            self.retry_pending()?;
+            self.retry_writes()?;
         }
         let rev = session.project.rev;
         self.last_rev = rev;
@@ -1367,12 +1366,7 @@ impl Worker {
         self.states_given = true;
         self.last_session = Some(session.clone());
         if !force {
-            if !self.pending_steps.is_empty() {
-                let result = self.drain_steps();
-                self.record_outcome(result);
-                self.outcome()?;
-            }
-            self.retry_pending()?;
+            self.retry_writes()?;
         }
         let content = Content::of(
             &session.project,
@@ -1592,6 +1586,17 @@ impl Worker {
         let failure = Fail::Error(why.into());
         self.record_outcome(Err(failure.clone()));
         Err(failure)
+    }
+
+    fn retry_writes(&mut self) -> Result<(), Fail> {
+        if !self.pending_steps.is_empty() {
+            let result = self.drain_steps();
+            // The drained queue can already be the requested snapshot. A boundary
+            // must acknowledge this retry even when it needs no further file write.
+            self.record_outcome(result.clone());
+            result?;
+        }
+        self.retry_pending()
     }
 
     fn retry_pending(&mut self) -> Result<(), Fail> {
