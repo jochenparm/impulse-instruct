@@ -190,9 +190,21 @@ pub struct ParamInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Message {
-    Request { seq: u32, body: Request },
-    Reply { seq: u32, body: Reply },
-    Notice { body: Notice },
+    Request {
+        seq: u32,
+        body: Request,
+        /// Successful LoadPreset and nonempty SetState return Params from the same
+        /// helper turn. Older helpers ignore this flag and return Ok.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        params_after_load: bool,
+    },
+    Reply {
+        seq: u32,
+        body: Reply,
+    },
+    Notice {
+        body: Notice,
+    },
 }
 
 pub fn write_frame<W: Write>(w: &mut W, message: &Message, blob: &[u8]) -> io::Result<()> {
