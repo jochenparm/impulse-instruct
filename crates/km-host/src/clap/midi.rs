@@ -2,13 +2,13 @@
 use super::*;
 use crate::midi_output::MidiOutput;
 
-pub(super) struct ProcessEvents<'a> {
-    pub edits: Edits<'a>,
+pub(super) struct ProcessEvents<'a, 'b> {
+    pub edits: &'a mut OutputEvents<'b>,
     pub midi: &'a mut MidiOutput,
     pub voices: &'a mut Voices,
 }
 
-impl OutputEventBuffer for ProcessEvents<'_> {
+impl OutputEventBuffer for ProcessEvents<'_, '_> {
     fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
         if !self.midi.enabled() {
             return self.edits.try_push(event);
