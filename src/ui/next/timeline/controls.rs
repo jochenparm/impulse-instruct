@@ -142,6 +142,7 @@ impl Timeline {
                             vec![Command::SetTempoChange {
                                 tick: (self.tempo_bar - 1).saturating_mul(bar),
                                 bpm: Some(self.bpm),
+                                ramp: None,
                             }],
                         );
                         ui.close();
@@ -160,6 +161,7 @@ impl Timeline {
                                 vec![Command::SetTempoChange {
                                     tick: t.tick,
                                     bpm: None,
+                                    ramp: None,
                                 }],
                             );
                             ui.close();
