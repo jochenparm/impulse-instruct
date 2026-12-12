@@ -380,6 +380,7 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             which(notes),
             clip_name(*clip)
         ),
+        Command::SplitClip { clip, at } => format!("split {} at tick {at}", clip_name(*clip)),
         Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
         Command::SetTempoChange {
             tick,

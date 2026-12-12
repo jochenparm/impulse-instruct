@@ -364,7 +364,13 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
 }
 
 /// The editing commands a player is offered for its own clips.
-const CLIP_EDITS: [&str; 4] = ["duplicate_clip", "humanize", "quantize", "transpose"];
+const CLIP_EDITS: [&str; 5] = [
+    "duplicate_clip",
+    "humanize",
+    "quantize",
+    "split_clip",
+    "transpose",
+];
 
 #[test]
 fn the_producer_has_every_edit_and_a_player_the_clip_edits_for_its_own_track() {
@@ -636,4 +642,88 @@ fn only_a_tracks_player_splits_and_joins_its_placements_and_locks_hold() {
         }
         assert!(run(locked, Author::User, list).is_ok());
     }
+}
+
+// ─── split a clip ────────────────────────────────────────────────────────────
+
+/// `bass()` with notes 5 (crossing tick 1920) and 6, automation from 0 to 1
+/// over the first 3000 ticks, and clip 1 in scene 2.
+fn to_split() -> Session {
+    edit(
+        bass(),
+        json!([
+            { "cmd": "add_notes", "clip": 1, "notes": [
+                { "start": 1800, "len": 300, "pitch": 55 },
+                { "start": 2000, "len": 100, "pitch": 57 },
+            ] },
+            { "cmd": "set_automation", "clip": 1, "target": { "id": 7 },
+              "points": [{ "tick": 0, "value": 0.0 }, { "tick": 3000, "value": 1.0 }] },
+            { "cmd": "add_scene", "name": "A" },
+            { "cmd": "set_scene_clip", "scene": 2, "track": 0, "clip": 1 },
+        ]),
+    )
+}
+
+#[test]
+fn a_split_clip_keeps_the_start_and_gives_the_rest_to_a_new_clip_beside_it() {
+    let done = run(
+        to_split(),
+        Author::User,
+        json!([{ "cmd": "split_clip", "clip": 1, "at": 1920 }]),
+    )
+    .unwrap();
+    assert_eq!(done.created, [Created::Clip(ClipId(3))]);
+    let s = done.session;
+    let (first, second) = (clip(&s, 1), clip(&s, 3));
+    assert_eq!((first.len, second.len), (1920, 1920));
+    // The note crossing the split stays in the first part and ends there.
+    assert_eq!(
+        notes(&s, 1),
+        [
+            (4, 10, 20, 50, 100),
+            (2, 100, 100, 43, 100),
+            (1, 250, 200, 40, 90),
+            (5, 1800, 120, 55, 100)
+        ]
+    );
+    assert_eq!(
+        notes(&s, 3),
+        [(6, 80, 100, 57, 100), (3, 1910, 10, 47, 100)]
+    );
+    assert_eq!((second.name.as_str(), second.next_note), ("Bass 2", 7));
+    assert_eq!(first.automation, clip(&to_split(), 1).automation);
+    let ramp: Vec<(u32, f64)> = second.automation[0]
+        .points
+        .iter()
+        .map(|p| (p.tick, p.value))
+        .collect();
+    assert_eq!(ramp, [(0, 0.64), (1080, 1.0)]);
+    let order: Vec<u32> = s.project.tracks[0].clips.iter().map(|c| c.id.0).collect();
+    assert_eq!(order, [1, 3]);
+    assert_eq!(s.project.scenes[0].clips[&TrackId(0)], ClipId(1));
+}
+
+#[test]
+fn split_clip_refuses_a_tick_outside_the_clip_and_follows_owners_and_locks() {
+    let s = to_split();
+    let at = |at: u32| json!([{ "cmd": "split_clip", "clip": 1, "at": at }]);
+    assert_eq!(
+        refusal(&s, Author::User, at(0)),
+        "tick 0 is not inside clip 1, which is 3840 ticks long"
+    );
+    assert!(refusal(&s, Author::User, at(3840)).contains("not inside"));
+    let s = edit(
+        s,
+        json!([{ "cmd": "set_owner", "track": 0, "owner": "Bassist" }]),
+    );
+    assert!(refusal(&s, agent("Drummer"), at(960)).contains("belongs to Bassist"));
+    let s = edit(
+        s,
+        json!([{ "cmd": "lock", "target": { "kind": "clip", "id": 1 } }]),
+    );
+    assert!(matches!(
+        run(s.clone(), agent("Bassist"), at(960)),
+        Err(Refusal::Locked(LockTarget::Clip(ClipId(1))))
+    ));
+    assert!(run(s, Author::User, at(960)).is_ok());
 }

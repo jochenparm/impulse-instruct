@@ -407,6 +407,15 @@ pub enum Command {
         velocity: u8,
         seed: u32,
     },
+    /// Split a clip in two at tick `at`: it keeps what comes before, and a
+    /// new clip right after it on its track, named with the next free
+    /// number, gets the rest from its start, its automation going on from
+    /// the value at `at`.  A note crossing `at` stays in the first part and
+    /// ends there.  The clip's scene cells and placements keep the first.
+    SplitClip {
+        clip: ClipId,
+        at: u32,
+    },
     SetTempo {
         bpm: f64,
     },
@@ -1461,7 +1470,8 @@ pub fn apply(
         Command::DuplicateClip { .. }
         | Command::Quantize { .. }
         | Command::Transpose { .. }
-        | Command::Humanize { .. } => {
+        | Command::Humanize { .. }
+        | Command::SplitClip { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
         }
     }
