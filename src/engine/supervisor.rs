@@ -1119,6 +1119,38 @@ impl StripChain {
     }
 }
 
+/// Native input received after the conductor published a new history step,
+/// while the helper was still adopting its sound.
+#[derive(Default)]
+struct PendingEdits {
+    since: u64,
+    edits: VecDeque<Notice>,
+}
+
+impl PendingEdits {
+    /// Pull destination edits out of the flushed prefix, keeping its remaining
+    /// length for the ordinary replacement fence. Older helpers have no stamp.
+    fn hold(&mut self, notices: &mut VecDeque<Notice>, received: usize) -> usize {
+        let mut left = received;
+        let mut source = 0;
+        notices.retain(|notice| {
+            if left == 0 {
+                return true;
+            }
+            left -= 1;
+            if let Notice::ParamEdit { at_ns, .. } = notice
+                && at_ns.is_none_or(|t| t >= self.since)
+            {
+                self.edits.push_back(notice.clone());
+                return false;
+            }
+            source += 1;
+            true
+        });
+        source
+    }
+}
+
 struct Slot {
     helper_instance: u64,
     midi_effect: bool,
@@ -1134,6 +1166,7 @@ struct Slot {
     /// On a cursor change reapply destination overrides and restore known
     /// values for discarded editor gestures, even if they had no override.
     cursor_edits: Option<BTreeMap<u32, Option<f64>>>,
+    pending_edits: PendingEdits,
     /// The start of an unfinished gesture survives a replacement parameter scan.
     gesture_starts: BTreeMap<u32, Option<f64>>,
     /// Earliest start (possibly unknown) and latest submitted value for each
@@ -1175,6 +1208,7 @@ impl Slot {
             midi_effect: false,
             cursor: 0,
             cursor_edits: None,
+            pending_edits: PendingEdits::default(),
             gesture_starts: BTreeMap::new(),
             submitted_edits: BTreeMap::new(),
             strip,
@@ -1210,6 +1244,7 @@ impl Slot {
         self.message = Some(why.into());
         self.helper = None;
         self.cursor_edits = None;
+        self.pending_edits.edits.clear();
         self.gesture_starts.clear();
         self.submitted_edits.clear();
         self.scanned_edits = None;
@@ -1333,11 +1368,27 @@ impl Slot {
                 desired.get(id) != Some(sent) || self.applied.get(id) != Some(sent)
             });
         }
-        let notices = std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
+        let mut notices =
+            std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
+        let mut replayed = 0;
+        match view.cursor_status {
+            conductor::CursorStatus::Restoring => {
+                self.pending_edits.hold(&mut notices, usize::MAX);
+            }
+            conductor::CursorStatus::Failed => self.pending_edits.edits.clear(),
+            conductor::CursorStatus::Ready => {
+                replayed = self.pending_edits.edits.len();
+                if replayed != 0 {
+                    self.pending_edits.edits.append(&mut notices);
+                    notices = std::mem::take(&mut self.pending_edits.edits);
+                }
+            }
+        }
         let mut closed = false;
         let mut refresh = false;
         let mut completed = Vec::new();
         let mut restore = BTreeSet::new();
+        let mut values = BTreeMap::new();
         let scanned = self.scanned_edits.as_mut().map(std::mem::take);
         for (index, notice) in notices.into_iter().enumerate() {
             match notice {
@@ -1359,19 +1410,26 @@ impl Slot {
                         self.dirty_since = Some(now);
                     }
                     if let Some(before) = self.parameters.current(id) {
-                        let before = scanned.as_ref().and_then(|values| {
-                            values
-                                .get(index)
-                                .copied()
-                                .unwrap_or_else(|| (!self.parameters.assumed(id)).then_some(before))
+                        // A second gesture in the batch starts where the first
+                        // ended, even when it returns to the destination value.
+                        let before = values.get(&id).copied().or_else(|| {
+                            scanned.as_ref().and_then(|scan| {
+                                index
+                                    .checked_sub(replayed)
+                                    .and_then(|i| scan.get(i).copied())
+                                    .unwrap_or_else(|| {
+                                        (!self.parameters.assumed(id)).then_some(before)
+                                    })
+                            })
                         });
                         if !retired {
                             match edit {
                                 Edit::Begin => {
                                     self.gesture_starts.insert(id, before);
                                 }
-                                Edit::Value(_) => {
+                                Edit::Value(value) => {
                                     self.gesture_starts.entry(id).or_insert(before);
+                                    values.insert(id, value);
                                 }
                                 Edit::End => {
                                     self.gesture_starts.remove(&id);
@@ -1438,10 +1496,10 @@ impl Slot {
         self.rescan_parameters(refresh);
     }
 
-    /// The helper flushes even without a device callback. Its reply separates
-    /// all source edits from the first edit received on this cursor.
-    fn start_cursor(&mut self, cursor: u64) -> Result<(), String> {
-        if self.cursor != cursor {
+    /// A flush can span both sides of the move. The conductor's publication
+    /// time separates them, even when the audio worker was asleep.
+    fn start_cursor(&mut self, view: &View) -> Result<(), String> {
+        if self.cursor != view.cursor_revision {
             self.request(Request::FlushEditorEdits, &[])?;
             let notices = &mut self.helper.as_mut().expect("running helper").notices;
             let scanned = self.scanned_edits.as_mut().map(std::mem::take);
@@ -1456,9 +1514,15 @@ impl Slot {
                     starts.entry(*id).or_insert(*before);
                 }
             }
-            let moved = self
-                .gestures
-                .cursor_moved(notices.iter().filter_map(parameter_edit));
+            let previous = std::mem::take(&mut self.pending_edits.edits);
+            self.pending_edits.since = view.cursor_started_ns;
+            self.pending_edits.hold(notices, usize::MAX);
+            let moved = self.gestures.cursor_moved(
+                previous
+                    .iter()
+                    .chain(notices.iter())
+                    .filter_map(parameter_edit),
+            );
             let restore = self.cursor_edits.get_or_insert_with(BTreeMap::new);
             for (id, (before, _)) in std::mem::take(&mut self.submitted_edits) {
                 restore.entry(id).or_insert(before);
@@ -1473,7 +1537,7 @@ impl Slot {
             }
             discard_source_notices(notices, notices.len());
             self.dirty_since = None;
-            self.cursor = cursor;
+            self.cursor = view.cursor_revision;
         }
         Ok(())
     }
@@ -1623,10 +1687,11 @@ impl Slot {
         self.gesture_starts.clear();
         self.submitted_edits.clear();
         if let Some(helper) = &mut self.helper {
-            if let Some(edits) = &mut self.cursor_edits {
+            let received = if let Some(edits) = &mut self.cursor_edits {
                 // The patch takes care of the knob values, but the old editor
                 // can still deliver a physical release after this reply.
                 edits.clear();
+                let received = self.pending_edits.hold(&mut helper.notices, received);
                 self.gestures.cursor_moved(
                     helper
                         .notices
@@ -1634,9 +1699,12 @@ impl Slot {
                         .take(received)
                         .filter_map(parameter_edit),
                 );
+                received
             } else {
                 self.gestures = Gestures::default();
-            }
+                self.pending_edits.edits.clear();
+                received
+            };
             discard_source_notices(&mut helper.notices, received);
         }
         self.dirty_since = None;
@@ -2007,7 +2075,7 @@ impl State {
             .values_mut()
             .filter(|s| s.state == SlotState::Running)
         {
-            if let Err(why) = slot.start_cursor(view.cursor_revision) {
+            if let Err(why) = slot.start_cursor(view) {
                 log::warn!(
                     "engine: {} could not finish its source edits: {why}",
                     slot.name
@@ -2153,6 +2221,8 @@ impl State {
             let kept = match state {
                 Some(state) if slot.state == SlotState::Running => {
                     let slot = self.slots.get_mut(&key).expect("listed above");
+                    slot.cursor_edits = None;
+                    slot.pending_edits.edits.clear();
                     match slot.load_state(state) {
                         Ok(()) => {
                             slot.instance = wanted[&key].2.clone();
@@ -2492,6 +2562,15 @@ impl State {
             }
             if slot.cursor != view.cursor_revision {
                 continue;
+            }
+            // A move can arrive between sync and this poll. Let the next
+            // start_cursor classify the batch against the new publication.
+            if !helper.notices.is_empty() || !slot.pending_edits.edits.is_empty() {
+                let latest = self.conductor.view();
+                if (latest.epoch(), latest.cursor_revision) != (view.epoch(), view.cursor_revision)
+                {
+                    continue;
+                }
             }
             let now = Instant::now();
             slot.apply_notices(*key, &self.conductor, view, now);
@@ -3535,6 +3614,66 @@ mod settled_tests {
         track
     }
 
+    #[test]
+    fn a_native_batch_crossing_the_restore_replays_on_the_destination_in_order() {
+        let Some(mut slot) = sine_slot() else { return };
+        slot.refresh_parameters();
+        let state = slot.capture(CaptureMode::Save).unwrap();
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = add_test_instrument(&handle, &slot);
+        let key = SlotKey::Instrument { track };
+        handle.user("Tempo", Command::SetTempo { bpm: 149.0 });
+        let wait = Duration::from_secs(3);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        slot.start_cursor(&handle.view()).unwrap();
+        slot.apply_parameters(&BTreeMap::new());
+        assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+        let mut destination = (*handle.view()).clone();
+        destination.cursor_status = conductor::CursorStatus::Restoring;
+        let handoff = destination.cursor_started_ns;
+        assert_ne!(handoff, 0);
+        let report = |slot: &mut Slot, value, at_ns| {
+            for edit in [Edit::Begin, Edit::Value(value), Edit::End] {
+                slot.helper()
+                    .unwrap()
+                    .notices
+                    .push_back(Notice::ParamEdit { id: 1, edit, at_ns });
+            }
+        };
+        // One source gesture, one arriving with the flush and an unstamped
+        // legacy edit with the replacement reply. A final gesture arrives
+        // after loading but before the conductor confirms the move.
+        report(&mut slot, 0.125, Some(handoff - 1));
+        report(&mut slot, 0.75, Some(handoff));
+        slot.start_cursor(&destination).unwrap();
+        report(&mut slot, 0.5, None);
+        slot.load_state(&state).unwrap();
+        slot.apply_parameters(&BTreeMap::new());
+        handle
+            .shared()
+            .publish_controls(std::iter::once((track, slot.parameters.clone())));
+        report(&mut slot, 0.375, Some(handoff + 1));
+        slot.apply_notices(key, &handle, &destination, Instant::now());
+        assert_eq!(slot.pending_edits.edits.len(), 9);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        let rev = destination.session.project.rev;
+        assert_eq!(handle.view().session.project.rev, rev);
+        assert!(handle.view().redo.is_some());
+
+        destination.cursor_status = conductor::CursorStatus::Ready;
+        slot.apply_notices(key, &handle, &destination, Instant::now());
+        assert!(slot.pending_edits.edits.is_empty());
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        assert_eq!(handle.view().session.project.rev, rev + 3);
+        for expected in [0.375, 0.5, 0.75] {
+            assert_eq!(
+                key.overrides(&handle.view().session.project).unwrap()[&1],
+                expected
+            );
+            assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+        }
+    }
+
     fn check_drained_gesture(drain: EditDrain) {
         use crate::tests::engine_tests::p19::{sine_editor_button, sine_editor_id};
         use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
@@ -3570,7 +3709,7 @@ mod settled_tests {
         let wait = Duration::from_secs(5);
         handle.set_closing(false).recv_timeout(wait).unwrap();
         let source = handle.view();
-        slot.start_cursor(source.cursor_revision).unwrap();
+        slot.start_cursor(&source).unwrap();
         slot.apply_parameters(&BTreeMap::new());
         let title = format!("Old-view gain {}", slot.helper().unwrap().pid());
         slot.open_editor(title.clone(), false).unwrap();
@@ -3641,7 +3780,7 @@ mod settled_tests {
             .params;
         assert!(desired.is_empty());
         assert!(destination.redo.is_some());
-        slot.start_cursor(destination.cursor_revision).unwrap();
+        slot.start_cursor(&destination).unwrap();
         if let Some(patch) = patch {
             assert!(slot.restore_state(&patch).unwrap());
         }
@@ -3845,7 +3984,7 @@ mod settled_tests {
         let destination = handle.view();
 
         for second_ends in [true, false] {
-            slot.start_cursor(source.cursor_revision).unwrap();
+            slot.start_cursor(&source).unwrap();
             let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
             load_without_parameter_values(&mut slot, &state);
             let notices = &mut slot.helper.as_mut().unwrap().notices;
@@ -3876,7 +4015,7 @@ mod settled_tests {
                 &source,
                 Instant::now(),
             );
-            slot.start_cursor(destination.cursor_revision).unwrap();
+            slot.start_cursor(&destination).unwrap();
             slot.apply_parameters(&BTreeMap::new());
             // Undo discarded both gestures. The second started at 0.25,
             // but that says nothing about the knob before the first.
