@@ -67,6 +67,7 @@ mod style_resolve_tests;
 mod style_sheet_tests;
 mod timeline_tests;
 mod tool_schema_tests;
+mod track_identity_tests;
 mod transport_helpers_tests;
 mod tts_tests;
 mod turn_tests;
