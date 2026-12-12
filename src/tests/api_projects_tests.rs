@@ -411,4 +411,65 @@ mod producer {
         );
         assert_eq!(projects.status().name, "Song copy");
     }
+
+    #[test]
+    fn the_producer_names_projects_exactly_and_refuses_extra_arguments() {
+        let conductor = conductor();
+        let projects = Projects::start(conductor.clone(), home("producer-exact")).unwrap();
+        projects.rename("Song").unwrap();
+        let producer = Author::Agent(crate::agent::PRODUCER.into());
+        // As over HTTP and MCP: the name as given, and nothing but the name.
+        let cases = [
+            (
+                "open_project",
+                json!({"name": " Song"}),
+                r#"named \" Song\""#,
+            ),
+            (
+                "checkpoint_project",
+                json!({"name": "Bass in "}),
+                "ends with a space",
+            ),
+            (
+                "duplicate_project",
+                json!({"name": " Copy"}),
+                "starts nor ends",
+            ),
+            (
+                "open_project",
+                json!({"name": "Song", "force": 1}),
+                "unknown field `force`",
+            ),
+            (
+                "checkpoint_project",
+                json!({"name": "B", "at": 1}),
+                "unknown field `at`",
+            ),
+            (
+                "duplicate_project",
+                json!({"name": "C", "open": 1}),
+                "unknown field `open`",
+            ),
+            (
+                "new_project",
+                json!({"name": "Fresh"}),
+                "takes no arguments",
+            ),
+            (
+                "list_projects",
+                json!({"query": "Song"}),
+                "takes no arguments",
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(name, args, reason)| {
+                let mut stage = Stage::new(conductor.view().session.clone(), producer.clone());
+                let (ok, said) = tool(&mut stage, &projects, name, args.clone());
+                let refused = !ok && said.contains(reason) && stage.effects.is_empty();
+                (!refused).then(|| format!("{name} {args}: {said}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
