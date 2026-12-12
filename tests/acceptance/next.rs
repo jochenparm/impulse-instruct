@@ -239,6 +239,7 @@ fn ci_next_component_gallery() {
 #[ignore = "drives menus and shortcuts on a virtual display: scripts/acceptance.sh"]
 fn ci_window_menus_and_shortcuts() {
     let app = App::start(Opts::default());
+    app.fullscreen();
     for name in ["file", "edit", "create", "view", "help"] {
         assert!(!app.by_id(&format!("menu.{name}")).disabled);
     }
@@ -278,6 +279,7 @@ fn ci_window_menus_and_shortcuts() {
         Some((top, bottom))
     };
     let (top, bottom) = app.until("the full shortcut sheet", 5.0, sheet);
+    assert_shortcuts_fit(&app.tree());
     app.shot("keyboard-shortcuts");
     app.type_text("library");
     app.until("only matching shortcuts remain", 5.0, |app| {
@@ -313,6 +315,25 @@ fn ci_window_menus_and_shortcuts() {
             .then_some(())
         });
     }
+    app.key("ctrl+a");
+    app.key("BackSpace");
+    let restored = app.until(
+        "the full shortcut list returns after clearing the filter",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            (tree
+                .by_id("help.shortcuts.filter")?
+                .value
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+                && tree.by_id("help.edit.undo").is_some())
+            .then_some(tree)
+        },
+    );
+    assert_shortcuts_fit(&restored);
+    scroll_shortcuts_at_minimum_size(&app);
     app.click(&app.by_id("help.shortcuts.close"));
     // The File button remains in the tree underneath the modal. Wait until hit testing
     // also uses a frame with the sheet closed before sending the one File click.
@@ -345,6 +366,57 @@ fn ci_window_menus_and_shortcuts() {
             && tree.by_id("studio.audio.output").is_some())
         .then_some(())
     });
+}
+
+fn assert_shortcuts_fit(tree: &crate::tree::Tree) {
+    let top = tree.by_id("help.shortcuts.filter").unwrap().bounds.unwrap()[3];
+    let bottom = tree.by_id("help.shortcuts.close").unwrap().bounds.unwrap()[1];
+    // AccessKit can report document bounds even for rows below the viewport.
+    assert!(tree.by_id("help.view.play_stop").is_some());
+    assert!(tree.by_id("help.view.search").is_some());
+    for row in &tree.nodes {
+        if let Some(id) = row.id.as_deref()
+            && id.starts_with("help.")
+            && !id.starts_with("help.shortcuts.")
+        {
+            let [_, y, _, end] = row.bounds.unwrap();
+            assert!(
+                top <= y && y < end && end <= bottom,
+                "{id} at {y}..{end} outside {top}..{bottom}"
+            );
+        }
+    }
+}
+
+fn scroll_shortcuts_at_minimum_size(app: &App) {
+    app.resize(800, 500);
+    let mut bar = app.until("the scrollbar between the filter and Close", 5.0, |app| {
+        let tree = app.tree();
+        let [left, _, right, top] = tree.by_id("help.shortcuts.filter")?.bounds?;
+        let bottom = tree.by_id("help.shortcuts.close")?.bounds?[1];
+        tree.nodes
+            .iter()
+            .find(|n| {
+                n.role == "ScrollBar"
+                    && n.bounds.is_some_and(|[x, y, _, end]| {
+                        left <= x && x < right && top <= y && end <= bottom
+                    })
+            })
+            .cloned()
+    });
+    app.hover(&app.by_id("help.shortcuts.filter"));
+    app.shot("keyboard-shortcuts-compact");
+    let [left, _, right, bottom] = bar.bounds.unwrap();
+    bar.bounds = Some([left, bottom - 2.0, right, bottom]);
+    app.click(&bar);
+    app.until("scrolling exposes the last View binding", 5.0, |app| {
+        let tree = app.tree();
+        let [_, top, _, end] = tree.by_id("help.view.search")?.bounds?;
+        (tree.by_id("help.shortcuts.filter")?.bounds?[3] <= top
+            && end <= tree.by_id("help.shortcuts.close")?.bounds?[1])
+            .then_some(())
+    });
+    app.fullscreen();
 }
 
 #[test]
