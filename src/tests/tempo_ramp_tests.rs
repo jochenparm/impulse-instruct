@@ -1,5 +1,5 @@
 //! Tempo ramps: the tempo map in closed form, the renderer and the clocks
-//! that follow it, and what agents and edits make of a ramp.
+//! that follow it, and what agents, files and edits make of a ramp.
 
 use std::time::{Duration, Instant};
 
@@ -332,5 +332,45 @@ fn deleting_time_inside_a_ramp_keeps_the_tempo_running_on() {
             tempo_at(&before, 100.0, 1920.0 + x),
         );
         assert!((now - was).abs() < 1e-9, "{x}: {now} {was}");
+    }
+}
+
+#[test]
+fn a_midi_file_carries_a_ramp_as_a_step_a_quarter() {
+    use midly::{MetaMessage, Smf, TrackEventKind};
+    let s = edit(
+        ramped(0, &[0], BAR, 140.0),
+        json!({"cmd":"set_tempo","bpm":100.0}),
+    );
+    let bytes = crate::midi::file::export(&s.project).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let ppq = match smf.header.timing {
+        midly::Timing::Metrical(ppq) => u32::from(ppq.as_int()),
+        midly::Timing::Timecode(..) => panic!("metrical expected"),
+    };
+    // Seconds a quarter from each quarter on; the later of two on one tick.
+    let mut quarters: Vec<(u32, f64)> = Vec::new();
+    let mut at = 0;
+    for event in &smf.tracks[0] {
+        at += event.delta.as_int();
+        if let TrackEventKind::Meta(MetaMessage::Tempo(us)) = event.kind {
+            quarters.retain(|q| q.0 != at / ppq);
+            quarters.push((at / ppq, f64::from(us.as_int()) / 1e6));
+        }
+    }
+    let changes = &s.project.tempo_changes;
+    let ramp =
+        |q: u32| seconds_between(changes, 100.0, f64::from(q * PPQ), f64::from((q + 1) * PPQ));
+    let expected = [
+        (0, ramp(0)),
+        (1, ramp(1)),
+        (2, ramp(2)),
+        (3, ramp(3)),
+        (4, 60.0 / 140.0),
+    ];
+    assert_eq!(quarters.len(), expected.len());
+    for (got, want) in quarters.iter().zip(expected) {
+        assert_eq!(got.0, want.0);
+        assert!((got.1 - want.1).abs() < 1e-6, "{got:?} {want:?}");
     }
 }
