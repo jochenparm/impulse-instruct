@@ -19,6 +19,12 @@ pub(super) struct Lane {
     filter: String,
 }
 
+pub(super) struct LaneControls<'a> {
+    pub points: &'a [AutoPoint],
+    pub info: Option<ParamInfo>,
+    pub picked: bool,
+}
+
 type Bank = (Option<InsertId>, Arc<Parameters>);
 
 fn parameter(banks: &[Bank], target: ParamTarget) -> Option<&ParamInfo> {
@@ -61,7 +67,7 @@ impl Lane {
         track: &Track,
         clip: &'a Clip,
         handle: &Handle,
-    ) -> Option<(&'a [AutoPoint], Option<ParamInfo>)> {
+    ) -> Option<LaneControls<'a>> {
         let id = |suffix: &str| format!("clip.{}.automation.{suffix}", clip.id.0);
         let shared = handle.shared();
         let instrument = track
@@ -76,7 +82,7 @@ impl Lane {
                 .map(|bank| (Some(i.id), bank))
         });
         let banks: Vec<_> = instrument.into_iter().chain(inserts).collect();
-        let Some(target) = self.choose_target(ui, clip, &banks) else {
+        let Some((target, mut picked)) = self.choose_target(ui, clip, &banks) else {
             self.active = None;
             ui.label("Load an instrument or insert with automatable parameters to start a lane.");
             return None;
@@ -108,6 +114,7 @@ impl Lane {
                 )
                 .show_ui(ui, |ui| {
                     let new = ui.selectable_value(&mut self.selected, None, "New point");
+                    picked |= new.clicked();
                     super::probe::identify(&new, &id("point.new"));
                     for p in points {
                         let entry = ui.selectable_value(
@@ -115,6 +122,7 @@ impl Lane {
                             Some(p.tick),
                             format!("{} · {}", p.tick, p.value),
                         );
+                        picked |= entry.clicked();
                         super::probe::identify(&entry, &id(&format!("point.select.{}", p.tick)));
                     }
                 });
@@ -146,6 +154,7 @@ impl Lane {
             let remove = ui.add_enabled(self.selected.is_some(), egui::Button::new("Remove point"));
             super::probe::identify(&remove, &id("point.remove"));
             if add || remove.clicked() {
+                picked = true;
                 if let Some(p) = info
                     && p.steps > 0
                 {
@@ -169,10 +178,19 @@ impl Lane {
                 self.selected = new.map(|p| p.tick);
             }
         });
-        Some((points, info.cloned()))
+        Some(LaneControls {
+            points,
+            info: info.cloned(),
+            picked,
+        })
     }
 
-    fn choose_target(&mut self, ui: &mut Ui, clip: &Clip, banks: &[Bank]) -> Option<ParamTarget> {
+    fn choose_target(
+        &mut self,
+        ui: &mut Ui,
+        clip: &Clip,
+        banks: &[Bank],
+    ) -> Option<(ParamTarget, bool)> {
         let saved = |target| clip.automation.iter().find(|a| a.target == target);
         let previous = self
             .active
@@ -194,6 +212,7 @@ impl Lane {
                 })
             });
         let mut choice = previous?;
+        let mut picked = false;
         let selector = ComboBox::from_id_salt(("automation_parameter", clip.id))
             .width(ui.available_width())
             .truncate()
@@ -215,6 +234,7 @@ impl Lane {
                     if name.to_lowercase().contains(&filter) {
                         let entry =
                             ui.selectable_value(&mut choice, a.target, format!("{name} (lane)"));
+                        picked |= entry.clicked();
                         super::probe::identify(&entry, &entry_id(a.target));
                     }
                 }
@@ -227,6 +247,7 @@ impl Lane {
                         let name = label(target, Some(p));
                         if saved(target).is_none() && name.to_lowercase().contains(&filter) {
                             let entry = ui.selectable_value(&mut choice, target, name);
+                            picked |= entry.clicked();
                             super::probe::identify(&entry, &entry_id(target));
                         }
                     }
@@ -236,7 +257,7 @@ impl Lane {
             &selector.response,
             &format!("clip.{}.automation.target", clip.id.0),
         );
-        Some(choice)
+        Some((choice, picked))
     }
 
     pub(super) fn selected_tick(&self) -> Option<u32> {

@@ -121,7 +121,7 @@ pub(super) fn show(
     timeline.changes.retain(|reply| match reply.try_recv() {
         Ok(Ok(done)) => {
             if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                selection.track(*track);
+                selection.reconcile(|s| s.track(*track));
                 state.detail = true;
             }
             false
@@ -508,7 +508,8 @@ impl Timeline {
                     .is_some_and(|t| t.timeline.contains(p))
             };
             if !placements.iter().all(exists) {
-                selection.placements(placements.iter().copied().filter(exists).collect(), false);
+                let live = placements.iter().copied().filter(exists).collect();
+                selection.reconcile(|s| s.placements(live, false));
                 self.follow_placement(selection);
             }
         }
