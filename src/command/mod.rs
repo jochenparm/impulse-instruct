@@ -429,6 +429,12 @@ pub enum Command {
         #[schemars(range(min = 1))]
         tick: u32,
         bpm: Option<f64>,
+        /// True reaches `bpm` on a straight line from the point before (the
+        /// change before, or the project's tempo at the song's start), as an
+        /// accelerando or ritardando; false jumps to it at `tick`; null keeps
+        /// what the change had (a new one jumps).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ramp: Option<bool>,
     },
     SetMeter {
         num: u8,
@@ -1227,7 +1233,7 @@ pub fn apply(
                 })
             })?;
         }
-        Command::SetTempoChange { tick, bpm } => {
+        Command::SetTempoChange { tick, bpm, ramp } => {
             if *tick == 0 {
                 return invalid(
                     "a tempo change starts after the song's start: set_tempo sets the tempo there",
@@ -1243,12 +1249,17 @@ pub fn apply(
                 Some(bpm) if !(20.0..=400.0).contains(bpm) => {
                     return invalid(format!("tempo {bpm} is outside 20..=400 BPM"));
                 }
-                Some(bpm) if here => project.tempo_changes[at].bpm = *bpm,
+                Some(bpm) if here => {
+                    let change = &mut project.tempo_changes[at];
+                    change.bpm = *bpm;
+                    change.ramp = ramp.unwrap_or(change.ramp);
+                }
                 Some(bpm) => project.tempo_changes.insert(
                     at,
                     crate::model::TempoChange {
                         tick: *tick,
                         bpm: *bpm,
+                        ramp: ramp.unwrap_or(false),
                     },
                 ),
                 None if here => {

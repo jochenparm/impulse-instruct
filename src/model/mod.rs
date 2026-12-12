@@ -15,6 +15,8 @@ pub use modulation::{ModTarget, Modulation, Modulator};
 pub mod routing;
 pub mod song;
 pub use song::{Scene, SceneId, Song, SongSlot, SongTransport};
+pub mod tempo;
+pub use tempo::tempo_at;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -380,13 +382,11 @@ pub struct TempoChange {
     /// of the timeline while it plays.
     pub tick: u32,
     pub bpm: f64,
-}
-
-/// The tempo at song position `tick`: the last of `changes` (in order of
-/// their ticks) at or before it, else `base`.
-pub fn tempo_at(changes: &[TempoChange], base: f64, tick: f64) -> f64 {
-    let count = changes.partition_point(|c| f64::from(c.tick) <= tick);
-    count.checked_sub(1).map_or(base, |i| changes[i].bpm)
+    /// Reach `bpm` on a straight line (in ticks) from the point before: the
+    /// change before, or the project's tempo at the song's start. False
+    /// jumps to it here.
+    #[serde(default, skip_serializing_if = "modulation::is_default")]
+    pub ramp: bool,
 }
 
 impl Default for Tempo {

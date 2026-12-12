@@ -186,8 +186,11 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         43 => json!({ "cmd": locking, "target": rng.of(&lock) }),
         44 => json!({ "cmd": "set_owner", "track": track, "owner": maybe(rng, json!("Player")) }),
         45 => json!({ "cmd": "set_drum_map", "track": track, "drums": drums }),
-        46 => json!({ "cmd": "set_tempo_change", "tick": change_at,
-                      "bpm": maybe(rng, json!(bpm)) }),
+        46 => {
+            let ramp = rng.of(&[json!(true), json!(false)]).clone();
+            json!({ "cmd": "set_tempo_change", "tick": change_at,
+                    "bpm": maybe(rng, json!(bpm)), "ramp": maybe(rng, ramp) })
+        }
         47 => rng
             .of(&[
                 json!({ "cmd": "rename_track", "track": track, "name": "R" }),
