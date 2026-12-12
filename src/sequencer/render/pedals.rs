@@ -64,15 +64,62 @@ impl Pedal {
     }
 }
 
-pub(super) struct Pedals(Vec<Pedal>);
+pub(super) struct Pedals {
+    // Clip lifetimes are tracked before event admission. Shared ownership follows
+    // the messages that actually reach the instrument, in wire order.
+    tracked: Vec<Pedal>,
+    clips: Vec<(TrackId, u8)>,
+    live: Vec<(TrackId, u8)>,
+}
 
 impl Default for Pedals {
     fn default() -> Self {
-        Self(Vec::with_capacity(MAX_PEDALS))
+        Self {
+            tracked: Vec::with_capacity(MAX_PEDALS),
+            clips: Vec::with_capacity(MAX_PEDALS),
+            live: Vec::with_capacity(MAX_PEDALS),
+        }
     }
 }
 
 impl Pedals {
+    /// Input channels merge onto the instrument and the track's output channel.
+    /// Only the last owner of a pedal can release it on that destination.
+    pub(super) fn keep(&mut self, track: TrackId, msg: Msg, live: bool) -> bool {
+        if matches!(
+            msg,
+            Msg::Control {
+                controller: 121,
+                ..
+            }
+        ) {
+            self.live.retain(|(t, _)| *t != track);
+            self.clips.retain(|(t, _)| *t != track);
+        }
+        let Some((_, cc, value)) = msg.pedal() else {
+            return true;
+        };
+        let key = (track, cc);
+        let (own, other) = if live {
+            (&mut self.live, &self.clips)
+        } else {
+            (&mut self.clips, &self.live)
+        };
+        if value < 64 {
+            if let Some(i) = own.iter().position(|k| *k == key) {
+                own.swap_remove(i);
+            }
+            return !other.contains(&key);
+        }
+        if !own.contains(&key) {
+            if own.len() == own.capacity() {
+                return false;
+            }
+            own.push(key);
+        }
+        true
+    }
+
     pub(super) fn send(
         &mut self,
         event: OutEvent,
@@ -83,7 +130,7 @@ impl Pedals {
         out: &mut Events,
     ) {
         if let Some(held) = self
-            .0
+            .tracked
             .iter_mut()
             .find(|p| p.track == event.track && p.cc == cc && p.up.is_none())
         {
@@ -94,11 +141,11 @@ impl Pedals {
             }
         } else if value < 64 {
             out.add(event);
-        } else if self.0.len() < MAX_PEDALS {
+        } else if self.tracked.len() < MAX_PEDALS {
             let down = out.controls.len() + 1;
             out.add(event);
             if out.controls.len() == down {
-                self.0.push(Pedal {
+                self.tracked.push(Pedal {
                     track: event.track,
                     clip,
                     launch,
@@ -113,7 +160,7 @@ impl Pedals {
     }
 
     pub(super) fn finish(&mut self, admitted: usize) {
-        self.0.retain_mut(|p| {
+        self.tracked.retain_mut(|p| {
             let held = p.down <= admitted && p.up.is_none_or(|up| up > admitted);
             p.down = 0;
             held
@@ -121,13 +168,13 @@ impl Pedals {
     }
 
     pub(super) fn locate(&mut self) {
-        for p in &mut self.0 {
+        for p in &mut self.tracked {
             p.up = Some(usize::MAX);
         }
     }
 
     pub(super) fn begin(&mut self, playing: bool, out: &mut Events) {
-        for p in &mut self.0 {
+        for p in &mut self.tracked {
             if !playing || p.up.is_some() {
                 p.release(p.lift(0), out);
             }
@@ -135,7 +182,7 @@ impl Pedals {
     }
 
     pub(super) fn stop(&mut self, frame: u32, out: &mut Events) {
-        for p in &mut self.0 {
+        for p in &mut self.tracked {
             if p.up.is_none() {
                 p.release(p.lift(frame), out);
             }
@@ -149,7 +196,7 @@ impl Pedals {
         frame: u32,
         out: &mut Events,
     ) {
-        for p in &mut self.0 {
+        for p in &mut self.tracked {
             if p.up.is_none() && (snap.muted.contains(&p.track) || !p.active(snap, tick)) {
                 p.release(p.lift(frame), out);
             }
@@ -157,7 +204,9 @@ impl Pedals {
     }
 
     pub(super) fn retire(&mut self, epoch: u64, frame: u32, out: &mut Events) {
-        for p in self.0.drain(..) {
+        self.live.clear();
+        self.clips.clear();
+        for p in self.tracked.drain(..) {
             if p.up.is_none() || p.up == Some(usize::MAX) {
                 out.retire(epoch, p.lift(frame));
             }

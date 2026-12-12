@@ -88,18 +88,19 @@ impl State {
         let EventKind::Expression(e) = entry.event.kind else {
             return true;
         };
-        if entry.event.frame < self.first_frame
-            || !matches!(
-                e.message,
-                Msg::Control {
-                    controller: 0 | 32,
-                    ..
-                } | Msg::Program { .. }
-            )
-        {
+        let track = entry.event.track;
+        if entry.event.frame < self.first_frame {
             return true;
         }
-        let track = entry.event.track;
+        if !matches!(
+            e.message,
+            Msg::Control {
+                controller: 0 | 32,
+                ..
+            } | Msg::Program { .. }
+        ) {
+            return self.pedals.keep(track, e.message, entry.is_live());
+        }
         let Some(patch) = self.patch(track) else {
             return true;
         };

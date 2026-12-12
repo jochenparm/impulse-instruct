@@ -514,6 +514,76 @@ fn stop_mute_and_cut_lift_only_a_pedal_the_clip_held() {
 }
 
 #[test]
+fn live_and_clip_pedals_release_only_when_the_last_player_lifts() {
+    use crate::sequencer::render::{OutEvent, render_with_live};
+    for pedal in [64, 66, 67, 69] {
+        let session = pedalled(pedal);
+        let snap = compile_playback(&session.project, &session.perf, None);
+        let cut = edit(session, json!([{"cmd":"stop_clip","track":0}]));
+        let stopped = compile_playback(&cut.project, &cut.perf, None);
+        // A nonzero source channel still reaches the track's instrument channel.
+        let keyboard = |value| cc(pedal, value).on_channel(3);
+        for keyboard_first in [false, true] {
+            for lift_first in [false, true] {
+                for natural in [false, true] {
+                    let mut state = RenderState::default();
+                    state.play_from(0.);
+                    let mut out = Events::with_capacity(16);
+                    let mut send = |current: &_, next: Option<&_>, frames, msg: Option<Msg>| {
+                        let input = msg.map(|msg| {
+                            (
+                                snap.epoch,
+                                OutEvent {
+                                    track: TrackId(0),
+                                    frame: 0,
+                                    kind: EventKind::from_midi(msg).unwrap(),
+                                },
+                            )
+                        });
+                        render_with_live(
+                            current,
+                            next,
+                            &mut state,
+                            frames,
+                            1920.,
+                            &mut out,
+                            input.into_iter(),
+                        );
+                        out.as_slice()
+                            .iter()
+                            .filter_map(|e| expression(e.kind))
+                            .collect::<Vec<_>>()
+                    };
+                    let mut heard = send(&snap, None, 12, keyboard_first.then(|| keyboard(100)));
+                    heard.extend(send(
+                        &snap,
+                        None,
+                        4,
+                        (!keyboard_first).then(|| keyboard(100)),
+                    ));
+                    let mut want = [cc(pedal, 127), keyboard(100)];
+                    if keyboard_first {
+                        want.reverse();
+                    }
+                    assert_eq!(heard, want);
+                    if lift_first {
+                        assert!(send(&snap, None, 1, Some(keyboard(12))).is_empty());
+                    }
+                    let release = send(&snap, (!natural).then_some(&stopped), 16, None);
+                    if lift_first {
+                        assert_eq!(release, [cc(pedal, 0)]);
+                    } else {
+                        assert!(release.is_empty());
+                        let current = if natural { &snap } else { &stopped };
+                        assert_eq!(send(current, None, 1, Some(keyboard(12))), [keyboard(12)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_clip_pedal_release_defers_instead_of_displacing_a_live_key_up() {
     use crate::sequencer::render::{OutEvent, render_with_live};
     let s = pedalled(64);
