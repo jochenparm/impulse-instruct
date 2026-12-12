@@ -47,7 +47,7 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             osc: false,
-            ui: "classic",
+            ui: "next",
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,

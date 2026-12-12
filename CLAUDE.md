@@ -5,8 +5,9 @@
 ```bash
 cargo check                          # fast type-check, no binary
 cargo build -p kapellmeister -p km-host   # debug build of the app and its plugin helper
-cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link, --ui-test
-./start.sh                           # release build of app + plugin helper, then launch
+cargo run -- --help                  # --no-api, --port, --api-host, --log, --audio-device, --frames, --no-audio, --link, --ui, --ui-test
+./start.sh                           # release build of app + plugin helper, then launch (the new window)
+./start.sh --ui classic              # the old window, until it is deleted
 ./start.sh --dev                     # debug build + verbose log
 cargo test --workspace               # unit tests, no network/audio/display (builds km-host first)
 cargo test -p km-host --features lv2 # LV2 backend (needs liblilv-dev)
@@ -63,7 +64,8 @@ Linux only.
 | `src/model/modulation.rs`, `src/midi/modulation.rs` | LFOs, seeded sample and hold, steps and note-triggered ADSR envelopes for plugin parameters and MIDI controllers. |
 | `src/midi/device.rs`, `src/ui/devices.rs` | Hardware parameter and program names, port profiles for the MIDI monitor, reviewed SysEx sends and the Devices panel. |
 | `src/midi/studio.rs` | The studio's routes in `~/.kapellmeister/studio.json`: they outlive projects and run before the project's. |
-| `src/ui/mod.rs` | The window (`Shell`) connects transport (tempo, time signature, swing), tracks (track and clip locks), piano roll (grid choice down to off the grid; the selected note's length, velocity, probability, ratchet and condition through `edit_notes`, which keeps note ids), step grid, clip automation, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. A dragged value is sent once, when the drag ends, so a gesture is one undo step. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
+| `src/ui/next/` | **The window** (`next::Shell`, the default): Scenes, Timeline, Stage and Studio views, the browser, the detail editors, the band and the ask line, the view, panels and zoom kept in `window.json` in the data folder (`state::WindowState`). |
+| `src/ui/mod.rs` | The old window (`Shell`), behind `--ui classic` until it is deleted, connects transport (tempo, time signature, swing), tracks (track and clip locks), piano roll (grid choice down to off the grid; the selected note's length, velocity, probability, ratchet and condition through `edit_notes`, which keeps note ids), step grid, clip automation, scenes, song chain, linear timeline, mixer and instrument controls to the conductor. The selected track owns the instrument panel. A dragged value is sent once, when the drag ends, so a gesture is one undo step. Ctrl+Z and Ctrl+Shift+Z undo and redo. |
 | `src/ui/projects.rs` | The Project menu (Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S): named projects, confirmations before replacing or discarding, export and import through the desktop's file chooser (rfd); every operation, edit and queued shortcut bound to the project the window showed. |
 | `src/ui/automation.rs` | Edits instrument and insert envelopes in plugin units through `SetAutomation`. It shares the timeline's tick geometry. |
 | `src/ui/monitor.rs` | `monitor::MonitorPanel::show`: the live log by port and in words, filters, statistics, capture, panic, record arming, bound controllers. The window shows it as the **MIDI monitor** tab. |
