@@ -78,8 +78,13 @@ fn ci_03_edit_an_off_grid_note_in_the_piano_roll() {
         tree.by_id(&note_control).cloned()
     });
     // One fifth of a 480-tick note falls between the available grid divisions.
-    let [left, _, right, _] = painted.bounds.unwrap();
-    app.drag(&painted, (right - left) / 5.0, 0.0);
+    let [left, top, right, bottom] = painted.bounds.unwrap();
+    app.drag_then(&painted, (right - left) / 5.0, 0.0, || {
+        let held = app.by_id(&note_control);
+        assert_eq!(held.toggled, Some(true));
+        let [_, held_top, _, held_bottom] = held.bounds.unwrap();
+        assert_eq!((held_top, held_bottom), (top, bottom), "held pitch row");
+    });
     let moved = app.until("note moved off grid", 5.0, |app| {
         let start = project(app)["tracks"][0]["clips"][0]["notes"][0]["start"]
             .as_u64()

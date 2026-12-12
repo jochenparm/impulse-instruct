@@ -35,6 +35,7 @@ pub(super) struct Roll {
     last_key: Option<(Option<crate::model::Key>, bool)>,
     selected: BTreeSet<u32>,
     motion: Option<Motion>,
+    show_inspector: bool,
     pending: Option<(Field, f64)>,
     edits: Vec<PitchEdit>,
     draw_error: Option<String>,
@@ -219,8 +220,12 @@ impl Roll {
         // tooltip also explains selection, and selecting a note brings its fields back.
         let available = ui.available_height();
         let octave = tokens::SPACE_XL + tokens::SPACE_MD * 8.0;
-        let show_inspector = !self.selected.is_empty() || available >= inspector + octave;
-        let height = if show_inspector {
+        // A press can change the selection. Keep the keys under the pointer
+        // until release, then give the inspector its new space.
+        if self.motion.is_none() {
+            self.show_inspector = !self.selected.is_empty() || available >= inspector + octave;
+        }
+        let height = if self.show_inspector {
             (available - inspector).max(octave.min(available))
         } else {
             available
@@ -611,7 +616,7 @@ impl Roll {
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.motion = None;
         }
-        if show_inspector {
+        if self.show_inspector {
             self.inspector(ui, ctx);
         }
     }
