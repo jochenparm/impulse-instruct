@@ -1,8 +1,9 @@
 //! The history strip's branches: a fork marker after the step other lines
-//! leave from, its menu, the checkpoint flag and every line in the history menu.
+//! leave from, its menu, the checkpoint flag and every line in the history
+//! menu; an instrument's parameter following undo and redo.
 use serde_json::{Value, json};
 
-use crate::app::{App, Opts, Signal};
+use crate::app::{App, Opts, SINE, Signal};
 use crate::tree::Node;
 use crate::window::command;
 
@@ -111,6 +112,37 @@ fn ci_next_history_branch() {
     let marker = shown(&app, "the fork marker", &format!("history.branch.{fork}"));
     assert_eq!(marker.name(), Some("1 other line"));
     app.shot("other-line");
+}
+
+#[test]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
+fn ci_next_history_sound() {
+    let app = App::start(Opts::default());
+    command(&app, json!({"cmd": "add_track", "name": "Lead"}));
+    command(
+        &app,
+        json!({"cmd": "set_instrument", "track": 0, "plugin": SINE}),
+    );
+    // The helper's own value, read back from the running plugin.
+    let gain = |app: &App| crate::step02::live_and_assumed(app, "gain");
+    let (id, before, _) = app.until("the instrument's gain", 20.0, gain);
+    let changed = if before > 0.5 { 0.25 } else { 0.75 };
+    let set = json!({"cmd": "set_param", "track": 0, "plugin": SINE, "id": id, "value": changed});
+    command(&app, set);
+    let heard = |app: &App, value: f64| {
+        gain(app)
+            .filter(|p| crate::step02::same(p.1, value))
+            .map(|_| ())
+    };
+    app.until("the new gain in the helper", 10.0, |app| {
+        heard(app, changed)
+    });
+    assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    app.until("the gain back after undo", 10.0, |app| heard(app, before));
+    assert_eq!(app.post("/api/redo", json!({})).0, 200);
+    app.until("the new gain again after redo", 10.0, |app| {
+        heard(app, changed)
+    });
 }
 
 /// Joins the `ci_` tier once the journal rebuilds the tree on reopen.
