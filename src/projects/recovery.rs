@@ -101,11 +101,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
         }
         // Validate the working folder before considering its differences from Git.
         let content = read(&disk)?;
-        let offline = match read_regular(&dir.join(transaction::OFFLINE)) {
-            Ok(b) => Some(serde_json::from_slice::<LogEntry>(&b).map_err(|e| e.to_string())?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string().into()),
-        };
+        let offline = offline_revision(dir)?;
         let mut entry = offline.clone().unwrap_or_else(|| LogEntry {
             rev: 0,
             author: Author::User,
@@ -366,7 +362,18 @@ pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
     if let Owner::Foreign(why) = owner(dir) {
         return Err(why);
     }
-    read(&project_files(dir, &mut Vec::new())?).map(|_| ())
+    read(&project_files(dir, &mut Vec::new())?)?;
+    offline_revision(dir)?;
+    Ok(())
+}
+
+fn offline_revision(dir: &Path) -> Result<Option<LogEntry>, String> {
+    let path = dir.join(transaction::OFFLINE);
+    optional_bytes(&path)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|why| format!("{}: {why}", path.display()))
+        })
+        .transpose()
 }
 
 pub(super) fn verify_write_set(dir: &Path, tracked: &[String]) -> Result<(), String> {
