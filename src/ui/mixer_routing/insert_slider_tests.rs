@@ -57,6 +57,7 @@ fn publish(
     handle: &conductor::Handle,
     insert: crate::model::InsertId,
     first: u32,
+    steps: u32,
 ) -> InsertParamTarget {
     let bank = Arc::new(Parameters::new(
         "clap:fx".into(),
@@ -67,7 +68,7 @@ fn publish(
                 min: 0.0,
                 max: 1.0,
                 value: 0.5,
-                steps: 2,
+                steps,
                 ..Default::default()
             })
             .into(),
@@ -87,6 +88,10 @@ fn publish(
 }
 
 fn install(handle: &conductor::Handle) -> InsertParamTarget {
+    install_with_steps(handle, 2)
+}
+
+fn install_with_steps(handle: &conductor::Handle, steps: u32) -> InsertParamTarget {
     let strip = StripRef::Master;
     let plugin = "clap:fx";
     let done = submit(
@@ -100,7 +105,7 @@ fn install(handle: &conductor::Handle) -> InsertParamTarget {
     let [Created::Insert(insert)] = done.created[..] else {
         panic!("expected one new insert")
     };
-    publish(handle, insert, 1)
+    publish(handle, insert, 1, steps)
 }
 
 /// Real insert sliders, in display order, and their native AccessKit identities.
@@ -180,7 +185,7 @@ fn check_slider(change: Change, physical: PointerButton) {
     }
 
     let replacement = match change {
-        Change::RescanBeforePressFrame => publish(&handle, original.insert, 2),
+        Change::RescanBeforePressFrame => publish(&handle, original.insert, 2, 2),
         _ => {
             assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
             install(&handle)
@@ -414,6 +419,78 @@ fn check_handoff(transfer: Transfer, a: PointerButton, b: PointerButton) {
             .unwrap()
             .unwrap();
         assert_eq!((saved(1), saved(2)), expected);
+    }
+}
+
+#[test]
+fn tapping_the_other_button_preserves_the_parameter_number_drag() {
+    use PointerButton::{Primary, Secondary};
+
+    let drag = |owner, tap: Option<PointerButton>| {
+        let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let target = install_with_steps(&handle, 0);
+        let before = handle.view().history_cursor;
+        let saved = || {
+            let view = handle.view();
+            view.session
+                .project
+                .insert(target.insert)
+                .unwrap()
+                .2
+                .params
+                .get(&1)
+                .copied()
+        };
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut frame = frame_controls(&ctx, &handle, egui::accesskit::Role::SpinButton);
+        let start = frame(&target, vec![])[0].1.center();
+        let mid = start + vec2(12.0, 0.0);
+        let end = start + vec2(32.0, 0.0);
+        let edge = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(
+            &target,
+            vec![Event::PointerMoved(start), edge(start, owner, true)],
+        );
+        frame(&target, vec![Event::PointerMoved(mid)]);
+        let first = target.bank.value(0);
+        assert!(first > 0.5, "{owner:?} must preview the initial movement");
+
+        for pressed in [true, false] {
+            let events = tap
+                .map(|other| edge(mid, other, pressed))
+                .into_iter()
+                .collect();
+            frame(&target, events);
+            assert_eq!(target.bank.value(0), first);
+        }
+        frame(&target, vec![Event::PointerMoved(end)]);
+        let last = target.bank.value(0);
+        assert!(last > first, "{owner:?} must keep previewing after {tap:?}");
+        submit(&handle, vec![]);
+        assert_eq!((saved(), handle.view().history_cursor), (None, before));
+
+        frame(&target, vec![edge(end, owner, false)]);
+        submit(&handle, vec![]);
+        assert_eq!(target.bank.value(0), last);
+        assert_eq!(
+            (saved(), handle.view().history_cursor),
+            (Some(last), before + 1)
+        );
+        let undone = handle.undo().recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(undone.as_deref(), Some("Set Gain 1"));
+        assert_eq!((saved(), handle.view().history_cursor), (Some(0.5), before));
+        [first, last]
+    };
+
+    for (owner, other) in [(Primary, Secondary), (Secondary, Primary)] {
+        let uninterrupted = drag(owner, None);
+        assert_eq!(drag(owner, Some(other)), uninterrupted, "{owner:?} drag");
     }
 }
 
