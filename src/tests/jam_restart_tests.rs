@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::Model;
+use crate::command::Command;
 use crate::conductor::Anchor;
 use crate::llm::backend::BackendError;
 use crate::llm::chat::{ChatBackend, Reply, Request};
