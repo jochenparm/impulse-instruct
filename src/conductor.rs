@@ -1937,7 +1937,7 @@ impl Conductor {
         };
         // The published render position is the end of the block. The tempo anchor is
         // its start, so keep its source available to readers of the next View.
-        self.last_tempo_landing = playing.then(|| TempoLanding {
+        self.last_tempo_landing = playing.then_some(TempoLanding {
             tick: switch.tick,
             had_markers: !switch.before.project.tempo_changes.is_empty(),
         });
