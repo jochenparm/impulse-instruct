@@ -1498,10 +1498,20 @@ fn pending_tempo_leaves_overlapping_external_commits_and_working_edits_intact() 
 
 #[test]
 fn failed_checkpoint_enumeration_holds_offline_edits_until_history_is_ready() {
+    retry_history_read("refs/tags/checkpoints/");
+}
+
+#[test]
+fn failed_branch_enumeration_retries_queued_edits_and_checkpoints() {
+    retry_history_read("--glob=refs/kapellmeister/lines/*");
+}
+
+fn retry_history_read(blocked_arg: &str) {
     if !have_git() {
         return;
     }
-    let root = test_dir("git-resume-tags");
+    let wait = Duration::from_secs(8);
+    let root = test_dir("git-resume-history");
     let dir = root.join("project");
     let binary = root.join("returning-git");
     let journal = Journal::start_with(
@@ -1515,28 +1525,62 @@ fn failed_checkpoint_enumeration_holds_offline_edits_until_history_is_ready() {
     let mut edits = tempo_sessions(2).into_iter();
     tx.send(landed(edits.next().unwrap(), 1, "Offline"))
         .unwrap();
-    journal.flush(Duration::from_secs(8)).unwrap();
+    journal.flush(wait).unwrap();
     let file = dir.join("project.json");
     let before = std::fs::read(&file).unwrap();
+    let fault = root.join("blocked-argument");
+    std::fs::write(&fault, format!("{blocked_arg}\n")).unwrap();
     write_script(
         &root,
         "returning-git",
-        "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = 'refs/tags/checkpoints/' ]; then exit 7; fi; done\nexec git \"$@\"\n",
+        r#"#!/bin/sh
+fault="${0%/*}/blocked-argument"
+if [ -f "$fault" ]; then
+    IFS= read -r blocked < "$fault"
+    for arg in "$@"; do
+        if [ "$arg" = "$blocked" ]; then
+            echo "history read failed" >&2
+            exit 7
+        fi
+    done
+fi
+exec git "$@"
+"#,
     );
-    wait_until(
-        "checkpoint inspection failed",
-        Duration::from_secs(8),
-        || journal.status().last_error.is_some(),
-    );
-    tx.send(landed(edits.next().unwrap(), 2, "Queued")).unwrap();
-    assert!(journal.flush(Duration::from_secs(8)).is_err());
+    wait_until("injected history read failure", wait, || {
+        journal
+            .status()
+            .last_error
+            .is_some_and(|why| why.contains("history read failed"))
+    });
+    let queued = edits.next().unwrap();
+    tx.send(landed(queued.clone(), 2, "Queued")).unwrap();
+    assert!(journal.flush(wait).is_err());
     assert!(!journal.status().history_enabled);
     assert_eq!(std::fs::read(&file).unwrap(), before);
-    write_script(&root, "returning-git", "#!/bin/sh\nexec git \"$@\"\n");
-    wait_until(
-        "complete history inspection followed by queued edit",
-        Duration::from_secs(8),
-        || journal.status().history_enabled && std::fs::read(&file).unwrap() != before,
+
+    std::fs::remove_file(fault).unwrap();
+    wait_until("queued edit saved after history inspection", wait, || {
+        journal.status().history_enabled && std::fs::read(&file).unwrap() != before
+    });
+    journal.flush(wait).unwrap();
+    assert!(git_out(&dir, &["log", "-1", "--format=%s", "main"]).contains("Queued"));
+    let (reply, result) = crossbeam_channel::bounded(1);
+    tx.send(JournalEvent::Persist {
+        session: Box::new(queued),
+        states: crate::projects::sound::SoundUpdate::Stored,
+        checkpoint: Some(("Saved again".into(), Author::User)),
+        reply,
+    })
+    .unwrap();
+    result.recv_timeout(wait).unwrap().unwrap();
+    assert!(
+        journal
+            .status()
+            .checkpoints
+            .iter()
+            .any(|name| name == "Saved again")
     );
-    journal.close(None, Duration::from_secs(8));
+    journal.close(None, wait);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -735,7 +735,7 @@ impl Worker {
     }
 
     fn load_catalog(&mut self, head: Option<&str>) -> Result<(), Fail> {
-        self.catalog = if let Some(head) = head.filter(|_| self.history_enabled) {
+        self.catalog = if let Some(head) = head {
             super::history::Catalog::read(&self.git, head)?
         } else {
             Default::default()
@@ -1528,7 +1528,6 @@ impl Worker {
                 if self.check_live_model(&files).is_err() {
                     return;
                 }
-                self.history_enabled = true;
                 if let Err(fail) = self.load_catalog(head.as_deref()) {
                     self.resume_blocked = true;
                     self.record_outcome(Err(fail));
@@ -1539,6 +1538,7 @@ impl Worker {
                     self.suspend_history_until_open();
                     return;
                 }
+                self.history_enabled = true;
                 self.resume_blocked = false;
                 self.record_outcome(Ok(()));
                 let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
