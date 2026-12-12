@@ -95,6 +95,28 @@ fn source() -> Session {
 }
 
 #[test]
+fn copying_the_surviving_placement_keeps_the_pending_selection_intact() {
+    let source = source();
+    let placements = source.project.tracks[0].timeline.to_vec();
+    let mut clipboard = Clipboard::default();
+    let mut selected = EditSelection::default();
+    selected.notes(TRACK, CLIP, 0, [1].into());
+    assert!(clipboard.copy_at(&source.project, &selected));
+    let displayed = apply(
+        source,
+        vec![Command::remove_observed_placement(TRACK, placements[1])],
+    );
+    selected.placements(placements.iter().map(|&p| (TRACK, p)).collect(), false);
+    assert!(can_copy(&displayed.project, &selected));
+    assert!(clipboard.copy_at(&displayed.project, &selected));
+    assert!(
+        matches!(clipboard.payload, Some(Payload::Clips { ref entries, .. })
+        if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
+    );
+    assert!(placements.iter().all(|&p| selected.has_placement(TRACK, p)));
+}
+
+#[test]
 fn pasting_an_intersection_keeps_relative_silence_offsets_and_shared_material() {
     let source = source();
     let mut selected = EditSelection::default();
