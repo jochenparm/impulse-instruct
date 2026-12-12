@@ -14,6 +14,7 @@ pub(crate) enum Action {
     AudioSetup,
     Copy,
     Paste,
+    Duplicate,
     Split,
     Join,
     Notes(NoteAction),
@@ -33,7 +34,6 @@ pub(crate) enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteAction {
-    Duplicate,
     Quantize,
     Transpose(Interval),
     Delete,
@@ -80,6 +80,7 @@ impl Action {
             Self::AudioSetup => ("File", "file.setup", "Audio setup", None),
             Self::Copy => ("Edit", "edit.copy", "Copy", key(CMD, Key::C)),
             Self::Paste => ("Edit", "edit.paste", "Paste", key(CMD, Key::V)),
+            Self::Duplicate => ("Edit", "edit.duplicate", "Duplicate", key(CMD, Key::D)),
             Self::Split => ("Edit", "edit.split", "Split placements", key(CMD, Key::E)),
             Self::Join => ("Edit", "edit.join", "Join placements", key(CMD, Key::J)),
             Self::Draw => (
@@ -90,7 +91,6 @@ impl Action {
             ),
             Self::Notes(action) => {
                 let (id, label, modifiers, key_code) = match action {
-                    NoteAction::Duplicate => ("edit.duplicate", "Duplicate", CMD, Key::D),
                     NoteAction::Quantize => ("edit.quantize", "Quantize…", CMD, Key::U),
                     NoteAction::Delete => ("edit.delete", "Delete", Modifiers::NONE, Key::Delete),
                     NoteAction::Transpose(interval) => match interval {
@@ -182,6 +182,7 @@ const ACTIONS: &[Action] = &[
     Action::Redo,
     Action::Copy,
     Action::Paste,
+    Action::Duplicate,
     Action::Split,
     Action::Join,
     Action::Draw,
@@ -204,7 +205,7 @@ const TRANSPOSE: [Interval; 4] = [
 ];
 
 pub(crate) fn entries() -> impl Iterator<Item = Entry> {
-    let notes = [NoteAction::Duplicate, NoteAction::Quantize]
+    let notes = [NoteAction::Quantize]
         .into_iter()
         .chain(TRANSPOSE.map(NoteAction::Transpose))
         .chain([NoteAction::Delete]);
@@ -217,11 +218,9 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
 
 pub(crate) fn note_items(ui: &mut Ui, enabled: bool, scope: &str) -> Option<Action> {
     let mut choice = None;
-    for action in [NoteAction::Duplicate, NoteAction::Quantize] {
-        let entry = Action::Notes(action).entry();
-        if entry.item_in(ui, enabled, scope) {
-            choice = Some(entry.action);
-        }
+    let quantize = Action::Notes(NoteAction::Quantize);
+    if quantize.entry().item_in(ui, enabled, scope) {
+        choice = Some(quantize);
     }
     ui.add_enabled_ui(enabled, |ui| {
         let menu = ui.menu_button("Transpose", |ui| {

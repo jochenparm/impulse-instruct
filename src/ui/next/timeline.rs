@@ -516,7 +516,7 @@ impl Timeline {
         }
     }
 
-    fn follow_placement(&mut self, selection: &EditSelection) {
+    pub(super) fn follow_placement(&mut self, selection: &EditSelection) {
         if let Some(Cursor::Timeline(track, tick)) = selection.cursor
             && let Items::Placements(placements) = &selection.items
             && let Some((_, p)) = placements
