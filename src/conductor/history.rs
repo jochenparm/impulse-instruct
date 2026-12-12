@@ -166,6 +166,10 @@ impl ProjectHistory {
         }
     }
 
+    pub fn attach_journal(&mut self) {
+        self.tree.set_journaled(true);
+    }
+
     pub fn cursor(&self) -> u64 {
         self.tree.cursor()
     }
@@ -329,5 +333,121 @@ impl ProjectHistory {
         self.tree.evict(UNDO_DEPTH);
         self.refresh();
         Ok((state, log, reply))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{At, Command, Session, Transaction, apply_tx};
+    use crate::model::TrackId;
+    use crate::projects::journal::LARGE_STATE_BYTES;
+    use crate::projects::sound::SoundUpdate;
+
+    fn project() -> Project {
+        let tx = Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Bass".into(),
+            cmds: vec![
+                Command::AddTrack {
+                    name: "Bass".into(),
+                    role: None,
+                },
+                Command::SetInstrument {
+                    track: TrackId(0),
+                    plugin: Some("synth".into()),
+                },
+            ],
+        };
+        apply_tx(Session::default(), &tx, 0)
+            .unwrap()
+            .session
+            .project
+    }
+
+    fn seed(bytes: Vec<u8>) -> Seed {
+        (
+            SlotKey::Instrument { track: TrackId(0) },
+            "synth".into(),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn complete_and_sparse_captures_preserve_unavailable_and_explicitly_empty_sounds() {
+        let p = project();
+        let mut sounds = Sounds::from_seeds(vec![seed(vec![1])]);
+        let (key, plugin, _) = seed(vec![]);
+        let fallback = || SoundUpdate::Complete {
+            states: vec![seed(vec![9])],
+            unavailable: vec![(key, plugin.clone())],
+        };
+        for change in [
+            fallback(),
+            SoundUpdate::BeforeLoad(vec![seed(vec![7; LARGE_STATE_BYTES + 1])]),
+        ] {
+            sounds.update(&p, CapturedSounds::from_update(&change).unwrap());
+            assert_eq!(sounds.seeds(), [seed(vec![1])]);
+        }
+        let clear = SoundUpdate::Complete {
+            states: vec![],
+            unavailable: vec![],
+        };
+        sounds.update(&p, CapturedSounds::from_update(&clear).unwrap());
+        sounds.update(&p, CapturedSounds::from_update(&fallback()).unwrap());
+        assert_eq!(sounds.seeds(), [seed(vec![])]);
+        sounds.keep(&p, &p.clone());
+        assert_eq!(sounds.seeds(), [seed(vec![])]);
+        sounds.keep(&p, &project());
+        assert!(sounds.seeds().is_empty());
+        assert!(CapturedSounds::from_update(&SoundUpdate::Stored).is_none());
+    }
+
+    #[test]
+    fn deferred_changes_group_at_a_boundary_and_clear_or_replacement_retires_them() {
+        let p = project();
+        let (slot, plugin, _) = seed(vec![]);
+        let mut history = ProjectHistory::new(&p, vec![seed(vec![1])], "New project", true);
+        let mut event = SettledState {
+            slot,
+            plugin,
+            sequence: 1,
+            slot_instance: 1,
+            revision: p.rev,
+            epoch: 1,
+            engine_instance: 7,
+            bytes: Some(vec![2]),
+            deferred: None,
+            previous: None,
+        };
+        assert!(history.settle(&p, &event));
+        assert!(!history.settle(&p, &event));
+        event.bytes = None;
+        let a = Arc::<[u8]>::from(vec![3; LARGE_STATE_BYTES + 1]);
+        let b = Arc::<[u8]>::from(vec![4; LARGE_STATE_BYTES + 1]);
+        for bytes in [&a, &b] {
+            event.deferred = Some(bytes.clone());
+            assert!(!history.settle(&p, &event));
+        }
+        assert_eq!(history.sounds.seeds(), [seed(vec![2])]);
+        assert_eq!(
+            history.finish_deferred(&p).as_deref(),
+            Some("Sound of Bass (2 changes)")
+        );
+        assert!(Arc::ptr_eq(&history.sounds.0[&slot].1, &b));
+        assert!(history.finish_deferred(&p).is_none());
+        assert!(!history.settle(&p, &event));
+        event.deferred = None;
+        event.bytes = Some(vec![]);
+        assert!(history.settle(&p, &event));
+        assert!(history.finish_deferred(&p).is_none());
+        assert_eq!(history.sounds.seeds(), [seed(vec![])]);
+        event.bytes = None;
+        event.deferred = Some(a);
+        assert!(!history.settle(&p, &event));
+        history.edit(Author::Api, "Replace track", &p, &project());
+        assert!(history.finish_deferred(&p).is_none());
+        assert!(history.sounds.seeds().is_empty());
     }
 }
