@@ -19,10 +19,14 @@ use crate::engine::params::Parameters;
 use crate::engine::supervisor::{ListenPoint, Listened};
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
 use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
-use crate::projects::Named;
 
 use super::sounds::{self, Sound};
 use super::voice;
+
+mod projects;
+
+pub use projects::project_tools;
+use projects::{LIST_PROJECTS, PROJECT_TOOLS, list_projects, project};
 
 /// Commands an agent is never offered: only the user may lock and unlock,
 /// route MIDI and bind controllers.
@@ -165,127 +169,6 @@ fn say(stage: &mut Stage, world: &World<'_>, args: &Map<String, Value>) -> Resul
     };
     stage.effects.push(Effect::Say { track, text });
     Ok(json!({ "ok": true, "spoken": "once this turn is over" }))
-}
-
-/// The Producer's tools for its projects, offered where there are projects.
-/// A project is always saved; checkpoints, opening, starting and
-/// duplicating one happen once the turn is over.
-const PROJECT_TOOLS: [&str; 4] = [
-    "checkpoint_project",
-    "open_project",
-    "new_project",
-    "duplicate_project",
-];
-const LIST_PROJECTS: &str = "list_projects";
-
-pub fn project_tools() -> [ToolDef; 5] {
-    let name = |what: &str| json!({ "type": "string", "description": what });
-    [
-        read_tool(
-            LIST_PROJECTS,
-            "The projects on this machine by name, which one is open, and whether it keeps \
-             history and its checkpoints. Every change is saved as it lands.",
-            json!({}),
-            &[],
-        ),
-        read_tool(
-            "checkpoint_project",
-            "Name the project as it stands once this turn is over, with this turn's changes, \
-             as a checkpoint. Refused with the reason when the project keeps no history.",
-            json!({ "name": name("The checkpoint's name, e.g. Verse ready.") }),
-            &["name"],
-        ),
-        read_tool(
-            "open_project",
-            "Open a project once this turn is over, in place of this one, which stays saved.",
-            json!({ "name": name("The project's name, from list_projects.") }),
-            &["name"],
-        ),
-        read_tool(
-            "new_project",
-            "Start an empty project once this turn is over, in place of this one, which stays \
-             saved.",
-            json!({}),
-            &[],
-        ),
-        read_tool(
-            "duplicate_project",
-            "Copy this project with its history under a new name once this turn is over, with \
-             this turn's changes, and go on in the copy.",
-            json!({ "name": name("A name no project has.") }),
-            &["name"],
-        ),
-    ]
-}
-
-/// The projects there are, as rows.
-fn list_projects(world: &World<'_>) -> Result<String, String> {
-    let projects = world.projects.ok_or("there are no project files here")?;
-    let status = projects.status();
-    let history = match (status.history_enabled, &status.history_off_reason) {
-        (true, _) if status.checkpoints.is_empty() => "history on, no checkpoints".into(),
-        (true, _) => format!("history on, checkpoints: {}", status.checkpoints.join(", ")),
-        (false, Some(why)) => format!("history off: {why}"),
-        (false, None) => "history off".into(),
-    };
-    let rows: Vec<String> = projects
-        .list()?
-        .into_iter()
-        .map(|listed| match listed.error {
-            Some(why) => format!("{} (cannot be opened: {why})", listed.name),
-            None => listed.name,
-        })
-        .collect();
-    Ok(format!(
-        "Open: \"{}\" ({history}).\n{}",
-        status.name,
-        listing(rows, "projects")
-    ))
-}
-
-/// Stage a project tool: the work happens once the turn has landed.
-fn project(
-    stage: &mut Stage,
-    world: &World<'_>,
-    name: &str,
-    args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let projects = world.projects.ok_or("there are no project files here")?;
-    let effect = match name {
-        "checkpoint_project" | "duplicate_project"
-            if stage
-                .effects
-                .iter()
-                .any(|e| matches!(e, Effect::LoadSound { .. })) =>
-        {
-            // The sound is put in place after the turn, on its own: a
-            // checkpoint or copy in the same turn could catch the patch before it.
-            return Err(format!(
-                "load_sound and {name} need separate turns: call {name} in the next"
-            ));
-        }
-        "checkpoint_project" | "duplicate_project" => {
-            let target = Named::parse(args)?;
-            crate::projects::file::valid_name(&target)?;
-            match name {
-                "checkpoint_project" => Effect::CheckpointProject { name: target },
-                _ => Effect::DuplicateProject { name: target },
-            }
-        }
-        "open_project" => {
-            let name = Named::parse(args)?;
-            if !projects.list()?.iter().any(|listed| listed.name == name) {
-                return Err(format!(
-                    "there is no project named \"{name}\"; list_projects lists them"
-                ));
-            }
-            Effect::OpenProject { name }
-        }
-        _ if !args.is_empty() => return Err(format!("{name} takes no arguments")),
-        _ => Effect::NewProject,
-    };
-    stage.effects.push(effect);
-    Ok(json!({ "ok": true, "done": "once this turn is over" }))
 }
 
 /// The tools that keep a track's sound in the library and bring one back.
