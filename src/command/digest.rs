@@ -221,6 +221,7 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             clip,
             target,
             points,
+            ..
         } => {
             let of = match target.insert {
                 Some(insert) => insert_name(insert),

@@ -169,6 +169,7 @@ impl Lane {
                     handle.user(
                         "Edit automation point",
                         Command::SetAutomation {
+                            allow_tail: true,
                             clip: clip.id,
                             target,
                             points: edited,

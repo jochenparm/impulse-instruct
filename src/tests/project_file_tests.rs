@@ -116,6 +116,7 @@ fn a_clip_reopens_after_removing_an_automated_insert() {
     let mut lane = clip.automation[0].clone();
     lane.target.insert = Some(insert);
     let automate = Command::SetAutomation {
+        allow_tail: false,
         clip: clip.id,
         target: lane.target,
         points: lane.points.clone(),

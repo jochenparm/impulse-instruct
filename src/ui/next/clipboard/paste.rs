@@ -70,15 +70,6 @@ fn same_slot<T>(pressed: &[Arc<T>], current: &[Arc<T>], offset: usize) -> bool {
     }
 }
 
-// A shortened clip keeps later points, but the lane command only accepts
-// visible ticks. Cover them during the write and restore the end in the same edit.
-fn lane_write_len(visible: u32, last: Option<u32>) -> Option<u32> {
-    match last {
-        Some(tick) if tick >= visible => tick.checked_add(1),
-        _ => Some(visible),
-    }
-}
-
 impl Payload {
     /// A context click can address several rows and columns relative to the pressed cell.
     pub(super) fn same_destinations(
@@ -155,28 +146,24 @@ impl Payload {
                     .iter()
                     .find(|a| a.target == target)
                     .map_or_else(Vec::new, |a| a.points.clone());
-                let last = merged.last().map(|p| p.tick);
                 let mut end = clip.len;
                 for point in points {
                     let tick = tick.checked_add(point.tick)?;
                     end = end.max(tick.checked_add(1)?);
                     merged.push(AutoPoint { tick, ..*point });
                 }
-                let len = lane_write_len(end, last)?;
-                if len != clip.len {
-                    cmds.push(Command::SetClipLength { clip: clip.id, len });
-                }
-                cmds.push(Command::SetAutomation {
-                    clip: clip.id,
-                    target,
-                    points: merged,
-                });
-                if len != end {
+                if end != clip.len {
                     cmds.push(Command::SetClipLength {
                         clip: clip.id,
                         len: end,
                     });
                 }
+                cmds.push(Command::SetAutomation {
+                    allow_tail: true,
+                    clip: clip.id,
+                    target,
+                    points: merged,
+                });
             }
             Self::Clips { materials, entries } => {
                 let (base, scene) = writable_clip_origin(p, selection, materials, entries)?;
@@ -248,21 +235,17 @@ impl Payload {
                             launch: None,
                             notes: None,
                         });
-                        let clip = &material.clip;
-                        let last = clip
-                            .automation
-                            .iter()
-                            .filter_map(|a| a.points.last().map(|p| p.tick))
-                            .max();
-                        let len = lane_write_len(clip.len, last)?;
-                        cmds.push(Command::SetClipLength { clip: id, len });
-                        if !clip.notes.is_empty() {
+                        cmds.push(Command::SetClipLength {
+                            clip: id,
+                            len: material.clip.len,
+                        });
+                        if !material.clip.notes.is_empty() {
                             cmds.push(Command::AddNotes {
                                 clip: id,
-                                notes: clip.notes.iter().map(note_spec).collect(),
+                                notes: material.clip.notes.iter().map(note_spec).collect(),
                             });
                         }
-                        for (a, device) in clip.automation.iter().zip(&material.devices) {
+                        for (a, device) in material.clip.automation.iter().zip(&material.devices) {
                             let target = if let Some(inserts) = new_strips.get(&track) {
                                 ParamTarget {
                                     id: a.target.id,
@@ -276,15 +259,10 @@ impl Payload {
                             };
                             writable_param(p, track, target)?;
                             cmds.push(Command::SetAutomation {
+                                allow_tail: true,
                                 clip: id,
                                 target,
                                 points: a.points.clone(),
-                            });
-                        }
-                        if len != clip.len {
-                            cmds.push(Command::SetClipLength {
-                                clip: id,
-                                len: clip.len,
                             });
                         }
                         placed.insert((track, entry.content), id);

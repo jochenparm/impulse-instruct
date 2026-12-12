@@ -436,6 +436,7 @@ pub fn replay_jam(
                         Author::Agent(player.into()),
                         format!("Automate {player}"),
                         Command::SetAutomation {
+                            allow_tail: false,
                             clip,
                             target: ParamTarget {
                                 insert: None,
