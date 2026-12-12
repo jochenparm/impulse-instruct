@@ -183,7 +183,7 @@ pub(super) fn show(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let landing = upcoming.landing_bar;
-                let bars = view.bars(project);
+                let bars = view.bars(tick);
                 let (num, den) = bars.signature_at(tick as u64);
                 let remaining = super::preview::countdown(
                     landing - tick as u64,

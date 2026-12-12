@@ -67,7 +67,7 @@ impl Leader {
                 stopped.clone(),
             );
         }
-        let bars = view.bars(&view.session.project);
+        let bars = view.bars(tick);
         let at = if playing { tick.max(0.0) as u64 } else { 0 };
         let start = bars.bar_of(at) as u32;
         let state = JamState {
@@ -108,7 +108,7 @@ impl Leader {
         let view = self.conductor.view();
         let project = &view.session.project;
         let tempo = project.tempo;
-        let bars = view.bars(project);
+        let bars = view.bars(tick);
         let at = tick.max(0.0) as u64;
         let clock = JamClock {
             bar: bars.bar_of(at) as u32,
@@ -371,6 +371,7 @@ impl Leader {
 /// The length of bar `bar` (from 0) as the clock counts, in quarter notes:
 /// what a section starting there lasts a bar.
 fn quarters(view: &conductor::View, bar: u32) -> f64 {
-    let bars = view.bars(&view.session.project);
+    // A section's bars count as they sound once what is prepared lands.
+    let bars = view.bars(f64::INFINITY);
     bars.ticks_per_bar(u64::from(bar)) as f64 / f64::from(crate::model::PPQ)
 }

@@ -73,7 +73,7 @@ impl Due {
     /// How long until that bar line; none while the transport is stopped.
     fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
         let view = conductor.view();
-        let bars = view.bars(&view.session.project);
+        let bars = view.bars(conductor.clock().1);
         let line = bars.tick_of_bar(u64::from(self.bar()));
         turn::until_bar(conductor.shared().clock.anchor(), Instant::now(), line)
     }
@@ -154,7 +154,7 @@ pub fn take_turn(
                 // At the tempo heard now (a song's own change or an outside
                 // clock), in the bar playing now.
                 let anchor = conductor.shared().clock.anchor().filter(|a| a.rate > 0.0);
-                let bars = live.bars(project);
+                let bars = live.bars(anchor.map_or(0.0, |a| a.tick));
                 let now = anchor.map_or(0, |a| a.tick.max(0.0) as u64);
                 let bar_ticks = bars.ticks_per_bar(bars.bar_of(now)) as f64;
                 let rate = anchor.map_or(

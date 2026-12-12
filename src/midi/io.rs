@@ -904,7 +904,7 @@ impl Routing {
         }
         if let Some(take) = self.take.take() {
             let track = take.track;
-            let grid = view.bars(&view.session.project);
+            let grid = view.bars(self.take_end);
             if let Some((bars, notes)) = take.finish(self.take_end, grid) {
                 self.takes += 1;
                 let add = Command::AddClip {

@@ -315,7 +315,9 @@ pub struct View {
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
     song: Option<Arc<SongPlay>>,
-    before_bar: Option<(u64, Project)>,
+    /// What sounds until a prepared bar-line change lands: the line, the
+    /// project and the song it plays.
+    before_bar: Option<(u64, Project, Option<Arc<SongPlay>>)>,
 }
 
 impl View {
@@ -329,8 +331,16 @@ impl View {
     /// The project audible at this tick, including a queued bar-line change.
     pub fn project_at(&self, tick: f64) -> &Project {
         match &self.before_bar {
-            Some((bar, project)) if tick < *bar as f64 => project,
+            Some((bar, project, _)) if tick < *bar as f64 => project,
             _ => &self.session.project,
+        }
+    }
+
+    /// The song sounding at this tick, including a queued bar-line change.
+    fn song_at(&self, tick: f64) -> Option<&SongPlay> {
+        match &self.before_bar {
+            Some((bar, _, song)) if tick < *bar as f64 => song.as_deref(),
+            _ => self.song.as_deref(),
         }
     }
 
@@ -356,14 +366,16 @@ impl View {
             })
     }
 
-    /// The bars as the clock counts song ticks, with the meter of `project`
-    /// (this view's, or the one audible at a tick).
-    pub fn bars<'a>(&'a self, project: &'a Project) -> crate::model::Meter<'a> {
-        crate::sequencer::song::bars(project, self.song.as_deref())
+    /// The bars as the clock counts song ticks, as they sound at `tick`: a
+    /// prepared bar-line change (a meter or another loop) only once it lands.
+    pub fn bars(&self, tick: f64) -> crate::model::Meter<'_> {
+        crate::sequencer::song::bars(self.project_at(tick), self.song_at(tick))
     }
 
     pub fn timeline_position(&self, tick: u64) -> Option<u64> {
-        self.song.as_ref().filter(|s| s.timeline)?.position(tick)
+        self.song_at(tick as f64)
+            .filter(|s| s.timeline)?
+            .position(tick)
     }
 }
 
@@ -1893,7 +1905,6 @@ impl Conductor {
     /// The bar a new snapshot can still reach and whether it is time to send it.
     fn bar_target(&self, tick: f64) -> (u64, bool) {
         let bars = self.sounding_bars(tick);
-        let bar = bars.next_bar(tick);
         let rate = self
             .shared
             .clock
@@ -1901,12 +1912,14 @@ impl Conductor {
             .map(|a| a.rate)
             .filter(|&rate| rate > 0.0)
             .unwrap_or(self.effective_bpm() * f64::from(PPQ) / 60.0);
-        let ahead = Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
-        if ahead < MIN_LEAD {
-            (bars.next_bar(bar as f64), false)
-        } else {
-            (bar, ahead <= LEAD)
+        let ahead = |bar: u64| Duration::from_secs_f64(((bar as f64 - tick) / rate).max(0.0));
+        // The first line a snapshot can still reach: past those too near,
+        // as many as there are (a short loop has a line each pass).
+        let mut bar = bars.next_bar(tick);
+        while ahead(bar) < MIN_LEAD {
+            bar = bars.next_bar(bar as f64);
         }
+        (bar, ahead(bar) <= LEAD)
     }
 
     /// The bars sounding at `tick`: an edit prepared for a bar line ahead (a
@@ -1964,7 +1977,10 @@ impl Conductor {
         let target = if playing {
             let (bar, ready) = self.bar_target(tick);
             let moved = self.pending_bar.replace(bar) != Some(bar);
-            if !ready {
+            // A later line waits for the promised one to pass: landing now
+            // would start the edits prepared for it early.
+            let promised = self.before_bar.as_ref().is_some_and(|s| s.tick != bar);
+            if !ready || promised {
                 if crossed || moved {
                     self.publish();
                 }
@@ -2500,7 +2516,7 @@ impl Conductor {
             before_bar: self
                 .before_bar
                 .as_ref()
-                .map(|s| (s.tick, s.before.project.clone())),
+                .map(|s| (s.tick, s.before.project.clone(), s.song.clone())),
             undo: self.history.undo_label().map(str::to_owned),
             redo: self.history.redo_label().map(str::to_owned),
             history: self.history.steps(),

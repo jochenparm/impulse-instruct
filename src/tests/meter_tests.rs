@@ -467,10 +467,7 @@ fn a_looped_song_keeps_its_meter_on_every_pass() {
         render_block(&snap, None, &mut state, 128, RATE, &mut out);
     }
     // A loop from bar 2 has the bars of bars 2 to 4 on each later pass.
-    let late = Meter {
-        cycle: Some((3840, 14_880)),
-        ..snap.bars()
-    };
+    let late = snap.bars().looped(3840, 14_880);
     let starts: Vec<u64> = (3..9).map(|b| late.tick_of_bar(b)).collect();
     assert_eq!(starts, [11_040, 14_880, 18_240, 22_080, 25_920, 29_280]);
     for (bar, start) in (3..).zip(starts) {
@@ -480,10 +477,108 @@ fn a_looped_song_keeps_its_meter_on_every_pass() {
     assert_eq!(late.signature_at(15_000), (7, 8));
     // A loop within one bar starts a bar each time it begins again.
     let short = Meter {
-        cycle: Some((100, 550)),
         changes: &[],
         ..snap.bars()
-    };
+    }
+    .looped(100, 550);
     assert_eq!(short.next_bar(600.0), 1000);
     assert_eq!(short.bar_of(999), 1);
+}
+#[test]
+fn an_edit_too_late_for_the_promised_line_waits_for_it_to_pass() {
+    // Bars of 1/16 at 300 BPM: 240 ticks, 50 ms.
+    let mut session = edits([
+        json!({"cmd":"set_tempo","bpm":300.0}),
+        json!({"cmd":"set_meter","num":1,"den":16}),
+    ]);
+    session.perf.playing = true;
+    let (handle, _ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+    let submit = |at: At, cmd: Command| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "Edit".into(),
+            at,
+            cmds: vec![cmd],
+        };
+        handle.submit(tx)
+    };
+    handle.shared().clock.set(true, 7000.0);
+    let first = submit(At::NextBar, Command::SetSwing { swing: 0.5 });
+    let first = first.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    assert_eq!(first.landing_bar, Some(7200));
+    // 1 ms before that line: the next edit can only reach the one after.
+    handle.shared().clock.set(true, 7195.0);
+    let second = submit(At::NextBar, Command::SetSwing { swing: 0.25 });
+    let brief = Command::SetBrief { text: "x".into() };
+    let now = submit(At::Now, brief).recv_timeout(Duration::from_secs(3));
+    now.unwrap().unwrap();
+    assert!(second.try_recv().is_err(), "it waits for 7200 to pass");
+    let upcoming = handle.view().upcoming.as_ref().map(|u| u.landing_bar);
+    assert_eq!(upcoming, Some(7200));
+}
+
+/// A conductor playing `session` (a timeline), its clock held at `tick`, and
+/// a way to submit one command as a transaction.
+fn held_at(
+    mut session: Session,
+    tick: f64,
+) -> (crate::conductor::Handle, crate::conductor::ClockPorts) {
+    session.perf.playing = true;
+    let (handle, ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+    handle.shared().clock.set(true, tick);
+    (handle, ports)
+}
+
+fn landed(handle: &crate::conductor::Handle, at: At, cmd: Value) -> Option<u64> {
+    let tx = Transaction {
+        author: Author::User,
+        label: "Edit".into(),
+        at,
+        cmds: vec![serde_json::from_value(cmd).unwrap()],
+    };
+    let done = handle.submit(tx).recv_timeout(Duration::from_secs(3));
+    done.expect("an answer").unwrap().landing_bar
+}
+
+#[test]
+fn a_bar_line_edit_lands_in_a_loop_shorter_than_the_lead_it_needs() {
+    // A loop of 48 ticks at 120 BPM: a line every 25 ms, each too near.
+    let session = edits([
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":48}}),
+        json!({"cmd":"play"}),
+    ]);
+    let (handle, _ports) = held_at(session, 1000.0);
+    let landing = landed(&handle, At::NextBar, json!({"cmd":"set_swing","swing":0.5}));
+    // 1008 and 1056 are under 30 ms away; 1104 is the first it can reach.
+    assert_eq!(landing, Some(1104));
+}
+
+#[test]
+fn a_prepared_loop_counts_only_once_it_lands() {
+    // 4/4 in a loop from 0 to 5000: at 8740 the second pass is in bar 3
+    // (from 5000), whose line after is 8840.
+    let session = edits([
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":5000}}),
+        json!({"cmd":"play"}),
+    ]);
+    let (handle, _ports) = held_at(session, 8740.0);
+    let shorter = json!({"cmd":"set_loop_region","region":{"start":0,"end":1000}});
+    assert_eq!(landed(&handle, At::NextBar, shorter), Some(8840));
+    let view = handle.view();
+    assert_eq!(view.bars(8740.0).position(8740), "3.4.860");
+    handle.shared().clock.set(true, 8750.0);
+    let swing = json!({"cmd":"set_swing","swing":0.5});
+    assert_eq!(landed(&handle, At::NextBar, swing), Some(8840));
+}
+
+#[test]
+fn a_bar_cut_short_by_a_loop_keeps_its_beats() {
+    let four = Meter {
+        changes: &[],
+        ..meter(0)
+    }
+    .looped(0, 1920);
+    assert_eq!(four.beat_at(960), 2);
+    assert_eq!(four.beat_at(1920 + 960), 2, "the next pass");
+    assert_eq!(meter(0).beat_at(7680 + 480), 2, "eighths in 7/8");
 }

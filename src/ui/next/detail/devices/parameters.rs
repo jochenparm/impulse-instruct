@@ -395,7 +395,7 @@ impl Panel {
             hint.push_str(&format!(
                 " · {authors}, bar {}",
                 (chain.view)
-                    .bars(&chain.view.session.project)
+                    .bars(up.landing_bar as f64)
                     .bar_of(up.landing_bar)
                     + 1
             ));

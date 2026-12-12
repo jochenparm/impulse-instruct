@@ -218,7 +218,7 @@ pub(super) fn show(
         .upcoming
         .as_ref()
         .filter(|u| u.landing_bar > tick);
-    let bars = frame_view.bars(project);
+    let bars = frame_view.bars(tick as f64);
     let queued_at = pending.map(|u| Landing::new(u.landing_bar, tick, bars));
     let section_at = sections.as_ref().filter(|s| s.next.is_some()).map(|s| {
         let at = bars.tick_of_bar(u64::from(s.switch_bar));
