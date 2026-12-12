@@ -228,12 +228,10 @@ fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
 
 #[test]
 fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
-    use crate::{command::Session, conductor};
-    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
     let project = Project::default();
     let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 34.0));
     let bar = project.tempo.bar_ticks();
-    let axis = Axis::new(0.0, 1.0, bar, r);
+    let axis = Scale::timeline(bar).axis(0.0, 1.0, r);
     let at = pos2(axis.x(0.75 * f64::from(bar)), r.center().y);
     let mut selection = EditSelection::default();
     let mut timeline = Timeline {
@@ -257,7 +255,9 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
                 events,
                 ..Default::default()
             },
-            |ui| timeline.ruler(ui, axis, r, &project, &handle, &mut selection),
+            |ui| {
+                timeline.ruler(ui, axis, &project, &mut 1.0, &mut selection);
+            },
         )
         .textures_delta
         .clear();
@@ -411,9 +411,9 @@ fn beat_snap_lands_only_on_beats_the_ruler_draws() {
         start: 0,
     };
     let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(3200.0, 34.0));
-    let axis = Axis::new(0.0, 1.0, 3840, r);
-    let drawn: Vec<f32> = (beat_lines(axis, meter))
-        .chain(bar_lines(axis, meter).map(|(_, x)| x))
+    let axis = Scale::timeline(3840).axis(0.0, 1.0, r);
+    let drawn: Vec<f32> = (time_axis::beat_lines(axis, meter))
+        .chain(time_axis::bar_lines(axis, meter).map(|(_, x)| x))
         .collect();
     for tick in (0..14_000).step_by(37) {
         let snapped = geometry::snap(f64::from(tick), Snap::Beats(meter));
