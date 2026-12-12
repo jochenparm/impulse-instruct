@@ -20,7 +20,7 @@ use std::{cell::Cell, collections::BTreeSet};
 
 enum Motion {
     Notes(Drag),
-    Box(Pos2),
+    Box { origin: Pos2, additive: bool },
 }
 
 struct PitchEdit {
@@ -31,9 +31,11 @@ struct PitchEdit {
 #[derive(Default)]
 pub(super) struct Roll {
     pub tools: scale::Tools,
+    pub draw: bool,
     last_key: Option<(Option<crate::model::Key>, bool)>,
     previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
+    empty_click: bool,
     show_inspector: bool,
     pending: Option<(Field, f64)>,
     edits: Vec<PitchEdit>,
@@ -119,8 +121,26 @@ fn movement(
 }
 
 impl Roll {
+    pub fn tool_buttons(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
+        use kit::icon::Icon;
+        let draw = self.draw;
+        let pointer =
+            kit::icon_button(ui, &ctx.id("roll.pointer"), "Pointer", Icon::Pointer, !draw);
+        let pen = kit::icon_button(ui, &ctx.id("roll.draw"), "Draw (B)", Icon::Draw, draw);
+        if (pointer.clicked() && draw) || (pen.clicked() && !draw) {
+            self.toggle_draw();
+        }
+        kit::keycap(ui, "B");
+    }
+
+    pub fn toggle_draw(&mut self) {
+        self.cancel_gesture();
+        self.draw = !self.draw;
+    }
+
     pub fn cancel_gesture(&mut self) {
         self.motion = None;
+        self.empty_click = false;
         self.keyboard.release();
     }
     pub fn finish(&mut self) {
@@ -270,9 +290,11 @@ impl Roll {
             .keyboard
             .rows(ui, ctx, &piano, view, rect, folded.as_deref());
         self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
-        control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
-            "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click for note actions."
-        );
+        control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(if self.draw {
+            "Click or drag to draw. Shift+drag adds notes to the selection. B switches to Pointer."
+        } else {
+            "Drag to select, move or resize notes. Double-click empty space to add a note. B switches to Draw."
+        });
         let painter = ui.painter_at(outer);
         ctx.grid_lines(ui, rect, axis, Some((&rows, snap)));
         keyboard::paint(ui, ctx, &rows, piano_rect);
@@ -290,7 +312,24 @@ impl Roll {
             FontId::proportional(tokens::CAPTION),
             tokens::TEXT_MUTED,
         );
-        let position = ui.input(|i| i.pointer.interact_pos());
+        let (position, released, two_clicks, mods) = ui.input(|i| {
+            let mut releases = i.events.iter().filter_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            let first = releases.next();
+            (
+                first.or_else(|| i.pointer.interact_pos()),
+                first.is_some(),
+                releases.next().is_some(),
+                i.modifiers,
+            )
+        });
         let hit = |pos: Pos2| {
             clip.notes.iter().rev().find_map(|n| {
                 note_rect(&rows, axis, n)
@@ -299,12 +338,17 @@ impl Roll {
             })
         };
         let cell = |pos: Pos2| (axis.tick(pos.x, clip.len), rows.pitch(pos));
-        let (released, mods) = ui.input(|i| {
-            (
-                i.pointer.button_released(PointerButton::Primary),
-                i.modifiers,
-            )
-        });
+        let draw = |p| {
+            let (tick, pitch) = cell(p);
+            let pitch = ctx
+                .key
+                .map_or(pitch, |k| music::snap_to_scale(pitch, k.root, k.scale));
+            Motion::Notes(Drag {
+                from: (tick, pitch),
+                gesture: Gesture::Draw,
+                grid: snap,
+            })
+        };
         if let Some(p) = primary_press(&response).filter(|p| rect.contains(*p)) {
             // A new gesture owns selection. Retain all earlier replies so a
             // refused pitch edit can still explain why no notes were changed.
@@ -336,22 +380,38 @@ impl Roll {
                         grid: snap,
                     }))
                 }
-            } else if mods.shift {
-                cursor = Some(cell(p).0 / snap * snap);
-                Some(Motion::Box(p))
             } else {
-                selected_ids.clear();
-                let (tick, pitch) = cell(p);
-                cursor = Some(tick / snap * snap);
-                let pitch = ctx
-                    .key
-                    .map_or(pitch, |k| music::snap_to_scale(pitch, k.root, k.scale));
-                Some(Motion::Notes(Drag {
-                    from: (tick, pitch),
-                    gesture: Gesture::Draw,
-                    grid: snap,
-                }))
+                cursor = Some(cell(p).0 / snap * snap);
+                if !mods.shift {
+                    selected_ids.clear();
+                }
+                Some(if self.draw && !mods.shift {
+                    draw(p)
+                } else {
+                    Motion::Box {
+                        origin: p,
+                        additive: mods.shift,
+                    }
+                })
             };
+        }
+        if released {
+            let previous = std::mem::take(&mut self.empty_click);
+            if let Some(Motion::Box {
+                origin,
+                additive: false,
+            }) = self.motion
+                && response.clicked_by(PointerButton::Primary)
+            {
+                // egui can count a recent click elsewhere as the first of a triple.
+                let repeated = response.double_clicked_by(PointerButton::Primary)
+                    || response.triple_clicked_by(PointerButton::Primary);
+                if repeated && (previous || two_clicks) {
+                    self.motion = Some(draw(origin));
+                } else {
+                    self.empty_click = true;
+                }
+            }
         }
         crate::ui::next::context::show(
             &response,
@@ -486,8 +546,8 @@ impl Roll {
         ctx.playhead(ui, rect, axis);
         if let (Some(motion), Some(p)) = (&self.motion, position) {
             match motion {
-                Motion::Box(start) => {
-                    let border = Rect::from_two_pos(*start, rect.clamp(p));
+                Motion::Box { origin, .. } => {
+                    let border = Rect::from_two_pos(*origin, rect.clamp(p));
                     painter.rect_stroke(
                         border,
                         tokens::RADIUS_MARKER,
@@ -590,34 +650,37 @@ impl Roll {
                             )
                         {
                             let drawing = matches!(drag.gesture, Gesture::Draw);
-                            if drawing
-                                || matches!(drag.gesture, Gesture::Move(_)) && to.1 != drag.from.1
-                            {
-                                let key = ctx.key;
-                                let label = match cmd {
-                                    Command::StampChord { .. } => "Stamp chord",
-                                    Command::AddNotes { .. } => "Draw note",
-                                    _ => "Edit piano roll",
-                                };
-                                let reply = ctx.handle.submit_checked(
-                                    ctx.epoch,
-                                    Transaction {
-                                        author: Author::User,
-                                        at: At::Now,
-                                        label: label.into(),
-                                        cmds: vec![cmd],
-                                    },
-                                    "The project key changed. Repeat the pitch edit.",
-                                    move |project| project.key == key,
-                                );
-                                self.draw_error = None;
-                                self.edits.push(PitchEdit {
-                                    reply,
-                                    select_created: drawing,
-                                });
-                            } else {
-                                ctx.handle.user("Edit piano roll", cmd);
-                            }
+                            let pitch_edit = drawing
+                                || matches!(drag.gesture, Gesture::Move(_)) && to.1 != drag.from.1;
+                            let key = ctx.key;
+                            let id = clip.id;
+                            let target = clip.allocation.clone();
+                            let label = match cmd {
+                                Command::StampChord { .. } => "Stamp chord",
+                                Command::AddNotes { .. } => "Draw note",
+                                _ => "Edit piano roll",
+                            };
+                            let reply = ctx.handle.submit_checked(
+                                ctx.epoch,
+                                Transaction {
+                                    author: Author::User,
+                                    at: At::Now,
+                                    label: label.into(),
+                                    cmds: vec![cmd],
+                                },
+                                "The clip or project key changed. Repeat the note edit.",
+                                move |project| {
+                                    (!pitch_edit || project.key == key)
+                                        && project.clip(id).is_some_and(|(_, c)| {
+                                            std::sync::Arc::ptr_eq(&target, &c.allocation)
+                                        })
+                                },
+                            );
+                            self.draw_error = None;
+                            self.edits.push(PitchEdit {
+                                reply,
+                                select_created: drawing,
+                            });
                         }
                     }
                 }
@@ -654,7 +717,11 @@ impl Roll {
             let Some(first) = notes.first() else {
                 ui.horizontal(|ui| {
                     ui.set_min_height(tokens::ROW_HEIGHT);
-                    ui.weak("Shift+drag to select notes");
+                    ui.weak(if self.draw {
+                        "Shift+drag to select notes"
+                    } else {
+                        "Drag to select notes"
+                    });
                 });
                 return;
             };

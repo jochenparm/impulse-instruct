@@ -21,6 +21,7 @@ use crate::{
     },
 };
 use egui::{Color32, Rect, Stroke, Ui};
+use std::sync::Arc;
 use time::Viewport;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -32,7 +33,7 @@ enum Mode {
 }
 
 pub(in crate::ui::next) struct Editors {
-    active: Option<(u64, ClipId)>,
+    active: Option<(u64, Arc<()>)>,
     mode: Mode,
     viewport: Viewport,
     grid: u32,
@@ -67,6 +68,14 @@ impl Default for Editors {
 impl Editors {
     pub(in crate::ui::next) fn shows_notes(&self) -> bool {
         matches!(self.mode, Mode::Roll | Mode::Steps)
+    }
+
+    pub(in crate::ui::next) fn piano_roll(&self) -> bool {
+        self.mode == Mode::Roll
+    }
+
+    pub(in crate::ui::next) fn toggle_draw(&mut self) {
+        self.roll.toggle_draw();
     }
 }
 
@@ -243,7 +252,9 @@ pub(super) fn show(
         workspace.clip_meter(state, view, project, track, clip, (playing, tick as u64));
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
-    if editors.active != Some((view.epoch(), clip_id)) {
+    if !editors.active.as_ref().is_some_and(|(epoch, allocation)| {
+        *epoch == view.epoch() && Arc::ptr_eq(allocation, &clip.allocation)
+    }) {
         // A clip opens at its first note; an empty one where the editors were.
         if let Some(note) = clip.notes.first() {
             state.roll_low = note.pitch.saturating_sub(3);
@@ -251,18 +262,21 @@ pub(super) fn show(
         let mut viewport = Viewport::new(state.roll_low);
         if editors
             .active
-            .is_some_and(|(epoch, _)| epoch == view.epoch())
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == view.epoch())
         {
             viewport.first = editors.viewport.first;
         }
+        let draw = editors.roll.draw;
         *editors = Editors {
-            active: Some((view.epoch(), clip_id)),
+            active: Some((view.epoch(), clip.allocation.clone())),
             mode: editors.mode,
             grid: editors.grid,
             viewport,
             auditions: editors.auditions.clone(),
             ..Default::default()
         };
+        editors.roll.draw = draw;
     }
     let upcoming = view
         .upcoming
@@ -293,7 +307,13 @@ pub(super) fn show(
     };
     let viewport = &mut editors.viewport;
     let grid = &mut editors.grid;
-    ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
+    let identity = (
+        "clip.detail",
+        view.epoch(),
+        clip_id,
+        Arc::as_ptr(&clip.allocation),
+    );
+    ui.push_id(identity, |ui| {
         // A shallow Detail needs the pitch-toolbar row for its keys even if the
         // folded side rails leave plenty of horizontal room for the controls.
         let compact_pitch = ui.available_height() < tokens::DETAIL_HEIGHT
@@ -312,6 +332,9 @@ pub(super) fn show(
                         editors.roll.tools.launcher(ui, &ctx);
                     }
                     super::tabs(ui, selection, view, track, tick);
+                    if compact_pitch && editors.mode == Mode::Roll {
+                        editors.roll.tool_buttons(ui, &ctx);
+                    }
                     editors.header.name(ui, &ctx);
                     super::note(ui, &track.name);
                     editors.header.length(ui, &ctx);
@@ -328,6 +351,9 @@ pub(super) fn show(
                             editors.automation.select_on_open = mode == Mode::Automation;
                             editors.mode = mode;
                         }
+                    }
+                    if !compact_pitch && editors.mode == Mode::Roll {
+                        editors.roll.tool_buttons(ui, &ctx);
                     }
                     // Ahead of the view controls: they wrap, the badge's group cannot.
                     if let Some(u) = upcoming {

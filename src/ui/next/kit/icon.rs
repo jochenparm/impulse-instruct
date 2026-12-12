@@ -2,7 +2,7 @@
 
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_CABLE, ICON_CLOSE, ICON_DELETE, ICON_DEVICE_HUB, ICON_DOWNLOAD, ICON_EQUALIZER,
+    ICON_ADD, ICON_ARROW_SELECTOR_TOOL, ICON_CABLE, ICON_CLOSE, ICON_DELETE, ICON_DEVICE_HUB, ICON_DOWNLOAD, ICON_EDIT, ICON_EQUALIZER,
     ICON_LIST, ICON_NORTH_EAST, ICON_PAUSE, ICON_REPORT, ICON_SCIENCE, ICON_SOUTH_EAST,
     ICON_SPEAKER,
 };
@@ -21,6 +21,8 @@ use crate::ui::next::tokens::ICON_SIZE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Pointer,
+    Draw,
     Play,
     Stop,
     Mute,
@@ -82,6 +84,8 @@ pub enum Icon {
 impl Icon {
     pub fn text(self) -> RichText {
         let glyph = match self {
+            Self::Pointer => ICON_ARROW_SELECTOR_TOOL,
+            Self::Draw => ICON_EDIT,
             Self::Play => ICON_PLAY_ARROW,
             Self::Stop => ICON_STOP,
             Self::Mute => ICON_VOLUME_OFF,

@@ -15,6 +15,7 @@ pub(crate) enum Action {
     Copy,
     Paste,
     Notes(NoteAction),
+    Draw,
     Undo,
     Redo,
     AddTrack,
@@ -77,6 +78,12 @@ impl Action {
             Self::AudioSetup => ("File", "file.setup", "Audio setup", None),
             Self::Copy => ("Edit", "edit.copy", "Copy", key(CMD, Key::C)),
             Self::Paste => ("Edit", "edit.paste", "Paste", key(CMD, Key::V)),
+            Self::Draw => (
+                "Edit",
+                "edit.draw",
+                "Draw mode",
+                key(Modifiers::NONE, Key::B),
+            ),
             Self::Notes(action) => {
                 let (id, label, modifiers, key_code) = match action {
                     NoteAction::Duplicate => ("edit.duplicate", "Duplicate", CMD, Key::D),
@@ -171,6 +178,7 @@ const ACTIONS: &[Action] = &[
     Action::Redo,
     Action::Copy,
     Action::Paste,
+    Action::Draw,
     Action::AddTrack,
     Action::AddScene,
     Action::AddLocator,

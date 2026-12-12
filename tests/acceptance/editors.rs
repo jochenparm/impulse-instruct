@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod draw;
 mod note_actions;
 
 fn by_id(items: &Value, id: u64) -> &Value {
@@ -223,6 +224,7 @@ fn ci_piano_roll_key_and_chords() {
         });
         app.click(&cell);
     };
+    app.key("b");
     click_pitch(61);
     let before_chord = app.until("a note is drawn", 5.0, |a| {
         let current = notes(a);
