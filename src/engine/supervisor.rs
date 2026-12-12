@@ -985,7 +985,9 @@ struct Slot {
     helper: Option<HelperClient>,
     /// The cursor whose native input this helper has started serving.
     cursor: u64,
-    reapply_params: bool,
+    /// On a cursor change reapply destination overrides and restore known
+    /// values for discarded editor gestures, even if they had no override.
+    cursor_edits: Option<BTreeSet<u32>>,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
     latency: u32,
@@ -1013,7 +1015,7 @@ impl Slot {
         Slot {
             helper_instance: 0,
             cursor: 0,
-            reapply_params: false,
+            cursor_edits: None,
             strip,
             instance,
             plugin: plugin.into(),
@@ -1206,28 +1208,31 @@ impl Slot {
         if self.cursor != cursor {
             self.request(Request::FlushEditorEdits, &[])?;
             let notices = &mut self.helper.as_mut().expect("running helper").notices;
-            self.gestures
+            let moved = self
+                .gestures
                 .cursor_moved(notices.iter().filter_map(|n| match n {
                     Notice::ParamEdit { id, edit } => Some((*id, *edit)),
                     _ => None,
                 }));
+            self.cursor_edits
+                .get_or_insert_with(BTreeSet::new)
+                .extend(moved);
             discard_source_notices(notices, notices.len());
             self.notices_at_scan = 0;
             self.dirty_since = None;
             self.cursor = cursor;
-            self.reapply_params = true;
         }
         Ok(())
     }
 
     fn apply_parameters(&mut self, desired: &BTreeMap<u32, f64>) {
-        let force = std::mem::take(&mut self.reapply_params);
-        if !force && desired == &self.applied {
+        let cursor_edits = self.cursor_edits.take();
+        if cursor_edits.is_none() && desired == &self.applied {
             return;
         }
         let mut queued = false;
         for (&id, &value) in desired {
-            if force || self.applied.get(&id) != Some(&value) {
+            if cursor_edits.is_some() || self.applied.get(&id) != Some(&value) {
                 queued |= self.parameters.preview(id, value);
             }
         }
@@ -1236,6 +1241,17 @@ impl Slot {
             // that: then it keeps what it has.
             if let Some(p) = self.parameters.get(*id).filter(|p| !p.assumed) {
                 queued |= self.parameters.preview(*id, p.value);
+            }
+        }
+        for id in cursor_edits.into_iter().flatten() {
+            // With no project override on either cursor, an uncommitted editor
+            // gesture restores the last known live value, including a MIDI ride.
+            if !desired.contains_key(&id)
+                && !self.applied.contains_key(&id)
+                && !self.parameters.assumed(id)
+                && let Some(before) = self.parameters.current(id)
+            {
+                queued |= self.parameters.preview(id, before);
             }
         }
         if queued {
@@ -1600,7 +1616,7 @@ impl State {
             if slot.state != SlotState::Running
                 || !slot.matches(&spec)
                 || slot.cursor != view.cursor_revision
-                || slot.reapply_params
+                || slot.cursor_edits.is_some()
                 || desired != Some(&slot.applied)
                 || !slot.parameters.project_applied()
             {
