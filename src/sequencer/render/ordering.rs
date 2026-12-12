@@ -7,53 +7,80 @@ use super::{EventKind, Msg, OutEvent};
 pub(super) struct Queued {
     pub(super) event: OutEvent,
     order: usize,
+    segment: usize,
+    floor: u8,
 }
 
 impl From<OutEvent> for Queued {
     fn from(event: OutEvent) -> Self {
-        Self { event, order: 0 }
+        Self {
+            event,
+            order: 0,
+            segment: 0,
+            floor: 0,
+        }
     }
 }
 
 impl Queued {
     pub(super) fn live(event: OutEvent, index: usize) -> Self {
         Self {
-            event,
             order: index + 1,
+            ..event.into()
         }
     }
 
     /// Keep a leading release ahead of parameter changes and sequenced
     /// retriggers. Channel releases can separate presses of different keys,
     /// so recover arrival order per track after admission favoured key-ups.
-    pub(super) fn order_live(list: &mut [Self]) {
+    fn order_live(list: &mut [Self]) {
         let target = |e: &Self| (e.event.frame, e.event.track);
         list.sort_unstable_by_key(|e| (target(e), e.order));
         for group in list.chunk_by_mut(|a, b| target(a) == target(b)) {
             let mut keys = [false; 256];
             let mut pressed = false;
+            let mut segment = 0;
+            let mut floor = 0;
             for entry in group.iter_mut().filter(|e| e.order != 0) {
-                match &mut entry.event.kind {
+                match entry.event.kind {
                     EventKind::NoteOn { pitch, .. } => {
-                        keys[usize::from(*pitch)] = true;
+                        keys[usize::from(pitch)] = true;
                         pressed = true;
                     }
-                    EventKind::NoteOff { pitch } if !keys[usize::from(*pitch)] => entry.order = 0,
-                    EventKind::Expression(e) if !pressed => {
-                        e.order = entry.order - 1;
+                    EventKind::NoteOff { pitch } if !keys[usize::from(pitch)] => {
                         entry.order = 0;
+                        continue;
                     }
                     _ => {}
                 }
+                // Each cut separates two independent bank/program/controller
+                // groups. Keep a leading cut before the sequencer's attacks.
+                let cut = entry.event.kind.ends_all_notes();
+                if cut {
+                    segment += 1;
+                    floor = if pressed { 8 } else { 6 };
+                }
+                entry.segment = segment;
+                entry.floor = floor;
+                segment += usize::from(cut);
             }
         }
     }
 
     pub(super) fn sort(list: &mut [Self]) {
+        // The modulation pass can see the keys before the less urgent
+        // controller changes are admitted to the final event list.
+        if list.iter().any(|e| {
+            e.order != 0
+                && (e.event.kind.ends_all_notes()
+                    || matches!(e.event.kind, EventKind::NoteOff { .. }))
+        }) {
+            Self::order_live(list);
+        }
         list.sort_unstable_by_key(|entry| {
             let e = entry.event;
             let (rank, order) = match e.kind {
-                _ if entry.order != 0 => (8, 0),
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => (8, 0),
                 EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
                 EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
                     (1, 0)
@@ -72,7 +99,15 @@ impl Queued {
                 | EventKind::ModCc { value: Some(_), .. } => (6, 0),
                 EventKind::NoteOn { pitch, .. } => (7, usize::from(pitch)),
             };
-            (e.frame, rank, e.track, order, entry.order)
+            (
+                e.frame,
+                rank.max(entry.floor),
+                e.track,
+                entry.segment,
+                rank,
+                order,
+                entry.order,
+            )
         });
     }
 }

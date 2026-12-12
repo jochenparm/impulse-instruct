@@ -325,6 +325,58 @@ fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
 }
 
 #[test]
+fn a_pedal_after_all_notes_off_cannot_sustain_the_released_keys() {
+    use crate::model::routing::Msg;
+    let snapshot = snap(120., 0., 128, vec![]);
+    let cc = |controller, value| {
+        EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller,
+            value,
+        })
+        .unwrap()
+    };
+    let down = EventKind::NoteOn { pitch: 60, vel: 77 };
+    let check = |input: &[EventKind], expected: &[EventKind]| {
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(expected.len());
+        let live = input.iter().map(|&kind| {
+            (
+                snapshot.epoch,
+                OutEvent {
+                    frame: 0,
+                    track: TrackId(0),
+                    kind,
+                },
+            )
+        });
+        render_with_live(&snapshot, None, &mut state, 128, 48_000., &mut out, live);
+        let got: Vec<_> = out.as_slice().iter().map(|e| e.kind).collect();
+        assert_eq!(got, expected, "{input:?}");
+        assert_eq!(out.dropped as usize, input.len() - expected.len());
+    };
+    for stop in [cc(120, 0), cc(123, 0)] {
+        for pedal in [64, 66, 67, 69] {
+            let hold = cc(pedal, 127);
+            for input in [[down, stop, hold], [hold, down, stop]] {
+                check(&input, &input);
+                check(&input, &[down, stop]);
+            }
+        }
+        let program = EventKind::from_midi(Msg::Program {
+            channel: 0,
+            program: 2,
+        })
+        .unwrap();
+        let (msb, lsb) = (cc(0, 3), cc(32, 4));
+        check(
+            &[program, lsb, msb, stop, program, lsb, msb, down],
+            &[msb, lsb, program, stop, msb, lsb, program, down],
+        );
+    }
+}
+
+#[test]
 fn a_channel_release_ends_only_its_tracks_envelope() {
     use crate::model::routing::Msg;
     let mut snapshot = snap(120., 0., 128, vec![]);
