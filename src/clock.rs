@@ -22,10 +22,10 @@ pub const SAMPLE_RATE: f64 = 48_000.0;
 pub const BLOCK: u32 = 128;
 /// How far ahead of real time blocks are rendered.
 pub const LOOKAHEAD: Duration = Duration::from_millis(20);
-/// Note events one block can produce at most.
+/// Events one block can produce at most.
 pub(crate) const EVENTS: usize = 1024;
 
-/// A note event and the moment it should sound.
+/// A track event and the moment it should sound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timed {
     pub epoch: u64,
@@ -39,6 +39,17 @@ pub fn due(origin: Instant, sample: u64, sample_rate: f64) -> Instant {
     origin + Duration::from_secs_f64(sample as f64 / sample_rate)
 }
 
+/// Dense MIDI control streams leave space for notes in both real-time rings.
+pub(crate) fn has_midi_room<T>(ring: &Producer<T>, kind: EventKind) -> bool {
+    match kind {
+        EventKind::ModCc { value: Some(_), .. } => {}
+        EventKind::Expression(expression) if !expression.releases_notes() => {}
+        _ => return true,
+    }
+    let reserve = (ring.buffer().capacity() / 4).min(crate::sequencer::render::MAX_SOUNDING);
+    ring.slots() > reserve
+}
+
 /// Feed the same timestamped MIDI stream from the software clock and audio engine.
 /// Keep headroom for notes and releases when a dense control lane floods the ring.
 pub(crate) fn send_midi(
@@ -49,12 +60,11 @@ pub(crate) fn send_midi(
     epoch: u64,
     change: Option<(u32, u64)>,
 ) {
-    let reserve = (ring.buffer().capacity() / 4).min(crate::sequencer::render::MAX_SOUNDING);
     for e in events.as_slice() {
-        match e.kind {
-            EventKind::Param { .. } | EventKind::ModParam { .. } => continue,
-            EventKind::ModCc { value: Some(_), .. } if ring.slots() <= reserve => continue,
-            _ => {}
+        if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. })
+            || !has_midi_room(ring, e.kind)
+        {
+            continue;
         }
         let epoch = change
             .filter(|(frame, _)| e.frame >= *frame)

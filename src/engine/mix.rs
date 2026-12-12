@@ -7,13 +7,17 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use km_ipc::handover::{chain_idle, finish_cycle, start_cycle, write_events, write_transport};
-use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, MAX_FRAMES, TAIL, Transport};
+use km_ipc::shm::{
+    Chain, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, Event, MAX_FRAMES, TAIL, Transport,
+};
 
 use super::StripStatus;
 use super::listen::ListenRing;
 use super::meter::Meter;
 use super::params::Parameters;
 use super::pcm::PcmRing;
+use crate::model::routing::Msg;
 use crate::model::{BusId, InsertId, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
 
@@ -271,6 +275,35 @@ impl ChainPlan {
                         key: pitch,
                         ..Event::default()
                     },
+                    EventKind::Expression(expression) if stage.insert.is_none() => {
+                        let seven = |value| f64::from(value) / 127.0;
+                        let (kind, key, value) = match expression.message() {
+                            Msg::Control {
+                                controller, value, ..
+                            } => (EV_CC, controller, seven(value)),
+                            Msg::PitchBend { value, .. } => {
+                                (EV_PITCH_BEND, 0, f64::from(value) / 8192.0)
+                            }
+                            Msg::ChannelPressure { value, .. } => {
+                                (EV_CHANNEL_PRESSURE, 0, seven(value))
+                            }
+                            Msg::PolyPressure { key, value, .. } => {
+                                (EV_POLY_PRESSURE, key, seven(value))
+                            }
+                            Msg::Program { program, .. } => {
+                                (EV_PROGRAM_CHANGE, 0, f64::from(program))
+                            }
+                            _ => unreachable!("only expressive channel messages enter this event"),
+                        };
+                        // Live notes play on the instrument's first channel.
+                        Event {
+                            offset: e.frame,
+                            kind,
+                            key,
+                            value,
+                            ..Event::default()
+                        }
+                    }
                     EventKind::Param { insert, id, value } if insert == stage.insert => Event {
                         offset: e.frame,
                         kind: EV_PARAM,
@@ -344,5 +377,83 @@ impl ChainPlan {
     pub(super) unsafe fn output(&self, index: usize) -> &[[f32; MAX_FRAMES]; 2] {
         // SAFETY: the caller guarantees the chain is idle.
         unsafe { &*self.chain.buffer_ptr(index) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use km_ipc::handover::{block, stage_done, wait_go};
+
+    #[test]
+    fn expressive_midi_reaches_the_instrument_stage_in_plugin_units() {
+        let track = TrackId(7);
+        // A nonzero source channel follows live notes onto instrument channel zero.
+        let inputs = [
+            (&[0xBA, 1, 115][..], EV_CC, 1, 115. / 127.),
+            (&[0xEA, 0, 0], EV_PITCH_BEND, 0, -1.),
+            (&[0xEA, 127, 127], EV_PITCH_BEND, 0, 8191. / 8192.),
+            (&[0xDA, 66], EV_CHANNEL_PRESSURE, 0, 66. / 127.),
+            (&[0xAA, 43, 92], EV_POLY_PRESSURE, 43, 92. / 127.),
+            (&[0xCA, 14], EV_PROGRAM_CHANGE, 0, 14.),
+        ];
+        let events: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, &(bytes, ..))| OutEvent {
+                frame: i as u32,
+                track,
+                kind: EventKind::from_midi(Msg::from_bytes(bytes).unwrap()).unwrap(),
+            })
+            .collect();
+        let (chain, _fd) = Chain::create().unwrap();
+        let stages = [None, Some(InsertId(0))]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, insert)| Stage {
+                slot,
+                insert,
+                parameters: Arc::new(Parameters::new(String::new(), vec![])),
+            })
+            .collect();
+        let plan = ChainPlan {
+            chain: Arc::new(chain),
+            stages,
+            status: Default::default(),
+        };
+        let cycle = Cycle {
+            number: 1,
+            transport: Transport {
+                frames: 64,
+                ..Default::default()
+            },
+            deadline: Instant::now() + Duration::from_secs(2),
+            frames: 64,
+            events: &events,
+        };
+        assert!(plan.start(Some(track), None, &cycle, &mut Vec::with_capacity(64)));
+        for slot in 0..2 {
+            assert_eq!(
+                wait_go(&plan.chain, slot, 0, Duration::ZERO, Some(cycle.deadline)),
+                Some(1)
+            );
+            // SAFETY: this test is the sole helper for each stage, between wait_go and stage_done.
+            let events = unsafe { block(&plan.chain, slot) }.events;
+            if slot == 0 {
+                let expected = inputs.map(|(_, kind, key, value)| (kind, key, value));
+                let got: Vec<_> = events
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        assert_eq!((e.offset, e.chan), (i as u32, 0));
+                        (e.kind, e.key, e.value)
+                    })
+                    .collect();
+                assert_eq!(got, expected);
+            } else {
+                assert!(events.is_empty());
+            }
+            stage_done(&plan.chain, slot, 1);
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! The MIDI thread.  It schedules the clock's timed note events on the ALSA
+//! The MIDI thread.  It schedules the clock's timed track events on the ALSA
 //! queue for each track's port and channel, and runs the MIDI routes: what
 //! arrives from a route's source goes through its rules to its destination
 //! at once, whether or not the song plays.  Ports that come and go are
@@ -19,7 +19,7 @@ use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
-use super::seq::{Addr, Client, Input, Message};
+use super::seq::{Addr, Client, Input};
 use super::studio::Studio;
 use crate::clock::Timed;
 use crate::command::{At, Author, Command, Refusal, Transaction};
@@ -109,27 +109,53 @@ pub fn route(
     track: TrackId,
     kind: EventKind,
     dest: Option<(Addr, u8)>,
-) -> Option<(Addr, Message)> {
+) -> Option<(Addr, Msg)> {
     match kind {
         EventKind::NoteOn { pitch, vel } => {
             let (addr, channel) = dest?;
             sounding.insert((track, pitch), (addr, channel));
             Some((
                 addr,
-                Message::NoteOn {
+                Msg::NoteOn {
                     channel,
-                    pitch,
-                    vel,
+                    key: pitch,
+                    velocity: vel,
                 },
             ))
         }
         EventKind::NoteOff { pitch } => {
             let (addr, channel) = sounding.remove(&(track, pitch))?;
-            Some((addr, Message::NoteOff { channel, pitch }))
+            Some((
+                addr,
+                Msg::NoteOff {
+                    channel,
+                    key: pitch,
+                    velocity: 0,
+                },
+            ))
         }
-        // Plugin parameters do not go out as MIDI.
+        EventKind::Expression(expression) => {
+            let (addr, channel) = dest?;
+            Some((addr, expression.message().on_channel(channel)))
+        }
+        // Modulated CCs have their own output state; plugin parameters stay local.
         EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. } => None,
     }
+}
+
+/// Feed the same live ring for the armed input and explicit track routes.
+pub(crate) fn queue_live(
+    ring: &mut Producer<(u64, OutEvent)>,
+    epoch: u64,
+    track: TrackId,
+    kind: EventKind,
+) -> bool {
+    let event = OutEvent {
+        frame: 0,
+        track,
+        kind,
+    };
+    crate::clock::has_midi_room(ring, kind) && ring.push((epoch, event)).is_ok()
 }
 
 /// The real instant of queue time `time`, given one moment read on both
@@ -233,7 +259,7 @@ struct Routing {
     clock_sender: ClockSender,
     /// Everything that comes in or goes out, for the monitor.
     taps: Producer<Tap>,
-    /// Notes for tracks' instruments, to the engine.
+    /// Live track events, to the renderer.
     live: Option<Producer<(u64, OutEvent)>>,
     shared: Arc<Shared>,
     handle: Handle,
@@ -735,7 +761,9 @@ impl Routing {
             quiet.insert(End::Port(addr));
         }
         for end in quiet {
-            for channel in 0..16 {
+            // Track inputs merge onto one instrument and hardware channel.
+            let channels = if matches!(end, End::Track(_)) { 1 } else { 16 };
+            for channel in 0..channels {
                 for controller in [120, 123, 64] {
                     let msg = Msg::Control {
                         channel,
@@ -886,24 +914,16 @@ impl Routing {
                 None => return,
             },
             End::Track(track) => {
-                let kind = match msg {
-                    Msg::NoteOn { key, velocity, .. } => EventKind::NoteOn {
-                        pitch: key,
-                        vel: velocity,
-                    },
-                    Msg::NoteOff { key, .. } => EventKind::NoteOff { pitch: key },
-                    // An instrument takes notes only.
-                    _ => return,
+                let Some(kind) = EventKind::from_midi(msg) else {
+                    return;
                 };
-                let note = OutEvent {
-                    frame: 0,
-                    track: *track,
-                    kind,
-                };
-                let sent = match self.live.as_mut().map(|live| live.push((self.epoch, note))) {
-                    Some(Ok(())) => Ok(()),
-                    _ => Err("live notes are not taken".to_string()),
-                };
+                let queued = self
+                    .live
+                    .as_mut()
+                    .is_some_and(|ring| queue_live(ring, self.epoch, *track, kind));
+                let sent = queued
+                    .then_some(())
+                    .ok_or_else(|| "live MIDI queue unavailable or full".to_string());
                 let at = Addr {
                     client: TRACK_CLIENT,
                     port: track.0 as i32,
@@ -1097,6 +1117,9 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         pending.push(ev);
                         continue;
                     }
+                    if matches!(ev.kind, EventKind::Expression(_)) && ev.epoch != view.epoch() {
+                        continue;
+                    }
                     let dest = view
                         .session
                         .project
@@ -1107,10 +1130,10 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                         route(&mut output.sounding, ev.track, ev.kind, dest)
                     {
                         let at = queue_time(output.origin, ev.due);
-                        if let Err(e) = output.out.send(addr, at, message) {
+                        if let Err(e) = output.out.send_at(addr, at, message) {
                             log::warn!("MIDI: {e}");
                         }
-                        routing.tap(ev.due, Dir::Out, addr, message.into());
+                        routing.tap(ev.due, Dir::Out, addr, message);
                         sent = true;
                     }
                 }
