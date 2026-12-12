@@ -244,6 +244,40 @@ async fn mcp(app: &Router, name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn an_editor_error_warns_after_the_move_in_http_and_mcp() {
+    let (app, handle) = app();
+    tempo(&handle, 91.0);
+    let first = handle.view().current_step;
+    tempo(&handle, 99.0);
+    handle.after_cursor(Box::new(|_, _, done| done(Err("editor stopped".into()))));
+
+    let (status, undone) = send(&app, "/api/undo", json!({}), None).await;
+    assert_eq!(handle.view().current_step, first);
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["label"], "tempo 99");
+    assert!(
+        undone["warning"]
+            .as_str()
+            .unwrap()
+            .contains("editor stopped")
+    );
+    let redone = mcp(&app, "redo", json!({})).await;
+    assert_ne!(redone["isError"], true, "{redone}");
+    assert_eq!(redone["structuredContent"], undone);
+    assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
+
+    let (status, moved) = goto(&app, json!({"step": first})).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["label"], "tempo 91");
+    assert_eq!(moved["step"], first);
+    assert_eq!(moved["warning"], undone["warning"]);
+    assert_eq!(
+        goto(&app, json!({"step": first})).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
 async fn undo_and_redo_respect_the_project_and_never_treat_a_receipt_as_a_new_move() {
     let (app, handle) = app();
     let epoch = handle.view().epoch();

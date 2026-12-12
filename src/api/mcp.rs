@@ -85,17 +85,17 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         (
             "undo",
-            "Undo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move.",
+            "Undo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move. A warning means the move already applied.",
             relative.clone(),
         ),
         (
             "redo",
-            "Redo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move.",
+            "Redo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move. A warning means the move already applied.",
             relative,
         ),
         (
             "goto_step",
-            "Make a step of the history current, by its id from get_history or by a checkpoint's name; nothing is lost. Give the epoch get_history returned to have it refused once another project is open.",
+            "Make a step current by its id from get_history or by a checkpoint's name. Give the epoch get_history returned to guard against a project change. A warning means the move already applied.",
             json!({"type":"object","properties":{"step":{"type":"integer","minimum":0},"checkpoint":{"type":"string"},"epoch":{"type":"integer","minimum":0}},"additionalProperties":false}),
         ),
         (

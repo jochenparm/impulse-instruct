@@ -221,6 +221,12 @@ fn editor_completion_belongs_only_to_its_history_move_and_project() {
     let older = editor.recv_timeout(wait).unwrap();
     let second = h.move_history(CursorAction::Undo);
     let newer = editor.recv_timeout(wait).unwrap();
+    let superseded = h
+        .view()
+        .history_notice
+        .clone()
+        .expect("earlier move superseded");
+    assert!(superseded.contains("pending plugin edits"));
     let started = h.view().cursor_started_ns;
     h.submit(Transaction {
         author: Author::User,
@@ -237,7 +243,10 @@ fn editor_completion_belongs_only_to_its_history_move_and_project() {
         "another step was selected"
     );
     assert_eq!(h.view().cursor_status, CursorStatus::Restoring);
-    assert!(h.view().history_notice.is_none());
+    assert_eq!(
+        h.view().history_notice.as_deref(),
+        Some(superseded.as_str())
+    );
     assert_eq!(h.view().cursor_started_ns, started);
 
     h.open(Session::default(), vec![], Author::User, "replacement")

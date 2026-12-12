@@ -1582,7 +1582,14 @@ impl BarSwitch {
     }
 }
 
-pub type HistoryOutcome = Result<Option<String>, String>;
+/// The project already moved. An editor warning must not invite a second Undo.
+#[derive(Clone, Debug)]
+pub struct CompletedMove {
+    pub label: String,
+    pub warning: Option<String>,
+}
+
+pub type HistoryOutcome = Result<Option<CompletedMove>, String>;
 type CursorReady = Box<dyn FnOnce(Result<(), String>) + Send>;
 pub(crate) type AfterCursor = Box<dyn Fn(u64, u64, CursorReady) + Send>;
 
@@ -1594,16 +1601,19 @@ enum CursorReply {
 }
 
 impl CursorReply {
-    fn send(self, result: Result<Option<String>, String>) {
+    fn send(self, result: Result<Option<String>, String>, warning: Option<String>) {
         match self {
             Self::Label(reply) => {
                 let _ = reply.send(result.ok().flatten());
             }
             Self::Detailed(reply) => {
-                let _ = reply.send(result);
+                // A detailed caller also waits for confirmation from the editor.
+                let _ = reply.send(warning.map_or(result, Err));
             }
             Self::Watched(reply) => {
-                reply.send_replace(Some(result));
+                let outcome =
+                    result.map(|label| label.map(|label| CompletedMove { label, warning }));
+                reply.send_replace(Some(outcome));
             }
         }
     }
@@ -1615,7 +1625,7 @@ enum HistoryReply {
         epoch: u64,
         cursor: u64,
         reply: Option<CursorReply>,
-        result: HistoryOutcome,
+        moved: CompletedMove,
     },
     Source {
         epoch: u64,
@@ -1940,8 +1950,8 @@ impl Conductor {
                         epoch,
                         cursor,
                         reply,
-                        result,
-                    } => self.finish_cursor(epoch, cursor, reply, result),
+                        moved,
+                    } => self.finish_cursor(epoch, cursor, reply, moved),
                     HistoryReply::Source {
                         epoch,
                         parent,
@@ -2402,7 +2412,6 @@ impl Conductor {
             } else {
                 match self.history.move_cursor(action, None) {
                     Ok((snapshot, label, result)) => {
-                        self.history_notice = None;
                         self.restore(snapshot, label);
                         Ok(Some(result))
                     }
@@ -2469,7 +2478,6 @@ impl Conductor {
                     self.history.hydrate(load.id, state);
                     match self.history.move_cursor(load.action, Some(load.id)) {
                         Ok((snapshot, label, result)) => {
-                            self.history_notice = None;
                             self.restore(snapshot, label);
                             Ok(Some(result))
                         }
@@ -2492,7 +2500,7 @@ impl Conductor {
         self.reply_to_cursor(load.reply, result);
     }
 
-    fn reply_to_cursor(&self, reply: Option<CursorReply>, result: HistoryOutcome) {
+    fn reply_to_cursor(&self, reply: Option<CursorReply>, result: Result<Option<String>, String>) {
         match (&self.after_cursor, result, reply) {
             (Some(notify), Ok(Some(label)), reply) => {
                 let updates = self.history_tx.clone();
@@ -2505,12 +2513,15 @@ impl Conductor {
                             epoch,
                             cursor,
                             reply,
-                            result: ready.map(|()| Some(label)),
+                            moved: CompletedMove {
+                                label,
+                                warning: ready.err(),
+                            },
                         });
                     }),
                 );
             }
-            (_, result, Some(reply)) => reply.send(result),
+            (_, result, Some(reply)) => reply.send(result, None),
             _ => {}
         }
     }
@@ -2520,14 +2531,14 @@ impl Conductor {
         epoch: u64,
         cursor: u64,
         reply: Option<CursorReply>,
-        result: HistoryOutcome,
+        moved: CompletedMove,
     ) {
         // An older move still owes its caller a reply, but cannot mark the
         // next selection or a different project ready.
         if (epoch, cursor) == (self.epoch(), self.cursor_revision) {
-            self.cursor_status = match &result {
-                Ok(_) => CursorStatus::Ready,
-                Err(why) => {
+            self.cursor_status = match &moved.warning {
+                None => CursorStatus::Ready,
+                Some(why) => {
                     self.history_notice = Some(why.clone());
                     CursorStatus::Failed
                 }
@@ -2535,7 +2546,7 @@ impl Conductor {
             self.publish();
         }
         if let Some(reply) = reply {
-            reply.send(result);
+            reply.send(Ok(Some(moved.label)), moved.warning);
         }
     }
 
@@ -3439,6 +3450,8 @@ impl Conductor {
         let project = snapshot.project.clone();
         self.restored_sounds = self.sounds.stamp().map(|_| Arc::new(snapshot));
         self.cursor_revision = self.last_rev;
+        self.history_notice = (self.cursor_status == CursorStatus::Restoring)
+            .then(|| "Step changed. Any pending plugin edits were discarded.".into());
         self.cursor_status = if self.after_cursor.is_some() {
             CursorStatus::Restoring
         } else {
