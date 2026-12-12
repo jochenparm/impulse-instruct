@@ -236,8 +236,12 @@ async def main():
     lines = report.read_text().splitlines()
     rows = {}
     for line in lines[2:]:
-        # A scenario's first row: the app's, with its spend, if it came before a timeout.
-        rows.setdefault(line.split("|")[1].strip(), line)
+        leaf = line.split("|")[1].strip()
+        # The app's row, written before or after a timeout, keeps its spend; the
+        # launcher's timeout row stands in only where the app wrote none.
+        kept = rows.get(leaf)
+        if kept is None or "| timed out |" in kept:
+            rows[leaf] = line
     with report.open("w") as stream:
         print(*lines[:2], sep="\n", file=stream)
         for name in omitted:
