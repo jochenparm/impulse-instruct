@@ -140,8 +140,8 @@ fn the_remembered_open_error_is_listed_until_the_project_can_open() {
         .join("local/offline-revision.json");
     std::fs::write(&receipt, b"damaged receipt").unwrap();
     let (_, fallback) = start(&home);
-    let row = || {
-        fallback
+    let row = |projects: &Handle| {
+        projects
             .list()
             .unwrap()
             .into_iter()
@@ -149,14 +149,24 @@ fn the_remembered_open_error_is_listed_until_the_project_can_open() {
             .unwrap()
     };
     assert!(
-        row().error.is_some(),
+        row(&fallback).error.is_some(),
         "the model is valid but full recovery failed"
+    );
+    let selected = fallback.status().name;
+    fallback.close(WAIT).unwrap();
+    let (_, reopened) = start(&home);
+    assert_eq!(reopened.status().name, selected);
+    assert!(
+        row(&reopened)
+            .error
+            .is_some_and(|why| why.contains("offline-revision.json")),
+        "the unrepaired project must still show its error after restarting"
     );
     assert_eq!(std::fs::read(&receipt).unwrap(), b"damaged receipt");
     std::fs::remove_file(receipt).unwrap();
-    fallback.open(&broken, Author::User).unwrap();
-    assert!(row().error.is_none());
-    fallback.close(WAIT).unwrap();
+    reopened.open(&broken, Author::User).unwrap();
+    assert!(row(&reopened).error.is_none());
+    reopened.close(WAIT).unwrap();
 }
 
 #[test]
