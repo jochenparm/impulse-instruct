@@ -918,6 +918,7 @@ pub fn spawn_seeded(
     let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
         catalog: registry.list(),
+        reconciled_revision: None,
         epoch: epoch.clone(),
         changes: changes.clone(),
         engine_instance,
@@ -1354,8 +1355,14 @@ impl Slot {
         let target = match key {
             SlotKey::Instrument { track } => project
                 .track(track)
-                .and_then(|t| t.parameter_plugin(None))
-                .map(|plugin| (StripRef::Track { track }, plugin, None)),
+                .and_then(|t| t.instrument.as_ref())
+                .map(|i| {
+                    (
+                        StripRef::Track { track },
+                        i.plugin.as_str(),
+                        Some(i.instance()),
+                    )
+                }),
             SlotKey::Insert { insert } => project
                 .insert(insert)
                 .map(|(strip, _, i)| (strip, i.plugin.as_str(), Some(i.instance()))),
@@ -1478,8 +1485,8 @@ pub(crate) fn reported_change_counts(
     since_load.is_none_or(|since| since >= SETTLING) && before.unwrap_or_default() != captured
 }
 
-/// The persisted slot id can be reused after Undo. Keep the actual insert
-/// allocation with transient states, including after its helper has gone.
+/// The persisted slot id can be reused after Undo. Keep the plugin allocation
+/// with its transient state, including after its helper has gone.
 type SlotOwner = (SlotKey, StripRef, String, Option<InsertInstance>);
 
 #[derive(Default)]
@@ -1538,7 +1545,10 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
         if let Some(instrument) = &t.instrument {
             let strip = StripRef::Track { track: t.id };
             let plugin = instrument.plugin.as_str();
-            wanted.insert(SlotKey::Instrument { track: t.id }, (strip, plugin, None));
+            wanted.insert(
+                SlotKey::Instrument { track: t.id },
+                (strip, plugin, Some(instrument.instance())),
+            );
             inserts(&mut wanted, strip, &t.inserts);
         } else if fed.is_none_or(|fed| fed.contains_key(&t.id)) {
             inserts(&mut wanted, StripRef::Track { track: t.id }, &t.inserts);
@@ -1552,6 +1562,8 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
 }
 
 struct State {
+    /// The revision whose slot allocations have been reconciled with the running helpers.
+    reconciled_revision: Option<u64>,
     /// The plugin catalog as the supervisor last looked at it.
     catalog: Arc<Vec<Entry>>,
     /// The epoch of the project opened last, for the handles.
@@ -1659,6 +1671,7 @@ impl State {
             self.checkpoint(view, &fed);
         }
         self.reconcile(view, &fed);
+        self.reconciled_revision = Some(project.rev);
         for slot in self
             .slots
             .values_mut()
@@ -2435,7 +2448,8 @@ impl State {
         // A request made for a project that is no longer open: once the
         // conductor has opened another, the slot it names is that one's.
         let view = self.conductor.view();
-        if self.opened.unwrap_or(0) != view.epoch()
+        if self.reconciled_revision != Some(view.session.project.rev)
+            || self.opened.unwrap_or(0) != view.epoch()
             || self
                 .slots
                 .values()
@@ -2583,11 +2597,12 @@ impl State {
                 Box::new(move || drop(reply.send(result)))
             }
         };
-        // The engine's plan and the status show what the answer did before
-        // the asker hears it.  A project opened since waits for the next
-        // sync: until then the plugins are the project before's.
+        // A change during the request can reuse a slot. Publish its plan and
+        // control banks only after sync has installed that revision's helpers.
         let view = self.conductor.view();
-        if view.epoch() == self.opened.unwrap_or(0) {
+        if view.epoch() == self.opened.unwrap_or(0)
+            && self.reconciled_revision == Some(view.session.project.rev)
+        {
             let fed = self.feeds();
             self.send_plan(&view.session.project, &fed);
         }
