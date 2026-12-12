@@ -1334,7 +1334,7 @@ pub(crate) fn replay_onto(
     }
     // The tracks it added are the same tracks in both.
     adopt_track_allocations(&sounding.project, project, tracks);
-    // An insert or bus created in both snapshots has one runtime identity.
+    // An object created in both snapshots has one runtime identity.
     for (actual, earlier) in created.iter().zip(&replay.created) {
         if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
             && let Some((_, _, insert)) = after.insert(*id)
@@ -1346,6 +1346,11 @@ pub(crate) fn replay_onto(
             && let Some(there) = project.buses.iter_mut().find(|b| b.id == *earlier)
         {
             Arc::make_mut(there).allocation = bus.allocation.clone();
+        } else if let (Created::Marker(id), Created::Marker(earlier)) = (actual, earlier)
+            && let Some(marker) = after.markers.iter().find(|m| m.id == *id)
+            && let Some(there) = project.markers.iter_mut().find(|m| m.id == *earlier)
+        {
+            there.allocation.clone_from(&marker.allocation);
         }
     }
     for cmd in &tx.cmds {

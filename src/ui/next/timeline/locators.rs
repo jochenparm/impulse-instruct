@@ -21,6 +21,37 @@ pub(super) struct Menu {
     epoch: u64,
 }
 
+impl Menu {
+    fn applies_to(&self, source: &header::Source<'_>) -> bool {
+        self.epoch == source.epoch
+            && source
+                .project
+                .markers
+                .iter()
+                .any(|m| m.same_target(&self.before))
+    }
+
+    fn submit(
+        self,
+        handle: &Handle,
+        label: &str,
+        cmd: Command,
+    ) -> crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>> {
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: label.into(),
+            cmds: vec![cmd],
+        };
+        handle.submit_checked(
+            self.epoch,
+            tx,
+            "Locator changed while its menu was open",
+            move |p| p.markers.iter().any(|m| m.same_target(&self.before)),
+        )
+    }
+}
+
 pub(super) struct Drag {
     target: Target,
     epoch: u64,
@@ -109,7 +140,7 @@ impl Drag {
                         },
                     ),
                     "Locator changed during drag",
-                    move |p| p.markers.contains(&before),
+                    move |p| p.markers.iter().any(|m| m.same_target(&before)),
                 )
             }
         };
@@ -170,12 +201,21 @@ impl Timeline {
             origin.or(loc.interact_pointer_pos()),
             grid,
         );
+        if ui.input(|i| i.pointer.secondary_pressed()) {
+            self.marker_press = hit
+                .filter(|_| loc.is_pointer_button_down_on() || loc.secondary_clicked())
+                .cloned();
+        }
         if loc.secondary_clicked() {
-            self.locator_menu = hit.map(|m| Menu {
-                before: m.clone(),
-                name: m.name.clone(),
-                epoch,
-            });
+            self.locator_menu = self
+                .marker_press
+                .take()
+                .filter(|before| hit.is_some_and(|m| m.same_target(before)))
+                .map(|before| Menu {
+                    name: before.name.clone(),
+                    before,
+                    epoch,
+                });
         }
         self.locator_actions(&loc, source);
         if loc.clicked()
@@ -222,7 +262,7 @@ impl Timeline {
         egui::Popup::context_menu(response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                if menu.epoch != source.epoch || !source.project.markers.contains(&menu.before) {
+                if !menu.applies_to(source) {
                     ui.close();
                     return;
                 }
@@ -262,21 +302,10 @@ impl Timeline {
                     ui.close();
                 }
             });
-        if let Some((label, cmd)) = action {
-            let before = menu.before.clone();
-            let tx = Transaction {
-                author: Author::User,
-                at: At::Now,
-                label: label.into(),
-                cmds: vec![cmd],
-            };
-            self.changes.push(source.handle.submit_checked(
-                menu.epoch,
-                tx,
-                "Locator changed while its menu was open",
-                move |p| p.markers.contains(&before),
-            ));
-            self.locator_menu = None;
+        if let Some((label, cmd)) = action
+            && let Some(menu) = self.locator_menu.take()
+        {
+            self.changes.push(menu.submit(source.handle, label, cmd));
         }
     }
 
@@ -293,7 +322,7 @@ impl Timeline {
         let mut hit = None;
         for m in &project.markers {
             let at = match (&self.ruler_drag, ui.ctx().pointer_latest_pos()) {
-                (Some(d), Some(p)) if matches!(&d.target, Target::Marker(old) if old == m) => {
+                (Some(d), Some(p)) if matches!(&d.target, Target::Marker(old) if old.same_target(m)) => {
                     d.marker_tick(m, axis.at(p.x), grid)
                 }
                 _ => m.tick,
@@ -373,6 +402,99 @@ mod tests {
     use super::*;
     use crate::{command::Session, conductor};
     use std::time::Duration;
+
+    #[test]
+    fn drag_and_open_menu_keep_the_pressed_locator_after_identical_id_reuse() {
+        let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let wait = Duration::from_secs(2);
+        let add = Command::AddMarker {
+            tick: 100,
+            name: "Verse".into(),
+        };
+        let send = |cmd| {
+            handle
+                .submit(Transaction {
+                    at: At::Now,
+                    author: Author::Api,
+                    label: "Setup".into(),
+                    cmds: vec![cmd],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+        };
+        send(add.clone());
+        let view = handle.view();
+        let pressed = view.session.project.markers[0].clone();
+        let epoch = view.epoch();
+        let menu = |before: Marker| Menu {
+            name: before.name.clone(),
+            before,
+            epoch,
+        };
+        let stale_menu = menu(pressed.clone());
+        let drag = Drag {
+            target: Target::Marker(pressed.clone()),
+            epoch,
+            origin: 100.0,
+        };
+        handle.undo().recv_timeout(wait).unwrap().unwrap();
+        send(add);
+        let replacement = handle.view();
+        let current = &replacement.session.project.markers[0];
+        assert_eq!(&pressed, current);
+        let source = header::Source {
+            project: &replacement.session.project,
+            handle: &handle,
+            epoch,
+        };
+        assert!(!stale_menu.applies_to(&source));
+        // Even if replacement occurred *after* the popup's frame check, the conductor rejects it.
+        assert!(
+            stale_menu
+                .submit(
+                    &handle,
+                    "Remove",
+                    Command::RemoveMarker { marker: pressed.id }
+                )
+                .recv_timeout(wait)
+                .unwrap()
+                .is_err()
+        );
+        let mut timeline = Timeline::default();
+        drag.finish(&mut timeline, 400.0, 100, &handle);
+        assert!(
+            timeline
+                .changes
+                .pop()
+                .unwrap()
+                .recv_timeout(wait)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            handle.view().session.project.rev,
+            replacement.session.project.rev
+        );
+        let new_menu = menu(current.clone());
+        send(Command::AddMarker {
+            tick: 500,
+            name: "Bridge".into(),
+        });
+        new_menu
+            .submit(
+                &handle,
+                "Rename",
+                Command::RenameMarker {
+                    marker: current.id,
+                    name: "Verse A".into(),
+                },
+            )
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.view().session.project.markers[0].name, "Verse A");
+    }
 
     #[test]
     fn release_cannot_replace_a_concurrent_loop_or_locator_edit() {
