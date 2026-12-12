@@ -8,9 +8,11 @@ impl Timeline {
         state: &mut WindowState,
         handle: &Handle,
         project: &Project,
-        playing_timeline: bool,
+        view: &View,
         selection: Selection,
     ) {
+        let playing_timeline = view.session.perf.playing
+            && view.session.perf.song.as_ref().is_some_and(|s| s.timeline);
         let bar = project.tempo.bar_ticks();
         ui.horizontal_wrapped(|ui| {
             if kit::icon_button(
@@ -198,7 +200,7 @@ impl Timeline {
                 });
                 probe::identify(&loop_menu.response, "timeline.loop");
                 let placement = ui.menu_button("Placements", |ui| {
-                    self.placements(ui, handle, project, selection)
+                    self.placements(ui, handle, view.epoch(), project, selection)
                 });
                 probe::identify(&placement.response, "timeline.placement");
             });
@@ -210,6 +212,7 @@ impl Timeline {
         &mut self,
         ui: &mut Ui,
         handle: &Handle,
+        epoch: u64,
         project: &Project,
         selection: Selection,
     ) {
@@ -265,11 +268,15 @@ impl Timeline {
             });
             probe::identify(&menu.response, &format!("timeline.clips.{}", track.id.0));
         }
-        if let Some((track, p)) = self.selected {
+        if let Some((track, p)) = self.selected
+            && let Some((_, clip)) = project.clip(p.clip)
+        {
             if kit::button(ui, "timeline.placement.edit", "Move / resize").clicked() {
                 self.edit(
                     handle,
+                    epoch,
                     track,
+                    clip,
                     p,
                     Placement {
                         start: self.cursor,

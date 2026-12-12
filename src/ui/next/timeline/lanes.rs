@@ -90,9 +90,9 @@ impl Timeline {
             let rect = rect.shrink2(egui::Vec2::Y * SPACE_XS);
             let id = format!("timeline.placement.{}.{}", track.id.0, p.start);
             // egui remembers this ID from pointer-down, before a move crosses the drag threshold.
-            let widget = ui
-                .scope_id()
-                .with((&id, view.epoch(), p.clip, p.len, p.offset));
+            let widget =
+                ui.scope_id()
+                    .with((&id, view.epoch(), Arc::as_ptr(clip), p.len, p.offset));
             let body = ui.interact(rect, widget, Sense::click_and_drag());
             named(&body, &id, &clip.name);
             let end = axis.x(f64::from(p.end()));
@@ -106,15 +106,19 @@ impl Timeline {
             });
             let gesture = resize
                 .as_ref()
-                .filter(|r| r.dragged() || r.drag_stopped())
+                .filter(|r| r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped())
                 .unwrap_or(&body);
             if body.clicked() || gesture.drag_started() {
                 self.select(track.id, p, selection);
                 open_detail = true;
             }
-            if gesture.drag_started() {
-                self.drag = ui.input(|i| i.pointer.press_origin()).map(|pos| Drag {
+            if ui.input(|i| i.pointer.primary_pressed())
+                && gesture.is_pointer_button_down_on()
+                && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            {
+                self.drag = Some(Drag {
                     widget: gesture.id,
+                    clip: Arc::clone(clip),
                     track: track.id,
                     original: p,
                     edit: if gesture.id == body.id {
@@ -122,12 +126,13 @@ impl Timeline {
                     } else {
                         Edit::Resize
                     },
-                    origin: pos.x,
+                    origin: origin.x,
                 });
             }
             let candidate = self
                 .drag
-                .filter(|d| d.track == track.id && d.original == p)
+                .as_ref()
+                .filter(|d| d.widget == gesture.id && (gesture.dragged() || gesture.drag_stopped()))
                 .and_then(|d| {
                     let pointer = ui.ctx().pointer_latest_pos()?;
                     lane.intersect(ui.clip_rect())
@@ -179,7 +184,7 @@ impl Timeline {
                         .track(track.id)
                         .is_some_and(|t| t.timeline.contains(&p))
                     {
-                        self.edit(handle, track.id, p, moved);
+                        self.edit(handle, view.epoch(), track.id, clip, p, moved);
                     } else {
                         self.message = "This placement changed during the drag.".into();
                     }
