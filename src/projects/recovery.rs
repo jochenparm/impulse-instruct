@@ -94,7 +94,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
         drop(idle);
         transaction::resume(git, history)?;
         let mut leftovers = Vec::new();
-        let disk = project_files(dir, &mut leftovers)?;
+        let mut disk = project_files(dir, &mut leftovers)?;
         if disk.is_empty() && (!existing_git || !history || git.main()?.is_none()) {
             remove_leftovers(leftovers)?;
             return Ok((None, disk));
@@ -164,6 +164,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
                     unix_now(),
                     step,
                 )?);
+                super::baseline::apply(&mut disk)?;
             }
         }
         remove_leftovers(leftovers)?;
@@ -446,14 +447,10 @@ fn project_files(dir: &Path, leftovers: &mut Vec<fs::DirEntry>) -> Result<Files,
                         leftovers.push(child);
                     }
                 }
-                let perf = "local/performance.json";
-                let path = checked_file(root, perf)?;
-                match read_regular(&path) {
-                    Ok(bytes) => {
-                        out.insert(perf.to_owned(), bytes);
+                for local in ["local/performance.json", super::baseline::FILE] {
+                    if let Some(bytes) = optional_bytes(&checked_file(root, local)?)? {
+                        out.insert(local.to_owned(), bytes);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string()),
                 }
                 continue;
             }

@@ -159,6 +159,7 @@ pub struct ProjectHistory {
     pub position: usize,
     pub sounds: Sounds,
     deferred: BTreeMap<SlotKey, (String, Arc<[u8]>, usize)>,
+    pub(super) before_at_boundary: BTreeMap<u64, Snapshot>,
 }
 
 impl ProjectHistory {
@@ -184,6 +185,7 @@ impl ProjectHistory {
             position: 0,
             sounds,
             deferred: BTreeMap::new(),
+            before_at_boundary: BTreeMap::new(),
         }
     }
 
@@ -211,6 +213,7 @@ impl ProjectHistory {
             position: 0,
             sounds,
             deferred: BTreeMap::new(),
+            before_at_boundary: BTreeMap::new(),
         };
         history.refresh();
         Ok((history, saved.checkpoints))
@@ -251,20 +254,30 @@ impl ProjectHistory {
         !self.deferred.is_empty()
     }
 
-    pub fn settle(&mut self, project: &Project, event: &SettledState) -> bool {
-        if !self.sounds.0.contains_key(&event.slot)
-            && let Some(previous) = &event.previous
-        {
-            Arc::make_mut(&mut self.sounds.0)
-                .insert(event.slot, (event.plugin.clone(), previous.clone()));
-            self.tree.restore(
-                self.cursor(),
-                Snapshot {
-                    project: project.clone(),
-                    sounds: self.sounds.clone(),
-                },
-            );
+    pub(super) fn learn_previous(
+        &mut self,
+        project: &Project,
+        event: &SettledState,
+    ) -> Option<Snapshot> {
+        if self.sounds.0.contains_key(&event.slot) {
+            return None;
         }
+        let bytes = event.previous.as_ref()?;
+        Arc::make_mut(&mut self.sounds.0).insert(event.slot, (event.plugin.clone(), bytes.clone()));
+        let snapshot = Snapshot {
+            project: project.clone(),
+            sounds: self.sounds.clone(),
+        };
+        self.tree.restore(self.cursor(), snapshot.clone());
+        if bytes.len() > crate::projects::journal::LARGE_STATE_BYTES {
+            self.before_at_boundary.insert(self.cursor(), snapshot);
+            None
+        } else {
+            Some(snapshot)
+        }
+    }
+
+    pub fn settle(&mut self, event: &SettledState) -> bool {
         if let Some(bytes) = &event.deferred {
             let pending = self
                 .deferred
@@ -494,14 +507,14 @@ mod tests {
             deferred: None,
             previous: None,
         };
-        assert!(history.settle(&p, &event));
-        assert!(!history.settle(&p, &event));
+        assert!(history.settle(&event));
+        assert!(!history.settle(&event));
         event.bytes = None;
         let a = Arc::<[u8]>::from(vec![3; LARGE_STATE_BYTES + 1]);
         let b = Arc::<[u8]>::from(vec![4; LARGE_STATE_BYTES + 1]);
         for bytes in [&a, &b] {
             event.deferred = Some(bytes.clone());
-            assert!(!history.settle(&p, &event));
+            assert!(!history.settle(&event));
         }
         assert_eq!(history.sounds.seeds(), [seed(vec![2])]);
         assert_eq!(
@@ -510,15 +523,15 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&history.sounds.0[&slot].1, &b));
         assert!(history.finish_deferred(&p).is_none());
-        assert!(!history.settle(&p, &event));
+        assert!(!history.settle(&event));
         event.deferred = None;
         event.bytes = Some(vec![]);
-        assert!(history.settle(&p, &event));
+        assert!(history.settle(&event));
         assert!(history.finish_deferred(&p).is_none());
         assert_eq!(history.sounds.seeds(), [seed(vec![])]);
         event.bytes = None;
         event.deferred = Some(a);
-        assert!(!history.settle(&p, &event));
+        assert!(!history.settle(&event));
         let replacement = project();
         assert!(history.finish_departing(&p, &replacement).is_some());
         history.edit(Author::Api, "Replace track", &p, &replacement);
@@ -545,7 +558,7 @@ mod tests {
             bytes: None,
             deferred: Some(Arc::from(original.as_slice())),
         };
-        assert!(!history.settle(&p, &unchanged));
+        assert!(!history.settle(&unchanged));
         assert_eq!(
             history.finish_deferred(&p),
             None,
