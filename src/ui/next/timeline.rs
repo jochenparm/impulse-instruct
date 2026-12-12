@@ -486,7 +486,7 @@ impl Timeline {
             && let Some(x) = pointer
         {
             self.cursor = axis.containing_bar(x, meter);
-            selection.cursor = Some(Cursor::TimelineInsert(self.cursor));
+            selection.choose_insertion(project, self.cursor);
         }
     }
 
