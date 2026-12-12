@@ -3,6 +3,8 @@
 // random commands, and after each the project passes `check` (apply_tx holds
 // it to that in tests) and reads back from a file as it is.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
@@ -317,4 +319,117 @@ fn whatever_the_commands_make_a_file_can_hold() {
         applied > 3000,
         "too few commands applied to mean much: {applied}"
     );
+}
+
+fn one(rng: &mut Rng, project: &Project) -> Transaction {
+    let cmd = command(rng, project);
+    Transaction {
+        author: Author::User,
+        label: cmd.to_string(),
+        at: At::Now,
+        cmds: vec![serde_json::from_value::<Command>(cmd).expect("a command")],
+    }
+}
+
+/// What each id names in `project`: the kind of object, and its allocation
+/// where it has one.
+fn objects(project: &Project) -> BTreeMap<u32, (&'static str, Option<*const ()>)> {
+    use std::sync::Arc;
+    let mut named = BTreeMap::new();
+    let inserts = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.inserts)
+        .chain(project.buses.iter().flat_map(|b| &b.inserts))
+        .chain(&project.master.inserts);
+    for insert in inserts {
+        named.insert(
+            insert.id.0,
+            ("insert", Some(Arc::as_ptr(&insert.allocation))),
+        );
+    }
+    for track in &project.tracks {
+        named.insert(track.id.0, ("track", Some(Arc::as_ptr(&track.allocation))));
+        for clip in &track.clips {
+            named.insert(clip.id.0, ("clip", None));
+        }
+    }
+    for bus in &project.buses {
+        named.insert(bus.id.0, ("bus", Some(Arc::as_ptr(&bus.allocation))));
+    }
+    named.extend(project.scenes.iter().map(|s| (s.id.0, ("scene", None))));
+    named.extend(project.markers.iter().map(|m| (m.id.0, ("marker", None))));
+    named.extend(project.routes.iter().map(|r| (r.id.0, ("route", None))));
+    named.extend(project.bindings.iter().map(|b| (b.id.0, ("binding", None))));
+    named
+}
+
+/// After a queued change, immediate commands applied to the prepared project
+/// and replayed onto the sounding one leave every id both projects hold
+/// naming the same kind of object, with the same allocation where it has one.
+#[test]
+fn replayed_commands_keep_one_numbering_on_both_sides_of_a_bar() {
+    use crate::conductor::replay_onto;
+    use std::sync::Arc;
+    let tx = |cmds| Transaction {
+        author: Author::User,
+        label: "queued".into(),
+        at: At::Now,
+        cmds,
+    };
+    let mut replayed = 0;
+    for seed in 1..=4u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut base = Session::default();
+        for _ in 0..300 {
+            if let Ok(done) = apply_tx(base.clone(), &one(&mut rng, &base.project), 0) {
+                base = done.session;
+            }
+        }
+        let queued = serde_json::from_value(json!([
+            { "cmd": "add_track", "name": "Queued" },
+            { "cmd": "add_bus", "name": "Queued" },
+            { "cmd": "add_scene", "name": "Queued" },
+            { "cmd": "add_marker", "tick": 0, "name": "Queued" },
+        ]))
+        .unwrap();
+        let mut prepared = apply_tx(base.clone(), &tx(queued), 0).unwrap().session;
+        let mut sounding = base;
+        for _ in 0..400 {
+            let now = one(&mut rng, &prepared.project);
+            let Ok(done) = apply_tx(prepared.clone(), &now, 0) else {
+                continue;
+            };
+            // The allocations the first application gave the tracks it added.
+            let new = |t: &&Arc<crate::model::Track>| {
+                !prepared
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|p| Arc::ptr_eq(&p.allocation, &t.allocation))
+            };
+            let mut tracks: Vec<_> = done
+                .session
+                .project
+                .tracks
+                .iter()
+                .filter(new)
+                .map(|t| t.allocation.clone())
+                .collect();
+            let sides = [&prepared.project, &done.session.project];
+            if let Ok(session) = replay_onto(&sounding, sides, &done.created, &now, 0, &mut tracks)
+            {
+                sounding = session;
+                replayed += 1;
+            }
+            prepared = done.session;
+            let theirs = objects(&sounding.project);
+            for (id, ours) in objects(&prepared.project) {
+                if let Some(there) = theirs.get(&id) {
+                    assert_eq!(&ours, there, "id {id} after {}", now.label);
+                }
+            }
+        }
+    }
+    assert!(replayed > 300, "too few replays to mean much: {replayed}");
 }
