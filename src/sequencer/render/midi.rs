@@ -84,7 +84,13 @@ impl State {
 
     // Bank selects and programs may have come from different lanes or live
     // input. Only remember changes that survived admission, in wire order.
-    fn keep(&mut self, entry: &Queued) -> bool {
+    fn keep(
+        &mut self,
+        entry: &Queued,
+        selects: &mut Vec<Queued>,
+        room: usize,
+        dropped: &mut u32,
+    ) -> bool {
         let EventKind::Expression(e) = entry.event.kind else {
             return true;
         };
@@ -108,9 +114,32 @@ impl State {
             Msg::Control {
                 controller, value, ..
             } => {
-                patch.bank[usize::from(controller == 32)] = Some(value);
+                let i = usize::from(controller == 32);
+                patch.bank[i] = Some(value);
+                patch.pending[i] = None;
             }
-            Msg::Program { program, .. } => {
+            Msg::Program { channel, program } => {
+                // The next program can be live or belong to another placement.
+                // Never send it in the wrong bank if the event buffer is full.
+                let needed = patch.pending.iter().flatten().count();
+                if selects.len() + needed > room {
+                    *dropped += 1;
+                    return false;
+                }
+                for (i, pending) in patch.pending.into_iter().enumerate() {
+                    if let Some(value) = pending {
+                        let mut select = *entry;
+                        select.event.kind = EventKind::from_midi(Msg::Control {
+                            channel,
+                            controller: [0, 32][i],
+                            value,
+                        })
+                        .unwrap();
+                        selects.push(select);
+                        patch.bank[i] = Some(value);
+                    }
+                }
+                patch.pending = entry.bank_after;
                 let selection = (patch.bank, program);
                 let prior = patch.selected.replace(selection);
                 return entry.is_live() || prior != Some(selection);
@@ -122,7 +151,13 @@ impl State {
 
     pub(super) fn finish(&mut self, out: &mut Events) {
         self.pedals.finish(out.order());
-        out.list.retain(|entry| self.keep(entry));
+        let room = out.list.capacity() - out.list.len();
+        out.list
+            .retain(|entry| self.keep(entry, &mut out.controls, room, &mut out.dropped));
+        if !out.controls.is_empty() {
+            out.list.append(&mut out.controls);
+            Queued::sort_wire(&mut out.list);
+        }
         self.first_frame = 0;
         out.publish();
     }
@@ -136,6 +171,8 @@ impl State {
         span: &Span,
         out: &mut Events,
     ) {
+        // The ordered lanes visit both bank bytes before the program.
+        let mut pending = [None; 2];
         for (&lane, points) in track.midi.iter() {
             let program = lane == MidiLane::Program;
             let event = |tick, value| OutEvent {
@@ -143,29 +180,30 @@ impl State {
                 track: track.track,
                 kind: EventKind::from_midi(message(lane, value)).unwrap(),
             };
-            if let MidiLane::Control {
-                controller: cc @ (0 | 32),
-            } = lane
+            if chase
+                && let MidiLane::Control {
+                    controller: cc @ (0 | 32),
+                } = lane
                 && let Some(programs) = track.midi.get(&MidiLane::Program)
-                && let Some(patch) = self.patch(track.track)
             {
-                let pending = &mut patch.pending[usize::from(cc == 32)];
-                if chase || pending.is_some() {
-                    let bank = BankLane {
-                        points,
-                        programs,
-                        len: track.len,
-                        pass,
-                    };
-                    bank.render(&window, chase, pending, |tick, value| {
-                        out.add(event(tick, value));
-                    });
-                    continue;
-                }
+                let bank = BankLane {
+                    points,
+                    programs,
+                    len: track.len,
+                    pass,
+                };
+                pending[usize::from(cc == 32)] = bank.chase(&window, |tick, value| {
+                    out.add(event(tick, value));
+                });
+                continue;
             }
             let mut emit = |tick, value| {
                 let event = event(tick, value);
-                if let EventKind::Expression(e) = event.kind
+                if program && pending != [None; 2] {
+                    let mut entry = Queued::from(event);
+                    entry.bank_after = std::mem::take(&mut pending);
+                    out.admit(entry, false);
+                } else if let EventKind::Expression(e) = event.kind
                     && let Some((_, cc, value)) = e.message.pedal()
                 {
                     self.pedals.send(event, track.clip, launch, cc, value, out);
@@ -211,61 +249,25 @@ impl BankLane<'_> {
         held
     }
 
-    fn render(
-        &self,
-        window: &Range<f64>,
-        chase: bool,
-        pending: &mut Option<u8>,
-        mut emit: impl FnMut(f64, i16),
-    ) {
-        let start = if chase {
-            window.start.floor() + 1.0
-        } else {
-            window.start
-        };
+    fn chase(&self, window: &Range<f64>, mut emit: impl FnMut(f64, i16)) -> Option<u8> {
+        let start = window.start.floor() + 1.0;
         let index = self.programs.partition_point(|p| f64::from(p.tick) < start);
-        if chase {
-            let at = self.value(window.start as u32, self.pass);
-            let active = if index > 0 {
-                self.value(self.programs[index - 1].tick, self.pass)
-            } else if self.pass > 0
-                && let Some(prev) =
-                    self.programs[..self.programs.partition_point(|p| p.tick < self.len)].last()
-            {
-                self.value(prev.tick, self.pass - 1)
-            } else {
-                at
-            };
-            *pending = at.filter(|_| active != at);
-            if let Some(value) = active {
-                emit(window.start, value.into());
-            }
-        }
-        let next = self
-            .programs
-            .get(index)
-            .map(|p| f64::from(p.tick))
-            .filter(|&t| t < window.end);
-        // Any actual select before (or at) the program supersedes the pending byte.
-        sample(
-            self.points,
-            &(start..window.end),
-            false,
-            false,
-            |tick, value| {
-                if let Some(byte) = pending.take()
-                    && let Some(program) = next.filter(|&p| p < tick)
-                {
-                    emit(program, byte.into());
-                }
-                emit(tick, value);
-            },
-        );
-        if let Some(program) = next
-            && let Some(byte) = pending.take()
+        let at = self.value(window.start as u32, self.pass);
+        let active = if index > 0 {
+            self.value(self.programs[index - 1].tick, self.pass)
+        } else if self.pass > 0
+            && let Some(prev) =
+                self.programs[..self.programs.partition_point(|p| p.tick < self.len)].last()
         {
-            emit(program, byte.into());
+            self.value(prev.tick, self.pass - 1)
+        } else {
+            at
+        };
+        if let Some(value) = active {
+            emit(window.start, value.into());
         }
+        sample(self.points, &(start..window.end), false, false, emit);
+        at.filter(|_| active != at)
     }
 }
 
