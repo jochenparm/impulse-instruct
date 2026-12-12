@@ -947,14 +947,15 @@ impl Backend for Lv2Backend {
         }
     }
 
-    fn set_state(&mut self, state: &[u8]) -> Result<(), String> {
+    fn set_state(&mut self, state: &[u8]) -> Result<Vec<Notice>, String> {
         let text = std::str::from_utf8(state).map_err(|_| "not an LV2 state")?;
         let features = self.live()?.shared.features.clone();
         let state = self
             .world
             .state_from_string(&features, text)
             .map_err(|e| e.to_string())?;
-        self.restore(&state, text)
+        self.restore(&state, text)?;
+        Ok(Vec::new())
     }
 
     fn presets(&mut self) -> Result<Vec<Preset>, String> {
