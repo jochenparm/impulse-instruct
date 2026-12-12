@@ -20,6 +20,7 @@ struct Screen {
     launches: Vec<u8>,
     neighbors: usize,
     overlay_clicks: usize,
+    status: Option<Rect>,
 }
 
 impl Screen {
@@ -29,6 +30,7 @@ impl Screen {
             launches: Vec::new(),
             neighbors: 0,
             overlay_clicks: 0,
+            status: None,
         };
         screen.frame(1, false, vec![]);
         screen.frame(1, false, vec![]);
@@ -55,6 +57,9 @@ impl Screen {
                 }
                 if press(ui, NEIGHBOR, "neighbor").clicked() {
                     self.neighbors += 1;
+                }
+                if let Some(rect) = self.status {
+                    ui.interact(rect, ui.make_persistent_id("status"), Sense::hover());
                 }
                 if overlay {
                     egui::Modal::new(Id::unique("cover")).show(ui.ctx(), |ui| {
@@ -199,4 +204,60 @@ fn a_cancelled_held_press_does_not_activate_on_release() {
         s.frame(1, false, vec![edge(LAUNCH, true), edge(LAUNCH, false)]);
         assert_eq!(s.launches, vec![1]);
     }
+}
+
+#[test]
+fn escape_cancels_a_held_press_but_keeps_an_earlier_completed_click() {
+    for target in [LAUNCH, NEIGHBOR] {
+        let first = if target == LAUNCH { EMPTY } else { LAUNCH };
+        for completed in [false, true] {
+            let mut s = Screen::new();
+            s.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut events = vec![edge(first, true), edge(first, false), edge(target, true)];
+            if completed {
+                events.push(edge(target, false));
+            }
+            s.frame(1, false, events);
+            let escape = Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            s.frame(1, false, vec![escape]);
+            s.frame(1, false, vec![]);
+            if !completed {
+                s.frame(1, false, vec![edge(target, false)]);
+            }
+            let clicks = if target == LAUNCH {
+                s.launches.len()
+            } else {
+                s.neighbors
+            };
+            assert_eq!(clicks, usize::from(completed), "destination {target:?}");
+        }
+    }
+}
+
+#[test]
+fn a_passive_status_resize_preserves_the_next_native_button_click() {
+    let mut s = Screen::new();
+    s.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    s.status = Some(Rect::from_center_size(NEIGHBOR, vec2(30.0, 40.0)));
+    s.frame(1, false, vec![]);
+    s.status = Some(Rect::from_center_size(NEIGHBOR, vec2(110.0, 40.0)));
+    s.frame(
+        1,
+        false,
+        vec![
+            edge(LAUNCH, true),
+            edge(LAUNCH, false),
+            edge(NEIGHBOR, true),
+            edge(NEIGHBOR, false),
+        ],
+    );
+    assert_eq!((s.launches.as_slice(), s.neighbors), (&[1][..], 0));
+    s.frame(1, false, vec![]);
+    assert_eq!(s.neighbors, 1);
 }

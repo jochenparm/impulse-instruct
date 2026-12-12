@@ -23,6 +23,47 @@ struct Origin {
     targets: Vec<(Id, u64)>,
 }
 
+impl Origin {
+    fn still_hits(&self, now: &Self, at: Pos2) -> bool {
+        if self.layer != now.layer || self.targets != now.targets {
+            return false;
+        }
+        if self.widgets == now.widgets {
+            return true;
+        }
+
+        // Widgets on another layer can shield controls even if they only hover.
+        let mut layers = self.widgets.iter().chain(&now.widgets).map(|w| w.layer_id);
+        let first = layers.next();
+        if layers.any(|layer| Some(layer) != first) {
+            return false;
+        }
+        // Within one layer egui ranks enabled click/drag candidates by distance
+        // and paint order. Containment distinguishes a child from a drag background.
+        // Changes to a label, or to an edge away from the press, need not cancel it.
+        let candidates = |widgets: &[egui::WidgetRect]| {
+            widgets
+                .iter()
+                .copied()
+                .filter(|w| w.enabled && w.sense.interactive())
+                .collect::<Vec<_>>()
+        };
+        let old = candidates(&self.widgets);
+        let new = candidates(&now.widgets);
+        old.len() == new.len()
+            && old.iter().zip(&new).all(|(a, b)| {
+                a.id == b.id
+                    && a.sense == b.sense
+                    && a.interact_rect.distance_sq_to_pos(at)
+                        == b.interact_rect.distance_sq_to_pos(at)
+                    && old.iter().zip(&new).all(|(child_a, child_b)| {
+                        a.interact_rect.contains_rect(child_a.interact_rect)
+                            == b.interact_rect.contains_rect(child_b.interact_rect)
+                    })
+            })
+    }
+}
+
 pub(super) fn painted(r: &Response, generation: u64) {
     if !r.enabled() || r.ctx.viewport_id() != ViewportId::ROOT {
         return;
@@ -106,6 +147,17 @@ pub(super) fn cancelled(ctx: &Context) -> bool {
 impl ClickInput {
     fn defer(&mut self, ctx: &Context, events: Vec<Event>) {
         for event in events {
+            // A cancellation can still withdraw a press that has never reached egui.
+            // A release already in the queue completed its click before the cancellation.
+            if cancels(&event)
+                && let Some(i) = self
+                    .pending
+                    .iter()
+                    .rposition(|(e, _)| primary(e).is_some() || cancels(e))
+                && primary(&self.pending[i].0) == Some(true)
+            {
+                self.pending.remove(i);
+            }
             let origin = if primary(&event) == Some(true) {
                 Some(self.origin(ctx, pos(&event).unwrap()))
             } else {
@@ -169,7 +221,7 @@ impl Plugin for ClickInput {
         if input.viewport_id != ViewportId::ROOT {
             return;
         }
-        if !input.focused || input.events.iter().any(cancels) {
+        if !input.focused {
             self.pending.retain(|(e, _)| primary(e) != Some(true));
             self.held = false;
         }
@@ -191,7 +243,8 @@ impl Plugin for ClickInput {
             for _ in 0..count {
                 let (event, origin) = self.pending.pop_front().unwrap();
                 if let Some(old) = origin
-                    && old != self.origin(ctx, pos(&event).unwrap())
+                    && let Some(at) = pos(&event)
+                    && !old.still_hits(&self.origin(ctx, at), at)
                 {
                     continue;
                 }
@@ -199,7 +252,12 @@ impl Plugin for ClickInput {
             }
         }
         self.painted.clear();
-        if input.events.iter().any(|e| primary(e) == Some(false)) {
+        // Cancellations are delivered in order by boundary(), after any completed click.
+        if input
+            .events
+            .iter()
+            .any(|e| cancels(e) || primary(e) == Some(false))
+        {
             self.held = false;
         }
     }
