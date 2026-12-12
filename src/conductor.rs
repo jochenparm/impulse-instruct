@@ -2060,6 +2060,12 @@ impl Conductor {
     }
 
     fn install_loaded(&mut self, load: LoadedStep) {
+        // A large plugin edit can arrive without advancing the source revision.
+        // Finish the same source boundary again before testing the revision.
+        if !self.closing && self.epoch() == load.epoch && self.session.project.rev == load.revision
+        {
+            self.finish_deferred_sounds();
+        }
         let result = if self.closing {
             Err(CLOSING.to_owned())
         } else if self.epoch() != load.epoch {
