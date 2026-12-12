@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    command::{NoteSpec, Session},
+    command::{NoteSpec, Session, digest::note_name},
     conductor::{ClockPorts, Done, View},
     ui::probe,
 };
@@ -428,6 +428,76 @@ fn a_step_names_its_velocity_and_chance() {
     assert_eq!(
         node(&tree, "clip.1.step.2.55").label.as_deref(),
         Some("G3 step 3")
+    );
+}
+
+/// The lowest and highest pitch rows the keyboard names.
+fn pitch_range(tree: &probe::Snapshot) -> (u8, u8) {
+    let pitches = tree.nodes.iter().filter_map(|n| {
+        n.id.as_deref()?
+            .strip_prefix("clip.1.roll.pitch.")?
+            .parse()
+            .ok()
+    });
+    (pitches.clone().min().unwrap(), pitches.max().unwrap())
+}
+
+#[test]
+fn the_keyboard_scrolls_by_wheel_and_drag_and_a_press_draws_nothing() {
+    let (h, _ports) = setup();
+    let view = h.view();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    let tree = frame(&ctx, &mut editors, &h, &view, vec![]);
+    let (low, high) = pitch_range(&tree);
+    assert_eq!(low, 48);
+    let keyboard = node(&tree, "clip.1.roll.keyboard");
+    assert_eq!(keyboard.value, Some(format!("C3 to {}", note_name(high))));
+    let keys = center(&tree, "clip.1.roll.keyboard");
+
+    // Eight small notches of four points are two rows of sixteen.
+    let notch = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, 4.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let mut wheel = vec![Event::PointerMoved(keys)];
+    wheel.extend(std::iter::repeat_n(notch, 8));
+    frame(&ctx, &mut editors, &h, &view, wheel);
+    let tree = frame(&ctx, &mut editors, &h, &view, vec![]);
+    assert_eq!(pitch_range(&tree), (low + 2, high + 2));
+
+    // Pulling the keys down by three and a half rows brings three higher rows in.
+    let [_, t, _, b] = node(&tree, "clip.1.roll.pitch.60").bounds.unwrap();
+    let row = (b - t) as f32;
+    for events in [
+        vec![Event::PointerMoved(keys), pointer(keys, true)],
+        vec![Event::PointerMoved(keys + vec2(0.0, row))],
+        vec![Event::PointerMoved(keys + vec2(0.0, row * 3.5))],
+        vec![pointer(keys + vec2(0.0, row * 3.5), false)],
+    ] {
+        frame(&ctx, &mut editors, &h, &view, events);
+    }
+    let tree = frame(&ctx, &mut editors, &h, &view, vec![]);
+    assert_eq!(pitch_range(&tree), (low + 5, high + 5));
+    assert_eq!(editors.viewport.low, low + 5);
+
+    // A click on a key plays it; it never draws a note.
+    frame(&ctx, &mut editors, &h, &view, click(keys));
+    transact(&h, vec![Command::Stop]);
+    assert!(
+        h.view()
+            .session
+            .project
+            .clip(ClipId(1))
+            .unwrap()
+            .1
+            .notes
+            .is_empty(),
+        "a press on the keyboard drew a note"
     );
 }
 

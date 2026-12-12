@@ -73,17 +73,7 @@ impl Viewport {
                 axis = axis.zoomed(anchor, *zoom, ctx.bar, len);
             }
             if pitch {
-                self.pitch_scroll += delta.y / super::tokens::SPACE_LG;
-                let rows = self.pitch_scroll.trunc();
-                self.pitch_scroll -= rows;
-                if rows != 0.0 {
-                    self.low = if let Some(pitches) = folded {
-                        let index = pitches.partition_point(|p| *p < self.low) as i32;
-                        pitches[(index + rows as i32).clamp(0, pitches.len() as i32 - 1) as usize]
-                    } else {
-                        (i32::from(self.low) + rows as i32).clamp(0, 127) as u8
-                    };
-                }
+                self.scroll_pitch(delta.y / super::tokens::SPACE_LG, folded);
             }
             let pan = if pitch { delta.x } else { delta.x + delta.y };
             axis = Axis::new(
@@ -95,6 +85,27 @@ impl Viewport {
         }
         self.first = axis.first;
         axis
+    }
+
+    /// Show higher pitches for positive `rows`; fractions add up across calls.
+    pub fn scroll_pitch(&mut self, rows: f32, folded: Option<&[u8]>) {
+        self.pitch_scroll += rows;
+        let whole = self.pitch_scroll.trunc();
+        self.pitch_scroll -= whole;
+        if whole != 0.0 {
+            self.low = scrolled(self.low, whole as i32, folded);
+        }
+    }
+}
+
+/// The lowest row after moving `rows` rows, within MIDI or the folded scale.
+fn scrolled(low: u8, rows: i32, folded: Option<&[u8]>) -> u8 {
+    match folded {
+        Some(pitches) => {
+            let index = pitches.partition_point(|p| *p < low) as i32;
+            pitches[(index + rows).clamp(0, pitches.len() as i32 - 1) as usize]
+        }
+        None => (i32::from(low) + rows).clamp(0, 127) as u8,
     }
 }
 
@@ -205,6 +216,9 @@ impl<'a> Rows<'a> {
     pub fn iter(&self) -> impl Iterator<Item = (u8, Rect)> + '_ {
         (0..self.count).map(|row| (self.pitch_at(row), self.row_rect(row)))
     }
+    pub fn row_height(&self) -> f32 {
+        self.area.height() / f32::from(self.count)
+    }
     pub fn rect(&self, pitch: u8) -> Option<Rect> {
         let row = match self.folded {
             Some(pitches) => pitches.binary_search(&pitch).ok()? as u8,
@@ -213,7 +227,7 @@ impl<'a> Rows<'a> {
         (row < self.count).then(|| self.row_rect(row))
     }
     fn row_rect(&self, row: u8) -> Rect {
-        let height = self.area.height() / f32::from(self.count);
+        let height = self.row_height();
         let bottom = self.area.bottom() - f32::from(row) * height;
         Rect::from_min_max(
             egui::pos2(self.area.left(), bottom - height),
@@ -255,6 +269,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scrolling_row_by_row_reaches_both_ends_of_midi_and_stops_there() {
+        // Twelve rows of twelve points.
+        let area = Rect::from_min_max(egui::pos2(24.0, 30.0), egui::pos2(400.0, 174.0));
+        let mut view = Viewport::new(0);
+        let mut lows = Vec::new();
+        for _ in 0..200 {
+            let rows = Rows::sized(area, view.low, 12.0);
+            view.low = rows.low;
+            for (pitch, rect) in rows.iter() {
+                assert_eq!(rows.pitch(rect.center()), pitch);
+                assert_eq!(rows.rect(pitch), Some(rect));
+            }
+            assert_eq!(rows.iter().last().unwrap().0, rows.low + 11);
+            lows.push(rows.low);
+            // Two half rows make one.
+            view.scroll_pitch(0.5, None);
+            view.scroll_pitch(0.5, None);
+        }
+        let mut expected: Vec<u8> = (0..=116).collect();
+        expected.resize(200, 116);
+        assert_eq!(lows, expected, "the top row stops at G9");
+        view.scroll_pitch(-1000.0, None);
+        assert_eq!(view.low, 0);
+        assert_eq!(scrolled(127, i32::MAX / 2, None), 127);
+        assert_eq!(scrolled(0, i32::MIN / 2, None), 0);
+    }
+
+    #[test]
+    fn folded_scrolling_steps_through_the_scale_and_stops_at_its_ends() {
+        let c_major = crate::music::scale_notes(0, crate::music::Scale::Major);
+        assert_eq!(scrolled(61, 1, Some(&c_major)), 64, "C#4 counts as D4");
+        assert_eq!(scrolled(64, -2, Some(&c_major)), 60);
+        assert_eq!(scrolled(5, -9, Some(&c_major)), 0);
+        assert_eq!(scrolled(120, 9, Some(&c_major)), 127);
     }
 
     #[test]
