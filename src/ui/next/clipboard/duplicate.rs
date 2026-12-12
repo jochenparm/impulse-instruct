@@ -56,23 +56,7 @@ fn copies_survive(p: &Project, done: &Done, after: &EditSelection) -> bool {
         let Created::Clip(id) = created else {
             return true;
         };
-        let Some((track, clip)) = p.clip(*id) else {
-            return false;
-        };
-        let Some(original) = done.committed_tracks.iter().find(|t| t.id == track.id) else {
-            return false;
-        };
-        // A time range can contain several placements of the same new clip.
-        Arc::ptr_eq(original, track)
-            || (original
-                .clips
-                .iter()
-                .any(|c| c.id == *id && c.same_instance(clip))
-                && original
-                    .timeline
-                    .iter()
-                    .filter(|x| x.clip == *id)
-                    .eq(track.timeline.iter().filter(|x| x.clip == *id)))
+        crate::ui::next::selection::create::survives(p, done, *id)
     })
 }
 
