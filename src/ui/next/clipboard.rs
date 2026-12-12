@@ -9,7 +9,6 @@ use crate::{
     conductor::View,
     model::{AutoPoint, Clip, ClipId, LockTarget, Note, ParamTarget, Project, Track, TrackId},
 };
-use paste::{editor_destination, writable};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone)]
@@ -69,7 +68,7 @@ enum Location {
     Timeline { start: u32, len: u32, offset: u32 },
 }
 
-pub(super) struct Entry {
+struct Entry {
     track: usize,
     content: usize,
     location: Location,
@@ -90,7 +89,7 @@ enum Payload {
 
 #[derive(Default)]
 pub(super) struct Clipboard {
-    payload: Option<Payload>,
+    payload: Option<Arc<Payload>>,
     pending:
         Vec<crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>>>,
     notice: Option<String>,
@@ -114,20 +113,16 @@ fn track_index(p: &Project, id: TrackId) -> Option<usize> {
     p.tracks.iter().position(|t| t.id == id)
 }
 
+/// A context menu can retain the copied material's destination requirements
+/// without copying the notes or automation points when it opens.
 #[derive(Clone)]
-pub(super) enum Kind {
-    Empty,
-    Clips(Arc<[Entry]>),
-    Editor,
-}
+pub(super) struct Kind(Option<Arc<Payload>>);
+
 impl Kind {
     pub fn can_paste(&self, p: &Project, selection: &EditSelection) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::Clips(entries) => paste::writable_clip_origin(p, selection, entries).is_some(),
-            Self::Editor => editor_destination(p, selection)
-                .is_some_and(|(t, c, _)| writable(p, t.id, Some(c.id)).is_some()),
-        }
+        self.0
+            .as_deref()
+            .is_some_and(|payload| payload.can_paste(p, selection))
     }
 }
 
@@ -138,7 +133,7 @@ impl Clipboard {
         let mut visible = selection.clone();
         visible.retain_live_items(project, true);
         if let Some(payload) = Payload::copy(project, &visible.items) {
-            self.payload = Some(payload);
+            self.payload = Some(Arc::new(payload));
             self.system_text = Some(format!(
                 "Kapellmeister selection in window {}",
                 std::process::id()
@@ -182,11 +177,7 @@ impl Clipboard {
     }
 
     pub fn kind(&self) -> Kind {
-        match &self.payload {
-            None => Kind::Empty,
-            Some(Payload::Clips { entries, .. }) => Kind::Clips(Arc::clone(entries)),
-            Some(_) => Kind::Editor,
-        }
+        Kind(self.payload.clone())
     }
 
     pub fn reset_feedback(&mut self) {
