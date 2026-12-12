@@ -132,6 +132,82 @@ impl<F: FnMut()> ChatBackend for Meanwhile<F> {
 }
 
 #[test]
+fn a_sound_can_only_come_from_an_instrument_the_turn_saw_or_installed() {
+    use crate::agent::tools::{Effect, PluginInfo};
+    use crate::model::TrackId;
+
+    let plugin = PluginInfo {
+        key: "clap:sine".into(),
+        name: "Sine".into(),
+        vendor: String::new(),
+        instrument: true,
+    };
+    for (already_there, overtaken) in [(true, false), (false, false), (false, true)] {
+        let handle = conductor();
+        user(
+            &handle,
+            "Track",
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+        );
+        let install = || {
+            user(
+                &handle,
+                "Install",
+                Command::SetInstrument {
+                    track: TrackId(0),
+                    plugin: Some(plugin.key.clone()),
+                },
+            )
+        };
+        if already_there {
+            install();
+        }
+        let mut model = Meanwhile {
+            inner: MockBackend::scripted([
+                Ok(calls(&[
+                    ("set_instrument", json!({"track":0,"plugin":plugin.key})),
+                    (
+                        "save_sound",
+                        json!({"track":0,"name":"Pulse","role":"lead","tags":[]}),
+                    ),
+                    ("set_tempo", json!({"bpm":97})),
+                ])),
+                Ok(says("Done.")),
+            ]),
+            happens: || {
+                if overtaken {
+                    install();
+                }
+            },
+        };
+        let outcome = prompt_turn(
+            &mut model,
+            &handle,
+            std::slice::from_ref(&plugin),
+            &Outside::new(None, "/nonexistent".into()),
+            &mut Memory::default(),
+            "Keep the lead sound",
+            &Default::default(),
+        );
+        let view = handle.view();
+        assert_eq!(view.session.project.tempo.bpm, 97.0);
+        let [Effect::SaveSound { instance, .. }] = outcome.effects.as_slice() else {
+            panic!("missing sound request: {:?}", outcome.lines);
+        };
+        let live = view
+            .session
+            .project
+            .instrument(TrackId(0))
+            .unwrap()
+            .instance();
+        assert_eq!(instance.as_ref(), (!overtaken).then_some(&live));
+    }
+}
+
+#[test]
 fn a_turn_the_conductor_refuses_is_reported_and_changes_nothing() {
     let handle = conductor();
     ask(
