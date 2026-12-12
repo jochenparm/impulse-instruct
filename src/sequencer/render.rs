@@ -262,11 +262,22 @@ pub(crate) fn epoch_at(frame: u32, before: u64, change: Option<(u32, u64)>) -> u
         .map_or(before, |(_, after)| after)
 }
 
+/// A sequenced attack waiting for earlier repeats on this track to be found.
+#[derive(Clone, Copy)]
+struct Attack {
+    frame: u32,
+    tick: f64,
+    pitch: u8,
+    vel: u8,
+    end: f64,
+}
+
 /// A fixed-capacity event list: pushing never allocates; when full, events
 /// are counted as dropped.
 pub struct Events {
     list: Vec<OutEvent>,
     controls: Vec<OutEvent>,
+    attacks: Vec<Attack>,
     pub dropped: u32,
 }
 
@@ -275,6 +286,7 @@ impl Events {
         Events {
             list: Vec::with_capacity(capacity),
             controls: Vec::with_capacity(capacity),
+            attacks: Vec::with_capacity(capacity),
             dropped: 0,
         }
     }
@@ -284,6 +296,26 @@ impl Events {
             self.list.push(event);
         } else {
             self.dropped += 1;
+        }
+    }
+
+    /// One attack per pitch and sample. For coincident attacks the latest
+    /// start supplies the velocity and gate, with clip order breaking ties.
+    fn queue_attack(&mut self, attack: Attack) {
+        let key = (attack.frame, attack.pitch);
+        match self
+            .attacks
+            .binary_search_by_key(&key, |a| (a.frame, a.pitch))
+        {
+            Ok(i) => {
+                if self.attacks[i].tick <= attack.tick {
+                    self.attacks[i] = attack;
+                }
+            }
+            Err(i) if self.attacks.len() < self.attacks.capacity() => {
+                self.attacks.insert(i, attack);
+            }
+            Err(_) => self.dropped += 1,
         }
     }
 
@@ -656,21 +688,34 @@ fn start_notes(
                     continue;
                 }
                 let tick = pass_start + on;
-                let sounding = Sounding {
-                    track: track.track,
-                    clip: track.clip,
-                    launch: launch as u64,
+                out.queue_attack(Attack {
+                    frame: span.frame_of(tick),
+                    tick,
                     pitch: note.pitch,
+                    vel: note.vel,
                     end: (tick + sound.max(1.0)).min(
                         track
                             .duration
                             .map_or(f64::INFINITY, |d| launch + f64::from(d)),
                     ),
-                };
-                note_on(state, sounding, note.vel, (span, tick), out);
+                });
             }
         }
     }
+    // A repeat of the first note in the clip can follow a later note's
+    // attack in this block. Only now is the order of retriggers known.
+    for i in 0..out.attacks.len() {
+        let attack = out.attacks[i];
+        let sounding = Sounding {
+            track: track.track,
+            clip: track.clip,
+            launch: launch as u64,
+            pitch: attack.pitch,
+            end: attack.end,
+        };
+        note_on(state, sounding, attack.vel, (span, attack.tick), out);
+    }
+    out.attacks.clear();
 }
 
 /// End every sounding note whose note-off falls before the span's end.
