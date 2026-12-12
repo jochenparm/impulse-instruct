@@ -475,6 +475,14 @@ impl Timeline {
         (self.cursor, self.len)
     }
 
+    pub(super) fn follow_empty_lane_cursor(&mut self, selection: &EditSelection) {
+        if let (Items::None, Some(Cursor::Timeline(_, tick))) = (&selection.items, selection.cursor)
+            && let Ok(tick) = u32::try_from(tick)
+        {
+            self.cursor = tick;
+        }
+    }
+
     fn follow_placement(&mut self, selection: &EditSelection) {
         if let Some(Cursor::Timeline(track, tick)) = selection.cursor
             && let Items::Placements(placements) = &selection.items

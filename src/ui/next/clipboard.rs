@@ -152,10 +152,15 @@ impl Clipboard {
         epoch: u64,
         p: &Project,
         selection: &EditSelection,
+        menu_project: Option<&Project>,
     ) -> bool {
         let Some(payload) = &self.payload else {
             return false;
         };
+        if menu_project.is_some_and(|pressed| !payload.same_destinations(pressed, p, selection)) {
+            self.notice = Some("The paste destination changed".into());
+            return false;
+        }
         let Some(cmds) = self
             .kind()
             .can_paste(p, selection)
@@ -264,6 +269,7 @@ impl Workspace {
             view.epoch(),
             view.project_at(self.handle.clock().1),
             &self.selection,
+            None,
         )
     }
 }
@@ -277,6 +283,7 @@ fn submit_paste(
     cmds: Vec<Command>,
 ) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
     let revision = p.rev;
+    let next_id = p.next_id;
     let owners = p.tracks.clone();
     let scenes = p.scenes.clone();
     handle.submit_checked(
@@ -290,6 +297,7 @@ fn submit_paste(
         "The paste destination changed",
         move |now| {
             now.rev == revision
+                && now.next_id == next_id
                 && owners.len() == now.tracks.len()
                 && scenes.len() == now.scenes.len()
                 && owners

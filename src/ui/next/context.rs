@@ -263,9 +263,11 @@ pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
     }) else {
         return;
     };
-    if open.epoch != view.epoch() || !open.matches(view.project_at(workspace.handle.clock().1)) {
+    let current = view.project_at(workspace.handle.clock().1);
+    if open.epoch != view.epoch() || !open.matches(current) {
         return;
     }
+    workspace.timeline.follow_empty_lane_cursor(&open.selection);
     workspace.selection = open.selection.clone();
     match action {
         Some(Action::Copy) => {
@@ -275,8 +277,9 @@ pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
             workspace.clipboard.paste_at(
                 &workspace.handle,
                 open.epoch,
-                &open.project,
+                current,
                 &open.selection,
+                Some(&open.project),
             );
         }
         _ => {}
