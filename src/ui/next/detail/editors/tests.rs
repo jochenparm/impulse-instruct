@@ -571,3 +571,106 @@ fn typing_replaces_the_whole_off_grid_clip_header_length() {
         7680
     );
 }
+
+#[test]
+fn pruning_a_deleted_roll_note_keeps_a_timeline_insertion() {
+    let (handle, _ports) = setup();
+    let clip = ClipId(1);
+    let track = TrackId(0);
+    transact(
+        &handle,
+        vec![Command::AddNotes {
+            clip,
+            notes: vec![note(120, 60, 64)],
+        }],
+    );
+    let original = handle.view();
+    let mut selection = super::EditSelection::default();
+    let note_id = original.session.project.clip(clip).unwrap().1.notes[0].id;
+    selection.notes(track, clip, 120, [note_id].into_iter().collect());
+    selection.choose_insertion(&original.session.project, 23040);
+    let expected = selection.cursor;
+    transact(
+        &handle,
+        vec![Command::RemoveNotes {
+            clip,
+            ids: vec![note_id],
+        }],
+    );
+    let mut editors = Editors::default();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    clip_frame(&ctx, &handle, &handle.view(), vec![], None, |ui, data| {
+        editors.roll.show(
+            ui,
+            data,
+            &mut editors.viewport,
+            &mut 1.0,
+            SIXTEENTH,
+            &mut selection,
+        );
+    });
+    assert!(selection.note_ids(clip).is_empty());
+    assert_eq!(selection.cursor, expected);
+}
+
+#[test]
+fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
+    use crate::model::{AutoPoint, ParamTarget};
+    let (handle, _ports) = setup();
+    let clip = ClipId(1);
+    let track = TrackId(0);
+    let target = ParamTarget {
+        insert: None,
+        id: 7,
+    };
+    let a = AutoPoint {
+        tick: 120,
+        value: 0.25,
+    };
+    let b = AutoPoint {
+        tick: 360,
+        value: 0.75,
+    };
+    transact(
+        &handle,
+        vec![Command::SetAutomation {
+            clip,
+            target,
+            points: vec![a, b],
+        }],
+    );
+    let original = handle.view();
+    let mut selection = super::EditSelection::default();
+    let mut editors = Editors::default();
+    editors.automation.select_on_open = true;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    clip_frame(&ctx, &handle, &original, vec![], None, |ui, data| {
+        editors
+            .automation
+            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+    });
+    assert_eq!(
+        selection.point_ticks(clip, target),
+        [a.tick].into_iter().collect()
+    );
+    selection.choose_insertion(&original.session.project, 23040);
+    let expected = selection.cursor;
+    transact(
+        &handle,
+        vec![Command::SetAutomation {
+            clip,
+            target,
+            points: vec![b],
+        }],
+    );
+    clip_frame(&ctx, &handle, &handle.view(), vec![], None, |ui, data| {
+        editors
+            .automation
+            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+    });
+    assert_eq!(selection.clip_paste_track(), Some(track));
+    assert!(selection.point_ticks(clip, target).is_empty());
+    assert_eq!(selection.cursor, expected);
+}

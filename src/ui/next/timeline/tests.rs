@@ -298,6 +298,8 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     let placed = initial.session.project.tracks[0].timeline[0];
     let mut selection = EditSelection::default();
     selection.placement(bass, placed, false);
+    selection.choose_insertion(&initial.session.project, 23_040);
+    let insertion = selection.cursor;
     let mut timeline = Timeline::default();
 
     // The conductor prepares the next bar before the playhead actually crosses it.
@@ -334,6 +336,7 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
         assert_eq!(visible("timeline.placement.edit"), !landed);
         assert_eq!(visible("timeline.placement.remove"), !landed);
         assert_eq!(selection.has_placement(bass, placed), !landed);
+        assert_eq!(selection.cursor, insertion);
     }
 }
 

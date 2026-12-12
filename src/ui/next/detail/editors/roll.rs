@@ -135,20 +135,10 @@ impl Roll {
         selection: &mut super::EditSelection,
     ) {
         let clip = ctx.clip;
-        let original = selection.note_ids(clip.id);
-        let mut selected_ids = original.clone();
-        let mut cursor = None;
+        selection.retain_clip_items(clip);
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
             self.motion = None;
-        }
-        if !selected_ids.is_empty() {
-            selected_ids = clip
-                .notes
-                .iter()
-                .filter(|n| selected_ids.contains(&n.id))
-                .map(|n| n.id)
-                .collect();
         }
         if let Some(reply) = &self.drawn
             && let Ok(result) = reply.try_recv()
@@ -156,10 +146,18 @@ impl Roll {
             if let Ok(done) = result
                 && let Some(id) = done.added_note
             {
-                selected_ids = BTreeSet::from([id]);
+                let at = clip
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map_or(0, |n| n.start);
+                selection.reconcile(|s| s.notes(ctx.track.id, clip.id, at, BTreeSet::from([id])));
             }
             self.drawn = None;
         }
+        let original = selection.note_ids(clip.id);
+        let mut selected_ids = original.clone();
+        let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
