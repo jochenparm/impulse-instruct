@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 from collections import Counter
+import contextlib
 import datetime
 import os
 from pathlib import Path
@@ -37,6 +38,25 @@ async def end(child):
     except asyncio.TimeoutError:
         os.killpg(child.pid, signal.SIGKILL)
         await child.wait()
+
+
+async def threads(child, stream):
+    """Write where each thread of a scenario's session waits, without waiting long."""
+    stream.flush()
+    try:
+        ps = await asyncio.create_subprocess_exec(
+            "ps", "-s", str(child.pid), "-L", "-o", "pid,tid,pgid,stat,wchan:32,comm,args",
+            stdout=stream, stderr=subprocess.STDOUT,
+        )
+    except OSError as error:
+        stream.write(f"ps: {error}\n".encode())
+        return
+    try:
+        await asyncio.wait_for(ps.wait(), 5)
+    except asyncio.TimeoutError:
+        # Reading a stuck process's command line can block: leave ps behind.
+        with contextlib.suppress(ProcessLookupError):
+            ps.kill()
 
 
 def contact_sheet(run):
@@ -141,6 +161,7 @@ async def main():
                 try:
                     code = await asyncio.wait_for(child.wait(), SCENARIO_SECONDS)
                 except asyncio.TimeoutError:
+                    await threads(child, stream)
                     await end(child)
                     code, timed_out = 1, True
                 except asyncio.CancelledError:
