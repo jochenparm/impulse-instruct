@@ -112,6 +112,26 @@ fn a_join_keeps_the_repeats_a_placement_cuts_or_enters_late() {
     );
     let why = refusal(&fine, Author::User, join(0, 3840));
     assert!(why.contains("note 1 of clip 1 at tick 0"), "{why}");
+    assert!(
+        why.contains("between ticks") && !why.contains("swing"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_roll_between_ticks_joins_from_any_tick_without_swing() {
+    // Sevenths of 240 ticks: the same repeat, summed from another tick,
+    // may differ in the last bit of its position, never in its frame.
+    let s = song(
+        json!([{ "start": 0, "len": 240, "pitch": 42, "ratchet": 7 }]),
+        json!([
+            { "cmd": "place_clip", "clip": 1, "start": 1920, "len": 1920 },
+            { "cmd": "place_clip", "clip": 1, "start": 3840, "len": 3840 },
+        ]),
+    );
+    let clip = joined_alike(&s, 1920, 3840, 8000);
+    let rolls: Vec<(u32, u8)> = clip.notes.iter().map(|n| (n.start, n.ratchet)).collect();
+    assert_eq!(rolls, [(0, 7), (1920, 7)]);
 }
 
 #[test]
@@ -147,8 +167,31 @@ fn a_join_keeps_the_swing_or_refuses_to_move_it() {
     };
     let why = refusal(&off(0.5), Author::User, join(0, 240));
     assert!(why.contains("note 1 of clip 1 at tick 240"), "{why}");
-    assert!(why.contains("swing"), "{why}");
+    assert!(why.contains("on another grid"), "{why}");
     joined_alike(&off(0.0), 0, 240, 5000);
+    // A swung roll the placement cuts stays a shorter roll from the same
+    // start; a repeat entered late would be swung as a note of its own.
+    let roll = |late: u32| {
+        song(
+            json!([{ "start": 240, "len": 480, "pitch": 43, "ratchet": 4 }]),
+            json!([
+                { "cmd": "set_swing", "swing": 0.5 },
+                { "cmd": "place_clip", "clip": 1, "start": 0, "len": 600 },
+                { "cmd": "place_clip", "clip": 1, "start": 3840 + late, "len": 3000,
+                  "offset": late },
+            ]),
+        )
+    };
+    let clip = joined_alike(&roll(0), 0, 3840, 8000);
+    let rolls: Vec<(u32, u32, u8)> = clip
+        .notes
+        .iter()
+        .map(|n| (n.start, n.len, n.ratchet))
+        .collect();
+    assert_eq!(rolls, [(240, 360, 3), (4080, 480, 4)]);
+    let why = refusal(&roll(400), Author::User, join(0, 4240));
+    assert!(why.contains("note 1 of clip 1 at tick 4260"), "{why}");
+    assert!(why.contains("a repeat would be swung on its own"), "{why}");
 }
 
 #[test]
