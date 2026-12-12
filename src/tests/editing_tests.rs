@@ -127,6 +127,32 @@ fn a_duplicate_copies_the_clip_beside_it_under_the_next_free_number() {
     );
 }
 
+#[test]
+fn an_automatic_clip_name_is_free_even_past_the_largest_number() {
+    let names = |name: &str| {
+        let s = edit(
+            bass(),
+            json!([
+                { "cmd": "add_clip", "track": 0, "name": name },
+                { "cmd": "duplicate_clip", "clip": 2 },
+                { "cmd": "duplicate_clip", "clip": 2 },
+            ]),
+        );
+        let clips = &s.project.tracks[0].clips;
+        clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names("Lead 12"), ["Bass", "Lead 12", "Lead 14", "Lead 13"]);
+    assert_eq!(
+        names("Lead 4294967295"),
+        [
+            "Bass",
+            "Lead 4294967295",
+            "Lead 4294967297",
+            "Lead 4294967296"
+        ]
+    );
+}
+
 // ─── quantize ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -595,7 +621,7 @@ fn joined_placements_become_one_clip_that_sounds_as_they_did() {
     let clip = clip(&joined, 3);
     assert_eq!(
         (clip.name.as_str(), clip.len, clip.next_note),
-        ("Keys", 9600, 7)
+        ("Keys 2", 9600, 7)
     );
     let laid: Vec<(u32, u32, u8)> = clip
         .notes

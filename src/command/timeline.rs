@@ -1,3 +1,4 @@
+use super::editing::numbered;
 use super::{
     Author, Command, Created, MAX_CLIP_TICKS, Refusal, arrangeable, invalid, sort_notes, writable,
     writable_track,
@@ -198,7 +199,7 @@ pub(super) fn join(
     let id = ClipId(project.next_id);
     let clip = Clip {
         id,
-        name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| c.name.clone()),
+        name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| numbered(&c.name, &t.clips)),
         len,
         next_note: notes.len() as u32 + 1,
         notes: Arc::new(notes),
