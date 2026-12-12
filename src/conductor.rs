@@ -1201,6 +1201,7 @@ impl Conductor {
             }
             while self.retired.pop().is_ok() {}
             if !self.closing {
+                self.drop_stopped();
                 self.land_pending();
             }
             if !self.closing
@@ -1683,6 +1684,29 @@ impl Conductor {
         } else {
             (bar, ahead <= LEAD)
         }
+    }
+
+    /// Refuse the bar-line transactions whose request was stopped as soon as
+    /// the stop is seen, so that what comes next no longer shows them.
+    fn drop_stopped(&mut self) {
+        let is_stopped = |p: &Pending| p.3.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+        if !self.pending.iter().any(is_stopped) {
+            return;
+        }
+        let (stopped, waiting) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(is_stopped);
+        self.pending = waiting;
+        for (tx, reply, ..) in stopped {
+            log::warn!("{} refused ({}): {STOPPED}", tx.author, tx.label);
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(Refusal::Invalid(STOPPED.into())));
+            }
+        }
+        if self.pending.is_empty() {
+            self.pending_bar = None;
+        }
+        self.publish();
     }
 
     /// Apply bar-line transactions once their bar line is near.
