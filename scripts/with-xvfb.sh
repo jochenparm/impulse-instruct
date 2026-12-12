@@ -21,9 +21,24 @@ XAUTHORITY=$(mktemp -t kapellmeister-xauth.XXXXXXXX)
 export XAUTHORITY
 server=
 wm=
+stop_server() {
+  local poll
+  if [[ -z "$server" ]]; then return 0; fi
+  if kill "$server" 2>/dev/null; then
+    # Give Xvfb time to remove its socket and lock before forcing a stuck start to end.
+    for ((poll = 0; poll < 20; poll++)); do
+      kill -0 "$server" 2>/dev/null || break
+      sleep 0.05
+    done
+    if (( poll == 20 )); then kill -KILL "$server" 2>/dev/null || true; fi
+  fi
+  server_status=0
+  wait "$server" || server_status=$?
+  server=
+}
 cleanup() {
   if [[ -n "$wm" ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
-  if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
+  stop_server
   rm -f -- "$XAUTHORITY"
 }
 trap cleanup EXIT
@@ -34,12 +49,27 @@ trap 'exit 143' TERM
 # itself, and writes its number only when it is accepting connections.
 cookie=$(mcookie)
 xauth -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$cookie"
-coproc XVFB { exec Xvfb -displayfd 1 -screen 0 1920x1080x24 -nolisten tcp -auth "$XAUTHORITY"; }
-server=$XVFB_PID
-if ! read -r -t 10 number <&"${XVFB[0]}" || [[ ! $number =~ ^[0-9]+$ ]]; then
-  echo 'Xvfb did not publish its display number' >&2
-  exit 1
-fi
+for attempt in 1 2; do
+  echo "Starting Xvfb (attempt $attempt/2)" >&2
+  # Keep the readiness pipe separate from the server's own diagnostic output.
+  exec {ready_fd}< <(exec Xvfb -displayfd 3 -screen 0 1920x1080x24 -nolisten tcp -auth "$XAUTHORITY" 3>&1 >&2)
+  server=$!
+  read_status=0
+  IFS= read -r -t 10 -u "$ready_fd" number || read_status=$?
+  exec {ready_fd}<&-
+  if (( read_status == 0 )) && [[ $number =~ ^[0-9]+$ ]]; then
+    break
+  elif (( read_status > 128 )); then
+    reason="timed out waiting 10s for a display number"
+  elif (( read_status != 0 )); then
+    reason="readiness pipe closed before a display number"
+  else
+    printf -v reason 'invalid display number %q' "$number"
+  fi
+  stop_server
+  echo "Xvfb startup attempt $attempt/2 failed: $reason (process status $server_status after cleanup)" >&2
+  if (( attempt == 2 )); then exit 1; fi
+done
 export DISPLAY=:$number
 xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
 openbox --sm-disable >&2 &
