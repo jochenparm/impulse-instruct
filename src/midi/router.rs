@@ -96,6 +96,13 @@ pub enum End {
     Track(TrackId),
 }
 
+impl End {
+    /// Track instruments merge MIDI channels. Hardware and virtual ports retain them.
+    fn pedal_channel(&self, channel: u8) -> Option<u8> {
+        (!matches!(self, Self::Track(_))).then_some(channel)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Live {
     from: End,
@@ -302,14 +309,54 @@ impl Table {
             }
             produced.clear();
             rules::process(&live.rules, notes, msg, &mut produced);
-            out.extend(produced.drain(..).map(|m| (live.to.clone(), m)));
+            if notes.orphan_pedal_up(msg, &produced) {
+                continue;
+            }
+            for m in produced.drain(..) {
+                if let Msg::Control {
+                    channel,
+                    controller: 121,
+                    ..
+                } = m
+                {
+                    // Reset All Controllers reaches every player on this destination channel.
+                    for (key, _) in self.live.iter().filter(|(_, l)| l.to == live.to) {
+                        if let Some(state) = held.get_mut(key) {
+                            state.reset_pedals(live.to.pedal_channel(channel));
+                        }
+                    }
+                }
+                if let Some((channel, controller, value)) = rules::pedal(m) {
+                    held.get_mut(key)
+                        .unwrap()
+                        .observe_pedal(channel, controller, value);
+                    if value < 64 && self.pedal_held(held, &live.to, channel, controller) {
+                        continue;
+                    }
+                }
+                out.push((live.to.clone(), m));
+            }
         }
     }
 
-    /// Going from this table to `next`: end every note a route holds whose
-    /// ends changed, or which stopped running, where its note-ons went.
-    /// (Its note-offs would no longer arrive, or would go elsewhere.)
-    /// On a project switch only studio routes between ports retain their notes.
+    fn pedal_held(
+        &self,
+        held: &BTreeMap<Key, Held>,
+        to: &End,
+        channel: u8,
+        controller: u8,
+    ) -> bool {
+        let channel = to.pedal_channel(channel);
+        self.live.iter().any(|(key, route)| {
+            route.to == *to
+                && held
+                    .get(key)
+                    .is_some_and(|h| h.holds_pedal(channel, controller))
+        })
+    }
+
+    /// Routes that stop or change endpoints release their notes and pedals at the
+    /// original destination. On a project switch only studio routes between ports survive.
     pub fn retire(
         &self,
         next: &Table,
@@ -332,13 +379,28 @@ impl Table {
             }
         }
         held.retain(|key, _| next.live.contains_key(key));
+        let mut released_pedals = BTreeSet::new();
+        let surviving: BTreeSet<_> = held.keys().cloned().collect();
         for (old, mut notes) in retired {
             for (key, _) in next.live.iter().filter(|(_, l)| l.from == old.from) {
-                notes.suppress_releases_in(held.entry(key.clone()).or_default());
+                notes.suppress_releases_in(
+                    held.entry(key.clone()).or_default(),
+                    !surviving.contains(key),
+                );
             }
             let mut ends = Vec::new();
             notes.release_all(&mut ends);
-            out.extend(ends.into_iter().map(|m| (old.to.clone(), m)));
+            for msg in ends {
+                if let Some((channel, controller, _)) = rules::pedal(msg) {
+                    let output_channel = old.to.pedal_channel(channel);
+                    if next.pedal_held(held, &old.to, channel, controller)
+                        || !released_pedals.insert((old.to.clone(), output_channel, controller))
+                    {
+                        continue;
+                    }
+                }
+                out.push((old.to.clone(), msg));
+            }
         }
     }
 }
