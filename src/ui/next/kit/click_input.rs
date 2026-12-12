@@ -200,7 +200,22 @@ pub(super) fn cancelled(ctx: &Context) -> bool {
                 .focus_loss_queued())
 }
 
+/// A Studio slider can queue another control's press before this input hook
+/// sees it. Keep the same displayed owners in either order of registration.
+pub(in crate::ui) fn guarded_targets(ctx: &Context, at: Pos2) -> Vec<(Id, u64)> {
+    ctx.with_plugin::<ClickInput, _>(|input| input.targets_at(at))
+        .unwrap_or_default()
+}
+
 impl ClickInput {
+    fn targets_at(&self, at: Pos2) -> Vec<(Id, u64)> {
+        self.painted
+            .iter()
+            .filter(|(r, _, _)| r.contains(at))
+            .map(|&(_, id, version)| (id, version))
+            .collect()
+    }
+
     fn focus_loss_queued(&self) -> bool {
         self.pending
             .iter()
@@ -260,16 +275,10 @@ impl ClickInput {
                 })
                 .collect()
         });
-        let targets = self
-            .painted
-            .iter()
-            .filter(|(r, _, _)| r.contains(at))
-            .map(|&(_, id, version)| (id, version))
-            .collect();
         Origin {
             layer,
             widgets,
-            targets,
+            targets: self.targets_at(at),
         }
     }
 }
@@ -344,7 +353,6 @@ impl Plugin for ClickInput {
             }
             input.events.push(Event::PointerMoved(pos));
         }
-        self.painted.clear();
         // Cancellations are delivered in order by boundary(), after any completed click.
         if input
             .events
@@ -352,6 +360,13 @@ impl Plugin for ClickInput {
             .any(|e| cancels(e) || button_edge(e) == Some(false))
         {
             self.held = false;
+        }
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut Ui) {
+        // Every input hook reads the previous paint, even if it runs after ours.
+        if ui.ctx().viewport_id() == ViewportId::ROOT {
+            self.painted.clear();
         }
     }
 

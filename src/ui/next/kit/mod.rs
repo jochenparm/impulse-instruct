@@ -12,7 +12,7 @@ mod tests;
 
 use super::tokens;
 use crate::ui::probe;
-pub(in crate::ui) use click_input::DragButtons;
+pub(in crate::ui) use click_input::{DragButtons, guarded_targets};
 use egui::{
     Button, Color32, Id, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     WidgetInfo, vec2,
