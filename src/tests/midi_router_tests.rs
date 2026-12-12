@@ -187,6 +187,209 @@ fn an_explicit_route_ignores_the_key_up_already_sent_to_the_armed_track() {
     );
 }
 
+fn cc(channel: u8, controller: u8, value: u8) -> Msg {
+    Msg::Control {
+        channel,
+        controller,
+        value,
+    }
+}
+
+#[test]
+fn rearming_releases_held_pedals_after_key_up_and_spares_the_new_track() {
+    use crate::model::TrackId;
+
+    let tracks = [TrackId(3), TrackId(4)];
+    let ports = [keystation(24)];
+    let from = End::Port(ports[0].addr());
+    let old = Table::compile(&[], &[], &ports, &tracks, Some(tracks[0]));
+    let new = Table::compile(&[], &[], &ports, &tracks, Some(tracks[1]));
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    for msg in [on(60), cc(1, 64, 127), cc(1, 66, 64), off(60)] {
+        old.deliver(&mut held, &from, msg, &mut out);
+    }
+    out.clear();
+    old.retire(&new, false, &mut held, &mut out);
+    for msg in [
+        cc(1, 64, 11),
+        cc(1, 66, 0),
+        cc(1, 69, 33),
+        cc(1, 64, 87),
+        cc(1, 64, 22),
+    ] {
+        new.deliver(&mut held, &from, msg, &mut out);
+    }
+    new.retire(&Table::default(), false, &mut held, &mut out);
+    assert_eq!(
+        out,
+        [
+            (End::Track(tracks[0]), cc(1, 64, 0)),
+            (End::Track(tracks[0]), cc(1, 66, 0)),
+            (End::Track(tracks[1]), cc(1, 69, 33)),
+            (End::Track(tracks[1]), cc(1, 64, 87)),
+            (End::Track(tracks[1]), cc(1, 64, 22)),
+        ]
+    );
+}
+
+#[test]
+fn a_replaced_route_releases_its_remapped_pedal_and_consumes_the_old_input_up() {
+    let ports = [keystation(24), synth()];
+    let from = End::Port(ports[0].addr());
+    let to = End::Port(ports[1].addr());
+    let old = Table::compile(
+        &[route(
+            0,
+            port("Keystation"),
+            port("Synth"),
+            vec![
+                Action::Channel { channel: 7 },
+                Action::ToControl { controller: 66 },
+            ],
+        )],
+        &[],
+        &ports,
+        &[],
+        None,
+    );
+    let unchanged_ends = Table::compile(
+        &[route(0, port("Keystation"), port("Synth"), vec![])],
+        &[],
+        &ports,
+        &[],
+        None,
+    );
+    let new = Table::compile(
+        &[route(
+            0,
+            port("Keystation"),
+            virtual_port("monitor"),
+            vec![],
+        )],
+        &[],
+        &ports,
+        &[],
+        None,
+    );
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    old.deliver(&mut held, &from, cc(2, 1, 99), &mut out);
+    old.retire(&unchanged_ends, false, &mut held, &mut out);
+    unchanged_ends.retire(&new, false, &mut held, &mut out);
+    new.deliver(&mut held, &from, cc(2, 1, 32), &mut out);
+    new.deliver(&mut held, &from, cc(2, 1, 18), &mut out);
+    assert_eq!(
+        out,
+        [
+            (to.clone(), cc(7, 66, 99)),
+            (to, cc(7, 66, 0)),
+            (End::Virtual("monitor".into()), cc(2, 1, 18))
+        ]
+    );
+}
+
+#[test]
+fn shared_pedal_ownership_follows_the_destinations_channel_semantics() {
+    use crate::model::TrackId;
+
+    let track = TrackId(0);
+    let ports = [keystation(24), keystation(25), synth()];
+    let a = End::Port(ports[0].addr());
+    let b = End::Port(ports[1].addr());
+    for (dest, end, other_channel, shared) in [
+        (Endpoint::Track { track }, End::Track(track), 8, true),
+        (port("Synth"), End::Port(ports[2].addr()), 1, true),
+        (port("Synth"), End::Port(ports[2].addr()), 8, false),
+    ] {
+        let routes = [
+            route(0, port("24:0"), dest.clone(), vec![]),
+            route(1, port("25:0"), dest, vec![]),
+        ];
+        let both = Table::compile(&routes, &[], &ports, &[track], None);
+        let surviving = Table::compile(&routes[1..], &[], &ports, &[track], None);
+        let mut held = BTreeMap::new();
+        let mut out = Vec::new();
+        both.deliver(&mut held, &a, cc(1, 64, 127), &mut out);
+        both.deliver(&mut held, &b, cc(other_channel, 64, 100), &mut out);
+        out.clear();
+        // Both normal and route-generated pedal ups must respect the other player.
+        both.deliver(&mut held, &a, cc(1, 64, 31), &mut out);
+        assert_eq!(
+            out,
+            if shared {
+                vec![]
+            } else {
+                vec![(end.clone(), cc(1, 64, 31))]
+            }
+        );
+        both.deliver(&mut held, &a, cc(1, 64, 127), &mut out);
+        out.clear();
+        both.retire(&surviving, false, &mut held, &mut out);
+        assert_eq!(
+            out,
+            if shared {
+                vec![]
+            } else {
+                vec![(end.clone(), cc(1, 64, 0))]
+            }
+        );
+        out.clear();
+        surviving.deliver(&mut held, &b, cc(other_channel, 64, 17), &mut out);
+        surviving.retire(&Table::default(), false, &mut held, &mut out);
+        assert_eq!(out, [(end, cc(other_channel, 64, 17))]);
+    }
+}
+
+#[test]
+fn retiring_a_pedal_rule_keeps_the_continuing_thru_routes_original_controller() {
+    let ports = [keystation(24), synth()];
+    let from = End::Port(ports[0].addr());
+    let routes = [
+        route(
+            0,
+            port("Keystation"),
+            port("Synth"),
+            vec![Action::ToControl { controller: 64 }],
+        ),
+        route(1, port("Keystation"), virtual_port("monitor"), vec![]),
+    ];
+    let old = Table::compile(&routes, &[], &ports, &[], None);
+    let next = Table::compile(&routes[1..], &[], &ports, &[], None);
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    old.deliver(&mut held, &from, cc(2, 1, 90), &mut out);
+    out.clear();
+    old.retire(&next, false, &mut held, &mut out);
+    next.deliver(&mut held, &from, cc(2, 1, 0), &mut out);
+    assert_eq!(
+        out,
+        [
+            (End::Port(ports[1].addr()), cc(2, 64, 0)),
+            (End::Virtual("monitor".into()), cc(2, 1, 0)),
+        ]
+    );
+}
+
+#[test]
+fn reset_all_controllers_clears_the_shared_tracks_pedal_owners() {
+    use crate::model::TrackId;
+
+    let track = TrackId(0);
+    let ports = [keystation(24), keystation(25)];
+    let from = End::Port(ports[0].addr());
+    let other = End::Port(ports[1].addr());
+    let table = Table::compile(&[], &[], &ports, &[track], Some(track));
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    table.deliver(&mut held, &from, cc(1, 66, 127), &mut out);
+    table.deliver(&mut held, &other, cc(3, 121, 0), &mut out);
+    out.clear();
+    table.deliver(&mut held, &other, cc(3, 66, 11), &mut out);
+    table.retire(&Table::default(), false, &mut held, &mut out);
+    assert_eq!(out, [(End::Track(track), cc(3, 66, 11))]);
+}
+
 #[test]
 fn a_route_follows_its_port_by_name_through_a_replug() {
     let up = vec![route(

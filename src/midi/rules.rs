@@ -1,40 +1,128 @@
 //! What a route's rules do to the messages it carries.  Pure: the same
 //! rules, held notes and message always give the same messages.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::model::routing::{Action, Msg, Rule};
 
-/// What each sounding note's note-on became, by the channel and key it
-/// came in on, so its note-off can follow it whatever the rules say by
-/// then (and no edit leaves a note hanging).
+/// The notes and pedals a route must release before going away.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Held(HashMap<(u8, u8), Vec<Msg>>);
+pub struct Held {
+    /// What each note-on became, so its note-off can follow even after a rule edit.
+    notes: HashMap<(u8, u8), Vec<Msg>>,
+    /// Source controllers whose next up belongs to this route or to its predecessor.
+    pedal_inputs: BTreeMap<(u8, u8), PedalOwner>,
+    /// Pedals this route actually sent down, after applying the rules.
+    pedals: BTreeSet<(u8, u8)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PedalOwner {
+    Current,
+    Retired,
+}
+
+/// Sustain, sostenuto and Hold 2 switch at 64; keep the exact live value.
+pub(super) fn pedal(msg: Msg) -> Option<(u8, u8, u8)> {
+    match msg {
+        Msg::Control {
+            channel,
+            controller: controller @ (64 | 66 | 69),
+            value,
+        } => Some((channel, controller, value)),
+        _ => None,
+    }
+}
 
 impl Held {
     pub fn is_empty(&self) -> bool {
-        self.0.values().all(Vec::is_empty)
+        self.notes.values().all(Vec::is_empty) && self.pedals.is_empty()
     }
 
     pub(super) fn holds(&self, channel: u8, key: u8) -> bool {
-        self.0.contains_key(&(channel, key))
+        self.notes.contains_key(&(channel, key))
     }
 
-    /// The old route is releasing these keys. A successor ignores their physical
-    /// key-ups unless it already holds notes of its own for them.
-    pub(super) fn suppress_releases_in(&self, successor: &mut Self) {
-        for &note in self.0.keys() {
-            successor.0.entry(note).or_default();
+    /// A successor ignores retired keys' physical releases. A continuing route
+    /// still receives its controllers, even if it used them for something else.
+    pub(super) fn suppress_releases_in(&self, successor: &mut Self, new_route: bool) {
+        for &note in self.notes.keys() {
+            successor.notes.entry(note).or_default();
+        }
+        if new_route {
+            for &input in self.pedal_inputs.keys() {
+                successor.pedal_inputs.insert(input, PedalOwner::Retired);
+            }
         }
     }
 
-    /// End every held note: what a route sends when it goes away.
+    /// A physical controller that played a pedal can outlive its route.
+    pub(super) fn orphan_pedal_up(&mut self, input: Msg, produced: &[Msg]) -> bool {
+        let Msg::Control {
+            channel,
+            controller,
+            value,
+        } = input
+        else {
+            return false;
+        };
+        let key = (channel, controller);
+        if value < 64 {
+            return self.pedal_inputs.remove(&key) == Some(PedalOwner::Retired);
+        }
+        if pedal(input).is_some()
+            || self.pedal_inputs.contains_key(&key)
+            || produced.iter().any(|&m| pedal(m).is_some())
+        {
+            self.pedal_inputs.insert(key, PedalOwner::Current);
+        }
+        false
+    }
+
+    pub(super) fn observe_pedal(&mut self, channel: u8, controller: u8, value: u8) {
+        if value >= 64 {
+            self.pedals.insert((channel, controller));
+        } else {
+            self.pedals.remove(&(channel, controller));
+        }
+    }
+
+    pub(super) fn reset_pedals(&mut self, channel: Option<u8>) {
+        self.pedals
+            .retain(|&(ch, _)| channel.is_some_and(|target| target != ch));
+    }
+
+    pub(super) fn holds_pedal(&self, channel: Option<u8>, controller: u8) -> bool {
+        match channel {
+            Some(ch) => self.pedals.contains(&(ch, controller)),
+            None => self.pedals.iter().any(|&(_, cc)| cc == controller),
+        }
+    }
+
+    /// End the route's held notes and any pedals still down after their releases.
     pub fn release_all(&mut self, out: &mut Vec<Msg>) {
-        let mut held: Vec<_> = self.0.drain().collect();
+        let mut held: Vec<_> = self.notes.drain().collect();
         held.sort_by_key(|(at, _)| *at);
+        let start = out.len();
         for (_, became) in held {
             release(&became, 0, out);
         }
+        // A note-to-controller rule can already have released a pedal here.
+        for &msg in &out[start..] {
+            if let Some((channel, controller, _)) = pedal(msg) {
+                self.pedals.remove(&(channel, controller));
+            }
+        }
+        out.extend(
+            std::mem::take(&mut self.pedals)
+                .into_iter()
+                .map(|(channel, controller)| Msg::Control {
+                    channel,
+                    controller,
+                    value: 0,
+                }),
+        );
+        self.pedal_inputs.clear();
     }
 }
 
@@ -71,7 +159,7 @@ pub fn process(rules: &[Rule], held: &mut Held, msg: Msg, out: &mut Vec<Msg>) {
         key,
         velocity,
     } = msg
-        && let Some(became) = held.0.remove(&(channel, key))
+        && let Some(became) = held.notes.remove(&(channel, key))
     {
         release(&became, velocity, out);
         return;
@@ -97,7 +185,10 @@ pub fn process(rules: &[Rule], held: &mut Held, msg: Msg, out: &mut Vec<Msg>) {
         let sounding = msgs
             .iter()
             .filter(|m| matches!(m, Msg::NoteOn { .. } | Msg::Control { .. }));
-        held.0.entry((channel, key)).or_default().extend(sounding);
+        held.notes
+            .entry((channel, key))
+            .or_default()
+            .extend(sounding);
     }
     out.extend(msgs);
 }
