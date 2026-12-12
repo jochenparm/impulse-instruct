@@ -122,12 +122,35 @@ fn folder_status(status: &projects::Status) -> &'static str {
     }
 }
 
-/// "48 kHz / 256", "44.1 kHz / auto".
-fn rate(sample_rate: u32, frames: Option<u32>) -> String {
-    let khz = format!("{:.1}", f64::from(sample_rate) / 1000.0);
-    let khz = khz.strip_suffix(".0").unwrap_or(&khz);
-    let frames = frames.map_or_else(|| "auto".into(), |n| n.to_string());
-    format!("{khz} kHz / {frames}")
+/// The running total keeps the same precision as the Producer settings.
+/// Keep the limit in both the tooltip and the accessible name.
+fn session_spend(ui: &mut Ui) {
+    let spent = crate::llm::backend::session_spent_usd();
+    let line = crate::ui::producer::spend_line(spent, crate::config::get().budget_usd);
+    let detail = format!("Spent this session {line}");
+    let amount = ui.label(
+        RichText::new(format!("${spent:.3}"))
+            .size(t::CAPTION)
+            .monospace()
+            .color(t::TEXT_MUTED),
+    );
+    amount
+        .ctx
+        .accesskit_node_builder(amount.id, |node| node.set_label(detail.as_str()));
+    probe::identify(&amount, "spend.session");
+    let coin = ui.label(Icon::Spend.text().color(t::TEXT_MUTED));
+    amount.union(coin).on_hover_ui(|ui| {
+        probe::identify(&ui.label(detail), "spend.detail");
+    });
+}
+
+fn engine_summary(load: f32, late: u64) -> String {
+    let load = format!("Load {:.0} %", load * 100.0);
+    match late {
+        0 => load,
+        1 => format!("{load}, 1 late block"),
+        n => format!("{load}, {n} late blocks"),
+    }
 }
 
 /// The project card; with `words`, also its name and whether it is saved.
@@ -313,34 +336,7 @@ impl Shell {
             }
             log_button(ui);
             ui.add_space(t::SPACE_SM);
-            let spend = crate::ui::producer::spend_line(
-                crate::llm::backend::session_spent_usd(),
-                crate::config::get().budget_usd,
-            );
-            let spent = ui.label(
-                RichText::new(format!("Spent this session {spend}"))
-                    .size(t::CAPTION)
-                    .color(t::TEXT_MUTED),
-            );
-            probe::identify(&spent, "spend.session");
-            // Until a turn has run on a model, the configured one stands in,
-            // and the control's value tells which it is.
-            let model = self.workspace.agent.status(|s| s.model.clone());
-            let (model, source) = if model.is_empty() {
-                let configured = &crate::config::get().roles.producer;
-                (
-                    crate::config::model_short(configured).to_string(),
-                    "configured",
-                )
-            } else {
-                (model, "reported")
-            };
-            let shown = ui.label(RichText::new(&model).size(t::CAPTION).color(t::TEXT));
-            shown.ctx.accesskit_node_builder(shown.id, |node| {
-                node.set_label(model.as_str());
-                node.set_value(source);
-            });
-            probe::identify(&shown.on_hover_text("The Producer's model"), "spend.model");
+            session_spend(ui);
         })
         .response
         .rect;
@@ -354,16 +350,11 @@ impl Shell {
         ui.advance_cursor_after_rect(full);
     }
 
-    /// Load as a bar and its share, late blocks, rate and frames; a click
-    /// opens the audio setup. With `words`, also the rate and the captions;
-    /// then their width.
+    /// A click on the load meter opens Studio Audio. Return the caption's
+    /// width when there is room for it.
     fn engine_readout(&mut self, ui: &mut Ui, words: bool) -> Option<f32> {
         let engine = &self.workspace.engine;
         let line = engine.stats.as_ref().map(|s| s.line()).unwrap_or_default();
-        let audio = engine
-            .audio
-            .info()
-            .map_or_else(|| "Audio off".into(), |a| rate(a.sample_rate, a.frames));
         let caption = |ui: &mut Ui, text: &str| {
             if !words {
                 return 0.0;
@@ -379,9 +370,9 @@ impl Shell {
         };
         let mut said = 0.0;
         let group = ui.scope(|ui| {
-            said += caption(ui, &audio);
-            ui.label(value(line.late_blocks.to_string()));
-            said += caption(ui, "Late blocks");
+            if line.late_blocks > 0 {
+                ui.label(value(format!("{} late", line.late_blocks)).color(t::METER_HOT));
+            }
             ui.label(value(format!("{:.0} %", line.load * 100.0)));
             let (bar, _) =
                 ui.allocate_exact_size(vec2(t::LOAD_BAR_WIDTH, t::LOAD_BAR_HEIGHT), Sense::hover());
@@ -402,11 +393,7 @@ impl Shell {
             Id::unique("engine.status"),
             Sense::click(),
         );
-        let name = format!(
-            "{audio}, load {:.0} %, {} late blocks",
-            line.load * 100.0,
-            line.late_blocks
-        );
+        let name = engine_summary(line.load, line.late_blocks);
         open.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, &name));
         probe::identify(&open, "engine.status");
         let api = self.api.as_deref().unwrap_or("API off");
@@ -499,13 +486,13 @@ mod tests {
         assert_eq!(folder_status(&status), "storage error");
     }
 
-    /// Widths the top row measures with the reference tracks.
+    /// Representative widths for the reference tracks with no late blocks.
     const PARTS: Parts = Parts {
         left: 389.0,
         spare: 47.0,
         tiles: 158.0,
         readout: 108.0,
-        words: 185.0,
+        words: 34.0,
         name: 101.0,
     };
 
@@ -537,7 +524,15 @@ mod tests {
         );
 
         let laptop = split(row(1280.0), PARTS);
-        assert!(!laptop.words && laptop.readout && laptop.spare && laptop.tiles && laptop.name);
+        assert!(laptop.words && laptop.readout && laptop.spare && laptop.tiles && laptop.name);
+        let narrower = split(row(1200.0), PARTS);
+        assert!(
+            !narrower.words
+                && narrower.readout
+                && narrower.spare
+                && narrower.tiles
+                && narrower.name
+        );
         assert!(laptop.ask >= t::ASK_MIN_WIDTH, "{laptop:?}");
 
         // At the least window everything gives way, the card's name last, so
@@ -582,8 +577,9 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_reads_in_kilohertz_and_frames() {
-        assert_eq!(rate(48_000, Some(256)), "48 kHz / 256");
-        assert_eq!(rate(44_100, None), "44.1 kHz / auto");
+    fn the_load_only_reports_late_blocks_when_any_occur() {
+        assert_eq!(engine_summary(0.12, 0), "Load 12 %");
+        assert_eq!(engine_summary(0.2, 1), "Load 20 %, 1 late block");
+        assert_eq!(engine_summary(0.15, 5), "Load 15 %, 5 late blocks");
     }
 }

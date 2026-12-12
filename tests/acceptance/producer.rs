@@ -131,21 +131,23 @@ pub fn billed(budget: f64) -> Opts {
     }
 }
 
-/// The model the top bar reports for the Producer's last turn (before any
-/// turn it names the configured one, which does not count) and what the
-/// session has spent, in dollars.
+/// Producer settings show the model only after a turn has reported it.
+/// Read it and the session spend in the same frame.
 fn turn_model(app: &App) -> (String, f64) {
+    app.expand_rail("band");
+    let settings = app.by_id("band.producer.settings");
+    if settings.toggled != Some(true) {
+        app.click(&settings);
+    }
     app.until("the model a turn ran on and the spend", 10.0, |a| {
         let tree = a.tree();
-        let model = tree.by_id("spend.model")?;
-        (model.value.as_deref() == Some("reported")).then_some(())?;
+        let model = tree.by_id("band.producer.model")?.name()?;
         let spent = report::spent_usd(tree.by_id("spend.session")?.name()?)?;
-        Some((model.label.clone()?, spent))
+        Some((model.to_owned(), spent))
     })
 }
 
-/// After a successful turn: the top bar names the real model that turn ran
-/// on, not a stand-in, and the session has spent something.
+/// A successful billed turn reports the real model and a positive cost.
 pub fn assert_real_model(app: &App) {
     let (model, spent) = turn_model(app);
     assert!(
@@ -154,8 +156,7 @@ pub fn assert_real_model(app: &App) {
     );
 }
 
-/// After a successful turn on the scripted stand-in: the top bar names it,
-/// and nothing was spent.
+/// A scripted turn reports its model and spends nothing.
 pub fn assert_stand_in(app: &App) {
     assert_eq!(turn_model(app), ("script".to_string(), 0.0));
 }
