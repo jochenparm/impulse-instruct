@@ -138,6 +138,12 @@ pub(super) fn pan_rail(ui: &mut Ui, pan: &mut f32) -> Response {
     rail
 }
 
+/// A retired or rejected first click cannot count toward a replacement's reset.
+pub(super) fn forget_pan_click(rail: &Response) {
+    rail.ctx
+        .data_mut(|d| d.remove::<bool>(rail.id.with("previous_pan_click")));
+}
+
 /// Hit-test the two releases. The final hover can come from a later move and
 /// egui also counts nearby clicks on opposite sides of a control boundary.
 fn pan_double_click(rail: &Response) -> bool {

@@ -32,6 +32,7 @@ impl PartialEq for Owner {
 #[derive(Clone)]
 struct Drag {
     widget: Id,
+    button: PointerButton,
     owner: Owner,
     value: f32,
 }
@@ -66,17 +67,32 @@ impl Edits {
         let response = draw(ui, &mut value);
         let pointer_down = response.is_pointer_button_down_on();
         let finished = response.drag_stopped() || response.clicked() || response.changed();
-        let owner = kit::press_target(&response, self.epoch, owner, pointer_down || finished)?;
+        let button = held.map(|d| d.button).unwrap_or_else(|| {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|e| match e {
+                        egui::Event::PointerButton { button, .. } => Some(*button),
+                        _ => None,
+                    })
+                    .unwrap_or(PointerButton::Primary)
+            })
+        });
+        let Some(owner) = kit::press_target(&response, self.epoch, owner, button) else {
+            crate::ui::mixer_routing::forget_pan_click(&response);
+            return None;
+        };
         let (pressed, down, released) = ui.input(|i| {
             (
-                i.pointer.button_pressed(PointerButton::Primary),
-                i.pointer.primary_down(),
-                i.pointer.button_released(PointerButton::Primary),
+                i.pointer.button_pressed(button),
+                i.pointer.any_down(),
+                i.pointer.button_released(button),
             )
         });
         if pressed && pointer_down {
             self.drag = Some(Drag {
                 widget: key,
+                button,
                 owner,
                 value,
             });
@@ -187,7 +203,9 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
         );
     }
     mixer.strip(ui, master, Channel::Master);
-    if !ui.input(|i| i.pointer.primary_down()) {
+    if let Some(drag) = &mixer.edits.drag
+        && !ui.input(|i| i.pointer.button_down(drag.button))
+    {
         mixer.edits.drag = None;
     }
     ui.data_mut(|d| d.insert_temp(key, mixer.edits));
