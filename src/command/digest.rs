@@ -415,6 +415,20 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             let key = project.key.map_or("the key".into(), |k| k.to_string());
             format!("folded {which} of {} into {key}", clip_name(*clip))
         }
+        Command::StampChord {
+            clip,
+            at,
+            root,
+            quality,
+            ..
+        } => {
+            let quality = format!("{quality:?}").to_lowercase();
+            format!(
+                "stamped a {} {quality} chord at tick {at} into {}",
+                note_name(*root),
+                clip_name(*clip)
+            )
+        }
         Command::Lock { target } => format!("locked {}", lock_name(*target)),
         Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
         Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),

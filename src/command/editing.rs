@@ -1,12 +1,12 @@
-//! Everyday clip edits: duplicate, quantize, transpose, humanize, split and
-//! fold to the project's scale.
+//! Everyday clip edits: duplicate, quantize, transpose, humanize, split,
+//! fold to the project's scale and stamp a chord.
 //! Each keeps note ids, so a selection survives the edit.
 
 use std::sync::Arc;
 
 use super::{
-    Author, Command, Created, MAX_CLIP_TICKS, Refusal, edit_clip, edit_track, invalid, sort_notes,
-    writable,
+    Author, Command, Created, MAX_CLIP_TICKS, NoteSpec, Refusal, edit_clip, edit_track, invalid,
+    sort_notes, with_notes, writable,
 };
 use crate::model::{AutoPoint, Automation, Clip, ClipId, Note, Project, TrackId};
 
@@ -116,6 +116,30 @@ pub(super) fn apply(
                         ..n
                     })
                 })
+            })?;
+        }
+        Command::StampChord {
+            clip,
+            at,
+            len,
+            root,
+            quality,
+            velocity,
+        } => {
+            let chord: Vec<NoteSpec> = crate::music::chord(*root, *quality)
+                .into_iter()
+                .map(|pitch| NoteSpec {
+                    start: *at,
+                    len: *len,
+                    pitch,
+                    vel: Some(*velocity),
+                    prob: None,
+                    ratchet: None,
+                    cond: None,
+                })
+                .collect();
+            project = edit_clip(project, author, *clip, |c| {
+                with_notes(c, c.notes.to_vec(), &chord)
             })?;
         }
         _ => unreachable!("not one of the clip edits: {cmd:?}"),

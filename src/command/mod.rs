@@ -458,6 +458,22 @@ pub enum Command {
         /// Ids of the notes to fold; every note when absent.
         ids: Option<Vec<u32>>,
     },
+    /// Add the notes of a chord to a clip in one step: `root` is the MIDI
+    /// note it is built on (60 = C4), the others stack above it as `quality`
+    /// says. Every note starts at tick `at` of the clip and lasts `len`
+    /// ticks.
+    StampChord {
+        clip: ClipId,
+        at: u32,
+        #[schemars(range(min = 1))]
+        len: u32,
+        #[schemars(range(max = 127))]
+        root: u8,
+        quality: crate::music::ChordQuality,
+        /// MIDI velocity 1..=127.
+        #[schemars(range(min = 1, max = 127))]
+        velocity: u8,
+    },
     Lock {
         target: LockTarget,
     },
@@ -1544,7 +1560,8 @@ pub fn apply(
         | Command::Transpose { .. }
         | Command::Humanize { .. }
         | Command::SplitClip { .. }
-        | Command::FoldToScale { .. } => {
+        | Command::FoldToScale { .. }
+        | Command::StampChord { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
         }
     }

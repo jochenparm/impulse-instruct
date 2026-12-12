@@ -135,7 +135,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     // Some notes of a clip by id, or every note.
     let note_id = 1 + rng.next(4);
     let some = maybe(rng, json!([note_id]));
-    match rng.next(83) {
+    match rng.next(84) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -275,6 +275,11 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
             json!({ "cmd": "set_key", "key": maybe(rng, key) })
         }
         81 => json!({ "cmd": "fold_to_scale", "clip": clip, "ids": some.clone() }),
+        // A root high enough to leave 0..=127 now and then is refused.
+        82 => json!({ "cmd": "stamp_chord", "clip": clip, "at": rng.next(16) * 240, "len": len,
+                      "root": 30 + rng.next(100),
+                      "quality": rng.of(&[json!("major"), json!("min7"), json!("dim")]),
+                      "velocity": 1 + rng.next(127) }),
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }
