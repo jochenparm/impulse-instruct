@@ -441,10 +441,12 @@ fn tempo_changes_are_set_replaced_and_removed_by_tick() {
         crate::model::TempoChange {
             tick: 960,
             bpm: 90.0,
+            ramp: false,
         },
         crate::model::TempoChange {
             tick: 480,
             bpm: 100.0,
+            ramp: false,
         },
     ];
     assert!(crate::command::check::check(&project).is_err());

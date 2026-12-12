@@ -338,13 +338,24 @@ pub(super) fn delete_time(
     let base = project.tempo.bpm;
     let changes = std::mem::take(&mut project.tempo_changes);
     let held = tempo_at(&changes, base, f64::from(end));
+    // A ramp cut at `from` goes on to the tempo the song resumes at; one cut
+    // at `end` goes on from there at its own slope.
+    let into = changes
+        .iter()
+        .find(|c| c.tick >= from)
+        .is_some_and(|c| c.ramp);
+    let onward = changes
+        .iter()
+        .find(|c| c.tick > end)
+        .is_some_and(|c| c.ramp);
     let mut kept: Vec<TempoChange> = changes.iter().filter(|c| c.tick < from).copied().collect();
-    if held != kept.last().map_or(base, |c| c.bpm) {
+    if held != kept.last().map_or(base, |c| c.bpm) || into || onward {
         match from {
             0 => project.tempo.bpm = held,
             _ => kept.push(TempoChange {
                 tick: from,
                 bpm: held,
+                ramp: into,
             }),
         }
     }

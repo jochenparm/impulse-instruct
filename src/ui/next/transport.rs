@@ -248,6 +248,7 @@ mod tests {
         view.session.project.tempo_changes.push(TempoChange {
             tick: 960,
             bpm: 130.0,
+            ramp: false,
         });
         let shown = |view: &View, audible_bpm| {
             handle.shared().clock.set_anchor(Anchor {
@@ -284,6 +285,7 @@ mod tests {
         session.project.tempo_changes.push(TempoChange {
             tick: 3840,
             bpm: 96.0,
+            ramp: false,
         });
         session.perf.playing = true;
         let (handle, _ports, _thread) = conductor::spawn(session, Box::new(|_| true));
@@ -297,6 +299,7 @@ mod tests {
                 cmds: vec![Command::SetTempoChange {
                     tick: 3840,
                     bpm: None,
+                    ramp: None,
                 }],
             })
             .recv_timeout(Duration::from_secs(3))
