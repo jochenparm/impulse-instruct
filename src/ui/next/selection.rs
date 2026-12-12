@@ -83,18 +83,54 @@ impl EditSelection {
         }
     }
 
+    /// Reconcile the shared selection with the project displayed in this frame.
+    /// Timeline can keep an optimistic placement selection until its edit is acknowledged.
+    pub fn retain_live_items(&mut self, project: &Project, prune_placements: bool) {
+        match &self.items {
+            Items::Clips(_) => self.retain_live_cells(project),
+            Items::Placements(placements) if prune_placements => {
+                let exists = |(track, p): &(TrackId, Placement)| {
+                    project
+                        .track(*track)
+                        .is_some_and(|t| t.timeline.contains(p))
+                };
+                if !placements.iter().all(exists) {
+                    let live = placements.iter().copied().filter(exists).collect();
+                    self.reconcile(|s| s.placements(live, false));
+                }
+            }
+            Items::Notes { clip, .. } | Items::Points { clip, .. } => {
+                if let Some((_, clip)) = project.clip(*clip) {
+                    self.retain_clip_items(clip);
+                } else {
+                    self.reconcile(Self::clear);
+                }
+            }
+            Items::Time { tracks, start, end }
+                if tracks.iter().any(|id| project.track(*id).is_none()) =>
+            {
+                let tracks = tracks
+                    .iter()
+                    .copied()
+                    .filter(|id| project.track(*id).is_some())
+                    .collect();
+                let (start, end) = (*start, *end);
+                self.reconcile(|s| s.time(tracks, start, end));
+            }
+            _ => {}
+        }
+    }
+
     pub fn retain_clip_items(&mut self, clip: &Clip) {
         match &mut self.items {
             Items::Notes {
                 clip: selected,
                 ids,
             } if *selected == clip.id && !ids.is_empty() => {
-                *ids = clip
-                    .notes
-                    .iter()
-                    .filter(|n| ids.contains(&n.id))
-                    .map(|n| n.id)
-                    .collect();
+                let live = clip.notes.iter().filter(|n| ids.contains(&n.id));
+                if live.clone().count() != ids.len() {
+                    *ids = live.map(|n| n.id).collect();
+                }
             }
             Items::Points {
                 clip: selected,

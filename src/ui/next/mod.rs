@@ -166,13 +166,12 @@ impl eframe::App for Shell {
                 }
             });
         }
-        let project = self.workspace.timeline.displayed_project(
+        self.workspace.timeline.refresh_selection(
             &view,
             self.workspace.handle.clock().1,
             &mut self.workspace.selection,
             &mut self.window.detail,
         );
-        self.workspace.selection.retain_live_cells(project);
         super::discard_previous_input(root, changed, &mut self.previous_input_held);
         let playing = view.session.perf.playing;
         root.ctx()

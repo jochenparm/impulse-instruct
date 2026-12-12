@@ -465,13 +465,13 @@ impl Timeline {
 
     // A prepared edit can already be in the conductor's session while the window
     // still shows the preceding bar. Keep its menu and selection on the same frame.
-    pub(super) fn displayed_project<'v>(
+    pub(super) fn refresh_selection(
         &mut self,
-        view: &'v View,
+        view: &View,
         tick: f64,
         selection: &mut EditSelection,
         detail: &mut bool,
-    ) -> &'v Project {
+    ) {
         self.changes.retain(|reply| match reply.try_recv() {
             Ok(Ok(done)) => {
                 if let Some(crate::command::Created::Track(track)) = done.created.first() {
@@ -487,22 +487,11 @@ impl Timeline {
             Err(crossbeam_channel::TryRecvError::Empty) => true,
             _ => false,
         });
-        let project = view.project_at(tick);
-        if self.changes.is_empty()
-            && let Items::Placements(placements) = &selection.items
-        {
-            let exists = |(track, p): &(TrackId, Placement)| {
-                project
-                    .track(*track)
-                    .is_some_and(|t| t.timeline.contains(p))
-            };
-            if !placements.iter().all(exists) {
-                let live = placements.iter().copied().filter(exists).collect();
-                selection.reconcile(|s| s.placements(live, false));
-                self.follow_placement(selection);
-            }
+        let old_cursor = selection.cursor;
+        selection.retain_live_items(view.project_at(tick), self.changes.is_empty());
+        if old_cursor != selection.cursor {
+            self.follow_placement(selection);
         }
-        project
     }
 
     /// Only the original gesture may move this placement. Its release frame still

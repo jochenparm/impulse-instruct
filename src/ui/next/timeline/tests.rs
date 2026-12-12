@@ -323,7 +323,8 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
 
     let mut detail = false;
     for (tick, landed) in [(3839.9, false), (3840.0, true)] {
-        let project = timeline.displayed_project(&view, tick, &mut selection, &mut detail);
+        timeline.refresh_selection(&view, tick, &mut selection, &mut detail);
+        let project = view.project_at(tick);
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(Default::default(), |ui| {
