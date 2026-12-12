@@ -790,6 +790,59 @@ impl App {
         size
     }
 
+    fn has_microphone_stream(&self) -> bool {
+        let pid = self
+            .pid()
+            .expect("the app's process")
+            .as_raw_nonzero()
+            .to_string();
+        let reply = Command::new("pactl")
+            .args(["--format=json", "list", "source-outputs"])
+            .env_clear()
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .output()
+            .expect("list the private PulseAudio recording streams");
+        assert!(
+            reply.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        let streams: Vec<Value> = serde_json::from_slice(&reply.stdout).expect("recording streams");
+        streams
+            .iter()
+            .any(|stream| stream["properties"]["application.process.id"] == pid)
+    }
+
+    /// Minimize this window during a drag and deliver the release to a different client.
+    pub fn release_over_peer_while_minimized(&self, peer: &App) {
+        let own = self.window();
+        assert!(self.display.primary_down());
+        self.until("the Talk window to own the microphone stream", 5.0, |a| {
+            a.has_microphone_stream().then_some(())
+        });
+        self.display.minimize(own);
+        self.until("the original window to minimize", 5.0, |a| {
+            (!a.display.viewable(own)).then_some(())
+        });
+        self.until(
+            "the microphone stream to close while the window is minimized",
+            5.0,
+            |a| (!a.display.viewable(own) && !a.has_microphone_stream()).then_some(()),
+        );
+        peer.focus();
+        peer.hover(&peer.by_id("ask.input"));
+        assert!(!self.display.viewable(own));
+        assert!(self.display.primary_down());
+        peer.display.button(1, false);
+        peer.display.sync();
+        assert!(!self.display.primary_down());
+        self.focus();
+        self.until("the original window to return", 5.0, |a| {
+            a.display.viewable(own).then_some(())
+        });
+        self.wait_frames(self.frame());
+    }
+
     /// Give the window a `width` by `height` client and wait until it draws at that size.
     pub fn resize(&self, width: u16, height: u16) {
         let window = self.window();

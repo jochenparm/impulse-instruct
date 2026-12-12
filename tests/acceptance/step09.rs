@@ -107,6 +107,44 @@ fn ci_09_voice() {
 }
 
 #[test]
+#[ignore = "uses two windows on a private display and microphone: scripts/acceptance.sh"]
+fn local_09_minimized_talk() {
+    let app = App::start(Opts {
+        script: Some(script()),
+        ..Opts::default()
+    });
+    let peer = app.peer(Opts::default());
+    let silence = vec![0.0; sound::RATE as usize];
+    let talk = app.by_id("ask.talk");
+    app.drag_then(&talk, 0.0, 0.0, || {
+        app.by_id("ask.listening");
+        app.speak(&silence);
+        app.release_over_peer_while_minimized(&peer);
+        app.speak(&sound::sine(330.0, 1.0));
+        assert!(app.tree().by_id("ask.listening").is_none());
+    });
+    app.click(&app.by_id("ask.input"));
+    say(&app, &silence);
+    app.until("the new silent gesture to finish", 10.0, |a| {
+        (a.tree().by_id("ask.error")?.name()? == "Could not hear you: the clip is silent.")
+            .then_some(())
+    });
+    assert_eq!(
+        tempo(&app),
+        Some(120.0),
+        "speech after release reached the Producer"
+    );
+
+    app.drag_then(&app.by_id("ask.talk"), 0.0, 0.0, || {
+        app.by_id("ask.listening");
+        app.speak(&sound::sine(440.0, 1.0));
+    });
+    app.until("only the fresh Talk press submits speech", 20.0, |a| {
+        (tempo(a) == Some(83.0)).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "bills two Producer turns, a spoken line or two and a transcription: scripts/acceptance.sh --billed"]
 fn billed_09_voice() {
     let app = App::start(billed(0.15));

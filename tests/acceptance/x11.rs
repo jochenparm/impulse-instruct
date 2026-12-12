@@ -198,6 +198,31 @@ impl Display {
         (at.dst_x.into(), at.dst_y.into())
     }
 
+    pub fn minimize(&self, win: Window) {
+        // ICCCM WM_CHANGE_STATE with IconicState.
+        self.wm_request(win, self.atom("WM_CHANGE_STATE"), [3, 0, 0, 0, 0]);
+    }
+
+    pub fn viewable(&self, win: Window) -> bool {
+        self.conn
+            .get_window_attributes(win)
+            .expect("get window attributes")
+            .reply()
+            .expect("window attributes")
+            .map_state
+            == MapState::VIEWABLE
+    }
+
+    pub fn primary_down(&self) -> bool {
+        self.conn
+            .query_pointer(self.root)
+            .expect("query pointer")
+            .reply()
+            .expect("pointer state")
+            .mask
+            .contains(xproto::KeyButMask::BUTTON1)
+    }
+
     /// Asks the window manager to focus `win`; true once it has.
     pub fn activate(&self, win: Window) -> bool {
         let active = self.atom("_NET_ACTIVE_WINDOW");
