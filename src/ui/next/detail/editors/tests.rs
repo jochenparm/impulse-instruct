@@ -73,17 +73,30 @@ fn frame_with_preview(
 ) -> probe::Snapshot {
     clip_frame(context, handle, view, events, upcoming, |ui, data| {
         let mut zoom = 1.0;
+        let id = egui::Id::unique("test.selection");
+        let mut selection =
+            ui.data_mut(|d| d.get_temp::<super::EditSelection>(id).unwrap_or_default());
         match editors.mode {
-            Mode::Roll => editors
-                .roll
-                .show(ui, data, &mut editors.viewport, &mut zoom, SIXTEENTH),
-            Mode::Steps => editors
-                .steps
-                .show(ui, data, &mut editors.viewport, &mut zoom),
-            Mode::Automation => editors
-                .automation
-                .show(ui, data, &mut editors.viewport, &mut zoom),
+            Mode::Roll => editors.roll.show(
+                ui,
+                data,
+                &mut editors.viewport,
+                &mut zoom,
+                SIXTEENTH,
+                &mut selection,
+            ),
+            Mode::Steps => {
+                editors
+                    .steps
+                    .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
+            }
+            Mode::Automation => {
+                editors
+                    .automation
+                    .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
+            }
         }
+        ui.data_mut(|d| d.insert_temp(id, selection));
     })
 }
 

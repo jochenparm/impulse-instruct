@@ -7,6 +7,7 @@ mod scale;
 mod steps;
 mod time;
 
+use super::super::selection::EditSelection;
 use super::{WindowState, Workspace};
 use crate::{
     command::{At, Author, Command, Transaction},
@@ -255,6 +256,7 @@ pub(super) fn show(
                         {
                             editors.roll.cancel_gesture();
                             editors.steps.cancel_gesture();
+                            editors.automation.select_on_open = mode == Mode::Automation;
                             editors.mode = mode;
                         }
                     }
@@ -351,15 +353,24 @@ pub(super) fn show(
                         if !editors.roll.tools.open {
                             editors.roll.tools.feedback(ui, &ctx);
                         }
-                        editors
-                            .roll
-                            .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid)
+                        editors.roll.show(
+                            ui,
+                            &ctx,
+                            viewport,
+                            &mut state.roll_zoom,
+                            *grid,
+                            selection,
+                        )
                     }
-                    Mode::Steps => editors.steps.show(ui, &ctx, viewport, &mut state.roll_zoom),
+                    Mode::Steps => {
+                        editors
+                            .steps
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
+                    }
                     Mode::Automation => {
                         editors
                             .automation
-                            .show(ui, &ctx, viewport, &mut state.roll_zoom)
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
                     }
                 }
             });

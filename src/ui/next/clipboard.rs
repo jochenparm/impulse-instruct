@@ -1,0 +1,277 @@
+//! Musical clipboard for the window. The payload owns its content and has no
+//! dependency on the source project's lifetime or its numeric object IDs.
+use super::{
+    Selection, Workspace,
+    selection::{Cursor, EditSelection, Items},
+};
+use crate::{
+    command::{At, Author, Command, NoteSpec, Transaction},
+    conductor::View,
+    model::{AutoPoint, Clip, ClipId, LockTarget, Note, ParamTarget, Project, Track, TrackId},
+};
+use paste::{editor_destination, writable};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone)]
+enum Device {
+    Instrument(Option<String>),
+    Insert(usize, String),
+}
+
+impl Device {
+    fn capture(track: &Track, target: ParamTarget) -> Option<Self> {
+        match target.insert {
+            None => Some(Self::Instrument(
+                track.instrument.as_ref().map(|i| i.plugin.clone()),
+            )),
+            Some(id) => track
+                .inserts
+                .iter()
+                .enumerate()
+                .find(|(_, i)| i.id == id)
+                .map(|(index, i)| Self::Insert(index, i.plugin.clone())),
+        }
+    }
+
+    fn destination(&self, track: Option<&Track>, id: u32) -> Option<ParamTarget> {
+        let insert = match self {
+            Self::Instrument(expected)
+                if expected.as_deref()
+                    == track
+                        .and_then(|t| t.instrument.as_ref())
+                        .map(|i| i.plugin.as_str()) =>
+            {
+                None
+            }
+            Self::Insert(index, key) => {
+                Some(track?.inserts.get(*index).filter(|i| i.plugin == *key)?.id)
+            }
+            _ => return None,
+        };
+        Some(ParamTarget { insert, id })
+    }
+}
+
+#[derive(Clone)]
+struct Material {
+    track_name: String,
+    role: crate::model::Role,
+    instrument: Option<String>,
+    inserts: Vec<String>,
+    clip: Arc<Clip>,
+    devices: Vec<Device>, // Same order as the immutable clip's automation lanes.
+}
+
+#[derive(Clone, Copy)]
+enum Location {
+    Unassigned,
+    Scene(usize),
+    Timeline { start: u32, len: u32, offset: u32 },
+}
+
+struct Entry {
+    track: usize,
+    content: usize,
+    location: Location,
+}
+
+enum Payload {
+    Clips {
+        materials: Vec<Material>,
+        entries: Vec<Entry>,
+    },
+    Notes(Vec<NoteSpec>),
+    Points {
+        device: Device,
+        id: u32,
+        points: Vec<AutoPoint>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Clipboard {
+    payload: Option<Payload>,
+    pending:
+        Vec<crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>>>,
+    notice: Option<String>,
+    system_text: Option<String>,
+    copy_pending: bool,
+}
+
+fn note_spec(n: &Note) -> NoteSpec {
+    NoteSpec {
+        start: n.start,
+        len: n.len,
+        pitch: n.pitch,
+        vel: Some(n.vel),
+        prob: Some(n.prob),
+        ratchet: Some(n.ratchet),
+        cond: Some(n.cond),
+    }
+}
+
+fn track_index(p: &Project, id: TrackId) -> Option<usize> {
+    p.tracks.iter().position(|t| t.id == id)
+}
+
+impl Clipboard {
+    pub fn reset_feedback(&mut self) {
+        self.pending.clear();
+        self.notice = None;
+    }
+    pub fn owns_text(&self, text: &str) -> bool {
+        self.system_text.as_deref() == Some(text)
+    }
+    pub fn finish(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.copy_pending)
+            && let Some(s) = &self.system_text
+        {
+            ctx.copy_text(s.clone());
+        }
+        self.pending.retain(|reply| match reply.try_recv() {
+            Ok(Err(why)) => {
+                self.notice = Some(why.to_string());
+                false
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => true,
+            _ => false,
+        });
+        if let Some(why) = self.notice.as_deref() {
+            let mut open = true;
+            egui::Window::new("Paste")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    crate::ui::probe::identify(&ui.label(why), "edit.paste.reason");
+                });
+            if !open {
+                self.notice = None;
+            }
+        }
+    }
+}
+
+impl Workspace {
+    pub fn can_copy_selection(&self, view: &View) -> bool {
+        let p = view.project_at(self.handle.clock().1);
+        match &self.selection.items {
+            Items::None => false,
+            Items::Clips(cells) => cells.iter().any(|c| p.clip(c.clip).is_some()),
+            Items::Placements(ps) => ps
+                .iter()
+                .any(|(t, x)| p.track(*t).is_some_and(|t| t.timeline.contains(x))),
+            Items::Time { tracks, start, end } => {
+                tracks.iter().filter_map(|t| p.track(*t)).any(|t| {
+                    t.timeline
+                        .iter()
+                        .any(|x| u64::from(x.start) < *end && *start < u64::from(x.end()))
+                })
+            }
+            Items::Notes { clip, ids } => p
+                .clip(*clip)
+                .is_some_and(|(_, c)| c.notes.iter().any(|n| ids.contains(&n.id))),
+            Items::Points {
+                clip,
+                target,
+                ticks,
+            } => p.clip(*clip).is_some_and(|(_, c)| {
+                c.automation
+                    .iter()
+                    .find(|a| a.target == *target)
+                    .is_some_and(|a| a.points.iter().any(|pt| ticks.contains(&pt.tick)))
+            }),
+        }
+    }
+    pub fn copy_selection(&mut self, view: &View) -> bool {
+        if let Some(payload) = Payload::copy(
+            view.project_at(self.handle.clock().1),
+            &self.selection.items,
+        ) {
+            self.clipboard.payload = Some(payload);
+            self.clipboard.system_text = Some(format!(
+                "Kapellmeister selection in window {}",
+                std::process::id()
+            ));
+            self.clipboard.copy_pending = true;
+            self.clipboard.notice = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn can_paste_selection(&self, view: &View) -> bool {
+        let p = view.project_at(self.handle.clock().1);
+        match &self.clipboard.payload {
+            None => false,
+            Some(Payload::Clips { .. }) => match self.selection.focus {
+                Selection::Track(t) | Selection::Clip(t, _) => {
+                    p.track(t).is_some() && writable(p, t, None).is_some()
+                }
+                Selection::None => true,
+            },
+            Some(_) => editor_destination(p, &self.selection)
+                .is_some_and(|(t, c, _)| writable(p, t.id, Some(c.id)).is_some()),
+        }
+    }
+    pub fn paste_selection(&mut self, view: &View) -> bool {
+        let p = view.project_at(self.handle.clock().1);
+        let Some(payload) = &self.clipboard.payload else {
+            return false;
+        };
+        let Some(cmds) = self
+            .can_paste_selection(view)
+            .then(|| payload.plan(p, &self.selection))
+            .flatten()
+        else {
+            self.clipboard.notice =
+                Some("Choose an unlocked destination compatible with the copied selection.".into());
+            return false;
+        };
+        self.clipboard.notice = None;
+        let reply = submit_paste(&self.handle, view.epoch(), p, cmds);
+        self.clipboard.pending.push(reply);
+        true
+    }
+}
+
+/// The snapshot may have been replaced between painting a destination and applying
+/// the keystroke. Restored object numbers alone cannot identify its allocations.
+fn submit_paste(
+    handle: &crate::conductor::Handle,
+    epoch: u64,
+    p: &Project,
+    cmds: Vec<Command>,
+) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
+    let revision = p.rev;
+    let owners = p.tracks.clone();
+    let scenes = p.scenes.clone();
+    handle.submit_checked(
+        epoch,
+        Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Paste".into(),
+            cmds,
+        },
+        "The paste destination changed",
+        move |now| {
+            now.rev == revision
+                && owners.len() == now.tracks.len()
+                && scenes.len() == now.scenes.len()
+                && owners
+                    .iter()
+                    .zip(&now.tracks)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+                && scenes
+                    .iter()
+                    .zip(&now.scenes)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+        },
+    )
+}
+
+mod capture;
+mod paste;
+#[cfg(test)]
+mod tests;

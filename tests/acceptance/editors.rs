@@ -387,6 +387,23 @@ fn ci_next_clip_editors() {
     app.shot("clip-automation");
 
     app.click(&app.by_id(&key("roll")));
+    // The automation points now own the edit selection. Select both notes in the roll.
+    assert_ne!(select(&notes[0]).toggled, Some(true));
+    app.click(&select(&notes[0]));
+    {
+        let _shift = app.hold("shift");
+        app.click(&select(&notes[1]));
+    }
+    app.until("both notes selected in the roll", 5.0, |app| {
+        let tree = app.tree();
+        notes
+            .iter()
+            .all(|n| {
+                tree.by_id(&key(&format!("note.{}.select", n["id"])))
+                    .is_some_and(|node| node.toggled == Some(true))
+            })
+            .then_some(())
+    });
     let original = select(&notes[0]);
     let original_left = original.bounds.unwrap()[0];
     {

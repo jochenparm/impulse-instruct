@@ -17,9 +17,9 @@ use crate::{
     model::{InsertId, ModTarget, StripRef, Track, TrackId},
     ui::{
         next::{
-            Selection,
             devices::{self, Device, Gesture, Place},
             kit,
+            selection::EditSelection,
             state::DragPayload,
             style, tokens,
         },
@@ -124,7 +124,7 @@ impl Devices {
         engine: &EngineApi,
         id: TrackId,
         view: &View,
-        selection: &mut Selection,
+        selection: &mut EditSelection,
     ) {
         let project = &view.session.project;
         let Some(track) = project.track(id) else {

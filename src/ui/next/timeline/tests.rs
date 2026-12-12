@@ -294,11 +294,9 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     let initial = handle.view();
     let bass = TrackId(0);
     let placed = initial.session.project.tracks[0].timeline[0];
-    let selection = Selection::Clip(bass, placed.clip);
-    let mut timeline = Timeline {
-        selected: Some((bass, placed)),
-        ..Timeline::default()
-    };
+    let mut selection = EditSelection::default();
+    selection.placement(bass, placed, false);
+    let mut timeline = Timeline::default();
 
     // The conductor prepares the next bar before the playhead actually crosses it.
     handle.shared().clock.set(true, 3648.0);
@@ -320,11 +318,11 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     assert_eq!(view.session.project.tracks.len(), 2);
 
     for (tick, landed) in [(3839.9, false), (3840.0, true)] {
-        let project = timeline.displayed_project(&view, tick, selection);
+        let project = timeline.displayed_project(&view, tick, &mut selection);
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            timeline.placements(ui, &handle, view.epoch(), project, selection)
+            timeline.placements(ui, &handle, view.epoch(), project, &mut selection)
         });
         out.textures_delta.clear();
         let tree = out.platform_output.accesskit_update.unwrap();
@@ -333,7 +331,7 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
         assert_eq!(visible("timeline.placement.place"), !landed);
         assert_eq!(visible("timeline.placement.edit"), !landed);
         assert_eq!(visible("timeline.placement.remove"), !landed);
-        assert_eq!(timeline.selected.is_some(), !landed);
+        assert_eq!(selection.has_placement(bass, placed), !landed);
     }
 }
 
