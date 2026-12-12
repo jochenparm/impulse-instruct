@@ -519,12 +519,29 @@ fn lock_name(target: LockTarget) -> String {
 }
 
 /// The log entry for `tx`, applied to `before` and producing revision `rev`.
+/// Each command is described against the project as the commands before it
+/// left it, so a fold after a key change names the new key.
 pub fn log_entry(tx: &Transaction, before: &Project, rev: u64) -> LogEntry {
+    let mut project = before.clone();
+    let mut lines = Vec::with_capacity(tx.cmds.len());
+    for (i, cmd) in tx.cmds.iter().enumerate() {
+        lines.push(describe(cmd, &project));
+        if i + 1 < tx.cmds.len() {
+            // What plays never changes the project, so no performance is needed.
+            let session = super::Session {
+                project: project.clone(),
+                perf: Performance::default(),
+            };
+            if let Ok((next, _)) = super::apply(session, cmd, &tx.author, 0) {
+                project = next.project;
+            }
+        }
+    }
     LogEntry {
         rev,
         author: tx.author.clone(),
         label: tx.label.clone(),
-        lines: tx.cmds.iter().map(|c| describe(c, before)).collect(),
+        lines,
     }
 }
 
