@@ -32,15 +32,31 @@ impl Sounds {
             .collect()
     }
 
-    fn update(&mut self, project: &Project, capture: CapturedSounds) {
+    fn update(&mut self, project: &Project, mut capture: CapturedSounds) {
         let map = Arc::make_mut(&mut self.0);
-        if let Some(unavailable) = capture.unavailable {
-            map.retain(|key, (plugin, _)| unavailable.get(key) == Some(plugin));
-        }
         let owners = all_slots(project);
-        for (key, (plugin, bytes)) in capture.states {
-            if owners.get(&key).is_some_and(|owner| owner.1 == plugin) {
-                map.insert(key, (plugin, bytes));
+        if let Some(unavailable) = capture.unavailable {
+            map.retain(|key, (plugin, _)| owners.get(key).is_some_and(|o| o.1 == plugin));
+            for (key, (_, plugin, _)) in owners {
+                let supplied = capture.states.remove(&key).filter(|(p, _)| p == plugin);
+                if unavailable.get(&key).is_some_and(|p| p == plugin) {
+                    if let Some(seed) = supplied {
+                        map.entry(key).or_insert(seed);
+                    }
+                } else {
+                    map.insert(
+                        key,
+                        supplied.unwrap_or_else(|| (plugin.to_owned(), Arc::default())),
+                    );
+                }
+            }
+        } else {
+            for (key, (plugin, bytes)) in capture.states {
+                if owners.get(&key).is_some_and(|o| o.1 == plugin)
+                    && crate::projects::journal::keep_state(bytes.len(), false)
+                {
+                    map.insert(key, (plugin, bytes));
+                }
             }
         }
     }
