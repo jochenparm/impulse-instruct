@@ -559,7 +559,7 @@ impl Worker {
                             );
                             if self.history_enabled
                                 && self.writable()
-                                && self.catalog.cursor == Some(extra.parent)
+                                && self.live_step == Some(extra.parent)
                             {
                                 let step = JournalStep {
                                     id: extra.id,

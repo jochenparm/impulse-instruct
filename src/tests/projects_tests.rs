@@ -804,6 +804,15 @@ fn an_unusable_legacy_autosave_starts_a_fresh_epoch_and_preserves_the_original()
 
 #[test]
 fn undo_captures_the_live_source_sound_before_the_cursor_moves() {
+    check_departing_sound(false);
+}
+
+#[test]
+fn undo_keeps_the_captured_source_sound_behind_a_queued_parent() {
+    check_departing_sound(true);
+}
+
+fn check_departing_sound(block_parent: bool) {
     use super::journal_tests::git_out;
     if !have_git() {
         return;
@@ -825,10 +834,21 @@ fn undo_captures_the_live_source_sound_before_the_cursor_moves() {
             patch(1)
         })
     });
+    let folder = home.join("projects/Pad");
+    projects.checkpoint("Source", Author::User).unwrap();
+    let lock = folder.join(".git/index.lock");
+    if block_parent {
+        std::fs::File::create_new(&lock).unwrap();
+    }
     edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    if block_parent {
+        super::journal_tests::wait_until("parent write is queued", WAIT, || {
+            projects.status().error.is_some()
+        });
+        std::fs::remove_file(lock).unwrap();
+    }
     conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
     projects.close(WAIT).unwrap();
-    let folder = home.join("projects/Pad");
     let captured = git_out(
         &folder,
         &[
@@ -2465,5 +2485,52 @@ fn a_new_small_observation_supersedes_a_pending_large_sound_at_the_same_step() {
     assert_eq!(boundary.current_step, view.current_step);
     assert_eq!(boundary.history_sounds.seeds(), patch(1));
     p.close(WAIT).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_reopened_leaf_remains_the_redo_choice_after_undo_and_another_reopen() {
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("redo-after-second-restart");
+    let fork;
+    let latest;
+    {
+        let (h, p) = start(&home);
+        edit(&h, vec![Command::SetTempo { bpm: 101.0 }]);
+        fork = h.view().current_step;
+        edit(&h, vec![Command::SetTempo { bpm: 111.0 }]);
+        h.undo().recv_timeout(WAIT).unwrap().unwrap();
+        edit(&h, vec![Command::SetTempo { bpm: 119.0 }]);
+        h.undo().recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().current_step, fork);
+        edit(&h, vec![Command::SetTempo { bpm: 123.0 }]);
+        latest = h.view().current_step;
+        p.close(WAIT).unwrap();
+    }
+    {
+        let (h, p) = start(&home);
+        assert_eq!(h.view().current_step, latest);
+
+        h.undo().recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().current_step, fork);
+        let view = h.view();
+        assert_eq!(
+            view.history_tree
+                .iter()
+                .find(|step| step.id == fork)
+                .unwrap()
+                .last_child,
+            Some(latest)
+        );
+        p.close(WAIT).unwrap();
+    }
+    let (h, p) = start(&home);
+    assert_eq!(h.view().current_step, fork);
+    h.redo().recv_timeout(WAIT).unwrap().unwrap();
+    let after = (h.view().current_step, h.view().session.project.tempo.bpm);
+    p.close(WAIT).unwrap();
+    assert_eq!(after, (latest, 123.0));
     std::fs::remove_dir_all(home).unwrap();
 }
