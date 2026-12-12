@@ -60,8 +60,8 @@ jobs:
       - &deps
         name: Install workspace and window dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
+          sudo .github/ci/ubuntu-apt update -q
+          sudo .github/ci/ubuntu-apt install -y --no-install-recommends \
             libasound2-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev \
             libxkbcommon-dev libxkbcommon-x11-0 libdbus-1-dev liblilv-dev lv2-dev pkg-config \
             xvfb xauth openbox x11-utils pulseaudio pulseaudio-utils libasound2-plugins \
@@ -73,7 +73,7 @@ jobs:
       - name: Enable the sequencer when the runner kernel provides it
         run: |
           if [[ ! -e /dev/snd/seq ]] && ! sudo modprobe snd-seq; then
-            if sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+            if sudo .github/ci/ubuntu-apt install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
               sudo modprobe snd-seq || echo '::notice::Hosted kernel has no ALSA sequencer'
             fi
           fi
