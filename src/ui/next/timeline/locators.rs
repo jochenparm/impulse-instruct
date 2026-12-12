@@ -164,6 +164,7 @@ impl Timeline {
         response: &Response,
         axis: Axis,
         source: &header::Source<'_>,
+        selection: &mut EditSelection,
     ) {
         if response.secondary_clicked()
             && let Some(p) = response.interact_pointer_pos()
@@ -187,7 +188,7 @@ impl Timeline {
                 .on_hover_text(entry.tip(ui.ctx()))
                 .clicked()
             {
-                self.cursor = tick;
+                self.set_insertion(tick, source.project, selection);
                 self.add_at_cursor(source.handle, source.project);
                 self.locator_at = None;
                 ui.close();
@@ -195,7 +196,13 @@ impl Timeline {
         });
     }
 
-    pub(super) fn locators(&mut self, ui: &Ui, axis: Axis, source: &header::Source<'_>) {
+    pub(super) fn locators(
+        &mut self,
+        ui: &Ui,
+        axis: Axis,
+        source: &header::Source<'_>,
+        selection: &mut EditSelection,
+    ) {
         let header::Source {
             project,
             handle,
@@ -218,12 +225,12 @@ impl Timeline {
             "timeline.loop.brace",
             "Loop brace · drag to create, move or resize",
         );
-        self.locator_context(&lp, axis, source);
+        self.locator_context(&lp, axis, source, selection);
         let tick = ui.ctx().pointer_latest_pos().map(|pos| axis.at(pos.x));
         if self.ruler_drag.as_ref().is_some_and(|d| d.epoch != epoch) {
             self.ruler_drag = None;
         }
-        let flag_stopped = self.flags(ui, axis, source, grid);
+        let flag_stopped = self.flags(ui, axis, source, grid, selection);
         if lp.is_pointer_button_down_on()
             && ui.input(|i| i.pointer.primary_pressed())
             && let Some(p) = lp.interact_pointer_pos()
@@ -306,7 +313,14 @@ impl Timeline {
         }
     }
 
-    fn flags(&mut self, ui: &Ui, axis: Axis, source: &header::Source<'_>, grid: u32) -> bool {
+    fn flags(
+        &mut self,
+        ui: &Ui,
+        axis: Axis,
+        source: &header::Source<'_>,
+        grid: u32,
+        selection: &mut EditSelection,
+    ) -> bool {
         let row = axis.rect;
         let mut stopped = false;
         let paint = ui.painter_at(row);
@@ -373,7 +387,7 @@ impl Timeline {
                 self.locator_actions(&flag, source);
             }
             if flag.clicked() {
-                self.cursor = m.tick;
+                self.set_insertion(m.tick, source.project, selection);
             }
             stopped |= flag.drag_stopped();
         }
