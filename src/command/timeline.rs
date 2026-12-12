@@ -462,24 +462,34 @@ pub(super) fn delete_time(
     let base = project.tempo.bpm;
     let changes = std::mem::take(&mut project.tempo_changes);
     let held = tempo_at(&changes, base, f64::from(end));
-    // A ramp cut at `from` goes on to the tempo the song resumes at; one cut
-    // at `end` goes on from there at its own slope.
-    let into = changes
-        .iter()
-        .find(|c| c.tick >= from)
-        .is_some_and(|c| c.ramp);
-    let onward = changes
-        .iter()
-        .find(|c| c.tick > end)
-        .is_some_and(|c| c.ramp);
     let mut kept: Vec<TempoChange> = changes.iter().filter(|c| c.tick < from).copied().collect();
-    if held != kept.last().map_or(base, |c| c.bpm) || into || onward {
-        match from {
+    // The music before the cut keeps its tempo: a ramp into the cut still
+    // arrives there on its own line.
+    let into = from > 0 && (changes.iter().find(|c| c.tick >= from)).is_some_and(|c| c.ramp);
+    if into {
+        let bpm = tempo_at(&changes, base, f64::from(from));
+        kept.push(TempoChange {
+            tick: from,
+            bpm,
+            ramp: true,
+        });
+    }
+    // After it the song jumps to the tempo at the cut's end, and a ramp out
+    // of the cut's end goes on from there at its own slope.
+    // shortcut: one change a tick, so after a ramp into the cut that jump
+    // comes a tick late; give a change a second tempo to land it on the cut.
+    let resume = from + u32::from(into);
+    let onward = (changes.iter().find(|c| c.tick > end)).is_some_and(|c| c.ramp);
+    let playing = kept.last().map_or(base, |c| c.bpm);
+    // A change a tick after the cut's end moves there and decides it.
+    let free = !into || changes.iter().all(|c| Some(c.tick) != end.checked_add(1));
+    if (held != playing || onward && !into) && free {
+        match resume {
             0 => project.tempo.bpm = held,
             _ => kept.push(TempoChange {
-                tick: from,
+                tick: resume,
                 bpm: held,
-                ramp: into,
+                ramp: false,
             }),
         }
     }
