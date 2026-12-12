@@ -384,6 +384,36 @@ fn rolls_starting_on_the_same_pitch_and_sample_sound_one_attack() {
 }
 
 #[test]
+fn a_full_event_buffer_keeps_the_release_for_the_roll_it_started() {
+    let mut first = n(1, 0, 32, 41);
+    first.ratchet = 2;
+    let mut second = n(2, 4, 28, 41);
+    second.ratchet = 2;
+    let cur = snap(120.0, 0.0, BAR, vec![first, second]);
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    state.end_at(Some(31.0));
+    let mut out = Events::with_capacity(1);
+
+    render_block(&cur, None, &mut state, 32, 1920.0, &mut out);
+    assert_eq!(
+        out.as_slice()[0].kind,
+        EventKind::NoteOn {
+            pitch: 41,
+            vel: 100
+        }
+    );
+    assert!(out.dropped > 0);
+    assert!(!state.playing);
+
+    render_block(&cur, None, &mut state, 32, 1920.0, &mut out);
+    assert_eq!(out.as_slice().len(), 1);
+    assert_eq!(out.as_slice()[0].kind, EventKind::NoteOff { pitch: 41 });
+    assert_eq!(out.as_slice()[0].frame, 0);
+    assert_eq!(state.sounding(), 0);
+}
+
+#[test]
 fn stopping_ends_every_sounding_note_at_once() {
     let mut state = RenderState::default();
     state.play_from(0.0);
