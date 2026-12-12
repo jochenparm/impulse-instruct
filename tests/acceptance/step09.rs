@@ -1,6 +1,5 @@
-//! Step 9: talking to the Producer in the new window. A clip spoken while F9
-//! is held is heard, carried out and answered aloud on the output; a silent
-//! one is refused.
+//! Step 9: hold F9 or the Talk button to speak to the Producer. A spoken
+//! request is carried out and answered aloud. A silent clip is refused.
 
 use serde_json::{Value, json};
 
@@ -14,10 +13,12 @@ use crate::sound;
 fn script() -> Value {
     json!({
         "producer": [
+            { "calls": [["set_tempo", { "bpm": 83 }]] },
+            { "text": "The tempo is 83." },
             { "calls": [["set_tempo", { "bpm": 97 }], ["say", { "text": "Ninety-seven it is." }]] },
             { "text": "The tempo is 97." },
         ],
-        "heard": ["set the tempo to ninety seven"],
+        "heard": ["set the tempo to eighty three", "set the tempo to ninety seven"],
     })
 }
 
@@ -70,10 +71,28 @@ fn ci_09_voice() {
     });
     assert_eq!(tempo(&app), Some(120.0));
 
+    say(&app, &sound::sine(220.0, 1.0));
+    app.until("the command spoken through F9", 20.0, |a| {
+        (tempo(a) == Some(83.0)).then_some(())
+    });
+
     reset_meters(&app);
     let recording = app.start_recording();
-    say(&app, &sound::sine(330.0, 1.0));
-    app.until("the spoken tempo", 20.0, |a| {
+    app.resize(800, 500);
+    let talk = app.by_id("ask.talk");
+    app.drag_then(&talk, 0.0, 0.0, || {
+        app.until("the Talk button opens the microphone", 5.0, |a| {
+            (a.tree().by_id("ask.listening")?.name()? == "Listening").then_some(())
+        });
+        app.speak(&sound::sine(330.0, 1.0));
+        app.right_click(&talk);
+        assert!(
+            app.tree().by_id("ask.listening").is_some(),
+            "releasing the secondary button stopped the primary Talk hold"
+        );
+        assert_eq!(tempo(&app), Some(83.0), "submitted before primary release");
+    });
+    app.until("the command spoken through the Talk button", 20.0, |a| {
         (tempo(a) == Some(97.0)).then_some(())
     });
     assert_stand_in(&app);
@@ -85,6 +104,44 @@ fn ci_09_voice() {
     assert!(peak > 0.01, "the answer is silent (peak {peak})");
     let hz = sound::pitch_hz(answer, sound::RATE).expect("a pitch in the answer");
     assert!((hz - 880.0).abs() < 8.8, "the answer sounds at {hz} Hz");
+}
+
+#[test]
+#[ignore = "uses two windows on a private display and microphone: scripts/acceptance.sh"]
+fn local_09_minimized_talk() {
+    let app = App::start(Opts {
+        script: Some(script()),
+        ..Opts::default()
+    });
+    let peer = app.peer(Opts::default());
+    let silence = vec![0.0; sound::RATE as usize];
+    let talk = app.by_id("ask.talk");
+    app.drag_then(&talk, 0.0, 0.0, || {
+        app.by_id("ask.listening");
+        app.speak(&silence);
+        app.release_over_peer_while_minimized(&peer);
+        app.speak(&sound::sine(330.0, 1.0));
+        assert!(app.tree().by_id("ask.listening").is_none());
+    });
+    app.click(&app.by_id("ask.input"));
+    say(&app, &silence);
+    app.until("the new silent gesture to finish", 10.0, |a| {
+        (a.tree().by_id("ask.error")?.name()? == "Could not hear you: the clip is silent.")
+            .then_some(())
+    });
+    assert_eq!(
+        tempo(&app),
+        Some(120.0),
+        "speech after release reached the Producer"
+    );
+
+    app.drag_then(&app.by_id("ask.talk"), 0.0, 0.0, || {
+        app.by_id("ask.listening");
+        app.speak(&sound::sine(440.0, 1.0));
+    });
+    app.until("only the fresh Talk press submits speech", 20.0, |a| {
+        (tempo(a) == Some(83.0)).then_some(())
+    });
 }
 
 #[test]

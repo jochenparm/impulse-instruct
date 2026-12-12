@@ -232,6 +232,10 @@ pub(super) struct Line {
 }
 
 impl Line {
+    pub(super) fn observe_window(&mut self, input: &egui::RawInput) {
+        self.talk.observe_window(input);
+    }
+
     /// The line as a recessed pill: speech mark, the field, what happened to
     /// the last entry, a stop while a request runs, the Ctrl K cap and the
     /// hold-to-talk pill. `epoch` is the project the window shows.
