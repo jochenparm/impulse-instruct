@@ -392,3 +392,70 @@ fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
     assert_eq!(work.selection, EditSelection::default());
     assert!(!work.can_copy_selection(&view));
 }
+
+#[test]
+fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(Session::default(), serde_json::from_value(json!([
+        {"cmd":"add_track","name":"Bass"},{"cmd":"add_track","name":"Keys"},
+        {"cmd":"add_clip","track":0,"name":"Pulse"},{"cmd":"add_clip","track":1,"name":"Arp"},
+        {"cmd":"add_scene","name":"First"},{"cmd":"set_scene_clip","track":0,"scene":4,"clip":2},
+        {"cmd":"set_scene_clip","track":1,"scene":4,"clip":3}
+    ])).unwrap());
+    let scene = SceneId(4);
+    let cell = |track, clip| Cell {
+        track: TrackId(track),
+        clip: ClipId(clip),
+        scene: Some(scene),
+    };
+    let bass = cell(0, 2);
+    let keys = cell(1, 3);
+    let mut selected = EditSelection::default();
+    selected.cells(vec![bass, keys], false);
+    let copied = Payload::copy(&source.project, &Items::Clips(vec![bass])).unwrap();
+    let tick = 23_040;
+    selected.choose_insertion(&source.project, tick);
+
+    let unassign = |cell: Cell| Command::SetSceneClip {
+        scene,
+        track: cell.track,
+        clip: None,
+    };
+    for (removed, remaining) in [(keys, bass), (bass, keys)] {
+        let changed = apply(source.clone(), vec![unassign(removed)]);
+        let mut current = selected.clone();
+        current.retain_live_cells(&changed.project);
+        assert_eq!(current.items, Items::Clips(vec![remaining]));
+        assert_eq!(
+            current.focus,
+            Selection::Clip(remaining.track, remaining.clip)
+        );
+        let check = |s: &Session, selection: &EditSelection| {
+            let pasted = apply(s.clone(), copied.plan(&s.project, selection).unwrap());
+            assert_eq!(pasted.project.scenes, s.project.scenes);
+            let placements = &pasted.project.track(bass.track).unwrap().timeline;
+            assert_eq!(placements.len(), 1);
+            assert_eq!(placements[0].start, tick);
+            assert!(
+                pasted
+                    .project
+                    .track(keys.track)
+                    .unwrap()
+                    .timeline
+                    .is_empty()
+            );
+        };
+        check(&changed, &current);
+
+        let empty = apply(changed, vec![unassign(remaining)]);
+        current.retain_live_cells(&empty.project);
+        assert_eq!(current.items, Items::None);
+        assert_eq!(current.focus, Selection::None);
+        check(&empty, &current);
+
+        let missing = apply(empty, vec![Command::RemoveTrack { track: bass.track }]);
+        assert!(copied.plan(&missing.project, &current).is_none());
+    }
+}
