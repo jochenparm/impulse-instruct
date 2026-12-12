@@ -1610,10 +1610,9 @@ impl Conductor {
                 if self
                     .sounds
                     .settled(&event, self.epoch(), self.session.project.rev)
+                    && self.history.settle(&self.session.project, &event)
                 {
-                    if self.history.settle(&self.session.project, &event) {
-                        self.sound_step("Update plugin sounds".into());
-                    }
+                    self.sound_step("Update plugin sounds".into());
                 }
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
