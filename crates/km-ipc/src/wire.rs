@@ -128,6 +128,9 @@ pub enum Notice {
     ParamEdit {
         id: u32,
         edit: Edit,
+        /// When the host observed the edit, on the shared monotonic clock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ns: Option<u64>,
     },
     /// The plugin's parameter list or their values changed wholesale (a
     /// preset was loaded in its window): read them again.
@@ -230,6 +233,36 @@ pub fn write_frame<W: Write>(w: &mut W, message: &Message, blob: &[u8]) -> io::R
     w.write_all(&json)?;
     w.write_all(blob)?;
     w.flush()
+}
+
+#[test]
+fn param_edit_frames_work_with_or_without_a_callback_time() {
+    let notice = |at_ns| Message::Notice {
+        body: Notice::ParamEdit {
+            id: 7,
+            edit: Edit::Begin,
+            at_ns,
+        },
+    };
+    let mut old = Vec::new();
+    write_frame(&mut old, &notice(None), &[]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&old[8..]).unwrap();
+    assert!(json["body"].get("at_ns").is_none());
+    assert_eq!(read_frame(&mut old.as_slice()).unwrap().0, notice(None));
+
+    #[derive(Deserialize)]
+    #[serde(tag = "notice", rename_all = "snake_case")]
+    enum PreviousNotice {
+        ParamEdit { id: u32, edit: Edit },
+    }
+
+    let mut new = Vec::new();
+    write_frame(&mut new, &notice(Some(42)), &[]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&new[8..]).unwrap();
+    let PreviousNotice::ParamEdit { id, edit } =
+        serde_json::from_value(json["body"].clone()).unwrap();
+    assert_eq!((id, edit), (7, Edit::Begin));
+    assert_eq!(read_frame(&mut new.as_slice()).unwrap().0, notice(Some(42)));
 }
 
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<(Message, Vec<u8>)> {

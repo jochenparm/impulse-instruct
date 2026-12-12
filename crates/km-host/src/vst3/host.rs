@@ -83,7 +83,7 @@ pub enum Gesture {
 
 #[derive(Default)]
 struct Pending {
-    edits: Vec<(u32, Gesture)>,
+    edits: Vec<(u32, Gesture, u64)>,
     /// To the audio thread while the plugin is active.
     to_audio: Option<Producer<Change>>,
 }
@@ -98,6 +98,7 @@ pub struct Handler {
 
 impl Handler {
     fn edit(&self, id: u32, gesture: Gesture) -> tresult {
+        let at_ns = km_ipc::handover::now_ns();
         let mut pending = lock(&self.pending);
         // The plugin does not apply its controller's edits to its processor
         // itself: the host passes them on with the next block.  A full ring
@@ -105,7 +106,7 @@ impl Handler {
         if let (Gesture::Value(value), Some(to_audio)) = (gesture, pending.to_audio.as_mut()) {
             let _ = to_audio.push((id, value));
         }
-        pending.edits.push((id, gesture));
+        pending.edits.push((id, gesture, at_ns));
         kResultOk
     }
 
@@ -137,7 +138,7 @@ impl Handler {
         }
     }
 
-    pub fn take_edits(&self) -> Vec<(u32, Gesture)> {
+    pub fn take_edits(&self) -> Vec<(u32, Gesture, u64)> {
         std::mem::take(&mut lock(&self.pending).edits)
     }
 
@@ -328,14 +329,9 @@ mod tests {
             assert_eq!(h.restartComponent(8), kResultOk);
             assert_eq!(h.restartComponent(1), kNotImplemented);
         }
-        assert_eq!(
-            handler.take_edits(),
-            [
-                (7, Gesture::Begin),
-                (7, Gesture::Value(0.25)),
-                (7, Gesture::End)
-            ]
-        );
+        assert!(matches!(handler.take_edits().as_slice(),
+            [(7, Gesture::Begin, first), (7, Gesture::Value(0.25), value), (7, Gesture::End, last)]
+                if *first > 0 && first <= value && value <= last));
         assert_eq!(rx.pop(), Ok((7, 0.25)));
         assert!(rx.pop().is_err());
         assert!(handler.wait_taken(Duration::ZERO));

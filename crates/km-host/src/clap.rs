@@ -83,7 +83,8 @@ struct Shared {
     audio_thread: AtomicUsize,
     callback: AtomicBool,
     restart: AtomicBool,
-    flush: AtomicBool,
+    /// Time of the first request in a batch, even when DSP is held across Undo.
+    flush_ns: AtomicU64,
     /// The main thread requests a final params.flush after destroying an editor.
     editor_flush: AtomicU32,
     /// The worker returned from params.flush; EditInbox separately confirms
@@ -110,7 +111,9 @@ impl SharedHandler<'_> for Shared {
 
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {
-        self.flush.store(true, Release);
+        let _ = self
+            .flush_ns
+            .compare_exchange(0, km_ipc::handover::now_ns(), Release, Relaxed);
     }
 }
 
@@ -316,7 +319,7 @@ fn edit_of(event: &UnknownEvent) -> Option<(u32, Edit)> {
     Some((id?.get(), edit))
 }
 
-type StampedEdit = (u64, u32, Edit);
+type StampedEdit = (u64, u32, Edit, u64);
 
 struct EditStream {
     generation: AtomicU64,
@@ -334,23 +337,40 @@ impl Default for EditStream {
 
 /// A process or flush owns one generation for its entire invocation.
 enum Edits<'a> {
-    Main(&'a mut Vec<Notice>),
-    Audio(&'a mut rtrb::Producer<StampedEdit>, &'a EditStream, u64),
+    Main(&'a mut Vec<Notice>, u64),
+    Audio(
+        &'a mut rtrb::Producer<StampedEdit>,
+        &'a EditStream,
+        u64,
+        u64,
+    ),
 }
 
 impl<'a> Edits<'a> {
-    fn audio(ring: &'a mut rtrb::Producer<StampedEdit>, stream: &'a EditStream) -> Self {
-        Self::Audio(ring, stream, stream.generation.load(Acquire))
+    fn audio(
+        ring: &'a mut rtrb::Producer<StampedEdit>,
+        stream: &'a EditStream,
+        flush_ns: u64,
+    ) -> Self {
+        Self::Audio(ring, stream, stream.generation.load(Acquire), flush_ns)
     }
 }
 
 impl OutputEventBuffer for Edits<'_> {
     fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
         if let Some((id, edit)) = edit_of(event) {
+            let at_ns = match *self {
+                Self::Main(_, 0) | Self::Audio(_, _, _, 0) => km_ipc::handover::now_ns(),
+                Self::Main(_, t) | Self::Audio(_, _, _, t) => t,
+            };
             match self {
-                Self::Main(notices) => notices.push(Notice::ParamEdit { id, edit }),
-                Self::Audio(ring, stream, generation) => {
-                    ring.push((*generation, id, edit)).map_err(|_| {
+                Self::Main(notices, _) => notices.push(Notice::ParamEdit {
+                    id,
+                    edit,
+                    at_ns: Some(at_ns),
+                }),
+                Self::Audio(ring, stream, generation, _) => {
+                    ring.push((*generation, id, edit, at_ns)).map_err(|_| {
                         stream.last_drop.fetch_max(*generation, Release);
                         TryPushError::new()
                     })?
@@ -381,8 +401,12 @@ impl EditInbox {
             self.notices.extend(
                 queued
                     .into_iter()
-                    .filter(|(generation, _, _)| *generation > self.retired)
-                    .map(|(_, id, edit)| Notice::ParamEdit { id, edit }),
+                    .filter(|(generation, ..)| *generation > self.retired)
+                    .map(|(_, id, edit, at_ns)| Notice::ParamEdit {
+                        id,
+                        edit,
+                        at_ns: Some(at_ns),
+                    }),
             );
         }
     }
@@ -477,7 +501,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             audio_thread: AtomicUsize::new(0),
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
-            flush: AtomicBool::new(false),
+            flush_ns: AtomicU64::new(0),
             editor_flush: AtomicU32::new(0),
             editor_flush_finished: AtomicU32::new(0),
             main: thread::current(),
@@ -567,7 +591,7 @@ impl ClapBackend {
         } else if let (Some(params), Some(mut plugin)) =
             (self.params, self.instance.inactive_plugin_handle())
         {
-            let mut edits = Edits::Main(&mut self.edits.notices);
+            let mut edits = Edits::Main(&mut self.edits.notices, 0);
             params.flush(
                 &mut plugin,
                 &InputEvents::empty(),
@@ -824,8 +848,7 @@ impl Backend for ClapBackend {
         if self.instance.is_active() {
             self.flush_audio_edits()?;
         } else {
-            self.instance
-                .access_shared_handler(|h| h.flush.store(true, Relaxed));
+            self.instance.access_shared_handler(|h| h.request_flush());
         }
         Ok(())
     }
@@ -850,7 +873,11 @@ impl Backend for ClapBackend {
         let active = self.instance.is_active();
         let (flush, restart, closed, resize) = self.instance.access_shared_handler(|shared| {
             (
-                !active && shared.flush.swap(false, Acquire),
+                if active {
+                    0
+                } else {
+                    shared.flush_ns.swap(0, Acquire)
+                },
                 shared.restart.swap(false, Relaxed),
                 shared.editor_closed.swap(false, Relaxed),
                 shared.resize.swap(0, Relaxed),
@@ -860,11 +887,11 @@ impl Backend for ClapBackend {
         self.edits.collect();
         host.notices.append(&mut self.edits.notices);
         // An active plugin's audio worker also handles flushes between blocks.
-        if flush
+        if flush != 0
             && let (Some(params), Some(mut plugin)) =
                 (self.params, self.instance.inactive_plugin_handle())
         {
-            let mut edits = Edits::Main(&mut host.notices);
+            let mut edits = Edits::Main(&mut host.notices, flush);
             let mut edits = OutputEvents::from_buffer(&mut edits);
             params.flush(&mut plugin, &InputEvents::empty(), &mut edits);
         }
@@ -1092,7 +1119,7 @@ impl ClapProcessor {
             inputs
         };
         let mut out_events = midi::ProcessEvents {
-            edits: Edits::audio(&mut self.edits, &self.edit_stream),
+            edits: Edits::audio(&mut self.edits, &self.edit_stream, 0),
             midi,
             voices: &mut self.voices,
         };
@@ -1129,13 +1156,17 @@ impl Processor for ClapProcessor {
             let requested = h.editor_flush.load(Acquire);
             (
                 (requested != h.editor_flush_finished.load(Relaxed)).then_some(requested),
-                h.flush.load(Relaxed) && h.flush.swap(false, Acquire),
+                if h.flush_ns.load(Relaxed) == 0 {
+                    0
+                } else {
+                    h.flush_ns.swap(0, Acquire)
+                },
             )
         });
-        if flush || pending.is_some() {
+        if flush != 0 || pending.is_some() {
             self.set_audio_thread(thread_token());
             if let Some(params) = self.params {
-                let mut edits = Edits::audio(&mut self.edits, &self.edit_stream);
+                let mut edits = Edits::audio(&mut self.edits, &self.edit_stream, flush);
                 params.flush_active(
                     &mut self.plugin.plugin_handle(),
                     &InputEvents::empty(),
@@ -1305,7 +1336,7 @@ mod tests {
             receiver: Some(reader),
             ..Default::default()
         };
-        let mut edits = Edits::audio(&mut ring, &inbox.stream);
+        let mut edits = Edits::audio(&mut ring, &inbox.stream, 42);
         let mut output = OutputEvents::from_buffer(&mut edits);
         let id = ClapId::new(1);
         assert!(output.try_push(ParamGestureBeginEvent::new(0, id)).is_ok());
@@ -1324,7 +1355,8 @@ mod tests {
             inbox.notices,
             [Notice::ParamEdit {
                 id: 1,
-                edit: Edit::Begin
+                edit: Edit::Begin,
+                at_ns: Some(42),
             }]
         );
         assert!(!inbox.complete());
@@ -1341,27 +1373,28 @@ mod tests {
             let stream = inbox.stream.clone();
             let id = ClapId::new(1);
             let value = |v| ParamValueEvent::new(0, id, Pckn::match_all(), v);
-            let mut old_call = Edits::audio(&mut ring, &stream);
+            let mut old_call = Edits::audio(&mut ring, &stream, 0);
             OutputEvents::from_buffer(&mut old_call)
                 .try_push(value(0.375))
                 .unwrap();
             // This callback starts inside the load and emits after it returns.
-            let mut during_load = Edits::audio(&mut ring, &stream);
+            let mut during_load = Edits::audio(&mut ring, &stream, 0);
             if success {
                 inbox.retire_source();
             }
             OutputEvents::from_buffer(&mut during_load)
                 .try_push(value(0.5))
                 .unwrap();
-            let mut next_call = Edits::audio(&mut ring, &stream);
+            let mut next_call = Edits::audio(&mut ring, &stream, 0);
             OutputEvents::from_buffer(&mut next_call)
                 .try_push(value(0.875))
                 .unwrap();
             inbox.collect();
             let reported = |v| {
-                inbox.notices.contains(&Notice::ParamEdit {
-                    id: 1,
-                    edit: Edit::Value(v),
+                inbox.notices.iter().any(|n| {
+                    matches!(n,
+                    Notice::ParamEdit {id: 1, edit: Edit::Value(value), at_ns: Some(_)}
+                        if *value == v)
                 })
             };
             assert_eq!(reported(0.375), !success);
@@ -1377,7 +1410,7 @@ mod tests {
                 let mut inbox = EditInbox::default();
                 let stream = inbox.stream.clone();
                 let (mut old_ring, _old_reader) = rtrb::RingBuffer::new(1);
-                let mut old_call = Edits::audio(&mut old_ring, &stream);
+                let mut old_call = Edits::audio(&mut old_ring, &stream, 0);
                 if success {
                     inbox.retire_source();
                 }
@@ -1389,7 +1422,7 @@ mod tests {
                 };
                 if new_drop {
                     let (mut new_ring, _new_reader) = rtrb::RingBuffer::new(1);
-                    reject(&mut Edits::audio(&mut new_ring, &stream));
+                    reject(&mut Edits::audio(&mut new_ring, &stream, 0));
                 }
                 // A late old drop cannot overwrite a newer recorded loss.
                 reject(&mut old_call);
@@ -1407,7 +1440,7 @@ mod tests {
         };
         let id = ClapId::new(1);
         {
-            let mut edits = Edits::audio(&mut ring, &inbox.stream);
+            let mut edits = Edits::audio(&mut ring, &inbox.stream, 0);
             let mut output = OutputEvents::from_buffer(&mut edits);
             output.try_push(ParamGestureBeginEvent::new(0, id)).unwrap();
             for _ in 1..EDIT_RING {
@@ -1417,7 +1450,7 @@ mod tests {
             }
         }
         inbox.collect();
-        let mut edits = Edits::audio(&mut ring, &inbox.stream);
+        let mut edits = Edits::audio(&mut ring, &inbox.stream, 0);
         let mut output = OutputEvents::from_buffer(&mut edits);
         output
             .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.75))
@@ -1426,25 +1459,28 @@ mod tests {
         assert!(inbox.complete());
         inbox.collect();
         assert_eq!(inbox.notices.len(), EDIT_RING + 2);
-        assert_eq!(
+        assert!(matches!(
             inbox.notices[0],
             Notice::ParamEdit {
                 id: 1,
-                edit: Edit::Begin
+                edit: Edit::Begin,
+                at_ns: Some(_)
             }
-        );
-        assert_eq!(
-            inbox.notices[EDIT_RING..],
+        ));
+        assert!(matches!(
+            &inbox.notices[EDIT_RING..],
             [
                 Notice::ParamEdit {
                     id: 1,
-                    edit: Edit::Value(0.75)
+                    edit: Edit::Value(0.75),
+                    at_ns: Some(_)
                 },
                 Notice::ParamEdit {
                     id: 1,
-                    edit: Edit::End
-                },
+                    edit: Edit::End,
+                    at_ns: Some(_)
+                }
             ]
-        );
+        ));
     }
 }
