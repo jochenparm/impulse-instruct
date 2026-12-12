@@ -3399,13 +3399,23 @@ impl Conductor {
         };
         let snap = compile(&self.session, bar.or_else(|| pending.map(|s| s.tick)));
         self.song = snap.song.clone();
+        let mut sounding = None;
         let msg = match pending {
-            Some(switch) => ClockMsg::BeforeBar {
-                now: Box::new(compile(&switch.before, None)),
-                on_bar: Box::new(snap),
-            },
+            Some(switch) => {
+                let now = compile(&switch.before, None);
+                sounding = Some(now.song.clone());
+                ClockMsg::BeforeBar {
+                    now: Box::new(now),
+                    on_bar: Box::new(snap),
+                }
+            }
             None => ClockMsg::Snapshot(Box::new(snap)),
         };
+        // Until the line, the view and the lines ahead follow the song the
+        // clock plays, with what is heard at once replayed onto it.
+        if let (Some(song), Some(switch)) = (sounding, &mut self.before_bar) {
+            switch.song = song;
+        }
         self.unsent.push_back(msg);
         self.flush();
     }
