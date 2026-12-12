@@ -269,11 +269,19 @@ pub enum Command {
     /// Replace the clip's automation of one parameter of its track's
     /// instrument (`insert` none) or of one of its inserts: points in clip
     /// ticks and plugin units, joined by straight lines.  No points removes
-    /// the automation.
+    /// the automation. Set `allow_tail` to keep points beyond the visible
+    /// end without lengthening the clip. They still shape the line before it.
     SetAutomation {
         clip: ClipId,
         target: ParamTarget,
         points: Vec<AutoPoint>,
+        /// Allow points at or after the clip end through tick 4294967294. Defaults to false.
+        #[serde(
+            default,
+            deserialize_with = "crate::model::modulation::null_as_default",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        allow_tail: bool,
     },
     /// Replace one clip MIDI lane, or clear it with no points. Ticks start at
     /// zero. At one tick the last value given wins. CC and key numbers are 0..=127.

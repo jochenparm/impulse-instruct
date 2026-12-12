@@ -62,6 +62,7 @@ fn source() -> Session {
                 at: None,
             },
             Command::SetAutomation {
+                allow_tail: false,
                 clip: CLIP,
                 target: ParamTarget {
                     insert: Some(InsertId(2)),
@@ -244,6 +245,56 @@ fn pasting_points_keeps_the_hidden_tail_without_extending_to_it() {
                 .map(|p| (p.tick, p.value))
                 .collect::<Vec<_>>(),
             [(120, 0.25), (tick, 0.25), (480, 0.75)]
+        );
+    }
+}
+
+#[test]
+fn a_shortened_import_pastes_both_clips_and_points_across_the_length_limit() {
+    use crate::command::MAX_CLIP_TICKS;
+    // A 66-bar MIDI file can hold points beyond the editor's resize limit.
+    let data = "TVRoZAAAAAYAAAABA8BNVHJrAAAAFgCQPGB4gDwAj7oQkD5geIA+AAD/LwA=";
+    for last in [MAX_CLIP_TICKS - 1, MAX_CLIP_TICKS, MAX_CLIP_TICKS + 960] {
+        let src = apply(
+            Session::default(),
+            serde_json::from_value(serde_json::json!([
+                {"cmd":"import_midi","data":data},
+                {"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":"clap:delay"},
+                {"cmd":"set_automation","clip":1,"target":{"insert":2,"id":7},"points":[
+                    {"tick":120,"value":0.25},{"tick":last,"value":0.75}
+                ]},
+                {"cmd":"set_clip_length","clip":1,"len":480}
+            ]))
+            .unwrap(),
+        );
+        let target = src.project.clip(CLIP).unwrap().1.automation[0].target;
+        let end = src.project.tracks[0].timeline[0].end();
+        assert_eq!(end, 66 * 3840);
+        let mut s = EditSelection::default();
+        s.time(vec![TRACK], 0, 480);
+        let whole = Payload::copy(&src.project, &s.items).unwrap();
+        s.timeline_cursor(TRACK, u64::from(end));
+        let pasted = apply(src.clone(), whole.plan(&src.project, &s).unwrap());
+        let copy = pasted.project.tracks[0].clips.last().unwrap();
+        assert_ne!(copy.id, CLIP);
+        assert_eq!(copy.len, 480);
+        assert_eq!(
+            copy.automation,
+            src.project.clip(CLIP).unwrap().1.automation
+        );
+
+        s.points(TRACK, CLIP, target, 240, BTreeSet::from([120]));
+        let points = Payload::copy(&src.project, &s.items).unwrap();
+        let edited = apply(src.clone(), points.plan(&src.project, &s).unwrap());
+        let clip = edited.project.clip(CLIP).unwrap().1;
+        assert_eq!(clip.len, 480);
+        assert_eq!(
+            clip.automation[0]
+                .points
+                .iter()
+                .map(|p| p.tick)
+                .collect::<Vec<_>>(),
+            [120, 240, last]
         );
     }
 }
@@ -871,6 +922,7 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
                     ids: vec![1],
                 },
                 Command::SetAutomation {
+                    allow_tail: false,
                     clip: CLIP,
                     target,
                     points: vec![keep],

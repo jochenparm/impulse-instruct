@@ -425,6 +425,7 @@ fn automation_is_sorted_checked_and_replaced() {
     };
     let point = |tick, value| AutoPoint { tick, value };
     let set = |points| Command::SetAutomation {
+        allow_tail: false,
         clip: CLIP,
         target,
         points,
@@ -446,6 +447,7 @@ fn automation_is_sorted_checked_and_replaced() {
     // A clip of two bars has 7680 ticks.
     assert!(run(s.clone(), Author::User, vec![set(vec![point(7680, 1.0)])]).is_err());
     let elsewhere = Command::SetAutomation {
+        allow_tail: false,
         clip: CLIP,
         target: ParamTarget {
             insert: Some(InsertId(42)),
@@ -457,6 +459,56 @@ fn automation_is_sorted_checked_and_replaced() {
     assert!(matches!(&refused, Err(Refusal::Invalid(m)) if m.contains("insert 42")));
     let s = user(s, vec![set(vec![])]).session;
     assert!(s.project.clip(CLIP).unwrap().1.automation.is_empty());
+}
+
+#[test]
+fn automation_tails_are_an_explicit_option_of_the_named_command() {
+    use crate::command::catalog::{COMMAND_TOOLS, from_named};
+    use serde_json::json;
+
+    let tool = &COMMAND_TOOLS["set_automation"];
+    assert_eq!(
+        tool.parameters["properties"]["allow_tail"]["type"],
+        "boolean"
+    );
+    let mut args = json!({
+        "clip": CLIP, "target": {"id": 1},
+        "points": [{"tick": 0, "value": 0.0}, {"tick": 9600, "value": 1.0}]
+    });
+    let command = |a: &serde_json::Value| {
+        from_named("set_automation", a.as_object().unwrap().clone()).unwrap()
+    };
+    let strict = command(&args);
+    // Strict tool calls supply null for an omitted optional field.
+    args["allow_tail"] = serde_json::Value::Null;
+    assert_eq!(command(&args), strict);
+    assert!(run(session(), Author::Api, vec![strict]).is_err());
+    args["allow_tail"] = json!(true);
+    let short = user(session(), vec![command(&args)]).session;
+    let c = short.project.clip(CLIP).unwrap().1;
+    assert_eq!(c.len, 7680);
+    assert_eq!(c.automation[0].value_at(4800.0), Some(0.5));
+    let grown = user(
+        short,
+        vec![Command::SetClipLength {
+            clip: CLIP,
+            len: 11520,
+        }],
+    );
+    let c = grown.session.project.clip(CLIP).unwrap().1;
+    assert_eq!(c.automation[0].points[1].tick, 9600);
+    assert!(c.automation[0].points[1].tick < c.len);
+
+    args["points"][1]["tick"] = json!(u32::MAX);
+    assert!(run(session(), Author::Api, vec![command(&args)]).is_err());
+    args["points"][1]["tick"] = json!(u32::MAX - 1);
+    assert!(run(session(), Author::Api, vec![command(&args)]).is_ok());
+    let mut invalid = command(&args);
+    let Command::SetAutomation { points, .. } = &mut invalid else {
+        unreachable!()
+    };
+    points[1].value = f64::NAN;
+    assert!(run(session(), Author::Api, vec![invalid]).is_err());
 }
 
 #[test]

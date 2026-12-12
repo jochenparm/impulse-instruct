@@ -428,6 +428,7 @@ fn automation_paints_only_the_seven_eighths_of_a_trimmed_bar() {
     transact(
         &h,
         vec![Command::SetAutomation {
+            allow_tail: false,
             clip: ClipId(1),
             target: ParamTarget {
                 insert: None,
@@ -521,6 +522,7 @@ fn disconnected_parameter_preview_rescales_the_graph_and_names_a_lane_removal() 
     transact(
         &h,
         vec![Command::SetAutomation {
+            allow_tail: false,
             clip: ClipId(1),
             target,
             points: points(0.0, 1.0),
@@ -1068,6 +1070,7 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
     transact(
         &handle,
         vec![Command::SetAutomation {
+            allow_tail: false,
             clip,
             target,
             points: vec![a, b],
@@ -1114,6 +1117,7 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
     transact(
         &handle,
         vec![Command::SetAutomation {
+            allow_tail: false,
             clip,
             target,
             points: vec![b],

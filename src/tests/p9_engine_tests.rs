@@ -199,6 +199,7 @@ fn automation_moves_an_insert_parameter_on_its_frame() {
     let clip = rig.handle.view().session.project.tracks[0].clips[0].id;
     let point = |tick, value| AutoPoint { tick, value };
     rig.submit(vec![Command::SetAutomation {
+        allow_tail: false,
         clip,
         target: ParamTarget {
             insert: Some(delay),

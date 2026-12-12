@@ -332,6 +332,7 @@ pub(super) fn apply(
             clip,
             target,
             points,
+            allow_tail,
         } => {
             let (track, c) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
             if let Some(insert) = target.insert
@@ -339,14 +340,15 @@ pub(super) fn apply(
             {
                 return invalid(format!("{insert} is not on {}", track.id));
             }
+            // The longest imported clip has u32::MAX ticks, numbered from zero.
+            let end = if *allow_tail { u32::MAX } else { c.len };
             if let Some(p) = points
                 .iter()
-                .find(|p| !p.value.is_finite() || p.tick >= c.len)
+                .find(|p| !p.value.is_finite() || p.tick >= end)
             {
                 return invalid(format!(
-                    "an automation point needs a finite value and a tick inside the clip's {} ticks, \
-                     not {} at {}",
-                    c.len, p.value, p.tick
+                    "an automation point needs a finite value and a tick below {end}, not {} at {}",
+                    p.value, p.tick
                 ));
             }
             let mut points = points.clone();
