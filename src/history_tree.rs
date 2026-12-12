@@ -126,6 +126,10 @@ impl<T> HistoryTree<T> {
         }
     }
 
+    pub(crate) fn set_journaled(&mut self, journaled: bool) {
+        self.journaled = journaled;
+    }
+
     /// The tree saved records describe, with `cursor` as its cursor. Every
     /// ancestor of the cursor is pointed at it, as a move would; a step with
     /// children but no `last_child` takes its newest child. New ids start

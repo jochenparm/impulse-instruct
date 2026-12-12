@@ -1694,10 +1694,7 @@ impl State {
                     if let Some(bytes) = &slot.initial {
                         seeds.push((*key, spec.1.to_owned(), bytes.to_vec()));
                     } else if slot.saved.as_ref().is_some_and(|b| !b.is_empty()) {
-                        // This helper was launched with a patch. An older step with no
-                        // patch needs the plugin's actual factory sound.
-                        self.remove(*key);
-                        self.shelf.retain(|(saved, _)| saved != &owner);
+                        log::debug!("History has no initial patch for {}", slot.name);
                     }
                 }
             }
@@ -2081,7 +2078,13 @@ impl State {
             }
         };
         match result {
-            Ok((helper, realtime, latency)) => {
+            Ok(StartedHelper {
+                helper,
+                realtime,
+                latency,
+                initial,
+            }) => {
+                slot.initial = initial;
                 log::info!(
                     "engine: {} runs{}",
                     slot.name,
@@ -2968,6 +2971,13 @@ fn seed_helper(helper: &mut HelperClient, state: &[u8]) -> std::io::Result<()> {
 /// Start a helper for `entry`, restore `state` if given, and activate it as
 /// stage `stage` of the chain `fd` names.  The helper, whether it got
 /// real-time priority, and its latency.
+struct StartedHelper {
+    helper: HelperClient,
+    realtime: bool,
+    latency: u32,
+    initial: Option<Arc<[u8]>>,
+}
+
 fn start_helper(
     config: &Config,
     entry: &Entry,
@@ -2975,7 +2985,7 @@ fn start_helper(
     stage: usize,
     fd: BorrowedFd<'_>,
     cpu: Option<u16>,
-) -> Result<(HelperClient, bool, u32), String> {
+) -> Result<StartedHelper, String> {
     let name = &entry.desc.name;
     let mut helper = HelperClient::spawn(&config.helper)
         .map_err(|e| format!("cannot start {}: {e}", config.helper.display()))?;
@@ -2992,6 +3002,12 @@ fn start_helper(
         Ok((other, _)) => return Err(format!("unexpected reply to Load: {other:?}")),
         Err(e) => return Err(format!("{name} did not load: {e}")),
     }
+    // A seeded helper may later move to a step predating its first saved patch.
+    // Learn its factory sound before installing the seed, without replacing the helper or window.
+    let initial = state.and_then(|_| match helper.request(Request::GetStateForProject, &[]) {
+        Ok((Reply::State, bytes)) => Some(Arc::from(bytes)),
+        _ => None,
+    });
     // A plugin that refuses its saved state does not run with its
     // defaults: a save would put those in place of the state it was given.
     if let Some(state) = state {
@@ -3006,7 +3022,12 @@ fn start_helper(
     match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
         Ok(Reply::Activated {
             realtime, latency, ..
-        }) => Ok((helper, realtime, latency)),
+        }) => Ok(StartedHelper {
+            helper,
+            realtime,
+            latency,
+            initial,
+        }),
         Ok(other) => Err(format!("unexpected reply to Activate: {other:?}")),
         Err(e) => Err(format!("{name} did not start: {e}")),
     }

@@ -62,6 +62,7 @@ fn redo_restores_an_instrument_but_a_reused_track_starts_and_reopens_with_its_ow
     ready(&mut rig);
     let epoch = rig.handle.view().epoch();
     let initial = rig.supervisor.state(TRACK).unwrap();
+    let helper_pid = rig.strip().pid.unwrap();
     let old = sine_state(0.25, 1.0);
     rig.supervisor.set_state(TRACK, old.clone()).unwrap();
     projects.checkpoint("Lead patch", Author::User).unwrap();
@@ -69,6 +70,11 @@ fn redo_restores_an_instrument_but_a_reused_track_starts_and_reopens_with_its_ow
 
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
     assert_eq!(rig.supervisor.state(TRACK).unwrap(), initial);
+    assert_eq!(
+        rig.strip().pid,
+        Some(helper_pid),
+        "moving between sounds keeps the running instrument"
+    );
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
     absent(&mut rig);
     assert!(rig.handle.redo().recv_timeout(wait).unwrap().is_some());
