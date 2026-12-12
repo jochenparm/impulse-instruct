@@ -339,6 +339,7 @@ impl Engine {
         };
         let was_playing = self.state.playing;
         let epoch = self.state.epoch_at_block_start(cur, next);
+        self.events.set_mix_plan(self.plan.epoch);
         let switched = render_with_live(
             cur,
             next,

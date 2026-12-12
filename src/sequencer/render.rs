@@ -284,8 +284,11 @@ pub struct Events {
     retired: Vec<(u64, OutEvent)>,
     // A mix plan can briefly outlive its snapshot. The plugin buffer still
     // has its original limit, so finish that plan's cleanup as slots free up.
-    plan_epoch: u64,
+    plan_epoch: Option<u64>,
     plan_offs: Vec<OutEvent>,
+    // Live keys already sent to MIDI while their instrument plan is still loading.
+    waiting_epoch: u64,
+    waiting_keys: Vec<(TrackId, u8, u8)>,
     controls: Vec<OutEvent>,
     attacks: Vec<Attack>,
     pub dropped: u32,
@@ -299,8 +302,10 @@ impl Events {
             late_live_releases: Vec::with_capacity(capacity),
             // The current snapshot and one mid-block switch can each retire a project.
             retired: Vec::with_capacity(2 * MAX_SOUNDING),
-            plan_epoch: 0,
+            plan_epoch: None,
             plan_offs: Vec::with_capacity(MAX_SOUNDING),
+            waiting_epoch: 0,
+            waiting_keys: Vec::with_capacity(capacity),
             controls: Vec::with_capacity(capacity),
             attacks: Vec::with_capacity(capacity),
             dropped: 0,
@@ -353,6 +358,49 @@ impl Events {
         }
     }
 
+    pub(crate) fn set_mix_plan(&mut self, epoch: u64) {
+        if self.plan_epoch != Some(epoch) {
+            self.plan_offs.clear();
+            self.plan_epoch = Some(epoch);
+        }
+    }
+
+    fn update_waiting_key(&mut self, event: OutEvent, waiting: bool) {
+        let (pitch, attack) = match event.kind {
+            EventKind::NoteOn { pitch, vel } => (pitch, (waiting && vel != 0).then_some(vel)),
+            EventKind::NoteOff { pitch } => (pitch, None),
+            EventKind::Expression(e)
+                if matches!(
+                    e.message(),
+                    Msg::Control {
+                        controller: 120 | 123..=127,
+                        ..
+                    }
+                ) =>
+            {
+                self.waiting_keys
+                    .retain(|(track, _, _)| *track != event.track);
+                return;
+            }
+            _ => return,
+        };
+        let existing = self
+            .waiting_keys
+            .iter()
+            .position(|&(track, key, _)| track == event.track && key == pitch);
+        match (existing, attack) {
+            (Some(i), Some(vel)) => self.waiting_keys[i].2 = vel,
+            (Some(i), None) => {
+                self.waiting_keys.swap_remove(i);
+            }
+            (None, Some(vel)) if self.waiting_keys.len() < self.waiting_keys.capacity() => {
+                self.waiting_keys.push((event.track, pitch, vel));
+            }
+            (None, Some(_)) => self.dropped += 1,
+            (None, None) => {}
+        }
+    }
+
     fn add_live(
         &mut self,
         live: impl Iterator<Item = (u64, OutEvent)>,
@@ -361,6 +409,11 @@ impl Events {
     ) {
         // A carried sequencer release must not consume a live key-up's slot.
         // Admit the live releases, the carried releases, then new live attacks.
+        if self.waiting_epoch != epoch {
+            self.waiting_keys.clear();
+            self.waiting_epoch = epoch;
+        }
+        let waiting = self.plan_epoch.is_some_and(|plan| plan < epoch);
         for (owner, event) in live {
             if owner != epoch {
                 let releases = matches!(event.kind, EventKind::NoteOff { .. })
@@ -374,6 +427,9 @@ impl Events {
                     }
                 }
                 continue;
+            }
+            if waiting || !self.waiting_keys.is_empty() {
+                self.update_waiting_key(event, waiting);
             }
             if !pending_offs.is_empty() && matches!(event.kind, EventKind::NoteOn { .. }) {
                 if self.live_attacks.len() < self.list.capacity() {
@@ -482,10 +538,7 @@ impl Events {
                 _ => true,
             });
         }
-        if self.plan_epoch != plan {
-            self.plan_offs.clear();
-            self.plan_epoch = plan;
-        }
+        self.set_mix_plan(plan);
         // A late live release belongs to a plan older than the active snapshot.
         // Its notes have already been filtered out above. Give the release
         // precedence over parameter events that still fit either plan.
@@ -513,6 +566,23 @@ impl Events {
                     });
                 }
             }
+        }
+        // A release or retrigger on this block has already removed its pending
+        // key. Play the others once, after allocating space for all releases.
+        if self.waiting_epoch == plan {
+            let take = self
+                .waiting_keys
+                .len()
+                .min(self.list.capacity() - self.list.len());
+            self.list.extend(
+                self.waiting_keys
+                    .drain(..take)
+                    .map(|(track, pitch, vel)| OutEvent {
+                        frame: 0,
+                        track,
+                        kind: EventKind::NoteOn { pitch, vel },
+                    }),
+            );
         }
         if late > 0 || self.list.len() != count {
             Self::sort_slice(&mut self.list);
