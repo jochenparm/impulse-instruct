@@ -82,3 +82,69 @@ fn ci_edit_clipboard_cross_project() {
         (project(app) == pasted).then_some(())
     });
 }
+
+#[test]
+#[ignore = "pastes a placement at two explicit Timeline insertion points on a private display"]
+fn ci_edit_clipboard_timeline_cursor() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    let bar = 3840;
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Theme"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":bar}
+        ]),
+    );
+    app.click(&app.by_id("view.timeline"));
+    let source = app.by_id("timeline.placement.0.0");
+    let [left, _, right, _] = source.bounds.unwrap();
+    let width = right - left;
+    app.click(&source);
+    app.key("ctrl+c");
+    let at_bar = |id, n| {
+        let mut node = app.by_id(id);
+        let [_, top, _, bottom] = node.bounds.unwrap();
+        let x = left + (f64::from(n) + 0.3) * width;
+        let y = (top + bottom) / 2.0;
+        node.bounds = Some([x, y, x, y]);
+        app.click(&node);
+    };
+    let paste_at = |tick| {
+        app.key("ctrl+v");
+        app.until("a new placement at the requested tick", 5.0, |app| {
+            project(app)["tracks"][0]["timeline"]
+                .as_array()?
+                .iter()
+                .any(|p| p["start"] == tick && p["clip"] != 1)
+                .then_some(())
+        });
+    };
+    at_bar("timeline.track.0.lane", 2);
+    at_bar("timeline.ruler", 4);
+    paste_at(4 * bar);
+
+    app.key("ctrl+z");
+    app.until("Undo removes the ruler paste", 5.0, |app| {
+        (project(app)["tracks"][0]["timeline"].as_array()?.len() == 1).then_some(())
+    });
+    app.click(&app.by_id("timeline.arrange"));
+    app.click(&app.by_id("timeline.placement"));
+    let start = app.by_id("timeline.placement.start");
+    assert_eq!(start.value.as_deref(), Some("15360"));
+    app.drag(&start, 35.0, 0.0);
+    let edited = app.until("the adjusted start tick", 5.0, |app| {
+        let tick = app
+            .tree()
+            .by_id("timeline.placement.start")?
+            .value
+            .as_ref()?
+            .parse::<u32>()
+            .ok()?;
+        (tick > 4 * bar).then_some(tick)
+    });
+    app.key("Escape");
+    app.key("Escape");
+    paste_at(edited);
+}

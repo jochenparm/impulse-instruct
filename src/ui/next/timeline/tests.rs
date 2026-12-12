@@ -235,6 +235,7 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
     let bar = project.tempo.bar_ticks();
     let axis = Axis::new(0.0, 1.0, bar, r);
     let at = pos2(axis.x(0.75 * f64::from(bar)), r.center().y);
+    let mut selection = EditSelection::default();
     let mut timeline = Timeline {
         cursor: bar * 2,
         ..Timeline::default()
@@ -256,12 +257,13 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
                 events,
                 ..Default::default()
             },
-            |ui| timeline.ruler(ui, axis, r, &project, &handle),
+            |ui| timeline.ruler(ui, axis, r, &project, &handle, &mut selection),
         )
         .textures_delta
         .clear();
     }
     assert_eq!(timeline.cursor, 0);
+    assert_eq!(selection.cursor, Some(Cursor::TimelineInsert(0)));
 }
 
 #[test]

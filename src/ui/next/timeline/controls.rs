@@ -222,12 +222,16 @@ impl Timeline {
         project: &Project,
         selection: &mut EditSelection,
     ) {
-        field(
+        if field(
             ui,
             "timeline.placement.start",
             "Start tick",
             DragValue::new(&mut self.cursor),
-        );
+        )
+        .changed()
+        {
+            selection.cursor = Some(Cursor::TimelineInsert(self.cursor));
+        }
         field(
             ui,
             "timeline.placement.length",
