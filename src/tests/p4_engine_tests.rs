@@ -152,6 +152,49 @@ pub(super) fn wait_gain(rig: &mut Rig, gain: f64) {
 }
 
 #[test]
+fn an_unknown_native_start_does_not_copy_the_edited_bank_into_undo() {
+    for previous in [None, Some(12.0)] {
+        let (handle, insert, _, _) = p19::conducted_with(Box::new(|_| true));
+        let instrument = |value| Command::SetParam {
+            track: TRACK,
+            plugin: "clap:synth".into(),
+            id: 9,
+            value,
+        };
+        let effect = |value| Command::SetInsertParam {
+            insert,
+            id: 1,
+            value,
+        };
+        if let Some(value) = previous {
+            p19::send(&handle, vec![instrument(value), effect(value)]).unwrap();
+        }
+        let values = || {
+            let view = handle.view();
+            let project = &view.session.project;
+            (
+                project.instrument(TRACK).unwrap().params.get(&9).copied(),
+                project.insert(insert).unwrap().2.params.get(&1).copied(),
+            )
+        };
+        // The helper has already published the new values in both banks.
+        let wait = Duration::from_secs(5);
+        handle.native_edit(&handle.view(), "Gain".into(), instrument(25.0), None);
+        handle.native_edit(&handle.view(), "Mix".into(), effect(50.0), None);
+        let landed = |reply: crossbeam_channel::Receiver<Option<String>>| {
+            reply.recv_timeout(wait).unwrap().unwrap()
+        };
+        assert_eq!(landed(handle.undo()), "Mix");
+        assert_eq!(values(), (Some(25.0), previous));
+        assert_eq!(landed(handle.undo()), "Gain");
+        assert_eq!(values(), (previous, previous));
+        assert_eq!(landed(handle.redo()), "Gain");
+        assert_eq!(landed(handle.redo()), "Mix");
+        assert_eq!(values(), (Some(25.0), Some(50.0)));
+    }
+}
+
+#[test]
 fn live_knob_ride_commits_once_and_undo_restores_the_loaded_sound() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
