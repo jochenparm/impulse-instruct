@@ -110,6 +110,7 @@ fn clip_frame(
 ) -> probe::Snapshot {
     let (track, clip) = view.session.project.clip(ClipId(1)).unwrap();
     let data = ClipView {
+        project: &view.session.project,
         clip,
         track,
         bar: 3840,
@@ -156,6 +157,60 @@ fn node<'a>(tree: &'a probe::Snapshot, id: &str) -> &'a probe::Node {
         .iter()
         .find(|n| n.id.as_deref() == Some(id))
         .unwrap_or_else(|| panic!("missing {id}"))
+}
+
+#[test]
+fn draw_confirmation_waits_for_the_displayed_note_before_setting_the_paste_cursor() {
+    use crate::{model::Key, music::Scale, ui::next::selection::Cursor};
+
+    let (handle, _ports) = setup();
+    transact(
+        &handle,
+        vec![Command::SetKey {
+            key: Some(Key {
+                root: 2,
+                scale: Scale::Dorian,
+            }),
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    editors.roll.tools.folded = true;
+    let mut draw = |view: &View, events, selection: &mut EditSelection| {
+        clip_frame(&ctx, &handle, view, events, None, |ui, data| {
+            editors.roll.show(
+                ui,
+                data,
+                &mut editors.viewport,
+                &mut 1.0,
+                SIXTEENTH,
+                selection,
+            );
+        })
+    };
+    let mut selection = EditSelection::default();
+    let shown = handle.view();
+    let tree = draw(&shown, vec![], &mut selection);
+    let [_, top, _, bottom] = node(&tree, "clip.1.roll.pitch.62").bounds.unwrap();
+    draw(
+        &shown,
+        click(pos2(340.0, (top + bottom) as f32 / 2.0)),
+        &mut selection,
+    );
+    transact(&handle, vec![Command::Stop]);
+    let current = handle.view();
+    let note = current.session.project.clip(ClipId(1)).unwrap().1.notes[0];
+    assert!(note.start > 0);
+
+    draw(&shown, vec![], &mut selection);
+    assert!(selection.note_ids(ClipId(1)).is_empty());
+    draw(&current, vec![], &mut selection);
+    assert_eq!(selection.note_ids(ClipId(1)), [note.id].into());
+    assert_eq!(
+        selection.cursor,
+        Some(Cursor::Editor(ClipId(1), note.start))
+    );
 }
 
 #[test]

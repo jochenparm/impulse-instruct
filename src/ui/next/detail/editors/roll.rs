@@ -37,6 +37,7 @@ pub(super) struct Roll {
     show_inspector: bool,
     pending: Option<(Field, f64)>,
     edits: Vec<PitchEdit>,
+    drawn_note: Option<(u64, u32)>,
     draw_error: Option<String>,
 }
 
@@ -184,17 +185,8 @@ impl Roll {
         self.edits.retain(|edit| {
             match edit.reply.try_recv() {
                 Ok(Ok(done)) => {
-                    if edit.select_created
-                        && let Some(id) = done.added_note
-                    {
-                        let at = clip
-                            .notes
-                            .iter()
-                            .find(|n| n.id == id)
-                            .map_or(0, |n| n.start);
-                        selection.reconcile(|s| {
-                            s.notes(ctx.track.id, clip.id, at, BTreeSet::from([id]))
-                        });
+                    if edit.select_created {
+                        self.drawn_note = done.added_note.map(|id| (done.rev, id));
                     }
                 }
                 Ok(Err(reason)) => self.draw_error = Some(reason.to_string()),
@@ -206,6 +198,18 @@ impl Roll {
             }
             false
         });
+        // A draw can finish after this frame captured the clip. Wait for its
+        // revision before reading the note's position for selection and Paste.
+        if let Some((rev, id)) = self.drawn_note
+            && ctx.project.rev >= rev
+        {
+            self.drawn_note = None;
+            if let Some(note) = clip.notes.iter().find(|n| n.id == id) {
+                selection.reconcile(|s| {
+                    s.notes(ctx.track.id, clip.id, note.start, BTreeSet::from([id]))
+                });
+            }
+        }
         if let Some(reason) = &self.draw_error {
             crate::ui::probe::identify(
                 &ui.colored_label(tokens::METER_HOT, reason),
@@ -293,6 +297,7 @@ impl Roll {
             for edit in &mut self.edits {
                 edit.select_created = false;
             }
+            self.drawn_note = None;
             self.pending = None;
             self.motion = if let Some((n, r)) = hit(p) {
                 cursor = Some(n.start);
