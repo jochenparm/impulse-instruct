@@ -45,6 +45,116 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
 }
 
 #[test]
+#[ignore = "drives the piano roll on a virtual display: scripts/acceptance.sh"]
+fn ci_piano_roll_key_and_chords() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    let track = keys_track(&app);
+    let clip = open_clip(&app, track, "Phrase", "Verse");
+    let id = |suffix: &str| format!("clip.{clip}.{suffix}");
+    let notes = |a: &App| {
+        by_id(&clips_on(a, track), clip)["notes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let original = notes(&app);
+
+    app.click(&app.by_id(&id("scale.root")));
+    app.click(&app.by_id(&id("scale.root.2")));
+    app.until("the project root is D", 5.0, |a| {
+        (crate::producer::project(a)["key"]["root"] == 2).then_some(())
+    });
+    app.click(&app.by_id(&id("scale.mode")));
+    app.click(&app.by_id(&id("scale.mode.dorian")));
+    let key = json!({"root":2,"scale":"dorian"});
+    app.until(
+        "the roll distinguishes root, scale and chromatic rows in D Dorian",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            let row = |pitch| tree.by_id(&id(&format!("roll.pitch.{pitch}")))?.name();
+            (crate::producer::project(a)["key"] == key
+                && row(62)?.ends_with(" · root")
+                && row(60)?.ends_with(" · in scale")
+                && row(61)?.ends_with(" · outside scale"))
+            .then_some(())
+        },
+    );
+
+    // Use the gap between the two painted seed notes. The keyboard row supplies
+    // the pitch even when folding changes the vertical spacing of the grid.
+    let click_pitch = |pitch| {
+        let cell = app.until("an empty cell between the seed notes", 5.0, |a| {
+            let tree = a.tree();
+            let seed = |i: usize| {
+                tree.by_id(&id(&format!("note.{}.select", original[i]["id"])))?
+                    .bounds
+            };
+            let right = seed(0)?[2];
+            let left = seed(1)?[0];
+            let x = right + (left - right) * 0.65;
+            let (_, y) = tree.by_id(&id(&format!("roll.pitch.{pitch}")))?.center()?;
+            let mut canvas = tree.by_id(&id("note.add"))?.clone();
+            let [x0, y0, x1, y1] = canvas.bounds?;
+            if left <= right || !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+                return None;
+            }
+            canvas.bounds = Some([x, y, x, y]);
+            Some(canvas)
+        });
+        app.click(&cell);
+    };
+    click_pitch(61);
+    let before_chord = app.until("a note is drawn", 5.0, |a| {
+        let current = notes(a);
+        (current.len() == original.len() + 1).then_some(current)
+    });
+    assert!(original.iter().all(|n| before_chord.contains(n)));
+    let drawn = before_chord.iter().find(|n| !original.contains(n)).unwrap();
+    assert_eq!(drawn["pitch"], 60, "C sharp snaps down to C in D Dorian");
+
+    app.click(&app.by_id(&id("scale.fold")));
+    app.until("fold hides C sharp and keeps C and D", 5.0, |a| {
+        let tree = a.tree();
+        (tree.by_id(&id("roll.pitch.61")).is_none()
+            && tree.by_id(&id("roll.pitch.60")).is_some()
+            && tree.by_id(&id("roll.pitch.62")).is_some())
+        .then_some(())
+    });
+    assert_eq!(
+        notes(&app),
+        before_chord,
+        "fold changes only the visible rows"
+    );
+    app.click(&app.by_id(&id("chord")));
+    app.click(&app.by_id(&id("chord.minor")));
+    click_pitch(62);
+    let stamped = app.until("the stamp adds three notes", 5.0, |a| {
+        let current = notes(a);
+        (current.len() == before_chord.len() + 3).then_some(current)
+    });
+    assert!(before_chord.iter().all(|n| stamped.contains(n)));
+    let mut pitches = Vec::new();
+    for note in stamped.iter().filter(|n| !before_chord.contains(n)) {
+        assert_eq!(note["start"], drawn["start"]);
+        assert_eq!(note["len"], drawn["len"]);
+        pitches.push(note["pitch"].as_u64().unwrap());
+    }
+    pitches.sort_unstable();
+    assert_eq!(
+        pitches,
+        [62, 65, 69],
+        "D minor has a minor third and a fifth"
+    );
+    app.shot("piano-roll-folded-d-minor-chord");
+    app.key("ctrl+z");
+    app.until("one Undo removes exactly the stamped triad", 5.0, |a| {
+        (notes(a) == before_chord && crate::producer::project(a)["key"] == key).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "drives the clip editors on a virtual display: scripts/acceptance.sh"]
 fn ci_next_clip_editors() {
     let app = App::start(Opts::default());
