@@ -134,7 +134,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     // Some notes of a clip by id, or every note.
     let note_id = 1 + rng.next(4);
     let some = maybe(rng, json!([note_id]));
-    match rng.next(72) {
+    match rng.next(74) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -245,6 +245,13 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
                       "semitones": i64::from(rng.next(49)) - 24 }),
         70 => json!({ "cmd": "humanize", "clip": clip, "notes": some.clone(),
                       "timing": rng.next(2000), "velocity": rng.next(128), "seed": rng.next(1000) }),
+        71 => {
+            let start = rng.next(8) * 3840;
+            let at = start + [0, 120, 960, 3840, 8000][rng.next(5) as usize];
+            json!({ "cmd": "split_placement", "track": track, "start": start, "at": at })
+        }
+        72 => json!({ "cmd": "join_placements", "track": track, "from": rng.next(8) * 3840,
+                      "to": rng.next(8) * 3840 }),
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }

@@ -316,6 +316,12 @@ pub struct Placement {
     pub clip: ClipId,
     pub start: u32,
     pub len: u32,
+    /// Ticks of the clip already played where the placement starts: it
+    /// begins that far into its loop and counts its passes on from there,
+    /// as the second half of a split placement does.  0 starts the clip
+    /// from its beginning.
+    #[serde(default, skip_serializing_if = "modulation::is_default")]
+    pub offset: u32,
 }
 
 impl Placement {

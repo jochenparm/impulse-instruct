@@ -33,6 +33,8 @@ pub struct TrackPlay {
     pub launch: u64,
     /// Length of a linear placement. A live or scene clip keeps playing until replaced.
     pub duration: Option<u32>,
+    /// Ticks of the clip played before `launch`: a placement's offset.
+    pub offset: u32,
     pub notes: Arc<Vec<Note>>,
     pub automation: Arc<Vec<Automation>>,
 }
@@ -85,6 +87,7 @@ pub fn compile_playback(
                 len: clip.len.max(1),
                 launch: active.launch,
                 duration: None,
+                offset: 0,
                 notes: clip.notes.clone(),
                 automation: Arc::new(clip.automation.clone()),
             })
@@ -514,6 +517,8 @@ fn start_notes(
     out: &mut Events,
 ) {
     let (len, launch) = (f64::from(track.len), launch as f64);
+    // Where the clip's first pass began; nothing sounds before the launch.
+    let origin = launch - f64::from(track.offset);
     let from = span.from.max(launch);
     if from >= span.to {
         return;
@@ -526,10 +531,10 @@ fn start_notes(
             }
         }
     }
-    let first = ((from - launch) / len).floor() as u64;
-    let last = ((span.to - launch) / len).ceil() as u64;
+    let first = ((from - origin) / len).floor() as u64;
+    let last = ((span.to - origin) / len).ceil() as u64;
     for pass in first..last {
-        let pass_start = launch + pass as f64 * len;
+        let pass_start = origin + pass as f64 * len;
         // Clip-local window of this pass inside the span.
         let lo = from.max(pass_start) - pass_start;
         let hi = span.to.min(pass_start + len) - pass_start;
@@ -588,12 +593,13 @@ fn end_notes(span: &Span, state: &mut RenderState, out: &mut Events) {
 /// does not keep their order.
 fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
     let (len, launch) = (f64::from(track.len), launch as f64);
+    let origin = launch - f64::from(track.offset);
     let from = span.from.max(launch);
     if track.automation.is_empty() || from >= span.to {
         return;
     }
-    let first = ((from - launch) / len).floor() as u64;
-    let last = ((span.to - launch) / len).ceil() as u64;
+    let first = ((from - origin) / len).floor() as u64;
+    let last = ((span.to - origin) / len).ceil() as u64;
     for lane in track.automation.iter() {
         let at = |(frame, value)| OutEvent {
             frame,
@@ -604,10 +610,10 @@ fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
                 value,
             },
         };
-        let local = (from - launch).rem_euclid(len);
+        let local = (from - origin).rem_euclid(len);
         let start = lane.value_at(local).map(|v| (span.frame_of(from), v));
         let points = (first..last).flat_map(|pass| {
-            let pass_start = launch + pass as f64 * len;
+            let pass_start = origin + pass as f64 * len;
             lane.points
                 .iter()
                 .map(move |p| (pass_start + f64::from(p.tick), p.value))

@@ -254,6 +254,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             clip,
             start: 0,
             len: lane.len,
+            offset: 0,
         });
         project.tracks.push(Arc::new(track));
     }
@@ -271,6 +272,7 @@ fn original_placement(track: &Track, clip: ClipId, lane: &Lane) -> bool {
             clip,
             start: 0,
             len: lane.len,
+            offset: 0,
         }]
 }
 
@@ -328,7 +330,10 @@ fn render_track<'a>(
         if clip.len == 0 {
             return Err("A timeline clip has zero length".into());
         }
-        let passes = p.len.div_ceil(clip.len);
+        // The placement begins `offset` ticks into the clip's passes.
+        let len = u64::from(clip.len);
+        let first = u64::from(p.offset) / len;
+        let passes = (u64::from(p.offset) + u64::from(p.len)).div_ceil(len) - first;
         if clip.notes.is_empty() {
             continue;
         }
@@ -336,15 +341,15 @@ fn render_track<'a>(
         if origin.is_some_and(|o| o.kept.len() == clip.notes.len()) {
             continue;
         }
-        if u64::from(passes).saturating_mul(clip.notes.len() as u64) > 4_000_000 {
+        if passes.saturating_mul(clip.notes.len() as u64) > 4_000_000 {
             return Err("This placement expands to more than four million MIDI notes".into());
         }
-        for pass in 0..passes {
-            let offset = u64::from(p.start) + u64::from(pass) * u64::from(clip.len);
+        for pass in first..first + passes {
+            let offset = i64::from(p.start) - i64::from(p.offset) + (pass * len) as i64;
             for n in clip.notes.iter() {
                 if origin.is_some_and(|o| o.kept.contains(&n.id))
-                    || !n.cond.plays(u64::from(pass))
-                    || !prob_hit(n.prob, n.id as usize, pass, track.id.0)
+                    || !n.cond.plays(pass)
+                    || !prob_hit(n.prob, n.id as usize, pass as u32, track.id.0)
                 {
                     continue;
                 }
@@ -353,10 +358,11 @@ fn render_track<'a>(
                 for r in 0..repeats {
                     let start = offset
                         + (swing_tick(f64::from(n.start), swing) + f64::from(r) * slot).round()
-                            as u64;
-                    if start >= u64::from(p.end()) {
+                            as i64;
+                    if start < i64::from(p.start) || start >= i64::from(p.end()) {
                         continue;
                     }
+                    let start = start as u64;
                     let duration = if repeats == 1 { slot } else { slot * 0.5 };
                     let end = (start + duration.round().max(1.0) as u64).min(u64::from(p.end()));
                     out.push((

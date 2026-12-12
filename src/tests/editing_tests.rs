@@ -12,7 +12,8 @@ use crate::command::{
     Applied, At, Author, Command, Created, Refusal, Session, Transaction, apply_tx,
 };
 use crate::llm::chat::ToolCall;
-use crate::model::{Clip, ClipId, LockTarget, Note, TrackId};
+use crate::model::{Clip, ClipId, LockTarget, Note, Placement, TrackId};
+use crate::sequencer::render::EventKind;
 
 fn run(session: Session, author: Author, cmds: Value) -> Result<Applied, Refusal> {
     let tx = Transaction {
@@ -385,4 +386,254 @@ fn the_producer_has_every_edit_and_a_player_the_clip_edits_for_its_own_track() {
         json!({ "clip": 1, "semitones": 12 }),
     );
     assert!(!ok && why.contains("not yours"), "{why}");
+}
+
+// ─── split and join on the timeline ──────────────────────────────────────────
+
+/// Track 0 "Keys" and its one-bar clip 1: pitch 40 at 0, 50 at 1920, and 45
+/// at 960 on every second pass only; placed for two bars from 0, playing.
+fn arranged() -> Session {
+    edit(
+        Session::default(),
+        json!([
+            { "cmd": "add_track", "name": "Keys" },
+            { "cmd": "add_clip", "track": 0, "name": "Keys", "notes": [
+                { "start": 0, "len": 240, "pitch": 40 },
+                { "start": 1920, "len": 240, "pitch": 50 },
+                { "start": 960, "len": 240, "pitch": 45, "cond": { "a": 2, "b": 2 } },
+            ] },
+            { "cmd": "place_clip", "clip": 1, "start": 0, "len": 7680 },
+            { "cmd": "play" },
+        ]),
+    )
+}
+
+/// The note events of `s` over `frames` ticks (one tick a frame).
+fn heard(s: &Session, frames: u32) -> Vec<(u32, EventKind)> {
+    let mut events = super::timeline_tests::rendered(s, 256, frames);
+    events.retain(|(_, e)| matches!(e, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }));
+    events
+}
+
+fn split(s: Session, start: u32, at: u32) -> Session {
+    edit(
+        s,
+        json!([{ "cmd": "split_placement", "track": 0, "start": start, "at": at }]),
+    )
+}
+
+#[test]
+fn a_split_placement_goes_on_where_it_stopped_and_counts_its_passes_on() {
+    let s = split(arranged(), 0, 2880);
+    let timeline: Vec<(u32, u32, u32)> = s.project.tracks[0]
+        .timeline
+        .iter()
+        .map(|p| (p.start, p.len, p.offset))
+        .collect();
+    assert_eq!(timeline, [(0, 2880, 0), (2880, 4800, 2880)]);
+    let before = heard(&arranged(), 8000);
+    // The second pass's 45 (at 4800) still plays: the passes count on.
+    assert!(before.contains(&(
+        4800,
+        EventKind::NoteOn {
+            pitch: 45,
+            vel: 100
+        }
+    )));
+    assert_eq!(heard(&s, 8000), before);
+    // Split again inside the second half: still the same.
+    assert_eq!(heard(&split(s, 2880, 5500), 8000), before);
+    // A note sounding across the split ends there.
+    let cut = heard(&split(arranged(), 0, 2000), 8000);
+    let mut expected = before.clone();
+    let off = expected
+        .iter()
+        .position(|e| *e == (2160, EventKind::NoteOff { pitch: 50 }))
+        .unwrap();
+    expected[off] = (2000, EventKind::NoteOff { pitch: 50 });
+    expected.sort_by_key(|(frame, e)| (*frame, matches!(e, EventKind::NoteOn { .. })));
+    assert_eq!(cut, expected);
+}
+
+#[test]
+fn a_placement_with_an_offset_starts_inside_its_clip_and_its_automation_too() {
+    let s = edit(
+        split(arranged(), 0, 1000),
+        json!([
+            { "cmd": "remove_placement", "track": 0, "start": 0 },
+            { "cmd": "set_automation", "clip": 1, "target": { "id": 7 },
+              "points": [{ "tick": 0, "value": 0.0 }, { "tick": 1920, "value": 1.0 }] },
+        ]),
+    );
+    let events = super::timeline_tests::rendered(&s, 256, 3000);
+    let Some((1000, EventKind::Param { value, .. })) = events.first().copied() else {
+        panic!("the automation starts with the placement: {events:?}");
+    };
+    assert!((value - 1000.0 / 1920.0).abs() < 1e-9, "{value}");
+    assert_eq!(
+        heard(&s, 3000),
+        [
+            (
+                1920,
+                EventKind::NoteOn {
+                    pitch: 50,
+                    vel: 100
+                }
+            ),
+            (2160, EventKind::NoteOff { pitch: 50 }),
+        ]
+    );
+}
+
+#[test]
+fn a_split_placement_exports_and_saves_as_it_plays() {
+    let s = split(arranged(), 0, 2880);
+    assert_eq!(
+        crate::midi::file::export(&s.project),
+        crate::midi::file::export(&arranged().project)
+    );
+    use crate::projects::{file::Content, folder};
+    let content = Content::of(&s.project, &s.perf, Vec::new());
+    let files = folder::files(&content).unwrap();
+    assert_eq!(folder::read(&files).unwrap(), content);
+}
+
+#[test]
+fn split_placement_refuses_a_tick_outside_it_and_a_placement_that_is_not_there() {
+    let s = arranged();
+    let at = |start: u32, at: u32| json!([{ "cmd": "split_placement", "track": 0, "start": start, "at": at }]);
+    assert_eq!(
+        refusal(&s, Author::User, at(0, 7680)),
+        "tick 7680 is not inside the placement from tick 0 to 7680"
+    );
+    assert!(refusal(&s, Author::User, at(0, 0)).contains("not inside"));
+    assert_eq!(
+        refusal(&s, Author::User, at(5, 100)),
+        "there is no placement at tick 5 on track 0"
+    );
+}
+
+/// `arranged()` with clip 1 placed for 6000 ticks from 0 and clip 2 (pitch
+/// 60 at 0) for half a bar from 7680.
+fn two_placements() -> Session {
+    edit(
+        arranged(),
+        json!([
+            { "cmd": "remove_placement", "track": 0, "start": 0 },
+            { "cmd": "add_clip", "track": 0, "name": "Fill", "notes": [
+                { "start": 0, "len": 240, "pitch": 60 },
+            ] },
+            { "cmd": "place_clip", "clip": 1, "start": 0, "len": 6000 },
+            { "cmd": "place_clip", "clip": 2, "start": 7680, "len": 1920 },
+        ]),
+    )
+}
+
+#[test]
+fn joined_placements_become_one_clip_that_sounds_as_they_did() {
+    let s = two_placements();
+    let done = run(
+        s.clone(),
+        Author::User,
+        json!([{ "cmd": "join_placements", "track": 0, "from": 0, "to": 7680 }]),
+    )
+    .unwrap();
+    assert_eq!(done.created, [Created::Clip(ClipId(3))]);
+    let joined = done.session;
+    let track = &joined.project.tracks[0];
+    assert_eq!(
+        track.timeline,
+        [Placement {
+            clip: ClipId(3),
+            start: 0,
+            len: 9600,
+            offset: 0
+        }]
+    );
+    assert_eq!(track.clips.len(), 3, "the joined clips stay");
+    let clip = clip(&joined, 3);
+    assert_eq!(
+        (clip.name.as_str(), clip.len, clip.next_note),
+        ("Keys", 9600, 7)
+    );
+    let laid: Vec<(u32, u32, u8)> = clip
+        .notes
+        .iter()
+        .map(|n| (n.start, n.len, n.pitch))
+        .collect();
+    // The second pass's 45 plays, the first's does not; 50 is cut at 6000.
+    assert_eq!(
+        laid,
+        [
+            (0, 240, 40),
+            (1920, 240, 50),
+            (3840, 240, 40),
+            (4800, 240, 45),
+            (5760, 240, 50),
+            (7680, 240, 60)
+        ]
+    );
+    assert!(
+        clip.notes
+            .iter()
+            .all(|n| n.cond == crate::model::Cond::ALWAYS)
+    );
+    assert_eq!(heard(&joined, 10000), heard(&s, 10000));
+}
+
+#[test]
+fn join_refuses_missing_ends_a_reversed_range_and_too_long_a_clip() {
+    let s = two_placements();
+    let join = |from: u32, to: u32| json!([{ "cmd": "join_placements", "track": 0, "from": from, "to": to }]);
+    assert_eq!(
+        refusal(&s, Author::User, join(0, 7000)),
+        "there is no placement at tick 7000 on track 0"
+    );
+    assert_eq!(
+        refusal(&s, Author::User, join(7680, 0)),
+        "the placement at tick 0 comes before the one at tick 7680"
+    );
+    let far = edit(
+        s,
+        json!([{ "cmd": "place_clip", "clip": 2, "start": 300000, "len": 960 }]),
+    );
+    assert!(refusal(&far, Author::User, join(0, 300000)).contains("longer than"));
+}
+
+#[test]
+fn only_a_tracks_player_splits_and_joins_its_placements_and_locks_hold() {
+    let s = edit(
+        two_placements(),
+        json!([
+            { "cmd": "add_track", "name": "Drums" },
+            { "cmd": "set_owner", "track": 0, "owner": "Pianist" },
+            { "cmd": "set_owner", "track": 3, "owner": "Drummer" },
+        ]),
+    );
+    for cmd in [
+        json!({ "cmd": "split_placement", "track": 0, "start": 0, "at": 100 }),
+        json!({ "cmd": "join_placements", "track": 0, "from": 0, "to": 7680 }),
+    ] {
+        let list = json!([cmd]);
+        assert!(
+            run(s.clone(), agent("Pianist"), list.clone()).is_ok(),
+            "{cmd}"
+        );
+        assert!(
+            refusal(&s, agent("Drummer"), list.clone()).contains("belongs to Pianist"),
+            "{cmd}"
+        );
+        let lock = json!([{ "cmd": "lock", "target": { "kind": "clip", "id": 2 } }]);
+        let locked = edit(s.clone(), lock);
+        let by_player = run(locked.clone(), agent("Pianist"), list.clone());
+        if cmd["cmd"] == "join_placements" {
+            assert!(matches!(
+                by_player,
+                Err(Refusal::Locked(LockTarget::Clip(ClipId(2))))
+            ));
+        } else {
+            assert!(by_player.is_ok(), "clip 2 is not split");
+        }
+        assert!(run(locked, Author::User, list).is_ok());
+    }
 }

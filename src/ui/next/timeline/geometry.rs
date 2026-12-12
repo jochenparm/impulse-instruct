@@ -110,6 +110,7 @@ mod tests {
             clip: ClipId(3),
             start: 1900,
             len: 1980,
+            offset: 0,
         };
         assert_eq!(
             Edit::Move.apply(p, 2000.0, 960),

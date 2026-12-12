@@ -7,6 +7,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         clip: ClipId(6),
         start: 0,
         len: 3840,
+        offset: 0,
     };
     let mut track = Track::new(TrackId(1), "Bass".into(), Role::Bass);
     let removed = Project {

@@ -422,6 +422,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::RemovePlacement { track, start, .. } => {
             format!("removed the placement at {start} on {}", track_name(*track))
         }
+        Command::SplitPlacement { track, start, at } => format!(
+            "split the placement at {start} on {} at tick {at}",
+            track_name(*track)
+        ),
+        Command::JoinPlacements { track, from, to } => format!(
+            "joined the placements from tick {from} to tick {to} on {} into one clip",
+            track_name(*track)
+        ),
         Command::SetLoopRegion { region } => match region {
             Some(r) => format!("looped timeline ticks {} to {}", r.start, r.end),
             None => "turned off the timeline loop".into(),
