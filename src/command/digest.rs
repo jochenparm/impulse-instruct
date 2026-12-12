@@ -395,10 +395,19 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetTempoChange {
             tick,
             bpm: Some(bpm),
+            ramp,
         } => {
-            format!("set the tempo to {bpm} BPM from tick {tick} of the song")
+            let ramped = ramp.unwrap_or_else(|| {
+                (project.tempo_changes.iter()).any(|c| c.tick == *tick && c.ramp)
+            });
+            match ramped {
+                true => format!("set the tempo to ramp to {bpm} BPM by tick {tick} of the song"),
+                false => format!("set the tempo to {bpm} BPM from tick {tick} of the song"),
+            }
         }
-        Command::SetTempoChange { tick, bpm: None } => {
+        Command::SetTempoChange {
+            tick, bpm: None, ..
+        } => {
             format!("removed the tempo change at tick {tick} of the song")
         }
         Command::SetMeter { num, den } => format!("set the time signature to {num}/{den}"),
@@ -576,12 +585,24 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
         project.rev
     );
     if !project.tempo_changes.is_empty() {
+        // Each ramp starts where the point before it is.
+        let mut before = (0, t.bpm);
         let changes: Vec<String> = project
             .tempo_changes
             .iter()
             .map(|c| {
                 let at = position(u64::from(c.tick), bar);
-                format!("{} BPM from {at} (tick {})", c.bpm, c.tick)
+                let (from, bpm) = std::mem::replace(&mut before, (c.tick, c.bpm));
+                if c.ramp && bpm != c.bpm {
+                    let way = if c.bpm > bpm { "rising" } else { "falling" };
+                    let from = position(u64::from(from), bar);
+                    format!(
+                        "{bpm} BPM {way} to {} BPM from {from} to {at} (tick {})",
+                        c.bpm, c.tick
+                    )
+                } else {
+                    format!("{} BPM from {at} (tick {})", c.bpm, c.tick)
+                }
             })
             .collect();
         out += &format!("Tempo changes in the song: {}.\n", changes.join(", "));
