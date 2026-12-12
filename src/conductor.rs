@@ -12,7 +12,7 @@
 //! only thing that carries over is the revision count.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -71,6 +71,26 @@ pub struct Done {
     pub landing_bar: Option<u64>,
     /// Agent turns bind follow-ups to the assignments and instruments they just installed.
     pub(crate) committed_tracks: Vec<Arc<Track>>,
+    /// Tracks whose instrument allocation was created by this transaction.
+    pub(crate) installed_instruments: BTreeSet<TrackId>,
+}
+
+// A replayed SetInstrument can keep a matching plugin installed by another writer.
+// Only the projects on either side of the actual commit distinguish that case.
+fn installed_instruments(tx: &Transaction, before: &Project, after: &Project) -> BTreeSet<TrackId> {
+    tx.cmds
+        .iter()
+        .filter_map(|cmd| {
+            let Command::SetInstrument { track, .. } = cmd else {
+                return None;
+            };
+            let current = after.instrument(*track)?;
+            before
+                .instrument(*track)
+                .is_none_or(|old| old.instance() != current.instance())
+                .then_some(*track)
+        })
+        .collect()
 }
 
 pub type Reply = Sender<Result<Done, Refusal>>;
@@ -2285,6 +2305,11 @@ impl Conductor {
                     self.session.project.tracks.clone()
                 } else {
                     Vec::new()
+                },
+                installed_instruments: if expect.is_some() {
+                    installed_instruments(&tx, &before.project, &self.session.project)
+                } else {
+                    BTreeSet::new()
                 },
                 added_note: match tx.cmds.as_slice() {
                     [Command::AddNotes { clip, notes }] if notes.len() == 1 => self

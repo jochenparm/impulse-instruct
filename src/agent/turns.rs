@@ -360,6 +360,7 @@ pub fn take_turn(
                         sound,
                     } = effect
                         && instance.is_none()
+                        && done.installed_instruments.contains(track)
                         && let Some(instrument) = done
                             .committed_tracks
                             .iter()
