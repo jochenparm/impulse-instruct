@@ -159,7 +159,7 @@ impl Pedals {
     pub(super) fn retire(&mut self, epoch: u64, frame: u32, out: &mut Events) {
         for p in self.0.drain(..) {
             if p.up.is_none() || p.up == Some(usize::MAX) {
-                out.retired.push((epoch, p.lift(frame)));
+                out.retire(epoch, p.lift(frame));
             }
         }
     }

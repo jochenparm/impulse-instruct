@@ -3,6 +3,10 @@
 
 use super::{EventKind, Msg, OutEvent};
 
+const EXPRESSION: u8 = 7;
+const CLIP_ATTACK: u8 = 8;
+const LIVE_NOTE: u8 = 9;
+
 #[derive(Clone, Copy)]
 pub(super) struct Queued {
     pub(super) event: OutEvent,
@@ -62,17 +66,17 @@ impl Queued {
                     || matches!(entry.event.kind, EventKind::NoteOff { .. });
                 if cut {
                     segment += 1;
-                    floor = if pressed { 9 } else { 7 };
+                    floor = if pressed { LIVE_NOTE } else { EXPRESSION };
                 }
                 entry.segment = segment;
                 entry.floor = floor;
                 segment += usize::from(cut);
             }
             // Only a live tap or cut can kill a simultaneous clip attack.
-            if floor == 8 {
+            if floor == LIVE_NOTE {
                 for entry in group.iter_mut().take_while(|e| e.order == 0) {
                     if matches!(entry.event.kind, EventKind::NoteOn { .. }) {
-                        entry.floor = 9;
+                        entry.floor = LIVE_NOTE + 1;
                     }
                 }
             }
@@ -92,7 +96,9 @@ impl Queued {
         list.sort_unstable_by_key(|entry| {
             let e = entry.event;
             let (rank, order) = match e.kind {
-                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => (9, 0),
+                EventKind::NoteOn { .. } | EventKind::NoteOff { .. } if entry.order != 0 => {
+                    (LIVE_NOTE, 0)
+                }
                 EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
                 EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
                     (4, 0)
@@ -104,12 +110,12 @@ impl Queued {
                         Msg::Control { controller: 0, .. } => 1,
                         Msg::Control { controller: 32, .. } => 2,
                         Msg::Program { .. } => 3,
-                        _ => 7,
+                        _ => EXPRESSION,
                     };
                     (rank, expression.order)
                 }
-                EventKind::ModCc { value: Some(_), .. } => (7, 0),
-                EventKind::NoteOn { pitch, .. } => (8, usize::from(pitch)),
+                EventKind::ModCc { value: Some(_), .. } => (EXPRESSION, 0),
+                EventKind::NoteOn { pitch, .. } => (CLIP_ATTACK, usize::from(pitch)),
             };
             (
                 e.frame,
