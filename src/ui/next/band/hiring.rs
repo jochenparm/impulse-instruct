@@ -9,7 +9,7 @@ use crate::{
     agent::jam,
     command::{At, Author, Refusal, Transaction},
     conductor::{Done, Handle, View},
-    model::{Project, Role, TrackId},
+    model::{Project, TrackId},
     ui::probe,
 };
 
