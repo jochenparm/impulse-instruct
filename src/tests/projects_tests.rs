@@ -311,6 +311,8 @@ fn live_retry_requires_reopening_a_changed_project_model() {
                     .iter()
                     .any(|t| t.name == "Stale edit")
             );
+            git_out(&dir, &["branch", "writers-score", "HEAD"]);
+            git_out(&dir, &["symbolic-ref", "HEAD", "refs/heads/writers-score"]);
             std::fs::write(dir.join("notes"), "staged score").unwrap();
             git_out(&dir, &["add", "notes"]);
             let index = std::fs::read(dir.join(".git/index")).unwrap();
@@ -346,6 +348,14 @@ fn live_retry_requires_reopening_a_changed_project_model() {
                 [1]
             );
             assert_eq!(git_out(&dir, &["rev-parse", "HEAD"]), source_head);
+            assert_eq!(
+                git_out(&copy, &["symbolic-ref", "HEAD"]).trim(),
+                "refs/heads/main"
+            );
+            assert_eq!(
+                git_out(&dir, &["symbolic-ref", "HEAD"]).trim(),
+                "refs/heads/writers-score"
+            );
             assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index);
             assert!(
                 git_out(&copy, &["diff", "--cached", "--name-only"])
