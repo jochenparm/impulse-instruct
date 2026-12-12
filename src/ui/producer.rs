@@ -59,7 +59,8 @@ impl Talk {
         button: egui::Button<'_>,
     ) -> (Option<f32>, Option<Recording>) {
         let (mut level, mut clip) = (None, None);
-        let talk = ui.add(button);
+        // Keep ownership of the press after egui's click timeout.
+        let talk = ui.add(button.sense(egui::Sense::click_and_drag()));
         super::probe::identify(&talk, "ask.talk");
         let key_allowed = ui.memory(|m| m.is_above_modal_layer(talk.layer_id));
         self.key_held =
