@@ -326,7 +326,23 @@ fn ci_next_timeline_refused_move_keeps_selection() {
             .then_some(())
     });
 
-    app.click(&app.by_id(&format!("timeline.placement.{track}.{bar}")));
+    let remaining_id = format!("timeline.placement.{track}.{bar}");
+    let removed_id = format!("timeline.placement.{track}.0");
+    let remaining = app.until(
+        "the surviving block on the unobstructed Timeline",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            if tree.by_id(&removed_id).is_some() || tree.by_id("timeline.placement").is_some() {
+                return None;
+            }
+            tree.by_id(&remaining_id).cloned()
+        },
+    );
+    app.click(&remaining);
+    app.until("the surviving block is selected", 5.0, |app| {
+        (app.tree().by_id(&remaining_id)?.toggled == Some(true)).then_some(())
+    });
     let placements = || {
         app.click(&app.by_id("timeline.arrange"));
         app.click(&app.by_id("timeline.placement"));
