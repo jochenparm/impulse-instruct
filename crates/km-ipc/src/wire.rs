@@ -20,7 +20,7 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// A helper is foreign code's host: cap what it can make the app allocate.
 const MAX_JSON: usize = 16 << 20;
@@ -60,6 +60,11 @@ pub enum Request {
     Deactivate,
     /// Deliver the current native edit prefix without closing its window.
     FlushEditorEdits,
+    /// Apply plain parameter values to a running helper outside the mix.
+    /// At most one block (MAX_EVENTS), acknowledged after the editor sees them.
+    ApplyEditorParameters {
+        values: Vec<(u32, f64)>,
+    },
     GetParams,
     /// Reply blob = the plugin's state.
     GetState,

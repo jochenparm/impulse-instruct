@@ -1,11 +1,12 @@
 //! A running instrument's controls. Writers coalesce knob rides to the last
-//! plain value for each parameter. Only the audio callback drains the bank.
+//! plain value for each parameter. The callback drains a scheduled stage;
+//! the supervisor can service an open editor after its stage leaves the mix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use km_ipc::shm::{EV_PARAM, Event};
+use km_ipc::shm::{EV_PARAM, Event, MAX_EVENTS};
 use km_ipc::wire::{Edit, ParamInfo};
 
 struct Value {
@@ -251,7 +252,36 @@ impl Parameters {
         }
     }
 
-    #[cfg(test)]
+    /// Deliver one batch after the last plan using this helper retired and its
+    /// last audio block finished. Only a successful helper reply acknowledges
+    /// the write. A rejected batch stays pending, including any newer rides.
+    pub(super) fn deliver_inactive(
+        &self,
+        send: impl FnOnce(Vec<(u32, f64)>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.block_finished();
+        if self.project_applied() {
+            return Ok(());
+        }
+        let previous = self.in_block.load(Ordering::Relaxed);
+        let mut events = Vec::with_capacity(self.info.len().min(MAX_EVENTS));
+        self.drain(&mut events);
+        if !events.is_empty() {
+            let values = events.iter().map(|event| (event.id, event.value)).collect();
+            if let Err(why) = send(values) {
+                self.in_block.store(previous, Ordering::Relaxed);
+                for event in events {
+                    let i = self.info.binary_search_by_key(&event.id, |p| p.id).unwrap();
+                    self.values[i].pending.store(true, Ordering::Release);
+                }
+                self.dirty.store(true, Ordering::Release);
+                return Err(why);
+            }
+        }
+        self.block_finished();
+        Ok(())
+    }
+
     pub(crate) fn drain(&self, events: &mut Vec<Event>) {
         self.drain_after(events, 0)
     }
@@ -299,6 +329,36 @@ impl Parameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_inactive_controls_keep_the_newest_value_pending() {
+        let bank = Parameters::new(
+            "gain".into(),
+            vec![ParamInfo {
+                id: 1,
+                min: 0.0,
+                max: 1.0,
+                ..ParamInfo::default()
+            }],
+        );
+        bank.preview(1, 0.25);
+        bank.project_changed();
+        assert!(
+            bank.deliver_inactive(|values| {
+                assert_eq!(values, [(1, 0.25)]);
+                bank.preview(1, 0.75);
+                Err("unavailable".into())
+            })
+            .is_err()
+        );
+        assert!(!bank.project_applied());
+        bank.deliver_inactive(|values| {
+            assert_eq!(values, [(1, 0.75)]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(bank.project_applied());
+    }
 
     #[test]
     fn the_last_free_event_can_acknowledge_the_only_pending_knob() {

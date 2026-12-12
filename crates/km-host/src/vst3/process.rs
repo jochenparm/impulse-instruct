@@ -746,8 +746,14 @@ fn note(event: &shm::Event, offset: i32) -> Event {
 }
 
 impl Processor for Vst3Processor {
-    fn process(&mut self, block: &mut Block<'_>, midi: &mut crate::midi_output::MidiOutput) {
-        if (self.out_ptrs.is_empty() && !midi.enabled()) || !self.render(block) {
+    fn process(
+        &mut self,
+        block: &mut Block<'_>,
+        midi: &mut crate::midi_output::MidiOutput,
+    ) -> bool {
+        // An idle MIDI effect can receive editor controls with neither output connected.
+        let ok = self.render(block);
+        if !ok {
             for channel in &mut block.output {
                 channel.fill(0.0);
             }
@@ -756,6 +762,7 @@ impl Processor for Vst3Processor {
                 super::midi::emit(midi, event.get());
             }
         }
+        ok
     }
 }
 
