@@ -108,7 +108,8 @@ jobs:
       - name: Install runtime dependencies
         run: |
           sudo .github/ci/ubuntu-apt update -q
-          sudo .github/ci/ubuntu-apt install -y --no-install-recommends libasound2t64 liblilv-0-0 libxkbcommon-x11-0
+          sudo .github/ci/ubuntu-apt install -y --no-install-recommends \
+            libasound2t64 liblilv-0-0 libxkbcommon-x11-0 xvfb xauth openbox x11-utils
       - uses: actions/download-artifact@v4
         with:
           name: unit-tests
@@ -120,10 +121,11 @@ jobs:
           sudo mount -t tmpfs -o "size=512M,mode=0700,uid=$(id -u),nodev,nosuid,exec" tmpfs "$fixtures"
           trap 'sudo umount "$fixtures" && rmdir "$fixtures"' EXIT
           export TMPDIR="$fixtures"
-          for suite in workspace lv2; do
-            tar -xf "$RUNNER_TEMP/bundles/$suite.tar"
-            python3 .github/ci/test-bundles.py run "$suite"
-          done
+          # Native editor tests in the workspace need a managed X11 display.
+          tar -xf "$RUNNER_TEMP/bundles/workspace.tar"
+          scripts/with-xvfb.sh python3 .github/ci/test-bundles.py run workspace
+          tar -xf "$RUNNER_TEMP/bundles/lv2.tar"
+          python3 .github/ci/test-bundles.py run lv2
 
   acceptance:
     name: Acceptance ${{ matrix.shard }}/4

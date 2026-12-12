@@ -86,6 +86,10 @@ def build():
 
 
 def run_units():
+    if sys.argv[2] == "workspace" and (
+        os.environ.get("KM_XVFB") != "1" or not os.environ.get("DISPLAY")
+    ):
+        raise RuntimeError("Run the workspace suite with scripts/with-xvfb.sh")
     if (CI / "workspace-path").read_text().strip() != str(ROOT):
         raise RuntimeError(
             "Run these executables at the same workspace path as the build"
