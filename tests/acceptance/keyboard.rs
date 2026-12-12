@@ -52,7 +52,19 @@ impl Keyboard {
             param: controller.into(),
             value: value.into(),
         };
-        let mut event = Event::new(EventType::Controller, &control);
+        self.send_to(dest, Event::new(EventType::Controller, &control));
+    }
+
+    pub fn bend_to(&self, dest: Addr, value: i16) {
+        let bend = EvCtrl {
+            channel: 0,
+            param: 0,
+            value: value.into(),
+        };
+        self.send_to(dest, Event::new(EventType::Pitchbend, &bend));
+    }
+
+    fn send_to(&self, dest: Addr, mut event: Event<'_>) {
         event.set_source(self.addr.port);
         event.set_dest(dest);
         event.set_direct();

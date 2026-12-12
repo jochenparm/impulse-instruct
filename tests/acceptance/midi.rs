@@ -4,6 +4,8 @@ use super::sound::{RATE, peak, pitch_hz};
 use kapellmeister::midi::monitor::TRACK_CLIENT;
 use serde_json::{Value, json};
 
+const SURGE: &str = "clap:org.surge-synth-team.surge-xt";
+
 #[test]
 #[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
 fn ci_10_armed_keyboard() {
@@ -21,7 +23,7 @@ fn local_10_armed_keyboard() {
             plugins: vec![surge],
             ..Opts::default()
         },
-        "clap:org.surge-synth-team.surge-xt",
+        SURGE,
     );
 }
 
@@ -126,6 +128,18 @@ fn play_and_record(opts: Opts, instrument: &str) {
     let hz = pitch_hz(&sound, RATE).expect("pitch of the live A4");
     assert!((hz - 440.0).abs() < 5.0, "live A4 was {hz} Hz");
     wait_for_release(&app, &keyboard, 69, 100);
+
+    if instrument == SURGE {
+        let dest = keyboard.subscriber(receiver).expect("app input port");
+        keyboard.bend_to(dest, 8191);
+        keyboard.note_to(receiver, 71, 100, 1500);
+        // Surge's patch bends two semitones. B4 must now sound at C#5.
+        let sound = app.record_sink(0.5);
+        let hz = pitch_hz(&sound[sound.len() / 2..], RATE).expect("pitch of the bent B4");
+        assert!((hz - 554.37).abs() < 6.0, "bent B4 was {hz} Hz");
+        wait_for_release(&app, &keyboard, 71, 100);
+        keyboard.bend_to(dest, 0);
+    }
 
     app.click(&app.by_id("transport.play"));
     // The conductor can accept Play before the audio callback starts the clock.
