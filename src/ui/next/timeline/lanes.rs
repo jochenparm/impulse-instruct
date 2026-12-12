@@ -326,32 +326,91 @@ fn clip_block(
     }
     let lowest = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
     let highest = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(lowest);
-    let first_loop = ((axis.at(r.left()) - first) / loop_ticks).floor().max(0.0);
-    let mut origin = first + first_loop * loop_ticks;
-    let end = axis.at(r.right()).min(f64::from(placement.end()));
-    while origin < end {
-        for note in clip.notes.iter() {
-            let from = origin + f64::from(note.start);
-            if from >= end {
-                break;
-            }
-            let y = egui::lerp(
-                inset.bottom()..=inset.center().y,
-                f32::from(note.pitch - lowest) / f32::from((highest - lowest).max(1)),
-            );
-            notes.hline(
-                axis.x(from)..=axis.x(from + f64::from(note.len)),
-                y,
-                Stroke::new(STROKE_WIDTH, color),
-            );
-        }
-        origin += loop_ticks;
+    for (from, to, pitch) in shown(placement, clip, axis.at(r.left()), axis.at(r.right())) {
+        let y = egui::lerp(
+            inset.bottom()..=inset.center().y,
+            f32::from(pitch - lowest) / f32::from((highest - lowest).max(1)),
+        );
+        notes.hline(
+            axis.x(from)..=axis.x(to),
+            y,
+            Stroke::new(STROKE_WIDTH, color),
+        );
     }
+}
+
+/// The notes a placement's miniature shows from tick `from` to `to`: start
+/// and end on the timeline, and pitch, as its clip loops in it from its
+/// offset on.
+fn shown(
+    placement: Placement,
+    clip: &Clip,
+    from: f64,
+    to: f64,
+) -> impl Iterator<Item = (f64, f64, u8)> + '_ {
+    let start = f64::from(placement.start);
+    let first = start - f64::from(placement.offset);
+    let loop_ticks = f64::from(clip.len.max(1));
+    let first_loop = ((from - first) / loop_ticks).floor().max(0.0) as u64;
+    let end = to.min(f64::from(placement.end()));
+    (first_loop..)
+        .map(move |pass| first + pass as f64 * loop_ticks)
+        .take_while(move |origin| *origin < end)
+        .flat_map(move |origin| {
+            clip.notes
+                .iter()
+                .map(move |n| (origin + f64::from(n.start), n))
+                .take_while(move |(at, _)| *at < end)
+                .filter(move |(at, _)| *at >= start)
+                .map(|(at, n)| (at, at + f64::from(n.len), n.pitch))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placement_shows_its_clip_from_its_offset() {
+        use crate::model::{ClipId, Note};
+        let note = |id, start, pitch| Note {
+            id,
+            start,
+            len: 240,
+            pitch,
+            vel: 100,
+            prob: 1.0,
+            ratchet: 1,
+            cond: Default::default(),
+        };
+        let clip = Clip {
+            id: ClipId(1),
+            name: "Loop".into(),
+            len: 3840,
+            notes: std::sync::Arc::new(vec![note(1, 0, 40), note(2, 1920, 50)]),
+            next_note: 3,
+            automation: Vec::new(),
+        };
+        // The second half of a placement split at 1920: its own notes only.
+        let second = Placement {
+            clip: ClipId(1),
+            start: 1920,
+            len: 5760,
+            offset: 1920,
+        };
+        let all: Vec<_> = shown(second, &clip, 0.0, 10_000.0).collect();
+        assert_eq!(
+            all,
+            [
+                (1920.0, 2160.0, 50),
+                (3840.0, 4080.0, 40),
+                (5760.0, 6000.0, 50)
+            ]
+        );
+        // Passes wholly left of the view are skipped.
+        let visible: Vec<_> = shown(second, &clip, 4000.0, 6000.0).collect();
+        assert_eq!(visible, [(3840.0, 4080.0, 40), (5760.0, 6000.0, 50)]);
+    }
 
     #[test]
     fn only_a_visible_placement_end_has_a_resize_grip() {
