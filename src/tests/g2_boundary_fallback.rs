@@ -64,6 +64,16 @@ fn closing_after_a_helper_dies_keeps_its_checkpointed_sound() {
         live,
         "Close replaced the acknowledged checkpoint with an older helper state"
     );
+    drop(projects);
+    drop(rig);
+
+    let mut restarted = Rig::start(128, 50.0, a4_all_bar()).unwrap();
+    let reopened = Projects::start(restarted.handle.clone(), home.clone()).unwrap();
+    reopened.attach_engine(&restarted.supervisor);
+    restarted.sync();
+    assert_eq!(reopened.status().name, "Keys");
+    assert_eq!(restarted.supervisor.slot_state(slot).unwrap(), live);
+    reopened.close(Duration::from_secs(5)).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
 
