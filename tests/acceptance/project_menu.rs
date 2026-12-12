@@ -57,7 +57,19 @@ fn confirm_name(app: &App, operation: &str, name: &str) {
 fn open(app: &App, display: &Display, name: &str) {
     click(app, "project.menu");
     click(app, "project.open");
-    click(app, &format!("project.dialog.open.{name}"));
+    // A warning under a project can move the centered dialog after its first frame.
+    let id = format!("project.dialog.open.{name}");
+    let mut previous = None;
+    let row = app.until(&format!("{name} to settle in Open project"), 10.0, |a| {
+        let tree = a.tree();
+        let last = previous.take();
+        let row = tree.by_id(&id).filter(|n| !n.disabled)?;
+        let bounds = row.bounds?;
+        previous = Some((tree.frame, bounds));
+        let (frame, rect) = last?;
+        (frame < tree.frame && rect == bounds).then(|| row.clone())
+    });
+    app.click(&row);
     ready(app, display, name);
 }
 
