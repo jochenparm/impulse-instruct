@@ -47,7 +47,16 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
 #[test]
 #[ignore = "drives the piano roll on a virtual display: scripts/acceptance.sh"]
 fn ci_piano_roll_key_and_chords() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        script: Some(json!({
+            "heard": ["set the tempo to ninety seven"],
+            "producer": [
+                { "calls": [["set_tempo", { "bpm": 97 }]] },
+                { "text": "The tempo is 97." }
+            ]
+        })),
+        ..Opts::default()
+    });
     let (_, screen_height) = app.fullscreen();
     let track = keys_track(&app);
     let clip = open_clip(&app, track, "Phrase", "Verse");
@@ -210,7 +219,16 @@ fn ci_piano_roll_key_and_chords() {
     app.click(&app.by_id(&id("chord")));
     app.click(&app.by_id(&id("chord.major")));
     app.shot("compact-pitch-tools");
+    let original_tempo = crate::producer::tempo(&app);
+    let modal_f9 = app.hold("F9");
+    assert!(
+        app.tree().by_id("ask.listening").is_none(),
+        "Talk captured F9 in the dialog"
+    );
     app.click(&app.by_id(&id("pitch.done")));
+    app.until("Pitch tools to close with F9 still held", 5.0, |a| {
+        a.tree().by_id(&id("pitch.done")).is_none().then_some(())
+    });
     click_pitch(62);
     let compact = app.until("the compact pitch chooser stamps D major", 5.0, |a| {
         let current = notes(a);
@@ -224,6 +242,22 @@ fn ci_piano_roll_key_and_chords() {
         .collect();
     pitches.sort_unstable();
     assert_eq!(pitches, [62, 66, 69]);
+
+    app.speak(&crate::sound::sine(220.0, 0.5));
+    assert!(
+        app.tree().by_id("ask.listening").is_none(),
+        "Talk inherited the modal's F9 hold"
+    );
+    drop(modal_f9);
+    assert_eq!(crate::producer::tempo(&app), original_tempo);
+
+    let fresh_f9 = app.hold("F9");
+    app.by_id("ask.listening");
+    app.speak(&crate::sound::sine(330.0, 1.0));
+    drop(fresh_f9);
+    app.until("a fresh F9 press submits the spoken command", 20.0, |a| {
+        (crate::producer::tempo(a) == Some(97.0)).then_some(())
+    });
 }
 
 #[test]

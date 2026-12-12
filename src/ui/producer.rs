@@ -10,6 +10,7 @@ use crate::audio::capture::{self, Capture, Recording};
 pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
+    key_held: bool,
     pub(super) error: String,
 }
 
@@ -35,8 +36,24 @@ impl Talk {
         let (mut level, mut clip) = (None, None);
         let talk = ui.add(button);
         super::probe::identify(&talk, "ask.talk");
-        let held = ui.is_enabled()
-            && (talk.is_pointer_button_down_on() || ui.input(|i| i.key_down(Key::F9)));
+        // A modal owns any F9 press started behind it until that press is released.
+        let key_allowed = ui.memory(|m| m.is_above_modal_layer(talk.layer_id));
+        self.key_held = ui.is_enabled()
+            && ui.input(|input| {
+                let press = input.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::F9,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                });
+                input.key_down(Key::F9) && if press { key_allowed } else { self.key_held }
+            });
+        let held = ui.is_enabled() && (talk.is_pointer_button_down_on() || self.key_held);
         match (held, self.take.take()) {
             // Pressed: open the microphone, once.
             (true, None) if !self.held => match capture::start(None) {
