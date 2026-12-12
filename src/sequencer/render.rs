@@ -70,12 +70,22 @@ impl PlaybackSnapshot {
     /// The bars as the clock counts song ticks: the playing song's from
     /// where it started, else the project's time signature.
     pub fn bars(&self) -> crate::model::Meter<'_> {
-        crate::model::Meter {
+        let meter = crate::model::Meter {
             num: self.tempo.num,
             den: self.tempo.den,
             changes: &self.meter_changes,
-            start: self.song.as_ref().map_or(0, |song| song.start),
-        }
+            start: 0,
+            cycle: None,
+        };
+        self.song.as_ref().map_or(meter, |song| song.bars(meter))
+    }
+
+    /// The bar song tick `tick` lies in, as the plugins' transport reports
+    /// it: its index (from 0), the tick it starts on and its time signature.
+    pub fn bar_at(&self, tick: f64) -> (u64, u64, (u8, u8)) {
+        let (bars, at) = (self.bars(), tick.max(0.0) as u64);
+        let bar = bars.bar_of(at);
+        (bar, bars.tick_of_bar(bar), bars.signature_at(at))
     }
 }
 

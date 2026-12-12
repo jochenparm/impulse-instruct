@@ -519,21 +519,7 @@ impl Project {
             den: self.tempo.den,
             changes: &self.meter_changes,
             start: 0,
-        }
-    }
-
-    /// The bars as the clock counts song ticks while `perf` plays: those of
-    /// its song from where it started, else the project's time signature.
-    pub fn bars(&self, perf: &Performance) -> Meter<'_> {
-        match &perf.song {
-            Some(song) => Meter {
-                start: song.start,
-                ..self.meter()
-            },
-            None => Meter {
-                changes: &[],
-                ..self.meter()
-            },
+            cycle: None,
         }
     }
 

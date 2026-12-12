@@ -18,6 +18,7 @@ fn four() -> crate::model::Meter<'static> {
         den: 4,
         changes: &[],
         start: 0,
+        cycle: None,
     }
 }
 

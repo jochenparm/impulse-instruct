@@ -428,6 +428,7 @@ fn move_meter(
             den,
             changes: &changes,
             start: 0,
+            cycle: None,
         };
         let bar = meter.bar_of(tick) + u64::from(meter.bar_start(tick) != tick);
         if !kept && meter.signature_at(meter.tick_of_bar(bar)) == (n, d) {

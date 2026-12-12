@@ -35,6 +35,7 @@ fn meter(start: u64) -> Meter<'static> {
         den: 4,
         changes: &CHANGES,
         start,
+        cycle: None,
     }
 }
 
@@ -182,7 +183,8 @@ fn a_jam_section_of_bars_spans_the_ticks_of_its_meter() {
         section_bars: 4,
         ..Default::default()
     };
-    let bars = s.project.bars(&s.perf);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let bars = snap.bars();
     assert_eq!(
         bars.tick_of_bar(u64::from(state.switch_bar())),
         u64::from(placed.end())
@@ -417,4 +419,71 @@ fn inserting_time_refuses_to_push_a_meter_change_past_the_last_bar() {
     let s = edits([json!({"cmd":"set_meter_change","bar":u32::MAX,"num":7,"den":8})]);
     let insert = serde_json::from_value(json!({"cmd":"insert_time","at":0,"len":3840})).unwrap();
     assert!(apply(s, &insert, &Author::User, 0).is_err());
+}
+
+#[test]
+fn a_looped_song_keeps_its_meter_on_every_pass() {
+    // A loop of four bars, 4/4, 7/8, 4/4, 4/4: 14880 ticks a pass.
+    let s = edits([
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A","notes":[{"start":0,"len":100,"pitch":40}]}),
+        json!({"cmd":"place_clip","clip":1,"start":0,"len":14_880}),
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":14_880}}),
+        json!({"cmd":"set_meter_change","bar":2,"num":7,"den":8}),
+        json!({"cmd":"set_meter_change","bar":3,"num":4,"den":4}),
+        json!({"cmd":"play"}),
+    ]);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut bars = Vec::new();
+    for pass in 0..3u64 {
+        for (start, signature) in [
+            (0, (4, 4)),
+            (3840, (7, 8)),
+            (7200, (4, 4)),
+            (11_040, (4, 4)),
+        ] {
+            bars.push((pass * 14_880 + start, signature));
+        }
+    }
+    let meter = snap.bars();
+    for (bar, &(start, signature)) in bars.iter().enumerate() {
+        assert_eq!(meter.tick_of_bar(bar as u64), start, "bar {bar}");
+        assert_eq!(meter.bar_of(start), bar as u64);
+        assert_eq!(meter.signature_at(start), signature);
+    }
+    // The plugins' transport, block by block through three passes.
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    let mut out = Events::with_capacity(64);
+    while state.tick() < 3.0 * 14_880.0 {
+        let tick = state.tick();
+        let (bar, start, signature) = snap.bar_at(tick);
+        let expected = bars.partition_point(|b| b.0 as f64 <= tick) - 1;
+        assert_eq!(
+            (bar, start, signature),
+            (expected as u64, bars[expected].0, bars[expected].1),
+            "at tick {tick}"
+        );
+        render_block(&snap, None, &mut state, 128, RATE, &mut out);
+    }
+    // A loop from bar 2 has the bars of bars 2 to 4 on each later pass.
+    let late = Meter {
+        cycle: Some((3840, 14_880)),
+        ..snap.bars()
+    };
+    let starts: Vec<u64> = (3..9).map(|b| late.tick_of_bar(b)).collect();
+    assert_eq!(starts, [11_040, 14_880, 18_240, 22_080, 25_920, 29_280]);
+    for (bar, start) in (3..).zip(starts) {
+        assert_eq!(late.bar_of(start), bar);
+        assert_eq!(late.bar_of(start - 1), bar - 1);
+    }
+    assert_eq!(late.signature_at(15_000), (7, 8));
+    // A loop within one bar starts a bar each time it begins again.
+    let short = Meter {
+        cycle: Some((100, 550)),
+        changes: &[],
+        ..snap.bars()
+    };
+    assert_eq!(short.next_bar(600.0), 1000);
+    assert_eq!(short.bar_of(999), 1);
 }

@@ -71,7 +71,7 @@ impl Follower {
             return None;
         }
         let audible = anchor.tick_at(now);
-        let bars = view.session.project.bars(&view.session.perf);
+        let bars = view.bars(&view.session.project);
         let (quantum, beat) = bar_beats(bars, audible);
         let error = phase_error(beat * f64::from(PPQ), phase, quantum);
         // Ignore small scheduling jitter and give a seek time to reach the output.
@@ -156,7 +156,7 @@ impl Session {
         if let Some(bpm) = self.feed.next(playing, tempo.bpm, has_peers) {
             link.push_tempo(bpm as f32);
         }
-        let bars = view.session.project.bars(&view.session.perf);
+        let bars = view.bars(&view.session.project);
         let tick = (handle.shared().clock.anchor()).map_or(0.0, |a| a.tick_at(Instant::now()));
         let quantum = bar_beats(bars, tick).0;
         let (remote, phase) = link.timeline(quantum);
