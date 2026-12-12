@@ -264,7 +264,26 @@ fn ci_window_menus_and_shortcuts() {
     });
     app.shot("filtered-shortcuts");
     app.click(&app.by_id("help.shortcuts.close"));
-    app.click(&app.by_id("menu.file"));
+    // The File button remains in the tree underneath the modal. Wait until hit testing
+    // also uses a frame with the sheet closed before sending the one File click.
+    let mut dismissed = None;
+    let file = app.until(
+        "the File button after the shortcut sheet closes",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            if tree.by_id("help.shortcuts.filter").is_some() {
+                dismissed = None;
+                return None;
+            }
+            let file = tree.by_id("menu.file")?;
+            (tree.frame > *dismissed.get_or_insert(tree.frame)
+                && !file.disabled
+                && file.center().is_some())
+            .then(|| file.clone())
+        },
+    );
+    app.click(&file);
     app.click(&app.by_id("menu.file.audio"));
     app.by_id("bounce.start");
     app.click(&app.by_id("menu.file"));
