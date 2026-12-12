@@ -290,6 +290,77 @@ fn a_replaced_route_releases_its_remapped_pedal_and_consumes_the_old_input_up() 
 }
 
 #[test]
+fn editing_rules_retires_the_old_pedal_but_keeps_the_held_note() {
+    use crate::model::routing::{Kind, Range};
+
+    let ports = [keystation(24), keystation(25), synth()];
+    let from = End::Port(ports[0].addr());
+    let other = End::Port(ports[1].addr());
+    let destination = End::Port(ports[2].addr());
+    let compile = |controller, semitones| {
+        let mut playing = route(
+            0,
+            port("24:0"),
+            port("Synth"),
+            vec![Action::Transpose { semitones }],
+        );
+        playing.rules[0].when.kinds = Some(vec![Kind::Note]);
+        playing.rules[0].then.push(Action::Emit {
+            message: cc(0, 69, 127),
+        });
+        playing.rules.push(Rule {
+            when: Match {
+                controllers: Some(Range { lo: 1, hi: 1 }),
+                ..Match::default()
+            },
+            then: vec![Action::ToControl { controller }],
+        });
+        Table::compile(
+            &[playing, route(1, port("25:0"), port("Synth"), vec![])],
+            &[],
+            &ports,
+            &[],
+            None,
+        )
+    };
+    let old = compile(64, 12);
+    let next = compile(74, -12);
+    for other_holds in [false, true] {
+        let mut held = BTreeMap::new();
+        let mut out = Vec::new();
+        old.deliver(&mut held, &from, on(60), &mut out);
+        old.deliver(&mut held, &from, cc(0, 1, 120), &mut out);
+        if other_holds {
+            old.deliver(&mut held, &other, cc(0, 64, 100), &mut out);
+        }
+        out.clear();
+        old.retire(&next, false, &mut held, &mut out);
+        assert_eq!(
+            out,
+            if other_holds {
+                vec![]
+            } else {
+                vec![(destination.clone(), cc(0, 64, 0))]
+            }
+        );
+        out.clear();
+        next.deliver(&mut held, &from, cc(0, 1, 11), &mut out);
+        next.deliver(&mut held, &from, off(60), &mut out);
+        next.deliver(&mut held, &from, cc(0, 1, 84), &mut out);
+        next.deliver(&mut held, &from, cc(0, 1, 28), &mut out);
+        assert_eq!(
+            out,
+            [
+                (destination.clone(), off(72)),
+                (destination.clone(), cc(0, 69, 0)),
+                (destination.clone(), cc(0, 74, 84)),
+                (destination.clone(), cc(0, 74, 28)),
+            ]
+        );
+    }
+}
+
+#[test]
 fn shared_pedal_ownership_follows_the_destinations_channel_semantics() {
     use crate::model::TrackId;
 

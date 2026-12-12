@@ -18,7 +18,8 @@ pub struct Held {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PedalOwner {
-    Current,
+    Physical,
+    PlayedPedal,
     Retired,
 }
 
@@ -70,13 +71,37 @@ impl Held {
         if value < 64 {
             return self.pedal_inputs.remove(&key) == Some(PedalOwner::Retired);
         }
-        if pedal(input).is_some()
-            || self.pedal_inputs.contains_key(&key)
-            || produced.iter().any(|&m| pedal(m).is_some())
+        if produced
+            .iter()
+            .any(|&m| matches!(pedal(m), Some((_, _, 64..))))
         {
-            self.pedal_inputs.insert(key, PedalOwner::Current);
+            self.pedal_inputs.insert(key, PedalOwner::PlayedPedal);
+        } else if pedal(input).is_some() || self.pedal_inputs.contains_key(&key) {
+            self.pedal_inputs.insert(key, PedalOwner::Physical);
         }
         false
+    }
+
+    /// New rules may remap or drop a controller's eventual up. Notes keep their
+    /// original outputs until key-up, including pedals gated by those notes.
+    pub(super) fn retire_rule_pedals(&mut self) -> Self {
+        let mut retired = Self {
+            pedals: std::mem::take(&mut self.pedals),
+            ..Self::default()
+        };
+        for &msg in self.notes.values().flatten() {
+            if let Some((ch, cc, 64..)) = pedal(msg)
+                && retired.pedals.remove(&(ch, cc))
+            {
+                self.pedals.insert((ch, cc));
+            }
+        }
+        for owner in self.pedal_inputs.values_mut() {
+            if *owner == PedalOwner::PlayedPedal {
+                *owner = PedalOwner::Retired;
+            }
+        }
+        retired
     }
 
     pub(super) fn observe_pedal(&mut self, channel: u8, controller: u8, value: u8) {
