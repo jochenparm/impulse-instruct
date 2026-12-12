@@ -1478,7 +1478,7 @@ fn close_spends_its_budget_waiting_for_an_existing_operation() {
 fn an_unavailable_helper_preserves_the_checkpoint_sound_in_export_and_close() {
     use crate::engine::supervisor::CapturedStates;
     let home = test_dir("folder-down-helper");
-    let (_, projects) = start(&home);
+    let (conductor, projects) = start(&home);
     let input = home.join("Pad.kmproj");
     std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
     projects.import(&input).unwrap();
@@ -1506,6 +1506,9 @@ fn an_unavailable_helper_preserves_the_checkpoint_sound_in_export_and_close() {
     );
     projects.checkpoint("Live sound", Author::User).unwrap();
     down.store(true, Ordering::Release);
+    projects.checkpoint("Helper offline", Author::User).unwrap();
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
     let exported = home.join("Portable.kmproj");
     projects.export(&exported, false).unwrap();
     assert_eq!(
