@@ -481,7 +481,11 @@ impl<const ROLE: u8> IMidiMappingTrait for Sine<ROLE> {
         number: CtrlNumber,
         id: *mut ParamID,
     ) -> tresult {
-        if bus != 0 || number != ControllerNumbers_::kAfterTouch as CtrlNumber {
+        let gain = [
+            ControllerNumbers_::kAfterTouch as CtrlNumber,
+            ControllerNumbers_::kCtrlVolume as CtrlNumber,
+        ];
+        if bus != 0 || !gain.contains(&number) {
             return kResultFalse;
         }
         // SAFETY: the host supplies a writable parameter ID.
