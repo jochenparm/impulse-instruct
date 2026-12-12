@@ -2101,11 +2101,11 @@ impl State {
                 slot.realtime = realtime;
                 slot.loaded_at = Some(Instant::now());
                 slot.applied.clear();
-                if slot.saved.is_none() {
-                    if let Ok(Some(initial)) = slot.project_state() {
-                        slot.initial = Some(Arc::from(initial.as_slice()));
-                        slot.saved = Some(initial);
-                    }
+                if slot.saved.is_none()
+                    && let Ok(Some(initial)) = slot.project_state()
+                {
+                    slot.initial = Some(Arc::from(initial.as_slice()));
+                    slot.saved = Some(initial);
                 }
                 slot.refresh_parameters();
             }
