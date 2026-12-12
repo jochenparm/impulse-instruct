@@ -175,10 +175,10 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     stage.ribbon(ui);
                     let jam = kit::pill(ui, "stage.jam", "Jam", stage.band.jam);
                     let generation = stage.band.jam_generation;
-                    if kit::clicked_on(&jam, (view.epoch(), generation, stage.band.jam)) {
-                        workspace
-                            .agent
-                            .jam_when(view.epoch(), generation, !stage.band.jam);
+                    if let Some((generation, running)) =
+                        kit::clicked_on(&jam, view.epoch(), (generation, stage.band.jam))
+                    {
+                        workspace.agent.jam_when(view.epoch(), generation, !running);
                     }
                     stage.performer(ui);
                 });

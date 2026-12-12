@@ -133,21 +133,18 @@ impl Hiring {
                     kit::button(ui, "band.hire.submit", "Hire")
                 })
                 .inner;
-            // The hire pressed, or none: the form may change while it is held.
-            let pressed = kit::clicked_on(&go, (view.epoch(), checked.clone()));
-            match checked {
-                Ok(cmds) if pressed => {
-                    transaction = Some(Transaction {
-                        author: Author::User,
-                        label: format!("Hire {}", self.name.trim()),
-                        at: At::Now,
-                        cmds,
-                    })
-                }
-                Err(why) if !self.name.trim().is_empty() || !self.tracks.is_empty() => {
-                    line(ui, "band.hire.validation", why);
-                }
-                _ => {}
+            if let Err(why) = &checked
+                && (!self.name.trim().is_empty() || !self.tracks.is_empty())
+            {
+                line(ui, "band.hire.validation", why.as_str());
+            }
+            if let Some(Ok(cmds)) = kit::clicked_on(&go, view.epoch(), checked) {
+                transaction = Some(Transaction {
+                    author: Author::User,
+                    label: format!("Hire {}", self.name.trim()),
+                    at: At::Now,
+                    cmds,
+                });
             }
         });
         if let Some(tx) = transaction {

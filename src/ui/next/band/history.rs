@@ -43,7 +43,7 @@ pub(super) fn show(
             .inner;
         let undo = undo.on_disabled_hover_text("A newer change comes first in history");
         // Only the step shown when pressed, and only while it is the newest.
-        if kit::clicked_on(&undo, (view.epoch(), step.id)) {
+        if kit::clicked_on(&undo, view.epoch(), step.id).is_some() {
             drop(handle.undo_when_at(Some(view.session.project.rev)));
         }
     });

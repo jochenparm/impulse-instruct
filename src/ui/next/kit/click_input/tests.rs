@@ -1,6 +1,7 @@
 use super::super::clicked_on;
 use super::*;
 use egui::{Modifiers, Sense, pos2, vec2};
+use std::sync::Arc;
 
 const LAUNCH: Pos2 = pos2(20.0, 25.0);
 const NEIGHBOR: Pos2 = pos2(54.0, 25.0);
@@ -17,6 +18,8 @@ fn edge(pos: Pos2, pressed: bool) -> Event {
 
 struct Screen {
     ctx: Context,
+    epoch: u64,
+    launch: Id,
     launches: Vec<u8>,
     neighbors: usize,
     overlay_clicks: usize,
@@ -29,6 +32,8 @@ impl Screen {
     fn new() -> Self {
         let mut screen = Self {
             ctx: Context::default(),
+            epoch: 1,
+            launch: Id::NULL,
             launches: Vec::new(),
             neighbors: 0,
             overlay_clicks: 0,
@@ -62,8 +67,15 @@ impl Screen {
                         Sense::click_and_drag(),
                     )
                 };
-                if clicked_on(&press(ui, LAUNCH, "launch"), shown) {
-                    self.launches.push(shown);
+                let shown = Arc::new(shown);
+                let launch = press(ui, LAUNCH, "launch");
+                self.launch = launch.id;
+                if let Some(pressed) = clicked_on(&launch, self.epoch, shown.clone()) {
+                    assert!(
+                        !Arc::ptr_eq(&pressed, &shown),
+                        "returned the release frame's target"
+                    );
+                    self.launches.push(*pressed);
                 }
                 if press(ui, NEIGHBOR, "neighbor").clicked() {
                     self.neighbors += 1;
@@ -117,6 +129,42 @@ fn a_complete_click_uses_its_own_position_before_motion() {
         );
         assert_eq!((s.launches, s.neighbors), (launches, neighbors));
     }
+}
+
+#[test]
+fn keyboard_activation_survives_the_pointer_leaving() {
+    let mut s = Screen::new();
+    s.ctx.memory_mut(|m| m.request_focus(s.launch));
+    s.frame(
+        1,
+        false,
+        vec![
+            Event::PointerGone,
+            Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(s.launches, [1]);
+}
+
+#[test]
+fn a_press_cannot_cross_projects_even_with_the_same_visible_target() {
+    let mut s = Screen::new();
+    s.frame(
+        1,
+        false,
+        vec![Event::PointerMoved(LAUNCH), edge(LAUNCH, true)],
+    );
+    s.epoch += 1;
+    s.frame(1, false, vec![edge(LAUNCH, false)]);
+    assert!(s.launches.is_empty());
+    s.frame(1, false, vec![edge(LAUNCH, true), edge(LAUNCH, false)]);
+    assert_eq!(s.launches, [1]);
 }
 
 #[test]

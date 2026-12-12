@@ -38,6 +38,7 @@ struct Drag {
 
 #[derive(Clone, Default)]
 struct Edits {
+    epoch: u64,
     drag: Option<Drag>,
     frame: u64,
 }
@@ -63,6 +64,9 @@ impl Edits {
             value = held.value;
         }
         let response = draw(ui, &mut value);
+        let pointer_down = response.is_pointer_button_down_on();
+        let finished = response.drag_stopped() || response.clicked() || response.changed();
+        let owner = kit::press_target(&response, self.epoch, owner, pointer_down || finished)?;
         let (pressed, down, released) = ui.input(|i| {
             (
                 i.pointer.button_pressed(PointerButton::Primary),
@@ -70,7 +74,7 @@ impl Edits {
                 i.pointer.button_released(PointerButton::Primary),
             )
         });
-        if pressed && response.is_pointer_button_down_on() {
+        if pressed && pointer_down {
             self.drag = Some(Drag {
                 widget: key,
                 owner,
@@ -80,7 +84,7 @@ impl Edits {
         }
         if let Some(held) = self.drag.as_mut().filter(|d| d.widget == key) {
             held.value = value;
-            if released && (response.drag_stopped() || response.clicked() || response.changed()) {
+            if released && finished {
                 return (value != current).then_some(value);
             }
             return None;
@@ -108,14 +112,15 @@ struct Mixer<'a> {
 
 pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view: &Arc<View>) {
     let epoch = frame_view.epoch();
-    let key = ui.make_persistent_id(("channel-gestures", epoch));
+    let key = ui.make_persistent_id("channel-gestures");
     let frame = ui.ctx().cumulative_frame_nr();
     let mut edits = ui
         .data_mut(|d| d.remove_temp::<Edits>(key))
         .unwrap_or_default();
-    if frame.saturating_sub(edits.frame) > 1 {
+    if epoch != edits.epoch || frame.saturating_sub(edits.frame) > 1 {
         edits.drag = None;
     }
+    edits.epoch = epoch;
     edits.frame = frame;
     let project = frame_view.project_at(workspace.handle.clock().1);
     let channels = project.tracks.len() + project.buses.len();
@@ -337,44 +342,31 @@ impl Mixer<'_> {
                     ui.spacing_mut().item_spacing.x = t::SPACE_XS;
                     let toggle = |ui: &mut Ui, id: &str, name: &str, icon: Icon, state: bool| {
                         let response = kit::icon_button(ui, id, name, icon, state);
-                        kit::clicked_on(&response, (self.view.epoch(), owner.clone(), state))
+                        kit::clicked_on(&response, self.view.epoch(), (owner.clone(), state))
+                            .map(|(_, on)| !on)
                     };
                     match channel {
                         Channel::Track(tr) => {
-                            if toggle(
+                            if let Some(mute) = toggle(
                                 ui,
                                 &format!("{base}.mute"),
                                 &format!("Mute {name}"),
                                 Icon::Mute,
                                 tr.mix.mute,
                             ) {
-                                self.track_mix(
-                                    tr,
-                                    "Mute track",
-                                    None,
-                                    None,
-                                    Some(!tr.mix.mute),
-                                    None,
-                                );
+                                self.track_mix(tr, "Mute track", None, None, Some(mute), None);
                             }
-                            if toggle(
+                            if let Some(solo) = toggle(
                                 ui,
                                 &format!("{base}.solo"),
                                 &format!("Solo {name}"),
                                 Icon::Solo,
                                 tr.mix.solo,
                             ) {
-                                self.track_mix(
-                                    tr,
-                                    "Solo track",
-                                    None,
-                                    None,
-                                    None,
-                                    Some(!tr.mix.solo),
-                                );
+                                self.track_mix(tr, "Solo track", None, None, None, Some(solo));
                             }
                             let armed = self.view.session.perf.record == Some(tr.id);
-                            if toggle(
+                            if let Some(arm) = toggle(
                                 ui,
                                 &format!("{base}.arm"),
                                 &format!("Arm {name}"),
@@ -385,13 +377,13 @@ impl Mixer<'_> {
                                     tr,
                                     "Arm recording",
                                     Command::Record {
-                                        track: (!armed).then_some(tr.id),
+                                        track: arm.then_some(tr.id),
                                     },
                                 );
                             }
                         }
                         Channel::Bus(b) => {
-                            if toggle(
+                            if let Some(mute) = toggle(
                                 ui,
                                 &format!("{base}.mute"),
                                 &format!("Mute {name}"),
@@ -401,7 +393,7 @@ impl Mixer<'_> {
                                 self.workspace.handle.submit_bus_mix(
                                     self.view.epoch(),
                                     (*b).clone(),
-                                    BusMixEdit::Mute(!b.mix.mute),
+                                    BusMixEdit::Mute(mute),
                                 );
                             }
                         }
@@ -410,7 +402,9 @@ impl Mixer<'_> {
                                 && kit::clicked_on(
                                     &kit::button(ui, "mixer.peaks.reset", "Reset peaks"),
                                     self.view.epoch(),
+                                    (),
                                 )
+                                .is_some()
                             {
                                 s.reset_levels();
                             }
@@ -446,8 +440,7 @@ impl Mixer<'_> {
                 let response =
                     ui.add_sized(vec2(ui.available_width(), ui.available_height()), face);
                 let response = named(response, &format!("{base}.select"));
-                return kit::clicked_on(&response, (self.view.epoch(), owner.clone()))
-                    .then_some(tr.id);
+                return kit::clicked_on(&response, self.view.epoch(), owner.clone()).map(|_| tr.id);
             }
             let (fill, ink) = match channel {
                 Channel::Master => (t::TEXT, t::GROUND),

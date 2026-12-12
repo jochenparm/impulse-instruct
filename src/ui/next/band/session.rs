@@ -38,7 +38,8 @@ pub(super) fn show(
             let action = if running { "Stop jam" } else { "Start jam" };
             super::wrap_action(ui, action);
             let jam = kit::pill(ui, "band.jam", action, running);
-            if kit::clicked_on(&jam, (view.epoch(), generation, running))
+            if let Some((generation, running)) =
+                kit::clicked_on(&jam, view.epoch(), (generation, running))
                 && handle.view().epoch() == view.epoch()
             {
                 agent.jam_when(view.epoch(), generation, !running);
@@ -129,22 +130,17 @@ pub(super) fn show(
         let section = sections.filter(|s| running && s.can_adjust);
         let held = sections.is_some_and(|s| s.held);
         // Extend and Hold act on the section shown when pressed, or not at all.
-        let shown = section.map(|s| (view.epoch(), generation, s.start_bar, s.current, held));
+        let shown = section.map(|s| (generation, s.start_bar, s.current, held));
         ui.horizontal_wrapped(|ui| {
             let extend = ui
                 .add_enabled_ui(section.is_some() && !held, |ui| {
                     kit::button(ui, "band.jam.extend", "Extend 4 bars")
                 })
                 .inner;
-            if kit::clicked_on(&extend, shown)
-                && let Some(s) = section
+            if let Some((generation, start, _, _)) =
+                kit::clicked_on(&extend, view.epoch(), shown).flatten()
             {
-                agent.adjust_section_when(
-                    view.epoch(),
-                    generation,
-                    s.start_bar,
-                    Adjustment::Extend,
-                );
+                agent.adjust_section_when(view.epoch(), generation, start, Adjustment::Extend);
             }
             let action = if held { "Release hold" } else { "Hold section" };
             super::wrap_action(ui, action);
@@ -153,15 +149,10 @@ pub(super) fn show(
                     kit::pill(ui, "band.jam.hold", action, held)
                 })
                 .inner;
-            if kit::clicked_on(&hold, shown)
-                && let Some(s) = section
+            if let Some((generation, start, _, held)) =
+                kit::clicked_on(&hold, view.epoch(), shown).flatten()
             {
-                agent.adjust_section_when(
-                    view.epoch(),
-                    generation,
-                    s.start_bar,
-                    Adjustment::Hold(!held),
-                );
+                agent.adjust_section_when(view.epoch(), generation, start, Adjustment::Hold(!held));
             }
         });
     });
