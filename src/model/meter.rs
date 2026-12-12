@@ -19,18 +19,18 @@ pub struct MeterChange {
 
 /// Bars in ticks. Bar 1 (index 0) starts at `start` in `num/den`, each of
 /// `changes` (in order of their bars) from its bar on; before `start` the
-/// bars are `num/den` from tick 0. With `cycle` (`from`, `to`: song
-/// positions), the song wraps from `to` back to `from`, as a looped song
-/// does, and each pass has the bars of that stretch of the song; a bar line
-/// falls where a pass begins. Bar indices here count from 0 and run on
-/// through the passes.
+/// bars are `num/den` from tick 0. With `cycle` (made by
+/// [`looped`](Self::looped) when the song is compiled), the song wraps as a
+/// looped song does, and each pass has the bars of that stretch of the
+/// song; a bar line falls where a pass begins. Bar indices here count from
+/// 0 and run on through the passes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Meter<'a> {
     pub num: u8,
     pub den: u8,
     pub changes: &'a [MeterChange],
     pub start: u64,
-    pub cycle: Option<(u64, u64)>,
+    pub cycle: Option<Cycle>,
 }
 
 /// One stretch of bars of one signature: its first bar (from the song's
@@ -43,13 +43,16 @@ struct Stretch {
     den: u8,
 }
 
-/// The passes of a looped song: where they wrap, the bars of the first pass
-/// (from the song's start) and of each later one.
-struct Passes {
+/// The passes of a looped song, worked out once: it wraps from song
+/// position `to` back to `from`; the bars of the first pass (from the song's
+/// start) and of each later one, and the song's bar `from` lies in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cycle {
     from: u64,
     to: u64,
     first: u64,
     each: u64,
+    from_bar: u64,
 }
 
 impl Meter<'_> {
@@ -100,15 +103,24 @@ impl Meter<'_> {
         (self.start.div_ceil(first), first)
     }
 
-    fn passes(self) -> Option<Passes> {
-        let (from, to) = self.cycle.filter(|(from, to)| from < to)?;
-        let last = self.song_bar(to - 1);
-        Some(Passes {
-            from,
-            to,
-            first: last + 1,
-            each: 1 + last - self.song_bar(from),
-        })
+    /// These bars with the song wrapping from position `to` back to `from`
+    /// (none for an empty loop).
+    pub fn looped(self, from: u64, to: u64) -> Self {
+        let cycle = (from < to).then(|| {
+            let (last, from_bar) = (self.song_bar(to - 1), self.song_bar(from));
+            Cycle {
+                from,
+                to,
+                first: last + 1,
+                each: 1 + last - from_bar,
+                from_bar,
+            }
+        });
+        Meter { cycle, ..self }
+    }
+
+    fn passes(self) -> Option<Cycle> {
+        self.cycle
     }
 
     /// The song position at `tick` (from the song's start), wrapped into the
@@ -131,7 +143,7 @@ impl Meter<'_> {
         };
         match (self.place(tick), self.passes()) {
             ((at, Some(pass)), Some(p)) => {
-                lead + p.first + pass * p.each + self.song_bar(at) - self.song_bar(p.from)
+                lead + p.first + pass * p.each + self.song_bar(at) - p.from_bar
             }
             ((at, _), _) => lead + self.song_bar(at),
         }
@@ -149,7 +161,7 @@ impl Meter<'_> {
                 let begins = self.start + p.to + pass * (p.to - p.from);
                 match line {
                     0 => begins,
-                    line => begins + self.song_tick(self.song_bar(p.from) + line) - p.from,
+                    line => begins + self.song_tick(p.from_bar + line) - p.from,
                 }
             }
             _ => self.start + self.song_tick(bar),
@@ -184,6 +196,14 @@ impl Meter<'_> {
             }
             None => (self.num, self.den),
         }
+    }
+
+    /// The beat (from 1) of its time signature `tick` lies on in its bar; a
+    /// bar cut short by a loop keeps its beats' length.
+    pub fn beat_at(self, tick: u64) -> u64 {
+        let (num, den) = self.signature_at(tick);
+        let beat = u64::from(bar_ticks(num, den) / u32::from(num.max(1)));
+        (tick - self.bar_start(tick)) / beat.max(1) + 1
     }
 
     /// "bar.beat.tick", from 1.1.000: beats are quarter notes.

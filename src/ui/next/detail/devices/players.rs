@@ -43,7 +43,7 @@ pub(super) fn hint<'a>(
         && let Some((next, Some((name, _)))) = configured(&up.project)
         && next != value
     {
-        let bar = view.bars(&view.session.project).bar_of(up.landing_bar) + 1;
+        let bar = view.bars(up.landing_bar as f64).bar_of(up.landing_bar) + 1;
         return Some(format!("{name}, bar {bar}"));
     }
     let (name, at) = last?;
