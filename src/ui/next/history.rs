@@ -234,7 +234,7 @@ fn after(
     }
 }
 
-pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::View) {
+pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::View, pending: bool) {
     for (id, verb, icon, label, go) in [
         ("history.undo", "Undo", Icon::Undo, &view.undo, true),
         ("history.redo", "Redo", Icon::Redo, &view.redo, false),
@@ -253,6 +253,9 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
     }
     if let Some(why) = &view.history_notice {
         ui.colored_label(t::METER_HOT, why);
+    }
+    if pending {
+        kit::status_pill(ui, "history.pending", "History pending", t::METER_HOT);
     }
     let (steps, cursor) = (&view.history, view.history_cursor);
     let shown = recent(steps.len(), cursor, RECENT);

@@ -332,24 +332,21 @@ impl Directory {
     ) -> Result<OpenFolder, String> {
         valid_name(name)?;
         let stage = super::recovery::staging_dir(&self.root)?;
-        let journal = Journal::start(stage.clone());
-        let build = || {
-            journal.flush(WAIT)?;
-            journal.initialize(&initial, label)?;
-            Ok(OpenFolder {
-                name: name.to_owned(),
-                journal: journal.clone(),
-                initial,
-                label: label.to_owned(),
-                startup_notice: None,
-                stage: Some(stage.clone()),
-            })
+        let journal = match Journal::stage(stage.clone(), &initial, label) {
+            Ok(journal) => journal,
+            Err(why) => {
+                Self::remove_idle_stage(&stage, WAIT)?;
+                return Err(why);
+            }
         };
-        let result = build();
-        if result.is_err() {
-            Self::discard_stage(&journal, &stage)?;
-        }
-        result
+        Ok(OpenFolder {
+            name: name.to_owned(),
+            journal,
+            initial,
+            label: label.to_owned(),
+            startup_notice: None,
+            stage: Some(stage),
+        })
     }
 
     pub fn duplicate(
@@ -602,6 +599,11 @@ impl Handle {
                 }
             }
             if next.stage.is_some() {
+                // A requested switch must verify the destination before replacing
+                // the source. Startup has no outgoing project to protect.
+                if expected.is_some() {
+                    next.journal.flush(WAIT)?;
+                }
                 if self.0.conductor.view().session.project.rev != rev {
                     return Err("The project changed while opening".into());
                 }

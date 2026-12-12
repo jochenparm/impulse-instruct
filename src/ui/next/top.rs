@@ -113,6 +113,8 @@ fn folder_status(status: &projects::Status) -> &'static str {
         "project busy"
     } else if status.warning.is_some() {
         "project notice"
+    } else if status.history_pending {
+        "history pending"
     } else if !status.history_enabled {
         "history off"
     } else {
@@ -185,10 +187,12 @@ impl Shell {
         let mut parts: Parts = ui.data(|d| d.get_temp(parts_id)).unwrap_or_default();
         let split = split(top.width(), parts);
         let bound = Rect::from_min_size(top.min, vec2(split.left, top.height()));
+        let mut history_pending = false;
         let left = part(ui, bound, row, |ui| {
             let card = ui.scope(|ui| {
                 projects.map(|p| {
                     let status = p.status();
+                    history_pending = status.history_pending;
                     let (card, words) = project_card(ui, &status, split.name);
                     let menu = self.projects.menu(ui, p, card);
                     if !split.name {
@@ -345,7 +349,7 @@ impl Shell {
             pos2(tools.left() - t::SPACE_MD, second.bottom()),
         );
         part(ui, chips, row, |ui| {
-            history::show(ui, &self.workspace.handle, view)
+            history::show(ui, &self.workspace.handle, view, history_pending)
         });
         ui.advance_cursor_after_rect(full);
     }
@@ -475,12 +479,16 @@ mod tests {
             name: "Night".into(),
             busy: false,
             history_enabled: true,
+            history_pending: false,
             history_off_reason: None,
             checkpoints: Vec::new(),
             error: None,
             warning: None,
         };
         assert_eq!(folder_status(&status), "always saved");
+        status.history_pending = true;
+        assert_eq!(folder_status(&status), "history pending");
+        status.history_pending = false;
         status.history_enabled = false;
         assert_eq!(folder_status(&status), "history off");
         status.warning = Some("Using the last known plugin sound".into());
