@@ -626,3 +626,135 @@ fn stale_key_choice(suffix: &str) {
             .contains("key changed")
     );
 }
+
+#[test]
+fn stale_draw_landing_refuses_a_single_note() {
+    check_stale_pitch_gesture(PitchGesture::Note);
+}
+
+#[test]
+fn stale_draw_landing_refuses_a_chord() {
+    check_stale_pitch_gesture(PitchGesture::Chord);
+}
+
+#[test]
+fn stale_draw_landing_refuses_a_vertical_move() {
+    check_stale_pitch_gesture(PitchGesture::Move);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PitchGesture {
+    Note,
+    Chord,
+    Move,
+}
+
+fn check_stale_pitch_gesture(action: PitchGesture) {
+    use crate::{
+        model::Key,
+        music::{ChordQuality, Scale},
+    };
+    let (h, _ports) = setup();
+    let set = |root| {
+        transact(
+            &h,
+            vec![Command::SetKey {
+                key: Some(Key {
+                    root,
+                    scale: Scale::Major,
+                }),
+            }],
+        )
+    };
+    set(0);
+    if action == PitchGesture::Move {
+        transact(
+            &h,
+            vec![Command::AddNotes {
+                clip: ClipId(1),
+                notes: vec![note(480, 480, 60)],
+            }],
+        );
+    }
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut editors = Editors::default();
+    editors.roll.tools.chord = (action == PitchGesture::Chord).then_some(ChordQuality::Major);
+    let shown = h.view();
+    let before = shown
+        .session
+        .project
+        .clip(ClipId(1))
+        .unwrap()
+        .1
+        .notes
+        .clone();
+    frame(&ctx, &mut editors, &h, &shown, vec![]);
+    set(11);
+    let undo = h.view().undo.clone();
+    let mut gesture = |view: &View| {
+        let tree = frame(&ctx, &mut editors, &h, view, vec![]);
+        let row = if action == PitchGesture::Move { 63 } else { 61 };
+        let [_, t, _, b] = node(&tree, &format!("clip.1.roll.pitch.{row}"))
+            .bounds
+            .unwrap();
+        let y = (t + b) as f32 / 2.0;
+        if action == PitchGesture::Move {
+            let [l, t, r, b] = node(&tree, "clip.1.note.1.move").bounds.unwrap();
+            let from = pos2((l + r) as f32 / 2.0, (t + b) as f32 / 2.0);
+            let to = pos2(from.x, y);
+            for events in [
+                vec![Event::PointerMoved(from), pointer(from, true)],
+                vec![Event::PointerMoved(to)],
+                vec![pointer(to, false)],
+            ] {
+                frame(&ctx, &mut editors, &h, view, events);
+            }
+        } else {
+            frame(&ctx, &mut editors, &h, view, click(pos2(340.0, y)));
+        }
+        // A transport request is a barrier for the edit that the canvas just sent.
+        transact(&h, vec![Command::Stop]);
+        let current = h.view();
+        let tree = frame(&ctx, &mut editors, &h, &current, vec![]);
+        (current, tree)
+    };
+    let (after, tree) = gesture(&shown);
+    assert_eq!(
+        after.session.project.clip(ClipId(1)).unwrap().1.notes,
+        before,
+        "a stale pitch edit landed"
+    );
+    assert_eq!(after.undo, undo);
+    assert!(
+        node(&tree, "clip.1.draw.error")
+            .label
+            .as_deref()
+            .unwrap()
+            .contains("key changed")
+    );
+    let (after, _) = gesture(&after);
+    let pitches: Vec<_> = after
+        .session
+        .project
+        .clip(ClipId(1))
+        .unwrap()
+        .1
+        .notes
+        .iter()
+        .map(|n| n.pitch)
+        .collect();
+    let expected: &[u8] = if action == PitchGesture::Move {
+        &[63]
+    } else if action == PitchGesture::Chord {
+        &[61, 65, 68]
+    } else {
+        &[61]
+    };
+    assert_eq!(pitches, expected);
+    h.undo().recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        h.view().session.project.clip(ClipId(1)).unwrap().1.notes,
+        before
+    );
+}
