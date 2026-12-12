@@ -1,7 +1,7 @@
 // ─── tests/jam_launch_tests.rs ────────────────────────────────────────────────
-// A section the jam decided to launch stays with the project it was decided
-// in: the band leader's own decision and launch, with another project opened
-// in between.  No network.
+// What the band leader decided for one project stays with it: a section's
+// launch and a dismissed player's release, with another project opened in
+// between.  No network.
 
 use std::time::Duration;
 
@@ -40,6 +40,30 @@ fn landed(leader: &Leader) -> Option<Option<u64>> {
     launching.landing.get().copied()
 }
 
+fn leader(conductor: &conductor::Handle) -> Leader {
+    let (done, _finished) = unbounded();
+    let status = Arc::new(Mutex::new(Status::default()));
+    let outside = Outside::new(None, "/nonexistent".into());
+    let registry = Registry::default();
+    Leader::new(
+        conductor.clone(),
+        registry,
+        models(true),
+        outside,
+        status,
+        done,
+    )
+}
+
+/// Project B: the band again, under the same ids.
+fn open_other(conductor: &conductor::Handle) {
+    let other = apply_tx(Session::default(), &band(), 0).unwrap().session;
+    conductor
+        .open(other, Vec::new(), Author::User, "Open B")
+        .recv_timeout(WAIT)
+        .unwrap();
+}
+
 #[test]
 fn a_launch_decided_before_another_project_opened_never_lands_there() {
     let conductor = spawn(Session::default(), Box::new(|_| true)).0;
@@ -50,17 +74,7 @@ fn a_launch_decided_before_another_project_opened_never_lands_there() {
         .unwrap();
     // The last bar of a four-bar section whose next one, scene 4, is ready.
     conductor.shared().clock.set(true, 3.0 * BAR + 10.0);
-    let (done, _finished) = unbounded();
-    let status = Arc::new(Mutex::new(Status::default()));
-    let outside = Outside::new(None, "/nonexistent".into());
-    let mut leader = Leader::new(
-        conductor.clone(),
-        Registry::default(),
-        models(true),
-        outside,
-        status.clone(),
-        done,
-    );
+    let mut leader = leader(&conductor);
     leader.jam = Some(Jam {
         epoch: conductor.view().epoch(),
         state: JamState {
@@ -75,11 +89,7 @@ fn a_launch_decided_before_another_project_opened_never_lands_there() {
     assert_eq!(directives, [Directive::Launch { at_bar: 4 }]);
 
     // Project B opens before the launch is sent; it has the same ids.
-    let other = apply_tx(Session::default(), &band(), 0).unwrap().session;
-    conductor
-        .open(other, Vec::new(), Author::User, "Open B")
-        .recv_timeout(WAIT)
-        .unwrap();
+    open_other(&conductor);
     conductor.shared().clock.set(false, 0.0);
     let before = conductor.view();
     for directive in directives {
@@ -105,4 +115,32 @@ fn a_launch_decided_before_another_project_opened_never_lands_there() {
     let clock = JamClock { bar: 7, ..clock };
     leader.carry_out(Directive::Launch { at_bar: 8 }, &clock, &after);
     assert!(leader.jam.as_ref().unwrap().launching.is_none());
+}
+
+#[test]
+fn a_player_dismissed_before_another_project_opened_keeps_its_tracks_there() {
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    conductor
+        .submit(band())
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let dismissed_in = conductor.view().epoch();
+    let leader = leader(&conductor);
+    open_other(&conductor);
+    // An empty transaction lands after the release.
+    let owner = || {
+        let flush = Transaction {
+            author: Author::User,
+            label: "flush".into(),
+            at: At::Now,
+            cmds: Vec::new(),
+        };
+        conductor.submit(flush).recv_timeout(WAIT).unwrap().unwrap();
+        conductor.view().session.project.tracks[0].owner.clone()
+    };
+    leader.release("Drummer", dismissed_in);
+    assert_eq!(owner().as_deref(), Some("Drummer"), "released in project B");
+    leader.release("Drummer", conductor.view().epoch());
+    assert_eq!(owner(), None);
 }

@@ -1717,6 +1717,15 @@ impl Leader {
         }
     }
 
+    /// Give a dismissed player's tracks back in the project of `epoch`.
+    fn release(&self, name: &str, epoch: u64) {
+        let view = self.conductor.view();
+        if let Some(release) = jam::release(&view.session.project, name) {
+            // Computed on the open project; refused there if it is not that one.
+            self.conductor.in_epoch(epoch).send(release);
+        }
+    }
+
     /// Apply the effects of a completed turn, which was for the project of
     /// `epoch`: none for a project that is no longer open.
     fn band_changes(&mut self, effects: &[Effect], epoch: u64) {
@@ -1732,12 +1741,7 @@ impl Leader {
                 | Effect::DuplicateProject { .. } => {
                     files.push(effect.clone());
                 }
-                Effect::Dismiss { name } => {
-                    let view = self.conductor.view();
-                    if let Some(release) = jam::release(&view.session.project, name) {
-                        self.conductor.send(release);
-                    }
-                }
+                Effect::Dismiss { name } => self.release(name, epoch),
                 Effect::Plan { .. } => {}
                 Effect::SaveSound { track, sound } => {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
