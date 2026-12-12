@@ -455,29 +455,30 @@ fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
     }
 }
 
+fn draw_frame(ctx: &egui::Context, shell: &mut crate::ui::next::Shell, events: Vec<egui::Event>) {
+    let mut frame = eframe::Frame::_new_kittest();
+    let input = egui::RawInput {
+        events,
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 960.0),
+        )),
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame))
+        .textures_delta
+        .clear();
+}
+
 #[test]
 fn studio_copy_reconciles_placements_against_the_displayed_project() {
-    use crate::ui::next::{Shell, state::View as Tab};
+    use crate::ui::next::state::View as Tab;
 
     let session = source();
     let placements = session.project.tracks[0].timeline.to_vec();
     let ctx = egui::Context::default();
     let mut shell = clipboard_window(session, ctx.clone(), "placements");
     let handle = shell.workspace.handle.clone();
-    let mut frame = eframe::Frame::_new_kittest();
-    let mut draw = |shell: &mut Shell, events| {
-        let input = egui::RawInput {
-            events,
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 960.0),
-            )),
-            ..Default::default()
-        };
-        ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame))
-            .textures_delta
-            .clear();
-    };
     let remove = |p: Placement| {
         handle
             .submit(Transaction {
@@ -506,7 +507,19 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
         .selection
         .placements(placements.iter().map(|&p| (TRACK, p)).collect(), false);
     remove(placements[1]);
-    draw(&mut shell, vec![egui::Event::Copy]);
+    // A pending Timeline edit can keep the gesture selection until its receipt.
+    let pending = shell.workspace.selection.clone();
+    assert!(shell.workspace.can_copy_selection(&handle.view()));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    assert_eq!(shell.workspace.selection, pending);
+
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, BTreeSet::from([1]));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    shell.workspace.selection = pending;
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
     let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
         panic!("Copy left the previous notes on the clipboard");
     };
@@ -526,7 +539,7 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     );
 
     remove(placements[0]);
-    draw(&mut shell, vec![]);
+    draw_frame(&ctx, &mut shell, vec![]);
     assert_eq!(shell.workspace.selection.items, Items::None);
     assert!(!shell.workspace.can_copy_selection(&handle.view()));
 }
@@ -600,4 +613,74 @@ fn paste_availability_checks_every_occupied_destination_scene_slot() {
     assert!(!work.can_paste_selection(&handle.view()));
     work.selection.timeline_cursor(TRACK, 0);
     assert!(work.can_paste_selection(&handle.view()));
+}
+
+#[test]
+fn studio_copy_keeps_surviving_notes_and_automation_points() {
+    let session = source();
+    let lane = &session.project.tracks[0].clips[0].automation[0];
+    let (target, keep) = (lane.target, lane.points[1]);
+    let ctx = egui::Context::default();
+    let mut shell = clipboard_window(session, ctx.clone(), "editor-items");
+    shell.window.view = crate::ui::next::state::View::Studio;
+    let handle = shell.workspace.handle.clone();
+    handle
+        .submit(Transaction {
+            cmds: vec![
+                Command::RemoveNotes {
+                    clip: CLIP,
+                    ids: vec![1],
+                },
+                Command::SetAutomation {
+                    clip: CLIP,
+                    target,
+                    points: vec![keep],
+                },
+            ],
+            author: Author::Api,
+            at: At::Now,
+            label: "Remove a note and point".into(),
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, [1, 2].into());
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    let Some(Payload::Notes(notes)) = &shell.workspace.clipboard.payload else {
+        panic!("expected surviving note");
+    };
+    assert_eq!(notes.len(), 1);
+    assert_eq!((notes[0].start, notes[0].pitch), (0, 57));
+    assert_eq!(shell.workspace.selection.note_ids(CLIP), [2].into());
+
+    shell
+        .workspace
+        .selection
+        .points(TRACK, CLIP, target, 0, [120, keep.tick].into());
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    let Some(Payload::Points { points, .. }) = &shell.workspace.clipboard.payload else {
+        panic!("expected surviving point");
+    };
+    assert_eq!(points.as_slice(), [AutoPoint { tick: 0, ..keep }]);
+    assert_eq!(
+        shell.workspace.selection.point_ticks(CLIP, target),
+        [keep.tick].into()
+    );
+
+    shell
+        .workspace
+        .selection
+        .time(vec![TrackId(99), TRACK], 480, 1440);
+    draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
+    assert!(
+        matches!(&shell.workspace.selection.items, Items::Time {tracks, start:480, end:1440} if tracks==&[TRACK])
+    );
+    assert!(
+        matches!(&shell.workspace.clipboard.payload, Some(Payload::Clips { entries, .. })
+        if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
+    );
 }
