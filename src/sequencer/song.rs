@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::render::TrackPlay;
-use crate::model::{Project, SongTransport, TrackId};
+use crate::model::{Meter, Project, SongTransport, TrackId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongPlay {
@@ -16,6 +16,18 @@ pub struct SongPlay {
     loop_from: u64,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
+}
+
+/// The bars as the clock counts song ticks while `song` plays (compiled
+/// from `project`), else the project's time signature throughout.
+pub fn bars<'a>(project: &'a Project, song: Option<&SongPlay>) -> Meter<'a> {
+    match song {
+        Some(song) => song.bars(project.meter()),
+        None => Meter {
+            changes: &[],
+            ..project.meter()
+        },
+    }
 }
 
 impl SongPlay {
@@ -129,6 +141,17 @@ impl SongPlay {
 
     /// Where song tick `tick` falls in the song (a fractional position),
     /// and for a looped song the song tick at which that pass ends.
+    /// The bars as the clock counts song ticks while this song plays: those
+    /// of `meter` (in song positions) from where it started, on every pass
+    /// of its loop.
+    pub fn bars<'a>(&self, meter: Meter<'a>) -> Meter<'a> {
+        Meter {
+            start: self.start,
+            cycle: self.looped.then_some((self.loop_from, self.length)),
+            ..meter
+        }
+    }
+
     pub fn place(&self, tick: f64) -> Option<(f64, Option<f64>)> {
         let whole = tick.max(0.0).floor();
         let (base, within) = self.cycle(whole as u64)?;

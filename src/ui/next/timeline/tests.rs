@@ -694,6 +694,7 @@ fn beat_snap_lands_only_on_beats_the_ruler_draws() {
         den: 4,
         changes: &changes,
         start: 0,
+        cycle: None,
     };
     let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(3200.0, 34.0));
     let axis = Scale::timeline(3840).axis(0.0, 1.0, r);

@@ -19,13 +19,18 @@ pub struct MeterChange {
 
 /// Bars in ticks. Bar 1 (index 0) starts at `start` in `num/den`, each of
 /// `changes` (in order of their bars) from its bar on; before `start` the
-/// bars are `num/den` from tick 0. Bar indices here count from 0.
+/// bars are `num/den` from tick 0. With `cycle` (`from`, `to`: song
+/// positions), the song wraps from `to` back to `from`, as a looped song
+/// does, and each pass has the bars of that stretch of the song; a bar line
+/// falls where a pass begins. Bar indices here count from 0 and run on
+/// through the passes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Meter<'a> {
     pub num: u8,
     pub den: u8,
     pub changes: &'a [MeterChange],
     pub start: u64,
+    pub cycle: Option<(u64, u64)>,
 }
 
 /// One stretch of bars of one signature: its first bar (from the song's
@@ -36,6 +41,15 @@ struct Stretch {
     len: u64,
     num: u8,
     den: u8,
+}
+
+/// The passes of a looped song: where they wrap, the bars of the first pass
+/// (from the song's start) and of each later one.
+struct Passes {
+    from: u64,
+    to: u64,
+    first: u64,
+    each: u64,
 }
 
 impl Meter<'_> {
@@ -67,11 +81,46 @@ impl Meter<'_> {
         at
     }
 
+    /// The song's bar (from 0) at song position `at`.
+    fn song_bar(self, at: u64) -> u64 {
+        let s = self.stretch(|_, from| at < from);
+        s.bar + (at - s.tick) / s.len
+    }
+
+    /// The song position song bar `bar` (from 0) starts on.
+    fn song_tick(self, bar: u64) -> u64 {
+        let s = self.stretch(|from, _| bar < from);
+        s.tick + (bar - s.bar) * s.len
+    }
+
     /// Bars before the song's first: those of `num/den` from tick 0, the
     /// last cut short where the song starts.
     fn lead(self) -> (u64, u64) {
         let first = u64::from(bar_ticks(self.num, self.den));
         (self.start.div_ceil(first), first)
+    }
+
+    fn passes(self) -> Option<Passes> {
+        let (from, to) = self.cycle.filter(|(from, to)| from < to)?;
+        let last = self.song_bar(to - 1);
+        Some(Passes {
+            from,
+            to,
+            first: last + 1,
+            each: 1 + last - self.song_bar(from),
+        })
+    }
+
+    /// The song position at `tick` (from the song's start), wrapped into the
+    /// loop, and how many passes after the first that is in (none before it).
+    fn place(self, tick: u64) -> (u64, Option<u64>) {
+        match self.passes() {
+            Some(p) if tick >= p.to => {
+                let (gone, len) = (tick - p.to, p.to - p.from);
+                (p.from + gone % len, Some(gone / len))
+            }
+            _ => (tick, None),
+        }
     }
 
     /// The bar (from 0) `tick` lies in.
@@ -80,8 +129,12 @@ impl Meter<'_> {
         let Some(tick) = tick.checked_sub(self.start) else {
             return tick / first;
         };
-        let at = self.stretch(|_, from| tick < from);
-        lead + at.bar + (tick - at.tick) / at.len
+        match (self.place(tick), self.passes()) {
+            ((at, Some(pass)), Some(p)) => {
+                lead + p.first + pass * p.each + self.song_bar(at) - self.song_bar(p.from)
+            }
+            ((at, _), _) => lead + self.song_bar(at),
+        }
     }
 
     /// The tick bar `bar` (from 0) starts on.
@@ -90,8 +143,17 @@ impl Meter<'_> {
         let Some(bar) = bar.checked_sub(lead) else {
             return bar * first;
         };
-        let at = self.stretch(|from, _| bar < from);
-        self.start + at.tick + (bar - at.bar) * at.len
+        match self.passes() {
+            Some(p) if bar >= p.first => {
+                let (pass, line) = ((bar - p.first) / p.each, (bar - p.first) % p.each);
+                let begins = self.start + p.to + pass * (p.to - p.from);
+                match line {
+                    0 => begins,
+                    line => begins + self.song_tick(self.song_bar(p.from) + line) - p.from,
+                }
+            }
+            _ => self.start + self.song_tick(bar),
+        }
     }
 
     /// The tick the bar `tick` lies in starts on.
@@ -107,7 +169,7 @@ impl Meter<'_> {
         self.tick_of_bar(self.bar_of(tick.floor() as u64) + 1)
     }
 
-    /// Ticks in bar `bar` (from 0).
+    /// Ticks in bar `bar` (from 0); the bar a pass ends in may be cut short.
     pub fn ticks_per_bar(self, bar: u64) -> u64 {
         self.tick_of_bar(bar + 1) - self.tick_of_bar(bar)
     }
@@ -116,8 +178,9 @@ impl Meter<'_> {
     pub fn signature_at(self, tick: u64) -> (u8, u8) {
         match tick.checked_sub(self.start) {
             Some(tick) => {
-                let at = self.stretch(|_, from| tick < from);
-                (at.num, at.den)
+                let at = self.place(tick).0;
+                let s = self.stretch(|_, from| at < from);
+                (s.num, s.den)
             }
             None => (self.num, self.den),
         }
