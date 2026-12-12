@@ -32,7 +32,7 @@ fn select(h: &Handle, action: Action) -> EditSelection {
 
 #[test]
 fn edit_menu_does_not_transfer_a_held_action_to_a_replacement_clip() {
-    for action in [Action::Split, Action::Join] {
+    for action in [Action::Split, Action::Join, Action::Duplicate] {
         let screen = Screen::new(egui::vec2(1440., 880.));
         let mut shell = test_window(Session::default(), egui::Context::default(), "held-edit");
         let h = shell.workspace.handle.clone();
