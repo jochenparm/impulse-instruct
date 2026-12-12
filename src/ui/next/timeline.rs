@@ -36,6 +36,7 @@ pub(super) struct Timeline {
     band: Option<Band>,
     drag: Option<Drag>,
     ruler_drag: Option<locators::Drag>,
+    locator_menu: Option<locators::Menu>,
     loop_region: LoopRegion,
     section_bars: u16,
     tempo_bar: u32,
@@ -55,6 +56,7 @@ impl Default for Timeline {
             band: None,
             drag: None,
             ruler_drag: None,
+            locator_menu: None,
             loop_region: LoopRegion {
                 start: 0,
                 end: crate::model::PPQ * 4,

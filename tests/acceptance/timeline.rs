@@ -197,6 +197,14 @@ fn ruler_and_locator(app: &App, bar: u64) {
         Some((m["id"].as_u64()?, m["tick"].as_u64()?))
     });
     let id = format!("timeline.marker.{marker}");
+    app.right_click(&app.by_id(&id));
+    app.click(&app.by_id("timeline.marker.name"));
+    app.key("ctrl+a");
+    app.type_text("Verse");
+    app.click(&app.by_id("timeline.marker.rename"));
+    app.until("the same flag shows its new name", 5.0, |app| {
+        (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
+    });
     let measure = || app.by_id(&id).bounds.unwrap()[0];
     let x = measure();
     let [left, _, right, _] = app.by_id("timeline.ruler").bounds.unwrap();
@@ -245,6 +253,16 @@ fn ruler_and_locator(app: &App, bar: u64) {
         tick
     );
     app.shot("timeline-ruler-locators");
+    app.right_click(&app.by_id(&id));
+    app.click(&app.by_id("timeline.marker.remove"));
+    app.until("removing Verse leaves Drop in place", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&id).is_none() && tree.by_id(&next)?.name() == Some("Drop")).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("undo restores the renamed locator", 5.0, |app| {
+        (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
+    });
 }
 
 #[test]
