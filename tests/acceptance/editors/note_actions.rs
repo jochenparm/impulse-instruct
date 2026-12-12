@@ -137,4 +137,24 @@ fn ci_edit_selected_notes() {
         app.tree().by_id("quantize.apply").is_none().then_some(())
     });
     assert_eq!(by_id(&notes(), 1)["start"], 600);
+
+    // Opening Automation without any lane keeps the roll selection for the return trip.
+    let saved = notes();
+    click(&note(1));
+    selected(&[1]);
+    click("clip.1.automation");
+    app.until("Automation is active", 5.0, |a| {
+        (a.tree().by_id("clip.1.automation")?.toggled == Some(true)).then_some(())
+    });
+    app.key("Delete");
+    add(json!({"cmd":"stop"}));
+    assert_eq!(notes(), saved, "Delete cannot reach hidden notes");
+    click("menu.edit");
+    for id in ["duplicate", "quantize", "transpose", "delete"] {
+        assert!(app.by_id(&format!("menu.edit.{id}")).disabled, "{id}");
+    }
+    app.key("Escape");
+    click("clip.1.roll");
+    selected(&[1]);
+    assert_eq!(notes(), saved);
 }

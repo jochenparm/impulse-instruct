@@ -120,6 +120,7 @@ impl Shell {
     fn note_target_visible(&self) -> bool {
         self.window.view.supports_detail()
             && self.window.detail
+            && self.workspace.editors.shows_notes()
             && self.workspace.selection.has_notes()
     }
 

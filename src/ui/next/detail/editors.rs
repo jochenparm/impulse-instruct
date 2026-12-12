@@ -61,6 +61,12 @@ impl Default for Editors {
     }
 }
 
+impl Editors {
+    pub(in crate::ui::next) fn shows_notes(&self) -> bool {
+        matches!(self.mode, Mode::Roll | Mode::Steps)
+    }
+}
+
 struct ClipView<'a> {
     project: &'a crate::model::Project,
     clip: &'a Clip,
