@@ -248,3 +248,143 @@ fn the_placement_gates_the_envelope_at_each_loop_and_its_trim_releases_it() {
         assert_eq!(first[tick + 8].1, 0);
     }
 }
+
+#[test]
+fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
+    use crate::clock::send_midi;
+    use std::time::Instant;
+
+    let mut snapshot = snap(120.0, 0.0, 128, vec![]);
+    snapshot.epoch = 8;
+    let key = |kind| OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind,
+    };
+    let down = key(EventKind::NoteOn { pitch: 60, vel: 77 });
+    let loud = key(EventKind::NoteOn {
+        pitch: 60,
+        vel: 111,
+    });
+    let up = key(EventKind::NoteOff { pitch: 60 });
+
+    for input in [
+        &[down, up][..],
+        &[up, down],
+        &[down, up, loud],
+        &[down, up, loud, up],
+    ] {
+        for frames in [1, 128] {
+            for plan in [7, 8] {
+                let mut out = Events::with_capacity(16);
+                let mut state = RenderState::default();
+                let (mut midi, mut sent) = rtrb::RingBuffer::new(16);
+                out.set_mix_plan(plan);
+                let live = input.iter().map(|&event| (8, event));
+                render_with_live(&snapshot, None, &mut state, frames, 48_000., &mut out, live);
+                send_midi(&mut midi, &out, Instant::now(), 48_000., 8, None);
+                let wire: Vec<_> = std::iter::from_fn(|| sent.pop().ok())
+                    .map(|timed| (timed.epoch, timed.track, timed.kind))
+                    .collect();
+                assert_eq!(
+                    wire,
+                    input
+                        .iter()
+                        .map(|e| (8, e.track, e.kind))
+                        .collect::<Vec<_>>()
+                );
+                let plugin = out.for_mix_plan(plan, 8, None);
+                if plan == 8 {
+                    assert_eq!(plugin, input);
+                } else {
+                    assert!(plugin.is_empty());
+                    out.set_mix_plan(8);
+                    render_block(&snapshot, None, &mut state, frames, 48_000., &mut out);
+                    assert!(out.midi_events(8, None).next().is_none());
+                    let held = input
+                        .last()
+                        .filter(|e| matches!(e.kind, EventKind::NoteOn { .. }));
+                    assert!(out.for_mix_plan(8, 8, None).iter().eq(held));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_live_tap_releases_its_envelope_and_leaves_prior_key_ups_before_programs() {
+    use crate::model::routing::Msg;
+    let mut snapshot = snap(120.0, 0.0, 128, vec![]);
+    lanes(&mut snapshot, Shape::Envelope);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(64);
+    let down = EventKind::NoteOn { pitch: 60, vel: 77 };
+    let up = EventKind::NoteOff { pitch: 60 };
+    let program = EventKind::from_midi(Msg::Program {
+        channel: 0,
+        program: 2,
+    })
+    .unwrap();
+    // Both routes use the same pitch. Only the tap's release follows the press.
+    let live = [(0, program), (0, down), (1, up), (0, up)]
+        .into_iter()
+        .map(|(track, kind)| {
+            (
+                snapshot.epoch,
+                OutEvent {
+                    frame: 0,
+                    track: TrackId(track),
+                    kind,
+                },
+            )
+        });
+    render_with_live(&snapshot, None, &mut state, 16, 1920., &mut out, live);
+    let heard: Vec<_> = out
+        .as_slice()
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::NoteOn { .. } | EventKind::NoteOff { .. } | EventKind::Expression(_) => {
+                Some((e.track.0, e.kind))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heard, [(1, up), (0, program), (0, down), (0, up)]);
+    render_block(&snapshot, None, &mut state, 16, 1920., &mut out);
+    assert!(!out.as_slice().iter().any(|e| matches!(
+        e.kind,
+        EventKind::ModCc {
+            value: Some(1..),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_deferred_clip_release_does_not_reverse_a_live_tap() {
+    let snapshot = snap(120.0, 0.0, 3840, vec![n(0, 0, 1, 41)]);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(3);
+    let note = |kind| OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind,
+    };
+    let clip_up = note(EventKind::NoteOff { pitch: 41 });
+    let press = note(EventKind::NoteOn { pitch: 60, vel: 77 });
+    let up = note(EventKind::NoteOff { pitch: 60 });
+    let block = |out: &mut Events, state: &mut RenderState, keys: [OutEvent; 2]| {
+        let live = keys.into_iter().map(|event| (snapshot.epoch, event));
+        render_with_live(&snapshot, None, state, 64, 48_000., out, live);
+    };
+    // Two live events leave room for the clip's attack but not its release.
+    state.play_from(0.);
+    block(&mut out, &mut state, [up, up]);
+    assert!(matches!(
+        out.as_slice()[2].kind,
+        EventKind::NoteOn { pitch: 41, .. }
+    ));
+    block(&mut out, &mut state, [press, up]);
+    assert_eq!(out.as_slice(), [clip_up, press, up]);
+    assert_eq!(out.dropped, 0);
+}

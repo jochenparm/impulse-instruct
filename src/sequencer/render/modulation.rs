@@ -81,7 +81,7 @@ impl Gates {
             .iter()
             .any(|m| m.modulator.shape == Shape::Envelope);
         if envelopes {
-            Events::sort_slice(&mut out.list[notes.clone()]);
+            super::Queued::sort(&mut out.list[notes.clone()]);
         }
         for lane in &snap.modulators {
             let m = &lane.modulator;
@@ -94,7 +94,7 @@ impl Gates {
             let mut held = self.0.iter().find(|h| h.track == lane.track).copied();
             let mut cursor = span.frame;
             for i in notes.clone() {
-                let event = out.list[i];
+                let event = out.list[i].event;
                 if event.track != lane.track
                     || !matches!(
                         event.kind,
@@ -111,7 +111,7 @@ impl Gates {
         }
         if envelopes {
             for i in notes {
-                let e = out.list[i];
+                let e = out.list[i].event;
                 if !matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }) {
                     continue;
                 }
