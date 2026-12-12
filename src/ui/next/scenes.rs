@@ -610,13 +610,13 @@ fn track_header(
     });
     let popup = egui::Popup::menu(&menu);
     if header.rect_contains_pointer(head) || menu.has_focus() || popup.is_open() {
-        p.text(
-            menu_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "⋯",
-            egui::FontId::proportional(t::BODY),
-            t::TEXT,
+        let dots = egui::WidgetText::from(kit::icon::Icon::More.text()).into_galley(
+            header,
+            None,
+            menu_rect.width(),
+            egui::TextStyle::Button,
         );
+        p.galley(menu_rect.center() - dots.size() * 0.5, dots, t::TEXT);
     }
     popup.show(|ui| track_menu::show(ui, frame, track, select, None));
     chip
