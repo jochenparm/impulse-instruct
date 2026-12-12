@@ -79,7 +79,12 @@ impl std::fmt::Display for Landing {
 }
 
 impl Frame<'_> {
-    fn create_clip(&self, track: &Track, scene: Option<&Scene>) {
+    fn create_clip(
+        &self,
+        track: &Track,
+        scene: Option<&Scene>,
+        open: Option<&super::context::Open>,
+    ) {
         let clip = ClipId(self.view.session.project.next_id);
         let mut cmds = vec![Command::AddClip {
             track: track.id,
@@ -96,29 +101,52 @@ impl Frame<'_> {
             });
         }
         // Refuse the whole edit if a concurrent creator has consumed this ID.
-        let result = self.handle.submit_expecting(
-            Transaction {
-                author: Author::User,
-                at: At::Now,
-                label: "Add clip".into(),
-                cmds,
-            },
-            vec![Created::Clip(clip)],
-            self.view.epoch(),
-        );
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Add clip".into(),
+            cmds,
+        };
+        let result = match open {
+            Some(target) => target.submit(self.handle, tx),
+            None => self
+                .handle
+                .submit_expecting(tx, vec![Created::Clip(clip)], self.view.epoch()),
+        };
         self.created.replace(Some(result));
     }
     fn launch(&self, label: &str, cmd: Command) {
+        self.launch_at(label, cmd, None);
+    }
+    fn menu_edit(&self, open: Option<&super::context::Open>, label: &str, cmd: Command) {
+        match open {
+            Some(target) => drop(target.submit(
+                self.handle,
+                Transaction {
+                    cmds: vec![cmd],
+                    at: At::Now,
+                    author: Author::User,
+                    label: label.into(),
+                },
+            )),
+            None => self.handle.user(label, cmd),
+        }
+    }
+    fn launch_at(&self, label: &str, cmd: Command, open: Option<&super::context::Open>) {
         let mut cmds = vec![cmd];
         if !self.playing && matches!(cmds[0], Command::LaunchClip { .. }) {
             cmds.push(Command::Play);
         }
-        self.handle.send(Transaction {
+        let tx = Transaction {
             author: Author::User,
             label: label.into(),
             at: self.at,
             cmds,
-        });
+        };
+        match open {
+            Some(target) => drop(target.submit(self.handle, tx)),
+            None => self.handle.send(tx),
+        }
     }
     fn bar(&self) -> u64 {
         u64::from(self.project.tempo.bar_ticks())
@@ -562,7 +590,12 @@ fn track_header(
         t::TEXT,
     );
     chip.dnd_set_drag_payload(DragPayload::Track(track.id));
-    chip.context_menu(|ui| track_menu::show(ui, frame, track, select));
+    super::context::show(
+        &chip,
+        frame.project,
+        |_| Some(super::context::Target::Track(track.id)),
+        |ui, open| track_menu::show(ui, frame, track, select, Some(open)),
+    );
     let menu_id = format!("track.{}.menu", track.id.0);
     let menu = named(
         header.interact(
@@ -585,7 +618,7 @@ fn track_header(
             t::TEXT,
         );
     }
-    popup.show(|ui| track_menu::show(ui, frame, track, select));
+    popup.show(|ui| track_menu::show(ui, frame, track, select, None));
     chip
 }
 

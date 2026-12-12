@@ -69,7 +69,7 @@ enum Location {
     Timeline { start: u32, len: u32, offset: u32 },
 }
 
-struct Entry {
+pub(super) struct Entry {
     track: usize,
     content: usize,
     location: Location,
@@ -78,7 +78,7 @@ struct Entry {
 enum Payload {
     Clips {
         materials: Vec<Material>,
-        entries: Vec<Entry>,
+        entries: Arc<[Entry]>,
     },
     Notes(Vec<NoteSpec>),
     Points {
@@ -114,7 +114,81 @@ fn track_index(p: &Project, id: TrackId) -> Option<usize> {
     p.tracks.iter().position(|t| t.id == id)
 }
 
+#[derive(Clone)]
+pub(super) enum Kind {
+    Empty,
+    Clips(Arc<[Entry]>),
+    Editor,
+}
+impl Kind {
+    pub fn can_paste(&self, p: &Project, selection: &EditSelection) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Clips(entries) => paste::writable_clip_origin(p, selection, entries).is_some(),
+            Self::Editor => editor_destination(p, selection)
+                .is_some_and(|(t, c, _)| writable(p, t.id, Some(c.id)).is_some()),
+        }
+    }
+}
+
 impl Clipboard {
+    pub(super) fn copy_at(&mut self, project: &Project, selection: &EditSelection) -> bool {
+        // A pending edit may still own missing items. Copy only what was visible
+        // in the shortcut frame or the context menu's captured project.
+        let mut visible = selection.clone();
+        visible.retain_live_items(project, true);
+        if let Some(payload) = Payload::copy(project, &visible.items) {
+            self.payload = Some(payload);
+            self.system_text = Some(format!(
+                "Kapellmeister selection in window {}",
+                std::process::id()
+            ));
+            self.copy_pending = true;
+            self.notice = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn paste_at(
+        &mut self,
+        handle: &crate::conductor::Handle,
+        epoch: u64,
+        p: &Project,
+        selection: &EditSelection,
+        menu_project: Option<&Project>,
+    ) -> bool {
+        let Some(payload) = &self.payload else {
+            return false;
+        };
+        if menu_project.is_some_and(|pressed| !payload.same_destinations(pressed, p, selection)) {
+            self.notice = Some("The paste destination changed".into());
+            return false;
+        }
+        let Some(cmds) = self
+            .kind()
+            .can_paste(p, selection)
+            .then(|| payload.plan(p, selection))
+            .flatten()
+        else {
+            self.notice =
+                Some("Choose an unlocked destination compatible with the copied selection.".into());
+            return false;
+        };
+        self.notice = None;
+        let reply = submit_paste(handle, epoch, p, cmds);
+        self.pending.push(reply);
+        true
+    }
+
+    pub fn kind(&self) -> Kind {
+        match &self.payload {
+            None => Kind::Empty,
+            Some(Payload::Clips { entries, .. }) => Kind::Clips(Arc::clone(entries)),
+            Some(_) => Kind::Editor,
+        }
+    }
+
     pub fn reset_feedback(&mut self) {
         self.pending.clear();
         self.notice = None;
@@ -152,80 +226,52 @@ impl Clipboard {
     }
 }
 
+pub(super) fn can_copy(p: &Project, selection: &EditSelection) -> bool {
+    match &selection.items {
+        Items::None => false,
+        Items::Clips(cells) => !cells.is_empty() && cells.iter().all(|c| c.is_live(p)),
+        Items::Placements(ps) => ps
+            .iter()
+            .any(|(t, x)| p.track(*t).is_some_and(|t| t.timeline.contains(x))),
+        Items::Time { tracks, start, end } => {
+            capture::visit_range(p, tracks, *start, *end, |_, _, _| Some(())).is_some()
+        }
+        Items::Notes { clip, ids } => p
+            .clip(*clip)
+            .is_some_and(|(_, c)| c.notes.iter().any(|n| ids.contains(&n.id))),
+        Items::Points {
+            clip,
+            target,
+            ticks,
+        } => p.clip(*clip).is_some_and(|(_, c)| {
+            c.automation
+                .iter()
+                .find(|a| a.target == *target)
+                .is_some_and(|a| a.points.iter().any(|pt| ticks.contains(&pt.tick)))
+        }),
+    }
+}
+
 impl Workspace {
     pub fn can_copy_selection(&self, view: &View) -> bool {
-        let p = view.project_at(self.handle.clock().1);
-        match &self.selection.items {
-            Items::None => false,
-            Items::Clips(cells) => !cells.is_empty() && cells.iter().all(|c| c.is_live(p)),
-            Items::Placements(ps) => ps
-                .iter()
-                .any(|(t, x)| p.track(*t).is_some_and(|t| t.timeline.contains(x))),
-            Items::Time { tracks, start, end } => {
-                capture::visit_range(p, tracks, *start, *end, |_, _, _| Some(())).is_some()
-            }
-            Items::Notes { clip, ids } => p
-                .clip(*clip)
-                .is_some_and(|(_, c)| c.notes.iter().any(|n| ids.contains(&n.id))),
-            Items::Points {
-                clip,
-                target,
-                ticks,
-            } => p.clip(*clip).is_some_and(|(_, c)| {
-                c.automation
-                    .iter()
-                    .find(|a| a.target == *target)
-                    .is_some_and(|a| a.points.iter().any(|pt| ticks.contains(&pt.tick)))
-            }),
-        }
+        can_copy(view.project_at(self.handle.clock().1), &self.selection)
     }
     pub fn copy_selection(&mut self, view: &View) -> bool {
         let project = view.project_at(self.handle.clock().1);
-        // Copy what is visible even if a pending edit still owns the live gesture selection.
-        let mut selection = self.selection.clone();
-        selection.retain_live_items(project, true);
-        if let Some(payload) = Payload::copy(project, &selection.items) {
-            self.clipboard.payload = Some(payload);
-            self.clipboard.system_text = Some(format!(
-                "Kapellmeister selection in window {}",
-                std::process::id()
-            ));
-            self.clipboard.copy_pending = true;
-            self.clipboard.notice = None;
-            true
-        } else {
-            false
-        }
+        self.clipboard.copy_at(project, &self.selection)
     }
     pub fn can_paste_selection(&self, view: &View) -> bool {
         let p = view.project_at(self.handle.clock().1);
-        match &self.clipboard.payload {
-            None => false,
-            Some(Payload::Clips { entries, .. }) => {
-                paste::writable_clip_origin(p, &self.selection, entries).is_some()
-            }
-            Some(_) => editor_destination(p, &self.selection)
-                .is_some_and(|(t, c, _)| writable(p, t.id, Some(c.id)).is_some()),
-        }
+        self.clipboard.kind().can_paste(p, &self.selection)
     }
     pub fn paste_selection(&mut self, view: &View) -> bool {
-        let p = view.project_at(self.handle.clock().1);
-        let Some(payload) = &self.clipboard.payload else {
-            return false;
-        };
-        let Some(cmds) = self
-            .can_paste_selection(view)
-            .then(|| payload.plan(p, &self.selection))
-            .flatten()
-        else {
-            self.clipboard.notice =
-                Some("Choose an unlocked destination compatible with the copied selection.".into());
-            return false;
-        };
-        self.clipboard.notice = None;
-        let reply = submit_paste(&self.handle, view.epoch(), p, cmds);
-        self.clipboard.pending.push(reply);
-        true
+        self.clipboard.paste_at(
+            &self.handle,
+            view.epoch(),
+            view.project_at(self.handle.clock().1),
+            &self.selection,
+            None,
+        )
     }
 }
 
@@ -238,6 +284,7 @@ fn submit_paste(
     cmds: Vec<Command>,
 ) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
     let revision = p.rev;
+    let next_id = p.next_id;
     let owners = p.tracks.clone();
     let scenes = p.scenes.clone();
     handle.submit_checked(
@@ -251,6 +298,7 @@ fn submit_paste(
         "The paste destination changed",
         move |now| {
             now.rev == revision
+                && now.next_id == next_id
                 && owners.len() == now.tracks.len()
                 && scenes.len() == now.scenes.len()
                 && owners

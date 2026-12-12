@@ -95,6 +95,28 @@ fn source() -> Session {
 }
 
 #[test]
+fn copying_the_surviving_placement_keeps_the_pending_selection_intact() {
+    let source = source();
+    let placements = source.project.tracks[0].timeline.to_vec();
+    let mut clipboard = Clipboard::default();
+    let mut selected = EditSelection::default();
+    selected.notes(TRACK, CLIP, 0, [1].into());
+    assert!(clipboard.copy_at(&source.project, &selected));
+    let displayed = apply(
+        source,
+        vec![Command::remove_observed_placement(TRACK, placements[1])],
+    );
+    selected.placements(placements.iter().map(|&p| (TRACK, p)).collect(), false);
+    assert!(can_copy(&displayed.project, &selected));
+    assert!(clipboard.copy_at(&displayed.project, &selected));
+    assert!(
+        matches!(clipboard.payload, Some(Payload::Clips { ref entries, .. })
+        if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
+    );
+    assert!(placements.iter().all(|&p| selected.has_placement(TRACK, p)));
+}
+
+#[test]
 fn pasting_an_intersection_keeps_relative_silence_offsets_and_shared_material() {
     let source = source();
     let mut selected = EditSelection::default();
@@ -187,6 +209,84 @@ fn note_and_point_pastes_shift_material_preserve_neighbours_and_respect_locks() 
         assert!(points.plan(&locked.project, &selected).is_none());
         assert!(notes.plan(&locked.project, &selected).is_none());
     }
+}
+
+#[test]
+fn menu_paste_rechecks_relative_destinations_and_allocates_from_the_current_project() {
+    use crate::{conductor, model::SceneId, ui::next::selection::Cell};
+
+    let pressed = apply(
+        Session::default(),
+        serde_json::from_value(serde_json::json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":2,"name":"Root"},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"add_scene","name":"Chorus"},
+            {"cmd":"set_scene_clip","track":0,"scene":4,"clip":1},
+            {"cmd":"set_scene_clip","track":2,"scene":5,"clip":3}
+        ]))
+        .unwrap(),
+    );
+    let first = Cell {
+        track: TRACK,
+        scene: Some(SceneId(4)),
+        clip: CLIP,
+    };
+    let second = Cell {
+        track: TrackId(2),
+        scene: Some(SceneId(5)),
+        clip: ClipId(3),
+    };
+    let mut selection = EditSelection::default();
+    selection.cells(vec![first, second], false);
+    let mut clipboard = Clipboard::default();
+    assert!(clipboard.copy_at(&pressed.project, &selection));
+    selection.cell(first, false);
+
+    // Recreating the other destination with the same IDs and contents cannot retarget the menu.
+    let payload = clipboard.payload.as_ref().unwrap();
+    let mut replaced_track = pressed.project.clone();
+    replaced_track.tracks[1] = Arc::new((*replaced_track.tracks[1]).clone());
+    assert!(!payload.same_destinations(&pressed.project, &replaced_track, &selection));
+    let mut replaced_scene = pressed.project.clone();
+    replaced_scene.scenes[1] = Arc::new((*replaced_scene.scenes[1]).clone());
+    assert!(!payload.same_destinations(&pressed.project, &replaced_scene, &selection));
+
+    let current = apply(
+        pressed.clone(),
+        vec![Command::AddTrack {
+            name: "Unrelated".into(),
+            role: None,
+        }],
+    );
+    let first_new = current.project.next_id;
+    let (handle, _clock, _) = conductor::spawn(current, Box::new(|_| true));
+    let view = handle.view();
+    assert!(clipboard.paste_at(
+        &handle,
+        view.epoch(),
+        &view.session.project,
+        &selection,
+        Some(&pressed.project)
+    ));
+    clipboard
+        .pending
+        .pop()
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let pasted = handle.view();
+    assert_eq!(
+        pasted.session.project.scenes[0].clips[&first.track],
+        ClipId(first_new)
+    );
+    assert_eq!(
+        pasted.session.project.scenes[1].clips[&second.track],
+        ClipId(first_new + 1)
+    );
 }
 
 #[test]
@@ -531,7 +631,7 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
         panic!("Copy left the previous notes on the clipboard");
     };
-    let [entry] = entries.as_slice() else {
+    let [entry] = entries.as_ref() else {
         panic!("Copy must keep one placement");
     };
     let Location::Timeline { start, len, offset } = entry.location else {

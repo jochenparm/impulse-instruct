@@ -410,6 +410,69 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
     assert_eq!(view.project_at(3840.0).tempo.bpm, 128.0);
 }
 
+#[test]
+fn a_checked_bar_edit_preserves_timing_and_refuses_a_replaced_target_without_history() {
+    for replace in [false, true] {
+        let (handle, mut ports) = started();
+        let latest = handle.view();
+        let track = latest.session.project.tracks[0].clone();
+        handle.shared().clock.set(true, 1000.0);
+        let change = handle.submit_checked(
+            latest.epoch(),
+            tx(
+                Author::User,
+                At::NextBar,
+                vec![Command::RenameTrack {
+                    track: track.id,
+                    name: "Result".into(),
+                }],
+            ),
+            "the track changed",
+            move |p| {
+                p.track(track.id)
+                    .is_some_and(|t| std::sync::Arc::ptr_eq(&track, t))
+            },
+        );
+        wait_for_view(&handle, |v| {
+            v.upcoming
+                .as_ref()
+                .is_some_and(|u| u.project.tracks[0].name == "Result")
+        });
+        assert!(change.try_recv().is_err());
+        if replace {
+            handle
+                .submit(tx(
+                    Author::User,
+                    At::Now,
+                    vec![Command::RenameTrack {
+                        track: TrackId(0),
+                        name: "Other".into(),
+                    }],
+                ))
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap();
+            assert!(handle.view().upcoming.is_none());
+        }
+        let rev = handle.view().session.project.rev;
+        let history = handle.view().history_cursor;
+        last_snapshot(&mut ports);
+        handle.shared().clock.set(true, 3840.0 - 192.0);
+        let result = change.recv_timeout(WAIT).unwrap();
+        if replace {
+            assert_eq!(result.unwrap_err().to_string(), "the track changed");
+            assert_eq!(handle.view().history_cursor, history);
+            assert_eq!(handle.view().session.project.rev, rev);
+            assert_eq!(handle.view().session.project.tracks[0].name, "Other");
+        } else {
+            assert_eq!(result.unwrap().landing_bar, Some(3840));
+            assert_eq!(handle.view().history_cursor, history + 1);
+            assert_ne!(handle.view().project_at(3839.0).tracks[0].name, "Result");
+            assert_eq!(handle.view().project_at(3840.0).tracks[0].name, "Result");
+        }
+    }
+}
+
 /// Poll the conductor without moving its clock or submitting another request.
 pub(super) fn wait_for_view(handle: &Handle, ready: impl Fn(&crate::conductor::View) -> bool) {
     let start = std::time::Instant::now();

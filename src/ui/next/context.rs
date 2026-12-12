@@ -1,0 +1,287 @@
+//! Context menus keep the target that received the secondary press, including
+//! its track/clip allocations if another writer reuses their numeric IDs.
+use super::{
+    Selection, Workspace, clipboard,
+    kit::{self, shortcuts::Action},
+    selection::{Cell, EditSelection, Items},
+};
+use crate::{
+    command::{At, Author, Command, Transaction},
+    conductor::{Done, Handle, View},
+    model::{ClipId, Placement, Project, TrackId},
+};
+use egui::{Context, Id, PointerButton, Pos2, Response, Ui};
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Cell(Cell),
+    Track(TrackId),
+    Placement(TrackId, Placement, u32),
+    Time(TrackId, u32, u32),
+    Note(TrackId, ClipId, u32, u32),
+}
+
+impl Target {
+    fn select(self, s: &mut EditSelection) {
+        use super::selection::Cursor;
+        let inside_range = |track, tick| matches!(&s.items,Items::Time{tracks,start,end} if tracks.contains(&track) && (*start..*end).contains(&u64::from(tick)));
+        match self {
+            Self::Cell(c) => {
+                if !s.has_cell(c) {
+                    s.cell(c, false);
+                }
+                s.focus = Selection::Clip(c.track, c.clip);
+                s.cursor = c.scene.map(|scene| Cursor::Scene(c.track, scene));
+            }
+            Self::Track(t) => s.track(t),
+            Self::Placement(t, _, tick) | Self::Time(t, tick, _) if inside_range(t, tick) => {}
+            Self::Placement(t, p, _) => {
+                if !s.has_placement(t, p) {
+                    s.placement(t, p, false);
+                }
+                s.focus = Selection::Clip(t, p.clip);
+                s.cursor = Some(Cursor::Timeline(t, u64::from(p.start)));
+            }
+            Self::Time(t, _, snap) => s.timeline_cursor(t, u64::from(snap)),
+            Self::Note(t, c, id, at) => {
+                if !s.note_ids(c).contains(&id) {
+                    s.notes(t, c, at, [id].into_iter().collect());
+                }
+                s.cursor = Some(Cursor::Editor(c, at));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Press {
+    epoch: u64,
+    clipboard: clipboard::Kind,
+    selection: EditSelection,
+    pos: Pos2,
+}
+
+#[derive(Clone)]
+pub(super) struct Open {
+    widget: Id,
+    epoch: u64,
+    clipboard: clipboard::Kind,
+    project: Arc<Project>,
+    selection: EditSelection,
+}
+
+impl Open {
+    fn matches(&self, now: &Project) -> bool {
+        let before = &self.project;
+        let same_track = |t| {
+            before
+                .track(t)
+                .zip(now.track(t))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        let same_cell = |c: &Cell| {
+            same_track(c.track)
+                && c.scene.is_none_or(|s| {
+                    before
+                        .scene(s)
+                        .zip(now.scene(s))
+                        .is_some_and(|(a, b)| std::ptr::eq(a, b))
+                })
+        };
+        before.locks == now.locks
+            && match &self.selection.items {
+                Items::Clips(cells) => cells.iter().all(same_cell),
+                Items::Time { tracks, .. } => tracks.iter().copied().all(same_track),
+                Items::Placements(ps) => ps.iter().all(|(t, _)| same_track(*t)),
+                _ => match self.selection.focus {
+                    Selection::Clip(t, _) | Selection::Track(t) => same_track(t),
+                    Selection::None => false,
+                },
+            }
+    }
+
+    pub fn submit(
+        &self,
+        handle: &Handle,
+        tx: Transaction,
+    ) -> crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>> {
+        let target = self.clone();
+        let allocates = tx.cmds.iter().any(|c| matches!(c, Command::AddClip { .. }));
+        handle.submit_checked(self.epoch, tx, "The menu target changed", move |now| {
+            target.matches(now) && (!allocates || target.project.next_id == now.next_id)
+        })
+    }
+
+    pub fn remove(&self, ui: &mut Ui, handle: &Handle) {
+        let (name, cmds) = match &self.selection.items {
+            Items::Notes { clip, ids } => (
+                "Remove selected notes",
+                vec![Command::RemoveNotes {
+                    clip: *clip,
+                    ids: ids.iter().copied().collect(),
+                }],
+            ),
+            Items::Placements(ps) => (
+                "Remove selected placements",
+                ps.iter()
+                    .map(|(track, p)| Command::RemovePlacement {
+                        track: *track,
+                        start: p.start,
+                        expected: Some(*p),
+                    })
+                    .collect(),
+            ),
+            _ => return,
+        };
+        if kit::button(ui, "context.remove", name).clicked() {
+            drop(self.submit(
+                handle,
+                Transaction {
+                    cmds,
+                    label: name.into(),
+                    at: At::Now,
+                    author: Author::User,
+                },
+            ));
+            ui.close();
+        }
+    }
+}
+
+fn source_id() -> Id {
+    Id::unique("window.context.frame")
+}
+fn open_id() -> Id {
+    Id::unique("window.context.open")
+}
+fn action_id() -> Id {
+    Id::unique("window.context.action")
+}
+
+pub(super) fn begin(ctx: &Context, view: &View, workspace: &Workspace) {
+    let press = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton {
+                button: PointerButton::Secondary,
+                pressed: true,
+                pos,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    ctx.data_mut(|d| {
+        d.remove::<Press>(source_id());
+        if let Some(pos) = press {
+            d.remove::<Open>(open_id());
+            d.insert_temp(
+                source_id(),
+                Press {
+                    pos,
+                    epoch: view.epoch(),
+                    clipboard: workspace.clipboard.kind(),
+                    selection: workspace.selection.clone(),
+                },
+            );
+        }
+    });
+    if press.is_none()
+        && !ctx.input(|i| {
+            i.pointer.button_down(PointerButton::Secondary)
+                || i.pointer.button_released(PointerButton::Secondary)
+        })
+        && !egui::Popup::is_any_open(ctx)
+    {
+        ctx.data_mut(|d| d.remove::<Open>(open_id()));
+    }
+}
+
+pub(super) fn show(
+    response: &Response,
+    project: &Project,
+    target: impl FnOnce(Pos2) -> Option<Target>,
+    domain: impl FnOnce(&mut Ui, &Open),
+) {
+    let ctx = &response.ctx;
+    if (response.is_pointer_button_down_on() || response.secondary_clicked())
+        && let Some(mut press) = ctx.data(|d| d.get_temp::<Press>(source_id()))
+        && let Some(target) = target(press.pos)
+    {
+        target.select(&mut press.selection);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                open_id(),
+                Open {
+                    widget: response.id,
+                    epoch: press.epoch,
+                    clipboard: press.clipboard,
+                    project: Arc::new(project.clone()),
+                    selection: press.selection,
+                },
+            )
+        });
+    }
+    egui::Popup::context_menu(response).show(|ui| {
+        let Some(open) = ctx
+            .data(|d| d.get_temp::<Open>(open_id()))
+            .filter(|o| o.widget == response.id)
+        else {
+            ui.close();
+            return;
+        };
+        if !open.matches(project) {
+            ui.close();
+            return;
+        }
+        if response.secondary_clicked() {
+            ctx.data_mut(|d| d.insert_temp(action_id(), (open.clone(), None::<Action>)));
+        }
+        for (action, enabled) in [
+            (
+                Action::Copy,
+                clipboard::can_copy(&open.project, &open.selection),
+            ),
+            (
+                Action::Paste,
+                open.clipboard.can_paste(&open.project, &open.selection),
+            ),
+        ] {
+            if action.entry().item_in(ui, enabled, "context") {
+                ctx.data_mut(|d| d.insert_temp(action_id(), (open.clone(), Some(action))));
+            }
+        }
+        domain(ui, &open);
+    });
+}
+
+pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
+    let Some((open, action)) = ctx.data_mut(|d| {
+        let a = d.get_temp::<(Open, Option<Action>)>(action_id());
+        d.remove::<(Open, Option<Action>)>(action_id());
+        a
+    }) else {
+        return;
+    };
+    let current = view.project_at(workspace.handle.clock().1);
+    if open.epoch != view.epoch() || !open.matches(current) {
+        return;
+    }
+    workspace.timeline.follow_empty_lane_cursor(&open.selection);
+    workspace.selection = open.selection.clone();
+    match action {
+        Some(Action::Copy) => {
+            workspace.clipboard.copy_at(&open.project, &open.selection);
+        }
+        Some(Action::Paste) => {
+            workspace.clipboard.paste_at(
+                &workspace.handle,
+                open.epoch,
+                current,
+                &open.selection,
+                Some(&open.project),
+            );
+        }
+        _ => {}
+    }
+}

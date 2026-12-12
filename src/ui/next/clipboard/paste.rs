@@ -57,7 +57,50 @@ pub(super) fn writable_clip_origin(
     Some((base, scene))
 }
 
+fn same_slot<T>(pressed: &[Arc<T>], current: &[Arc<T>], offset: usize) -> bool {
+    match (pressed.get(offset), current.get(offset)) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        // The plan will append the missing destinations. Keep its relative layout.
+        (None, None) => pressed.len() == current.len(),
+        _ => false,
+    }
+}
+
 impl Payload {
+    /// A context click can address several rows and columns relative to the pressed cell.
+    pub(super) fn same_destinations(
+        &self,
+        pressed: &Project,
+        current: &Project,
+        selection: &EditSelection,
+    ) -> bool {
+        let Self::Clips { entries, .. } = self else {
+            // The context menu has already verified the editor's track and clip.
+            return true;
+        };
+        let Some((old_track, old_scene)) = clip_origin(pressed, selection, entries) else {
+            return false;
+        };
+        let Some((track, scene)) = clip_origin(current, selection, entries) else {
+            return false;
+        };
+        entries.iter().all(|entry| {
+            same_slot(
+                &pressed.tracks[old_track..],
+                &current.tracks[track..],
+                entry.track,
+            ) && match (old_scene, scene) {
+                (Some(a), Some(b)) => same_slot(
+                    &pressed.scenes[a..],
+                    &current.scenes[b..],
+                    entry.location.scene_offset(),
+                ),
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    }
+
     pub(super) fn plan(&self, p: &Project, selection: &EditSelection) -> Option<Vec<Command>> {
         let mut cmds = Vec::new();
         match self {
@@ -133,7 +176,7 @@ impl Payload {
                 let mut scenes: Vec<_> = p.scenes.iter().map(|s| s.id).collect();
                 let mut placed = BTreeMap::new();
                 let mut new_strips = BTreeMap::new();
-                for entry in entries {
+                for entry in entries.iter() {
                     let idx = base.checked_add(entry.track)?;
                     while tracks.len() <= idx {
                         let track = TrackId(allocate()?);

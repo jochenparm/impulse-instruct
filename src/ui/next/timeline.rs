@@ -191,6 +191,7 @@ pub(super) fn show(
                 }
             }
             let frame = LaneFrame {
+                project,
                 view,
                 upcoming,
                 handle,
@@ -209,6 +210,7 @@ pub(super) fn show(
                     Sense::click(),
                 );
                 named(&name, &format!("track.{}.select", track.id.0), &track.name);
+                super::context::show(&name,project,|_|Some(super::context::Target::Track(track.id)),|_,_|{});
                 super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {
                     state.detail = true;
@@ -471,6 +473,14 @@ impl Timeline {
     #[cfg(test)]
     pub(super) fn placement_fields(&self) -> (u32, u32) {
         (self.cursor, self.len)
+    }
+
+    pub(super) fn follow_empty_lane_cursor(&mut self, selection: &EditSelection) {
+        if let (Items::None, Some(Cursor::Timeline(_, tick))) = (&selection.items, selection.cursor)
+            && let Ok(tick) = u32::try_from(tick)
+        {
+            self.cursor = tick;
+        }
     }
 
     fn follow_placement(&mut self, selection: &EditSelection) {
