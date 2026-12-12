@@ -8,6 +8,7 @@ use std::ops::Range;
 use egui::{Atom, Button, RichText, Stroke, Ui, Vec2, vec2};
 
 use super::{kit, kit::icon::Icon, tokens as t};
+use crate::conductor::CursorStatus;
 use crate::history_tree::StepInfo;
 use crate::{command::Author, conductor, history::Step, ui::probe};
 
@@ -42,21 +43,25 @@ fn recent(len: usize, cursor: usize, shown: usize) -> Range<usize> {
 }
 
 /// Where step `index` stands when `cursor` steps are in effect.
-fn state(index: usize, cursor: usize) -> &'static str {
+fn state(index: usize, cursor: usize, status: CursorStatus) -> &'static str {
     match (index + 1).cmp(&cursor) {
         std::cmp::Ordering::Less => "applied",
-        std::cmp::Ordering::Equal => "current",
+        std::cmp::Ordering::Equal => match status {
+            CursorStatus::Ready => "current",
+            CursorStatus::Restoring => "restoring",
+            CursorStatus::Failed => "restore failed",
+        },
         std::cmp::Ordering::Greater => "undone",
     }
 }
 
-fn describe(step: &Step, index: usize, cursor: usize) -> String {
+fn describe(step: &Step, state: &str) -> String {
     let by = match step.author {
         Author::Agent(_) => "agent",
         Author::User => "your",
         _ => "outside",
     };
-    format!("{by} step, {}", state(index, cursor))
+    format!("{by} step, {state}")
 }
 
 /// The lines that leave the current one, each as its leaf (newest first),
@@ -109,10 +114,11 @@ fn count_lines(count: usize) -> String {
     format!("{count} other line{s}")
 }
 
-fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response {
+fn chip(ui: &mut Ui, step: &Step, index: usize, view: &conductor::View) -> egui::Response {
     let (author, what) = parts(&step.author, &step.label);
     let agent = matches!(step.author, Author::Agent(_));
-    let current = index + 1 == cursor;
+    let cursor = view.history_cursor;
+    let current = index + 1 == cursor && view.cursor_status == CursorStatus::Ready;
     let ink = if index < cursor {
         t::TEXT
     } else {
@@ -145,13 +151,14 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response
     .min_size(Vec2::splat(t::HISTORY_CHIP_HEIGHT));
     let response = ui.add(button);
     let name = format!("{author}: {what}");
-    let value = describe(step, index, cursor);
+    let state = state(index, cursor, view.cursor_status);
+    let value = describe(step, state);
     probe::identify(&response, &format!("history.step.{}", step.id));
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_label(name.as_str());
         node.set_value(value.as_str());
     });
-    response.on_hover_text(format!("{name} ({})", state(index, cursor)))
+    response.on_hover_text(format!("{name} ({state})"))
 }
 
 /// A flag after a checkpointed step; its names in the tooltip.
@@ -251,6 +258,17 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
             drop(if go { handle.undo() } else { handle.redo() });
         }
     }
+    // Keep this visible even at the root, where the destination has no chip.
+    match view.cursor_status {
+        CursorStatus::Ready => {}
+        CursorStatus::Restoring => {
+            kit::status_pill(ui, "history.restore", "Restoring", t::METER_HOT)
+                .on_hover_text("Waiting for plugin editors");
+        }
+        CursorStatus::Failed => {
+            kit::status_pill(ui, "history.restore", "Restore failed", t::METER_HOT);
+        }
+    }
     if let Some(why) = &view.history_notice {
         ui.colored_label(t::METER_HOT, why);
     }
@@ -267,7 +285,8 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
                         let row = ui
                             .push_id(("history.older", step.id), |ui| {
                                 ui.selectable_label(
-                                    index + 1 == cursor,
+                                    index + 1 == cursor
+                                        && view.cursor_status == CursorStatus::Ready,
                                     format!("{author}: {what}"),
                                 )
                             })
@@ -317,9 +336,7 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         let step = &steps[index];
         // The widget follows its step, so a press held across a new step stays on this chip.
         let clicked = ui
-            .push_id(("history.step", step.id), |ui| {
-                chip(ui, step, index, cursor)
-            })
+            .push_id(("history.step", step.id), |ui| chip(ui, step, index, view))
             .inner
             .clicked();
         if clicked {
@@ -376,19 +393,50 @@ mod tests {
     #[test]
     fn steps_are_applied_current_or_undone() {
         assert_eq!(
-            [0, 1, 2].map(|i| state(i, 2)),
+            [0, 1, 2].map(|i| state(i, 2, CursorStatus::Ready)),
             ["applied", "current", "undone"]
         );
         let turn = step(Author::Agent("Producer".into()), "Producer: x");
-        assert_eq!(describe(&turn, 0, 1), "agent step, current");
+        assert_eq!(describe(&turn, "current"), "agent step, current");
         assert_eq!(
-            describe(&step(Author::User, "x"), 1, 1),
+            describe(&step(Author::User, "x"), "undone"),
             "your step, undone"
         );
         assert_eq!(
-            describe(&step(Author::Api, "x"), 0, 1),
+            describe(&step(Author::Api, "x"), "current"),
             "outside step, current"
         );
+    }
+
+    #[test]
+    fn a_step_is_current_only_after_its_editors_are_ready() {
+        use CursorStatus::{Failed, Ready, Restoring};
+
+        let (handle, _clock, _) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let ctx = egui::Context::default();
+        kit::font::install(&ctx);
+        ctx.enable_accesskit();
+        let mut view = (*handle.view()).clone();
+        view.history = vec![step(Author::Api, "Tempo")].into();
+        for (cursor, status, badge, value) in [
+            (0, Restoring, Some("Restoring"), "undone"),
+            (1, Restoring, Some("Restoring"), "restoring"),
+            (1, Failed, Some("Restore failed"), "restore failed"),
+            (1, Ready, None, "current"),
+        ] {
+            view.history_cursor = cursor;
+            view.cursor_status = status;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.horizontal(|ui| show(ui, &handle, &view));
+            });
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let node = |id: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(id));
+            assert_eq!(node("history.restore").and_then(|(_, n)| n.label()), badge);
+            let chip = &node("history.step.1").unwrap().1;
+            assert_eq!(chip.label(), Some("API: Tempo"));
+            assert_eq!(chip.value().unwrap(), format!("outside step, {value}"));
+        }
     }
 
     /// A step of a tree: `(id, parent, on_line)`; `branches` from the others.
