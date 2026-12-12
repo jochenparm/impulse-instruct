@@ -787,6 +787,7 @@ mod tests {
             engine: crate::api::EngineApi::default(),
             agent,
             selection: super::super::Selection::None,
+            scene_for_detail: None,
             editors: Default::default(),
             gallery: Default::default(),
             studio: Default::default(),

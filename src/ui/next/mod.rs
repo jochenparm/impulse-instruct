@@ -2,6 +2,7 @@
 mod ask;
 mod band;
 mod browser;
+mod clip_meter;
 mod detail;
 pub(crate) mod devices;
 mod gallery;
@@ -46,6 +47,7 @@ struct Workspace {
     engine: EngineApi,
     agent: agent::Handle,
     selection: Selection,
+    scene_for_detail: Option<crate::model::SceneId>,
     editors: detail::Editors,
     gallery: gallery::Gallery,
     studio: studio::Studio,
@@ -103,6 +105,7 @@ impl Shell {
                 engine,
                 agent,
                 selection: Selection::None,
+                scene_for_detail: None,
                 editors: detail::Editors::default(),
                 gallery: gallery::Gallery::default(),
                 studio: studio::Studio::default(),
@@ -146,6 +149,7 @@ impl eframe::App for Shell {
             self.epoch = view.epoch();
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection = Selection::None;
+            self.workspace.scene_for_detail = None;
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
             self.workspace.devices = Default::default();

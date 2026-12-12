@@ -1,3 +1,4 @@
+use super::super::clip_meter::{ClipMeter, active_pass, scene_meter};
 use super::*;
 use crate::{command::Author, model::LockTarget};
 use egui::{Align2, FontId, Role, Sense, Shape, Stroke, StrokeKind, WidgetInfo};
@@ -360,10 +361,16 @@ pub(super) fn draw(
             );
         }
     }
-    let active = frame
-        .view
-        .active_at(track.id, frame.tick)
-        .filter(|a| Some(a.clip) == id_clip && frame.playing && a.launch <= frame.tick);
+    let active = current.and_then(|clip| {
+        active_pass(
+            frame.view,
+            frame.project,
+            track,
+            clip,
+            frame.playing,
+            frame.tick,
+        )
+    });
     let queued = up.filter(|u| {
         u.performance
             .active
@@ -376,7 +383,13 @@ pub(super) fn draw(
         .filter(|s| !replacement && s.next == Some(scene.id));
     let owner = track.owner.as_deref();
     let owed = next.filter(|s| owner.is_some_and(|n| s.owed.iter().any(|a| a == n)));
-    let bar = frame.bar();
+    let progress = active.zip(current).map(|(pass, clip)| {
+        format!(
+            "{}/{}",
+            pass.meter.bar_of(u64::from(pass.phase)) + 1,
+            pass.meter.bar_of(u64::from(clip.len - 1)) + 1
+        )
+    });
     let message = if let Some(at) = frame
         .queued_at
         .as_ref()
@@ -398,12 +411,8 @@ pub(super) fn draw(
         } else {
             String::new()
         }
-    } else if let (Some(a), Some(c)) = (active, current) {
-        format!(
-            "Playing · {}/{}",
-            (frame.tick - a.launch) % u64::from(c.len) / bar + 1,
-            u64::from(c.len).div_ceil(bar)
-        )
+    } else if let Some(position) = &progress {
+        format!("Playing · {position}")
     } else {
         String::new()
     };
@@ -497,17 +506,7 @@ pub(super) fn draw(
         title.min.x = body.left();
     }
     let top = rect.top() + t::SPACE_MD;
-    let badge_text = if let Some(at) = when {
-        Some(at.remaining.clone())
-    } else if let (Some(a), Some(c)) = (active, current) {
-        Some(format!(
-            "{}/{}",
-            (frame.tick - a.launch) % u64::from(c.len) / bar + 1,
-            u64::from(c.len).div_ceil(bar)
-        ))
-    } else {
-        None
-    };
+    let badge_text = when.map(|at| at.remaining.clone()).or(progress);
     if let Some(text) = badge_text {
         let color = if agent { t::AGENT_TEXT } else { t::TEXT_MUTED };
         badge(&ui, &mut title, top, text, color, when.is_some());
@@ -550,7 +549,7 @@ pub(super) fn draw(
         miniature(&ui, mini, &format!("{id}.miniature"), clip, cache, ink);
     }
     if let (Some(a), Some(c)) = (active, current) {
-        let progress = ((frame.tick - a.launch) % u64::from(c.len)) as f32 / c.len as f32;
+        let progress = a.phase as f32 / c.len as f32;
         let line = rect.shrink(t::SPACE_XS);
         ui.painter().line_segment(
             [
@@ -698,12 +697,12 @@ pub(super) fn scene_label(
     rename: &mut Option<(SceneId, String)>,
     next: bool,
 ) -> bool {
-    let slot = frame.current_slot();
+    let slot = frame.slot;
     let current_scene = frame
         .sections
         .as_ref()
         .and_then(|s| s.current)
-        .or_else(|| slot.map(|i| frame.project.song.slots[i].scene));
+        .or_else(|| slot.map(|(i, _)| frame.project.song.slots[i].scene));
     let playing = frame.playing
         && current_scene.map_or_else(
             || {
@@ -786,65 +785,73 @@ pub(super) fn scene_label(
             playing,
         );
         r.dnd_set_drag_payload(DragPayload::Scene(scene.id));
-        let bar = frame.bar();
         let launch = scene
             .clips
             .iter()
-            .filter_map(|(track, clip)| {
-                frame
-                    .view
-                    .active_at(*track, frame.tick)
-                    .filter(|a| a.clip == *clip && a.launch <= frame.tick)
-                    .map(|a| a.launch)
-            })
-            .min();
-        let song_position = slot
-            .filter(|&i| frame.project.song.slots[i].scene == scene.id)
-            .map(|i| {
-                let song = &frame.project.song;
-                let transport = frame.view.session.perf.song.as_ref().unwrap();
-                let elapsed = (frame.tick - transport.start) / bar;
-                let cycle = if song.looped {
-                    elapsed / song.bars() * song.bars()
-                } else {
-                    0
-                };
-                let before: u64 = song.slots[..i].iter().map(|s| u64::from(s.bars)).sum();
-                (
-                    transport.start + (cycle + before) * bar,
-                    u64::from(song.slots[i].bars),
+            .filter_map(|(tid, id)| {
+                let (track, clip) = frame
+                    .project
+                    .clip(*id)
+                    .filter(|(track, _)| track.id == *tid)?;
+                active_pass(
+                    frame.view,
+                    frame.project,
+                    track,
+                    clip,
+                    frame.playing,
+                    frame.tick,
                 )
-            });
-        let (start, bars) = song_position.unwrap_or_else(|| {
-            let start = launch.unwrap_or(frame.tick);
-            let section = frame
+            })
+            .min_by_key(|p| p.origin);
+        let clock_meter = frame.view.bars(frame.project);
+        let (elapsed, length, meter) = if let Some((i, first_bar)) =
+            slot.filter(|&(i, _)| frame.project.song.slots[i].scene == scene.id)
+        {
+            let start = clock_meter.tick_of_bar(first_bar);
+            let end =
+                clock_meter.tick_of_bar(first_bar + u64::from(frame.project.song.slots[i].bars));
+            (
+                frame.tick - start,
+                end - start,
+                ClipMeter::at_clock(frame.view, frame.project, start as i64),
+            )
+        } else {
+            let start = launch.map_or(frame.tick as i64, |p| p.origin);
+            let meter = if let Some(pass) = launch.filter(|_| playing) {
+                pass.first_meter
+            } else {
+                scene_meter(frame.project, scene.id, slot, clock_meter)
+                    .unwrap_or_else(|| ClipMeter::base(frame.project))
+            };
+            let length = frame
                 .sections
                 .as_ref()
                 .filter(|s| s.current == Some(scene.id) && launch.is_some())
                 .map(|s| {
-                    (u64::from(s.switch_bar) * bar)
-                        .saturating_sub(start)
-                        .div_ceil(bar)
-                        .max(1)
+                    clock_meter
+                        .tick_of_bar(u64::from(s.switch_bar))
+                        .saturating_sub_signed(start)
+                })
+                .filter(|len| *len > 0)
+                .unwrap_or_else(|| {
+                    scene
+                        .clips
+                        .iter()
+                        .filter_map(|(tid, id)| {
+                            frame
+                                .project
+                                .track(*tid)?
+                                .clips
+                                .iter()
+                                .find(|c| c.id == *id)
+                        })
+                        .map(|c| u64::from(c.len))
+                        .max()
+                        .unwrap_or_else(|| meter.tick_of_bar(1))
                 });
-            let bars = section.unwrap_or_else(|| {
-                scene
-                    .clips
-                    .iter()
-                    .filter_map(|(tid, id)| {
-                        frame
-                            .project
-                            .track(*tid)?
-                            .clips
-                            .iter()
-                            .find(|c| c.id == *id)
-                    })
-                    .map(|c| u64::from(c.len).div_ceil(bar))
-                    .max()
-                    .unwrap_or(1)
-            });
-            (start, bars)
-        });
+            (frame.tick.saturating_sub_signed(start), length, meter)
+        };
+        let bars = meter.bar_of(length - 1) + 1;
         let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(body));
         p.text(
             body.left_top() + vec2(t::SPACE_XS, t::SPACE_XS),
@@ -866,13 +873,16 @@ pub(super) fn scene_label(
             format!("{kind} · {}", at.remaining)
         } else {
             if playing {
-                let position = (frame.tick.saturating_sub(start) / bar) % bars + 1;
+                let position = meter.bar_of(elapsed % length) + 1;
                 r.ctx.accesskit_node_builder(r.id, |n| {
                     n.set_value(format!("Playing · {position} / {bars}"))
                 });
                 format!("{position} / {bars}")
             } else {
-                format!("{bars} bar{}", if bars == 1 { "" } else { "s" })
+                let caption = format!("{bars} bar{}", if bars == 1 { "" } else { "s" });
+                r.ctx
+                    .accesskit_node_builder(r.id, |n| n.set_value(caption.as_str()));
+                caption
             }
         };
         p.text(
@@ -883,8 +893,7 @@ pub(super) fn scene_label(
             if next { t::AGENT_TEXT } else { t::TEXT_MUTED },
         );
         if playing {
-            let length = bars * frame.bar();
-            let frac = (frame.tick.saturating_sub(start) % length) as f32 / length as f32;
+            let frac = (elapsed % length) as f32 / length as f32;
             p.line_segment(
                 [
                     body.left_bottom(),

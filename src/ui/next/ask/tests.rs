@@ -157,6 +157,7 @@ impl Held {
             engine,
             agent,
             selection: Selection::None,
+            scene_for_detail: None,
             gallery: Default::default(),
             studio: Default::default(),
             timeline: Default::default(),
