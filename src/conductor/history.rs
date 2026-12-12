@@ -9,9 +9,11 @@ use crate::history::Step;
 use crate::history_tree::{HistoryTree, Refusal, StepInfo};
 use crate::model::Project;
 
+type SlotSounds = BTreeMap<SlotKey, (String, Arc<[u8]>)>;
+
 /// Snapshots share unchanged sounds. A confirmed empty sound supersedes an older patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Sounds(Arc<BTreeMap<SlotKey, (String, Arc<[u8]>)>>);
+pub struct Sounds(Arc<SlotSounds>);
 
 impl Sounds {
     pub(crate) fn from_seeds(seeds: Vec<Seed>) -> Self {
@@ -76,8 +78,8 @@ impl Sounds {
 }
 
 /// The capture thread shares the blobs before sending the conductor its receipt.
-pub(super) struct CapturedSounds {
-    states: BTreeMap<SlotKey, (String, Arc<[u8]>)>,
+pub struct CapturedSounds {
+    states: SlotSounds,
     unavailable: Option<BTreeMap<SlotKey, String>>,
 }
 
