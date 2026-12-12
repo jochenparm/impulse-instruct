@@ -2387,6 +2387,13 @@ fn retrying_a_blocked_journal_preserves_each_landed_step() {
     assert_eq!(h.view().session.project.tempo.bpm, 111.0);
     edit(&h, vec![Command::SetTempo { bpm: 131.0 }]);
     let branch = h.view().current_step;
+    // The failed checkpoint is ordered after every edit above. Repairing the
+    // folder must let Close acknowledge the retry even if no more edits arrive.
+    let blocked = p.checkpoint("Blocked", Author::User).unwrap_err();
+    assert!(
+        blocked.contains("Invalid project write-set folder"),
+        "{blocked}"
+    );
     std::fs::remove_file(pending).unwrap();
     p.close(WAIT).unwrap();
     drop((h, p));
