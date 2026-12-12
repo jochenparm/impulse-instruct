@@ -53,12 +53,12 @@ def seq_clients(text):
         if client:
             keep = client[1] not in ("System", "Midi Through") and not client[1].startswith(("km_", "Kapellmeister"))
             names += [client[1]] if keep else []
-        elif port and keep and len(port[1]) > 1 and not GENERIC_PORT.fullmatch(port[1]):
+        elif port and keep and not GENERIC.fullmatch(port[1]):
             names.append(port[1])
     return names
 
 
-GENERIC_PORT = re.compile(r"(?i)(?:(?:in|out|input|output|midi|port)(?![^\W\d_])|[\W\d_])*")  # "out", "MIDI 2"
+GENERIC = re.compile(r"(?i)(?:(?:in|out|input|output|midi|port)(?![^\W\d_])|[\W\d_])*")  # "out", "MIDI 2": no device
 
 
 def repository(url):
@@ -89,7 +89,7 @@ def identity():
         pass
     here = Path(__file__).resolve().parent
     full = [_git(*where, key).split("@")[0] for key in ("user.name", "user.email")
-            for where in (["config", "--global"], ["config"], ["-C", str(here), "config"])]  # global, effective here
+            for where in (["config", "--global", "--includes"], ["config"], ["-C", str(here), "config"])]
     for user in users:
         try:
             full.append(pwd.getpwnam(user).pw_gecos.split(",")[0])
@@ -145,12 +145,13 @@ def paths(text, ident):
 
 
 def references(ident):
-    """The public owner in its repository's owner/repo and in github.com URLs, where it stays readable."""
+    """The public owner where it stays readable: its owner/repo standing alone, and URLs on GitHub's hosts."""
     owner, _, repo = ident["public"].partition("/")
     if not repo:
         return None
     owner, repo, end = re.escape(owner), re.escape(repo), r"(?![\w-]|\.\w)"  # a full stop may end the sentence
-    return re.compile(rf"(?i)(?<![\w.-]){owner}(?=/{repo}(?:\.git)?{end})|(?<=github\.com[/:]){owner}{end}")
+    return re.compile(rf"(?i)(?<![\w.~/@:+-]){owner}(?=/{repo}(?:\.git)?(?!/){end})"  # not inside a path
+                      rf"|(?<![\w-])(?:[\w-]+\.)*github\.com[/:](?:repos/)?{owner}{end}")
 
 
 def outside(pattern, text, change):
@@ -185,13 +186,22 @@ def private(text):
     return PRIVATE.sub(lambda m: "<private>" + ("/" + m[1].rsplit("/", 1)[1] if m[1] else ""), text)
 
 
+SERIAL = re.compile(r"(?i)\b(?P<key>(?:id_)?serial(?:_short|[ _]?number)?(?P<kq>[\"'])?[ \t]*[:=][ \t]*)"
+                    r"(?:(?P<q>[\"'])(?:\\.|(?!(?P=q))[^\\\n])+(?P<end>(?P=q)?)|[^\s,;'\"}\]]+)")
+
+
+def _serial(m):
+    """The whole value goes, quotes kept; a bare value of a quoted (JSON) key becomes a string."""
+    quote = m["q"] or m["kq"] or ""
+    return f"{m['key']}{quote}<device>{m['end'] if m['q'] else quote}"
+
+
 def devices(text, ident):
-    found = ident["devices"]
+    found = [n for n in ident["devices"] if not GENERIC.fullmatch(n)]  # "the input" stays
     text = _replace(text, found + [names(n, ident) for n in found], "<device>")
     text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
     text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
-    key = r"(?:id_)?serial(?:_short|[ _]?number)?['\"]?"  # also a quoted JSON key
-    return re.sub(rf"(?i)\b({key}[ \t]*[:=][ \t]*(['\"])?)(?(2)[^'\"\n]+|[^\s,;'\"]+)", r"\1<device>", text)
+    return SERIAL.sub(_serial, text)
 
 
 def _ipv6(m):
@@ -226,17 +236,26 @@ def processes(text):
     return re.sub(r"(\bDISPLAY=|\bXvfb[ \t]+|-display[ \t]+):\d+", r"\1:<n>", text)
 
 
-CLOCK = r"\d{2}:\d{2}(?::\d{2}|(?![.,]\d))"  # with seconds, or minutes not followed by a fraction (a duration)
+# A clock to the minute only after a date or before AM or PM: alone, 12:34 is a line and column, a slice or a length.
+TWELVE = r"\d{1,2}:\d{2}(?::\d{2})?(?=[ \t]?[AaPp]\.?[Mm]\.?(?!\w))"
+CLOCK = rf"\d{{2}}:\d{{2}}(?::\d{{2}})?|{TWELVE}"
+DATED = r"\b[^\W\d_]{3,9}\.?[ \t]+\d{1,2}|\b\d{1,2}\.?[ \t]+[^\W\d_]{3,5}\.?|\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}"
 TIME = re.compile(
     rf"(?<![\d:.])(?:(?P<date>\d{{4}}-\d{{2}}-\d{{2}})[T ](?P<time>{CLOCK})"
-    rf"|(?P<bdate>\d{{8}})[T-](?P<btime>\d{{6}})(?!\d)|(?P<only>{CLOCK}))"
-    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|[+-]\d{2}:?\d{2})?(?![\d:])"
+    rf"|(?P<bdate>\d{{8}})[T-](?P<btime>\d{{6}})(?!\d)"
+    rf"|(?P<lead>(?:{DATED})[ \t]+)(?P<ltime>{CLOCK})|(?P<only>\d{{2}}:\d{{2}}:\d{{2}}|{TWELVE}))"
+    r"(?:[.,](?P<frac>\d+))?(?:[ \t]?(?P<ampm>[AaPp])\.?[Mm]\.?(?!\w))?(?P<tz>Z|[+-]\d{2}:?\d{2})?(?![\d:])"
 )
 
 
 def _when(m):
     """(day number or None, seconds into the day, the zone's seconds east of UTC)."""
-    h, mi, s = (int(x) for x in (re.findall(r"\d\d", m["time"] or m["btime"] or m["only"]) + ["0"])[:3])
+    clock = m["time"] or m["btime"] or m["ltime"] or m["only"]
+    h, mi, s = (int(x) for x in ((clock.split(":") if ":" in clock else re.findall(r"\d\d", clock)) + ["0"])[:3])
+    if m["ampm"]:
+        if not 1 <= h <= 12:
+            raise ValueError
+        h = h % 12 + (12 if m["ampm"] in "Pp" else 0)
     if h > 23 or mi > 59 or s > 60:
         raise ValueError
     zone = re.sub(r"\D", "", m["tz"] or "") or "0000"
@@ -247,7 +266,7 @@ def _when(m):
 
 
 def times(text):
-    """Times of day become seconds after the first one; dates alone stay."""
+    """Times of day become seconds after the first one; dates alone, and the date before a clock to the minute, stay."""
     base = None
 
     def offset(m):
@@ -259,7 +278,7 @@ def times(text):
         base = base or when
         (day, secs, east), (bday, bsecs, beast) = when, base
         if day is None or bday is None:  # a clock time alone: compare the clocks as written
-            return f"{secs - bsecs:+.3f}s"
+            return f"{m['lead'] or ''}{secs - bsecs:+.3f}s"
         return f"{(day - bday) * 86400 + secs - east - bsecs + beast:+.3f}s"
 
     return TIME.sub(offset, text)
