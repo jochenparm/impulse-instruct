@@ -8,6 +8,7 @@ mod tests;
 
 use super::{
     Selection, Workspace, kit,
+    selection::{Cursor, EditSelection, Items, band::Band},
     state::{DragPayload, WindowState, ZOOM},
     tokens::*,
 };
@@ -30,7 +31,7 @@ pub(super) struct Timeline {
     grid: Grid,
     cursor: u32,
     len: u32,
-    selected: Option<(TrackId, Placement)>,
+    band: Option<Band>,
     drag: Option<Drag>,
     loop_anchor: Option<u32>,
     loop_region: LoopRegion,
@@ -48,7 +49,7 @@ impl Default for Timeline {
             grid: Grid::Bar,
             cursor: 0,
             len: crate::model::PPQ * 4,
-            selected: None,
+            band: None,
             drag: None,
             loop_anchor: None,
             loop_region: LoopRegion {
@@ -119,7 +120,7 @@ pub(super) fn show(
     timeline.changes.retain(|reply| match reply.try_recv() {
         Ok(Ok(done)) => {
             if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                *selection = Selection::Track(*track);
+                selection.track(*track);
                 state.detail = true;
             }
             false
@@ -131,13 +132,13 @@ pub(super) fn show(
         Err(crossbeam_channel::TryRecvError::Empty) => true,
         _ => false,
     });
-    let project = timeline.displayed_project(view, tick, *selection);
+    let project = timeline.displayed_project(view, tick, selection);
     timeline.retain_drag(project, ui.ctx());
 
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, project, view, *selection);
+            timeline.toolbar(ui, state, handle, project, view, selection);
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -201,9 +202,12 @@ pub(super) fn show(
                 bar,
                 grid: timeline.grid.ticks(bar, project.tempo.num),
                 agent_preview,
+                origin: ui.max_rect().min,
             };
+            let mut rows = Vec::new();
             for track in &project.tracks {
                 let (head, lane) = row(ui, labels, "", CLIP_HEIGHT);
+                rows.push((track.as_ref(), lane));
                 let name = ui.interact(
                     head,
                     ui.scope_id().with(("timeline.track", track.id)),
@@ -213,10 +217,9 @@ pub(super) fn show(
                 super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {
                     state.detail = true;
-                    *selection = Selection::Track(track.id);
-                    timeline.selected = None;
+                    selection.track(track.id);
                 }
-                let selected = matches!(*selection, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
+                let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
                 lanes::track_header(ui, head, track, selected, &name);
                 state.detail |=
                     timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
@@ -252,6 +255,7 @@ pub(super) fn show(
                     );
                 }
             }
+            timeline.finish_band(ui, axis, &rows, &frame, selection);
             if let Some(upcoming) = upcoming {
                 for track in upcoming
                     .project
@@ -471,17 +475,21 @@ impl Timeline {
         &mut self,
         view: &'v View,
         tick: f64,
-        selection: Selection,
+        selection: &mut EditSelection,
     ) -> &'v Project {
         let project = view.project_at(tick);
-        if self.selected.is_some_and(|(t, p)| {
-            selection != Selection::Clip(t, p.clip)
-                || (self.changes.is_empty()
-                    && project
-                        .track(t)
-                        .is_none_or(|track| !track.timeline.contains(&p)))
-        }) {
-            self.selected = None;
+        if self.changes.is_empty()
+            && let Items::Placements(placements) = &selection.items
+        {
+            let exists = |(track, p): &(TrackId, Placement)| {
+                project
+                    .track(*track)
+                    .is_some_and(|t| t.timeline.contains(p))
+            };
+            if !placements.iter().all(exists) {
+                selection.placements(placements.iter().copied().filter(exists).collect(), false);
+                self.follow_placement(selection);
+            }
         }
         project
     }
@@ -505,11 +513,21 @@ impl Timeline {
         }
     }
 
-    fn select(&mut self, track: TrackId, p: Placement, selection: &mut Selection) {
-        *selection = Selection::Clip(track, p.clip);
-        self.selected = Some((track, p));
-        self.cursor = p.start;
-        self.len = p.len;
+    #[cfg(test)]
+    pub(super) fn placement_fields(&self) -> (u32, u32) {
+        (self.cursor, self.len)
+    }
+
+    fn follow_placement(&mut self, selection: &EditSelection) {
+        if let Some(Cursor::Timeline(track, tick)) = selection.cursor
+            && let Items::Placements(placements) = &selection.items
+            && let Some((_, p)) = placements
+                .iter()
+                .find(|(t, p)| *t == track && u64::from(p.start) == tick)
+        {
+            self.cursor = p.start;
+            self.len = p.len;
+        }
     }
 
     fn command(&mut self, handle: &Handle, label: &str, cmds: Vec<Command>) {
@@ -530,7 +548,7 @@ impl Timeline {
         clip: &Arc<Clip>,
         old: Placement,
         new: Placement,
-    ) {
+    ) -> Placement {
         // A move or the right edge keeps the offset; the left edge moves it
         // with the start, so the notes stay where they sound.
         let offset = if new.end() == old.end() && new.start != old.start {
@@ -566,8 +584,8 @@ impl Timeline {
                     .is_some_and(|(owner, live)| owner.id == track && Arc::ptr_eq(live, &observed))
             },
         ));
-        self.selected = Some((track, new));
         self.cursor = new.start;
         self.len = new.len;
+        new
     }
 }
