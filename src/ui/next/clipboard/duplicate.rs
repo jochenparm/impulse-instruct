@@ -20,6 +20,13 @@ pub(super) struct Pending {
     done: Option<Done>,
 }
 
+// A time selection owns its rests as well as its notes. The Timeline is sorted
+// and placements never overlap, so both edges can be found without a full scan.
+fn placements_in(lane: &[Placement], start: u64, end: u64) -> &[Placement] {
+    let tail = &lane[lane.partition_point(|x| u64::from(x.end()) <= start)..];
+    &tail[..tail.partition_point(|x| u64::from(x.start) < end)]
+}
+
 fn copies_survive(p: &Project, done: &Done, after: &EditSelection) -> bool {
     if p.rev == done.rev {
         return true;
@@ -28,6 +35,22 @@ fn copies_survive(p: &Project, done: &Done, after: &EditSelection) -> bool {
         && !cells.iter().all(|c| c.is_live(p))
     {
         return false;
+    }
+    if let Items::Time { tracks, start, end } = &after.items {
+        for &id in tracks {
+            let (Some(was), Some(now)) = (
+                done.committed_tracks.iter().find(|t| t.id == id),
+                p.track(id),
+            ) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&was.allocation, &now.allocation)
+                || placements_in(&was.timeline, *start, *end)
+                    != placements_in(&now.timeline, *start, *end)
+            {
+                return false;
+            }
+        }
     }
     done.created.iter().all(|created| {
         let Created::Clip(id) = created else {
@@ -142,8 +165,7 @@ impl Plan {
     fn place(&mut self, p: &Project, track: TrackId, mut part: Placement) -> Option<Placement> {
         let end = part.start.checked_add(part.len)?;
         let lane = &p.track(track)?.timeline;
-        let i = lane.partition_point(|x| x.end() <= part.start);
-        if lane.get(i).is_some_and(|x| x.start < end) {
+        if !placements_in(lane, part.start.into(), end.into()).is_empty() {
             return None;
         }
         part.clip = self.copy(p, track, part.clip)?;
@@ -183,6 +205,11 @@ fn plan(p: &Project, selection: &EditSelection) -> Option<(Vec<Command>, EditSel
             let right = end.checked_add(end.checked_sub(*start)?)?;
             u32::try_from(right).ok()?;
             let origin = u32::try_from(*end).ok()?;
+            for &id in tracks {
+                if !placements_in(&p.track(id)?.timeline, *end, right).is_empty() {
+                    return None;
+                }
+            }
             capture::visit_range(p, tracks, *start, *end, |track, clip, location| {
                 let Location::Timeline { start, len, offset } = location else {
                     return None;
