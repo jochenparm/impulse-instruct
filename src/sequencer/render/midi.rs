@@ -37,6 +37,8 @@ type Bank = [Option<u8>; 2];
 #[derive(Default)]
 struct Patch {
     bank: Bank,
+    // At a seek, later bank selects are waiting for the next program.
+    pending: Bank,
     selected: Option<(Bank, u8)>,
 }
 
@@ -68,6 +70,18 @@ impl State {
         self.patches.clear();
     }
 
+    fn patch(&mut self, track: TrackId) -> Option<&mut Patch> {
+        let i = match self.patches.binary_search_by_key(&track, |p| p.0) {
+            Ok(i) => i,
+            Err(i) if self.patches.len() < self.patches.capacity() => {
+                self.patches.insert(i, (track, Patch::default()));
+                i
+            }
+            Err(_) => return None,
+        };
+        Some(&mut self.patches[i].1)
+    }
+
     // Bank selects and programs may have come from different lanes or live
     // input. Only remember changes that survived admission, in wire order.
     fn keep(&mut self, entry: &Queued) -> bool {
@@ -86,15 +100,9 @@ impl State {
             return true;
         }
         let track = entry.event.track;
-        let i = match self.patches.binary_search_by_key(&track, |p| p.0) {
-            Ok(i) => i,
-            Err(i) if self.patches.len() < self.patches.capacity() => {
-                self.patches.insert(i, (track, Patch::default()));
-                i
-            }
-            Err(_) => return true,
+        let Some(patch) = self.patch(track) else {
+            return true;
         };
-        let patch = &mut self.patches[i].1;
         match e.message {
             Msg::Control {
                 controller, value, ..
@@ -120,31 +128,52 @@ impl State {
 
     pub(super) fn render(
         &mut self,
-        (track, launch): (&TrackPlay, u64),
+        (track, launch, pass): (&TrackPlay, u64, u64),
         origin: f64,
         window: Range<f64>,
         chase: bool,
         span: &Span,
         out: &mut Events,
     ) {
-        let repeated = origin > launch as f64 - f64::from(track.offset);
         for (&lane, points) in track.midi.iter() {
             let program = lane == MidiLane::Program;
+            let event = |tick, value| OutEvent {
+                frame: span.frame_of(origin + tick),
+                track: track.track,
+                kind: EventKind::from_midi(message(lane, value)).unwrap(),
+            };
+            if let MidiLane::Control {
+                controller: cc @ (0 | 32),
+            } = lane
+                && let Some(programs) = track.midi.get(&MidiLane::Program)
+                && let Some(patch) = self.patch(track.track)
+            {
+                let pending = &mut patch.pending[usize::from(cc == 32)];
+                if chase || pending.is_some() {
+                    let bank = BankLane {
+                        points,
+                        programs,
+                        len: track.len,
+                        pass,
+                    };
+                    bank.render(&window, chase, pending, |tick, value| {
+                        out.add(event(tick, value));
+                    });
+                    continue;
+                }
+            }
             let mut emit = |tick, value| {
-                let msg = message(lane, value);
-                let event = OutEvent {
-                    frame: span.frame_of(origin + tick),
-                    track: track.track,
-                    kind: EventKind::from_midi(msg).unwrap(),
-                };
-                if let Some((_, cc, value)) = msg.pedal() {
+                let event = event(tick, value);
+                if let EventKind::Expression(e) = event.kind
+                    && let Some((_, cc, value)) = e.message.pedal()
+                {
                     self.pedals.send(event, track.clip, launch, cc, value, out);
                 } else {
                     out.add(event);
                 }
             };
             if chase
-                && repeated
+                && pass > 0
                 && points
                     .first()
                     .is_some_and(|p| f64::from(p.tick) > window.start)
@@ -155,6 +184,86 @@ impl State {
                 });
             }
             sample(points, &window, chase, program, emit);
+        }
+    }
+}
+
+/// A bank select changes the *next* program. A seek must restore the bank
+/// at the last program change, even if a different bank is already queued.
+struct BankLane<'a> {
+    points: &'a [MidiPoint],
+    programs: &'a [MidiPoint],
+    len: u32,
+    pass: u64,
+}
+
+impl BankLane<'_> {
+    fn value(&self, mut tick: u32, pass: u64) -> Option<u8> {
+        if pass > 0 && self.points.first()?.tick > tick {
+            tick = self.len - 1;
+        }
+        let t = f64::from(tick);
+        let mut held = None;
+        sample(self.points, &(t..t + 1.0), true, false, |_, value| {
+            held = Some(value as u8)
+        });
+        held
+    }
+
+    fn render(
+        &self,
+        window: &Range<f64>,
+        chase: bool,
+        pending: &mut Option<u8>,
+        mut emit: impl FnMut(f64, i16),
+    ) {
+        let start = if chase {
+            window.start.floor() + 1.0
+        } else {
+            window.start
+        };
+        let index = self.programs.partition_point(|p| f64::from(p.tick) < start);
+        if chase {
+            let at = self.value(window.start as u32, self.pass);
+            let active = if index > 0 {
+                self.value(self.programs[index - 1].tick, self.pass)
+            } else if self.pass > 0
+                && let Some(prev) =
+                    self.programs[..self.programs.partition_point(|p| p.tick < self.len)].last()
+            {
+                self.value(prev.tick, self.pass - 1)
+            } else {
+                at
+            };
+            *pending = at.filter(|_| active != at);
+            if let Some(value) = active {
+                emit(window.start, value.into());
+            }
+        }
+        let next = self
+            .programs
+            .get(index)
+            .map(|p| f64::from(p.tick))
+            .filter(|&t| t < window.end);
+        // Any actual select before (or at) the program supersedes the pending byte.
+        sample(
+            self.points,
+            &(start..window.end),
+            false,
+            false,
+            |tick, value| {
+                if let Some(byte) = pending.take()
+                    && let Some(program) = next.filter(|&p| p < tick)
+                {
+                    emit(program, byte.into());
+                }
+                emit(tick, value);
+            },
+        );
+        if let Some(program) = next
+            && let Some(byte) = pending.take()
+        {
+            emit(program, byte.into());
         }
     }
 }
