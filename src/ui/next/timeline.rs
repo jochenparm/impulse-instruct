@@ -11,6 +11,7 @@ use super::{
     state::{DragPayload, WindowState, ZOOM},
     tokens::*,
 };
+use crate::model::Meter;
 use crate::{
     command::{At, Author, Command, Transaction},
     conductor::{Done, Handle, Upcoming, View},
@@ -21,7 +22,7 @@ use egui::{
     Align2, FontId, Painter, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
     vec2,
 };
-use geometry::{Axis, Edit};
+use geometry::{Axis, Edit, Snap};
 use lanes::LaneFrame;
 use std::sync::Arc;
 
@@ -73,12 +74,12 @@ enum Grid {
 }
 
 impl Grid {
-    fn ticks(self, bar: u32, beats: u8) -> u32 {
+    fn snap(self, meter: Meter<'_>) -> Snap<'_> {
         match self {
-            Self::Bar => bar,
-            Self::Beat => bar / u32::from(beats),
-            Self::Sixteenth => crate::model::PPQ / 4,
-            Self::Off => 1,
+            Self::Bar => Snap::Bars(meter),
+            Self::Beat => Snap::Beats(meter),
+            Self::Sixteenth => Snap::Ticks(crate::model::PPQ / 4),
+            Self::Off => Snap::Ticks(1),
         }
     }
     fn name(self) -> &'static str {
@@ -182,12 +183,14 @@ pub(super) fn show(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let landing = upcoming.landing_bar;
-                let remaining =
-                    super::preview::countdown(landing - tick as u64, bar, project.tempo.num);
-                let label = format!(
-                    "{who} · bar {} · in {remaining}",
-                    landing / u64::from(bar) + 1
+                let bars = project.bars(&view.session.perf);
+                let (num, den) = bars.signature_at(tick as u64);
+                let remaining = super::preview::countdown(
+                    landing - tick as u64,
+                    crate::model::bar_ticks(num, den),
+                    num,
                 );
+                let label = format!("{who} · bar {} · in {remaining}", bars.bar_of(landing) + 1);
                 if agent_preview {
                     kit::agent_badge(ui, "timeline.upcoming", &label);
                 } else {
@@ -198,8 +201,8 @@ pub(super) fn show(
                 view,
                 upcoming,
                 handle,
-                bar,
-                grid: timeline.grid.ticks(bar, project.tempo.num),
+                meter: project.meter(),
+                grid: timeline.grid.snap(project.meter()),
                 agent_preview,
             };
             for track in &project.tracks {
@@ -328,6 +331,13 @@ fn interval(axis: Axis, row: Rect, start: f64, end: f64) -> Option<Rect> {
     rect.is_positive().then_some(rect)
 }
 
+/// The song's bar lines in view: each bar (from 0) and where it starts.
+fn bar_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = (u64, f32)> {
+    let first = meter.bar_of(axis.first.max(0.0) as u64);
+    let last = meter.bar_of((axis.first + axis.span).max(0.0) as u64) + 1;
+    (first..=last).map(move |b| (b, axis.x(meter.tick_of_bar(b) as f64)))
+}
+
 fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
     let first = (axis.first / f64::from(bar)).floor() as u32;
     let last = ((axis.first + axis.span) / f64::from(bar)).ceil() as u32;
@@ -342,9 +352,9 @@ impl Timeline {
             Sense::click_and_drag(),
         );
         named(&response, "timeline.overview", "Arrangement overview");
-        let bar = project.tempo.bar_ticks();
+        let meter = project.meter();
         let end = f64::from(project.timeline_end())
-            .max((project.song.bars() * u64::from(bar)) as f64)
+            .max(meter.tick_of_bar(project.song.bars()) as f64)
             .max(project.loop_region.map_or(0.0, |r| f64::from(r.end)))
             .max(
                 project
@@ -353,7 +363,7 @@ impl Timeline {
                     .map_or(0.0, |c| f64::from(c.tick)),
             )
             .max(axis.first + axis.span)
-            .max(f64::from(bar) * 16.0);
+            .max(meter.tick_of_bar(16) as f64);
         let all = Axis {
             first: 0.0,
             span: end,
@@ -397,7 +407,8 @@ impl Timeline {
         );
         named(&response, "timeline.ruler", "Bars · drag to loop");
         let bar = project.tempo.bar_ticks();
-        let grid = self.grid.ticks(bar, project.tempo.num);
+        let meter = project.meter();
+        let grid = self.grid.snap(meter);
         let pointer = response.interact_pointer_pos().map(|pos| pos.x);
         if response.drag_started() {
             self.loop_anchor = ui
@@ -431,7 +442,7 @@ impl Timeline {
             }
         }
         let mut last_label = f32::NEG_INFINITY;
-        for (b, x) in grid_lines(axis, bar) {
+        for (b, x) in bar_lines(axis, meter) {
             painter.vline(
                 x,
                 (r.bottom() - SPACE_SM)..=r.bottom(),
@@ -441,7 +452,7 @@ impl Timeline {
                 number(
                     &painter,
                     Rect::from_min_max(pos2(x, r.top()), r.max),
-                    &(u64::from(b) + 1).to_string(),
+                    &(b + 1).to_string(),
                     TEXT,
                 );
                 last_label = x;
@@ -461,7 +472,7 @@ impl Timeline {
         } else if response.clicked()
             && let Some(x) = pointer
         {
-            self.cursor = axis.containing_bar(x, bar);
+            self.cursor = axis.containing_bar(x, meter);
         }
     }
 

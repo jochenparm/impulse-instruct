@@ -78,7 +78,8 @@ pub(super) fn show(
                     RichText::new(landing).small().color(tokens::TEXT_MUTED),
                 );
             });
-            let bar = (handle.clock().1 / f64::from(project.tempo.bar_ticks())) as u32;
+            let bars = project.bars(&view.session.perf);
+            let bar = bars.bar_of(handle.clock().1.max(0.0) as u64) as u32;
             let position = bar.saturating_sub(section.start_bar).saturating_add(1);
             let length = section.switch_bar.saturating_sub(section.start_bar).max(1);
             let text = if section.held {

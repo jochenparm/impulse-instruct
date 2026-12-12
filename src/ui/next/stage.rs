@@ -217,7 +217,7 @@ impl Stage<'_> {
     }
 
     fn bar(&self) -> u64 {
-        self.tick / u64::from(self.project.tempo.bar_ticks())
+        self.project.bars(&self.view.session.perf).bar_of(self.tick)
     }
 
     fn countdown(&self) -> String {
@@ -265,9 +265,11 @@ impl Stage<'_> {
     }
 
     fn clock(&self, ui: &mut Ui) {
-        let tempo = self.project.tempo;
-        let bar_ticks = u64::from(tempo.bar_ticks());
-        let beat = (self.tick % bar_ticks) * u64::from(tempo.num) / bar_ticks + 1;
+        let bars = self.project.bars(&self.view.session.perf);
+        let bar = bars.bar_of(self.tick);
+        let (num, den) = bars.signature_at(self.tick);
+        let beats = u64::from(num);
+        let beat = (self.tick - bars.tick_of_bar(bar)) * beats / bars.ticks_per_bar(bar) + 1;
         style::panel()
             .inner_margin(t::SPACE_MD as i8)
             .show(ui, |ui| {
@@ -283,8 +285,7 @@ impl Stage<'_> {
                     named(
                         ui,
                         "stage.tempo",
-                        RichText::new(format!("{:.1} BPM   {}/{}", self.bpm, tempo.num, tempo.den))
-                            .monospace(),
+                        RichText::new(format!("{:.1} BPM   {num}/{den}", self.bpm)).monospace(),
                     );
                     ui.weak(if self.playing {
                         "Transport playing"
