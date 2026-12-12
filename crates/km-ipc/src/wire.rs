@@ -192,8 +192,8 @@ pub struct ParamInfo {
     pub steps: u32,
     pub automatable: bool,
     /// `value` is only the default the plugin declares, not a value it
-    /// reported or was sent: an LV2 property the plugin has said nothing
-    /// about. The host never writes such a value back as the plugin's.
+    /// reported or was sent. This includes unreadable CLAP parameters and
+    /// unreported LV2 properties. Never write it back as the plugin's value.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assumed: bool,
 }
