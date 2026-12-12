@@ -23,12 +23,38 @@ pub(crate) struct Gestures(BTreeMap<u32, Gesture>);
 /// is now.
 #[derive(Default)]
 struct Gesture {
+    /// Ignore the rest of a bracketed gesture begun before a history move.
+    retired: bool,
     before: Option<f64>,
     value: Option<f64>,
     last_unbracketed: Option<Instant>,
 }
 
 impl Gestures {
+    pub fn cursor_moved(&mut self, pending: impl Iterator<Item = (u32, Edit)>) {
+        self.0
+            .retain(|_, gesture| gesture.last_unbracketed.is_none());
+        for (id, edit) in pending {
+            match edit {
+                Edit::Begin => {
+                    self.0.entry(id).or_default();
+                }
+                Edit::End => {
+                    self.0.remove(&id);
+                }
+                Edit::Value(_) => {}
+            }
+        }
+        for gesture in self.0.values_mut() {
+            gesture.retired = true;
+            gesture.value = None;
+        }
+    }
+
+    pub fn continues_source(&self, id: u32, edit: Edit) -> bool {
+        !matches!(edit, Edit::Begin) && self.0.get(&id).is_some_and(|g| g.retired)
+    }
+
     pub fn edit(
         &mut self,
         id: u32,
@@ -51,7 +77,11 @@ impl Gestures {
                     before,
                     value: None,
                     last_unbracketed: Some(now),
+                    retired: false,
                 });
+                if g.retired {
+                    return None;
+                }
                 g.value = Some(value);
                 if g.last_unbracketed.is_some() {
                     g.last_unbracketed = Some(now);

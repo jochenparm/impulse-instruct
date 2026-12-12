@@ -186,6 +186,12 @@ pub enum Request {
     /// The last field: the project ([`View::epoch`]) the transaction was
     /// prepared for, if it says.  It is refused once another one is open.
     Tx(Transaction, Option<Reply>, Option<f64>, Option<u64>),
+    NativeEdit {
+        tx: Transaction,
+        epoch: u64,
+        cursor: u64,
+        before: Option<f64>,
+    },
     /// A transaction prepared on a copy of the project, with what it created
     /// there and that project's epoch.  It is refused whole if it would
     /// create anything else here, or if another project is open by now.
@@ -281,6 +287,8 @@ pub struct View {
     pub history: Arc<Vec<Step>>,
     /// Number of retained changes currently in effect.
     pub history_cursor: usize,
+    /// Revision of the last successful history move. Ordinary edits leave it alone.
+    pub(crate) cursor_revision: u64,
     pub log: Arc<Vec<LogEntry>>,
     /// The last time the whole project was replaced, if it ever was.
     pub opened: Option<Arc<Opened>>,
@@ -843,16 +851,26 @@ impl Handle {
             .send(Request::InsertParamGesture(target, tx, before));
     }
 
-    /// [`user_edit`](Self::user_edit) of a knob turned in the project of
-    /// `epoch`: refused with [`REPLACED`] once another project is open.
-    pub(crate) fn user_edit_in(
+    /// Completed native gestures belong to the cursor where their helper ran.
+    pub(crate) fn native_edit(
         &self,
-        epoch: u64,
-        label: &str,
+        view: &View,
+        label: String,
         cmd: Command,
-        gesture_start: Option<f64>,
+        before: Option<f64>,
     ) {
-        self.edit(Some(epoch), label, cmd, gesture_start);
+        let tx = Transaction {
+            author: Author::User,
+            label,
+            at: At::Now,
+            cmds: vec![cmd],
+        };
+        let _ = self.requests.send(Request::NativeEdit {
+            tx,
+            epoch: view.epoch(),
+            cursor: view.cursor_revision,
+            before,
+        });
     }
 
     fn edit(&self, epoch: Option<u64>, label: &str, cmd: Command, gesture_start: Option<f64>) {
@@ -1043,6 +1061,7 @@ struct Conductor {
     log: Vec<LogEntry>,
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
+    cursor_revision: u64,
     /// Bar-line transactions waiting for their bar, each with what it is
     /// expected to create, if it said so.
     pending: VecDeque<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
@@ -1093,6 +1112,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         project_wakeup: None,
         shared,
         last_rev: session.project.rev,
+        cursor_revision: 0,
         session,
         opened: None,
         history: History::new(UNDO_DEPTH),
@@ -1231,6 +1251,16 @@ impl Conductor {
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
                     self.schedule(tx, reply, gesture_start, None);
+                }
+            }
+            Request::NativeEdit {
+                tx,
+                epoch,
+                cursor,
+                before,
+            } => {
+                if epoch == self.epoch() && cursor == self.cursor_revision {
+                    self.schedule(tx, None, before, None);
                 }
             }
             Request::TxChecked {
@@ -2038,6 +2068,7 @@ impl Conductor {
         }
         self.last_rev += 1;
         project.rev = self.last_rev;
+        self.cursor_revision = self.last_rev;
         let perf = &mut self.session.perf;
         perf.active.retain(|track, active| {
             project
@@ -2156,6 +2187,7 @@ impl Conductor {
             redo: self.history.redo_label().map(str::to_owned),
             history: self.history.steps(),
             history_cursor: self.history.current_index(),
+            cursor_revision: self.cursor_revision,
             log: Arc::new(self.log.clone()),
             opened: self.opened.clone(),
         };

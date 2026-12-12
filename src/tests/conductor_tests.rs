@@ -48,6 +48,50 @@ fn started() -> (Handle, ClockPorts) {
     (handle, ports)
 }
 
+#[test]
+fn native_gestures_cannot_cross_a_history_move() {
+    let (h, _ports) = started();
+    let old = h.view();
+    assert!(h.undo().recv_timeout(WAIT).unwrap().is_some());
+    let undone = h.view();
+    h.native_edit(
+        &old,
+        "Late native gesture".into(),
+        Command::SetTempo { bpm: 142.0 },
+        None,
+    );
+    assert!(h.redo().recv_timeout(WAIT).unwrap().is_some());
+    let current = h.view();
+    h.native_edit(
+        &undone,
+        "Late on redo".into(),
+        Command::SetTempo { bpm: 144.0 },
+        None,
+    );
+    // Ordinary edits and a refused move leave a native gesture valid.
+    h.submit(tx(
+        Author::User,
+        At::Now,
+        vec![Command::SetTempo { bpm: 123.0 }],
+    ))
+    .recv_timeout(WAIT)
+    .unwrap()
+    .unwrap();
+    assert!(h.redo().recv_timeout(WAIT).unwrap().is_none());
+    h.native_edit(
+        &current,
+        "New native gesture".into(),
+        Command::SetTempo { bpm: 145.0 },
+        None,
+    );
+    assert_eq!(
+        h.undo().recv_timeout(WAIT).unwrap().as_deref(),
+        Some("New native gesture")
+    );
+    assert_eq!(h.view().session.project.tempo.bpm, 123.0);
+    assert!(!h.view().log.iter().any(|e| e.label.starts_with("Late")));
+}
+
 /// The latest snapshot the conductor handed to the clock.
 fn last_snapshot(
     ports: &mut ClockPorts,

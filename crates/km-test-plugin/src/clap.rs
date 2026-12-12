@@ -79,6 +79,7 @@ const UNTAGGED: &std::ffi::CStr = c"untagged-quiet";
 /// The parameter values, shared by the audio and the main thread.
 pub struct Shared {
     params: Params,
+    flood_edits: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -128,6 +129,7 @@ impl DefaultPluginFactory for Sine {
     fn new_shared(_host: HostSharedHandle<'_>) -> Result<Shared, PluginError> {
         Ok(Shared {
             params: Params::default(),
+            flood_edits: false.into(),
         })
     }
 
@@ -328,6 +330,13 @@ impl PluginStateImpl for MainThread<'_> {
     fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
+        // An explicit fault fixture for project handoffs after an incomplete native gesture.
+        if bytes == b"km-test: flood native gain edits on the next block" {
+            self.shared
+                .flood_edits
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
         if !self.shared.params.load(&bytes) {
             return Err(PluginError::Message("state is not 16 bytes"));
         }
@@ -549,6 +558,33 @@ impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
         }
         if let Some(edits) = &mut self.edits {
             report(edits, events.output);
+        }
+        if self
+            .shared
+            .flood_edits
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let gain_id = ClapId::new(GAIN as u32 + 1);
+            let before = self.shared.params.get(GAIN);
+            let _ = events
+                .output
+                .try_push(ParamGestureBeginEvent::new(0, gain_id));
+            for _ in 0..2048 {
+                let _ = events.output.try_push(ParamValueEvent::new(
+                    0,
+                    gain_id,
+                    Pckn::match_all(),
+                    before,
+                ));
+            }
+            self.shared.params.set(GAIN, 0.875);
+            let _ =
+                events
+                    .output
+                    .try_push(ParamValueEvent::new(0, gain_id, Pckn::match_all(), 0.875));
+            let _ = events
+                .output
+                .try_push(ParamGestureEndEvent::new(0, gain_id));
         }
         Ok(ProcessStatus::Continue)
     }

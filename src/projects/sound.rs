@@ -50,11 +50,9 @@ impl CursorCapture {
             && source.revision == self.revision
             && source.engine_instance == self.stamp.0
             && source.sequence >= self.stamp.1
+            && Instant::now() <= self.deadline
         {
-            source.cursor_applied();
-            if Instant::now() <= self.deadline {
-                let _ = self.reply.send(SoundUpdate::captured(&mut source));
-            }
+            let _ = self.reply.send(SoundUpdate::captured(&mut source));
         }
     }
 }
