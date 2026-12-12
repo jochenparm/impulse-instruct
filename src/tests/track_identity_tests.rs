@@ -143,13 +143,14 @@ fn a_saved_track_leaves_its_allocation_behind() {
     assert!(!Arc::ptr_eq(&loaded.allocation, &track.allocation));
 }
 
-/// Two tracks, playing, a bar ahead of the next bar line: "Later" waits for it.
-fn later_queued(
+/// Two tracks, playing, a bar ahead of the next bar line: `queued` waits for it.
+fn wait_for_bar(
     h: &Handle,
+    queued: Command,
 ) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
     submit(h, At::Now, vec![add("Drums"), add("Bass"), Command::Play]);
     h.shared().clock.set(true, 1000.0);
-    let queued = h.submit(tx(At::NextBar, vec![add("Later")]));
+    let queued = h.submit(tx(At::NextBar, vec![queued]));
     wait_for_view(h, |v| v.upcoming.is_some());
     queued
 }
@@ -159,11 +160,25 @@ fn later(project: &Project) -> Arc<()> {
     t.allocation.clone()
 }
 
-#[test]
-fn a_queued_track_keeps_one_allocation_from_queueing_to_landing() {
+/// One track of one quarter note.
+fn import() -> Command {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\x03\xC0MTrk\0\0\0\x0D".to_vec();
+    file.extend([
+        0x00, 0x90, 0x3C, 0x64, 0x87, 0x40, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00,
+    ]);
+    Command::ImportMidi {
+        data: STANDARD.encode(file),
+    }
+}
+
+/// The track `queued` adds as track 2 has one allocation in every preview
+/// of the bar and in the project it lands in.
+fn keeps_its_track_from_queueing_to_landing(queued: Command) {
     let (h, _ports, _) = spawn(Session::default(), Box::new(|_| true));
-    let queued = later_queued(&h);
-    let token = later(&h.view().upcoming.as_ref().unwrap().project);
+    let landed = wait_for_bar(&h, queued);
+    let added = |p: &Project| p.track(TrackId(2)).unwrap().allocation.clone();
+    let token = added(&h.view().upcoming.as_ref().unwrap().project);
     // Each immediate edit publishes the prepared project again.
     for name in ["Kick", "Snare"] {
         let rename = Command::RenameTrack {
@@ -173,21 +188,46 @@ fn a_queued_track_keeps_one_allocation_from_queueing_to_landing() {
         submit(&h, At::Now, vec![rename]);
         let view = h.view();
         assert_eq!(view.session.project.track(TrackId(0)).unwrap().name, name);
-        assert!(Arc::ptr_eq(
-            &later(&view.upcoming.as_ref().unwrap().project),
-            &token
-        ));
+        let prepared = &view.upcoming.as_ref().unwrap().project;
+        assert!(Arc::ptr_eq(&added(prepared), &token));
     }
     h.shared().clock.set(true, 3648.0);
-    let done = queued.recv_timeout(WAIT).unwrap().unwrap();
-    assert_eq!(done.created, [Created::Track(TrackId(2))]);
-    assert!(Arc::ptr_eq(&later(&h.view().session.project), &token));
+    landed.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&added(&h.view().session.project), &token));
+}
+
+#[test]
+fn a_queued_track_keeps_one_allocation_from_queueing_to_landing() {
+    keeps_its_track_from_queueing_to_landing(add("Later"));
+}
+
+#[test]
+fn a_queued_import_keeps_one_allocation_from_queueing_to_landing() {
+    keeps_its_track_from_queueing_to_landing(import());
+}
+
+#[test]
+fn an_immediate_import_is_one_track_on_both_sides_of_a_queued_bar() {
+    let (h, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    submit(&h, At::Now, vec![add("Drums"), add("Bass"), Command::Play]);
+    h.shared().clock.set(true, 3648.0);
+    submit(&h, At::NextBar, vec![add("Later")]);
+    submit(&h, At::Now, vec![import()]);
+    let view = h.view();
+    let imported = |tick, id| {
+        let project = view.project_at(tick);
+        assert_eq!(project.tracks.len(), id as usize + 1);
+        project.track(TrackId(id)).unwrap().allocation.clone()
+    };
+    let (now, prepared) = (imported(3648.0, 2), imported(3840.0, 3));
+    assert!(Arc::ptr_eq(&now, &prepared));
+    assert!(!Arc::ptr_eq(&now, &later(view.project_at(3840.0))));
 }
 
 #[test]
 fn a_queued_track_moved_to_another_id_by_an_immediate_one_is_still_itself() {
     let (h, _ports, _) = spawn(Session::default(), Box::new(|_| true));
-    let queued = later_queued(&h);
+    let queued = wait_for_bar(&h, add("Later"));
     let token = later(&h.view().upcoming.as_ref().unwrap().project);
     assert_eq!(
         submit(&h, At::Now, vec![add("Now")]),
