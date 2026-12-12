@@ -57,12 +57,13 @@ async def end(child):
     """Stop every process of a scenario's session: SIGTERM, then SIGKILL to those left after 4 s."""
     kill(session(child.pid), signal.SIGTERM)
     escalate = time.monotonic() + 4
-    # Bounded: a process that SIGKILL cannot end within 2 s is left behind.
+    # Bounded: what SIGKILL cannot end within 2 s, the wrapper included, is left behind.
     while (left := session(child.pid)) and time.monotonic() < escalate + 2:
         if time.monotonic() >= escalate:
             kill(left, signal.SIGKILL)
         await asyncio.sleep(0.05)
-    await child.wait()
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(child.wait(), max(0, escalate + 2 - time.monotonic()))
 
 
 async def threads(child, stream):
