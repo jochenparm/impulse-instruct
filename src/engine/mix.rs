@@ -201,8 +201,20 @@ impl MixPlan {
             return;
         }
         for strip in &mut self.strips {
-            let before = old.strips.iter_mut().find(|o| o.track == strip.track);
-            if let Some(before) = before.filter(|o| o.delay.same(&strip.delay)) {
+            let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
+                continue;
+            };
+            // A rebuild can replace the chain before its instrument's first block.
+            if let (Some(old), Some(new)) = (&before.chain, &strip.chain)
+                && !Arc::ptr_eq(&old.status, &new.status)
+                && old.status.reset_notes.load(Ordering::Relaxed)
+                && let (Some(a), Some(b)) = (old.stages.first(), new.stages.first())
+                && a.insert.is_none()
+                && Arc::ptr_eq(&a.parameters, &b.parameters)
+            {
+                new.status.reset_notes.store(true, Ordering::Relaxed);
+            }
+            if before.delay.same(&strip.delay) {
                 std::mem::swap(&mut strip.delay, &mut before.delay);
             }
         }
