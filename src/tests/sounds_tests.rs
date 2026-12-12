@@ -359,7 +359,7 @@ fn engine(dir: PathBuf, loaded: Loaded) -> Outside {
             assert_eq!(at, ListenPoint::Track(TrackId(0)));
             Ok(heard(seconds, |t| [sine(110.0, 0.3, t); 2]))
         }),
-        state: Arc::new(|track, _| match track {
+        state: Arc::new(|track, _, _| match track {
             TrackId(0) => Ok(b"patch".to_vec()),
             other => Err(format!("{other} runs no plugin")),
         }),
@@ -389,7 +389,7 @@ fn saving_a_stopped_instrument_tags_its_saved_patch() {
     let registry = Registry::with(vec![sine_entry(plugin)]);
     let dir = home("offline-tags");
     let mut outside = engine(dir.clone(), Arc::new(Mutex::new(Vec::new())));
-    outside.state = Arc::new(|_, _| Ok(sine_state(0.25, 0.0)));
+    outside.state = Arc::new(|_, _, _| Ok(sine_state(0.25, 0.0)));
     outside.ears = Arc::new(|_, _| panic!("the stopped track cannot supply the audition"));
     let patch = Sound {
         plugin: SINE.into(),
@@ -556,6 +556,14 @@ fn saving_a_sound_is_staged_for_after_the_turn() {
         stage.effects,
         [Effect::SaveSound {
             track: TrackId(0),
+            instance: Some(
+                stage
+                    .session
+                    .project
+                    .instrument(TrackId(0))
+                    .unwrap()
+                    .instance()
+            ),
             sound: Sound {
                 author: "Drummer".into(),
                 ..sound("Rubber", "bass", &["round", "dub"])
@@ -689,6 +697,46 @@ fn a_turn_that_only_keeps_a_sound_still_carries_it_out() {
         outcome.effects.as_slice(),
         [Effect::SaveSound { .. }]
     ));
+}
+
+#[test]
+fn a_turn_can_save_the_instrument_it_installs() {
+    let conductor = spawn(rig(), Box::new(|_| true)).0;
+    let track = TrackId(2);
+    let args = json!({ "track": 2, "name": "New", "role": "bass", "tags": [] });
+    let mut backend = MockBackend::scripted([
+        Ok(calls(&[
+            ("set_instrument", json!({ "track": 2, "plugin": SYNTH })),
+            ("save_sound", args),
+        ])),
+        Ok(says("Kept it.")),
+    ]);
+    let installed = [PluginInfo {
+        key: SYNTH.into(),
+        name: "Test Synth".into(),
+        vendor: String::new(),
+        instrument: true,
+    }];
+    let outcome = prompt_turn(
+        &mut backend,
+        &conductor,
+        &installed,
+        &Outside::new(None, "/nonexistent".into()),
+        &mut Memory::default(),
+        "install and keep this synth",
+        &Default::default(),
+    );
+    assert!(outcome.applied, "{:?}", outcome.lines);
+    let committed = conductor
+        .view()
+        .session
+        .project
+        .instrument(track)
+        .unwrap()
+        .instance();
+    assert!(
+        matches!(outcome.effects.as_slice(), [Effect::SaveSound { instance: Some(owner), .. }] if *owner == committed)
+    );
 }
 
 #[test]

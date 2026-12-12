@@ -36,7 +36,7 @@ use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
 use crate::model::routing::{Endpoint, Match};
 use crate::model::{
-    Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId,
+    Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, Track, TrackId,
 };
 use crate::projects::journal::JournalEvent;
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
@@ -69,6 +69,8 @@ pub struct Done {
     pub(crate) added_note: Option<u32>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
+    /// Agent turns bind follow-ups to the assignments and instruments they just installed.
+    pub(crate) committed_tracks: Vec<Arc<Track>>,
 }
 
 pub type Reply = Sender<Result<Done, Refusal>>;
@@ -1322,6 +1324,24 @@ pub(crate) fn replay_onto(
         }
     }
     for cmd in &tx.cmds {
+        // A single immediate assignment made on both snapshots belongs to one hire.
+        if let Command::SetOwner { track, .. } = cmd
+            && let Some(assigned) = after.track(*track)
+            && before
+                .track(*track)
+                .is_none_or(|t| !Arc::ptr_eq(&t.assignment, &assigned.assignment))
+            && let Some(replayed) = project.tracks.iter_mut().find(|t| t.id == *track)
+            && Arc::ptr_eq(&assigned.allocation, &replayed.allocation)
+            && assigned.owner == replayed.owner
+            && sounding
+                .project
+                .track(*track)
+                .is_none_or(|t| !Arc::ptr_eq(&t.assignment, &replayed.assignment))
+        {
+            Arc::make_mut(replayed)
+                .assignment
+                .clone_from(&assigned.assignment);
+        }
         if let Command::SetInstrument {
             track,
             plugin: Some(_),
@@ -2261,6 +2281,11 @@ impl Conductor {
             }
             Done {
                 rev: self.session.project.rev,
+                committed_tracks: if expect.is_some() {
+                    self.session.project.tracks.clone()
+                } else {
+                    Vec::new()
+                },
                 added_note: match tx.cmds.as_slice() {
                     [Command::AddNotes { clip, notes }] if notes.len() == 1 => self
                         .session

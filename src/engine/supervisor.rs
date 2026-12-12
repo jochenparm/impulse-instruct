@@ -447,7 +447,12 @@ enum Ask {
     Reload(SlotKey, Option<SlotIntent>, Sender<Result<(), String>>),
     Params(SlotKey, Sender<Result<Vec<ParamInfo>, String>>),
     /// The plugin key the asker means (`None`: whatever the slot holds).
-    State(SlotKey, Option<String>, Sender<Result<Vec<u8>, String>>),
+    State(
+        SlotKey,
+        Option<String>,
+        Option<(u64, InsertInstance)>,
+        Sender<Result<Vec<u8>, String>>,
+    ),
     /// The project the asker meant ([`View::epoch`]), if it named one.
     SetState(
         SlotKey,
@@ -728,7 +733,7 @@ impl Supervisor {
 
     /// A plugin's state as it saves it.
     pub fn slot_state(&self, slot: SlotKey) -> Result<Vec<u8>, String> {
-        self.ask(|reply| Ask::State(slot, None, reply))
+        self.ask(|reply| Ask::State(slot, None, None, reply))
     }
 
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
@@ -754,8 +759,18 @@ impl Supervisor {
     /// [`state`](Self::state), only while the track's instrument is the
     /// plugin `expected` (a key): asked later, it may have changed.
     pub fn state_for(&self, track: TrackId, expected: &str) -> Result<Vec<u8>, String> {
-        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
-        self.ask(|reply| Ask::State(slot, expected, reply))
+        self.instrument_state(track, expected, None)
+    }
+
+    pub(crate) fn instrument_state(
+        &self,
+        track: TrackId,
+        expected: &str,
+        owner: Option<(u64, &InsertInstance)>,
+    ) -> Result<Vec<u8>, String> {
+        let slot = SlotKey::Instrument { track };
+        let owner = owner.map(|(epoch, instance)| (epoch, instance.clone()));
+        self.ask(|reply| Ask::State(slot, Some(expected.into()), owner, reply))
     }
 
     /// [`set_state`](Self::set_state), only into the plugin `expected`,
@@ -2548,9 +2563,23 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::State(key, expected, reply) => {
+            Ask::State(key, expected, owner, reply) => {
                 let result = match self.slots.get_mut(&key) {
+                    _ if owner.as_ref().is_some_and(|(epoch, _)| {
+                        *epoch != open || self.opened.unwrap_or(0) != open
+                    }) =>
+                    {
+                        Err(conductor::REPLACED.into())
+                    }
                     None => Err(not_found(key)),
+                    Some(slot)
+                        if owner.as_ref().is_some_and(|(_, instance)| {
+                            slot.instance.as_ref() != Some(instance)
+                                || !slot.belongs_to(&view.session.project, key)
+                        }) =>
+                    {
+                        Err("the instrument was replaced before its sound could be read".into())
+                    }
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
                     Some(slot) if slot.state == SlotState::Running => slot.capture(if sealed {
                         CaptureMode::Boundary

@@ -316,8 +316,11 @@ pub fn take_turn(
                 | Effect::LoadSound { track, .. }
                 | Effect::Say { track, .. } => &mut track.0,
                 Effect::Device(control) => &mut control.change.track.0,
-                Effect::Dismiss { .. }
-                | Effect::CheckpointProject { .. }
+                Effect::Dismiss(dismissal) => {
+                    dismissal.remap(&ids);
+                    continue;
+                }
+                Effect::CheckpointProject { .. }
                 | Effect::OpenProject { .. }
                 | Effect::NewProject
                 | Effect::DuplicateProject { .. } => continue,
@@ -346,7 +349,29 @@ pub fn take_turn(
             .submit_stoppable(tx, created.clone(), epoch, cancel.clone())
             .recv_timeout(COMMIT_WAIT)
         {
-            Ok(Ok(done)) => landed = Ok(done.landing_bar),
+            Ok(Ok(done)) => {
+                for effect in &mut effects {
+                    if let Effect::Dismiss(dismissal) = effect {
+                        dismissal.bind_assignments(&done.committed_tracks);
+                    }
+                    if let Effect::SaveSound {
+                        track,
+                        instance,
+                        sound,
+                    } = effect
+                        && instance.is_none()
+                        && let Some(instrument) = done
+                            .committed_tracks
+                            .iter()
+                            .find(|t| t.id == *track)
+                            .and_then(|t| t.instrument.as_ref())
+                        && instrument.plugin == sound.plugin
+                    {
+                        *instance = Some(instrument.instance());
+                    }
+                }
+                landed = Ok(done.landing_bar);
+            }
             // Whatever the reason, another turn may have landed in between
             // and moved the ids this one names: staging it again on the
             // project as it is now either rewrites them or finds the real

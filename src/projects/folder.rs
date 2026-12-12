@@ -525,6 +525,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
                     color: doc.color,
                     role: doc.role,
                     owner: doc.owner,
+                    assignment: Default::default(),
                     instrument: doc.instrument,
                     midi_out: doc.midi_out,
                     mix: doc.mix,

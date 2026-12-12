@@ -219,9 +219,7 @@ pub enum Scope {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Device(StagedDeviceChange),
-    Dismiss {
-        name: String,
-    },
+    Dismiss(super::jam::Dismissal),
     /// The next section: its scene, and what each player should write.
     Plan {
         scene: SceneId,
@@ -230,6 +228,8 @@ pub enum Effect {
     /// Keep the sound of a track's instrument in the library.
     SaveSound {
         track: TrackId,
+        /// A staged install receives its real allocation when the transaction lands.
+        instance: Option<crate::model::mixer::InsertInstance>,
         sound: Sound,
     },
     /// Put a sound of the library into `plugin` on a track, once it runs.

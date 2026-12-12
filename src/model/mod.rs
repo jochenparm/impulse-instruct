@@ -251,6 +251,9 @@ pub struct Track {
     pub role: Role,
     /// The player agent that writes this track; `None` = anyone.
     pub owner: Option<String>,
+    /// Retained through edits and undo, renewed when ownership changes.
+    #[serde(skip)]
+    pub(crate) assignment: Arc<()>,
     pub instrument: Option<Instrument>,
     pub midi_out: Option<MidiOut>,
     #[serde(default)]
@@ -301,6 +304,7 @@ impl Track {
             color: 0,
             role,
             owner: None,
+            assignment: Arc::default(),
             instrument: None,
             midi_out: None,
             mix: Default::default(),
