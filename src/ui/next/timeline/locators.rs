@@ -111,7 +111,6 @@ impl Drag {
                 else {
                     return;
                 };
-                timeline.loop_region = region;
                 handle.submit_checked(
                     self.epoch,
                     tx(
@@ -391,7 +390,7 @@ fn paint_brace(ui: &Ui, axis: Axis, brace: Rect, region: LoopRegion) {
                 let hit =
                     Rect::from_center_size(pos2(x, rect.center().y), vec2(SPACE_SM, rect.height()))
                         .intersect(brace);
-                marker(ui, &format!("timeline.loop.{id}"), name, hit);
+                marker(ui, &format!("timeline.loop.brace.{id}"), name, hit);
             }
         }
     }

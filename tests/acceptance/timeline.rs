@@ -144,7 +144,7 @@ fn ci_next_timeline_drag() {
         (app.get("/api/project").1["project"]["loop_region"] == json!({"start":bar*2, "end":bar*4}))
             .then_some(())
     });
-    app.drag(&app.by_id("timeline.loop.end"), bar_width, 0.0);
+    app.drag(&app.by_id("timeline.loop.brace.end"), bar_width, 0.0);
     app.until("the right loop handle changes just the end", 5.0, |app| {
         (app.get("/api/project").1["project"]["loop_region"] == json!({"start":bar*2, "end":bar*5}))
             .then_some(())
@@ -263,6 +263,148 @@ fn ruler_and_locator(app: &App, bar: u64) {
     app.until("undo restores the renamed locator", 5.0, |app| {
         (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
     });
+}
+
+#[test]
+#[ignore = "refuses an overlapping drag and removes the placement that was pressed"]
+fn ci_next_timeline_refused_move_keeps_selection() {
+    let app = App::start(Opts::default());
+    let bar = 3840;
+    let track = command(&app, json!({"cmd":"add_track","name":"Bass"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let clip = command(
+        &app,
+        json!({"cmd":"add_clip","track":track,"name":"Pulse","bars":1}),
+    )["created"][0]["clip"]
+        .as_u64()
+        .unwrap();
+    for start in [0, bar] {
+        command(
+            &app,
+            json!({"cmd":"place_clip","clip":clip,"start":start,"len":bar}),
+        );
+    }
+    app.click(&app.by_id("view.timeline"));
+    let source = app.by_id(&format!("timeline.placement.{track}.0"));
+    let destination = app.by_id(&format!("timeline.placement.{track}.{bar}"));
+    let project = app.get("/api/project").1;
+    let log = app.get("/api/log").1;
+    app.drag(
+        &source,
+        destination.center().unwrap().0 - source.center().unwrap().0,
+        0.0,
+    );
+    app.until("the conductor's overlap refusal", 5.0, |app| {
+        app.tree()
+            .nodes
+            .iter()
+            .any(|n| {
+                n.name()
+                    .is_some_and(|s| s.contains("placements on a track cannot overlap"))
+            })
+            .then_some(())
+    });
+    assert_eq!(app.get("/api/project").1, project);
+    assert_eq!(app.get("/api/log").1, log);
+    app.click(&app.by_id("timeline.arrange"));
+    app.click(&app.by_id("timeline.placement"));
+    assert_eq!(
+        app.by_id("timeline.placement.start").value.as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        app.by_id("timeline.placement.length").value.as_deref(),
+        Some("3840")
+    );
+    app.click(&app.by_id("timeline.placement.remove"));
+    app.until("Remove leaves only the stationary instance", 5.0, |app| {
+        let project = app.get("/api/project").1;
+        (project["project"]["tracks"][0]["timeline"]
+            == json!([{"clip":clip,"start":bar,"len":bar}])
+            && project["undo"] == "Remove placement")
+            .then_some(())
+    });
+}
+
+#[test]
+#[ignore = "opens a saved loop and edits its numeric range in Arrange"]
+fn ci_next_timeline_saved_loop_draft() {
+    let app = App::start(Opts::default());
+    let saved = json!({"start":7680,"end":15360});
+    let region = || app.get("/api/project").1["project"]["loop_region"].clone();
+    command(&app, json!({"cmd":"set_loop_region","region":saved}));
+    app.click(&app.by_id("view.timeline"));
+    let open = || {
+        app.click(&app.by_id("timeline.arrange"));
+        app.click(&app.by_id("timeline.loop"));
+    };
+    let unchanged = app.get("/api/project").1;
+    open();
+    assert_eq!(
+        app.by_id("timeline.loop.start").value.as_deref(),
+        Some("7680")
+    );
+    assert_eq!(
+        app.by_id("timeline.loop.end").value.as_deref(),
+        Some("15360")
+    );
+    app.click(&app.by_id("timeline.loop.set"));
+    app.until("the loop menu to close", 5.0, |app| {
+        app.tree()
+            .by_id("timeline.loop.set")
+            .is_none()
+            .then_some(())
+    });
+    assert_eq!(app.get("/api/project").1, unchanged);
+
+    command(
+        &app,
+        json!({"cmd":"set_loop_region","region":{"start":3840,"end":11520}}),
+    );
+    open();
+    let start = app.by_id("timeline.loop.start");
+    assert_eq!(start.value.as_deref(), Some("3840"));
+    assert_eq!(
+        app.by_id("timeline.loop.end").value.as_deref(),
+        Some("11520")
+    );
+    app.drag(&start, 25.0, 0.0);
+    let from = app.until("the edited loop start", 5.0, |app| {
+        app.tree()
+            .by_id("timeline.loop.start")?
+            .value
+            .as_ref()?
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 3840 && *v < 11520)
+    });
+    assert_eq!(region(), json!({"start":3840,"end":11520}));
+    app.click(&app.by_id("timeline.loop.set"));
+    app.until("the edited draft to become the saved loop", 5.0, |_| {
+        (region() == json!({"start":from,"end":11520})).then_some(())
+    });
+
+    open();
+    app.drag(&app.by_id("timeline.loop.end"), -25.0, 0.0);
+    let to = app.until("the end field to show the draft", 5.0, |app| {
+        let value = app.tree().by_id("timeline.loop.end")?.value.clone()?;
+        (value.parse::<u32>().ok()? < 11520).then_some(value)
+    });
+    command(&app, json!({"cmd":"set_loop_region","region":saved}));
+    assert_eq!(app.by_id("timeline.loop.end").value.as_ref(), Some(&to));
+    app.click(&app.by_id("timeline.loop.set"));
+    app.until("a conflicting loop change to be reported", 5.0, |app| {
+        app.tree()
+            .nodes
+            .iter()
+            .any(|n| {
+                n.name()
+                    .is_some_and(|s| s.contains("Loop changed while the menu was open"))
+            })
+            .then_some(())
+    });
+    assert_eq!(region(), saved);
 }
 
 #[test]

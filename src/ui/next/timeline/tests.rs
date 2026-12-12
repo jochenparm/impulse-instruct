@@ -137,9 +137,10 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
             edit.apply(observed, 960.0, 960),
         );
         let refusal = timeline
-            .changes
+            .placement_edits
             .pop()
             .unwrap()
+            .reply
             .recv_timeout(wait)
             .unwrap()
             .unwrap_err();
@@ -153,9 +154,10 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         let (_, clip) = before.session.project.clip(replacement.clip).unwrap();
         timeline.edit(&handle, before.epoch(), track, clip, replacement, new);
         timeline
-            .changes
+            .placement_edits
             .pop()
             .unwrap()
+            .reply
             .recv_timeout(wait)
             .unwrap()
             .unwrap();
@@ -199,9 +201,10 @@ fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
         let new = edit.apply(observed, 3840.0, 3840);
         timeline.edit(&handle, pressed.epoch(), track, original, observed, new);
         let refusal = timeline
-            .changes
+            .placement_edits
             .pop()
             .unwrap()
+            .reply
             .recv_timeout(wait)
             .unwrap()
             .unwrap_err();
@@ -215,15 +218,102 @@ fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
     let moved = Edit::Move.apply(observed, 3840.0, 3840);
     timeline.edit(&handle, before.epoch(), track, replacement, observed, moved);
     timeline
-        .changes
+        .placement_edits
         .pop()
         .unwrap()
+        .reply
         .recv_timeout(wait)
         .unwrap()
         .unwrap();
     let after = handle.view();
     assert_eq!(after.session.project.tracks[0].timeline, [moved]);
     assert_eq!(after.history_cursor, before.history_cursor + 1);
+}
+
+#[test]
+fn placement_replies_follow_only_the_edit_that_is_still_selected() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Loop"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960},
+            {"cmd":"place_clip","clip":1,"start":3840,"len":960}
+        ]),
+    );
+    let track = TrackId(0);
+    let mut timeline = Timeline::default();
+    let mut selection = EditSelection::default();
+    for case in [
+        "unchanged",
+        "other placement",
+        "multiple placements",
+        "edited fields",
+        "refused",
+    ] {
+        let before = handle.view();
+        let placements = &before.session.project.track(track).unwrap().timeline;
+        let old = placements[0];
+        let other = placements[1];
+        selection.placement(track, old, false);
+        timeline.follow_placement(&selection);
+        let new = Placement {
+            start: if case == "refused" {
+                other.start
+            } else {
+                960 - old.start
+            },
+            ..old
+        };
+        if case == "refused" {
+            // The Arrange form contains the requested position until the refusal.
+            timeline.cursor = new.start;
+        }
+        let (_, clip) = before.session.project.clip(old.clip).unwrap();
+        timeline.edit(&handle, before.epoch(), track, clip, old, new);
+        // The second request uses the same sender, so the first reply is ready.
+        external_edit(&handle, json!([{"cmd":"stop"}]));
+        let after = handle.view();
+        assert!(selection.has_placement(track, old));
+        if case != "refused" {
+            timeline.finish_placement_edits(&before, 0.0, &mut selection);
+            assert!(
+                selection.has_placement(track, old),
+                "the frame still shows the source"
+            );
+            assert_eq!(timeline.placement_edits.len(), 1);
+        }
+        match case {
+            "other placement" | "multiple placements" => {
+                selection.placement(track, other, case == "multiple placements");
+                timeline.follow_placement(&selection);
+            }
+            "edited fields" => (timeline.cursor, timeline.len) = (6000, 240),
+            _ => {}
+        }
+        let mut window = WindowState::default();
+        timeline.refresh_selection(&after, 0.0, &mut selection, &mut window);
+        assert!(timeline.placement_edits.is_empty());
+        let (expected, fields) = match case {
+            "other placement" | "multiple placements" => (other, (other.start, other.len)),
+            "edited fields" => (new, (6000, 240)),
+            "refused" => {
+                assert!(timeline.message.contains("overlap"), "{}", timeline.message);
+                (old, (old.start, old.len))
+            }
+            _ => (new, (new.start, new.len)),
+        };
+        assert_eq!(
+            selection.items,
+            Items::Placements(vec![(track, expected)]),
+            "{case}"
+        );
+        assert_eq!(timeline.placement_fields(), fields, "{case}");
+    }
 }
 
 #[test]
@@ -371,7 +461,13 @@ fn an_edit_keeps_the_material_where_it_sounds() {
         let old = frame.session.project.tracks[0].timeline[0];
         let (_, clip) = frame.session.project.clip(old.clip).unwrap();
         timeline.edit(&handle, frame.epoch(), track, clip, old, change(old));
-        let landed = timeline.changes.pop().unwrap().recv_timeout(wait).unwrap();
+        let landed = timeline
+            .placement_edits
+            .pop()
+            .unwrap()
+            .reply
+            .recv_timeout(wait)
+            .unwrap();
         landed.unwrap();
         let now = handle.view().session.project.tracks[0].timeline[0];
         (now.start, now.len, now.offset)
@@ -416,22 +512,16 @@ fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_i
     let mut timeline = Timeline::default();
     let mut selection = EditSelection::default();
     let mut window = WindowState::default();
-    let moved = timeline.edit(
-        &handle,
-        before.epoch(),
-        track.id,
-        clip,
-        old,
-        Placement { start: 2880, ..old },
-    );
-    selection.placement(track.id, moved, false);
+    let moved = Placement { start: 2880, ..old };
+    selection.placement(track.id, old, false);
+    timeline.edit(&handle, before.epoch(), track.id, clip, old, moved);
     // A newer displayed frame can also include another writer's subsequent edit.
     external_edit(&handle, json!([{"cmd":"set_tempo","bpm":97.0}]));
     let after = handle.view();
     assert!(after.session.project.tracks[0].timeline.contains(&moved));
-    for frame in [&before, &after] {
+    for (frame, visible) in [(&before, old), (&after, moved)] {
         timeline.refresh_selection(frame, 0.0, &mut selection, &mut window);
-        assert!(selection.has_placement(track.id, moved));
+        assert!(selection.has_placement(track.id, visible));
     }
     external_edit(
         &handle,
