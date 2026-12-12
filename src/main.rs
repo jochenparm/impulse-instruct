@@ -481,7 +481,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kapellmeister")
             .with_app_id("kapellmeister")
-            .with_icon(std::sync::Arc::new(ui::icon::window_icon()))
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../assets/icon.png"
+            ))?)
             .with_maximized(true)
             .with_inner_size([1920.0, 1080.0])
             .with_min_inner_size([800.0, 500.0]),

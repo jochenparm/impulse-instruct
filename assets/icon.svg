@@ -1,67 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <!-- Background: #0C0C0C -->
-  <rect width="256" height="256" fill="#0C0C0C"/>
-
-  <!--
-    Title: "KAPELLMEISTER" bold white, centered, letter-spaced to span
-    approximately the same width as the keyboard below (~202px).
-    font-size=15, letter-spacing=6.5 → approx 202px wide.
-    Baseline at y=36 (top-padding ~20px for ascenders).
-  -->
-  <text x="128" y="36"
-        font-family="'Courier New', Courier, monospace"
-        font-size="15" font-weight="bold"
-        fill="#FFFFFF" letter-spacing="6.5"
-        text-anchor="middle">KAPELLMEISTER</text>
-
-  <!--
-    One octave C–B, 7 white keys.
-    White key: width=28, gap=1 → stride=29. Height=160. rx=3.
-    Black key: width=17, height=100. rx=1.
-    7 keys × 29 = 203px wide → x_start = (256-203)/2 = 26.5 → 27
-    Keyboard y_start = 52 (below title + gap).
-
-    All positions RELATIVE to the group translate(27, 52).
-    Gap center = n*29 + 28. Black key left = gap_center − 8.
-      C# (gap=28):  x=20
-      D# (gap=57):  x=49
-      F# (gap=115): x=107
-      G# (gap=144): x=136
-      A# (gap=173): x=165
-  -->
-  <g transform="translate(27, 52)">
-
-    <!-- White keys -->
-    <rect x="0"   y="0" width="28" height="160" rx="3" fill="#3366DD" stroke="#000000" stroke-width="1"/><!-- C -->
-    <rect x="29"  y="0" width="28" height="160" rx="3" fill="#33AA66" stroke="#000000" stroke-width="1"/><!-- D -->
-    <rect x="58"  y="0" width="28" height="160" rx="3" fill="#DDCC22" stroke="#000000" stroke-width="1"/><!-- E -->
-    <rect x="87"  y="0" width="28" height="160" rx="3" fill="#EE8822" stroke="#000000" stroke-width="1"/><!-- F -->
-    <rect x="116" y="0" width="28" height="160" rx="3" fill="#EE3366" stroke="#000000" stroke-width="1"/><!-- G -->
-    <rect x="145" y="0" width="28" height="160" rx="3" fill="#9966CC" stroke="#000000" stroke-width="1"/><!-- A -->
-    <rect x="174" y="0" width="28" height="160" rx="3" fill="#4433AA" stroke="#000000" stroke-width="1"/><!-- B -->
-
-    <!-- White key labels -->
-    <text x="14"  y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">C</text>
-    <text x="43"  y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">D</text>
-    <text x="72"  y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">E</text>
-    <text x="101" y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">F</text>
-    <text x="130" y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">G</text>
-    <text x="159" y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">A</text>
-    <text x="188" y="152" font-family="monospace" font-size="9" fill="#0C0C0C" opacity="0.55" text-anchor="middle">B</text>
-
-    <!-- Black keys (drawn on top) -->
-    <rect x="20"  y="0" width="17" height="100" rx="1" fill="#2299BB" stroke="#000000" stroke-width="1"/><!-- C# -->
-    <rect x="49"  y="0" width="17" height="100" rx="1" fill="#88CC22" stroke="#000000" stroke-width="1"/><!-- D# -->
-    <rect x="107" y="0" width="17" height="100" rx="1" fill="#DD4422" stroke="#000000" stroke-width="1"/><!-- F# -->
-    <rect x="136" y="0" width="17" height="100" rx="1" fill="#CC1144" stroke="#000000" stroke-width="1"/><!-- G# -->
-    <rect x="165" y="0" width="17" height="100" rx="1" fill="#7744BB" stroke="#000000" stroke-width="1"/><!-- A# -->
-
-    <!-- Black key labels -->
-    <text x="28"  y="92" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">C#</text>
-    <text x="57"  y="92" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">D#</text>
-    <text x="115" y="92" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">F#</text>
-    <text x="144" y="92" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">G#</text>
-    <text x="173" y="92" font-family="monospace" font-size="7" fill="#0C0C0C" opacity="0.5" text-anchor="middle">A#</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="name">
+  <title id="name">Kapellmeister</title>
+  <defs>
+    <linearGradient id="face" x2=".28" y2="1">
+      <stop stop-color="#35312c"/>
+      <stop offset="1" stop-color="#211e1b"/>
+    </linearGradient>
+  </defs>
+  <g id="metronome">
+    <rect x="5" y="6" width="246" height="246" rx="53" fill="#161412"/>
+    <rect x="5" y="4" width="246" height="241" rx="53" fill="url(#face)" stroke="#4a443d" stroke-width="2"/>
+    <path d="M66 189 98 68 Q101 56 113 56 H131 Q143 56 146 68 L178 189 Q181 201 168 201 H76 Q63 201 66 189Z" fill="#d9785b"/>
+    <path d="M84 178 112 72 Q113 69 117 69 H128 L100 178Z" fill="#e5a06e"/>
+    <path d="M120 169 184 75" stroke="#211e1b" stroke-width="23" stroke-linecap="round"/>
+    <path d="M120 169 184 75" stroke="#f3eee7" stroke-width="10" stroke-linecap="round"/>
+    <rect x="-12" y="-17" width="24" height="34" rx="5" transform="translate(165 103) rotate(34)" fill="#f3eee7"/>
+    <circle cx="120" cy="169" r="13" fill="#211e1b"/>
+    <circle cx="120" cy="169" r="6" fill="#cdb89c"/>
   </g>
 </svg>
