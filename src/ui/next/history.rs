@@ -48,7 +48,7 @@ fn state(index: usize, cursor: usize, status: CursorStatus) -> &'static str {
         std::cmp::Ordering::Less => "applied",
         std::cmp::Ordering::Equal => match status {
             CursorStatus::Ready => "current",
-            CursorStatus::Restoring => "restoring",
+            CursorStatus::Restoring => "restoring sounds",
             CursorStatus::Failed => "restore failed",
         },
         std::cmp::Ordering::Greater => "undone",
@@ -119,15 +119,27 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, view: &conductor::View) -> egui:
     let agent = matches!(step.author, Author::Agent(_));
     let cursor = view.history_cursor;
     let current = index + 1 == cursor && view.cursor_status == CursorStatus::Ready;
+    let restoring = index + 1 == cursor && view.cursor_status == CursorStatus::Restoring;
     let ink = if index < cursor {
         t::TEXT
     } else {
         t::TEXT_MUTED
     };
     let dot = if agent { t::AGENT } else { t::TEXT };
-    let marker = Atom::paint(Vec2::splat(t::HISTORY_DOT_SIZE), move |ui, atom| {
-        ui.painter()
-            .circle_filled(atom.rect.center(), t::HISTORY_DOT_SIZE * 0.5, dot);
+    let size = if restoring {
+        t::CAPTION
+    } else {
+        t::HISTORY_DOT_SIZE
+    };
+    let marker = Atom::paint(Vec2::splat(size), move |ui, atom| {
+        if restoring {
+            egui::Spinner::new()
+                .color(t::METER_HOT)
+                .paint_at(ui, atom.rect);
+        } else {
+            ui.painter()
+                .circle_filled(atom.rect.center(), size * 0.5, dot);
+        }
     });
     let undone = index >= cursor;
     let button = egui::Button::new((
@@ -140,7 +152,9 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, view: &conductor::View) -> egui:
             .color(ink),
     ))
     .fill(if undone { t::CLEAR } else { t::RAISED })
-    .stroke(if current {
+    .stroke(if restoring {
+        Stroke::new(t::STROKE_WIDTH, t::METER_HOT)
+    } else if current {
         Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED)
     } else if undone {
         Stroke::new(t::HAIRLINE, t::LINE_STRONG)
@@ -262,7 +276,7 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
     match view.cursor_status {
         CursorStatus::Ready => {}
         CursorStatus::Restoring => {
-            kit::status_pill(ui, "history.restore", "Restoring", t::METER_HOT)
+            kit::status_pill(ui, "history.restore", "Restoring sounds", t::METER_HOT)
                 .on_hover_text("Waiting for plugin editors");
         }
         CursorStatus::Failed => {
@@ -422,8 +436,8 @@ mod tests {
         let mut view = (*handle.view()).clone();
         view.history = vec![step(Author::Api, "Tempo")].into();
         for (cursor, status, badge, value) in [
-            (0, Restoring, Some("Restoring"), "undone"),
-            (1, Restoring, Some("Restoring"), "restoring"),
+            (0, Restoring, Some("Restoring sounds"), "undone"),
+            (1, Restoring, Some("Restoring sounds"), "restoring sounds"),
             (1, Failed, Some("Restore failed"), "restore failed"),
             (1, Ready, None, "current"),
         ] {
