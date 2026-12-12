@@ -156,7 +156,8 @@ sudo apt install --no-install-recommends xvfb openbox xauth x11-utils \
 
 The launcher runs two scenarios at a time by default, each in a separate process
 on its own virtual display. Pass `--jobs 1` for a serial run or `--jobs N` to
-set the parallelism. Each run writes `target/acceptance/<UTC stamp>-<unique suffix>/`: `report.md` with a row per
+set the parallelism. A scenario still running after 240 s is stopped and
+reported as timed out. Each run writes `target/acceptance/<UTC stamp>-<unique suffix>/`: `report.md` with a row per
 scenario, and a folder per scenario with the app's log and screenshots, and
 after a failure the UI tree, the project and the last recording.
 `scripts/acceptance.sh` adds a contact sheet of every screenshot when
