@@ -340,8 +340,13 @@ impl Handle {
             self.0.conductor.set_closing(false);
         })?;
         self.active().journal.finish(None, remaining())?;
-        op.owner.take();
-        Ok(())
+        // A forked child can still hold this file description until exec.
+        // Release ownership after the writer stops, even while that copy exists.
+        op.owner
+            .take()
+            .expect("an active operation holds the project selection")
+            .unlock()
+            .map_err(|why| format!("Could not release the project selection: {why}"))
     }
 
     fn active(&self) -> OpenFolder {
@@ -410,6 +415,37 @@ impl Handle {
         let next = prepare()?;
         self.install(&next, author, Some(rev))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_releases_the_project_selection_despite_an_inherited_descriptor() {
+    let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let start = || {
+        let conductor = conductor::spawn(Default::default(), Box::new(|_| true)).0;
+        Handle::start(conductor, home.clone())
+    };
+    let projects = start().unwrap();
+    // A forked child refers to the same open file description until exec closes its copy.
+    let inherited = projects
+        .0
+        .operations
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_clone()
+        .unwrap();
+    let reason = start()
+        .err()
+        .expect("a running instance owns the selection");
+    assert!(reason.contains("used by another instance"), "{reason}");
+    let wait = Duration::from_secs(8);
+    projects.close(wait).unwrap();
+    let reopened = start().unwrap();
+    drop(inherited);
+    reopened.close(wait).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(test)]
