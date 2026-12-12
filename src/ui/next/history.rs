@@ -284,7 +284,16 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         }
     }
     if let Some(why) = &view.history_notice {
-        ui.colored_label(t::METER_HOT, why);
+        let text = if view.cursor_status == CursorStatus::Failed {
+            format!("Any pending edits for affected plugins were discarded. {why}")
+        } else {
+            why.clone()
+        };
+        let notice = ui.colored_label(t::METER_HOT, shorten(&text, 76));
+        notice
+            .ctx
+            .accesskit_node_builder(notice.id, |node| node.set_label(text.as_str()));
+        probe::identify(&notice.on_hover_text(text), "history.notice");
     }
     if pending {
         kit::status_pill(ui, "history.pending", "History pending", t::METER_HOT);
@@ -443,6 +452,7 @@ mod tests {
         ] {
             view.history_cursor = cursor;
             view.cursor_status = status;
+            view.history_notice = (status == Failed).then(|| "editor stopped".into());
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 ui.horizontal(|ui| show(ui, &handle, &view, false));
             });
@@ -450,6 +460,14 @@ mod tests {
             let tree = out.platform_output.accesskit_update.unwrap();
             let node = |id: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(id));
             assert_eq!(node("history.restore").and_then(|(_, n)| n.label()), badge);
+            let notice = node("history.notice").and_then(|(_, n)| n.label());
+            if status == Failed {
+                let text = notice.expect("missing editor warning");
+                assert!(text.contains("editor stopped"));
+                assert!(text.contains("pending edits"));
+            } else {
+                assert_eq!(notice, None);
+            }
             let chip = &node("history.step.1").unwrap().1;
             assert_eq!(chip.label(), Some("API: Tempo"));
             assert_eq!(chip.value().unwrap(), format!("outside step, {value}"));

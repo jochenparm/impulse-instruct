@@ -184,6 +184,7 @@ GET  /api/history               {"epoch", "current", "checkpoints": {name: step}
 GET  /api/history?move_id=N      status and outcome of a pending move (also get_history with move_id)
 POST /api/history/goto           {"step": id} or {"checkpoint": "name"}, optional epoch. Returns the current step and label.
                                  Go To, Undo and Redo return 503 with status "pending" and move_id if still running after 60 s.
+                                 A successful move can include a warning if a plugin editor failed to restore. The move has applied.
                                  A refusal returns 409 with its reason. Agents cannot move through history.
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
