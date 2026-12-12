@@ -86,7 +86,6 @@ jobs:
             target/ci/workspace.tar
             target/ci/lv2.tar
           if-no-files-found: error
-          compression-level: 1
           retention-days: 1
       - name: Share the window, helper, plugin and acceptance suite
         uses: actions/upload-artifact@v4
@@ -94,7 +93,6 @@ jobs:
           name: acceptance-tests
           path: target/ci/acceptance.tar
           if-no-files-found: error
-          compression-level: 1
           retention-days: 1
 
   units:
