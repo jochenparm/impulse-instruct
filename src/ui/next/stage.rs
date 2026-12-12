@@ -171,7 +171,8 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                         }
                     });
                     stage.ribbon(ui);
-                    if kit::pill(ui, "stage.jam", "Jam", stage.band.jam).clicked() {
+                    let jam = kit::pill(ui, "stage.jam", "Jam", stage.band.jam);
+                    if kit::clicked_on(&jam, (view.epoch(), stage.band.jam)) {
                         workspace.agent.jam_in(view.epoch(), !stage.band.jam);
                     }
                     stage.performer(ui);
@@ -675,5 +676,55 @@ mod tests {
             .recv()
             .unwrap();
         assert_eq!(last_change(&handle.view(), "Keys"), None);
+    }
+
+    fn workspace(handle: &crate::conductor::Handle, agent: agent::Handle) -> Workspace {
+        Workspace {
+            handle: handle.clone(),
+            engine: crate::api::EngineApi::default(),
+            agent,
+            selection: super::super::Selection::None,
+            editors: Default::default(),
+            gallery: Default::default(),
+            studio: Default::default(),
+            timeline: Default::default(),
+            browser: Default::default(),
+            devices: Default::default(),
+            band: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_jam_press_released_after_another_project_opened_does_nothing() {
+        use crate::{
+            agent::Input,
+            command::Session,
+            ui::next::screen_tests::{Screen, press, release},
+        };
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Session::default(), Box::new(|_| true));
+        let (agent, sent) = agent::Handle::detached();
+        let workspace = workspace(&handle, agent);
+        let screen = Screen::new(vec2(1000.0, 700.0));
+        let draw = |events, view: &View| screen.frame(events, |ui| show(ui, &workspace, view));
+        let first = handle.view();
+        let at = draw(vec![], &first)["stage.jam"].rect.center();
+        draw(press(at), &first);
+        handle
+            .open(Session::default(), vec![], Author::User, "Open B")
+            .recv()
+            .unwrap();
+        let opened = handle.view();
+        draw(release(at), &opened);
+        assert!(
+            sent.try_recv().is_err(),
+            "the jam started in the project opened since"
+        );
+        draw(press(at), &opened);
+        draw(release(at), &opened);
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Input::Jam(true, Some(epoch))) if epoch == opened.epoch()
+        ));
     }
 }
