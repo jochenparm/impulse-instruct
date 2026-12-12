@@ -401,6 +401,113 @@ fn conductor_commits_edits_undo_redo_and_open_with_synthetic_authors() {
 }
 
 #[test]
+fn undo_and_redo_restore_dormant_insert_sounds_in_the_folder() {
+    use crate::model::StripRef;
+    use crate::projects::folder::state_path;
+    use crate::projects::journal::reopen_repo_with;
+
+    let effect = Command::AddInsert {
+        strip: StripRef::Track { track: TrackId(0) },
+        plugin: "clap:delay".into(),
+        at: None,
+    };
+    let setup = tx_by(
+        Author::User,
+        "Two dormant delays",
+        vec![
+            Command::AddTrack {
+                name: "Dry".into(),
+                role: None,
+            },
+            effect.clone(),
+            effect,
+        ],
+    );
+    let session = apply_tx(Session::default(), &setup, 0).unwrap().session;
+    let inserts = &session.project.tracks[0].inserts;
+    let removed = inserts[0].id;
+    let sounds: Vec<Seed> = inserts
+        .iter()
+        .zip([b"quiet".to_vec(), b"loud".to_vec()])
+        .map(|(fx, bytes)| (SlotKey::Insert { insert: fx.id }, fx.plugin.clone(), bytes))
+        .collect();
+
+    let root = test_dir("dormant-insert-undo");
+    let mut modes = vec![("plain", root.join("missing-git"))];
+    let git = PathBuf::from("git");
+    if crate::projects::git::probe(&git, WRITER_WAIT, &|| false).is_ok_and(git_supported) {
+        modes.push(("tracked", git));
+    }
+    for (mode, git_bin) in modes {
+        let dir = root.join(mode);
+        let journal = Journal::start_with(
+            dir.clone(),
+            JournalOpts {
+                git_bin: git_bin.clone(),
+                ..Default::default()
+            },
+        );
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        handle
+            .open_folder(
+                0,
+                session.clone(),
+                sounds.clone(),
+                Author::User,
+                "Dry",
+                journal.sender(),
+                None,
+            )
+            .recv_timeout(WRITER_WAIT)
+            .unwrap()
+            .unwrap();
+        let change = |label, command| {
+            handle
+                .submit(tx_by(Author::User, label, vec![command]))
+                .recv_timeout(WRITER_WAIT)
+                .unwrap()
+                .unwrap();
+        };
+        let check_files = |target_present: bool| {
+            journal.flush(WRITER_WAIT).unwrap();
+            let target = dir.join(state_path(sounds[0].0));
+            if target_present {
+                assert_eq!(
+                    std::fs::read(target).expect("dormant insert state file"),
+                    sounds[0].2
+                );
+            } else {
+                assert!(!target.try_exists().unwrap());
+            }
+            assert_eq!(
+                std::fs::read(dir.join(state_path(sounds[1].0))).unwrap(),
+                sounds[1].2
+            );
+        };
+
+        check_files(true);
+        change("Remove delay", Command::RemoveInsert { insert: removed });
+        check_files(false);
+        handle.undo().recv_timeout(WRITER_WAIT).unwrap().unwrap();
+        check_files(true);
+        handle.redo().recv_timeout(WRITER_WAIT).unwrap().unwrap();
+        check_files(false);
+        handle.undo().recv_timeout(WRITER_WAIT).unwrap().unwrap();
+        // An ordinary edit must keep the restored bytes without a plugin helper to supply them.
+        change("Tempo", Command::SetTempo { bpm: 149.0 });
+        check_files(true);
+        journal.close(None, WRITER_WAIT);
+
+        let reopened = reopen_repo_with(&dir, &git_bin).unwrap().unwrap();
+        assert_eq!(reopened.head_oid.is_some(), mode == "tracked");
+        assert_eq!(reopened.content.project.tempo.bpm, 149.0);
+        assert_eq!(reopened.content.project.tracks[0].inserts, *inserts);
+        assert_eq!(reopened.content.states, sounds);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn missing_or_old_git_writes_folder_with_history_off() {
     let dir_missing = test_dir("no-git");
     let j1 = Journal::start_with(
