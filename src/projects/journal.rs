@@ -895,16 +895,24 @@ impl Worker {
         if self.head_oid.is_some() && !has_git {
             return Err("The project's Git history is missing".into());
         }
+        if has_git {
+            super::recovery::atomic_write(&path.join(".git/HEAD"), b"ref: refs/heads/main\n")
+                .map_err(|why| why.to_string())?;
+        }
         if has_git && !self.history_enabled {
             let entry = own_entry(session.project.rev, "Duplicate project");
             let offline = serde_json::to_vec(&entry).map_err(|why| why.to_string())?;
             super::recovery::atomic_write(&path.join(super::transaction::OFFLINE), &offline)
                 .map_err(|why| why.to_string())?;
         }
-        if has_git
-            && self.history_enabled
-            && let Some(head) = copy.main().map_err(String::from)?
-        {
+        if has_git && self.history_enabled {
+            let Some(head) = copy.main().map_err(String::from)? else {
+                return if self.head_oid.is_some() {
+                    Err("The project's Git branch is missing".into())
+                } else {
+                    Ok(())
+                };
+            };
             // The copy starts at committed history. The source keeps its separate index and working edits.
             copy.run(&["read-tree", &head]).map_err(String::from)?;
             if copy
