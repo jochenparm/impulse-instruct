@@ -8,12 +8,41 @@ struct Miniature {
     segments: Vec<(f32, f32, f32)>,
 }
 
+impl Miniature {
+    fn rebuild(&mut self, clip: &Arc<Clip>) {
+        self.source = Arc::downgrade(clip);
+        self.segments.clear();
+        let min = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
+        let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
+        let ticks = clip.len.max(1) as f32;
+        // Keep at most one segment per horizontal/pitch bin in a miniature;
+        // dense chords need no more paint than the space can resolve.
+        let mut bins = BTreeMap::new();
+        for n in clip.notes.iter() {
+            let x = (n.start as f32 / ticks).clamp(0.0, 1.0);
+            let end = (n.start.saturating_add(n.len) as f32 / ticks).clamp(x, 1.0);
+            let y = if max == min {
+                0.5
+            } else {
+                f32::from(max - n.pitch) / f32::from(max - min)
+            };
+            let extent = bins
+                .entry(((x * 48.0) as u8, (y * 8.0) as u8))
+                .or_insert((x, end, y));
+            extent.1 = extent.1.max(end);
+        }
+        self.segments.extend(bins.into_values());
+    }
+}
+
 /// Normalized note segments. Unchanged clips share their Arc between conductor
 /// snapshots, even when another track or the transport changes.
 #[derive(Clone, Default)]
 pub(super) struct Cache {
     view: Weak<View>,
-    notes: BTreeMap<ClipId, Miniature>,
+    notes: BTreeMap<ClipId, [Miniature; 2]>,
+    #[cfg(test)]
+    miniature_rebuilds: usize,
     previews: BTreeMap<(SceneId, TrackId), Option<Arc<Clip>>>,
     pub(super) authors: String,
     pub future_rows: Vec<Arc<Scene>>,
@@ -25,7 +54,8 @@ impl Cache {
             return;
         }
         self.view = Arc::downgrade(view);
-        self.notes.retain(|_, c| c.source.strong_count() > 0);
+        self.notes
+            .retain(|_, pair| pair.iter().any(|m| m.source.strong_count() > 0));
         self.previews.clear();
         self.future_rows.clear();
         self.future_columns.clear();
@@ -79,35 +109,20 @@ impl Cache {
     }
 
     fn miniature(&mut self, clip: &Arc<Clip>) -> &[(f32, f32, f32)] {
-        let Miniature {
-            source,
-            segments: points,
-        } = self.notes.entry(clip.id).or_default();
-        if !source.ptr_eq(&Arc::downgrade(clip)) {
-            *source = Arc::downgrade(clip);
-            points.clear();
-            let min = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
-            let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
-            let ticks = clip.len.max(1) as f32;
-            // Keep at most one segment per horizontal/pitch bin in a miniature;
-            // dense chords need no more paint than the space can resolve.
-            let mut bins = BTreeMap::new();
-            for n in clip.notes.iter() {
-                let x = (n.start as f32 / ticks).clamp(0.0, 1.0);
-                let end = (n.start.saturating_add(n.len) as f32 / ticks).clamp(x, 1.0);
-                let y = if max == min {
-                    0.5
-                } else {
-                    f32::from(max - n.pitch) / f32::from(max - min)
-                };
-                let extent = bins
-                    .entry(((x * 48.0) as u8, (y * 8.0) as u8))
-                    .or_insert((x, end, y));
-                extent.1 = extent.1.max(end);
+        let [recent, other] = self.notes.entry(clip.id).or_default();
+        let source = Arc::as_ptr(clip);
+        if recent.source.as_ptr() != source {
+            // The audible and upcoming snapshots can have different notes for the same ID.
+            std::mem::swap(recent, other);
+            if recent.source.as_ptr() != source {
+                recent.rebuild(clip);
+                #[cfg(test)]
+                {
+                    self.miniature_rebuilds += 1;
+                }
             }
-            points.extend(bins.into_values());
         }
-        points
+        &recent.segments
     }
 }
 
@@ -897,6 +912,45 @@ pub(super) fn scene_label(
 mod tests {
     use super::*;
     use crate::{conductor::Upcoming, model::Role};
+
+    #[test]
+    fn audible_and_queued_note_edits_share_their_warmed_miniatures_across_frames() {
+        let commands = serde_json::json!([
+            {"cmd": "add_track", "name": "Keys"},
+            {"cmd": "add_clip", "track": 0, "name": "Pulse",
+             "notes": [{"start": 0, "len": 240, "pitch": 60}]}
+        ]);
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Create clip".into(),
+            cmds: serde_json::from_value(commands).unwrap(),
+        };
+        let session = crate::command::apply_tx(Default::default(), &tx, 0)
+            .unwrap()
+            .session;
+        let audible = &session.project.tracks[0].clips[0];
+        let mut queued = audible.clone();
+        let clip = Arc::make_mut(&mut queued);
+        let mut note = clip.notes[0];
+        note.id = clip.next_note;
+        clip.next_note += 1;
+        note.start = 480;
+        Arc::make_mut(&mut clip.notes).push(note);
+
+        let mut cache = Cache::default();
+        for _ in 0..5 {
+            assert_eq!(cache.miniature(&queued).len(), 2);
+            assert_eq!(cache.miniature(audible).len(), 1);
+            assert_eq!(cache.miniature_rebuilds, 2);
+        }
+        // Either snapshot may survive when the scheduled edit lands or is cancelled.
+        for clip in [audible, &queued] {
+            let mut settled = cache.clone();
+            assert_eq!(settled.miniature(clip).len(), clip.notes.len());
+            assert_eq!(settled.miniature_rebuilds, 2);
+        }
+    }
 
     #[test]
     fn upcoming_new_tracks_and_scenes_are_read_from_the_future_snapshot() {
