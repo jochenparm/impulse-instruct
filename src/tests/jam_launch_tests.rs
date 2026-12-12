@@ -152,17 +152,16 @@ fn a_player_dismissed_before_another_project_opened_keeps_its_tracks_there() {
     assert_eq!(owner(), None);
 }
 
-#[test]
-fn a_section_in_seven_eight_lasts_at_least_thirty_seconds() {
-    // The band in 7/8 at 120 BPM, as hot as it goes: a bar is 1.75 s.
+/// The section the leader launches on bar 5 (index 4) as hot as it goes,
+/// with `setup` before the band plays and the clock 100 ticks before
+/// `line`: where the timeline places it and how long it lasts at 120 BPM.
+fn launched(setup: Vec<crate::command::Command>, line: f64) -> (u32, f64) {
     let conductor = spawn(Session::default(), Box::new(|_| true)).0;
-    let mut setup = band();
-    setup
-        .cmds
-        .insert(0, crate::command::Command::SetMeter { num: 7, den: 8 });
-    conductor.submit(setup).recv_timeout(WAIT).unwrap().unwrap();
-    // Just before the line of bar 5, where a four-bar section ends.
-    conductor.shared().clock.set(true, 4.0 * 3360.0 - 100.0);
+    let mut band = band();
+    let play = band.cmds.len() - 1;
+    band.cmds.splice(play..play, setup);
+    conductor.submit(band).recv_timeout(WAIT).unwrap().unwrap();
+    conductor.shared().clock.set(true, line - 100.0);
     let mut leader = leader(&conductor);
     leader.heat = 1.0;
     leader.jam = Some(Jam {
@@ -185,8 +184,34 @@ fn a_section_in_seven_eight_lasts_at_least_thirty_seconds() {
         assert!(started.elapsed() < WAIT, "the conductor never answered");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let section = conductor.view().session.project.tracks[0].timeline[0];
-    let seconds = f64::from(section.len) / 1920.0;
+    let section = *conductor.view().session.project.tracks[0]
+        .timeline
+        .last()
+        .unwrap();
+    (section.start, f64::from(section.len) / 1920.0)
+}
+
+#[test]
+fn a_section_in_seven_eight_lasts_at_least_thirty_seconds() {
+    // The band in 7/8 at 120 BPM: a bar is 1.75 s.
+    let (_, seconds) = launched(
+        vec![crate::command::Command::SetMeter { num: 7, den: 8 }],
+        4.0 * 3360.0,
+    );
+    assert!(seconds >= 30.0, "{seconds} s");
+}
+
+#[test]
+fn a_section_that_turns_to_two_four_after_its_first_bar_lasts_thirty_seconds() {
+    // Four bars of 4/4 on the timeline; the next section starts on bar 5 in
+    // 4/4 and plays 2/4 from bar 6: its bars last 2 s, then 1 s each.
+    let setup = serde_json::from_value(json!([
+        { "cmd": "set_meter_change", "bar": 6, "num": 2, "den": 4 },
+        { "cmd": "place_clip", "clip": 1, "start": 0, "len": 4 * 3840 },
+    ]))
+    .unwrap();
+    let (start, seconds) = launched(setup, 4.0 * BAR);
+    assert_eq!(start, 15_360);
     assert!(seconds >= 30.0, "{seconds} s");
 }
 

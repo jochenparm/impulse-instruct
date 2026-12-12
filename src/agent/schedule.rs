@@ -141,15 +141,18 @@ pub enum Event {
 
 /// How long a section lasts at this heat and tempo, in bars: whole phrases
 /// of four, shorter when hotter, never shorter than [`SHORTEST`].
-/// `quarters` is the length of the section's bars in quarter notes (3.5 in
-/// 7/8).
-pub fn section_bars(heat: f32, bpm: f64, quarters: f64) -> u32 {
+/// `quarters` gives the length of each of its bars (from 0) in quarter notes
+/// (3.5 in 7/8), as the meter changes along it.
+pub fn section_bars(heat: f32, bpm: f64, quarters: impl Fn(u32) -> f64) -> u32 {
     let heat = f64::from(heat.clamp(0.0, 1.0));
     let wanted = CALM_BARS + (HOT_BARS - CALM_BARS) * heat;
-    let bar_seconds = quarters.max(0.25) * 60.0 / bpm.max(1.0);
-    let floor = SHORTEST.as_secs_f64() / bar_seconds;
-    let phrases = (wanted.max(floor) / 4.0).ceil();
-    (phrases as u32 * 4).max(4)
+    let seconds = |bar| quarters(bar).max(0.25) * 60.0 / bpm.max(1.0);
+    let (mut bars, mut lasts) = (0, 0.0);
+    while f64::from(bars) < wanted || lasts < SHORTEST.as_secs_f64() - 1e-9 {
+        lasts += (bars..bars + 4).map(seconds).sum::<f64>();
+        bars += 4;
+    }
+    bars
 }
 
 /// How long to wait after `failures` failed turns in a row before starting
