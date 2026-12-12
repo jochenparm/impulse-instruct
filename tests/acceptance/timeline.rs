@@ -325,6 +325,42 @@ fn ci_next_timeline_refused_move_keeps_selection() {
             && project["undo"] == "Remove placement")
             .then_some(())
     });
+
+    app.click(&app.by_id(&format!("timeline.placement.{track}.{bar}")));
+    let placements = || {
+        app.click(&app.by_id("timeline.arrange"));
+        app.click(&app.by_id("timeline.placement"));
+    };
+    placements();
+    let start = 5760;
+    app.click(&app.by_id("timeline.placement.start"));
+    app.key("ctrl+a");
+    app.type_text("5760");
+    app.key("Return");
+    assert_eq!(
+        app.by_id("timeline.placement.start").value.as_deref(),
+        Some("5760")
+    );
+    app.click(&app.by_id("timeline.placement.edit"));
+    app.until(
+        "the placement moves to the start entered in Arrange",
+        5.0,
+        |app| {
+            (app.get("/api/project").1["project"]["tracks"][0]["timeline"]
+                == json!([{"clip":clip,"start":start,"len":bar}]))
+            .then_some(())
+        },
+    );
+    placements();
+    app.click(&app.by_id("timeline.placement.remove"));
+    app.until(
+        "the moved placement remains selected for Remove",
+        5.0,
+        |app| {
+            (app.get("/api/project").1["project"]["tracks"][0]["timeline"] == json!([]))
+                .then_some(())
+        },
+    );
 }
 
 #[test]

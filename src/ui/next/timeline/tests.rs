@@ -324,6 +324,68 @@ fn placement_replies_follow_only_the_edit_that_is_still_selected() {
 }
 
 #[test]
+fn a_placement_reply_keeps_the_chosen_paste_position_and_later_field_edits() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Loop"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960},
+            {"cmd":"place_clip","clip":1,"start":7680,"len":960}
+        ]),
+    );
+    let track = TrackId(0);
+    let mut timeline = Timeline::default();
+    let mut selection = EditSelection::default();
+    for (destination, later_fields) in [
+        (960, None),
+        (1920, Some((3840, 480))),
+        (7680, None),
+        (7680, Some((5760, 240))),
+    ] {
+        let frame = handle.view();
+        let placements = &frame.session.project.track(track).unwrap().timeline;
+        let old = placements[0];
+        let stationary = placements[1];
+        let new = Placement {
+            start: destination,
+            ..old
+        };
+        let (_, clip) = frame.session.project.clip(old.clip).unwrap();
+        selection.placement(track, old, false);
+        selection.choose_insertion(&frame.session.project, destination);
+        (timeline.cursor, timeline.len) = (destination, old.len);
+        timeline.edit(&handle, frame.epoch(), track, clip, old, new);
+        external_edit(&handle, json!([{"cmd":"stop"}]));
+        let after = handle.view();
+        let refused = destination == stationary.start;
+        let expected = if refused { old } else { new };
+        assert_eq!(
+            after.session.project.track(track).unwrap().timeline,
+            [expected, stationary]
+        );
+
+        if let Some((tick, len)) = later_fields {
+            selection.choose_insertion(&after.session.project, tick);
+            (timeline.cursor, timeline.len) = (tick, len);
+        }
+        let chosen_cursor = selection.cursor;
+        let draft = timeline.placement_fields();
+        let mut window = WindowState::default();
+        timeline.refresh_selection(&after, 0.0, &mut selection, &mut window);
+        assert_eq!(selection.items, Items::Placements(vec![(track, expected)]));
+        assert_eq!(selection.focus, Selection::Clip(track, new.clip));
+        assert_eq!(selection.cursor, chosen_cursor);
+        assert_eq!(timeline.message.contains("overlap"), refused);
+        assert_eq!(timeline.placement_fields(), draft);
+    }
+}
+
+#[test]
 fn a_delayed_move_receipt_follows_a_renamed_clip_after_an_unrelated_undo() {
     use crate::{command::Session, conductor};
     use serde_json::json;
