@@ -109,9 +109,17 @@ fn ci_next_stage_room() {
             json!({"cmd":"set_scene_clip","scene":1,"track":track,"clip":clip}),
         );
         if owner != "Keys" {
+            let prepared = command(
+                &app,
+                json!({
+                    "cmd": "add_clip", "track": track, "name": format!("Drop preview {name}"),
+                    "bars": 2, "notes": &notes[..2 * pitches.len()]
+                }),
+            );
+            let drop_clip = prepared["created"][0]["clip"].as_u64().unwrap();
             command(
                 &app,
-                json!({"cmd":"set_scene_clip","scene":2,"track":track,"clip":clip}),
+                json!({"cmd":"set_scene_clip","scene":2,"track":track,"clip":drop_clip}),
             );
         }
     }
@@ -144,13 +152,29 @@ fn ci_next_stage_room() {
         15.0,
         |a| {
             let t = a.tree();
-            (t.by_id("stage.current")?.name()? == "Build"
+            let ready = t.by_id("stage.current")?.name()? == "Build"
                 && t.by_id("stage.next")?.name()? == "Drop"
                 && t.by_id("stage.agent.Drummer.delivery")?.name()? == "Drop · ready"
                 && t.by_id("stage.agent.Bassist.delivery")?.name()? == "Drop · ready"
                 && t.by_id("stage.agent.Keys.delivery")?.name()? == "Drop · owes a part"
-                && t.by_id("stage.countdown")?.name()?.contains("at bar"))
-            .then_some(())
+                && t.by_id("stage.countdown")?.name()?.contains("at bar");
+            if !ready {
+                return None;
+            }
+            for name in [
+                "Drop preview Kick",
+                "Drop preview Hats",
+                "Drop preview Bass",
+            ] {
+                assert!(t.find(name).is_some(), "missing prepared clip {name}");
+            }
+            for name in ["Four on the floor", "Open hats", "Octave bounce"] {
+                assert!(
+                    t.find(name).is_none(),
+                    "Stage still previews playing clip {name}"
+                );
+            }
+            Some(())
         },
     );
     let landing = app
