@@ -1,8 +1,10 @@
+mod pointer;
+
 use super::{
     Axis, ClipView, Viewport, control,
     ghosts::Change,
     keyboard, kit, scale,
-    time::{Rows, described, marked, primary_press},
+    time::{Rows, described, marked},
     tokens,
 };
 use crate::{
@@ -20,7 +22,10 @@ use std::{cell::Cell, collections::BTreeSet};
 
 enum Motion {
     Notes(Drag),
-    Box { origin: Pos2, additive: bool },
+    Box {
+        origin: Pos2,
+        click_start: Option<f64>,
+    },
 }
 
 struct PitchEdit {
@@ -35,7 +40,7 @@ pub(super) struct Roll {
     last_key: Option<(Option<crate::model::Key>, bool)>,
     previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
-    empty_click: bool,
+    empty_click: Option<(Pos2, f64)>,
     show_inspector: bool,
     pending: Option<(Field, f64)>,
     edits: Vec<PitchEdit>,
@@ -76,6 +81,14 @@ fn still_editable(drag: &Drag, clip: &Clip) -> bool {
             Gesture::Draw => true,
             Gesture::Move(n) | Gesture::Resize(n) => n.start < clip.len && clip.notes.contains(&n),
         }
+}
+
+fn note_at(clip: &Clip, rows: &Rows, axis: Axis, pos: Pos2) -> Option<(Note, Rect)> {
+    clip.notes.iter().rev().find_map(|n| {
+        note_rect(rows, axis, n)
+            .filter(|r| r.contains(pos))
+            .map(|r| (*n, r))
+    })
 }
 
 fn box_notes(clip: &Clip, rows: &Rows, axis: Axis, selection: Rect) -> BTreeSet<u32> {
@@ -140,7 +153,7 @@ impl Roll {
 
     pub fn cancel_gesture(&mut self) {
         self.motion = None;
-        self.empty_click = false;
+        self.empty_click = None;
         self.keyboard.release();
     }
     pub fn finish(&mut self) {
@@ -202,7 +215,6 @@ impl Roll {
         }
         let original = selection.note_ids(clip.id);
         let mut selected_ids = original.clone();
-        let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
         let keys = tokens::KEYBOARD_WIDTH.min(ui.available_width() / 4.0);
         view.ruler(ui, ctx, zoom, keys, 0.0);
@@ -312,112 +324,12 @@ impl Roll {
             FontId::proportional(tokens::CAPTION),
             tokens::TEXT_MUTED,
         );
-        let (position, released, two_clicks, mods) = ui.input(|i| {
-            let mut releases = i.events.iter().filter_map(|e| match e {
-                egui::Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => Some(*pos),
-                _ => None,
-            });
-            let first = releases.next();
-            (
-                first.or_else(|| i.pointer.interact_pos()),
-                first.is_some(),
-                releases.next().is_some(),
-                i.modifiers,
-            )
-        });
-        let hit = |pos: Pos2| {
-            clip.notes.iter().rev().find_map(|n| {
-                note_rect(&rows, axis, n)
-                    .filter(|r| r.contains(pos))
-                    .map(|r| (*n, r))
-            })
-        };
-        let cell = |pos: Pos2| (axis.tick(pos.x, clip.len), rows.pitch(pos));
-        let draw = |p| {
-            let (tick, pitch) = cell(p);
-            let pitch = ctx
-                .key
-                .map_or(pitch, |k| music::snap_to_scale(pitch, k.root, k.scale));
-            Motion::Notes(Drag {
-                from: (tick, pitch),
-                gesture: Gesture::Draw,
-                grid: snap,
-            })
-        };
-        if let Some(p) = primary_press(&response).filter(|p| rect.contains(*p)) {
-            // A new gesture owns selection. Retain all earlier replies so a
-            // refused pitch edit can still explain why no notes were changed.
-            for edit in &mut self.edits {
-                edit.select_created = false;
-            }
-            self.drawn_note = None;
-            self.pending = None;
-            self.motion = if let Some((n, r)) = hit(p) {
-                cursor = Some(n.start);
-                if mods.command || mods.shift {
-                    if !selected_ids.remove(&n.id) {
-                        selected_ids.insert(n.id);
-                    }
-                    None
-                } else {
-                    if !selected_ids.contains(&n.id) {
-                        selected_ids = BTreeSet::from([n.id]);
-                    }
-                    let gesture = if resize_handle(axis, &n, r).is_some_and(|edge| edge.contains(p))
-                    {
-                        Gesture::Resize(n)
-                    } else {
-                        Gesture::Move(n)
-                    };
-                    Some(Motion::Notes(Drag {
-                        from: cell(p),
-                        gesture,
-                        grid: snap,
-                    }))
-                }
-            } else {
-                cursor = Some(cell(p).0 / snap * snap);
-                if !mods.shift {
-                    selected_ids.clear();
-                }
-                Some(if self.draw && !mods.shift {
-                    draw(p)
-                } else {
-                    Motion::Box {
-                        origin: p,
-                        additive: mods.shift,
-                    }
-                })
-            };
-        }
-        if released {
-            let previous = std::mem::take(&mut self.empty_click);
-            if let Some(Motion::Box {
-                origin,
-                additive: false,
-            }) = self.motion
-                && response.clicked_by(PointerButton::Primary)
-            {
-                // egui can count a recent click elsewhere as the first of a triple.
-                let repeated = response.double_clicked_by(PointerButton::Primary)
-                    || response.triple_clicked_by(PointerButton::Primary);
-                if repeated && (previous || two_clicks) {
-                    self.motion = Some(draw(origin));
-                } else {
-                    self.empty_click = true;
-                }
-            }
-        }
+        let (cursor, position) = self.pointer(&response, ctx, &rows, axis, snap, &mut selected_ids);
         crate::ui::next::context::show(
             &response,
             ctx.project,
             |p| {
-                hit(p).map(|(n, _)| {
+                note_at(clip, &rows, axis, p).map(|(n, _)| {
                     crate::ui::next::context::Target::Note(ctx.track.id, clip.id, n.id, n.start)
                 })
             },
@@ -554,28 +466,16 @@ impl Roll {
                         Stroke::new(tokens::HAIRLINE, tokens::TEXT),
                         StrokeKind::Inside,
                     );
-                    if released {
-                        selected_ids.extend(box_notes(clip, &rows, axis, border));
-                    }
                 }
                 Motion::Notes(drag) => {
-                    let to = cell(rect.clamp(p));
-                    if let Some(mut cmd) = drag.edit(clip, to) {
+                    let p = rect.clamp(p);
+                    let to = (axis.tick(p.x, clip.len), rows.pitch(p));
+                    if let Some(cmd) = self.command(ctx, drag, to, &selected_ids) {
                         let mut preview = None;
-                        match &mut cmd {
+                        match &cmd {
                             Command::MoveNotes {
-                                ids,
-                                ticks,
-                                semitones,
-                                ..
+                                ticks, semitones, ..
                             } => {
-                                *ids = selected_ids.iter().copied().collect();
-                                let anchor = match drag.gesture {
-                                    Gesture::Move(note) => ctx.key.map(|key| (note.pitch, key)),
-                                    _ => None,
-                                };
-                                (*ticks, *semitones) =
-                                    movement(clip, &selected_ids, *ticks, *semitones, anchor);
                                 for n in clip.notes.iter().filter(|n| selected_ids.contains(&n.id))
                                 {
                                     let moved = Note {
@@ -601,16 +501,9 @@ impl Roll {
                             Command::AddNotes { notes, .. } => {
                                 let note = &notes[0];
                                 preview = Some((note.start, note.len, note.pitch));
-                                if let Some(quality) = self.tools.chord {
-                                    cmd = Command::StampChord {
-                                        clip: clip.id,
-                                        at: note.start,
-                                        len: note.len,
-                                        root: note.pitch,
-                                        quality,
-                                        velocity: note.vel.unwrap_or(100),
-                                    };
-                                }
+                            }
+                            Command::StampChord { at, len, root, .. } => {
+                                preview = Some((*at, *len, *root));
                             }
                             _ => {}
                         }
@@ -638,56 +531,9 @@ impl Roll {
                                 );
                             }
                         }
-                        if released
-                            && (matches!(drag.gesture, Gesture::Draw) || response.drag_stopped())
-                            && !matches!(
-                                cmd,
-                                Command::MoveNotes {
-                                    ticks: 0,
-                                    semitones: 0,
-                                    ..
-                                }
-                            )
-                        {
-                            let drawing = matches!(drag.gesture, Gesture::Draw);
-                            let pitch_edit = drawing
-                                || matches!(drag.gesture, Gesture::Move(_)) && to.1 != drag.from.1;
-                            let key = ctx.key;
-                            let id = clip.id;
-                            let target = clip.allocation.clone();
-                            let label = match cmd {
-                                Command::StampChord { .. } => "Stamp chord",
-                                Command::AddNotes { .. } => "Draw note",
-                                _ => "Edit piano roll",
-                            };
-                            let reply = ctx.handle.submit_checked(
-                                ctx.epoch,
-                                Transaction {
-                                    author: Author::User,
-                                    at: At::Now,
-                                    label: label.into(),
-                                    cmds: vec![cmd],
-                                },
-                                "The clip or project key changed. Repeat the note edit.",
-                                move |project| {
-                                    (!pitch_edit || project.key == key)
-                                        && project.clip(id).is_some_and(|(_, c)| {
-                                            std::sync::Arc::ptr_eq(&target, &c.allocation)
-                                        })
-                                },
-                            );
-                            self.draw_error = None;
-                            self.edits.push(PitchEdit {
-                                reply,
-                                select_created: drawing,
-                            });
-                        }
                     }
                 }
             }
-        }
-        if released || !ui.input(|i| i.pointer.primary_down()) {
-            self.motion = None;
         }
         if selected_ids != original || cursor.is_some() {
             let at = cursor
