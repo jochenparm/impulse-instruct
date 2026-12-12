@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Anonymise logs and command output before they are posted in public.
+
+    scripts/scrub < log > public.txt
+    scripts/scrub [--check] [--trim N] file...
+
+Paths, names, devices, addresses, process numbers and times of day become
+placeholders. Then nothing is printed (exit 2, reasons on stderr) if a home
+path, the user or host name, a secret or a dollar amount is still there.
+"""
+
+import argparse
+import getpass
+import ipaddress
+import os
+import re
+import socket
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+PLACEHOLDERS = {"user", "host", "machine-id", "device", "ip", "mac", "email", "pid", "private", "worktree", "n"}
+PART = r"[^/\s'\"`:;,()<>\[\]]"  # one character of a path component
+
+
+def _read(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def cards(text):
+    """Sound card ids and names from /proc/asound/cards."""
+    names = []
+    for line in text.splitlines():
+        head = re.match(r"\s*\d+\s+\[(.+?)\s*\]:\s*\S+\s+-\s+(.+)", line)
+        if head:
+            names += [head[1], head[2].strip()]
+        elif line.strip() and not line.startswith("---"):
+            names.append(line.strip())
+    return names
+
+
+def seq_clients(text):
+    """ALSA sequencer client names from /proc/asound/seq/clients, but the kernel's and ours."""
+    names = re.findall(r'^Client\s+\d+\s*:\s*"(.*)"', text, re.M)
+    return [n for n in names if n not in ("System", "Midi Through") and not n.startswith(("km_", "Kapellmeister"))]
+
+
+def identity():
+    """What identifies this machine; the functions that scrub and refuse are pure."""
+    homes = {os.environ.get("HOME", ""), os.path.expanduser("~")}
+    users = {os.environ.get("USER", "")}
+    try:
+        users.add(getpass.getuser())
+    except (OSError, KeyError):
+        pass
+    host = socket.gethostname()
+    here = Path(__file__).resolve().parent
+    try:
+        listing = subprocess.run(["git", "-C", str(here), "worktree", "list", "--porcelain"],
+                                 capture_output=True, text=True).stdout
+    except OSError:
+        listing = ""
+    trees = re.findall(r"^worktree (.+)$", listing, re.M) or [str(here.parent)]
+    keep = lambda values: sorted(v for v in values if v and v != "localhost")
+    return dict(
+        homes=sorted(h for h in homes if h not in ("", "/")),
+        users=keep(users),
+        hosts=keep({host, host.split(".")[0]}),
+        machine_ids=keep({_read("/etc/machine-id").strip()}),
+        repo=trees[0],
+        worktrees=trees[1:],
+        devices=cards(_read("/proc/asound/cards")) + seq_clients(_read("/proc/asound/seq/clients")),
+    )
+
+
+def _words(values, flags=0):
+    """Whole-word occurrences of any of the values, longest first; a placeholder's word is no name."""
+    values = sorted({v for v in values if v and v.lower() not in PLACEHOLDERS}, key=len, reverse=True)
+    if not values:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9])" % "|".join(map(re.escape, values)), flags)
+
+
+def _replace(text, values, placeholder, flags=0):
+    pattern = _words(values, flags)
+    return pattern.sub(placeholder, text) if pattern else text
+
+
+def paths(text, ident):
+    """Worktrees become <worktree>, the checkout relative paths, home directories ~."""
+    homes = sorted(ident["homes"], key=len, reverse=True)
+
+    def forms(path):
+        return {path} | {"~" + path[len(h):] for h in homes if path.startswith(h + "/")}
+
+    for tree in sorted(ident["worktrees"], key=len, reverse=True):
+        for form in forms(tree):
+            text = re.sub(re.escape(form) + r"(?![\w.+@-])", "<worktree>", text)
+    text = re.sub(r"(?<![\w.~+@/-])[\w.~+@/-]*\.worktrees/[\w.+@-]+", "<worktree>", text)
+    for form in forms(ident["repo"]):
+        text = re.sub(re.escape(form) + r"/(?=[\w.+@-])", "", text)
+        text = re.sub(re.escape(form) + r"/?(?![\w.+@-])", ".", text)
+    for home in homes:
+        text = re.sub(re.escape(home) + r"(?![\w.+@-])", "~", text)
+    return re.sub(rf"/(?:home|Users)/{PART}+", "~", text)
+
+
+def names(text, ident):
+    text = _replace(text, ident["hosts"], "<host>", re.I)
+    text = _replace(text, ident["users"], "<user>", re.I)
+    return _replace(text, ident["machine_ids"], "<machine-id>", re.I)
+
+
+PRIVATE = re.compile(
+    r"(?:(?<![\w.~+@<>/-])(?:[\w.~+@<>/-]*/)?\.git/hazy-launching-bird|/tmp/(?:claude|km)-[^/\s'\"`]*"
+    rf"|~/\.local/state/kapellmeister|~/\.kapellmeister)(?![\w.+@-])((?:/{PART}+)*)/?"
+)
+
+
+def private(text):
+    """Squad and scratch locations: <private> and only their last component."""
+    return PRIVATE.sub(lambda m: "<private>" + ("/" + m[1].rsplit("/", 1)[1] if m[1] else ""), text)
+
+
+def devices(text, ident):
+    found = ident["devices"]
+    text = _replace(text, found + [names(n, ident) for n in found], "<device>")
+    text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
+    text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
+    return re.sub(r"(?i)\b((?:id_)?serial(?:_short|[ _]?number)?[ \t]*[:=][ \t]*)[^\s,;'\"]+", r"\1<device>", text)
+
+
+def _ipv6(m):
+    core = m[0].rstrip(".")
+    if core.count(":") < 2 or not re.search(r"\d", core):
+        return m[0]
+    try:
+        ip = ipaddress.IPv6Address(core)
+    except ValueError:
+        return m[0]
+    return m[0] if ip.is_loopback or ip.is_unspecified else "<ip>" + m[0][len(core):]
+
+
+def _ipv4(m):
+    try:
+        ipaddress.IPv4Address(m[0])
+    except ValueError:
+        return m[0]
+    return m[0] if m[0] in ("127.0.0.1", "0.0.0.0") else "<ip>"
+
+
+def network(text):
+    text = re.sub(r"(?<![\w:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![\w:-])", "<mac>", text)
+    text = re.sub(r"(?<![\w:.])[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?![\w:])", _ipv6, text)
+    text = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)", _ipv4, text)
+    return re.sub(r"(?<![\w.+>-])(?:<[\w-]+>|[\w.+-])+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}(?![\w-])", "<email>", text)
+
+
+def processes(text):
+    text = re.sub(r"(?i)\b(pid[ \t]*[=:]?[ \t]*)\d+\b", r"\1<pid>", text)
+    text = re.sub(r"(?<=[\w.-])\[\d+\](?=[:\s]|\Z)", "[<pid>]", text)
+    return re.sub(r"(\bDISPLAY=|\bXvfb[ \t]+|-display[ \t]+):\d+", r"\1:<n>", text)
+
+
+TIME = re.compile(
+    r"(?<![\d:.])(?:(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<time>\d{2}:\d{2}:\d{2})"
+    r"|(?P<bdate>\d{8})[T-](?P<btime>\d{6})(?!\d)|(?P<only>\d{2}:\d{2}:\d{2}))"
+    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|[+-]\d{2}:?\d{2})?(?![\d:])"
+)
+
+
+def _when(m):
+    """(day number or None, seconds into the day, the zone's seconds east of UTC)."""
+    h, mi, s = (int(x) for x in re.findall(r"\d\d", m["time"] or m["btime"] or m["only"]))
+    if h > 23 or mi > 59 or s > 60:
+        raise ValueError
+    zone = re.sub(r"\D", "", m["tz"] or "") or "0000"
+    east = (int(zone[:2]) * 3600 + int(zone[2:]) * 60) * (-1 if m["tz"][0] == "-" else 1) if m["tz"] else 0
+    day = re.sub(r"\D", "", m["date"] or m["bdate"] or "")
+    day = date(int(day[:4]), int(day[4:6]), int(day[6:])).toordinal() if day else None
+    return day, h * 3600 + mi * 60 + s + float("0." + (m["frac"] or "0")), east
+
+
+def times(text):
+    """Times of day become seconds after the first one; dates alone stay."""
+    base = None
+
+    def offset(m):
+        nonlocal base
+        try:
+            when = _when(m)
+        except ValueError:
+            return m[0]
+        base = base or when
+        (day, secs, east), (bday, bsecs, beast) = when, base
+        if day is None or bday is None:  # a clock time alone: compare the clocks as written
+            return f"{secs - bsecs:+.3f}s"
+        return f"{(day - bday) * 86400 + secs - east - bsecs + beast:+.3f}s"
+
+    return TIME.sub(offset, text)
+
+
+def scrub(text, ident):
+    text = paths(text, ident)
+    text = names(text, ident)
+    text = private(text)
+    text = devices(text, ident)
+    text = network(text)
+    text = processes(text)
+    return times(text)
+
+
+HASH = re.compile(r"(?<![A-Za-z0-9])[0-9a-f]{7,40}(?![A-Za-z0-9])")
+SECRETS = [
+    ("an OpenAI or Anthropic key", re.compile(r"\bsk-[\w-]{20,}")),
+    ("a GitHub token", re.compile(r"\b(?:gh[pousr]_|github_pat_)\w{10,}")),
+    ("a bearer token", re.compile(r"(?i)\bBearer[ \t]+(?=[\w.~+/=-]*\d)[\w.~+/=-]{8,}")),
+    ("an API key or token with a value",
+     re.compile(r"\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|KAPELLMEISTER_API_TOKEN)[ \t]*=[ \t]*['\"]?[^\s'\"]")),
+    ("a dollar amount (spend)", re.compile(r"\$[ \t]?\d[\d,]*\.\d\d")),
+]
+
+
+def _base64(line):
+    """A run of 40 or more base64 characters, commit hashes aside, with a digit and a letter."""
+    runs = re.findall(r"[A-Za-z0-9+/]{40,}", HASH.sub(" ", line))
+    return any(re.search(r"\d", r) and re.search(r"[A-Za-z]", r) for r in runs)
+
+
+def refusals(text, ident):
+    """(line number, reason) for everything that must not be posted."""
+    checks = [(why, p.search) for why, p in SECRETS] + [("a long base64 run (a secret?)", _base64)]
+    if ident["homes"]:
+        checks.append(("the home directory", re.compile("|".join(map(re.escape, ident["homes"]))).search))
+    for why, values in (("the user name", ident["users"]), ("the host name", ident["hosts"])):
+        pattern = _words(values, re.I)
+        if pattern:
+            checks.append((why, pattern.search))
+    return [(n, why) for n, line in enumerate(text.splitlines(), 1) for why, found in checks if found(line)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Anonymise logs before they are posted in public.")
+    parser.add_argument("--check", action="store_true", help="only say whether the input would be refused")
+    parser.add_argument("--trim", type=int, metavar="N", help="keep only the last N lines after scrubbing")
+    parser.add_argument("files", nargs="*", help="read these instead of standard input")
+    args = parser.parse_args()
+    if args.trim is not None and args.trim < 0:
+        parser.error("--trim needs N >= 0")
+    try:
+        if args.files:
+            text = "".join(Path(f).read_bytes().decode("utf-8", "replace") for f in args.files)
+        else:
+            text = sys.stdin.buffer.read().decode("utf-8", "replace")
+    except OSError as e:
+        sys.exit(f"scrub: {e}")
+    ident = identity()
+    out = scrub(text, ident)
+    if args.trim is not None:
+        lines = out.splitlines(keepends=True)
+        out = "".join(lines[len(lines) - args.trim:] if args.trim < len(lines) else lines)
+    found = refusals(out, ident)
+    if found:
+        print("scrub: refused, nothing printed. Remove these and run again:", file=sys.stderr)
+        for n, why in found:
+            print(f"  line {n}: {why}", file=sys.stderr)
+        sys.exit(2)
+    if not args.check:
+        sys.stdout.write(out)
+
+
+if __name__ == "__main__":
+    main()
