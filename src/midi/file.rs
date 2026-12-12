@@ -243,6 +243,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             .checked_add(1)
             .ok_or("Too many MIDI notes")?;
         track.clips.push(Arc::new(Clip {
+            allocation: Default::default(),
             id: clip,
             name: lane.name,
             len: lane.len,

@@ -22,6 +22,7 @@ pub(super) fn apply(
             writable(&project, author, track, None)?;
             let id = ClipId(project.next_id);
             let copy = Clip {
+                allocation: Default::default(),
                 id,
                 name: numbered(&source.name, &track.clips),
                 ..Clip::clone(source)
@@ -253,6 +254,7 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         })
     });
     let second = Clip {
+        allocation: Default::default(),
         id,
         name,
         len: clip.len - at,

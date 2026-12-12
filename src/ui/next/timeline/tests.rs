@@ -23,6 +23,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         offset: 0,
     };
     let clip = Arc::new(Clip {
+        allocation: Default::default(),
         id: source.clip,
         name: "Loop".into(),
         len: source.len,
@@ -320,6 +321,61 @@ fn placement_replies_follow_only_the_edit_that_is_still_selected() {
         );
         assert_eq!(timeline.placement_fields(), fields, "{case}");
     }
+}
+
+#[test]
+fn a_delayed_move_receipt_follows_a_renamed_clip_after_an_unrelated_undo() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Loop"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960}
+        ]),
+    );
+    let frame = handle.view();
+    let track = TrackId(0);
+    let old = frame.session.project.track(track).unwrap().timeline[0];
+    let new = Placement { start: 960, ..old };
+    let (_, original) = frame.session.project.clip(old.clip).unwrap();
+    let mut timeline = Timeline::default();
+    let mut selection = EditSelection::default();
+    selection.placement(track, old, false);
+    timeline.follow_placement(&selection);
+    timeline.edit(&handle, frame.epoch(), track, original, old, new);
+
+    external_edit(
+        &handle,
+        json!([{"cmd":"rename_clip","clip":old.clip,"name":"Verse"}]),
+    );
+    let renamed_frame = handle.view();
+    let (_, renamed) = renamed_frame.session.project.clip(old.clip).unwrap();
+    assert!(!Arc::ptr_eq(original, renamed));
+    external_edit(&handle, json!([{"cmd":"add_track","name":"Keys"}]));
+    assert_eq!(handle.view().session.project.tracks.len(), 2);
+    assert!(
+        handle
+            .undo()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_some()
+    );
+    let after = handle.view();
+    assert_eq!(after.session.project.tracks.len(), 1);
+    assert_eq!(after.session.project.track(track).unwrap().timeline, [new]);
+    let (_, live) = after.session.project.clip(old.clip).unwrap();
+    assert_eq!(live.name, "Verse");
+    assert!(Arc::ptr_eq(renamed, live));
+
+    let mut window = WindowState::default();
+    timeline.refresh_selection(&after, 0.0, &mut selection, &mut window);
+    assert_eq!(selection.items, Items::Placements(vec![(track, new)]));
+    assert_eq!(timeline.placement_fields(), (960, new.len));
 }
 
 #[test]

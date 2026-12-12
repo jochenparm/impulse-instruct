@@ -129,10 +129,10 @@ struct PlacementEdit {
 }
 
 impl PlacementEdit {
-    fn visible_in(&self, project: &Project, history_moved: bool) -> bool {
+    fn visible_in(&self, project: &Project) -> bool {
         project.clip(self.new.clip).is_some_and(|(owner, clip)| {
             owner.id == self.track
-                && (!history_moved || Arc::ptr_eq(clip, &self.clip))
+                && clip.same_instance(&self.clip)
                 && owner.timeline.contains(&self.new)
         })
     }
@@ -558,17 +558,14 @@ impl Timeline {
             if view.session.project.rev < rev {
                 return true;
             }
-            // Clip IDs survive edits such as Rename. Only a history move can reuse
-            // an ID within this project; then require the original allocation.
-            let history_moved = view.cursor_revision > rev;
-            if edit.visible_in(view.project_at(tick), history_moved) {
+            if edit.visible_in(view.project_at(tick)) {
                 selection.placement(edit.track, edit.new, false);
                 if same_fields {
                     (self.cursor, self.len) = (edit.new.start, edit.new.len);
                 }
                 return false;
             }
-            edit.visible_in(&view.session.project, history_moved)
+            edit.visible_in(&view.session.project)
         });
     }
 
