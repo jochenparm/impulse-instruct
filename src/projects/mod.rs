@@ -6,6 +6,7 @@ pub mod file;
 pub mod folder;
 pub mod git;
 mod git_lock;
+pub(crate) mod history;
 pub mod journal;
 mod lifecycle;
 pub mod recovery;
@@ -250,14 +251,19 @@ impl Handle {
         let update = source
             .as_mut()
             .map_or(sound::SoundUpdate::Stored, sound::SoundUpdate::captured);
+        let mut accepted_rev = rev;
         let next = self.0.directory.duplicate(name, |stage| {
-            self.0
-                .conductor
-                .duplicate_project(rev, stamp, update, stage.to_owned())
+            let (written, receipt) =
+                self.0
+                    .conductor
+                    .duplicate_project(rev, stamp, update, stage.to_owned());
+            written
                 .recv()
-                .map_err(|_| journal::WRITER_STOPPED.to_owned())?
+                .map_err(|_| journal::WRITER_STOPPED.to_owned())??;
+            accepted_rev = receipt.recv().map_err(|e| e.to_string())?.0;
+            Ok(())
         })?;
-        self.install(&next, author, Some(rev))
+        self.install(&next, author, Some(accepted_rev))
     }
 
     pub fn rename(&self, name: &str) -> Result<String, String> {
@@ -450,5 +456,79 @@ fn a_stopped_project_writer_reports_the_same_reason_at_checkpoint() {
             .unwrap()
             .is_some()
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn an_evicted_step_loads_off_the_conductor_and_cannot_replace_a_new_edit() {
+    use crate::command::{At, Author, Command, Session, Transaction};
+    use crossbeam_channel::bounded;
+    if !std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let conductor = conductor::spawn(Session::default(), Box::new(|_| true)).0;
+    let projects = Handle::start(conductor.clone(), home.clone()).unwrap();
+    let wait = Duration::from_secs(30);
+    let edit = |bpm| {
+        conductor
+            .submit(Transaction {
+                at: At::Now,
+                author: Author::Api,
+                label: format!("Tempo {bpm}"),
+                cmds: vec![Command::SetTempo { bpm }],
+            })
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+    };
+    edit(91.0);
+    let old = conductor.view().current_step;
+    for n in 0..=conductor::UNDO_DEPTH {
+        edit(100.0 + (n % 40) as f64);
+    }
+    let journal = projects.active().journal;
+    journal.flush(wait).unwrap();
+    let view = conductor.view();
+    assert!(
+        !view
+            .history_tree
+            .iter()
+            .find(|step| step.id == old)
+            .unwrap()
+            .has_snapshot
+    );
+
+    let (entered, waiting) = bounded(1);
+    let (release, paused) = bounded(1);
+    journal
+        .sender()
+        .send(journal::JournalEvent::LoadStep(
+            old,
+            Box::new(move |loaded| {
+                assert_eq!(loaded.unwrap().project.tempo.bpm, 91.0);
+                entered.send(()).unwrap();
+                paused
+                    .recv_timeout(wait)
+                    .expect("conductor remains available during history read");
+            }),
+        ))
+        .unwrap();
+    waiting.recv_timeout(wait).unwrap();
+    let going = conductor.go_to(old);
+    edit(177.0);
+    release.send(()).unwrap();
+    assert!(going.recv_timeout(wait).unwrap().is_none());
+    assert_eq!(conductor.view().session.project.tempo.bpm, 177.0);
+    assert!(conductor.go_to(old).recv_timeout(wait).unwrap().is_some());
+    assert_eq!(conductor.view().current_step, old);
+    assert_eq!(conductor.view().session.project.tempo.bpm, 91.0);
+    projects.close(wait).unwrap();
+    drop(projects);
     std::fs::remove_dir_all(home).unwrap();
 }

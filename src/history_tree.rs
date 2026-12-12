@@ -108,6 +108,16 @@ impl<T> HistoryTree<T> {
     /// A tree with only its root, the cursor. `journaled`: the steps are kept
     /// elsewhere too, so [`HistoryTree::prune_unreachable`] keeps every record.
     pub fn new(label: impl Into<String>, rev: u64, state: T, journaled: bool) -> Self {
+        Self::new_at(0, label, rev, state, journaled)
+    }
+
+    pub(crate) fn new_at(
+        id: u64,
+        label: impl Into<String>,
+        rev: u64,
+        state: T,
+        journaled: bool,
+    ) -> Self {
         let root = Node {
             parent: None,
             children: Vec::new(),
@@ -118,10 +128,10 @@ impl<T> HistoryTree<T> {
             state: Some(state),
         };
         Self {
-            nodes: BTreeMap::from([(0, root)]),
-            root: 0,
-            cursor: 0,
-            next_id: 1,
+            nodes: BTreeMap::from([(id, root)]),
+            root: id,
+            cursor: id,
+            next_id: id + 1,
             journaled,
         }
     }
@@ -229,6 +239,42 @@ impl<T> HistoryTree<T> {
         self.nodes.insert(id, node);
         self.cursor = id;
         id
+    }
+
+    /// Reserve an ID for a capture leaving this cursor. The capture can finish after a move.
+    pub(crate) fn reserve(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Install a timely source capture without changing the state under the cursor.
+    pub(crate) fn add_capture(&mut self, parent: u64, id: u64, rev: u64, state: T) {
+        if id >= self.next_id || self.nodes.contains_key(&id) {
+            return;
+        }
+        let Some(node) = self.nodes.get_mut(&parent) else {
+            return;
+        };
+        let at = node.children.partition_point(|&c| c < id);
+        let newest = at == node.children.len();
+        node.children.insert(at, id);
+        if newest {
+            node.last_child = Some(id);
+        }
+        self.nodes.insert(
+            id,
+            Node {
+                parent: Some(parent),
+                children: Vec::new(),
+                last_child: None,
+                author: Author::User,
+                label: "Capture plugin sounds".into(),
+                rev,
+                state: Some(state),
+            },
+        );
+        self.point_ancestors_at(self.cursor);
     }
 
     /// The cursor to its parent, which remembers the child it was left from.

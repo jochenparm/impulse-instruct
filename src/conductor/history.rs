@@ -61,6 +61,17 @@ impl Sounds {
         }
     }
 
+    pub(crate) fn after_capture(
+        &self,
+        project: &Project,
+        update: &crate::projects::sound::SoundUpdate,
+    ) -> Option<Self> {
+        let captured = CapturedSounds::from_update(update)?;
+        let mut next = self.clone();
+        next.update(project, captured);
+        (next != *self).then_some(next)
+    }
+
     /// Keep a sound only if the new project still has the same allocation in that slot.
     fn keep(&mut self, before: &Project, after: &Project) {
         if self.0.is_empty() {
@@ -121,7 +132,7 @@ impl CapturedSounds {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub(crate) project: Project,
     pub(crate) sounds: Sounds,
 }
@@ -141,7 +152,7 @@ impl Snapshot {
     }
 }
 
-pub(super) struct ProjectHistory {
+pub struct ProjectHistory {
     tree: HistoryTree<Snapshot>,
     pub steps: Arc<Vec<StepInfo>>,
     pub line: Arc<Vec<Step>>,
@@ -152,9 +163,19 @@ pub(super) struct ProjectHistory {
 
 impl ProjectHistory {
     pub fn new(project: &Project, seeds: Vec<Seed>, label: &str, journaled: bool) -> Self {
+        Self::new_at(0, project, seeds, label, journaled)
+    }
+
+    pub(super) fn new_at(
+        id: u64,
+        project: &Project,
+        seeds: Vec<Seed>,
+        label: &str,
+        journaled: bool,
+    ) -> Self {
         let state = Snapshot::new(project.clone(), seeds);
         let sounds = state.sounds.clone();
-        let tree = HistoryTree::new(label, project.rev, state, journaled);
+        let tree = HistoryTree::new_at(id, label, project.rev, state, journaled);
         let steps = tree.steps();
         Self {
             tree,
@@ -168,6 +189,45 @@ impl ProjectHistory {
 
     pub fn attach_journal(&mut self) {
         self.tree.set_journaled(true);
+    }
+
+    pub(crate) fn from_saved(
+        mut saved: crate::projects::history::SavedHistory,
+        state: Snapshot,
+    ) -> Result<(Self, BTreeMap<String, u64>), String> {
+        let sounds = state.sounds.clone();
+        let cursor = saved
+            .records
+            .iter_mut()
+            .find(|r| r.id == saved.cursor)
+            .ok_or("Missing project cursor")?;
+        cursor.snapshot = Some(state);
+        let tree = HistoryTree::from_records(saved.records, saved.cursor, true)
+            .map_err(|why| format!("Invalid project history: {why:?}"))?;
+        let mut history = Self {
+            tree,
+            steps: Arc::default(),
+            line: Arc::default(),
+            position: 0,
+            sounds,
+            deferred: BTreeMap::new(),
+        };
+        history.refresh();
+        Ok((history, saved.checkpoints))
+    }
+
+    pub(super) fn reserve_capture(&mut self) -> u64 {
+        self.tree.reserve()
+    }
+    pub(super) fn add_capture(&mut self, parent: u64, id: u64, rev: u64, state: Snapshot) {
+        self.tree.add_capture(parent, id, rev, state);
+        self.tree.evict(UNDO_DEPTH);
+        self.tree.prune_unreachable(UNDO_DEPTH);
+        self.refresh();
+    }
+
+    pub fn hydrate(&mut self, id: u64, state: Snapshot) {
+        self.tree.restore(id, state);
     }
 
     pub fn cursor(&self) -> u64 {
@@ -187,15 +247,8 @@ impl ProjectHistory {
         self.push(author, label, after);
     }
 
-    pub fn captured(&mut self, project: &Project, update: CapturedSounds) {
-        self.sounds.update(project, update);
-        self.tree.restore(
-            self.cursor(),
-            Snapshot {
-                project: project.clone(),
-                sounds: self.sounds.clone(),
-            },
-        );
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
     pub fn settle(&mut self, project: &Project, event: &SettledState) -> bool {

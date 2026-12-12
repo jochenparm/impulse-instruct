@@ -192,7 +192,7 @@ fn an_attached_journal_keeps_a_cold_step_and_explains_why_it_cannot_move() {
 
     let wait = Duration::from_secs(3);
     let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
-    let (journal, _events) = crossbeam_channel::unbounded();
+    let (journal, events) = crossbeam_channel::unbounded();
     handle.attach_journal(journal);
     for n in 0..202 {
         let tx = super::journal_tests::tx_by(
@@ -211,11 +211,18 @@ fn an_attached_journal_keeps_a_cold_step_and_explains_why_it_cannot_move() {
         .find(|step| !step.has_snapshot)
         .unwrap()
         .id;
-    let reason = handle
-        .move_history(CursorAction::GoTo(cold))
-        .recv_timeout(wait)
-        .unwrap()
-        .unwrap_err();
+    let moved = handle.move_history(CursorAction::GoTo(cold));
+    loop {
+        if let crate::projects::journal::JournalEvent::LoadStep(id, reply) =
+            events.recv_timeout(wait).unwrap()
+        {
+            assert_eq!(id, cold);
+            reply(Err("snapshot unavailable".into()));
+            break;
+        }
+    }
+    let reason = moved.recv_timeout(wait).unwrap().unwrap_err();
+    assert!(reason.contains("snapshot unavailable"));
     assert!(reason.contains(&format!("step {cold}")), "{reason}");
     let after = handle.view();
     assert_eq!(after.history_notice.as_deref(), Some(reason.as_str()));
