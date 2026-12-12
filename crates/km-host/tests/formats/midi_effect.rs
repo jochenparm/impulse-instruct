@@ -27,6 +27,11 @@ fn exercise(effects: &[Plugin], synth: Plugin) {
             matches!(reply, Ok(Reply::Activated { .. })),
             "{plugin:?}: {reply:?}"
         );
+        // Even before the first mix, an editor control block must run without audio buses.
+        let (reply, _) = helper
+            .request(Request::ApplyEditorParameters { values: vec![] }, &[])
+            .unwrap();
+        assert_eq!(reply, Reply::Ok, "{plugin:?}");
         let stage = &s.chain.stages[i + 1];
         stage.next.store(i as u32, Relaxed);
         stage.io.store(((i + 1) % 2) as u32, Relaxed);

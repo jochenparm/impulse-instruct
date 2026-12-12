@@ -305,6 +305,39 @@ fn a_note_starts_and_stops_on_its_frame() {
 }
 
 #[test]
+fn an_idle_helper_applies_editor_controls_before_replying() {
+    for &plugin in ALL {
+        let mut s = Session::start(plugin, 128);
+        let values = vec![(plugin.param(0), 0.25), (plugin.param(1), -0.875)];
+        let (reply, _) = s
+            .helper
+            .request(Request::ApplyEditorParameters { values }, &[])
+            .unwrap();
+        assert_eq!(reply, Reply::Ok, "{plugin:?}");
+        let current = params(&mut s.helper);
+        assert_eq!(
+            (current[0].id, current[0].value),
+            (plugin.param(0), 0.25),
+            "{plugin:?}"
+        );
+        // The LV2 port reports the plain input; the other two formats
+        // report the plugin's quantized octave.
+        let octave = match plugin {
+            Plugin::Clap | Plugin::Vst3 => -1.0,
+            #[cfg(feature = "lv2")]
+            Plugin::Lv2 => -0.875,
+        };
+        assert_eq!(
+            (current[1].id, current[1].value),
+            (plugin.param(1), octave),
+            "{plugin:?}"
+        );
+        let [left, _] = s.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
+        assert_eq!(left[0], 0.25, "{plugin:?}");
+    }
+}
+
+#[test]
 fn a_gain_change_applies_at_its_offset() {
     for &plugin in ALL {
         let note = event(0, EV_NOTE_ON, 69, 1.0);
