@@ -338,6 +338,7 @@ impl Engine {
             _ => self.next.as_deref(),
         };
         let was_playing = self.state.playing;
+        let epoch = self.state.epoch_at_block_start(cur, next);
         let switched = render_with_live(
             cur,
             next,
@@ -345,7 +346,7 @@ impl Engine {
             frames as u32,
             sr,
             &mut self.events,
-            std::iter::from_fn(|| self.clock.live.pop().ok()),
+            self.clock.live_for_block(epoch),
         );
         if was_playing && !self.state.playing {
             self.shared
