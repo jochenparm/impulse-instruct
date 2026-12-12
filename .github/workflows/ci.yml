@@ -32,8 +32,8 @@ jobs:
       - &dependencies
         name: Install build dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
+          sudo .github/ci/ubuntu-apt update -q
+          sudo .github/ci/ubuntu-apt install -y --no-install-recommends \
             libasound2-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev \
             libxkbcommon-dev libdbus-1-dev liblilv-dev lv2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
@@ -104,8 +104,8 @@ jobs:
       - *checkout
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends libasound2t64 liblilv-0-0 libxkbcommon-x11-0
+          sudo .github/ci/ubuntu-apt update -q
+          sudo .github/ci/ubuntu-apt install -y --no-install-recommends libasound2t64 liblilv-0-0 libxkbcommon-x11-0
       - uses: actions/download-artifact@v4
         with:
           name: unit-tests
@@ -129,8 +129,8 @@ jobs:
       - *checkout
       - name: Install the window and audio runtime
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
+          sudo .github/ci/ubuntu-apt update -q
+          sudo .github/ci/ubuntu-apt install -y --no-install-recommends \
             xvfb xauth openbox x11-utils pulseaudio pulseaudio-utils libasound2-plugins \
             libgl1 libglx-mesa0 libgl1-mesa-dri libegl1 libegl-mesa0 libxkbcommon-x11-0 liblilv-0-0 acl
       - uses: actions/download-artifact@v4
@@ -143,7 +143,7 @@ jobs:
           test "$(cat target/ci/workspace-path)" = "$PWD"
           if [[ ! -e /dev/snd/seq ]] && ! sudo modprobe snd-seq; then
             # This package is absent for some hosted Azure kernel builds.
-            if sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+            if sudo .github/ci/ubuntu-apt install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
               sudo modprobe snd-seq || echo "::notice::ALSA sequencer unavailable on $(uname -r)"
             fi
           fi
