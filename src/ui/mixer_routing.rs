@@ -71,8 +71,12 @@ pub(super) fn submit_send_level(
 }
 
 /// A button that began a press on this slider during the current frame.
-fn pressed_slider_button(rail: &Response) -> Option<egui::PointerButton> {
-    let rect = slider_handoff::painted(rail);
+fn pressed_slider_button(
+    rail: &Response,
+    handle: &Handle,
+    epoch: u64,
+) -> Option<egui::PointerButton> {
+    let rect = slider_handoff::painted(rail, handle, epoch);
     rail.interact_pointer_pos()?;
     rail.ctx.input(|input| {
         let mut presses = input.events.iter().filter_map(|event| match event {
@@ -568,7 +572,7 @@ impl MixerRouting {
                         kit::slider(ui, fader, tokens::TEXT),
                         &format!("{prefix}.level"),
                     );
-                    let button = pressed_slider_button(&rail);
+                    let button = pressed_slider_button(&rail, seen.handle, seen.epoch);
                     if let Some(draft) = held {
                         if rail.changed() {
                             *draft = Some(level);
