@@ -110,7 +110,7 @@ fn copying_the_surviving_placement_keeps_the_pending_selection_intact() {
     assert!(can_copy(&displayed.project, &selected));
     assert!(clipboard.copy_at(&displayed.project, &selected));
     assert!(
-        matches!(clipboard.payload, Some(Payload::Clips { ref entries, .. })
+        matches!(clipboard.payload.as_deref(), Some(Payload::Clips { entries, .. })
         if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
     );
     assert!(placements.iter().all(|&p| selected.has_placement(TRACK, p)));
@@ -628,7 +628,8 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     assert!(shell.workspace.copy_selection(&handle.view()));
     shell.workspace.selection = pending;
     draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
-    let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
+    let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_deref().unwrap()
+    else {
         panic!("Copy left the previous notes on the clipboard");
     };
     let [entry] = entries.as_ref() else {
@@ -758,7 +759,7 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
         .selection
         .notes(TRACK, CLIP, 0, [1, 2].into());
     draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
-    let Some(Payload::Notes(notes)) = &shell.workspace.clipboard.payload else {
+    let Some(Payload::Notes(notes)) = shell.workspace.clipboard.payload.as_deref() else {
         panic!("expected surviving note");
     };
     assert_eq!(notes.len(), 1);
@@ -770,7 +771,7 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
         .selection
         .points(TRACK, CLIP, target, 0, [120, keep.tick].into());
     draw_frame(&ctx, &mut shell, vec![egui::Event::Copy]);
-    let Some(Payload::Points { points, .. }) = &shell.workspace.clipboard.payload else {
+    let Some(Payload::Points { points, .. }) = shell.workspace.clipboard.payload.as_deref() else {
         panic!("expected surviving point");
     };
     assert_eq!(points.as_slice(), [AutoPoint { tick: 0, ..keep }]);
@@ -788,7 +789,7 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
         matches!(&shell.workspace.selection.items, Items::Time {tracks, start:480, end:1440} if tracks==&[TRACK])
     );
     assert!(
-        matches!(&shell.workspace.clipboard.payload, Some(Payload::Clips { entries, .. })
+        matches!(shell.workspace.clipboard.payload.as_deref(), Some(Payload::Clips { entries, .. })
         if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
     );
 }
@@ -889,6 +890,95 @@ fn a_delayed_timeline_track_add_respects_later_panel_choices() {
         assert_eq!(shell.window.detail, choice == Choice::Add);
         if choice == Choice::Add {
             assert_eq!(shell.workspace.selection.focus, Selection::Track(added));
+        }
+    }
+}
+
+#[test]
+fn paste_availability_checks_the_destination_parameter_of_points_and_clips() {
+    use crate::{engine::params::Parameters, model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let session = apply(Session::default(), serde_json::from_value(json!([
+        {"cmd":"add_track", "name":"Keys"},
+        {"cmd":"set_instrument", "track":0, "plugin":"clap:sine"},
+        {"cmd":"add_clip", "track":0, "name":"Phrase"},
+        {"cmd":"set_automation", "clip":1, "target":{"id":7}, "points":[{"tick":120,"value":0.25}]},
+        {"cmd":"add_scene", "name":"Source"}, {"cmd":"add_scene", "name":"Empty"},
+        {"cmd":"set_scene_clip", "track":0, "scene":2, "clip":1}
+    ])).unwrap());
+    let mut workspace =
+        clipboard_window(session, egui::Context::default(), "paste-parameters").workspace;
+    let handle = workspace.handle.clone();
+    let controls = [7, 19].map(|id| km_ipc::wire::ParamInfo {
+        id,
+        name: format!("Parameter {id}"),
+        max: 1.0,
+        automatable: true,
+        ..Default::default()
+    });
+    handle.shared().publish_controls(
+        [(
+            TRACK,
+            Parameters::new("clap:sine".into(), controls.into()).into(),
+        )]
+        .into_iter(),
+    );
+    let points = |id| {
+        let mut s = EditSelection::default();
+        s.points(
+            TRACK,
+            CLIP,
+            ParamTarget { insert: None, id },
+            960,
+            [120].into(),
+        );
+        s
+    };
+    let mut cell = EditSelection::default();
+    cell.cell(
+        Cell {
+            track: TRACK,
+            clip: CLIP,
+            scene: Some(SceneId(2)),
+        },
+        false,
+    );
+    let mut empty = EditSelection::default();
+    empty.scene_cursor(TRACK, SceneId(3));
+    for locked in [None, Some(19), Some(7)] {
+        if let Some(id) = locked {
+            // A receipt puts both the planner and menu on the same committed view.
+            handle
+                .submit(Transaction {
+                    at: At::Now,
+                    author: Author::User,
+                    label: "Lock parameter".into(),
+                    cmds: vec![Command::Lock {
+                        target: LockTarget::Param { track: TRACK, id },
+                    }],
+                })
+                .recv()
+                .unwrap()
+                .unwrap();
+        }
+        let view = handle.view();
+        for (copied, destination, enabled) in [
+            (points(7), points(7), locked != Some(7)),
+            (points(7), points(19), locked.is_none()),
+            (cell.clone(), empty.clone(), locked != Some(7)),
+        ] {
+            workspace.selection = copied;
+            assert!(workspace.copy_selection(&view));
+            workspace.selection = destination;
+            let payload = workspace.clipboard.payload.as_ref().unwrap();
+            assert_eq!(
+                payload
+                    .plan(&view.session.project, &workspace.selection)
+                    .is_some(),
+                enabled
+            );
+            assert_eq!(workspace.can_paste_selection(&view), enabled);
         }
     }
 }
