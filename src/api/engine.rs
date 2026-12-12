@@ -79,6 +79,8 @@ struct PluginRow<'a> {
     version: &'a str,
     format: &'static str,
     instrument: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    midi_effect: bool,
     editor: bool,
     path: &'a std::path::Path,
 }
@@ -94,6 +96,7 @@ async fn get_plugins(Extension(engine): Extension<EngineApi>) -> Response {
             version: &e.desc.version,
             format: registry::format_name(e.format),
             instrument: e.desc.is_instrument,
+            midi_effect: e.desc.is_midi_effect,
             editor: e.desc.has_editor,
             path: &e.path,
         })

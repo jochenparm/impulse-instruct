@@ -144,6 +144,8 @@ impl std::fmt::Debug for Opened {
 /// Whether a plugin key names a plugin the registry knows: commands may load
 /// only those.
 pub type Known = Box<dyn Fn(&str) -> bool + Send>;
+/// Check the requested key and whether it is going into a MIDI effect slot.
+type PluginCheck = Box<dyn Fn(&str, bool) -> bool + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockSource {
@@ -1547,7 +1549,7 @@ struct Conductor {
     /// Messages the full ring did not take yet, oldest first.
     unsent: VecDeque<ClockMsg>,
     retired: Consumer<Box<PlaybackSnapshot>>,
-    known: Known,
+    known: PluginCheck,
     journal: Option<Sender<JournalEvent>>,
     sounds: crate::projects::sound::SoundOrder,
     cursor_writer: Option<Sender<crate::projects::sound::CursorCapture>>,
@@ -1555,6 +1557,25 @@ struct Conductor {
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
 pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<()>) {
+    spawn_checked(session, Box::new(move |key, _| known(key)))
+}
+
+/// Check the current scan at the point where a command installs a plugin.
+pub fn spawn_with_registry(
+    session: Session,
+    registry: crate::engine::registry::Registry,
+) -> (Handle, ClockPorts, JoinHandle<()>) {
+    spawn_checked(
+        session,
+        Box::new(move |key, midi| {
+            registry
+                .get(key)
+                .is_some_and(|entry| entry.desc.is_midi_effect == midi)
+        }),
+    )
+}
+
+fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, JoinHandle<()>) {
     let (requests_tx, requests) = unbounded();
     let (loaded_tx, loaded) = unbounded();
     let (to_clock, from_conductor) = RingBuffer::new(RING);
@@ -2782,10 +2803,10 @@ impl Conductor {
                 }
                 | Command::AddInsert { plugin, .. }
                 | Command::AddMidiEffect { plugin, .. }
-                    if !(self.known)(plugin) =>
+                    if !(self.known)(plugin, matches!(cmd, Command::AddMidiEffect { .. })) =>
                 {
                     return Err(Refusal::Invalid(format!(
-                        "no plugin {plugin}; GET /api/plugins lists the keys"
+                        "no plugin {plugin} for this slot. GET /api/plugins lists the keys and MIDI effects"
                     )));
                 }
                 Command::SetModulator {

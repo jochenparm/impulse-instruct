@@ -37,6 +37,8 @@ const TRACK: TrackId = TrackId(0);
 mod g2_boundary_fallback;
 #[path = "g2_boundary_params.rs"]
 mod g2_boundary_params;
+#[path = "midi_effect_tests.rs"]
+mod midi_effects;
 #[path = "p14_engine_tests.rs"]
 mod p14;
 #[path = "p17_engine_tests.rs"]
@@ -87,6 +89,22 @@ pub(super) fn sine_entry(path: PathBuf) -> Entry {
             id: "kapellmeister.test.sine".into(),
             name: "KM Test Sine".into(),
             is_instrument: true,
+            ..PluginDesc::default()
+        },
+    }
+}
+
+pub(super) const OCTAVE: &str = "clap:kapellmeister.test.octave";
+
+pub(super) fn octave_entry(path: PathBuf) -> Entry {
+    Entry {
+        key: OCTAVE.into(),
+        format: Format::Clap,
+        path,
+        desc: PluginDesc {
+            id: "kapellmeister.test.octave".into(),
+            name: "KM Test Octave".into(),
+            is_midi_effect: true,
             ..PluginDesc::default()
         },
     }
@@ -178,11 +196,8 @@ impl Rig {
     ) -> Rig {
         let key = entries[0].key.clone();
         let registry = Registry::with(entries);
-        let known: conductor::Known = {
-            let registry = registry.clone();
-            Box::new(move |key: &str| registry.get(key).is_some())
-        };
-        let (handle, ports, _) = conductor::spawn(Session::default(), known);
+        let (handle, ports, _) =
+            conductor::spawn_with_registry(Session::default(), registry.clone());
         let (plans, plan_ports) = plan_rings();
         let (midi, midi_rx) = rtrb::RingBuffer::new(4096);
         let engine = Engine::new(
