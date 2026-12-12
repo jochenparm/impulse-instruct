@@ -43,10 +43,7 @@ pub(super) fn menu(
         .song
         .as_ref()
         .filter(|s| !s.timeline && playing && tick >= s.start)
-        .and_then(|s| {
-            p.song
-                .slot_at((tick - s.start) / u64::from(p.tempo.bar_ticks()))
-        });
+        .and_then(|s| p.song.slot_at(p.meter().bar_of(tick - s.start)));
     ScrollArea::vertical()
         .max_height(t::DETAIL_HEIGHT)
         .show(ui, |ui| {

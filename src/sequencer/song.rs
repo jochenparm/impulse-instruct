@@ -23,7 +23,8 @@ impl SongPlay {
         if transport.timeline {
             return Some(Self::timeline(project, transport, any_solo));
         }
-        let bar = u64::from(project.tempo.bar_ticks());
+        let meter = project.meter();
+        let mut bars = 0;
         let mut length = 0;
         let mut boundaries = Vec::new();
         let mut lanes: BTreeMap<TrackId, Vec<TrackPlay>> = BTreeMap::new();
@@ -55,7 +56,8 @@ impl SongPlay {
                     }
                 }
             }
-            length += bar * u64::from(slot.bars);
+            bars += u64::from(slot.bars);
+            length = meter.tick_of_bar(bars);
         }
         (length > 0).then_some(Self {
             start: transport.start,

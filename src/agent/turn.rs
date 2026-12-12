@@ -24,16 +24,11 @@ pub const MARGIN: Duration = Duration::from_millis(250);
 /// paid for and thrown away.
 pub const LEAD: Duration = Duration::from_secs(5);
 
-/// How long until the line of `bar` after `now` by the clock that runs:
-/// zero once it has passed, none while the transport is stopped.
-pub fn until_bar(
-    anchor: Option<Anchor>,
-    now: Instant,
-    bar: u32,
-    bar_ticks: u32,
-) -> Option<Duration> {
+/// How long until the bar line at song tick `line` after `now` by the clock
+/// that runs: zero once it has passed, none while the transport is stopped.
+pub fn until_bar(anchor: Option<Anchor>, now: Instant, line: u64) -> Option<Duration> {
     let a = anchor.filter(|a| a.rate > 0.0)?;
-    let ticks = f64::from(bar) * f64::from(bar_ticks) - a.tick_at(now);
+    let ticks = line as f64 - a.tick_at(now);
     Some(Duration::from_secs_f64((ticks / a.rate).max(0.0)))
 }
 

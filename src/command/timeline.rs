@@ -3,8 +3,8 @@ use super::{
     writable_track,
 };
 use crate::model::{
-    Clip, ClipId, Cond, LoopRegion, Marker, MarkerId, Note, Performance, Placement, Project,
-    SceneId, SongTransport, TempoChange, TrackId, tempo_at,
+    Clip, ClipId, Cond, LoopRegion, Marker, MarkerId, Meter, MeterChange, Note, Performance,
+    Placement, Project, SceneId, SongTransport, TempoChange, TrackId, tempo_at,
 };
 use std::sync::Arc;
 
@@ -60,14 +60,14 @@ pub(super) fn append(
     if bars == 0 || scene.clips.is_empty() {
         return invalid("a section needs at least one clip and one bar");
     }
-    let bar = project.tempo.bar_ticks();
-    let start = project
-        .timeline_end()
-        .div_ceil(bar)
-        .checked_mul(bar)
-        .ok_or_else(|| Refusal::Invalid("the timeline is full".into()))?;
-    let len = u32::from(bars)
-        .checked_mul(bar)
+    let meter = project.meter();
+    let end = u64::from(project.timeline_end());
+    let first = meter.bar_of(end) + u64::from(meter.bar_start(end) != end);
+    let start = u32::try_from(meter.tick_of_bar(first))
+        .map_err(|_| Refusal::Invalid("the timeline is full".into()))?;
+    let len = u32::try_from(meter.tick_of_bar(first + u64::from(bars)) - u64::from(start))
+        .ok()
+        .filter(|len| start.checked_add(*len).is_some())
         .ok_or_else(|| Refusal::Invalid("the section exceeds the timeline".into()))?;
     // Arranging a whole section is the Producer's work, also on tracks the
     // players own; see `arrangeable`.
@@ -291,6 +291,8 @@ pub(super) fn insert_time(
             change.tick = later(change.tick)?;
         }
     }
+    let (from, by) = (u64::from(at), u64::from(len));
+    move_meter(project, |t| Some(if t >= from { t + by } else { t }), None);
     if let Some(region) = &mut project.loop_region {
         // A loop that ends at `at` stays; one that reaches past it grows.
         if region.start >= at {
@@ -369,6 +371,17 @@ pub(super) fn delete_time(
             }),
     );
     project.tempo_changes = kept;
+    let (cut, gone) = (u64::from(from)..=u64::from(end), u64::from(len));
+    let held = project.meter().signature_at(*cut.end());
+    move_meter(
+        project,
+        |t| match t {
+            t if t < *cut.start() => Some(t),
+            t if t > *cut.end() => Some(t - gone),
+            _ => None,
+        },
+        Some((*cut.start(), held)),
+    );
     let pull = |tick: u32| match tick {
         t if t <= from => t,
         t if t >= end => t - len,
@@ -386,6 +399,54 @@ pub(super) fn delete_time(
         marker.tick = pull(marker.tick);
     }
     Ok(())
+}
+
+/// Move the meter changes with the time around them: `moved` says where a
+/// change's bar line goes (none once cut away), and `resume` is a signature
+/// taken up at a tick unless it holds there already. Each change starts on
+/// the first bar line at or after where it lands.
+fn move_meter(
+    project: &mut Project,
+    moved: impl Fn(u64) -> Option<u64>,
+    resume: Option<(u64, (u8, u8))>,
+) {
+    let old = project.meter();
+    let mut wanted: Vec<(u64, (u8, u8), bool)> = (project.meter_changes.iter())
+        .filter_map(|c| {
+            let tick = old.tick_of_bar(u64::from(c.bar) - 1);
+            moved(tick).map(|tick| (tick, (c.num, c.den), true))
+        })
+        .collect();
+    wanted.extend(resume.map(|(tick, signature)| (tick, signature, false)));
+    wanted.sort_by_key(|w| w.0);
+    let (mut num, mut den) = (project.tempo.num, project.tempo.den);
+    let mut changes: Vec<MeterChange> = Vec::new();
+    for (tick, (n, d), kept) in wanted {
+        let meter = Meter {
+            num,
+            den,
+            changes: &changes,
+            start: 0,
+        };
+        let bar = meter.bar_of(tick) + u64::from(meter.bar_start(tick) != tick);
+        if !kept && meter.signature_at(meter.tick_of_bar(bar)) == (n, d) {
+            continue;
+        }
+        match u32::try_from(bar + 1) {
+            Ok(1) => (num, den) = (n, d),
+            Ok(bar) => {
+                changes.retain(|c| c.bar < bar);
+                changes.push(MeterChange {
+                    bar,
+                    num: n,
+                    den: d,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    (project.tempo.num, project.tempo.den) = (num, den);
+    project.meter_changes = changes;
 }
 
 /// The marker commands.  Markers are the arrangement's, so every author may

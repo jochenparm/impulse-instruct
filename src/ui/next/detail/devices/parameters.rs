@@ -394,7 +394,10 @@ impl Panel {
                 .join(", ");
             hint.push_str(&format!(
                 " · {authors}, bar {}",
-                up.landing_bar / u64::from(chain.view.session.project.tempo.bar_ticks()) + 1
+                (chain.view.session.project)
+                    .bars(&chain.view.session.perf)
+                    .bar_of(up.landing_bar)
+                    + 1
             ));
         }
         response.on_hover_text(hint);

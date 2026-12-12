@@ -30,6 +30,7 @@ mod library_tests;
 mod limiter_tests;
 mod link_runtime_tests;
 mod marker_tests;
+mod meter_tests;
 mod midi_clock_sync_tests;
 mod midi_device_tests;
 mod midi_export_tests;

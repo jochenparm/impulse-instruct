@@ -489,19 +489,13 @@ fn the_time_left_runs_out_at_the_bar_line_and_only_while_playing() {
     };
     let after = |ms| at + Duration::from_millis(ms);
     let ms = |left: Option<Duration>| left.map(|d| d.as_millis());
-    assert_eq!(
-        ms(until_bar(Some(playing), after(1700), 1, 3840)),
-        Some(300)
-    );
-    assert_eq!(ms(until_bar(Some(playing), after(2500), 1, 3840)), Some(0));
-    assert_eq!(
-        ms(until_bar(Some(playing), after(1700), 2, 3840)),
-        Some(2300)
-    );
+    assert_eq!(ms(until_bar(Some(playing), after(1700), 3840)), Some(300));
+    assert_eq!(ms(until_bar(Some(playing), after(2500), 3840)), Some(0));
+    assert_eq!(ms(until_bar(Some(playing), after(1700), 7680)), Some(2300));
     let stopped = Anchor {
         rate: 0.0,
         ..playing
     };
-    assert_eq!(until_bar(Some(stopped), after(500), 1, 3840), None);
-    assert_eq!(until_bar(None, after(500), 1, 3840), None);
+    assert_eq!(until_bar(Some(stopped), after(500), 3840), None);
+    assert_eq!(until_bar(None, after(500), 3840), None);
 }
