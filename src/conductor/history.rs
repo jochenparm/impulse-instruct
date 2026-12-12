@@ -184,14 +184,6 @@ impl ProjectHistory {
             },
         );
         self.sounds.keep(before, after);
-        if !self.deferred.is_empty() {
-            let from = all_slots(before);
-            let to = all_slots(after);
-            self.deferred.retain(|slot, _| {
-                from.get(slot)
-                    .is_some_and(|owner| to.get(slot) == Some(owner))
-            });
-        }
         self.push(author, label, after);
     }
 
@@ -229,16 +221,44 @@ impl ProjectHistory {
             pending.2 += 1;
             return false;
         }
-        let pending = self.deferred.remove(&event.slot);
-        self.sounds.settle(event) || pending.is_some() && event.bytes.is_some()
+        self.deferred.remove(&event.slot);
+        self.sounds.settle(event)
     }
 
     pub fn finish_deferred(&mut self, project: &Project) -> Option<String> {
+        self.finish_matching(project, |_| true)
+    }
+
+    /// The allocation is about to disappear. Its last confirmed sound is a
+    /// separate step so an earlier checkpoint keeps its original contents.
+    pub fn finish_departing(&mut self, before: &Project, after: &Project) -> Option<String> {
         if self.deferred.is_empty() {
             return None;
         }
-        let count = self.deferred.values().map(|(_, _, n)| n).sum::<usize>();
-        let name = match self.deferred.keys().copied().collect::<Vec<_>>().as_slice() {
+        let old = all_slots(before);
+        let new = all_slots(after);
+        self.finish_matching(before, |key| old.get(key) != new.get(key))
+    }
+
+    fn finish_matching(
+        &mut self,
+        project: &Project,
+        selected: impl Fn(&SlotKey) -> bool,
+    ) -> Option<String> {
+        let changes: BTreeMap<_, _> = self
+            .deferred
+            .extract_if(.., |key, _| selected(key))
+            .filter(|(key, (plugin, bytes, _))| {
+                !self.sounds.0.get(key).is_some_and(|(owner, before)| {
+                    owner == plugin && (Arc::ptr_eq(before, bytes) || before == bytes)
+                })
+            })
+            .collect();
+        if changes.is_empty() {
+            return None;
+        }
+        let count = changes.values().map(|(_, _, n)| n).sum::<usize>();
+        let name = match changes.keys().copied().collect::<Vec<_>>().as_slice() {
             [SlotKey::Instrument { track }] => project.track(*track).map(|t| t.name.clone()),
             [SlotKey::Insert { insert }] => {
                 project.insert(*insert).map(|(_, _, i)| i.plugin.clone())
@@ -246,7 +266,7 @@ impl ProjectHistory {
             _ => None,
         };
         let sounds = Arc::make_mut(&mut self.sounds.0);
-        for (key, (plugin, bytes, _)) in std::mem::take(&mut self.deferred) {
+        for (key, (plugin, bytes, _)) in changes {
             sounds.insert(key, (plugin, bytes));
         }
         let label = name.map_or_else(
@@ -446,8 +466,37 @@ mod tests {
         event.bytes = None;
         event.deferred = Some(a);
         assert!(!history.settle(&p, &event));
-        history.edit(Author::Api, "Replace track", &p, &project());
+        let replacement = project();
+        assert!(history.finish_departing(&p, &replacement).is_some());
+        history.edit(Author::Api, "Replace track", &p, &replacement);
         assert!(history.finish_deferred(&p).is_none());
         assert!(history.sounds.seeds().is_empty());
+    }
+    #[test]
+    fn reloading_the_same_large_sound_does_not_consume_undo() {
+        use crate::engine::supervisor::{SettledState, SlotKey};
+        use crate::projects::journal::LARGE_STATE_BYTES;
+
+        let p = project();
+        let original = vec![3; LARGE_STATE_BYTES + 1];
+        let mut history = ProjectHistory::new(&p, vec![seed(original.clone())], "Opened", true);
+        let unchanged = SettledState {
+            engine_instance: 1,
+            epoch: 0,
+            revision: p.rev,
+            sequence: 1,
+            slot: SlotKey::Instrument { track: TrackId(0) },
+            slot_instance: 1,
+            plugin: "synth".into(),
+            previous: Some(Arc::from(original.as_slice())),
+            bytes: None,
+            deferred: Some(Arc::from(original.as_slice())),
+        };
+        assert!(!history.settle(&p, &unchanged));
+        assert_eq!(
+            history.finish_deferred(&p),
+            None,
+            "identical saved and reported bytes cannot create an Undo step"
+        );
     }
 }

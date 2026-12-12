@@ -1598,22 +1598,24 @@ impl Conductor {
     ) {
         let result = if self.closing {
             Err(CLOSING.to_owned())
-        } else if epoch.is_some_and(|e| e != self.epoch())
-            || revision.is_some_and(|r| r != self.session.project.rev)
-        {
+        } else if epoch.is_some_and(|e| e != self.epoch()) {
             Err(REPLACED.to_owned())
         } else {
             self.finish_deferred_sounds();
-            match self.history.move_cursor(action) {
-                Ok((snapshot, label, result)) => {
-                    self.history_notice = None;
-                    self.restore(snapshot, label);
-                    Ok(Some(result))
+            if revision.is_some_and(|r| r != self.session.project.rev) {
+                Err("A newer edit has landed.".to_owned())
+            } else {
+                match self.history.move_cursor(action) {
+                    Ok((snapshot, label, result)) => {
+                        self.history_notice = None;
+                        self.restore(snapshot, label);
+                        Ok(Some(result))
+                    }
+                    Err(crate::history_tree::Refusal::Evicted(id)) => Err(format!(
+                        "History step {id} needs its saved snapshot from the project folder."
+                    )),
+                    Err(_) => Ok(None),
                 }
-                Err(crate::history_tree::Refusal::Evicted(id)) => Err(format!(
-                    "History step {id} needs its saved snapshot from the project folder."
-                )),
-                Err(_) => Ok(None),
             }
         };
         if let Err(why) = &result {
@@ -2177,7 +2179,7 @@ impl Conductor {
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
         let result = self.prepare(&self.session, &tx, at_tick, gesture_start, expect);
-        let outcome = result.map(|(before, applied)| {
+        let outcome = result.map(|(mut before, applied)| {
             let mut session = applied.session;
             if from_tick.is_none()
                 && tx.cmds.iter().any(|cmd| {
@@ -2191,6 +2193,14 @@ impl Conductor {
             }
             let mut landed_entry = None;
             if applied.edited {
+                if let Some(label) = self
+                    .history
+                    .finish_departing(&before.project, &session.project)
+                {
+                    self.sound_step(label);
+                    before.project.rev = self.last_rev;
+                    session.project.rev = self.last_rev + 1;
+                }
                 self.last_rev = session.project.rev;
                 self.history.edit(
                     tx.author.clone(),
