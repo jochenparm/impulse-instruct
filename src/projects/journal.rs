@@ -225,8 +225,7 @@ impl Journal {
             .name("journal".into())
             .spawn(move || {
                 let _done = done_tx;
-                let _hold_lock = lock;
-                worker.run(rx);
+                worker.run(rx, lock);
             });
         let worker = match spawned {
             Ok(worker) => worker,
@@ -460,8 +459,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: Receiver<JournalEvent>) {
+    fn run(mut self, rx: Receiver<JournalEvent>, lock: std::fs::File) {
         self.open();
+        let mut close_reply = None;
         while !self.git.cancelled.load(Ordering::Acquire) {
             let ev = match self.deferred.take() {
                 Some(ev) => ev,
@@ -656,11 +656,21 @@ impl Worker {
                         self.take_states(rev, states);
                     }
                     self.commit_all("Close session");
-                    let _ = reply.send(self.outcome());
+                    close_reply = Some(reply);
                     break;
                 }
             }
             self.maybe_gc(&rx);
+        }
+        // A fork can keep this open file description alive after the thread exits.
+        // Unlock after the last write and before confirming Close.
+        let released = lock
+            .unlock()
+            .map_err(|why| format!("Could not release the project folder lock: {why}"));
+        if let Some(reply) = close_reply {
+            let _ = reply.send(self.outcome().and(released));
+        } else if let Err(why) = released {
+            log::warn!("journal: {why}");
         }
     }
 
