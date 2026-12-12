@@ -49,6 +49,65 @@ fn started() -> (Handle, ClockPorts) {
 }
 
 #[test]
+fn a_native_edit_reaches_both_sides_of_a_bar_only_for_the_same_installation() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let plugin = "clap:sine";
+    let install = || Command::SetInstrument {
+        track,
+        plugin: Some(plugin.into()),
+    };
+    let submit = |at, cmds| {
+        h.submit(tx(Author::User, at, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    submit(At::Now, vec![Command::Play]);
+    h.shared().clock.set(true, 3648.0);
+    let pending = submit(At::NextBar, vec![Command::SetTempo { bpm: 115.0 }]);
+    assert_eq!(pending.landing_bar, Some(3840));
+    submit(At::Now, vec![install()]);
+    publish_level(&h, track, plugin);
+
+    let edit = |value| {
+        h.native_edit(
+            &h.view(),
+            "Level".into(),
+            Command::SetParam {
+                track,
+                plugin: plugin.into(),
+                id: 7,
+                value,
+            },
+            Some(0.5),
+        );
+        h.set_closing(false).recv_timeout(WAIT).unwrap();
+        let view = h.view();
+        [3648.0, 3840.0].map(|tick| {
+            let instrument = view.project_at(tick).instrument(track).unwrap();
+            instrument.params.get(&7).copied()
+        })
+    };
+    assert_eq!(edit(0.75), [Some(0.75), Some(0.75)]);
+
+    // The queued reinstall owns a different instrument, even with the same plugin key.
+    let pending = submit(
+        At::NextBar,
+        vec![
+            Command::SetInstrument {
+                track,
+                plugin: None,
+            },
+            install(),
+        ],
+    );
+    assert_eq!(pending.landing_bar, Some(3840));
+    submit(At::Now, vec![install()]);
+    assert_eq!(edit(0.25), [Some(0.75), Some(0.25)]);
+}
+
+#[test]
 fn native_gestures_cannot_cross_a_history_move() {
     let (h, _ports) = started();
     let old = h.view();
@@ -90,6 +149,72 @@ fn native_gestures_cannot_cross_a_history_move() {
     );
     assert_eq!(h.view().session.project.tempo.bpm, 123.0);
     assert!(!h.view().log.iter().any(|e| e.label.starts_with("Late")));
+}
+
+#[test]
+fn a_native_knob_edit_stays_with_its_instrument_across_ordinary_revisions() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let plugin = "clap:sine";
+    let install = || Command::SetInstrument {
+        track,
+        plugin: Some(plugin.into()),
+    };
+    let set_level = |value| Command::SetParam {
+        track,
+        plugin: plugin.into(),
+        id: 7,
+        value,
+    };
+    let submit = |cmds| {
+        h.submit(tx(Author::User, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    submit(vec![install()]);
+    publish_level(&h, track, plugin);
+    let original = h.view();
+    submit(vec![
+        Command::SetInstrument {
+            track,
+            plugin: None,
+        },
+        install(),
+    ]);
+    let replacement = h.view();
+    assert_eq!(original.cursor_revision, replacement.cursor_revision);
+    h.native_edit(
+        &original,
+        "Old instrument".into(),
+        set_level(0.25),
+        Some(0.5),
+    );
+    h.set_closing(false).recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        h.view().session.project.rev,
+        replacement.session.project.rev
+    );
+    assert_eq!(h.view().history, replacement.history);
+
+    submit(vec![Command::SetTempo { bpm: 149.0 }]);
+    h.native_edit(
+        &replacement,
+        "Replacement instrument".into(),
+        set_level(0.75),
+        Some(0.5),
+    );
+    h.set_closing(false).recv_timeout(WAIT).unwrap();
+    let view = h.view();
+    let instrument = view
+        .session
+        .project
+        .track(track)
+        .unwrap()
+        .instrument
+        .as_ref()
+        .unwrap();
+    assert_eq!(instrument.params.get(&7), Some(&0.75));
 }
 
 #[test]

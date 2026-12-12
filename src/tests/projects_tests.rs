@@ -1188,6 +1188,67 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
 }
 
 #[test]
+fn an_unavailable_replacement_cannot_inherit_the_previous_instruments_sound() {
+    use crate::engine::supervisor::{CapturedStates, SettledState};
+    let home = test_dir("replacement-folder-sound");
+    let (conductor, projects) = start(&home);
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
+    let old = projects.import(&input).unwrap();
+    let epoch = conductor.view().epoch();
+    let (slot, plugin, _) = patch(1).pop().unwrap();
+    let missing = (slot, plugin.clone());
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 1,
+                states: Vec::new(),
+                unavailable: vec![missing.clone()],
+                _hold: None,
+            })
+        }),
+    );
+    edit(
+        &conductor,
+        vec![
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some(plugin.clone()),
+            },
+        ],
+    );
+    conductor.settled_sound(SettledState {
+        engine_instance: ENGINE,
+        sequence: 1,
+        epoch,
+        revision: old,
+        slot,
+        plugin,
+        slot_instance: 17,
+        bytes: Some(vec![9]),
+        deferred: None,
+    });
+    let export = home.join("new-sound.kmproj");
+    projects.export(&export, false).unwrap();
+    let content = decode(&std::fs::read(export).unwrap()).unwrap().content;
+    assert!(
+        content.states.is_empty(),
+        "old sound in the replacement: {:?}",
+        content.states
+    );
+    projects.close(WAIT).unwrap();
+    assert!(!home.join("projects/Pad/states/instrument-0.state").exists());
+}
+
+#[test]
 fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_replace_it() {
     use crate::engine::supervisor::SettledState;
     let home = test_dir("folder-delayed-slot");
