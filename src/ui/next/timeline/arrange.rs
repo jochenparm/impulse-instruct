@@ -14,7 +14,7 @@ pub(super) struct Pending {
     selection: EditSelection,
     starts: Vec<(TrackId, u32)>,
     reply: crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>,
-    rev: Option<u64>,
+    done: Option<Done>,
 }
 
 fn at(track: &Track, start: u32) -> Option<Placement> {
@@ -23,6 +23,31 @@ fn at(track: &Track, start: u32) -> Option<Placement> {
         .binary_search_by_key(&start, |p| p.start)
         .ok()?;
     Some(track.timeline[i])
+}
+
+// A later edit can leave the result intact, or reuse its coordinates and clip ID.
+fn surviving_placement(
+    done: &Done,
+    project: &Project,
+    id: TrackId,
+    start: u32,
+) -> Option<(TrackId, Placement)> {
+    let original = done.committed_tracks.iter().find(|t| t.id == id)?;
+    let track = project.track(id)?;
+    let p = at(original, start)?;
+    if !Arc::ptr_eq(original, track) {
+        let clip = original.clips.iter().find(|c| c.id == p.clip)?;
+        if !Arc::ptr_eq(&original.allocation, &track.allocation)
+            || at(track, start)? != p
+            || !track
+                .clips
+                .iter()
+                .any(|c| c.id == p.clip && c.same_instance(clip))
+        {
+            return None;
+        }
+    }
+    Some((id, p))
 }
 
 impl Workspace {
@@ -164,7 +189,7 @@ impl Timeline {
             selection: selection.clone(),
             starts: plan.starts,
             reply,
-            rev: None,
+            done: None,
         });
     }
 
@@ -173,11 +198,11 @@ impl Timeline {
         let Some(mut pending) = self.arrangement.take() else {
             return;
         };
-        let rev = if let Some(rev) = pending.rev {
-            rev
+        let done = if let Some(done) = pending.done.take() {
+            done
         } else {
             match pending.reply.try_recv() {
-                Ok(Ok(done)) => done.rev,
+                Ok(Ok(done)) => done,
                 Ok(Err(err)) => {
                     self.message = err.to_string();
                     return;
@@ -196,14 +221,14 @@ impl Timeline {
         {
             return;
         }
-        if project.rev < rev {
-            pending.rev = Some(rev);
+        if project.rev < done.rev {
+            pending.done = Some(done);
             self.arrangement = Some(pending);
-        } else if project.rev == rev {
+        } else {
             let result: Option<Vec<_>> = pending
                 .starts
                 .iter()
-                .map(|&(id, start)| Some((id, at(project.track(id)?, start)?)))
+                .map(|&(id, start)| surviving_placement(&done, project, id, start))
                 .collect();
             if let Some(ps) = result {
                 selection.reconcile(|s| s.placements(ps, false));

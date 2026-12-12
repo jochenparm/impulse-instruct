@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::next::screen_tests::test_window;
 use crate::{
     command::{Session, apply_tx},
     model::{InsertId, Placement, StripRef},
@@ -394,23 +395,6 @@ fn copying_a_time_range_refuses_an_unrepresentable_trimmed_offset() {
     assert!(Payload::copy(&source.project, &selection.items).is_none());
 }
 
-fn clipboard_window(source: Session, ctx: egui::Context, name: &str) -> crate::ui::next::Shell {
-    use crate::{agent, api::EngineApi, conductor, ui::next::Shell};
-
-    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
-    let engine = EngineApi {
-        data_dir: std::env::temp_dir().join(format!("km-clipboard-{name}-{}", std::process::id())),
-        ..Default::default()
-    };
-    let agent = agent::spawn_with(
-        handle.clone(),
-        engine.registry.clone(),
-        agent::scripted_models(vec![], vec![]),
-        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
-    );
-    Shell::new(ctx, None, handle, engine, agent)
-}
-
 #[test]
 fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
     use crate::{model::SceneId, ui::next::selection::Cell};
@@ -435,7 +419,7 @@ fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
         clip: ClipId(clip),
     };
     let (old, survivor) = (cell(3, 1), cell(4, 2));
-    let mut shell = clipboard_window(source, egui::Context::default(), "scenes");
+    let mut shell = test_window(source, egui::Context::default(), "scenes");
     let handle = shell.workspace.handle.clone();
     let work = &mut shell.workspace;
     work.selection.cell(old, false);
@@ -637,7 +621,7 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     let session = source();
     let placements = session.project.tracks[0].timeline.to_vec();
     let ctx = egui::Context::default();
-    let mut shell = clipboard_window(session, ctx.clone(), "placements");
+    let mut shell = test_window(session, ctx.clone(), "placements");
     let handle = shell.workspace.handle.clone();
     let remove = |p: Placement| {
         handle
@@ -721,7 +705,7 @@ fn paste_availability_checks_every_occupied_destination_scene_slot() {
         ]))
         .unwrap(),
     );
-    let mut shell = clipboard_window(source, egui::Context::default(), "scene-paste");
+    let mut shell = test_window(source, egui::Context::default(), "scene-paste");
     let work = &mut shell.workspace;
     let handle = work.handle.clone();
     work.selection.cells(
@@ -782,7 +766,7 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
     let lane = &session.project.tracks[0].clips[0].automation[0];
     let (target, keep) = (lane.target, lane.points[1]);
     let ctx = egui::Context::default();
-    let mut shell = clipboard_window(session, ctx.clone(), "editor-items");
+    let mut shell = test_window(session, ctx.clone(), "editor-items");
     shell.window.view = crate::ui::next::state::View::Studio;
     let handle = shell.workspace.handle.clone();
     handle
@@ -864,7 +848,7 @@ fn a_delayed_timeline_track_add_respects_later_panel_choices() {
     for choice in [Choice::Add, Choice::Mixer, Choice::CloseDetail] {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut shell = clipboard_window(source(), ctx.clone(), "timeline-add-panel");
+        let mut shell = test_window(source(), ctx.clone(), "timeline-add-panel");
         shell.window.view = View::Timeline;
         shell.window.mixer = choice == Choice::Add;
         shell.window.detail = !shell.window.mixer;
@@ -960,7 +944,7 @@ fn paste_availability_checks_the_destination_parameter_of_points_and_clips() {
         {"cmd":"set_scene_clip", "track":0, "scene":2, "clip":1}
     ])).unwrap());
     let mut workspace =
-        clipboard_window(session, egui::Context::default(), "paste-parameters").workspace;
+        test_window(session, egui::Context::default(), "paste-parameters").workspace;
     let handle = workspace.handle.clone();
     let controls = [7, 19].map(|id| km_ipc::wire::ParamInfo {
         id,
