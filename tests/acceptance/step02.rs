@@ -59,6 +59,7 @@ pub fn load_instrument(app: &App, instrument: &str) {
         keys.next().is_none(),
         "multiple instruments named {instrument}"
     );
+    app.expand_rail("browser");
     app.click(&app.by_id("track.0.select"));
     app.click(&app.by_id(&format!("browser.instruments.{key}")));
     app.click(&app.by_id("browser.load"));

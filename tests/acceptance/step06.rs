@@ -103,6 +103,7 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
     );
 
     // Hired in the band rail's form.
+    app.expand_rail("band");
     app.click(&app.by_id("band.hire"));
     app.click(&app.by_id("band.hire.name"));
     app.type_text(PLAYER);

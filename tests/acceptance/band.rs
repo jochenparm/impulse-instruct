@@ -42,6 +42,7 @@ fn ci_next_band_rail() {
         ]),
     );
 
+    app.expand_rail("band");
     click("band.hire");
     click("band.hire.name");
     app.type_text("Drummer");

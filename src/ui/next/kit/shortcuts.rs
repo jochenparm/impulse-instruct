@@ -21,6 +21,7 @@ pub(crate) enum Action {
     PlayStop,
     SwitchView,
     Detail,
+    Mixer,
     Browser,
     Shortcuts,
 }
@@ -74,6 +75,12 @@ impl Action {
                 "Scenes or Timeline",
                 key(Modifiers::NONE, Key::Tab),
             ),
+            Self::Mixer => (
+                "View",
+                "view.mixer",
+                "Show or hide Mixer",
+                key(ALT_CMD, Key::M),
+            ),
             Self::Detail => (
                 "View",
                 "view.detail",
@@ -121,6 +128,7 @@ const ACTIONS: &[Action] = &[
     Action::AddScene,
     Action::SwitchView,
     Action::Detail,
+    Action::Mixer,
     Action::Browser,
     Action::PlayStop,
     Action::Shortcuts,
