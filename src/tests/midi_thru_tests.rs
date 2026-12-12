@@ -679,6 +679,7 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
     use crate::conductor::Anchor;
     use crate::midi::io::MidiRequest;
     use crate::model::{TrackId, routing::Msg};
+    use crate::sequencer::render::EventKind;
 
     let _alone = alone();
     let (handle, mut clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
@@ -713,6 +714,7 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
         Command::Record { track: Some(track) },
         Command::Play,
     ]);
+    let source_epoch = handle.view().epoch();
     let mut other = handle.view().session.clone();
     std::sync::Arc::make_mut(&mut other.project.tracks[0]).name = "B".into();
     other.project.routes.clear();
@@ -737,11 +739,24 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
             at: None,
         })
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
-    while clock.live.pop().is_err() {
-        assert!(Instant::now() < until, "A's note never reached the track");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let mut next_key = || {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok((epoch, event)) = clock.live.pop() {
+                return (epoch, event.track, event.kind);
+            }
+            assert!(Instant::now() < until, "missing routed key");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(
+        next_key(),
+        (
+            source_epoch,
+            track,
+            EventKind::NoteOn { pitch: 67, vel: 93 }
+        )
+    );
 
     handle
         .open(other, Vec::new(), Author::Api, "Open B")
@@ -749,8 +764,12 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
         .unwrap();
 
     // Observe two successive MIDI-worker updates after Open, then drain any
-    // transaction it sent to the conductor. The note is still held in A.
+    // transaction it sent to the conductor. Open retires A's held key.
     wait_for(shared, "B's empty routing table", |s| s.routes.is_empty());
+    assert_eq!(
+        next_key(),
+        (source_epoch, track, EventKind::NoteOff { pitch: 67 })
+    );
     apply(vec![route]);
     wait_for(shared, "B's new route", |s| {
         s.routes.first().is_some_and(|r| r.live)
