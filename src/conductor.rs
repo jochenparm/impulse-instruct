@@ -1261,7 +1261,8 @@ pub(crate) fn number_alike(mut sounding: Session, prepared: &Project) -> Session
 /// `prepared[1]` (making `created`, and the tracks whose allocations
 /// `tracks` holds), onto the sounding session, numbered alike first. An
 /// object the transaction made on both sides is one object, with one
-/// allocation. A refusal leaves the sounding side as it was.
+/// allocation, and a clip it made holds the same notes. A refusal leaves the
+/// sounding side as it was.
 pub(crate) fn replay_onto(
     sounding: &Session,
     [before, after]: [&Project; 2],
@@ -1271,6 +1272,18 @@ pub(crate) fn replay_onto(
     tracks: &mut Vec<Arc<()>>,
 ) -> Result<Session, Refusal> {
     let mut replay = apply_tx(number_alike(sounding.clone(), before), tx, at_tick)?;
+    // A clip made from others (a join numbers its notes by what each side holds)
+    // must hold the same notes on both sides, or one note id names two notes.
+    for made in created {
+        if let Created::Clip(id) = made
+            && after.clip(*id).map(|(_, c)| &c.notes)
+                != replay.session.project.clip(*id).map(|(_, c)| &c.notes)
+        {
+            return Err(Refusal::Invalid(format!(
+                "{id} holds other notes until then"
+            )));
+        }
+    }
     let project = &mut replay.session.project;
     // An edit to an object first created on the bar affects only the later snapshot.
     // One immediate connection belongs to both snapshots only if both created it.

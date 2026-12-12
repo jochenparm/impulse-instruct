@@ -215,3 +215,44 @@ fn a_change_queued_for_the_bar_keeps_the_ids_it_was_given() {
     assert_eq!(pan(&prepared, "Return"), (BusId(2), -0.5));
     assert_eq!(pan(&sounding, "Return"), (BusId(2), 0.0));
 }
+
+#[test]
+fn a_note_removed_from_a_joined_clip_is_the_same_note_on_both_sides() {
+    let cmd = |v: serde_json::Value| -> Command { serde_json::from_value(v).unwrap() };
+    let clip = cmd(json!({ "cmd": "add_clip", "track": 0, "notes": [
+        { "start": 0, "len": 240, "pitch": 60 },
+        { "start": 960, "len": 240, "pitch": 62 },
+        { "start": 1920, "len": 240, "pitch": 64 },
+    ] }));
+    let place = cmd(json!({ "cmd": "place_clip", "clip": 1, "start": 0, "len": 3840 }));
+    // 62 leaves at the bar; the join numbers what each side holds from 1.
+    let h = switch(
+        vec![add("Keys"), clip, place],
+        cmd(json!({ "cmd": "remove_notes", "clip": 1, "ids": [2] })),
+        cmd(json!({ "cmd": "join_placements", "track": 0, "from": 0, "to": 0 })),
+    );
+    let joined = |p: &Project| {
+        let (_, clip) = p.clip(ClipId(2))?;
+        Some(
+            clip.notes
+                .iter()
+                .map(|n| (n.id, n.pitch))
+                .collect::<Vec<_>>(),
+        )
+    };
+    // The window shows the prepared project, where 64 is note 2.
+    assert_eq!(joined(&sides(&h)[1]), Some(vec![(1, 60), (2, 64)]));
+    submit(
+        &h,
+        At::Now,
+        vec![cmd(json!({ "cmd": "remove_notes", "clip": 2, "ids": [2] }))],
+    );
+    let [sounding, prepared] = sides(&h);
+    assert_eq!(joined(&prepared), Some(vec![(1, 60)]));
+    // Until the bar, what plays loses the same 64, or holds no joined clip yet.
+    let pitches = joined(&sounding).map(|notes| notes.iter().map(|n| n.1).collect::<Vec<_>>());
+    assert!(
+        matches!(pitches.as_deref(), None | Some([60, 62])),
+        "{pitches:?}"
+    );
+}
