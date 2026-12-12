@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
-use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, Event, Transport};
+use km_ipc::shm::{Chain, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PROGRAM_CHANGE, Event, Transport};
 use km_ipc::wire::{Edit, Format, Notice, ParamInfo, PluginDesc, Preset, Reply, Request};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -446,6 +446,29 @@ fn assert_quiet_after_restore(state: &[u8]) {
     restored.helper.request(Request::SetState, state).unwrap();
     let [left, _] = restored.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
     assert_eq!(left[0], 0.25, "restored processor gain");
+}
+
+#[test]
+fn a_midi_program_change_switches_the_split_sine_to_quiet_on_its_frame() {
+    let note = event(0, EV_NOTE_ON, 69, 1.0);
+    let mut s = split_sine();
+    let [reference, _] = split_sine().run(&[note]);
+    // The fixture exposes a global program parameter with no channel routing.
+    let program = Event {
+        chan: 12,
+        ..event(47, EV_PROGRAM_CHANGE, 0, 1.0)
+    };
+    let [sound, _] = s.run(&[note, program]);
+    assert_eq!(sound[..47], reference[..47]);
+    assert_ne!(reference[47], 0.0);
+    for (quiet, plain) in sound[47..].iter().zip(&reference[47..]) {
+        assert_eq!(*quiet, plain * 0.5);
+    }
+    let gain = params(&mut s.helper)
+        .into_iter()
+        .find(|p| p.id == Plugin::Vst3.param(0))
+        .unwrap();
+    assert_eq!(gain.value, 0.25);
 }
 
 #[test]

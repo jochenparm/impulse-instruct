@@ -24,6 +24,7 @@ use clack_extensions::gui::{
 };
 use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{
     HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamInfoBuffer,
     ParamInfoFlags, ParamRescanFlags, PluginParams,
@@ -37,7 +38,8 @@ use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::events::Match;
 use clack_host::events::event_types::{
-    MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+    MidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+    TransportEvent, TransportFlags,
 };
 use clack_host::events::io::{OutputEventBuffer, TryPushError};
 use clack_host::events::spaces::CoreEventSpace;
@@ -46,7 +48,8 @@ use clack_host::prelude::*;
 use clack_host::utils::BeatTime;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
-    EV_CC, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND, MAX_EVENTS, TRANSPORT_PLAYING,
+    self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, TRANSPORT_PLAYING,
 };
 use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 
@@ -612,6 +615,17 @@ impl Backend for ClapBackend {
         let frames = max_frames as usize;
         let inputs = self.port_buffers(true, frames);
         let outputs = self.port_buffers(false, frames);
+        let main = self.instance.plugin_handle();
+        let dialects = main
+            .get_extension::<PluginNotePorts>()
+            .filter(|ports| ports.count(&main, true) > 0)
+            .and_then(|ports| {
+                let mut buf = NotePortInfoBuffer::new();
+                ports
+                    .get(&main, 0, true, &mut buf)
+                    .map(|p| p.supported_dialects)
+            })
+            .unwrap_or_else(NoteDialects::empty);
         let config = PluginAudioConfiguration {
             sample_rate,
             min_frames_count: 1,
@@ -640,6 +654,7 @@ impl Backend for ClapBackend {
             inputs,
             outputs,
             events: EventBuffer::with_capacity(MAX_EVENTS),
+            dialects,
             edits,
             edit_stream: self.edits.stream.clone(),
             params: self.params,
@@ -906,9 +921,72 @@ struct ClapProcessor {
     input_ports: AudioPorts,
     output_ports: AudioPorts,
     events: EventBuffer,
+    dialects: NoteDialects,
     edits: rtrb::Producer<StampedEdit>,
     edit_stream: Arc<EditStream>,
     params: Option<PluginParams>,
+}
+
+fn push_event(events: &mut EventBuffer, e: &shm::Event, last: u32, dialects: NoteDialects) {
+    let time = e.offset.min(last);
+    let (chan, key) = (e.chan & 0x0F, e.key & 0x7F);
+    let pckn = Pckn::new(0u8, chan, key, Match::All);
+    let midi = dialects.intersects(NoteDialects::MIDI | NoteDialects::MIDI_MPE);
+    match e.kind {
+        EV_NOTE_ON | EV_NOTE_OFF if midi && !dialects.contains(NoteDialects::CLAP) => {
+            let velocity = (e.value.clamp(0.0, 1.0) * 127.0).round() as u8;
+            let data = if e.kind == EV_NOTE_ON {
+                [0x90 | chan, key, velocity.max(1)]
+            } else {
+                [0x80 | chan, key, velocity]
+            };
+            events.push(&MidiEvent::new(time, 0, data));
+        }
+        EV_NOTE_ON => events.push(&NoteOnEvent::new(time, pckn, e.value)),
+        EV_NOTE_OFF => events.push(&NoteOffEvent::new(time, pckn, e.value)),
+        EV_PARAM => {
+            if let Some(id) = ClapId::from_raw(e.id) {
+                let all = Pckn::match_all();
+                events.push(&ParamValueEvent::new(time, id, all, e.value));
+            }
+        }
+        EV_CC => {
+            let value = (e.value.clamp(0.0, 1.0) * 127.0).round() as u8;
+            let data = [0xB0 | chan, key, value];
+            events.push(&MidiEvent::new(time, 0, data));
+        }
+        EV_PITCH_BEND => {
+            // 14 bits, centre 8192.
+            let bend = ((e.value.clamp(-1.0, 1.0) + 1.0) * 8192.0).min(16383.0) as u16;
+            let data = [0xE0 | chan, (bend & 0x7F) as u8, (bend >> 7) as u8];
+            events.push(&MidiEvent::new(time, 0, data));
+        }
+        EV_CHANNEL_PRESSURE | EV_POLY_PRESSURE | EV_PROGRAM_CHANGE => {
+            let pressure = e.value.clamp(0.0, 1.0);
+            if midi {
+                let seven = (pressure * 127.0).round() as u8;
+                let bytes = match e.kind {
+                    EV_CHANNEL_PRESSURE => [0xD0 | chan, seven, 0],
+                    EV_POLY_PRESSURE => [0xA0 | chan, key, seven],
+                    _ => [0xC0 | chan, e.value.round().clamp(0.0, 127.0) as u8, 0],
+                };
+                events.push(&MidiEvent::new(time, 0, bytes));
+            } else if dialects.contains(NoteDialects::CLAP) && e.kind != EV_PROGRAM_CHANGE {
+                let target = if e.kind == EV_CHANNEL_PRESSURE {
+                    Pckn::new(0u8, chan, Match::All, Match::All)
+                } else {
+                    pckn
+                };
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    target,
+                    NoteExpressionType::Pressure,
+                    pressure,
+                ));
+            }
+        }
+        _ => {}
+    }
 }
 
 impl ClapProcessor {
@@ -929,32 +1007,7 @@ impl ClapProcessor {
         self.events.clear();
         let last = frames as u32 - 1;
         for e in block.events {
-            let time = e.offset.min(last);
-            let (chan, key) = (e.chan & 0x0F, e.key & 0x7F);
-            let pckn = Pckn::new(0u8, chan, key, Match::All);
-            match e.kind {
-                EV_NOTE_ON => self.events.push(&NoteOnEvent::new(time, pckn, e.value)),
-                EV_NOTE_OFF => self.events.push(&NoteOffEvent::new(time, pckn, e.value)),
-                EV_PARAM => {
-                    if let Some(id) = ClapId::from_raw(e.id) {
-                        let all = Pckn::match_all();
-                        self.events
-                            .push(&ParamValueEvent::new(time, id, all, e.value));
-                    }
-                }
-                EV_CC => {
-                    let value = (e.value.clamp(0.0, 1.0) * 127.0).round() as u8;
-                    let data = [0xB0 | chan, key, value];
-                    self.events.push(&MidiEvent::new(time, 0, data));
-                }
-                EV_PITCH_BEND => {
-                    // 14 bits, centre 8192.
-                    let bend = ((e.value.clamp(-1.0, 1.0) + 1.0) * 8192.0).min(16383.0) as u16;
-                    let data = [0xE0 | chan, (bend & 0x7F) as u8, (bend >> 7) as u8];
-                    self.events.push(&MidiEvent::new(time, 0, data));
-                }
-                _ => {}
-            }
+            push_event(&mut self.events, e, last, self.dialects);
         }
 
         let t = block.transport;
@@ -1090,6 +1143,119 @@ impl Drop for ClapProcessor {
 mod tests {
     use super::*;
     use clack_host::events::event_types::{ParamGestureBeginEvent, ParamGestureEndEvent};
+
+    #[test]
+    fn pressure_and_program_use_the_input_ports_dialect() {
+        let input = [
+            (3, EV_CHANNEL_PRESSURE, 4, 17, 0.5),
+            (3, EV_POLY_PRESSURE, 15, 70, 2.0),
+            (10, EV_PROGRAM_CHANGE, 0, 17, 126.0),
+        ];
+        let translated = |dialects| {
+            let mut out = EventBuffer::with_capacity(input.len());
+            for (offset, kind, chan, key, value) in input {
+                let event = shm::Event {
+                    offset,
+                    kind,
+                    chan,
+                    key,
+                    value,
+                    ..Default::default()
+                };
+                push_event(&mut out, &event, 8, dialects);
+            }
+            out
+        };
+        for dialects in [
+            NoteDialects::MIDI,
+            NoteDialects::CLAP | NoteDialects::MIDI_MPE,
+        ] {
+            let out = translated(dialects);
+            let messages: Vec<_> = out
+                .iter()
+                .map(|event| {
+                    let CoreEventSpace::Midi(midi) = event.as_core_event().unwrap() else {
+                        panic!("expected MIDI");
+                    };
+                    (event.header().time(), midi.data())
+                })
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    (3, [0xD4, 64, 0]),
+                    (3, [0xAF, 70, 127]),
+                    (8, [0xC0, 126, 0])
+                ]
+            );
+        }
+        let native = translated(NoteDialects::CLAP);
+        let expression: Vec<_> = native
+            .iter()
+            .map(|event| {
+                let CoreEventSpace::NoteExpression(pressure) = event.as_core_event().unwrap()
+                else {
+                    panic!("expected pressure");
+                };
+                assert_eq!(
+                    pressure.expression_type(),
+                    Some(NoteExpressionType::Pressure)
+                );
+                (event.header().time(), pressure.pckn(), pressure.value())
+            })
+            .collect();
+        assert_eq!(
+            expression,
+            [
+                (3, Pckn::new(0u8, 4u8, Match::All, Match::All), 0.5),
+                (3, Pckn::new(0u8, 15u8, 70u8, Match::All), 1.0),
+            ]
+        );
+        assert!(translated(NoteDialects::empty()).is_empty());
+
+        for (dialects, raw_notes) in [
+            (NoteDialects::MIDI, true),
+            (NoteDialects::MIDI_MPE, true),
+            (NoteDialects::CLAP | NoteDialects::MIDI, false),
+            (NoteDialects::CLAP, false),
+            (NoteDialects::empty(), false),
+        ] {
+            let mut out = EventBuffer::with_capacity(2);
+            for (offset, kind, value) in [(1, EV_NOTE_ON, 0.0), (3, EV_NOTE_OFF, 0.5)] {
+                let note = shm::Event {
+                    offset,
+                    kind,
+                    chan: 12,
+                    key: 74,
+                    value,
+                    ..Default::default()
+                };
+                push_event(&mut out, &note, 8, dialects);
+            }
+            let on = out.get(0).unwrap();
+            let off = out.get(1).unwrap();
+            assert_eq!((on.header().time(), off.header().time()), (1, 3));
+            if raw_notes {
+                let CoreEventSpace::Midi(on) = on.as_core_event().unwrap() else {
+                    panic!("expected MIDI note on")
+                };
+                let CoreEventSpace::Midi(off) = off.as_core_event().unwrap() else {
+                    panic!("expected MIDI note off")
+                };
+                assert_eq!(on.data(), [0x9C, 74, 1]);
+                assert_eq!(off.data(), [0x8C, 74, 64]);
+            } else {
+                assert!(matches!(
+                    on.as_core_event(),
+                    Some(CoreEventSpace::NoteOn(_))
+                ));
+                assert!(matches!(
+                    off.as_core_event(),
+                    Some(CoreEventSpace::NoteOff(_))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn a_full_ring_refuses_the_final_clap_value_and_end() {

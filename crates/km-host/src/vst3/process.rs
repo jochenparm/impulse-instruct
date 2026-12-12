@@ -5,16 +5,17 @@
 //! we nor the plugin can make them allocate.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use km_ipc::handover::Block;
 use km_ipc::shm::{
-    self, EV_CC, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND, MAX_EVENTS, TRANSPORT_PLAYING,
-    Transport,
+    self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, TRANSPORT_PLAYING, Transport,
 };
 use rtrb::{Consumer, Producer};
 use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
-use vst3::Steinberg::Vst::ControllerNumbers_::{kCountCtrlNumber, kPitchBend};
-use vst3::Steinberg::Vst::Event_::EventTypes_::{kNoteOffEvent, kNoteOnEvent};
+use vst3::Steinberg::Vst::ControllerNumbers_::{kAfterTouch, kCountCtrlNumber, kPitchBend};
+use vst3::Steinberg::Vst::Event_::EventTypes_::{kNoteOffEvent, kNoteOnEvent, kPolyPressureEvent};
 use vst3::Steinberg::Vst::MediaTypes_::{kAudio, kEvent};
 use vst3::Steinberg::Vst::ProcessContext_::StatesAndFlags_::{
     kBarPositionValid, kPlaying, kProjectTimeMusicValid, kTempoValid, kTimeSigValid,
@@ -26,14 +27,14 @@ use vst3::Steinberg::Vst::{
     AudioBusBuffers, AudioBusBuffers__type0, BusInfo, Event, IAudioProcessor, IAudioProcessorTrait,
     IComponent, IComponentTrait, IEditController, IEventList, IEventListTrait, IMidiMapping,
     IMidiMappingTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
-    IParameterChangesTrait, NoteOffEvent, NoteOnEvent, ParamID, ProcessContext, ProcessData,
-    SpeakerArrangement, kNoParamId,
+    IParameterChangesTrait, NoteOffEvent, NoteOnEvent, ParamID, PolyPressureEvent, ProcessContext,
+    ProcessData, SpeakerArrangement, kNoParamId,
 };
 use vst3::Steinberg::{TBool, kInvalidArgument, kResultFalse, kResultOk, tresult};
 use vst3::{Class, ComPtr, ComWrapper};
 
 use super::host::Change;
-use super::params::PlainRange;
+use super::params::{PlainRange, ProgramMap};
 use super::raw;
 use crate::backend::Processor;
 
@@ -47,7 +48,7 @@ pub const SAMPLE32: i32 = kSample32 as i32;
 pub const RING: usize = 4096;
 /// A block's events can touch at most this many parameters.
 const QUEUES: usize = MAX_EVENTS;
-/// Values one parameter keeps per block; later ones replace the last.
+/// GUI edits or plugin output points one parameter keeps; later ones replace the last.
 const POINTS: usize = 16;
 /// MIDI controllers a plugin can map: 0..=127, aftertouch, pitch bend.
 const CONTROLLERS: usize = kCountCtrlNumber as usize;
@@ -115,17 +116,31 @@ impl IEventListTrait for EventList {
 /// `IParamValueQueue`: the values of one parameter in one block.
 pub struct ParamQueue {
     id: Cell<ParamID>,
-    len: Cell<usize>,
+    local_len: Cell<usize>,
     points: Box<[Cell<(i32, f64)>]>,
+    /// Timed input follows any GUI edits in this queue. All queues share
+    /// the one block-sized buffer, each reading its own contiguous slice.
+    timed: Rc<[Cell<(i32, f64)>]>,
+    timed_start: Cell<usize>,
+    timed_len: Cell<usize>,
 }
 
 impl ParamQueue {
+    fn point(&self, index: usize) -> Option<(i32, f64)> {
+        let local = self.local_len.get();
+        if index < local {
+            return Some(self.points[index].get());
+        }
+        let i = index - local;
+        (i < self.timed_len.get()).then(|| self.timed[self.timed_start.get() + i].get())
+    }
+
     /// Append a value; a full queue keeps the newest value in its last
     /// point.  Returns the point's index.
     fn add(&self, offset: i32, value: f64) -> usize {
-        let index = self.len.get().min(POINTS - 1);
+        let index = self.local_len.get().min(POINTS - 1);
         self.points[index].set((offset, value));
-        self.len.set(index + 1);
+        self.local_len.set(index + 1);
         index
     }
 }
@@ -140,17 +155,17 @@ impl IParamValueQueueTrait for ParamQueue {
     }
 
     unsafe fn getPointCount(&self) -> i32 {
-        self.len.get() as i32
+        (self.local_len.get() + self.timed_len.get()) as i32
     }
 
     unsafe fn getPoint(&self, index: i32, sample_offset: *mut i32, value: *mut f64) -> tresult {
         // SAFETY: the plugin's out-pointers, or nulls.
         let out = unsafe { (sample_offset.as_mut(), value.as_mut()) };
-        let point = self.points[..self.len.get()].get(index as usize);
+        let point = self.point(index as usize);
         let (Some(point), (Some(offset_out), Some(value_out))) = (point, out) else {
             return kInvalidArgument;
         };
-        (*offset_out, *value_out) = point.get();
+        (*offset_out, *value_out) = point;
         kResultOk
     }
 
@@ -172,12 +187,16 @@ pub struct ParamChanges {
 }
 
 impl ParamChanges {
-    fn new() -> ComWrapper<ParamChanges> {
+    fn new(timed_capacity: usize) -> ComWrapper<ParamChanges> {
+        let timed: Rc<[_]> = (0..timed_capacity).map(|_| Cell::new((0, 0.0))).collect();
         let queue = || {
             ComWrapper::new(ParamQueue {
                 id: Cell::new(kNoParamId),
-                len: Cell::new(0),
+                local_len: Cell::new(0),
                 points: (0..POINTS).map(|_| Cell::new((0, 0.0))).collect(),
+                timed: timed.clone(),
+                timed_start: Cell::new(0),
+                timed_len: Cell::new(0),
             })
         };
         ComWrapper::new(ParamChanges {
@@ -196,7 +215,8 @@ impl ParamChanges {
         }
         let queue = self.queues.get(used)?;
         queue.id.set(id);
-        queue.len.set(0);
+        queue.local_len.set(0);
+        queue.timed_len.set(0);
         self.used.set(used + 1);
         Some((used, queue))
     }
@@ -208,10 +228,27 @@ impl ParamChanges {
         }
     }
 
-    /// The last value of every parameter in this block.
+    /// Give each active input queue a slice of the shared buffer and pack
+    /// its points in arrival order. Walking backwards uses each queue's
+    /// end as its write cursor and leaves it pointing at the first point.
+    fn pack_timed(&self, pending: &[(usize, i32, f64)]) {
+        let mut end = 0;
+        for queue in &self.queues[..self.used.get()] {
+            end += queue.timed_len.get();
+            queue.timed_start.set(end);
+        }
+        for &(index, offset, value) in pending.iter().rev() {
+            let queue = &self.queues[index];
+            let at = queue.timed_start.get() - 1;
+            queue.timed_start.set(at);
+            queue.timed[at].set((offset, value));
+        }
+    }
+
+    /// The last value of every output parameter in this block.
     fn each_last(&self, mut f: impl FnMut(ParamID, f64)) {
         for queue in &self.queues[..self.used.get()] {
-            if let Some(last) = queue.len.get().checked_sub(1) {
+            if let Some(last) = queue.local_len.get().checked_sub(1) {
                 f(queue.id.get(), queue.points[last].get().1);
             }
         }
@@ -348,6 +385,7 @@ pub struct Setup {
     /// Sorted by id.
     pub plain: Vec<PlainRange>,
     pub midi: Option<Box<MidiMap>>,
+    pub programs: ProgramMap,
     /// Edits from the plugin's window.
     pub from_main: Consumer<Change>,
     /// Automation and the processor's own reports, for the controller.
@@ -362,12 +400,15 @@ pub struct Vst3Processor {
     /// Nothing reads it; some plugins write without asking.
     out_events: ComWrapper<EventList>,
     changes: ComWrapper<ParamChanges>,
+    /// Queue index, frame, and value of each timed parameter input.
+    pending: Vec<(usize, i32, f64)>,
     out_changes: ComWrapper<ParamChanges>,
     from_main: Consumer<Change>,
     to_main: Producer<Change>,
     mirror: bool,
     plain: Vec<PlainRange>,
     midi: Option<Box<MidiMap>>,
+    programs: ProgramMap,
     context: ProcessContext,
     max_frames: usize,
     /// One entry per audio bus; only the main buses carry channels.
@@ -426,13 +467,15 @@ impl Vst3Processor {
             processor: setup.processor,
             events: EventList::new(),
             out_events: EventList::new(),
-            changes: ParamChanges::new(),
-            out_changes: ParamChanges::new(),
+            changes: ParamChanges::new(MAX_EVENTS),
+            pending: Vec::with_capacity(MAX_EVENTS),
+            out_changes: ParamChanges::new(0),
             from_main: setup.from_main,
             to_main: setup.to_main,
             mirror: setup.mirror,
             plain: setup.plain,
             midi: setup.midi,
+            programs: setup.programs,
             context,
             max_frames: setup.max_frames,
             inputs: buses(inputs, in_channels),
@@ -475,14 +518,37 @@ impl Vst3Processor {
     }
 
     /// A MIDI controller becomes a change of the parameter mapped to it.
-    fn controller(&self, channel: u8, number: usize, offset: i32, value: f64) {
+    fn controller(&self, channel: u8, number: usize, value: f64) -> Option<Change> {
         let id = self
             .midi
             .as_ref()
             .and_then(|map| map.get(usize::from(channel))?.get(number).copied())
             .unwrap_or(kNoParamId);
-        if id != kNoParamId {
-            self.changes.add(id, offset, value.clamp(0.0, 1.0));
+        (id != kNoParamId).then_some((id, value.clamp(0.0, 1.0)))
+    }
+
+    /// The VST3 parameter and normalized value that carry this event.
+    fn parameter_change(&self, event: &shm::Event) -> Option<Change> {
+        match event.kind {
+            EV_PARAM => Some((event.id, self.normalized(event.id, event.value))),
+            EV_CC => self.controller(event.chan, usize::from(event.key), event.value),
+            EV_CHANNEL_PRESSURE => self.controller(event.chan, kAfterTouch as usize, event.value),
+            EV_PITCH_BEND => {
+                self.controller(event.chan, kPitchBend as usize, (event.value + 1.0) / 2.0)
+            }
+            EV_PROGRAM_CHANGE => {
+                let (id, steps) = self
+                    .programs
+                    .get(usize::from(event.chan))
+                    .copied()
+                    .flatten()?;
+                let program = event.value;
+                if !(0.0..=f64::from(steps.min(127))).contains(&program) || program.fract() != 0.0 {
+                    return None;
+                }
+                Some((id, program / f64::from(steps.max(1))))
+            }
+            _ => None,
         }
     }
 
@@ -496,24 +562,19 @@ impl Vst3Processor {
             self.changes.add(id, 0, value);
         }
         let last = frames.saturating_sub(1) as u32;
-        for event in events {
+        self.pending.clear();
+        for event in events.iter().take(MAX_EVENTS) {
             let offset = event.offset.min(last) as i32;
-            match event.kind {
-                EV_NOTE_ON | EV_NOTE_OFF => {
-                    self.events.push(note(event, offset));
-                }
-                EV_PARAM => {
-                    let value = self.normalized(event.id, event.value);
-                    self.changes.add(event.id, offset, value);
-                }
-                EV_CC => self.controller(event.chan, usize::from(event.key), offset, event.value),
-                EV_PITCH_BEND => {
-                    let value = (event.value + 1.0) / 2.0;
-                    self.controller(event.chan, kPitchBend as usize, offset, value);
-                }
-                _ => {}
+            if matches!(event.kind, EV_NOTE_ON | EV_NOTE_OFF | EV_POLY_PRESSURE) {
+                self.events.push(note(event, offset));
+            } else if let Some((id, value)) = self.parameter_change(event)
+                && let Some((index, queue)) = self.changes.queue(id)
+            {
+                queue.timed_len.set(queue.timed_len.get() + 1);
+                self.pending.push((index, offset, value));
             }
         }
+        self.changes.pack_timed(&self.pending);
     }
 
     fn fill_context(&mut self, transport: &Transport) {
@@ -621,9 +682,14 @@ impl Vst3Processor {
         // processor's values would otherwise take a value from the main
         // thread before its frame.  The same object knows them already.
         if self.mirror {
-            for event in block.events.iter().filter(|e| e.kind == EV_PARAM) {
-                let value = self.normalized(event.id, event.value);
-                let _ = self.to_main.push((event.id, value));
+            for event in block
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, EV_PARAM | EV_PROGRAM_CHANGE))
+            {
+                if let Some(change) = self.parameter_change(event) {
+                    let _ = self.to_main.push(change);
+                }
             }
             let to_main = &mut self.to_main;
             self.out_changes.each_last(|id, value| {
@@ -634,7 +700,7 @@ impl Vst3Processor {
     }
 }
 
-/// A note-on or note-off of the chain as a VST3 event.
+/// A note-on, note-off or keyed pressure of the chain as a VST3 event.
 fn note(event: &shm::Event, offset: i32) -> Event {
     // SAFETY: all-zero bytes are a valid `Event` (see `EventList::new`).
     let mut out: Event = unsafe { std::mem::zeroed() };
@@ -652,6 +718,14 @@ fn note(event: &shm::Event, offset: i32) -> Event {
             tuning: 0.0,
             velocity,
             length: 0,
+            noteId: -1,
+        };
+    } else if event.kind == EV_POLY_PRESSURE {
+        out.r#type = kPolyPressureEvent as u16;
+        out.__field0.polyPressure = PolyPressureEvent {
+            channel,
+            pitch,
+            pressure: velocity.clamp(0.0, 1.0),
             noteId: -1,
         };
     } else {

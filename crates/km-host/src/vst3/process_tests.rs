@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use vst3::ComRef;
-use vst3::Steinberg::Vst::ProcessSetup;
+use vst3::Steinberg::Vst::{Event_::EventTypes, ProcessSetup};
 
 use super::*;
 
 #[test]
 fn parameter_changes_group_by_id_and_keep_the_newest_value_when_full() {
-    let changes = ParamChanges::new();
+    let changes = ParamChanges::new(0);
     changes.add(5, 0, 0.1);
     changes.add(9, 3, 0.2);
     for step in 0..POINTS as i32 + 4 {
@@ -48,7 +48,7 @@ fn parameter_changes_group_by_id_and_keep_the_newest_value_when_full() {
 
 #[test]
 fn a_used_up_queue_pool_refuses_instead_of_growing() {
-    let changes = ParamChanges::new();
+    let changes = ParamChanges::new(0);
     for id in 0..QUEUES as u32 {
         changes.add(id, 0, 0.5);
     }
@@ -161,9 +161,26 @@ impl IAudioProcessorTrait for Probe {
             for index in 0..events.getEventCount() {
                 let mut event: Event = std::mem::zeroed();
                 events.getEvent(index, &mut event);
-                // Channel and pitch come first in both note events.
-                let note = event.__field0.noteOn;
-                let seen = (event.sampleOffset, event.r#type, note.channel, note.pitch);
+                use vst3::Steinberg::Vst::Event_::EventTypes_::{
+                    kNoteOffEvent as NOTE_OFF, kNoteOnEvent as NOTE_ON,
+                    kPolyPressureEvent as POLY_PRESSURE,
+                };
+                let (channel, pitch) = match EventTypes::from(event.r#type) {
+                    NOTE_ON => {
+                        let on = event.__field0.noteOn;
+                        (on.channel, on.pitch)
+                    }
+                    NOTE_OFF => {
+                        let off = event.__field0.noteOff;
+                        (off.channel, off.pitch)
+                    }
+                    POLY_PRESSURE => {
+                        let pressure = event.__field0.polyPressure;
+                        (pressure.channel, pressure.pitch)
+                    }
+                    other => panic!("unexpected VST3 event {other}"),
+                };
+                let seen = (event.sampleOffset, event.r#type, channel, pitch);
                 self.notes.borrow_mut().push(seen);
             }
             let changes = ComRef::from_raw(data.inputParameterChanges).unwrap();
@@ -231,6 +248,10 @@ fn bench_with(in_channels: usize, out_channels: usize, mirror: bool) -> Bench {
     let mut midi: Box<MidiMap> = Box::new([[kNoParamId; CONTROLLERS]; 16]);
     midi[1][7] = 700;
     midi[1][kPitchBend as usize] = 800;
+    midi[1][kAfterTouch as usize] = 900;
+    let mut programs = [None; 16];
+    programs[2] = Some((1000, 3));
+    programs[8] = Some((1001, 0));
     let processor = Vst3Processor::new(Setup {
         processor: probe.to_com_ptr().unwrap(),
         sample_rate: 48_000.0,
@@ -249,6 +270,7 @@ fn bench_with(in_channels: usize, out_channels: usize, mirror: bool) -> Bench {
             slope: 1.0 / 48.0,
         }],
         midi: Some(midi),
+        programs,
         from_main,
         to_main,
         mirror,
@@ -353,6 +375,90 @@ fn a_block_reaches_the_plugin_as_notes_changes_context_and_audio() {
     run(&mut b.processor, &[], frames(64), [0.0, 0.0]);
     let known = kProjectTimeMusicValid | kBarPositionValid;
     assert_eq!(b.probe.context.get().0, known);
+}
+
+#[test]
+fn pressure_and_program_changes_follow_their_channel_and_sample_offset() {
+    let mut b = bench(0, 2);
+    let events = [
+        event(EV_CHANNEL_PRESSURE, 1, 0, 0, 0, 0.6), // unmapped
+        event(EV_CHANNEL_PRESSURE, 2, 1, 0, 0, 0.75),
+        event(EV_POLY_PRESSURE, 3, 5, 64, 0, 0.5),
+        event(EV_POLY_PRESSURE, 3, 5, 65, 0, 0.25),
+        event(EV_PROGRAM_CHANGE, 4, 1, 0, 0, 1.0), // unmapped
+        event(EV_PROGRAM_CHANGE, 5, 2, 0, 0, 4.0), // four programs: 0..3
+        event(EV_PROGRAM_CHANGE, 6, 2, 0, 0, -1.0),
+        event(EV_PROGRAM_CHANGE, 7, 2, 0, 0, 1.5),
+        event(EV_PROGRAM_CHANGE, 8, 2, 0, 0, 1.0),
+        event(EV_PROGRAM_CHANGE, 9, 8, 0, 0, 0.0), // single program
+        event(EV_CHANNEL_PRESSURE, 80, 1, 0, 0, 2.0),
+    ];
+    run(&mut b.processor, &events, frames(64), [0.0, 0.0]);
+    assert_eq!(
+        *b.probe.changes.borrow(),
+        [
+            (900, 2, 0.75),
+            (900, 63, 1.0),
+            (1000, 8, 1.0 / 3.0),
+            (1001, 9, 0.0)
+        ]
+    );
+    assert_eq!(
+        *b.probe.notes.borrow(),
+        [
+            (3, kPolyPressureEvent as u16, 5, 64),
+            (3, kPolyPressureEvent as u16, 5, 65)
+        ]
+    );
+    for (event, expected) in b.processor.events.events.iter().zip([0.5, 0.25]) {
+        // SAFETY: the two event tags were read by the probe above.
+        let pressure = unsafe { event.get().__field0.polyPressure };
+        assert_eq!((pressure.pressure, pressure.noteId), (expected, -1));
+    }
+}
+
+#[test]
+fn a_full_block_of_pressure_keeps_every_point_and_its_order_across_queues() {
+    let mut b = bench(0, 2);
+    b.edits.push((900, 0.25)).unwrap();
+    // Two changes per frame, mostly to the same pressure mapping, with
+    // other parameter points interleaved in the same block.
+    let events: Vec<_> = (0..MAX_EVENTS)
+        .map(|i| {
+            let (kind, key) = if i % 7 == 0 {
+                (EV_CC, 7)
+            } else {
+                (EV_CHANNEL_PRESSURE, 0)
+            };
+            event(kind, (i / 2) as u32, 1, key, 0, (i % 128) as f64 / 127.0)
+        })
+        .collect();
+    b.processor.fill_events(&events, MAX_EVENTS / 2);
+    let list: ComPtr<IParameterChanges> = b.processor.changes.to_com_ptr().unwrap();
+    // SAFETY: the list and both queues are live, and the out-pointers are locals.
+    unsafe {
+        assert_eq!(list.getParameterCount(), 2);
+        for (index, id, kind) in [(0, 900, EV_CHANNEL_PRESSURE), (1, 700, EV_CC)] {
+            let queue = ComRef::from_raw(list.getParameterData(index)).unwrap();
+            assert_eq!(queue.getParameterId(), id);
+            let mut expected = Vec::new();
+            if id == 900 {
+                expected.push((0, 0.25)); // editor edit is still first
+            }
+            expected.extend(
+                events
+                    .iter()
+                    .filter(|e| e.kind == kind)
+                    .map(|e| (e.offset as i32, e.value)),
+            );
+            assert_eq!(queue.getPointCount() as usize, expected.len());
+            for (i, expected) in expected.into_iter().enumerate() {
+                let (mut offset, mut value) = (-1, -1.0);
+                assert_eq!(queue.getPoint(i as i32, &mut offset, &mut value), kResultOk);
+                assert_eq!((offset, value), expected);
+            }
+        }
+    }
 }
 
 #[test]

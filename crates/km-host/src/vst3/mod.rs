@@ -305,6 +305,7 @@ impl Backend for Vst3Backend {
             buses,
             plain: params::plain_ranges(&self.controller),
             midi: process::midi_map(&self.controller),
+            programs: params::program_map(&self.controller),
             from_main,
             to_main,
             mirror: !self.single,

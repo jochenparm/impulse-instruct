@@ -49,6 +49,50 @@ pub fn list(controller: &ComPtr<IEditController>) -> Vec<ParamInfo> {
     params
 }
 
+/// The program parameter for each channel of the first event input bus.
+pub type ProgramMap = [Option<(ParamID, i32)>; 16];
+
+pub fn program_map(controller: &ComPtr<IEditController>) -> ProgramMap {
+    use vst3::Steinberg::Vst::{BusDirections_::kInput, MediaTypes_::kEvent};
+
+    let units = controller.cast::<IUnitInfo>();
+    let mut routes = [None; 16];
+    let mut programs = [None; 16];
+    // SAFETY: the controller and optional unit interface are live on this
+    // thread. All out-pointers point to initialized, writable storage.
+    unsafe {
+        if let Some(units) = units {
+            for (channel, route) in routes.iter_mut().enumerate() {
+                let mut unit = kRootUnitId;
+                if units.getUnitByBus(kEvent as i32, kInput as i32, 0, channel as i32, &mut unit)
+                    == kResultOk
+                {
+                    *route = Some(unit);
+                }
+            }
+        }
+        // A plugin with no channel routing may expose a global root program.
+        if routes.iter().all(Option::is_none) {
+            routes.fill(Some(kRootUnitId));
+        }
+        for index in 0..controller.getParameterCount() {
+            let mut info: ParameterInfo = std::mem::zeroed();
+            if controller.getParameterInfo(index, &mut info) == kResultOk
+                && info.flags & kIsProgramChange != 0
+                && info.flags & kIsReadOnly == 0
+                && info.stepCount >= 0
+            {
+                for (route, program) in routes.iter().zip(&mut programs) {
+                    if *route == Some(info.unitId) {
+                        program.get_or_insert((info.id, info.stepCount));
+                    }
+                }
+            }
+        }
+    }
+    programs
+}
+
 /// The path of every unit ("Scene A/Osc 1"), if the plugin has units.
 fn groups(controller: &ComPtr<IEditController>) -> HashMap<UnitID, String> {
     let Some(units) = controller.cast::<IUnitInfo>() else {
