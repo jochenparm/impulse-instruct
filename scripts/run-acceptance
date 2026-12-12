@@ -14,6 +14,10 @@ import sys
 import tempfile
 import time
 
+# The slowest scenarios take about 70 s on a hosted runner. One still running
+# after this hangs, and would otherwise hold a hosted job for hours.
+SCENARIO_SECONDS = 240
+
 
 def shard(value):
     try:
@@ -23,6 +27,16 @@ def shard(value):
     except ValueError:
         pass
     raise argparse.ArgumentTypeError("expected I/M, with 1 <= I <= M")
+
+
+async def end(child):
+    """Stop a scenario's process group: SIGTERM, then SIGKILL after 4 s."""
+    os.killpg(child.pid, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(child.wait(), 4)
+    except asyncio.TimeoutError:
+        os.killpg(child.pid, signal.SIGKILL)
+        await child.wait()
 
 
 def contact_sheet(run):
@@ -115,7 +129,9 @@ async def main():
     async def execute(name):
         async with slots:
             log = run / (artifacts[name] + ".log")
+            print(f"started {name}", flush=True)
             start = time.monotonic()
+            timed_out = False
             with log.open("wb") as stream:
                 child = await asyncio.create_subprocess_exec(
                     wrapper, binary, "--ignored", "--exact", name, "--nocapture", "--color", "never",
@@ -123,15 +139,16 @@ async def main():
                     env=dict(env, KM_ACCEPTANCE_CASE_ID=artifacts[name]),
                 )
                 try:
-                    code = await child.wait()
+                    code = await asyncio.wait_for(child.wait(), SCENARIO_SECONDS)
+                except asyncio.TimeoutError:
+                    await end(child)
+                    code, timed_out = 1, True
                 except asyncio.CancelledError:
-                    os.killpg(child.pid, signal.SIGTERM)
-                    try:
-                        await asyncio.wait_for(child.wait(), 4)
-                    except asyncio.TimeoutError:
-                        os.killpg(child.pid, signal.SIGKILL)
-                        await child.wait()
+                    await end(child)
                     raise
+            if timed_out:
+                with log.open("a") as stream:
+                    print(f"the scenario was stopped after {SCENARIO_SECONDS} s", file=stream)
             # A zero-match libtest filter also exits successfully.
             if code == 0:
                 with log.open("rb") as stream:
@@ -142,10 +159,11 @@ async def main():
                         print("libtest did not report one passing scenario", file=stream)
                     code = 1
             elapsed = time.monotonic() - start
-            print(f"{'FAILED' if code else 'passed'} {name} ({elapsed:.1f} s)", flush=True)
+            verdict = "timed out" if timed_out else "FAILED" if code else "passed"
+            print(f"{verdict} {name} ({elapsed:.1f} s)", flush=True)
             if code:
                 print(log.read_text(errors="replace"), flush=True)
-            return name, code, elapsed
+            return name, verdict, elapsed
 
     results = await asyncio.gather(*(execute(name) for name in cases))
     # Keep the app's timing and spend, but record the process verdict even if a
@@ -156,18 +174,17 @@ async def main():
         print(*lines[:2], sep="\n", file=stream)
         for name in omitted:
             print(f"| {artifacts[name]} | ci | no ALSA sequencer | - | - |", file=stream)
-        for name, code, elapsed in results:
+        for name, verdict, elapsed in results:
             leaf = artifacts[name]
             row = rows.get(leaf)
             if row is None:
-                result = "FAILED" if code else "passed"
-                row = f"| {leaf} | {leaf.split('_', 1)[0]} | {result} | {elapsed:.1f} | ? |"
-            elif code:
-                row = row.replace("| passed |", "| FAILED |")
+                row = f"| {leaf} | {leaf.split('_', 1)[0]} | {verdict} | {elapsed:.1f} | ? |"
+            elif verdict != "passed":
+                row = row.replace("| passed |", f"| {verdict} |")
             print(row, file=stream)
     if args.contact_sheet:
         contact_sheet(run)
-    return int(any(code for _, code, _ in results))
+    return int(any(verdict != "passed" for _, verdict, _ in results))
 
 
 if __name__ == "__main__":
