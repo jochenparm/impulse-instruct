@@ -23,6 +23,7 @@ use crate::sequencer::render::{EventKind, OutEvent};
 
 /// One plugin of a chain, as the callback runs it.
 pub struct Stage {
+    pub helper_instance: u64,
     /// Its place in the chain's shared memory, fixed while its helper lives.
     pub slot: usize,
     /// Its controls, drained into its events every block.
@@ -210,7 +211,8 @@ impl MixPlan {
                 && old.status.reset_notes.load(Ordering::Relaxed)
                 && let (Some(a), Some(b)) = (old.stages.first(), new.stages.first())
                 && a.insert.is_none()
-                && Arc::ptr_eq(&a.parameters, &b.parameters)
+                && b.insert.is_none()
+                && a.helper_instance == b.helper_instance
             {
                 new.status.reset_notes.store(true, Ordering::Relaxed);
             }
@@ -572,6 +574,7 @@ mod tests {
             chain: Arc::new(chain),
             status: Default::default(),
             stages: vec![RunningStage {
+                helper_instance: u64::from(helper.pid()),
                 insert: None,
                 slot: 0,
                 latency: 0,
@@ -910,6 +913,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(slot, insert)| Stage {
+                helper_instance: slot as u64,
                 slot,
                 insert,
                 parameters: Arc::new(Parameters::new(String::new(), vec![])),

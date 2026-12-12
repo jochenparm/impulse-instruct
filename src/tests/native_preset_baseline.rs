@@ -77,6 +77,7 @@ fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
     let plan = ChainPlan {
         chain: Arc::new(chain),
         stages: vec![Stage {
+            helper_instance: slot.helper_instance,
             slot: 0,
             insert: None,
             parameters: slot.parameters.clone(),

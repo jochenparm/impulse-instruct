@@ -507,6 +507,7 @@ fn running(strip: StripRef, stages: &[(Option<InsertId>, u32)]) -> Running {
             .iter()
             .enumerate()
             .map(|(slot, &(insert, latency))| RunningStage {
+                helper_instance: slot as u64,
                 insert,
                 slot,
                 latency,
