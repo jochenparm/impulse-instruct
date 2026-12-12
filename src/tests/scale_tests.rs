@@ -431,3 +431,23 @@ fn a_fold_after_a_key_change_is_logged_with_the_new_key() {
         ]
     );
 }
+
+#[test]
+fn every_scale_a_style_suggests_reads_and_minor_is_written_in_full() {
+    for style in crate::llm::styles::StyleCatalog::get().styles() {
+        if let Some(name) = &style.suggested_scale {
+            let read = serde_json::from_value::<Scale>(json!(name));
+            assert!(read.is_ok(), "{}: {name}", style.id);
+        }
+    }
+    let minor: Scale = serde_json::from_value(json!("minor")).unwrap();
+    assert_eq!(minor, Scale::NaturalMinor);
+    assert_eq!(serde_json::to_value(minor).unwrap(), json!("natural_minor"));
+    let args = json!({ "key": { "root": 9, "scale": "minor" } });
+    assert_eq!(
+        from_named("set_key", args.as_object().unwrap().clone()),
+        Ok(Command::SetKey {
+            key: Some(key(9, Scale::NaturalMinor))
+        })
+    );
+}
