@@ -291,11 +291,13 @@ impl Events {
         }
     }
 
-    fn push(&mut self, event: OutEvent) {
+    fn push(&mut self, event: OutEvent) -> bool {
         if self.list.len() < self.list.capacity() {
             self.list.push(event);
+            true
         } else {
             self.dropped += 1;
+            false
         }
     }
 
@@ -433,6 +435,8 @@ pub struct RenderState {
     /// Where the song ends, if anywhere but its own end.
     end: Option<f64>,
     sounding: Vec<Sounding>,
+    /// Releases the previous block could not emit, including on Stop.
+    pending_offs: Vec<OutEvent>,
     gates: modulation::Gates,
     idle_tick: f64,
 }
@@ -450,6 +454,7 @@ impl Default for RenderState {
             tps: 0.0,
             end: None,
             sounding: Vec::with_capacity(MAX_SOUNDING),
+            pending_offs: Vec::with_capacity(MAX_SOUNDING),
             gates: modulation::Gates::default(),
             idle_tick: 0.0,
         }
@@ -503,7 +508,7 @@ impl RenderState {
 
     /// Notes sounding now.
     pub fn sounding(&self) -> usize {
-        self.sounding.len()
+        self.sounding.len() + self.pending_offs.len()
     }
 }
 
@@ -565,11 +570,19 @@ impl Span {
 
 fn note_off(state: &mut RenderState, at: usize, frame: u32, out: &mut Events) {
     let s = state.sounding.swap_remove(at);
-    out.push(OutEvent {
+    let release = OutEvent {
         frame,
         track: s.track,
         kind: EventKind::NoteOff { pitch: s.pitch },
-    });
+    };
+    if !out.push(release) {
+        // Only emitted attacks enter sounding, and a full block admits no
+        // new ones. At most MAX_SOUNDING releases can await the next block.
+        state.pending_offs.push(OutEvent {
+            frame: 0,
+            ..release
+        });
+    }
 }
 
 fn release_changed(
@@ -627,15 +640,16 @@ fn note_on(
         out.dropped += 1;
         return;
     }
-    state.sounding.push(sounding);
-    out.push(OutEvent {
+    if out.push(OutEvent {
         frame,
         track: sounding.track,
         kind: EventKind::NoteOn {
             pitch: sounding.pitch,
             vel,
         },
-    });
+    }) {
+        state.sounding.push(sounding);
+    }
 }
 
 /// Emit the note-ons of `track` in the span, then nothing else.
@@ -891,6 +905,12 @@ pub fn render_with_live(
     live: impl Iterator<Item = (u64, OutEvent)>,
 ) -> Option<u32> {
     out.clear();
+    while let Some(&release) = state.pending_offs.last() {
+        if !out.push(release) {
+            break;
+        }
+        state.pending_offs.pop();
+    }
     let at_start = next
         .filter(|n| !state.playing || n.switch_at.is_none_or(|t| t as f64 <= state.tick()))
         .unwrap_or(cur);
