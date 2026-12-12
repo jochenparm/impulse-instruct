@@ -38,6 +38,12 @@ pub const EV_PARAM: u16 = 3;
 pub const EV_CC: u16 = 4;
 /// `value` = -1..1.
 pub const EV_PITCH_BEND: u16 = 5;
+/// `value` = channel pressure, 0..1.
+pub const EV_CHANNEL_PRESSURE: u16 = 6;
+/// `key` = MIDI note, `value` = pressure, 0..1.
+pub const EV_POLY_PRESSURE: u16 = 7;
+/// `value` = zero-based MIDI program number, an integer in 0..=127.
+pub const EV_PROGRAM_CHANGE: u16 = 8;
 
 /// One timed event inside a block.  `offset` is in frames from block start.
 #[repr(C)]

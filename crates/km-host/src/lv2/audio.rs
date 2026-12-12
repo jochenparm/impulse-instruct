@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use km_ipc::handover::Block;
 use km_ipc::shm::{
-    EV_CC, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND, TRANSPORT_PLAYING, Transport,
+    self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, TRANSPORT_PLAYING, Transport,
 };
 use livi::event::{LV2AtomEventBuilder, LV2AtomSequence};
 use livi::{PortConnections, PortIndex};
@@ -277,6 +278,28 @@ fn push(seq: &mut LV2AtomSequence, frame: i64, kind: u32, body: &[u8]) -> bool {
         .is_ok_and(|event| seq.push_event(&event).is_ok())
 }
 
+/// Append one MIDI message at its offset within the current run.
+fn push_midi(seq: &mut LV2AtomSequence, urid: u32, at: i64, e: &shm::Event) {
+    let seven = (e.value.clamp(0.0, 1.0) * 127.0).round() as u8;
+    let key = e.key & 0x7F;
+    let chan = e.chan & 0x0F;
+    let (bytes, len) = match e.kind {
+        // Velocity 0 would read as a note-off.
+        EV_NOTE_ON => ([0x90 | chan, key, seven.max(1)], 3),
+        EV_NOTE_OFF => ([0x80 | chan, key, seven], 3),
+        EV_CC => ([0xB0 | chan, key, seven], 3),
+        EV_PITCH_BEND => {
+            let bend = ((e.value.clamp(-1.0, 1.0) * 8192.0) as i32 + 8192).min(16383);
+            ([0xE0 | chan, bend as u8 & 0x7F, (bend >> 7) as u8], 3)
+        }
+        EV_CHANNEL_PRESSURE => ([0xD0 | chan, seven, 0], 2),
+        EV_POLY_PRESSURE => ([0xA0 | chan, key, seven], 3),
+        EV_PROGRAM_CHANGE => ([0xC0 | chan, e.value.round().clamp(0.0, 127.0) as u8, 0], 2),
+        _ => return,
+    };
+    let _ = seq.push_midi_event::<3>(at, urid, &bytes[..len]);
+}
+
 impl Audio {
     /// One cycle: events and transport in, audio and the plugin's reports
     /// out.  A control port holds one value per `run()`, so the block runs
@@ -394,25 +417,10 @@ impl Audio {
                 continue;
             }
             let at = (frame - from) as i64;
-            let seven = |v: f64| (v.clamp(0.0, 1.0) * 127.0).round() as u8;
-            let midi = match e.kind {
-                // Velocity 0 would read as a note-off.
-                EV_NOTE_ON => [0x90, e.key, seven(e.value).max(1)],
-                EV_NOTE_OFF => [0x80, e.key, seven(e.value)],
-                EV_CC => [0xB0, e.key, seven(e.value)],
-                EV_PITCH_BEND => {
-                    let bend = ((e.value.clamp(-1.0, 1.0) * 8192.0) as i32 + 8192).min(16383);
-                    [0xE0, bend as u8, (bend >> 7) as u8]
-                }
-                EV_PARAM => {
-                    self.set_param(s, e.id, e.value, at);
-                    continue;
-                }
-                _ => continue,
-            };
-            if let Some(seq) = s.midi {
-                let bytes = [midi[0] | (e.chan & 0x0F), midi[1] & 0x7F, midi[2] & 0x7F];
-                let _ = self.seq_in[seq].push_midi_event::<3>(at, u.midi, &bytes);
+            if e.kind == EV_PARAM {
+                self.set_param(s, e.id, e.value, at);
+            } else if let Some(seq) = s.midi {
+                push_midi(&mut self.seq_in[seq], u.midi, at, e);
             }
         }
 
@@ -566,6 +574,49 @@ mod tests {
             next.set(next.get() + 1);
             next.get()
         })
+    }
+
+    #[test]
+    fn midi_atoms_keep_their_length_channel_offset_and_order() {
+        let world = livi::World::new();
+        let features = world
+            .try_build_features(livi::FeaturesBuilder::default())
+            .unwrap();
+        let mut seq = LV2AtomSequence::new(&features, 512);
+        let midi = features.urid(c"http://lv2plug.in/ns/ext/midi#MidiEvent");
+        for (at, kind, chan, key, value) in [
+            (0, EV_CC, 3, 74, 0.5),
+            (2, EV_POLY_PRESSURE, 15, 127, 2.0),
+            (2, EV_CHANNEL_PRESSURE, 7, 42, -1.0),
+            (2, EV_PROGRAM_CHANGE, 0, 99, 13.0),
+            (5, EV_PITCH_BEND, 2, 0, 0.0),
+        ] {
+            let e = shm::Event {
+                kind,
+                chan,
+                key,
+                value,
+                ..Default::default()
+            };
+            push_midi(&mut seq, midi, at, &e);
+        }
+        let got: Vec<_> = seq
+            .iter()
+            .map(|atom| {
+                assert_eq!(atom.event.body.type_, midi);
+                (atom.event.time_in_frames, atom.data)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, &[0xB3, 74, 64][..]),
+                (2, &[0xAF, 127, 127][..]),
+                (2, &[0xD7, 0][..]),
+                (2, &[0xC0, 13][..]),
+                (5, &[0xE2, 0, 64][..]),
+            ]
+        );
     }
 
     #[test]
