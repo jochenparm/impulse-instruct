@@ -495,7 +495,7 @@ fn finish(
                 &serde_json::to_vec(choices).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-            git.forget_line(*id, target)?;
+            super::git_lock::remove_redundant(git, *id, target)?;
             target.clone()
         } else if let Some(StepWrite::Learned { .. }) = intent.step {
             let from = intent
@@ -521,7 +521,7 @@ fn finish(
         }) = &intent.step
             && let Some(base) = &intent.parent
         {
-            git.forget_line(*id, base)?;
+            super::git_lock::remove_redundant(git, *id, base)?;
         }
         remove_if_present(&offline)?;
         Some(head)
@@ -586,7 +586,7 @@ pub(super) fn record_folder(
     entry: &LogEntry,
     timestamp: u64,
 ) -> Result<String, Fail> {
-    record_folder_at(git, files, parent, entry, timestamp, None)
+    record_folder_at(git, files, parent, entry, timestamp, None).map(|(head, _, _)| head)
 }
 
 pub(super) fn record_folder_at(
@@ -596,17 +596,19 @@ pub(super) fn record_folder_at(
     entry: &LogEntry,
     timestamp: u64,
     step: Option<u64>,
-) -> Result<String, Fail> {
+) -> Result<(String, Files, super::file::Content), Fail> {
     let mut effective = files.clone();
-    super::baseline::apply(&mut effective)?;
+    super::baseline::apply_recovered(git, parent, &mut effective)?;
+    let content = super::folder::read(&effective)?;
     let mut intent = Intent::from_files(files, &effective, parent, entry, timestamp, true, true);
     if let Some(id) = step {
         intent.format = 4;
         intent.step = Some(StepWrite::Land { id, parent: None });
     }
 
-    publish(git, &intent, &effective)?
-        .ok_or_else(|| "Git did not record the recovered folder".to_owned().into())
+    let head = publish(git, &intent, &effective)?
+        .ok_or("Git did not record the recovered folder".to_owned())?;
+    Ok((head, effective, content))
 }
 
 fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<String, Fail> {
@@ -824,7 +826,7 @@ mod history_tests {
             }
             let (_, files) = recovery::recover(&git, true).map_err(String::from).unwrap();
             assert_eq!(files, first);
-            assert_eq!(git.main().unwrap(), Some(root));
+            assert_eq!(git.main().unwrap().as_deref(), Some(root.as_str()));
             assert_eq!(
                 String::from_utf8(
                     git.run(&["rev-parse", "refs/kapellmeister/lines/1"])
@@ -835,6 +837,42 @@ mod history_tests {
                 new
             );
             assert_eq!(git.run(&["rev-list", "--all", "--count"]).unwrap(), b"2\n");
+            assert!(!has_pending(&dir).unwrap());
+            // A previous Git version could leave either lock after moving main.
+            // Simulate that cut point and preserve even a live writer's lock.
+            if after_ref {
+                git.run(&["pack-refs", "--all", "--prune"]).unwrap();
+            }
+            let mut redo = Intent::from_files(
+                &first,
+                &second,
+                Some(&root),
+                &entry(3, "Redo Edit"),
+                1_700_000_003,
+                true,
+                false,
+            );
+            redo.format = 4;
+            redo.step = Some(StepWrite::Move {
+                id: 1,
+                target: new.clone(),
+                keep: None,
+                choices: Default::default(),
+            });
+            let pending = prepare_intent(&git, &redo, &second).unwrap();
+            apply_files(&git, &pending, &redo, true, false).unwrap();
+            git.run(&["read-tree", &new]).unwrap();
+            git.move_main(&new, Some(&root)).unwrap();
+            let lock = if after_ref {
+                ".git/packed-refs.lock"
+            } else {
+                ".git/refs/kapellmeister/lines/1.lock"
+            };
+            fs::write(dir.join(lock), b"another writer").unwrap();
+            let (_, files) = recovery::recover(&git, true).map_err(String::from).unwrap();
+            assert_eq!(files, second);
+            assert_eq!(git.main().unwrap(), Some(new));
+            assert_eq!(fs::read(dir.join(lock)).unwrap(), b"another writer");
             assert!(!has_pending(&dir).unwrap());
             fs::remove_dir_all(dir).unwrap();
         }

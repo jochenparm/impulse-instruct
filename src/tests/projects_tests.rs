@@ -2145,6 +2145,76 @@ fn the_first_observed_previous_sound_survives_cold_undo_and_a_folder_only_reopen
             "previous sound was not restored"
         );
         p.close(WAIT).unwrap();
+        std::fs::write(folder.join("brief.md"), "Outside edit").unwrap();
+        let plain = crate::projects::journal::reopen_repo_with(&folder, &home.join("missing-git"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.content.project.brief, "Outside edit");
+        assert!(
+            plain.content.states == expected,
+            "outside brief masked the folder's sound"
+        );
+        if size == 1 {
+            // Older projects stored a whole-tree digest. Authenticate that actual format in Git.
+            let file = folder.join("local/history-baseline.json");
+            let mut image: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            image.as_object_mut().unwrap().remove("paths").unwrap();
+            std::fs::write(&file, serde_json::to_vec(&image).unwrap()).unwrap();
+            let blob = git_out(
+                &folder,
+                &["hash-object", "-w", "local/history-baseline.json"],
+            );
+            git_out(
+                &folder,
+                &[
+                    "update-ref",
+                    &format!("refs/kapellmeister/before/{}", first.trim()),
+                    blob.trim(),
+                ],
+            );
+        }
+        let (h, p) = start(&home);
+        assert_eq!(h.view().session.project.brief, "Outside edit");
+        assert!(
+            h.view().history_sounds.seeds() == expected,
+            "outside brief masked the Git step's sound"
+        );
+        p.close(WAIT).unwrap();
+        assert_eq!(
+            git_out(&folder, &["log", "-1", "--format=%s"]).trim(),
+            "Edited outside"
+        );
+        let (h, p) = start(&home);
+        h.go_to(earlier).recv_timeout(WAIT).unwrap().unwrap();
+        p.close(WAIT).unwrap();
+        let state = folder.join("states/instrument-0.state");
+        if size == 1 {
+            let path = folder.join("tracks/0/track.json");
+            let mut track: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            track["instrument"]["plugin"] = serde_json::json!("clap:different");
+            std::fs::write(path, serde_json::to_vec(&track).unwrap()).unwrap();
+            assert!(!state.exists());
+        } else {
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(&state, [99]).unwrap();
+        }
+        let (h, p) = start(&home);
+        let sounds = h.view().history_sounds.seeds();
+        if size == 1 {
+            assert!(
+                sounds.is_empty(),
+                "a replacement plugin inherited the previous plugin's sound"
+            );
+        } else {
+            assert_eq!(
+                sounds,
+                patch(99),
+                "an outside edit to the state file must win"
+            );
+        }
+        p.close(WAIT).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
 }
