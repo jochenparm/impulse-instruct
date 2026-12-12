@@ -23,18 +23,6 @@ enum PedalOwner {
     Retired,
 }
 
-/// Sustain, sostenuto and Hold 2 switch at 64; keep the exact live value.
-pub(super) fn pedal(msg: Msg) -> Option<(u8, u8, u8)> {
-    match msg {
-        Msg::Control {
-            channel,
-            controller: controller @ (64 | 66 | 69),
-            value,
-        } => Some((channel, controller, value)),
-        _ => None,
-    }
-}
-
 impl Held {
     pub fn is_empty(&self) -> bool {
         self.notes.values().all(Vec::is_empty) && self.pedals.is_empty()
@@ -73,10 +61,10 @@ impl Held {
         }
         if produced
             .iter()
-            .any(|&m| matches!(pedal(m), Some((_, _, 64..))))
+            .any(|&m| matches!(m.pedal(), Some((_, _, 64..))))
         {
             self.pedal_inputs.insert(key, PedalOwner::PlayedPedal);
-        } else if pedal(input).is_some() || self.pedal_inputs.contains_key(&key) {
+        } else if input.pedal().is_some() || self.pedal_inputs.contains_key(&key) {
             self.pedal_inputs.insert(key, PedalOwner::Physical);
         }
         false
@@ -90,7 +78,7 @@ impl Held {
             ..Self::default()
         };
         for &msg in self.notes.values().flatten() {
-            if let Some((ch, cc, 64..)) = pedal(msg)
+            if let Some((ch, cc, 64..)) = msg.pedal()
                 && retired.pedals.remove(&(ch, cc))
             {
                 self.pedals.insert((ch, cc));
@@ -134,7 +122,7 @@ impl Held {
         }
         // A note-to-controller rule can already have released a pedal here.
         for &msg in &out[start..] {
-            if let Some((channel, controller, _)) = pedal(msg) {
+            if let Some((channel, controller, _)) = msg.pedal() {
                 self.pedals.remove(&(channel, controller));
             }
         }

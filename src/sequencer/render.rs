@@ -12,6 +12,7 @@
 mod midi;
 mod modulation;
 mod ordering;
+mod pedals;
 mod tempo;
 
 use ordering::Queued;
@@ -31,6 +32,7 @@ use crate::sequencer::prob_hit;
 
 /// Notes that can sound at once across all tracks; more are not started.
 pub const MAX_SOUNDING: usize = 512;
+const MAX_RELEASES: usize = MAX_SOUNDING + pedals::MAX_PEDALS;
 
 /// One track's playing clip, as the renderer needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,17 +167,14 @@ impl Expression {
 
     /// Keep pedal-up, reset and channel-mode releases even under controller load.
     pub(crate) fn releases_notes(self) -> bool {
-        matches!(
-            self.message,
-            Msg::Control {
-                controller: 64 | 66 | 69,
-                value: 0..=63,
-                ..
-            } | Msg::Control {
-                controller: 120 | 121 | 123..=127,
-                ..
-            }
-        )
+        matches!(self.message.pedal(), Some((_, _, 0..=63)))
+            || matches!(
+                self.message,
+                Msg::Control {
+                    controller: 120 | 121 | 123..=127,
+                    ..
+                }
+            )
     }
 }
 
@@ -294,9 +293,9 @@ impl Events {
             live_attacks: Vec::with_capacity(capacity),
             late_live_releases: Vec::with_capacity(capacity),
             // The current snapshot and one mid-block switch can each retire a project.
-            retired: Vec::with_capacity(2 * MAX_SOUNDING),
+            retired: Vec::with_capacity(2 * MAX_RELEASES),
             plan_epoch: None,
-            plan_offs: Vec::with_capacity(MAX_SOUNDING),
+            plan_offs: Vec::with_capacity(MAX_RELEASES),
             waiting_epoch: 0,
             waiting_keys: Vec::with_capacity(capacity),
             controls: Vec::with_capacity(capacity),
@@ -352,10 +351,10 @@ impl Events {
         }
     }
 
-    pub fn add(&mut self, mut event: OutEvent) {
+    fn admit(&mut self, mut event: OutEvent, defer: bool) {
         if let EventKind::Expression(expression) = &mut event.kind {
             expression.order = self.controls.len() + self.list.len();
-            if !expression.releases_notes() {
+            if defer || !expression.releases_notes() {
                 self.control(event);
                 return;
             }
@@ -364,6 +363,10 @@ impl Events {
         if self.push(event) {
             self.output.push(event);
         }
+    }
+
+    pub fn add(&mut self, event: OutEvent) {
+        self.admit(event, false);
     }
 
     pub(crate) fn set_mix_plan(&mut self, epoch: u64) {
@@ -483,6 +486,11 @@ impl Events {
     /// At each frame, prior notes end before parameter changes. Live taps
     /// keep the key-up after the press that sounded at that same frame.
     pub fn sort(&mut self) {
+        self.order();
+        self.publish();
+    }
+
+    fn order(&mut self) -> usize {
         // A burst of controller values cannot take the slots a later piece of
         // this block needs for its notes or for restoring a plugin parameter.
         let take = self
@@ -493,7 +501,7 @@ impl Events {
         self.dropped += (self.controls.len() - take) as u32;
         self.controls.clear();
         Queued::sort(&mut self.list);
-        self.publish();
+        take
     }
 
     fn publish(&mut self) {
@@ -692,6 +700,7 @@ pub struct RenderState {
     release_modulators: bool,
     release_on_seek: bool,
     chase_midi: bool,
+    midi: midi::State,
     pub playing: bool,
     /// Samples rendered since playback started.
     sample: u64,
@@ -720,6 +729,7 @@ impl Default for RenderState {
             release_modulators: false,
             release_on_seek: false,
             chase_midi: false,
+            midi: midi::State::default(),
             playing: false,
             sample: 0,
             anchor_at: 0.0,
@@ -752,6 +762,7 @@ impl RenderState {
             return;
         }
         let previous = std::mem::replace(&mut self.epoch, epoch);
+        self.midi.new_project(previous, frame, out);
         self.chase_midi = true;
         let releases = self
             .pending_offs
@@ -764,6 +775,7 @@ impl RenderState {
 
     /// Start playing from song tick `tick`.
     pub fn play_from(&mut self, tick: f64) {
+        self.midi.locate();
         self.release_modulators |= self.playing;
         self.gates.clear();
         self.release_on_seek = !self.sounding.is_empty();
@@ -987,6 +999,7 @@ fn play_clip(
     state: &mut RenderState,
     out: &mut Events,
 ) {
+    let owner = (track, launch);
     let (len, launch) = (f64::from(track.len), launch as f64);
     // Where the clip's first pass began; nothing sounds before the launch.
     let origin = launch - f64::from(track.offset);
@@ -1013,7 +1026,9 @@ fn play_clip(
             continue;
         }
         let chase = pass == first && (state.chase_midi || launch >= span.from);
-        midi::render(track, pass_start, lo..hi, chase, span, out);
+        state
+            .midi
+            .render(owner, pass_start, lo..hi, chase, span, out);
         for note in track.notes.iter() {
             if !note.cond.plays(pass)
                 || !prob_hit(note.prob, note.id as usize, pass as u32, track.track.0)
@@ -1136,6 +1151,10 @@ fn render_span(
         return None;
     }
     let Some(song) = &snap.song else {
+        state
+            .midi
+            .pedals
+            .changed(snap, span.from as u64, span.frame, out);
         for track in &snap.tracks {
             automate(track, track.launch, span, out);
             play_clip(track, track.launch, swing, span, state, out);
@@ -1155,6 +1174,7 @@ fn render_span(
             .next_boundary(tick)
             .map_or(span.to, |b| span.to.min(b as f64));
         let frame = span.frame_of(from);
+        state.midi.pedals.changed(snap, tick, frame, out);
         let wrapped = song.timeline && song.wraps_at(tick) && from == tick as f64;
         if wrapped {
             for i in (0..state.sounding.len()).rev() {
@@ -1251,6 +1271,7 @@ pub fn render_with_live(
         }
     }
     out.add_live(live, epoch, &mut state.pending_offs);
+    state.midi.pedals.begin(state.playing, out);
     let mut first = 0;
     if std::mem::take(&mut state.release_modulators) {
         modulation::release(cur, None, 0, out);
@@ -1274,7 +1295,7 @@ pub fn render_with_live(
         };
         state.gates.render(snap, &span, &mut first, out, false);
         state.idle_tick = span.to;
-        out.sort();
+        state.midi.finish(out);
         return next.map(|_| 0);
     }
     let pace = pace_at(cur, state.tick(), sample_rate);
@@ -1343,6 +1364,7 @@ pub fn render_with_live(
             while !state.sounding.is_empty() {
                 note_off(state, state.sounding.len() - 1, stop_frame, out);
             }
+            state.midi.pedals.stop(stop_frame, out);
             state.sample = block_start + u64::from(stop_frame);
             state.anchor(state.sample as f64, tick, state.pace_at(tick));
             state.stop();
@@ -1383,6 +1405,6 @@ pub fn render_with_live(
     if state.playing {
         state.sample = block_end;
     }
-    out.sort();
+    state.midi.finish(out);
     switched
 }
