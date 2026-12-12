@@ -75,6 +75,7 @@ impl Band {
             at: Instant::now(),
             tick,
             rate: 1920.0,
+            end: None,
         });
     }
 

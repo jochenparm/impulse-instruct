@@ -83,33 +83,41 @@ impl Follower {
     }
 }
 
-/// While alone, Link hears the tempo the song plays (its changes and ramps
-/// included) and the project's again once it stops, so a peer that joins
-/// meets it.
+/// The one tempo Link is told each update. Alone, it is the tempo the song
+/// plays (its changes and ramps included), else the project's, so a peer
+/// that joins meets it. With peers, they own the tempo and hear only the
+/// user's edits of the project's.
 #[derive(Default)]
-pub(crate) struct Feed(Option<f64>);
+pub(crate) struct Feed {
+    project: Option<f64>,
+    pushed: Option<f64>,
+    peers: bool,
+}
 
 impl Feed {
-    /// What to push, if anything, given the tempo the song plays (none
-    /// while stopped).
-    pub(crate) fn next(&mut self, playing: Option<f64>, project: f64) -> Option<f64> {
-        match playing {
-            Some(bpm) if self.0.is_none_or(|fed| (fed - bpm).abs() > 0.0001) => {
-                self.0 = Some(bpm);
-                Some(bpm)
-            }
-            Some(_) => None,
-            None => self.0.take().map(|_| project),
+    /// What to push, if anything: `playing` is the tempo the song plays
+    /// (none while stopped), `project` the project's.
+    pub(crate) fn next(&mut self, playing: Option<f64>, project: f64, peers: bool) -> Option<f64> {
+        let differs = |was: Option<f64>, now: f64| was.is_none_or(|was| (was - now).abs() > 0.0001);
+        let edited = self.project.is_some() && differs(self.project, project);
+        let left = self.peers && !peers;
+        (self.project, self.peers) = (Some(project), peers);
+        if peers {
+            self.pushed = None;
+            return edited.then_some(project);
         }
+        let outgoing = playing.unwrap_or(project);
+        (left || differs(self.pushed, outgoing)).then(|| {
+            self.pushed = Some(outgoing);
+            outgoing
+        })
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Session {
-    local_bpm: Option<f64>,
     link: Option<LinkSync>,
     follower: Follower,
-    had_peers: bool,
     feed: Feed,
 }
 
@@ -131,25 +139,11 @@ impl Session {
             link
         });
         let has_peers = link.num_peers() > 0;
-        if self
-            .local_bpm
-            .is_some_and(|b| (tempo.bpm - b).abs() > 0.0001)
-            || (self.had_peers && !has_peers)
-        {
-            link.push_tempo(tempo.bpm as f32);
-        }
-        self.local_bpm = Some(tempo.bpm);
-        self.had_peers = has_peers;
-        if has_peers {
-            // Peers own the tempo now: an outside clock turns the song's off.
-            self.feed = Feed::default();
-        } else {
-            let playing = (handle.shared().clock.anchor())
-                .filter(|a| a.rate > 0.0)
-                .map(|a| a.rate * 60.0 / f64::from(PPQ));
-            if let Some(bpm) = self.feed.next(playing, tempo.bpm) {
-                link.push_tempo(bpm as f32);
-            }
+        let playing = (handle.shared().clock.anchor())
+            .filter(|a| a.rate > 0.0)
+            .map(|a| a.rate * 60.0 / f64::from(PPQ));
+        if let Some(bpm) = self.feed.next(playing, tempo.bpm, has_peers) {
+            link.push_tempo(bpm as f32);
         }
         let quantum = f64::from(tempo.bar_ticks()) / f64::from(PPQ);
         let (remote, phase) = link.timeline(quantum);

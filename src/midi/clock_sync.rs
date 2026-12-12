@@ -173,8 +173,10 @@ impl Sender {
         self.previous = Some(anchor);
         let horizon = now + LOOKAHEAD;
         while (self.next_pulse as f64) * (PULSE as f64) <= anchor.tick_at(horizon) {
-            let seconds = (self.next_pulse as f64 * PULSE as f64 - tick_now) / anchor.rate;
-            let due = now + Duration::from_secs_f64(seconds.max(0.0));
+            // Where the song reaches the pulse, through the block's tempo.
+            let due = anchor
+                .heard_at(self.next_pulse as f64 * PULSE as f64)
+                .max(now);
             if self.starting {
                 if self.next_pulse == 0 {
                     send(due, Msg::Start);
