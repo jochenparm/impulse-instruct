@@ -66,6 +66,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     let scenes: Vec<u32> = project.scenes.iter().map(|s| s.id.0).collect();
     let routes: Vec<u32> = project.routes.iter().map(|r| r.id.0).collect();
     let bindings: Vec<u32> = project.bindings.iter().map(|b| b.id.0).collect();
+    let markers: Vec<u32> = project.markers.iter().map(|m| m.id.0).collect();
     let inserts: Vec<u32> = crate::projects::file::slots(project)
         .into_keys()
         .filter_map(|slot| match slot {
@@ -134,7 +135,7 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     // Some notes of a clip by id, or every note.
     let note_id = 1 + rng.next(4);
     let some = maybe(rng, json!([note_id]));
-    match rng.next(77) {
+    match rng.next(81) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -256,6 +257,14 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         74 => json!({ "cmd": "insert_time", "at": rng.next(10) * 1920, "len": rng.next(3) * 960 }),
         75 => json!({ "cmd": "delete_time", "from": rng.next(10) * 1920,
                       "len": rng.next(4) * 1920 }),
+        // An empty name now and then is refused.
+        76 => json!({ "cmd": "add_marker", "tick": rng.next(8) * 960,
+                      "name": rng.of(&[json!("Verse"), json!(" "), json!("Chorus")]) }),
+        77 => {
+            json!({ "cmd": "move_marker", "marker": rng.pick(&markers), "tick": rng.next(8) * 960 })
+        }
+        78 => json!({ "cmd": "rename_marker", "marker": rng.pick(&markers), "name": "Bridge" }),
+        79 => json!({ "cmd": "remove_marker", "marker": rng.pick(&markers) }),
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }

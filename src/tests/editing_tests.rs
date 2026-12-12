@@ -15,7 +15,7 @@ use crate::llm::chat::ToolCall;
 use crate::model::{Clip, ClipId, LockTarget, Note, Placement, TrackId};
 use crate::sequencer::render::EventKind;
 
-fn run(session: Session, author: Author, cmds: Value) -> Result<Applied, Refusal> {
+pub(super) fn run(session: Session, author: Author, cmds: Value) -> Result<Applied, Refusal> {
     let tx = Transaction {
         author,
         label: "test".into(),
@@ -25,11 +25,11 @@ fn run(session: Session, author: Author, cmds: Value) -> Result<Applied, Refusal
     apply_tx(session, &tx, 0)
 }
 
-fn edit(session: Session, cmds: Value) -> Session {
+pub(super) fn edit(session: Session, cmds: Value) -> Session {
     run(session, Author::User, cmds).unwrap().session
 }
 
-fn refusal(session: &Session, author: Author, cmds: Value) -> String {
+pub(super) fn refusal(session: &Session, author: Author, cmds: Value) -> String {
     run(session.clone(), author, cmds).unwrap_err().to_string()
 }
 
@@ -77,7 +77,7 @@ fn band() -> Session {
     )
 }
 
-fn agent(name: &str) -> Author {
+pub(super) fn agent(name: &str) -> Author {
     Author::Agent(name.into())
 }
 
@@ -732,7 +732,7 @@ fn split_clip_refuses_a_tick_outside_the_clip_and_follows_owners_and_locks() {
 
 /// Track 0 with clip 1 placed over 0..3840 and 7680..11520, the tempo 100
 /// from 3840 and 140 from 9600, and the loop over 1920..9600.
-fn song() -> Session {
+pub(super) fn song() -> Session {
     edit(
         Session::default(),
         json!([
@@ -749,14 +749,14 @@ fn song() -> Session {
 
 /// (start, len, offset) of track 0's placements, the tempo changes, the
 /// project's tempo and the loop region.
-type Times = (
+pub(super) type Times = (
     Vec<(u32, u32, u32)>,
     Vec<(u32, f64)>,
     f64,
     Option<(u32, u32)>,
 );
 
-fn times(s: &Session) -> Times {
+pub(super) fn times(s: &Session) -> Times {
     let p = &s.project;
     (
         p.tracks[0]
@@ -770,7 +770,7 @@ fn times(s: &Session) -> Times {
     )
 }
 
-fn time(s: Session, cmd: &str, at: u32, len: u32) -> Session {
+pub(super) fn time(s: Session, cmd: &str, at: u32, len: u32) -> Session {
     let field = if cmd == "insert_time" { "at" } else { "from" };
     edit(s, json!([{ "cmd": cmd, field: at, "len": len }]))
 }

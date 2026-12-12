@@ -15,8 +15,8 @@ use crate::engine::supervisor::{Seed, SlotKey};
 use crate::model::routing::{Binding, Route};
 use crate::model::{
     Automation, Bus, Clip, ClipId, DrumName, Insert, InsertId, Instrument, LockTarget, LoopRegion,
-    Master, MidiFile, MidiOut, Modulation, Performance, Placement, Project, Role, Scene, Send,
-    Song, StripMix, Tempo, TempoChange, Track, TrackId,
+    Marker, Master, MidiFile, MidiOut, Modulation, Performance, Placement, Project, Role, Scene,
+    Send, Song, StripMix, Tempo, TempoChange, Track, TrackId,
 };
 
 /// The version of the folder's layout.  A newer one is refused, not guessed at.
@@ -53,6 +53,8 @@ struct ProjectDoc {
     song: Song,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loop_region: Option<LoopRegion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    markers: Vec<Marker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     midi_files: Vec<Arc<MidiFile>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,6 +203,9 @@ fn format_project(project: &Project) -> Result<Vec<u8>, String> {
     let _ = write!(out, ",\n    \"looped\": {}\n  }}", project.song.looped);
     if let Some(region) = &project.loop_region {
         push_field(&mut out, &mut first, "loop_region", region)?;
+    }
+    if !project.markers.is_empty() {
+        push_array_field(&mut out, &mut first, "markers", &project.markers)?;
     }
     if !project.midi_files.is_empty() {
         push_array_field(&mut out, &mut first, "midi_files", &project.midi_files)?;
@@ -534,6 +539,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
         scenes,
         song: Arc::new(project_doc.song),
         loop_region: project_doc.loop_region,
+        markers: project_doc.markers,
         midi_files: project_doc.midi_files,
         buses: project_doc.buses,
         master: project_doc.master,
