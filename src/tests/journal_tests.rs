@@ -364,7 +364,7 @@ fn conductor_commits_edits_undo_redo_and_open_with_synthetic_authors() {
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
 
-    journal.flush(Duration::from_secs(5)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     let st = journal.status();
     assert!(st.history_enabled);
     assert_eq!(st.last_error, None);
@@ -420,7 +420,7 @@ fn missing_or_old_git_writes_folder_with_history_off() {
     .recv_timeout(Duration::from_secs(5))
     .unwrap()
     .unwrap();
-    j1.flush(Duration::from_secs(5)).unwrap();
+    j1.flush(WRITER_WAIT).unwrap();
     assert!(!j1.status().history_enabled);
     assert!(j1.status().history_off_reason.is_some());
     assert!(dir_missing.join("kapellmeister.json").exists());
@@ -458,10 +458,10 @@ fn missing_or_old_git_writes_folder_with_history_off() {
     .recv_timeout(Duration::from_secs(5))
     .unwrap()
     .unwrap();
-    j2.flush(Duration::from_secs(5)).unwrap();
+    j2.flush(WRITER_WAIT).unwrap();
     let st = j2.status();
     assert!(!st.history_enabled);
-    assert_eq!(st.git_version, Some((2, 30)));
+    assert_eq!(st.git_version, Some((2, 30)), "{:?}", st.history_off_reason);
     assert!(st.history_off_reason.unwrap().contains("2.30"));
     assert!(repo_old.join("tracks/0/track.json").exists());
     j2.close(None, Duration::from_secs(5));
@@ -517,7 +517,7 @@ exec git \"$@\"
             .unwrap();
     }
 
-    let flush_err = journal.flush(Duration::from_secs(5)).unwrap_err();
+    let flush_err = journal.flush(WRITER_WAIT).unwrap_err();
     assert!(flush_err.contains("No space left on device"), "{flush_err}");
     assert_eq!(handle.view().session.project.tempo.bpm, 144.0);
     // Clear the transient failure and undo back to 133.0: disk and HEAD catch up.
@@ -527,7 +527,7 @@ exec git \"$@\"
         Some("Tempo 2".into())
     );
     assert_eq!(handle.view().session.project.tempo.bpm, 133.0);
-    journal.flush(Duration::from_secs(5)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     assert_eq!(journal.status().last_error, None);
 
     journal.close(None, Duration::from_secs(5));
@@ -651,7 +651,7 @@ fn gc_counts_loose_objects_runs_only_stopped_and_also_in_a_short_session() {
             .unwrap()
             .unwrap();
     }
-    journal.flush(Duration::from_secs(5)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     let stats_playing = git_out(&dir, &["count-objects", "-v"]);
     assert!(
         stats_playing.contains("in-pack: 0"),
@@ -670,8 +670,8 @@ fn gc_counts_loose_objects_runs_only_stopped_and_also_in_a_short_session() {
     // One commit is under the threshold: it stays loose.
     let last = tempo_sessions(1).remove(0);
     short.sender().send(landed(last, 100, "Post stop")).unwrap();
-    short.flush(Duration::from_secs(5)).unwrap();
-    wait_until("loose objects counted", Duration::from_secs(5), || {
+    short.flush(WRITER_WAIT).unwrap();
+    wait_until("loose objects counted", WRITER_WAIT, || {
         short.status().loose_objects > 0
     });
     let loose = short.status().loose_objects;
@@ -720,7 +720,7 @@ exec git \"$@\"
     let asked = Instant::now();
     tx.send(JournalEvent::Transport { playing: true }).unwrap();
     tx.send(landed(sessions[1].clone(), 2, "Two")).unwrap();
-    journal.flush(Duration::from_secs(5)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     assert!(
         asked.elapsed() < Duration::from_secs(2),
         "gc held the journal for {:?}",
@@ -738,19 +738,7 @@ fn a_backlog_folds_into_one_commit_listing_every_change() {
         return;
     }
     let dir = test_dir("fold");
-    let slow_git = write_script(
-        &dir,
-        "slow-git",
-        "#!/bin/sh
-for arg in \"$@\"; do
-  if [ \"$arg\" = \"commit-tree\" ]; then
-    touch \"$0.ready\"
-    while [ ! -f \"$0.release\" ]; do sleep 0.02; done
-  fi
-done
-exec git \"$@\"
-",
-    );
+    let slow_git = git_with_commit_gate(&dir);
     let repo = dir.join("repo");
     let journal = Journal::start_with(
         repo.clone(),
@@ -841,7 +829,7 @@ fn close_keeps_plugin_states_of_another_project_out() {
             .unwrap()
             .is_err()
     );
-    journal.close(Some((a.rev, a_states)), Duration::from_secs(5));
+    journal.close(Some((a.rev, a_states)), WRITER_WAIT);
     let state_file = dir.join("states/instrument-0.state");
     assert_eq!(std::fs::read(&state_file).unwrap(), b"sound of B");
     let rec = reopen_repo(&dir).unwrap().unwrap();
