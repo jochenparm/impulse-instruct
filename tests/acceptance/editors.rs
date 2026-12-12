@@ -48,7 +48,7 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
 #[ignore = "drives the piano roll on a virtual display: scripts/acceptance.sh"]
 fn ci_piano_roll_key_and_chords() {
     let app = App::start(Opts::default());
-    app.fullscreen();
+    let (_, screen_height) = app.fullscreen();
     let track = keys_track(&app);
     let clip = open_clip(&app, track, "Phrase", "Verse");
     let id = |suffix: &str| format!("clip.{clip}.{suffix}");
@@ -60,12 +60,12 @@ fn ci_piano_roll_key_and_chords() {
     };
     let original = notes(&app);
 
-    app.click(&app.by_id(&id("scale.root")));
+    app.click(&app.by_id(&id("scale.key")));
     app.click(&app.by_id(&id("scale.root.2")));
     app.until("the project root is D", 5.0, |a| {
         (crate::producer::project(a)["key"]["root"] == 2).then_some(())
     });
-    app.click(&app.by_id(&id("scale.mode")));
+    app.click(&app.by_id(&id("scale.key")));
     app.click(&app.by_id(&id("scale.mode.dorian")));
     let key = json!({"root":2,"scale":"dorian"});
     app.until(
@@ -75,6 +75,7 @@ fn ci_piano_roll_key_and_chords() {
             let tree = a.tree();
             let row = |pitch| tree.by_id(&id(&format!("roll.pitch.{pitch}")))?.name();
             (crate::producer::project(a)["key"] == key
+                && tree.by_id(&id("scale.fold"))?.toggled == Some(false)
                 && row(62)?.ends_with(" · root")
                 && row(60)?.ends_with(" · in scale")
                 && row(61)?.ends_with(" · outside scale"))
@@ -82,6 +83,25 @@ fn ci_piano_roll_key_and_chords() {
         },
     );
 
+    // Give the roll the space of the expanded Detail, with a full octave
+    // visible so the root, other scale rows and chromatic rows can be compared.
+    let splitter = app.by_id("panel.detail.resize");
+    let height = f64::from(screen_height) / app.tree().pixels_per_point;
+    let desired_top = height * 0.55;
+    let (_, top) = splitter.center().unwrap();
+    if top > desired_top {
+        app.drag(&splitter, 0.0, desired_top - top);
+    }
+    app.until(
+        "at least an octave visible in the expanded roll",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            (tree.by_id(&id("roll.pitch.57")).is_some()
+                && tree.by_id(&id("roll.pitch.69")).is_some())
+            .then_some(())
+        },
+    );
     app.shot("piano-roll-d-dorian");
 
     // Use the gap between the two painted seed notes. The keyboard row supplies
@@ -121,7 +141,8 @@ fn ci_piano_roll_key_and_chords() {
         let tree = a.tree();
         (tree.by_id(&id("roll.pitch.61")).is_none()
             && tree.by_id(&id("roll.pitch.60")).is_some()
-            && tree.by_id(&id("roll.pitch.62")).is_some())
+            && tree.by_id(&id("roll.pitch.62")).is_some()
+            && tree.by_id(&id("scale.fold"))?.toggled == Some(true))
         .then_some(())
     });
     assert_eq!(
@@ -154,7 +175,7 @@ fn ci_piano_roll_key_and_chords() {
     app.until("one Undo removes exactly the stamped triad", 5.0, |a| {
         (notes(a) == before_chord && crate::producer::project(a)["key"] == key).then_some(())
     });
-    app.click(&app.by_id(&id("scale.root")));
+    app.click(&app.by_id(&id("scale.key")));
     app.click(&app.by_id(&id("scale.root.none")));
     app.until(
         "clearing the project key restores chromatic rows",
@@ -173,6 +194,7 @@ fn ci_piano_roll_key_and_chords() {
     app.click(&app.by_id(&id("pitch.tools")));
     app.click(&app.by_id(&id("chord")));
     app.click(&app.by_id(&id("chord.major")));
+    app.shot("compact-pitch-tools");
     app.click(&app.by_id(&id("pitch.done")));
     click_pitch(62);
     let compact = app.until("the compact pitch chooser stamps D major", 5.0, |a| {
