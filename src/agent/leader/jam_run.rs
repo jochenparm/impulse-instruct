@@ -368,9 +368,12 @@ impl Leader {
     }
 }
 
-/// The length of bar `bar` (from 0) as the clock counts, in quarter notes:
-/// what a section starting there lasts a bar.
-fn quarters(view: &conductor::View, bar: u32) -> f64 {
+/// The length in quarter notes of each bar (from 0) of a section that
+/// starts on bar `start` (from 0), as the clock counts bars.
+fn quarters(view: &conductor::View, start: u32) -> impl Fn(u32) -> f64 + '_ {
     let bars = view.session.project.bars(&view.session.perf);
-    bars.ticks_per_bar(u64::from(bar)) as f64 / f64::from(crate::model::PPQ)
+    move |bar| {
+        let bar = u64::from(start) + u64::from(bar);
+        bars.ticks_per_bar(bar) as f64 / f64::from(crate::model::PPQ)
+    }
 }
