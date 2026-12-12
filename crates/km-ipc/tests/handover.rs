@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use km_ipc::handover::{
-    block, chain_idle, finish_cycle, stage_done, start_cycle, wait_go, write_events,
+    block, chain_idle, finish_cycle, forward_midi, stage_done, start_cycle, wait_go, write_events,
     write_transport,
 };
-use km_ipc::shm::{Chain, EV_NOTE_ON, Event, MAX_EVENTS, TAIL, Transport};
+use km_ipc::shm::{Chain, EV_NOTE_ON, EV_PARAM, Event, MAX_EVENTS, TAIL, Transport};
 use km_ipc::wire::{Message, Notice, Reply, Request, read_frame, recv_fd, send_fd, write_frame};
 
 const NO_SPIN: Duration = Duration::ZERO;
@@ -206,6 +206,82 @@ fn two_stages_run_in_order_inside_one_cycle() {
         assert!(s0.done_ns.load(Ordering::Relaxed) <= s1.woken_ns.load(Ordering::Relaxed));
     }
     quit.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn midi_output_and_full_destination_automation_arrive_in_the_same_cycle() {
+    let (chain, _fd) = Chain::create().unwrap();
+    chain.stages[0].midi_effect.store(1, Ordering::Relaxed);
+    chain.stages[0].next.store(1, Ordering::Relaxed);
+    chain.stages[1].io.store(1, Ordering::Relaxed);
+    chain.stages[1].next.store(TAIL, Ordering::Relaxed);
+    let controls: Vec<_> = (0..MAX_EVENTS)
+        .map(|i| Event {
+            offset: (i / 2) as u32,
+            kind: EV_PARAM,
+            id: i as u32,
+            ..Event::default()
+        })
+        .collect();
+    let notes: Vec<_> = (0..=MAX_EVENTS)
+        .map(|i| Event {
+            offset: (i / 2) as u32,
+            kind: EV_NOTE_ON,
+            key: (i % 128) as u8,
+            ..Event::default()
+        })
+        .collect();
+    for (cycle, emitted) in [(1, &notes[..]), (2, &[][..])] {
+        // SAFETY: only this thread acts as the app and the two stages in turn.
+        unsafe {
+            write_transport(
+                &chain,
+                Transport {
+                    frames: MAX_EVENTS as u32,
+                    ..Transport::default()
+                },
+            );
+            write_events(&chain, 1, &controls);
+            start_cycle(&chain, cycle, 0);
+            let deadline = Some(Instant::now() + Duration::from_secs(1));
+            assert_eq!(
+                wait_go(&chain, 0, cycle - 1, NO_SPIN, deadline),
+                Some(cycle)
+            );
+            let sent = emitted.len().min(MAX_EVENTS);
+            assert_eq!(forward_midi(&chain, 0, emitted), sent);
+            stage_done(&chain, 0, cycle);
+            assert_eq!(
+                wait_go(&chain, 1, cycle - 1, NO_SPIN, deadline),
+                Some(cycle)
+            );
+            let mut expected = controls.clone();
+            expected.extend_from_slice(&emitted[..sent]);
+            expected.sort_by_key(|e| e.offset);
+            assert_eq!(block(&chain, 1).events, expected);
+            stage_done(&chain, 1, cycle);
+            assert!(finish_cycle(&chain, cycle, NO_SPIN, deadline));
+        }
+    }
+}
+
+#[test]
+fn midi_output_needs_an_effect_and_a_distinct_successor() {
+    let (chain, _fd) = Chain::create().unwrap();
+    for (enabled, next) in [(0, 1), (1, 0), (1, TAIL), (1, u32::MAX - 1)] {
+        chain.stages[0]
+            .midi_effect
+            .store(enabled, Ordering::Relaxed);
+        chain.stages[0].next.store(next, Ordering::Relaxed);
+        // SAFETY: the test owns the entire chain.
+        assert_eq!(unsafe { forward_midi(&chain, 0, &[Event::default()]) }, 0);
+        assert!(
+            chain
+                .stages
+                .iter()
+                .all(|stage| stage.n_in.load(Ordering::Relaxed) == 0)
+        );
+    }
 }
 
 #[test]

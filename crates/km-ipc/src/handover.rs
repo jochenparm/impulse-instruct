@@ -15,7 +15,8 @@
 //!   stage's events and both buffers;
 //! - stage running (woke for `cycle`, has not stamped `done`): that stage
 //!   owns its events (read), transport (read), its input buffer (read) and
-//!   its output buffer (write).
+//!   its output buffer (write). A MIDI effect also owns the event buffer of
+//!   its successor until it hands off the cycle.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use rustix::io::Errno;
 use rustix::thread::futex::{self, Flags, Timespec};
 use rustix::time::{ClockId, clock_gettime};
 
-use crate::shm::{ChainShm, Event, MAX_EVENTS, MAX_FRAMES, TAIL, Transport};
+use crate::shm::{ChainShm, Event, MAX_EVENTS, MAX_FRAMES, MAX_STAGE_EVENTS, TAIL, Transport};
 
 /// Monotonic nanoseconds, comparable across the app and its helpers.
 pub fn now_ns() -> u64 {
@@ -125,6 +126,40 @@ pub unsafe fn write_events(chain: &ChainShm, stage: usize, events: &[Event]) -> 
     n
 }
 
+/// Merge a MIDI effect's time-ordered output with the next stage's controls.
+/// On a tie the destination sees its own controls before the incoming notes.
+///
+/// # Safety
+/// Only the running stage may call this, once before `stage_done`. Its
+/// successor must be waiting for this handover and the input slice must
+/// be independent of that successor's event buffer.
+pub unsafe fn forward_midi(chain: &ChainShm, stage: usize, events: &[Event]) -> usize {
+    let source = &chain.stages[stage];
+    let next = source.next.load(Ordering::Relaxed) as usize;
+    if source.midi_effect.load(Ordering::Relaxed) == 0 || next == stage || events.is_empty() {
+        return 0;
+    }
+    let Some(target) = chain.stages.get(next) else {
+        return 0;
+    };
+    let mut controls = (target.n_in.load(Ordering::Acquire) as usize).min(MAX_EVENTS);
+    let n = events.len().min(MAX_EVENTS);
+    let total = controls + n;
+    // SAFETY: the next stage has not been woken yet. Both producers are
+    // bounded by MAX_EVENTS, so their combined input fits without truncation.
+    let dest = unsafe { &mut *target.events_ptr() };
+    // Merge backwards to avoid overwriting controls still to be read.
+    for (i, &event) in events[..n].iter().enumerate().rev() {
+        while controls > 0 && dest[controls - 1].offset > event.offset {
+            dest[controls + i] = dest[controls - 1];
+            controls -= 1;
+        }
+        dest[controls + i] = event;
+    }
+    target.n_in.store(total as u32, Ordering::Release);
+    n
+}
+
 /// Set the transport for the coming cycle (`frames` is clamped).
 ///
 /// # Safety
@@ -171,7 +206,7 @@ pub unsafe fn block<'a>(chain: &'a ChainShm, stage: usize) -> Block<'a> {
     // SAFETY: a running stage owns these for reading (see module docs).
     let transport = unsafe { &*chain.transport_ptr() };
     let frames = (transport.frames as usize).min(MAX_FRAMES);
-    let n = (s.n_in.load(Ordering::Acquire) as usize).min(MAX_EVENTS);
+    let n = (s.n_in.load(Ordering::Acquire) as usize).min(MAX_STAGE_EVENTS);
     let events = unsafe { &(&(*s.events_ptr()))[..n] };
     let io = s.io.load(Ordering::Relaxed) as usize & 1;
     // SAFETY: input and output are different buffers (`io` and `io ^ 1`),
