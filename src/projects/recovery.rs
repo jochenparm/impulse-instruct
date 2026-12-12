@@ -102,12 +102,15 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
         // Validate the working folder before considering its differences from Git.
         let content = read(&disk)?;
         let offline = offline_revision(dir)?;
-        let mut entry = offline.clone().unwrap_or_else(|| LogEntry {
-            rev: 0,
-            author: Author::User,
-            label: "Recovered folder".into(),
-            lines: Vec::new(),
-        });
+        let mut entry = offline
+            .as_ref()
+            .map(|o| o.entry.clone())
+            .unwrap_or_else(|| LogEntry {
+                rev: 0,
+                author: Author::User,
+                label: "Recovered folder".into(),
+                lines: Vec::new(),
+            });
         let mut head = None;
         if history {
             let has_git = file_type(&dir.join(".git"))?.is_some();
@@ -146,12 +149,20 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
                 .into();
                 entry.rev = entry.rev.saturating_add(1);
                 entry.lines = vec![entry.label.clone()];
-                head = Some(transaction::record_folder(
+                // Use the active offline step's ID when that ID is free in the returning history.
+                let mut step = offline.as_ref().and_then(|o| o.step);
+                if let (Some(id), Some(parent)) = (step, head.as_deref())
+                    && super::history::Catalog::read(git, parent)?.oid(id).is_ok()
+                {
+                    step = None;
+                }
+                head = Some(transaction::record_folder_at(
                     git,
                     &disk,
                     head.as_deref(),
                     &entry,
                     unix_now(),
+                    step,
                 )?);
             }
         }
@@ -367,7 +378,7 @@ pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn offline_revision(dir: &Path) -> Result<Option<LogEntry>, String> {
+fn offline_revision(dir: &Path) -> Result<Option<transaction::Offline>, String> {
     let path = dir.join(transaction::OFFLINE);
     optional_bytes(&path)?
         .map(|bytes| {

@@ -818,14 +818,36 @@ fn undo_captures_the_live_source_sound_before_the_cursor_moves() {
         .2
         .resize(crate::projects::journal::LARGE_STATE_BYTES + 1, 7);
     let source = live.clone();
-    capture_with(&projects, move |_, _| Ok(source.clone()));
+    capture_with(&projects, move |_, at| {
+        Ok(if at == crate::engine::supervisor::CaptureAt::CursorMove {
+            source.clone()
+        } else {
+            patch(1)
+        })
+    });
     edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
     conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
     projects.close(WAIT).unwrap();
     let folder = home.join("projects/Pad");
-    let history = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
-    let parent = format!("{}^:states/instrument-0.state", history.trim());
-    let size = git_out(&folder, &["cat-file", "-s", &parent]);
+    let captured = git_out(
+        &folder,
+        &[
+            "rev-list",
+            "--glob=refs/kapellmeister/lines/*",
+            "--grep=^Capture plugin sounds$",
+            "-1",
+        ],
+    );
+    assert!(
+        !captured.is_empty(),
+        "source capture remains reachable from a leaf"
+    );
+    let at_source = format!("{}:states/instrument-0.state", captured.trim());
+    let size = git_out(&folder, &["cat-file", "-s", &at_source]);
+    assert_eq!(
+        std::fs::read(folder.join("states/instrument-0.state")).unwrap(),
+        [1]
+    );
     assert_eq!(size.trim().parse::<usize>().unwrap(), live[0].2.len());
 }
 
@@ -873,6 +895,7 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
         }),
     );
     edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    let departing = conductor.view().current_step;
     let moved = conductor.undo().recv_timeout(Duration::from_secs(1));
     if moved.is_err() {
         drop(release);
@@ -899,18 +922,8 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
     finished.recv_timeout(WAIT).unwrap();
     projects.close(WAIT).unwrap();
     let folder = home.join("projects/Pad");
-    let undo = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
-    assert_eq!(
-        git_out(
-            &folder,
-            &[
-                "show",
-                &format!("{}^:states/instrument-0.state", undo.trim())
-            ]
-        )
-        .as_bytes(),
-        &[1]
-    );
+    let at_source = format!("refs/kapellmeister/lines/{departing}:states/instrument-0.state");
+    assert_eq!(git_out(&folder, &["show", &at_source]).as_bytes(), &[1]);
     assert_eq!(
         std::fs::read(folder.join("states/instrument-0.state")).unwrap(),
         [8]
@@ -983,8 +996,16 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
         }
         conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
         projects.close(WAIT).unwrap();
-        let undo = git_out(&folder, &["rev-list", "--all", "--grep=^undo ", "-1"]);
-        let parent = format!("{}^:states/instrument-0.state", undo.trim());
+        let source = git_out(
+            &folder,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/kapellmeister/lines",
+            ],
+        );
+        assert_eq!(source.lines().count(), 1);
+        let parent = format!("{}:states/instrument-0.state", source.trim());
         if clear {
             assert!(!git_ok(&folder, &["cat-file", "-e", &parent]));
             assert!(!sound.exists());
@@ -1063,8 +1084,26 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
     edit(&conductor, vec![Command::SetTempo { bpm: 141.0 }]);
     assert_eq!(std::fs::read(&sound).unwrap(), [2]);
     conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
-    wait_until("departing sound reached disk", WAIT, || {
-        std::fs::read(&sound).is_ok_and(|bytes| bytes == big)
+    wait_until("the outgoing sound step is reachable", WAIT, || {
+        let oid = git_out(
+            &folder,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/kapellmeister/lines",
+            ],
+        );
+        !oid.trim().is_empty()
+            && git_out(
+                &folder,
+                &[
+                    "cat-file",
+                    "-s",
+                    &format!("{}:states/instrument-0.state", oid.trim()),
+                ],
+            )
+            .trim()
+                == big.len().to_string()
     });
     let checkpoint = vec![4; LARGE_STATE_BYTES + 2];
     change(checkpoint.clone());
@@ -1542,10 +1581,15 @@ fn loading_another_plugin_applies_only_the_small_slot_updates() {
     pad.states.push((insert, "clap:fx".into(), vec![7]));
     let input = home.join("Pad.kmproj");
     std::fs::write(&input, encode(&pad, None, false).unwrap()).unwrap();
-    let rev = projects.import(&input).unwrap();
+    projects.import(&input).unwrap();
     let update = |seeds| {
         conductor
-            .persist_sounds(rev, None, SoundUpdate::BeforeLoad(seeds), None)
+            .persist_sounds(
+                conductor.view().session.project.rev,
+                None,
+                SoundUpdate::BeforeLoad(seeds),
+                None,
+            )
             .recv_timeout(WAIT)
             .unwrap()
             .unwrap();
@@ -1893,4 +1937,93 @@ fn undoing_track_removal_restores_its_last_confirmed_large_sound() {
         patch(1)
     );
     projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn branches_checkpoints_and_redo_choices_survive_a_restart() {
+    use super::journal_tests::git_out;
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("durable-history-lines");
+    let (h, p) = start(&home);
+    let folder = home.join("projects").join(p.status().name);
+    let tempo = |bpm| edit(&h, vec![Command::SetTempo { bpm }]);
+    tempo(101.0);
+    let fork = h.view().current_step;
+    tempo(111.0);
+    let b = h.view().current_step;
+    p.checkpoint("Take B", Author::User).unwrap();
+    let b_oid = git_out(&folder, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_out(
+            &folder,
+            &["cat-file", "-t", "refs/tags/checkpoint/Take%20B"]
+        )
+        .trim(),
+        "tag"
+    );
+    assert_eq!(
+        git_out(&folder, &["rev-parse", "refs/tags/checkpoint/Take%20B^{}"]),
+        b_oid
+    );
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    tempo(119.0);
+    let c = h.view().current_step;
+    p.checkpoint("Take C", Author::User).unwrap();
+    let c_oid = git_out(&folder, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_out(
+            &folder,
+            &["rev-parse", &format!("refs/kapellmeister/lines/{b}")]
+        ),
+        b_oid
+    );
+    h.go_to(b).recv_timeout(WAIT).unwrap().unwrap();
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    p.close(WAIT).unwrap();
+    assert_eq!(
+        git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+        "4"
+    );
+    assert_eq!(
+        git_out(
+            &folder,
+            &["rev-parse", &format!("refs/kapellmeister/lines/{c}")]
+        ),
+        c_oid
+    );
+    assert_eq!(
+        git_out(&folder, &["rev-parse", "HEAD"]),
+        git_out(&folder, &["rev-parse", &format!("{}^", c_oid.trim())])
+    );
+    drop(p);
+    git_out(
+        &folder,
+        &["update-ref", "refs/tags/checkpoints/Legacy", b_oid.trim()],
+    );
+    let (h, p) = start(&home);
+    let v = h.view();
+    assert_eq!(v.current_step, fork);
+    assert_eq!(v.checkpoints["Legacy"], b);
+    assert!(p.checkpoint("Legacy", Author::User).is_err());
+    assert_eq!((v.checkpoints["Take B"], v.checkpoints["Take C"]), (b, c));
+    assert_eq!(
+        v.history_tree
+            .iter()
+            .find(|s| s.id == fork)
+            .unwrap()
+            .last_child,
+        Some(b)
+    );
+    h.redo().recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(h.view().session.project.tempo.bpm, 111.0);
+    h.go_to(c).recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(h.view().session.project.tempo.bpm, 119.0);
+    p.close(WAIT).unwrap();
+    assert_eq!(git_out(&folder, &["rev-parse", "HEAD"]), c_oid);
+    assert_eq!(
+        git_out(&folder, &["rev-list", "--all", "--count"]).trim(),
+        "4"
+    );
 }
