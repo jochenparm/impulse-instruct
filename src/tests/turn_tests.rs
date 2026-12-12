@@ -490,19 +490,65 @@ fn the_time_left_runs_out_at_the_bar_line_and_only_while_playing() {
     };
     let after = |ms| at + Duration::from_millis(ms);
     let ms = |left: Option<Duration>| left.map(|d| d.as_millis());
+    let steady = |from: f64, to: f64| (to - from).max(0.0) / 1920.0;
     assert_eq!(
-        ms(until_bar(Some(playing), after(1700), 1, 3840)),
+        ms(until_bar(Some(playing), after(1700), (1, 3840), steady)),
         Some(300)
     );
-    assert_eq!(ms(until_bar(Some(playing), after(2500), 1, 3840)), Some(0));
     assert_eq!(
-        ms(until_bar(Some(playing), after(1700), 2, 3840)),
+        ms(until_bar(Some(playing), after(2500), (1, 3840), steady)),
+        Some(0)
+    );
+    assert_eq!(
+        ms(until_bar(Some(playing), after(1700), (2, 3840), steady)),
         Some(2300)
     );
     let stopped = Anchor {
         rate: 0.0,
         ..playing
     };
-    assert_eq!(until_bar(Some(stopped), after(500), 1, 3840), None);
-    assert_eq!(until_bar(None, after(500), 1, 3840), None);
+    assert_eq!(
+        until_bar(Some(stopped), after(500), (1, 3840), steady),
+        None
+    );
+    assert_eq!(until_bar(None, after(500), (1, 3840), steady), None);
+}
+
+#[test]
+fn the_time_left_to_a_bar_line_follows_a_ramp() {
+    use crate::agent::turn::until_bar;
+    use crate::conductor::Anchor;
+    use std::time::Instant;
+    // 90 to 180 BPM over 8 bars from the song's start: the line of bar 4
+    // comes after 8.65 s, not the 10.7 s it would take at 90 BPM.
+    let mut session = Session::default();
+    for cmd in [
+        json!({"cmd":"set_tempo","bpm":90.0}),
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A"}),
+        json!({"cmd":"place_clip","clip":1,"start":0,"len":3840}),
+        json!({"cmd":"set_tempo_change","tick":8 * 3840,"bpm":180.0,"ramp":true}),
+        json!({"cmd":"play"}),
+    ] {
+        let cmd = serde_json::from_value(cmd).unwrap();
+        session = apply(session, &cmd, &Author::User, 0).unwrap().0;
+    }
+    let (handle, _ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+    let at = Instant::now();
+    let heard = Anchor {
+        at,
+        tick: 0.0,
+        rate: 1440.0,
+        end: None,
+    };
+    let view = handle.view();
+    let left = until_bar(Some(heard), at, (4, 3840), |from, to| {
+        view.seconds_between(from, to)
+    });
+    let expected = 60.0 / 960.0 * 30_720.0 / 90.0 * 1.5f64.ln();
+    assert!(
+        (left.unwrap().as_secs_f64() - expected).abs() < 1e-6,
+        "{left:?}"
+    );
+    assert!((expected - 8.65).abs() < 0.01);
 }

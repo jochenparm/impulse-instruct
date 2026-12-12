@@ -72,12 +72,13 @@ impl Due {
 
     /// How long until that bar line; none while the transport is stopped.
     fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
-        let bar_ticks = conductor.view().session.project.tempo.bar_ticks();
+        let view = conductor.view();
+        let bar_ticks = view.session.project.tempo.bar_ticks();
         turn::until_bar(
             conductor.shared().clock.anchor(),
             Instant::now(),
-            self.bar(),
-            bar_ticks,
+            (self.bar(), bar_ticks),
+            |from, to| view.seconds_between(from, to),
         )
     }
 
