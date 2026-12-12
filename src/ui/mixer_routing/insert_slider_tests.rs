@@ -403,3 +403,99 @@ fn same_frame_handoff_does_not_press_a_replacement_insert() {
     assert_eq!(replacement.bank.value(1), 1.0);
     assert_eq!(handle.view().history_cursor, cursor + 1);
 }
+
+#[derive(Clone, Copy)]
+enum Packet {
+    WholeDragThenPress,
+    ReleaseThenMotion,
+}
+
+#[test]
+fn an_insert_drag_and_next_press_can_arrive_before_the_first_paint() {
+    check_insert_packet(Packet::WholeDragThenPress, PointerButton::Primary, true);
+}
+
+#[test]
+fn a_fine_insert_drag_can_start_after_a_complete_unpainted_drag() {
+    check_insert_packet(Packet::WholeDragThenPress, PointerButton::Secondary, true);
+}
+
+#[test]
+fn motion_after_release_cannot_change_the_committed_insert_value() {
+    check_insert_packet(Packet::ReleaseThenMotion, PointerButton::Primary, true);
+}
+
+#[test]
+fn separate_pointer_events_commit_both_insert_edits_at_their_release_positions() {
+    check_insert_packet(Packet::WholeDragThenPress, PointerButton::Secondary, false);
+    check_insert_packet(Packet::ReleaseThenMotion, PointerButton::Primary, false);
+}
+
+fn check_insert_packet(packet: Packet, second: PointerButton, grouped: bool) {
+    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let target = install(&handle);
+    let cursor = handle.view().history_cursor;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut frame = frame_rows(&ctx, &handle);
+    let rows = frame(&target, vec![]);
+    let a = rows[0].1;
+    let b = rows[1].1;
+    let left = |rail: Rect| Pos2::new(rail.left() + 1.0, rail.center().y);
+    let right = |rail: Rect| Pos2::new(rail.right() - 1.0, rail.center().y);
+    let edge = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Default::default(),
+    };
+
+    let a_down = vec![
+        Event::PointerMoved(a.center()),
+        edge(a.center(), PointerButton::Primary, true),
+    ];
+    let a_move = vec![Event::PointerMoved(right(a))];
+    let a_up = vec![edge(right(a), PointerButton::Primary, false)];
+    let b_down = vec![Event::PointerMoved(left(b)), edge(left(b), second, true)];
+    let mut deliver = |batches: Vec<Vec<Event>>| {
+        if grouped {
+            frame(&target, batches.into_iter().flatten().collect());
+        } else {
+            for events in batches {
+                frame(&target, events);
+            }
+        }
+    };
+    match packet {
+        Packet::WholeDragThenPress => deliver(vec![a_down, a_move, a_up, b_down]),
+        Packet::ReleaseThenMotion => {
+            deliver(vec![a_down]);
+            deliver(vec![a_move]);
+            deliver(vec![
+                a_up,
+                vec![Event::PointerMoved(left(a)), Event::PointerMoved(left(b))],
+            ]);
+            deliver(vec![b_down]);
+        }
+    }
+    frame(&target, vec![Event::PointerMoved(right(b))]);
+    frame(&target, vec![edge(right(b), second, false)]);
+    frame(&target, vec![]);
+    submit(&handle, vec![]);
+
+    let values = || {
+        let view = handle.view();
+        let params = &view.session.project.insert(target.insert).unwrap().2.params;
+        [params.get(&1).copied(), params.get(&2).copied()]
+    };
+    assert_eq!(values(), [Some(1.0), Some(1.0)]);
+    assert_eq!(handle.view().history_cursor, cursor + 2);
+    for (name, expected) in [
+        ("Set Gain 2", [Some(1.0), Some(0.5)]),
+        ("Set Gain 1", [Some(0.5), None]),
+    ] {
+        let undone = handle.undo().recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(undone.as_deref(), Some(name));
+        assert_eq!(values(), expected);
+    }
+}
