@@ -93,21 +93,43 @@ fn gain_scale_and_the_real_slider_cover_silence_unity_and_headroom() {
         assert_eq!(get(id).1.role(), Role::Meter);
     }
     assert_eq!(get("test.gain.db").1.value(), Some("0.0 dB"));
-    let pos = pos2(fader.rect.center().x, travel(fader.rect).bottom());
-    let press = |pressed| Event::PointerButton {
+    let rail = travel(fader.rect);
+    let bottom = pos2(rail.center().x, rail.bottom());
+    let button = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let (start, value, _) = frame(vec![Event::PointerMoved(pos), press(true)]);
-    assert!(
-        start.changed() && start.dragged(),
-        "the initial press belongs to the drag"
-    );
+    let (start, value, _) = frame(vec![Event::PointerMoved(bottom), button(bottom, true)]);
+    assert!(start.is_pointer_button_down_on() && start.changed());
     assert_eq!(value, 0.0);
-    let (end, _, _) = frame(vec![press(false)]);
-    assert!(end.drag_stopped());
+    let outside = pos2(fader.rect.right() + fader.rect.width(), rail.top());
+    let (drag, value, _) = frame(vec![Event::PointerMoved(outside)]);
+    assert!(drag.dragged_by(PointerButton::Primary) && drag.changed());
+    assert!((value - 1.0).abs() < f32::EPSILON);
+    let (end, value, _) = frame(vec![button(outside, false)]);
+    assert!(end.drag_stopped_by(PointerButton::Primary));
+    assert!((value - 1.0).abs() < f32::EPSILON);
+
+    let (click, value, _) = frame(vec![
+        Event::PointerMoved(bottom),
+        button(bottom, true),
+        button(bottom, false),
+    ]);
+    assert!(click.clicked_by(PointerButton::Primary) && click.changed());
+    assert_eq!(value, 0.0);
+    click.request_focus();
+    frame(vec![]);
+    let (key, value, _) = frame(vec![Event::Key {
+        key: Key::ArrowUp,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(key.has_focus() && key.changed());
+    assert_eq!(value, VALUE_STEP);
     let (_, value, _) = frame(vec![Event::AccessKitActionRequest(ActionRequest {
         action: Action::SetValue,
         target_tree: TreeId::ROOT,
