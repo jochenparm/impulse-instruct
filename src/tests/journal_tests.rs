@@ -5,7 +5,6 @@
 // folded backlogs.  Safety tests: journal_safety_tests.rs; kills:
 // journal_crash_tests.rs.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +24,9 @@ use crate::projects::journal::{
     diff_non_local, fold_entries, keep_state, parse_commit_message, pick_states, reopen_repo,
     should_gc,
 };
+
+/// A flush acknowledges every queued Git operation. A loaded runner can take several seconds per commit.
+pub(super) const WRITER_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) fn test_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -95,10 +97,19 @@ pub(super) fn git_ok(repo: &Path, args: &[&str]) -> bool {
 
 pub(super) fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    // A concurrent test can fork while a file is open for writing. Build the
+    // executable in a child so another test cannot inherit its writable descriptor.
+    let status = ProcessCommand::new("sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+            "write-script",
+        ])
+        .arg(body)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
     path
 }
 
@@ -525,28 +536,29 @@ exec git \"$@\"
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn git_with_commit_gate(dir: &Path) -> PathBuf {
+    write_script(
+        dir,
+        "slow-git",
+        "#!/bin/sh
+for arg in \"$@\"; do
+  if [ \"$arg\" = \"commit-tree\" ]; then
+    touch \"$0.ready\"
+    while [ ! -f \"$0.release\" ]; do sleep 0.02; done
+  fi
+done
+exec git \"$@\"
+",
+    )
+}
+
 #[test]
 fn stalled_journal_never_blocks_conductor_or_drops_commits() {
     if !have_git() {
         return;
     }
     let dir = test_dir("stall");
-    let slow_git = write_script(
-        &dir,
-        "slow-git",
-        "#!/bin/sh
-if [ \"$1\" = \"--version\" ]; then
-  echo 'git version 2.56.1'
-  exit 0
-fi
-for arg in \"$@\"; do
-  if [ \"$arg\" = \"commit-tree\" ]; then
-    sleep 0.15
-  fi
-done
-exec git \"$@\"
-",
-    );
+    let slow_git = git_with_commit_gate(&dir);
     let repo = dir.join("repo");
     let journal = Journal::start_with(
         repo.clone(),
@@ -558,7 +570,6 @@ exec git \"$@\"
     let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
     handle.attach_journal(journal.sender());
 
-    let started = Instant::now();
     for step in 0..10 {
         handle
             .submit(tx_by(
@@ -571,6 +582,11 @@ exec git \"$@\"
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
+        if step == 0 {
+            wait_until("the first Git commit to block", WRITER_WAIT, || {
+                dir.join("slow-git.ready").exists()
+            });
+        }
     }
     assert_eq!(
         handle.undo().recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -580,14 +596,9 @@ exec git \"$@\"
         handle.redo().recv_timeout(Duration::from_secs(5)).unwrap(),
         Some("Tempo 9".into())
     );
-    // Each commit stalls the journal. Undo and Redo must still complete in memory.
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "conductor waited {:?} on a stalled journal",
-        started.elapsed()
-    );
-
-    journal.flush(Duration::from_secs(15)).unwrap();
+    // The writer is still blocked when the conductor acknowledges Undo and Redo.
+    std::fs::write(dir.join("slow-git.release"), b"").unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     assert_eq!(journal.status().committed, 11);
     let count = git_out(&repo, &["rev-list", "--count", "HEAD"]);
     assert_eq!(count.trim(), "11");
