@@ -157,16 +157,12 @@ impl Workspace {
         let p = view.project_at(self.handle.clock().1);
         match &self.selection.items {
             Items::None => false,
-            Items::Clips(cells) => cells.iter().any(|c| p.clip(c.clip).is_some()),
+            Items::Clips(cells) => !cells.is_empty() && cells.iter().all(|c| c.is_live(p)),
             Items::Placements(ps) => ps
                 .iter()
                 .any(|(t, x)| p.track(*t).is_some_and(|t| t.timeline.contains(x))),
             Items::Time { tracks, start, end } => {
-                tracks.iter().filter_map(|t| p.track(*t)).any(|t| {
-                    t.timeline
-                        .iter()
-                        .any(|x| u64::from(x.start) < *end && *start < u64::from(x.end()))
-                })
+                capture::visit_range(p, tracks, *start, *end, |_, _, _| Some(())).is_some()
             }
             Items::Notes { clip, ids } => p
                 .clip(*clip)

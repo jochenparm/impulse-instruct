@@ -1,6 +1,39 @@
 //! Freeze the visible selection with its relative positions.
 use super::*;
 
+/// Visit exactly what a Timeline range would copy, rejecting unrepresentable
+/// source offsets instead of wrapping a later pass around to the first pass.
+pub(super) fn visit_range(
+    p: &Project,
+    tracks: &[TrackId],
+    start: u64,
+    end: u64,
+    mut visit: impl FnMut(TrackId, ClipId, Location) -> Option<()>,
+) -> Option<()> {
+    let (start, end) = (u32::try_from(start).ok()?, u32::try_from(end).ok()?);
+    let mut found = false;
+    for &track in tracks {
+        for x in &p.track(track)?.timeline {
+            let left = x.start.max(start);
+            let right = x.end().min(end);
+            if left < right {
+                let offset = x.offset.checked_add(left - x.start)?;
+                visit(
+                    track,
+                    x.clip,
+                    Location::Timeline {
+                        start: left - start,
+                        len: right - left,
+                        offset,
+                    },
+                )?;
+                found = true;
+            }
+        }
+    }
+    found.then_some(())
+}
+
 impl Payload {
     pub(super) fn copy(p: &Project, items: &Items) -> Option<Self> {
         match items {
@@ -117,28 +150,8 @@ impl Payload {
                 }
             }
             Items::Time { tracks, start, end } => {
-                let (start, end) = (u32::try_from(*start).ok()?, u32::try_from(*end).ok()?);
                 first_track = tracks.iter().filter_map(|t| track_index(p, *t)).min();
-                for id in tracks {
-                    for x in &p.track(*id)?.timeline {
-                        let left = x.start.max(start);
-                        let right = x.end().min(end);
-                        if left < right {
-                            let len = p.clip(x.clip)?.1.len;
-                            let offset = ((u64::from(x.offset) + u64::from(left - x.start))
-                                % u64::from(len)) as u32;
-                            add(
-                                *id,
-                                x.clip,
-                                Location::Timeline {
-                                    start: left - start,
-                                    len: right - left,
-                                    offset,
-                                },
-                            )?;
-                        }
-                    }
-                }
+                visit_range(p, tracks, *start, *end, add)?;
             }
             _ => return None,
         }

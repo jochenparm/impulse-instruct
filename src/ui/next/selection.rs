@@ -1,7 +1,7 @@
 //! The window's focused object, edit selection and paste position.
 pub(super) mod band;
 use super::Selection;
-use crate::model::{ClipId, ParamTarget, Placement, SceneId, TrackId};
+use crate::model::{ClipId, ParamTarget, Placement, Project, SceneId, TrackId};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +9,24 @@ pub(super) struct Cell {
     pub track: TrackId,
     pub scene: Option<SceneId>,
     pub clip: ClipId,
+}
+
+impl Cell {
+    pub fn is_live(self, project: &Project) -> bool {
+        project
+            .track(self.track)
+            .is_some_and(|track| track.clips.iter().any(|clip| clip.id == self.clip))
+            && self.scene.is_none_or(|scene| {
+                project
+                    .scene(scene)
+                    .and_then(|row| row.clips.get(&self.track))
+                    == Some(&self.clip)
+            })
+    }
+
+    fn cursor(self) -> Option<Cursor> {
+        self.scene.map(|scene| Cursor::Scene(self.track, scene))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,8 +116,29 @@ impl EditSelection {
         }
         if let Some(cell) = start.or_else(|| selected.first().copied()) {
             self.focus = Selection::Clip(cell.track, cell.clip);
-            self.cursor = cell.scene.map(|scene| Cursor::Scene(cell.track, scene));
+            self.cursor = cell.cursor();
             self.items = Items::Clips(selected);
+        } else {
+            self.clear();
+        }
+    }
+
+    pub fn retain_live_cells(&mut self, project: &Project) {
+        let Items::Clips(cells) = &mut self.items else {
+            return;
+        };
+        let count = cells.len();
+        cells.retain(|c| c.is_live(project));
+        if count == cells.len()
+            || cells.iter().any(|c| {
+                self.focus == Selection::Clip(c.track, c.clip) && self.cursor == c.cursor()
+            })
+        {
+            return;
+        }
+        if let Some(first) = cells.first() {
+            self.focus = Selection::Clip(first.track, first.clip);
+            self.cursor = first.cursor();
         } else {
             self.clear();
         }
