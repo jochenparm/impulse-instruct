@@ -475,15 +475,11 @@ impl Events {
     ) -> &[OutEvent] {
         let handover = change.is_some_and(|(_, next)| next != epoch);
         if plan != epoch || handover {
-            self.list.retain(|e| {
-                let follows_epoch = match e.kind {
-                    EventKind::Expression(_) | EventKind::NoteOn { .. } => true,
-                    // Until the snapshot changes, a live key-up may be needed
-                    // by a plan already swapped in by the supervisor.
-                    EventKind::NoteOff { .. } => handover || plan < epoch,
-                    _ => false,
-                };
-                !follows_epoch || epoch_at(e.frame, epoch, change) == plan
+            self.list.retain(|e| match e.kind {
+                EventKind::Expression(_) | EventKind::NoteOn { .. } | EventKind::NoteOff { .. } => {
+                    epoch_at(e.frame, epoch, change) == plan
+                }
+                _ => true,
             });
         }
         if self.plan_epoch != plan {
@@ -601,6 +597,16 @@ impl Default for RenderState {
 }
 
 impl RenderState {
+    pub(crate) fn epoch_at_block_start(
+        &self,
+        cur: &PlaybackSnapshot,
+        next: Option<&PlaybackSnapshot>,
+    ) -> u64 {
+        next.filter(|n| !self.playing || n.switch_at.is_none_or(|t| t as f64 <= self.tick()))
+            .unwrap_or(cur)
+            .epoch
+    }
+
     fn enter_project(&mut self, epoch: u64, frame: u32, out: &mut Events) {
         if self.epoch == epoch {
             return;
@@ -1054,16 +1060,14 @@ pub fn render_with_live(
     live: impl Iterator<Item = (u64, OutEvent)>,
 ) -> Option<u32> {
     out.clear();
-    let at_start = next
-        .filter(|n| !state.playing || n.switch_at.is_none_or(|t| t as f64 <= state.tick()))
-        .unwrap_or(cur);
-    state.enter_project(at_start.epoch, 0, out);
+    let epoch = state.epoch_at_block_start(cur, next);
+    state.enter_project(epoch, 0, out);
     if !state.playing || std::mem::take(&mut state.release_on_seek) {
         state
             .pending_offs
             .extend(state.sounding.drain(..).map(|s| s.release(0)));
     }
-    out.add_live(live, at_start.epoch, &mut state.pending_offs);
+    out.add_live(live, epoch, &mut state.pending_offs);
     let mut first = 0;
     if std::mem::take(&mut state.release_modulators) {
         modulation::release(cur, None, 0, out);

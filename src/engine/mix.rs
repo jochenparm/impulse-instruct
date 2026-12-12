@@ -461,6 +461,174 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs the ALSA sequencer"]
+    fn opening_a_project_releases_the_live_route_only_on_its_own_mix_plan() {
+        use crate::command::{Author, Session};
+        use crate::engine::{Engine, plan_rings};
+        use crate::midi::io::MidiRequest;
+        use crate::model::routing::{Endpoint, Route, RouteId};
+        use crate::model::{Role, Track};
+
+        fn until(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "MIDI routing did not become ready"
+                );
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+        }
+
+        for plan_first in [false, true] {
+            let track = TrackId(0);
+            let keys = Endpoint::Virtual {
+                name: format!("Open test keys {plan_first}"),
+            };
+            let mut source = Session::default();
+            source
+                .project
+                .tracks
+                .push(Arc::new(Track::new(track, "Keys".into(), Role::Lead)));
+            source.project.routes.push(Route {
+                id: RouteId(1),
+                from: keys.clone(),
+                to: Endpoint::Track { track },
+                rules: Vec::new(),
+                enabled: true,
+            });
+            let mut replacement = source.clone();
+            replacement.project.routes[0].id = RouteId(2);
+            let (handle, clock, _) = crate::conductor::spawn(source, Box::new(|_| true));
+            let shared = handle.shared().clone();
+            let (to_midi, mut output) = rtrb::RingBuffer::new(16);
+            let (mut supervisor, plans) = plan_rings();
+            let mut engine = Engine::new(48_000., clock, shared.clone(), plans, to_midi);
+            let (_hardware, from_clock) = rtrb::RingBuffer::new(16);
+            crate::midi::io::spawn(from_clock, handle.clone());
+            until(|| {
+                shared
+                    .routing()
+                    .routes
+                    .iter()
+                    .any(|r| r.id == RouteId(1) && r.live)
+            });
+
+            let old = handle.view().epoch();
+            engine.plan.epoch = old;
+            let arrive = |msg| {
+                shared
+                    .midi(MidiRequest::Arrive {
+                        from: keys.clone(),
+                        msgs: vec![msg],
+                        at: None,
+                    })
+                    .unwrap();
+            };
+            let press = |velocity| Msg::NoteOn {
+                channel: 0,
+                key: 67,
+                velocity,
+            };
+            let event = |kind| OutEvent {
+                track,
+                frame: 0,
+                kind,
+            };
+            let source_key = event(EventKind::from_midi(press(93)).unwrap());
+            arrive(press(93));
+            until(|| engine.clock.live.peek().is_ok());
+            engine.take_messages();
+            engine.run_block(64, Instant::now());
+            assert_eq!(engine.events.as_slice(), &[source_key]);
+            assert_eq!(output.pop().unwrap().kind, source_key.kind);
+
+            let new = handle
+                .open(replacement, Vec::new(), Author::Api, "Open replacement")
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            until(|| {
+                shared
+                    .routing()
+                    .routes
+                    .iter()
+                    .any(|r| r.id == RouteId(2) && r.live)
+                    && engine.clock.live.peek().is_ok()
+                    && engine.clock.from_conductor.peek().is_ok()
+            });
+            let mut clock_space = None;
+            if plan_first {
+                // A full clock retirement ring blocks snapshot adoption while the
+                // supervisor's independent plan queue can still deliver its plan.
+                let (mut full, reader) = rtrb::RingBuffer::new(1);
+                assert!(full.push(engine.cur.clone().unwrap()).is_ok());
+                engine.clock.retire = full;
+                clock_space = Some(reader);
+                assert!(
+                    supervisor
+                        .plans
+                        .push(Box::new(MixPlan {
+                            epoch: new,
+                            ..Default::default()
+                        }))
+                        .is_ok()
+                );
+                arrive(press(47));
+                until(|| engine.clock.live.slots() == 2);
+            }
+            engine.take_messages();
+            if plan_first {
+                assert!(engine.clock.from_conductor.peek().is_ok());
+                assert!(engine.next.is_none());
+                assert_eq!(engine.plan.epoch, new);
+            } else {
+                assert_eq!(engine.next.as_ref().unwrap().epoch, new);
+                assert_eq!(engine.plan.epoch, old);
+            }
+            engine.run_block(64, Instant::now());
+            let off = event(EventKind::NoteOff { pitch: 67 });
+            let expected = if plan_first {
+                &[][..]
+            } else {
+                std::slice::from_ref(&off)
+            };
+            assert_eq!(engine.events.as_slice(), expected);
+            let release = output.pop().unwrap();
+            assert_eq!(
+                (release.epoch, release.track, release.kind),
+                (old, track, off.kind)
+            );
+            assert!(output.pop().is_err());
+
+            if let Some(mut space) = clock_space {
+                // The new press waited behind the departing release. Once the
+                // clock adopts the replacement, the same pitch starts exactly once.
+                space.pop().unwrap();
+                engine.take_messages();
+                assert_eq!(engine.next.as_ref().unwrap().epoch, new);
+                engine.run_block(64, Instant::now());
+                let new_key = event(EventKind::from_midi(press(47)).unwrap());
+                assert_eq!(engine.events.as_slice(), &[new_key]);
+                let sent = output.pop().unwrap();
+                assert_eq!((sent.epoch, sent.kind), (new, new_key.kind));
+                engine.run_block(64, Instant::now());
+                assert!(engine.events.as_slice().is_empty());
+                assert!(output.pop().is_err());
+                arrive(Msg::NoteOff {
+                    channel: 0,
+                    key: 67,
+                    velocity: 0,
+                });
+                until(|| engine.clock.live.peek().is_ok());
+                engine.run_block(64, Instant::now());
+                assert_eq!(engine.events.as_slice(), &[off]);
+                let sent = output.pop().unwrap();
+                assert_eq!((sent.epoch, sent.kind), (new, off.kind));
+            }
+        }
+    }
+
+    #[test]
     fn expressive_midi_skips_another_projects_mix_plan_during_handover() {
         use crate::engine::{Engine, plan_rings};
         use crate::sequencer::render::compile_playback;
@@ -482,9 +650,6 @@ mod tests {
         .unwrap();
         let off = EventKind::NoteOff { pitch: 60 };
         for epoch in [7, 8] {
-            if epoch == 8 {
-                engine.next = Some(Box::new(snapshot.clone()));
-            }
             for kind in [program, off] {
                 assert!(crate::midi::io::queue_live(
                     &mut live,
@@ -493,16 +658,24 @@ mod tests {
                     kind
                 ));
             }
+        }
+        for epoch in [7, 8] {
+            if epoch == 8 {
+                engine.next = Some(Box::new(snapshot.clone()));
+            }
             engine.run_block(64, Instant::now());
             // Both belong to the snapshot for the hardware clock.
             assert_eq!(midi.pop().unwrap().kind, off);
             let timed = midi.pop().unwrap();
             assert_eq!((timed.epoch, timed.kind), (epoch, program));
-            // The mix plan arrived before its snapshot. Release notes during
-            // cleanup, but only select a program when the plan owns the input.
-            let for_plugin = engine.events.as_slice();
-            assert_eq!(for_plugin[0].kind, off);
-            assert_eq!(for_plugin.iter().any(|e| e.kind == program), epoch == 8);
+            let for_plugin: Vec<_> = engine.events.as_slice().iter().map(|e| e.kind).collect();
+            // The replacement instrument receives both messages once its
+            // snapshot has arrived, while the hardware received both above.
+            if epoch == 8 {
+                assert_eq!(for_plugin, [off, program]);
+            } else {
+                assert!(for_plugin.is_empty());
+            }
         }
     }
 

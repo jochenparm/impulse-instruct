@@ -15,8 +15,23 @@ use rtrb::Producer;
 use crate::conductor::{ClockMsg, ClockPorts, Shared};
 use crate::model::TrackId;
 use crate::sequencer::render::{
-    EventKind, Events, PlaybackSnapshot, RenderState, render_with_live,
+    EventKind, Events, OutEvent, PlaybackSnapshot, RenderState, render_with_live,
 };
+
+impl ClockPorts {
+    /// Leave input for the next project queued until its snapshot can play it.
+    pub(crate) fn live_for_block(
+        &mut self,
+        epoch: u64,
+    ) -> impl Iterator<Item = (u64, OutEvent)> + '_ {
+        std::iter::from_fn(move || {
+            if self.live.peek().ok()?.0 > epoch {
+                return None;
+            }
+            self.live.pop().ok()
+        })
+    }
+}
 
 pub const SAMPLE_RATE: f64 = 48_000.0;
 pub const BLOCK: u32 = 128;
@@ -138,6 +153,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         let start_tick = state.tick();
         let bpm = crate::sequencer::render::bpm_at(snap, start_tick);
         let was_playing = state.playing;
+        let epoch = state.epoch_at_block_start(snap, next.as_deref());
         let switched = render_with_live(
             snap,
             next.as_deref(),
@@ -145,7 +161,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             BLOCK,
             SAMPLE_RATE,
             &mut out,
-            std::iter::from_fn(|| ports.live.pop().ok()),
+            ports.live_for_block(epoch),
         );
         if was_playing && !state.playing {
             shared
