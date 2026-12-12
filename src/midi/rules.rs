@@ -5,27 +5,55 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::model::routing::{Action, Msg, Rule};
 
-/// The notes and pedals a route must release before going away.
+/// A held controller is released on the output channel after any routing rules.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum HeldControl {
+    Cc(u8),
+    Bend,
+}
+
+impl HeldControl {
+    pub(super) fn of(msg: Msg) -> Option<(u8, Self, bool)> {
+        if let Msg::PitchBend { channel, value } = msg {
+            return Some((channel, Self::Bend, value != 0));
+        }
+        msg.pedal()
+            .map(|(channel, cc, value)| (channel, Self::Cc(cc), value >= 64))
+    }
+
+    pub(super) fn release(self, channel: u8) -> Msg {
+        match self {
+            Self::Cc(controller) => Msg::Control {
+                channel,
+                controller,
+                value: 0,
+            },
+            Self::Bend => Msg::PitchBend { channel, value: 0 },
+        }
+    }
+}
+
+/// The notes, pedals and bends a route must release before going away.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Held {
     /// What each note-on became, so its note-off can follow even after a rule edit.
     notes: HashMap<(u8, u8), Vec<Msg>>,
     /// Source controllers whose next up belongs to this route or to its predecessor.
-    pedal_inputs: BTreeMap<(u8, u8), PedalOwner>,
-    /// Pedals this route actually sent down, after applying the rules.
-    pedals: BTreeSet<(u8, u8)>,
+    control_inputs: BTreeMap<(u8, HeldControl), ControlOwner>,
+    /// Active controllers on the destination, after applying the rules.
+    controls: BTreeSet<(u8, HeldControl)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PedalOwner {
+enum ControlOwner {
     Physical,
-    PlayedPedal,
+    Played,
     Retired,
 }
 
 impl Held {
     pub fn is_empty(&self) -> bool {
-        self.notes.values().all(Vec::is_empty) && self.pedals.is_empty()
+        self.notes.values().all(Vec::is_empty) && self.controls.is_empty()
     }
 
     pub(super) fn holds(&self, channel: u8, key: u8) -> bool {
@@ -39,80 +67,85 @@ impl Held {
             successor.notes.entry(note).or_default();
         }
         if new_route {
-            for &input in self.pedal_inputs.keys() {
-                successor.pedal_inputs.insert(input, PedalOwner::Retired);
+            for &input in self.control_inputs.keys() {
+                successor
+                    .control_inputs
+                    .insert(input, ControlOwner::Retired);
             }
         }
     }
 
-    /// A physical controller that played a pedal can outlive its route.
-    pub(super) fn orphan_pedal_up(&mut self, input: Msg, produced: &[Msg]) -> bool {
-        let Msg::Control {
-            channel,
-            controller,
-            value,
-        } = input
-        else {
-            return false;
+    /// Releasing a pedal or returning the wheel to centre after rearming
+    /// should not disturb another player on the new destination.
+    pub(super) fn orphan_release(&mut self, input: Msg, produced: &[Msg]) -> bool {
+        let (channel, control, down) = match input {
+            // A rule may map an ordinary CC to a pedal.
+            Msg::Control {
+                channel,
+                controller,
+                value,
+            } => (channel, HeldControl::Cc(controller), value >= 64),
+            Msg::PitchBend { channel, value } => (channel, HeldControl::Bend, value != 0),
+            _ => return false,
         };
-        let key = (channel, controller);
-        if value < 64 {
-            return self.pedal_inputs.remove(&key) == Some(PedalOwner::Retired);
+        let key = (channel, control);
+        if !down {
+            return self.control_inputs.remove(&key) == Some(ControlOwner::Retired);
         }
         if produced
             .iter()
-            .any(|&m| matches!(m.pedal(), Some((_, _, 64..))))
+            .any(|&m| matches!(HeldControl::of(m), Some((_, _, true))))
         {
-            self.pedal_inputs.insert(key, PedalOwner::PlayedPedal);
-        } else if input.pedal().is_some() || self.pedal_inputs.contains_key(&key) {
-            self.pedal_inputs.insert(key, PedalOwner::Physical);
+            self.control_inputs.insert(key, ControlOwner::Played);
+        } else if HeldControl::of(input).is_some() || self.control_inputs.contains_key(&key) {
+            self.control_inputs.insert(key, ControlOwner::Physical);
         }
         false
     }
 
     /// New rules may remap or drop a controller's eventual up. Notes keep their
     /// original outputs until key-up, including pedals gated by those notes.
-    pub(super) fn retire_rule_pedals(&mut self) -> Self {
+    pub(super) fn retire_rule_controls(&mut self) -> Self {
         let mut retired = Self {
-            pedals: std::mem::take(&mut self.pedals),
+            controls: std::mem::take(&mut self.controls),
             ..Self::default()
         };
         for &msg in self.notes.values().flatten() {
-            if let Some((ch, cc, 64..)) = msg.pedal()
-                && retired.pedals.remove(&(ch, cc))
+            if let Some((ch, cc, true)) = HeldControl::of(msg)
+                && retired.controls.remove(&(ch, cc))
             {
-                self.pedals.insert((ch, cc));
+                self.controls.insert((ch, cc));
             }
         }
-        for owner in self.pedal_inputs.values_mut() {
-            if *owner == PedalOwner::PlayedPedal {
-                *owner = PedalOwner::Retired;
+        for owner in self.control_inputs.values_mut() {
+            if *owner == ControlOwner::Played {
+                *owner = ControlOwner::Retired;
             }
         }
         retired
     }
 
-    pub(super) fn observe_pedal(&mut self, channel: u8, controller: u8, value: u8) {
-        if value >= 64 {
-            self.pedals.insert((channel, controller));
+    pub(super) fn observe_control(&mut self, channel: u8, controller: HeldControl, down: bool) {
+        if down {
+            self.controls.insert((channel, controller));
         } else {
-            self.pedals.remove(&(channel, controller));
+            self.controls.remove(&(channel, controller));
         }
     }
 
-    pub(super) fn reset_pedals(&mut self, channel: Option<u8>) {
-        self.pedals
+    pub(super) fn reset_controls(&mut self, channel: Option<u8>) {
+        self.controls
             .retain(|&(ch, _)| channel.is_some_and(|target| target != ch));
     }
 
-    pub(super) fn holds_pedal(&self, channel: Option<u8>, controller: u8) -> bool {
+    pub(super) fn holds_control(&self, channel: Option<u8>, controller: HeldControl) -> bool {
         match channel {
-            Some(ch) => self.pedals.contains(&(ch, controller)),
-            None => self.pedals.iter().any(|&(_, cc)| cc == controller),
+            Some(ch) => self.controls.contains(&(ch, controller)),
+            None => self.controls.iter().any(|&(_, cc)| cc == controller),
         }
     }
 
-    /// End the route's held notes and any pedals still down after their releases.
+    /// End the route's held notes and reset its remaining active controls.
     pub fn release_all(&mut self, out: &mut Vec<Msg>) {
         let mut held: Vec<_> = self.notes.drain().collect();
         held.sort_by_key(|(at, _)| *at);
@@ -122,20 +155,16 @@ impl Held {
         }
         // A note-to-controller rule can already have released a pedal here.
         for &msg in &out[start..] {
-            if let Some((channel, controller, _)) = msg.pedal() {
-                self.pedals.remove(&(channel, controller));
+            if let Some((channel, controller, _)) = HeldControl::of(msg) {
+                self.controls.remove(&(channel, controller));
             }
         }
         out.extend(
-            std::mem::take(&mut self.pedals)
+            std::mem::take(&mut self.controls)
                 .into_iter()
-                .map(|(channel, controller)| Msg::Control {
-                    channel,
-                    controller,
-                    value: 0,
-                }),
+                .map(|(channel, controller)| controller.release(channel)),
         );
-        self.pedal_inputs.clear();
+        self.control_inputs.clear();
     }
 }
 
