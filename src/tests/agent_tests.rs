@@ -570,6 +570,53 @@ fn stopping_a_producer_edit_waiting_for_its_bar_prevents_the_commit() {
 }
 
 #[test]
+fn stopping_one_bar_edit_updates_the_queue_before_the_refusal() {
+    use crate::command::Refusal;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let handle = conductor();
+    user(&handle, "Play", Command::Play);
+    handle.shared().clock.set(true, 1_000.0);
+    let epoch = handle.view().epoch();
+    let tempo = |bpm| Transaction {
+        author: Author::User,
+        label: "Tempo".into(),
+        at: At::NextBar,
+        cmds: vec![Command::SetTempo { bpm }],
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let answer = handle.submit_stoppable(tempo(97.0), vec![], epoch, Arc::clone(&stop));
+
+    // The remaining edit is checked as the conductor rebuilds the preview.
+    // Observe the reply there, before the new view can reach the caller.
+    let pending = answer.clone();
+    let (observed, previews) = crossbeam_channel::unbounded();
+    let _other = handle.submit_checked(epoch, tempo(110.0), "tempo changed", move |project| {
+        let _ = observed.send((project.tempo.bpm, pending.is_empty()));
+        true
+    });
+    let deadline = std::time::Instant::now() + WAIT;
+    let reply_pending_at = |tempo| loop {
+        let (bpm, pending) = previews.recv_deadline(deadline).unwrap();
+        if bpm == tempo {
+            return pending;
+        }
+    };
+    // First both edits are queued, then the second sees the original tempo again.
+    assert!(reply_pending_at(97.0));
+    stop.store(true, Ordering::Release);
+    assert!(reply_pending_at(120.0), "refusal preceded publication");
+    assert!(matches!(answer.recv_timeout(WAIT).unwrap(),
+        Err(Refusal::Invalid(reason)) if reason == crate::conductor::STOPPED));
+    let view = handle.view();
+    assert_eq!(view.session.project.tempo.bpm, 120.0);
+    let next = view.upcoming.as_ref().unwrap();
+    assert_eq!(next.authors.len(), 1);
+    assert_eq!(next.project.tempo.bpm, 110.0);
+}
+
+#[test]
 fn stopping_a_producer_edit_waiting_for_its_bar_takes_it_out_of_what_comes_next() {
     let handle = conductor();
     user(&handle, "Play", Command::Play);
