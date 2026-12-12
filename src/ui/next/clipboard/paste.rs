@@ -34,9 +34,10 @@ fn clip_origin(
 }
 
 /// Check the actual rows and tracks the paste will replace; missing destinations are created.
-pub(super) fn writable_clip_origin(
+fn writable_clip_origin(
     p: &Project,
     selection: &EditSelection,
+    materials: &[Material],
     entries: &[Entry],
 ) -> Option<(usize, Option<usize>)> {
     let (base, scene) = clip_origin(p, selection, entries)?;
@@ -52,6 +53,9 @@ pub(super) fn writable_clip_origin(
                 None => None,
             };
             writable(p, track.id, replaced)?;
+            for lane in &materials[entry.content].clip.automation {
+                writable_param(p, track.id, lane.target)?;
+            }
         }
     }
     Some((base, scene))
@@ -101,18 +105,29 @@ impl Payload {
         })
     }
 
+    pub(super) fn can_paste(&self, p: &Project, selection: &EditSelection) -> bool {
+        match self {
+            Self::Clips { materials, entries } => {
+                writable_clip_origin(p, selection, materials, entries).is_some()
+            }
+            Self::Notes(_) => editor_destination(p, selection).is_some(),
+            Self::Points { device, id, .. } => {
+                point_destination(p, selection, device, *id).is_some()
+            }
+        }
+    }
+
     pub(super) fn plan(&self, p: &Project, selection: &EditSelection) -> Option<Vec<Command>> {
         let mut cmds = Vec::new();
         match self {
             Self::Notes(notes) => {
-                let (track, clip, tick) = editor_destination(p, selection)?;
+                let (_, clip, tick) = editor_destination(p, selection)?;
                 let mut notes = notes.clone();
                 let mut end = clip.len;
                 for n in &mut notes {
                     n.start = tick.checked_add(n.start)?;
                     end = end.max(n.start.checked_add(n.len)?);
                 }
-                writable(p, track.id, Some(clip.id))?;
                 if end != clip.len {
                     cmds.push(Command::SetClipLength {
                         clip: clip.id,
@@ -125,13 +140,7 @@ impl Payload {
                 });
             }
             Self::Points { device, id, points } => {
-                let (track, clip, tick) = editor_destination(p, selection)?;
-                writable(p, track.id, Some(clip.id))?;
-                let target = match selection.cursor {
-                    Some(Cursor::Lane(_, target, _)) => target,
-                    _ => device.destination(Some(track), *id)?,
-                };
-                writable_param(p, track.id, target)?;
+                let (clip, tick, target) = point_destination(p, selection, device, *id)?;
                 let mut merged = clip
                     .automation
                     .iter()
@@ -156,7 +165,7 @@ impl Payload {
                 });
             }
             Self::Clips { materials, entries } => {
-                let (base, scene) = writable_clip_origin(p, selection, entries)?;
+                let (base, scene) = writable_clip_origin(p, selection, materials, entries)?;
                 let tick = match selection.cursor {
                     Some(Cursor::TimelineInsert(_, tick)) => Some(tick),
                     Some(Cursor::Timeline(_, t)) => Some(match &selection.items {
@@ -308,10 +317,7 @@ impl Payload {
     }
 }
 
-pub(super) fn editor_destination<'a>(
-    p: &'a Project,
-    s: &EditSelection,
-) -> Option<(&'a Track, &'a Clip, u32)> {
+fn editor_destination<'a>(p: &'a Project, s: &EditSelection) -> Option<(&'a Track, &'a Clip, u32)> {
     let Selection::Clip(t, id) = s.focus else {
         return None;
     };
@@ -320,9 +326,26 @@ pub(super) fn editor_destination<'a>(
         Some(Cursor::Editor(c, tick) | Cursor::Lane(c, _, tick)) if c == id => tick,
         _ => 0,
     };
+    writable(p, track.id, Some(clip.id))?;
     (track.id == t).then_some((track, clip, tick))
 }
-pub(super) fn writable(p: &Project, t: TrackId, c: Option<ClipId>) -> Option<()> {
+
+fn point_destination<'a>(
+    p: &'a Project,
+    selection: &EditSelection,
+    device: &Device,
+    id: u32,
+) -> Option<(&'a Clip, u32, ParamTarget)> {
+    let (track, clip, tick) = editor_destination(p, selection)?;
+    let target = match selection.cursor {
+        Some(Cursor::Lane(_, target, _)) => target,
+        _ => device.destination(Some(track), id)?,
+    };
+    writable_param(p, track.id, target)?;
+    Some((clip, tick, target))
+}
+
+fn writable(p: &Project, t: TrackId, c: Option<ClipId>) -> Option<()> {
     (!p.locks.contains(&LockTarget::Track(t))
         && !c.is_some_and(|id| p.locks.contains(&LockTarget::Clip(id))))
     .then_some(())
