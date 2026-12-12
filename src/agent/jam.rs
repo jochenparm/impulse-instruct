@@ -56,6 +56,8 @@ pub(super) struct Launch {
 /// A running jam.
 #[derive(Debug, Default)]
 pub struct Jam {
+    /// The project it runs in ([`crate::conductor::View::epoch`]).
+    pub(super) epoch: u64,
     pub state: JamState,
     pub(super) current_scene: Option<SceneId>,
     pub(super) launching: Option<Launch>,
