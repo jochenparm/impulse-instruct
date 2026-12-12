@@ -26,7 +26,7 @@ use crate::command::{
     Applied, At, Author, Command, Created, Refusal, Session, Transaction, apply_tx,
 };
 use crate::engine::params::Parameters;
-use crate::engine::supervisor::Seed;
+use crate::engine::supervisor::{Seed, SlotKey};
 use crate::history::{History, Step};
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
@@ -155,6 +155,20 @@ impl InsertParamTarget {
 
 const DEVICE_CHANGED: &str = "The device owning this parameter changed";
 
+fn native_parameter_owner(cmd: &Command, source: &Project) -> Box<dyn Fn(&Project) -> bool + Send> {
+    let slot = match *cmd {
+        Command::SetParam { track, .. } => SlotKey::Instrument { track },
+        Command::SetInsertParam { insert, .. } => SlotKey::Insert { insert },
+        _ => return Box::new(|_| true),
+    };
+    let instance = move |project: &Project| match slot {
+        SlotKey::Instrument { track } => Some(project.instrument(track)?.instance()),
+        SlotKey::Insert { insert } => Some(project.insert(insert)?.2.instance()),
+    };
+    let original = instance(source);
+    Box::new(move |project| original.is_some() && instance(project) == original)
+}
+
 #[derive(Clone, Copy)]
 pub enum CursorAction {
     Undo,
@@ -191,6 +205,7 @@ pub enum Request {
         epoch: u64,
         cursor: u64,
         before: Option<f64>,
+        owns_parameter: Box<dyn Fn(&Project) -> bool + Send>,
     },
     /// A transaction prepared on a copy of the project, with what it created
     /// there and that project's epoch.  It is refused whole if it would
@@ -851,7 +866,7 @@ impl Handle {
             .send(Request::InsertParamGesture(target, tx, before));
     }
 
-    /// Completed native gestures belong to the cursor where their helper ran.
+    /// Completed native gestures belong to the cursor and device where their helper ran.
     pub(crate) fn native_edit(
         &self,
         view: &View,
@@ -859,6 +874,7 @@ impl Handle {
         cmd: Command,
         before: Option<f64>,
     ) {
+        let owns_parameter = native_parameter_owner(&cmd, &view.session.project);
         let tx = Transaction {
             author: Author::User,
             label,
@@ -870,6 +886,7 @@ impl Handle {
             epoch: view.epoch(),
             cursor: view.cursor_revision,
             before,
+            owns_parameter,
         });
     }
 
@@ -1258,9 +1275,10 @@ impl Conductor {
                 epoch,
                 cursor,
                 before,
+                owns_parameter,
             } => {
                 if cursor == self.cursor_revision && self.still_open(Some(epoch), &tx, None) {
-                    self.schedule(tx, None, before, None);
+                    self.commit_checked(tx, None, before, DEVICE_CHANGED, owns_parameter);
                 }
             }
             Request::TxChecked {
