@@ -524,10 +524,32 @@ pub(super) fn duplicate_folder(from: &Path, to: &Path, model: &Files) -> Result<
     }
     for (rel, bytes) in model {
         let path = checked_file(to, rel)?;
-        fs::create_dir_all(path.parent().expect("project file has a parent"))
+        transaction::create_parent(path.parent().expect("project file has a parent"))
             .map_err(|why| why.to_string())?;
         atomic_write(&path, bytes).map_err(|why| why.to_string())?;
     }
     fs::create_dir_all(to.join("local")).map_err(|why| why.to_string())?;
     copy_tree(from, to, Path::new("")).map_err(|why| why.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn duplicating_a_rescued_track_requires_syncing_its_parent_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = staging_dir(&std::env::temp_dir()).unwrap();
+    let source = root.join("source");
+    let copy = root.join("copy");
+    let tracks = copy.join("tracks");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(&tracks).unwrap();
+    // Creating tracks/0 needs write and search access. Syncing tracks also needs read access.
+    let permissions = fs::metadata(&tracks).unwrap().permissions();
+    fs::set_permissions(&tracks, fs::Permissions::from_mode(0o300)).unwrap();
+    let can_sync = fs::File::open(&tracks).is_ok();
+    let files = Files::from([("tracks/0/track.json".into(), b"{}".to_vec())]);
+    let result = duplicate_folder(&source, &copy, &files);
+    fs::set_permissions(&tracks, permissions).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(result.is_ok(), can_sync, "{result:?}");
 }
