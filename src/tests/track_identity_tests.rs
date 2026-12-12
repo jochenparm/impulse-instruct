@@ -122,15 +122,17 @@ fn an_immediate_track_is_one_track_on_both_sides_of_a_queued_bar() {
     let (now_id, now) = named(current, "Now");
     let (prepared_now_id, prepared_now) = named(prepared, "Now");
     let (later_id, later) = named(prepared, "Later");
+    // Both sides number what is made before the bar alike.
     assert_eq!(
         (now_id, later_id, prepared_now_id),
-        (TrackId(2), TrackId(2), TrackId(3))
+        (TrackId(3), TrackId(2), TrackId(3))
     );
     assert!(Arc::ptr_eq(&now, &prepared_now));
     assert!(!Arc::ptr_eq(&now, &later));
     assert!(current.track_by_allocation(&later).is_none());
     assert_eq!(prepared.track_by_allocation(&now).unwrap().id, TrackId(3));
-    assert_eq!(current.track_by_allocation(&now).unwrap().id, TrackId(2));
+    assert_eq!(current.track_by_allocation(&now).unwrap().id, TrackId(3));
+    assert!(current.track(TrackId(2)).is_none());
 }
 
 #[test]
@@ -214,12 +216,13 @@ fn an_immediate_import_is_one_track_on_both_sides_of_a_queued_bar() {
     submit(&h, At::NextBar, vec![add("Later")]);
     submit(&h, At::Now, vec![import()]);
     let view = h.view();
-    let imported = |tick, id| {
+    // Track 3 on both sides: Later took 2 in the prepared project only.
+    let imported = |tick| {
         let project = view.project_at(tick);
-        assert_eq!(project.tracks.len(), id as usize + 1);
-        project.track(TrackId(id)).unwrap().allocation.clone()
+        project.track(TrackId(3)).unwrap().allocation.clone()
     };
-    let (now, prepared) = (imported(3648.0, 2), imported(3840.0, 3));
+    let (now, prepared) = (imported(3648.0), imported(3840.0));
+    assert!(view.project_at(3648.0).track(TrackId(2)).is_none());
     assert!(Arc::ptr_eq(&now, &prepared));
     assert!(!Arc::ptr_eq(&now, &later(view.project_at(3840.0))));
 }

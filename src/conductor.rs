@@ -35,7 +35,9 @@ use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
 use crate::model::routing::{Endpoint, Match};
-use crate::model::{Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId};
+use crate::model::{
+    Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, TrackId,
+};
 use crate::projects::journal::JournalEvent;
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
@@ -1227,6 +1229,104 @@ fn adopt_track_allocations(before: &Project, after: &mut Project, tracks: &mut V
     }
 }
 
+/// `sounding` with its id counters raised to `prepared`'s: the project's, and
+/// the note counter of each clip both hold. What a transaction then makes gets
+/// the same id on both sides, and an id only the queued change made names
+/// nothing on the sounding side.
+// shortcut: positions are not aligned (an insert's place in its strip, a
+// placement's start), so an edit by position may land elsewhere on the sounding
+// side until the bar; align them if an edit by position must hold in that window.
+pub(crate) fn number_alike(mut sounding: Session, prepared: &Project) -> Session {
+    let project = &mut sounding.project;
+    project.next_id = project.next_id.max(prepared.next_id);
+    let ahead = |clip: &Clip| {
+        prepared
+            .clip(clip.id)
+            .map(|(_, p)| p.next_note)
+            .filter(|&next| next > clip.next_note)
+    };
+    for track in &mut project.tracks {
+        if track.clips.iter().any(|c| ahead(c).is_some()) {
+            for clip in &mut Arc::make_mut(track).clips {
+                if let Some(next) = ahead(clip) {
+                    Arc::make_mut(clip).next_note = next;
+                }
+            }
+        }
+    }
+    sounding
+}
+
+/// Replay `tx`, which turned the prepared project from `prepared[0]` into
+/// `prepared[1]` (making `created`, and the tracks whose allocations
+/// `tracks` holds), onto the sounding session, numbered alike first. An
+/// object the transaction made on both sides is one object, with one
+/// allocation. A refusal leaves the sounding side as it was.
+pub(crate) fn replay_onto(
+    sounding: &Session,
+    [before, after]: [&Project; 2],
+    created: &[Created],
+    tx: &Transaction,
+    at_tick: u64,
+    tracks: &mut Vec<Arc<()>>,
+) -> Result<Session, Refusal> {
+    let mut replay = apply_tx(number_alike(sounding.clone(), before), tx, at_tick)?;
+    let project = &mut replay.session.project;
+    // An edit to an object first created on the bar affects only the later snapshot.
+    // One immediate connection belongs to both snapshots only if both created it.
+    for cmd in &tx.cmds {
+        if let Command::SetSend {
+            track,
+            bus,
+            level: Some(_),
+        } = cmd
+            && let Some(source) = after.send(*track, *bus)
+            && source.is_new_since(before, *track)
+            && let Some(track_before) = project.tracks.iter_mut().find(|t| t.id == *track)
+            && let Some(target) = Arc::make_mut(track_before)
+                .sends
+                .iter_mut()
+                .find(|s| s.bus == *bus)
+            && target.is_new_since(&sounding.project, *track)
+        {
+            target.allocation.clone_from(&source.allocation);
+        }
+    }
+    // The tracks it added are the same tracks in both.
+    adopt_track_allocations(&sounding.project, project, tracks);
+    // An insert or bus created in both snapshots has one runtime identity.
+    for (actual, earlier) in created.iter().zip(&replay.created) {
+        if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
+            && let Some((_, _, insert)) = after.insert(*id)
+            && let Some(slot) = project.insert_mut(*earlier)
+        {
+            slot.allocation = insert.allocation.clone();
+        } else if let (Created::Bus(id), Created::Bus(earlier)) = (actual, earlier)
+            && let Some(bus) = after.bus(*id)
+            && let Some(there) = project.buses.iter_mut().find(|b| b.id == *earlier)
+        {
+            Arc::make_mut(there).allocation = bus.allocation.clone();
+        }
+    }
+    for cmd in &tx.cmds {
+        if let Command::SetInstrument {
+            track,
+            plugin: Some(_),
+        } = cmd
+            && let Some(installed) = after.instrument(*track)
+            && let Some(t) = project.tracks.iter_mut().find(|t| t.id == *track)
+            && let Some(replayed) = Arc::make_mut(t).instrument.as_mut()
+        {
+            replayed.align_replayed_install(
+                installed,
+                sounding.project.instrument(*track),
+                before.instrument(*track),
+            );
+        }
+    }
+    Ok(replay.session)
+}
+
 impl Conductor {
     fn run(&mut self) {
         loop {
@@ -2118,80 +2218,23 @@ impl Conductor {
                 self.before_bar = None;
             } else if let Some(switch) = &mut self.before_bar
                 && matches.is_none_or(|accepts| accepts(&switch.before.project))
-                && let Ok(mut replay) = apply_tx(switch.before.clone(), &tx, at_tick)
             {
-                // An edit to an object first created on the bar affects only the later snapshot.
-                // One immediate connection belongs to both snapshots only if both created it.
-                for cmd in &tx.cmds {
-                    if let Command::SetSend {
-                        track,
-                        bus,
-                        level: Some(_),
-                    } = cmd
-                        && let Some(source) = self.session.project.send(*track, *bus)
-                        && source.is_new_since(&before.project, *track)
-                        && let Some(track_before) = replay
-                            .session
-                            .project
-                            .tracks
-                            .iter_mut()
-                            .find(|t| t.id == *track)
-                        && let Some(target) = Arc::make_mut(track_before)
-                            .sends
-                            .iter_mut()
-                            .find(|s| s.bus == *bus)
-                        && target.is_new_since(&switch.before.project, *track)
-                    {
-                        target.allocation.clone_from(&source.allocation);
-                    }
-                }
-                // The tracks it added are the same tracks in both, whatever their ids.
-                adopt_track_allocations(
-                    &switch.before.project,
-                    &mut replay.session.project,
+                let prepared = [&before.project, &self.session.project];
+                match replay_onto(
+                    &switch.before,
+                    prepared,
+                    &applied.created,
+                    &tx,
+                    at_tick,
                     tracks,
-                );
-                // An insert or bus created in both snapshots has one runtime identity.
-                for (actual, earlier) in applied.created.iter().zip(&replay.created) {
-                    if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
-                        && let Some((_, _, insert)) = self.session.project.insert(*id)
-                        && let Some(slot) = replay.session.project.insert_mut(*earlier)
-                    {
-                        slot.allocation = insert.allocation.clone();
-                    } else if let (Created::Bus(id), Created::Bus(earlier)) = (actual, earlier)
-                        && let Some(bus) = self.session.project.bus(*id)
-                        && let Some(before) = replay
-                            .session
-                            .project
-                            .buses
-                            .iter_mut()
-                            .find(|b| b.id == *earlier)
-                    {
-                        Arc::make_mut(before).allocation = bus.allocation.clone();
-                    }
+                ) {
+                    Ok(sounding) => switch.before = sounding,
+                    Err(why) => log::info!(
+                        "{} ({}) is heard from the bar line on: {why}",
+                        tx.author,
+                        tx.label
+                    ),
                 }
-                for cmd in &tx.cmds {
-                    if let Command::SetInstrument {
-                        track,
-                        plugin: Some(_),
-                    } = cmd
-                        && let Some(installed) = self.session.project.instrument(*track)
-                        && let Some(t) = replay
-                            .session
-                            .project
-                            .tracks
-                            .iter_mut()
-                            .find(|t| t.id == *track)
-                        && let Some(replayed) = Arc::make_mut(t).instrument.as_mut()
-                    {
-                        replayed.align_replayed_install(
-                            installed,
-                            switch.before.project.instrument(*track),
-                            before.project.instrument(*track),
-                        );
-                    }
-                }
-                switch.before = replay.session;
             }
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {
