@@ -13,8 +13,7 @@ use egui::{
 #[derive(Default)]
 struct Handoff {
     owner: Option<(PointerButton, Handle, u64)>,
-    held_button: Option<PointerButton>,
-    ignored_presses: [bool; egui::NUM_POINTER_BUTTONS],
+    buttons: crate::ui::next::kit::DragButtons,
     painted: Vec<(Id, Rect)>,
     painted_project: Option<(Handle, u64)>,
     pending: VecDeque<(Event, Option<Id>)>,
@@ -65,7 +64,7 @@ pub(super) fn watch(ui: &Ui, button: PointerButton, handle: &Handle, epoch: u64)
         let mut handoff = plugin.lock();
         // The numeric field waits for motion to distinguish a drag from a click.
         // Protect the button as soon as the displayed slider accepts its press.
-        handoff.held_button = Some(button);
+        handoff.buttons.held = Some(button);
         if handoff.pending.is_empty() {
             handoff.owner = Some((button, handle.clone(), epoch));
         }
@@ -138,7 +137,7 @@ impl Plugin for Handoff {
             });
             input.events.splice(..0, lifecycle);
             owner = None;
-            self.held_button = None;
+            self.buttons.held = None;
         }
         let rail_press = |e: &Event| match e {
             Event::PointerButton {
@@ -166,31 +165,7 @@ impl Plugin for Handoff {
                 self.owner = owner;
             }
         }
-        // DragValue resets its fractional movement on *any* button edge and a
-        // primary click enters text mode. Keep unrelated edges out of an
-        // active drag. A button can still carry motion, so deliver its position.
-        let held = self
-            .held_button
-            .take()
-            .filter(|button| ctx.input(|i| i.focused && i.pointer.button_down(*button)));
-        for event in &mut input.events {
-            if let Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                ..
-            } = *event
-            {
-                let ignored = &mut self.ignored_presses[button as usize];
-                if pressed {
-                    *ignored = held.is_some_and(|owner| owner != button);
-                }
-                if *ignored {
-                    *event = Event::PointerMoved(pos);
-                    *ignored = pressed;
-                }
-            }
-        }
+        self.buttons.filter(ctx, &mut input.events);
         self.painted.clear();
     }
 
