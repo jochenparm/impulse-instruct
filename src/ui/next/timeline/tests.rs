@@ -1,6 +1,19 @@
 use super::*;
 use crate::model::{ClipId, Role};
 
+fn external_edit(handle: &Handle, cmds: serde_json::Value) {
+    handle
+        .submit(Transaction {
+            author: Author::Api,
+            label: "External edit".into(),
+            at: At::Now,
+            cmds: serde_json::from_value(cmds).unwrap(),
+        })
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
     let source = Placement {
@@ -9,7 +22,16 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         len: 3840,
         offset: 0,
     };
+    let clip = Arc::new(Clip {
+        id: source.clip,
+        name: "Loop".into(),
+        len: source.len,
+        notes: Arc::default(),
+        next_note: 1,
+        automation: Vec::new(),
+    });
     let mut track = Track::new(TrackId(1), "Bass".into(), Role::Bass);
+    track.clips.push(clip.clone());
     let removed = Project {
         tracks: vec![track.clone().into()],
         ..Project::default()
@@ -22,6 +44,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
     let widget = egui::Id::unique("source");
     let ctx = egui::Context::default();
     let drag = Drag {
+        clip,
         track: TrackId(1),
         original: source,
         widget,
@@ -29,7 +52,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         origin: 120.0,
     };
     let mut timeline = Timeline {
-        drag: Some(drag),
+        drag: Some(drag.clone()),
         ..Timeline::default()
     };
 
@@ -74,18 +97,7 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
 
     let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
     let wait = Duration::from_secs(2);
-    let submit = |cmds| {
-        handle
-            .submit(Transaction {
-                author: Author::Api,
-                label: "External edit".into(),
-                at: At::Now,
-                cmds: serde_json::from_value(cmds).unwrap(),
-            })
-            .recv_timeout(wait)
-            .unwrap()
-            .unwrap()
-    };
+    let submit = |cmds| external_edit(&handle, cmds);
     submit(json!([
         {"cmd":"add_track","name":"Bass"},
         {"cmd":"add_clip","track":0,"name":"First"},
@@ -95,7 +107,9 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
     let track = TrackId(0);
     let mut timeline = Timeline::default();
     for edit in [Edit::Move, Edit::Resize] {
-        let observed = handle.view().session.project.tracks[0].timeline[0];
+        let frame = handle.view();
+        let observed = frame.session.project.tracks[0].timeline[0];
+        let (_, clip) = frame.session.project.clip(observed.clip).unwrap();
         let replacement = match edit {
             Edit::Move => Placement {
                 clip: ClipId(2),
@@ -114,7 +128,14 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         let before = handle.view();
         assert_eq!(before.session.project.tracks[0].timeline, [replacement]);
 
-        timeline.edit(&handle, track, observed, edit.apply(observed, 960.0, 960));
+        timeline.edit(
+            &handle,
+            frame.epoch(),
+            track,
+            clip,
+            observed,
+            edit.apply(observed, 960.0, 960),
+        );
         let refusal = timeline
             .changes
             .pop()
@@ -129,7 +150,8 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         assert_eq!(after.history_cursor, before.history_cursor);
 
         let new = edit.apply(replacement, 960.0, 960);
-        timeline.edit(&handle, track, replacement, new);
+        let (_, clip) = before.session.project.clip(replacement.clip).unwrap();
+        timeline.edit(&handle, before.epoch(), track, clip, replacement, new);
         timeline
             .changes
             .pop()
@@ -141,6 +163,67 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         assert_eq!(landed.session.project.tracks[0].timeline, [new]);
         assert_eq!(landed.history_cursor, before.history_cursor + 1);
     }
+}
+
+#[test]
+fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let track = TrackId(0);
+    external_edit(&handle, json!([{"cmd":"add_track","name":"Bass"}]));
+    let add_and_place = json!([
+        {"cmd":"add_clip","track":0,"name":"Loop","bars":2},
+        {"cmd":"place_clip","clip":1,"start":0,"len":7680,"offset":3840}
+    ]);
+    external_edit(&handle, add_and_place.clone());
+    let pressed = handle.view();
+    let observed = pressed.session.project.tracks[0].timeline[0];
+    let (_, original) = pressed.session.project.clip(observed.clip).unwrap();
+
+    assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+    assert!(handle.view().session.project.clip(observed.clip).is_none());
+    external_edit(&handle, add_and_place);
+    let before = handle.view();
+    let (_, replacement) = before.session.project.clip(observed.clip).unwrap();
+    assert_eq!(before.epoch(), pressed.epoch());
+    assert_eq!(before.session.project.tracks[0].timeline, [observed]);
+    assert_eq!(original, replacement);
+    assert!(!Arc::ptr_eq(original, replacement));
+
+    let mut timeline = Timeline::default();
+    for edit in [Edit::Move, Edit::Resize] {
+        let new = edit.apply(observed, 3840.0, 3840);
+        timeline.edit(&handle, pressed.epoch(), track, original, observed, new);
+        let refusal = timeline
+            .changes
+            .pop()
+            .unwrap()
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap_err();
+        assert!(refusal.to_string().contains("changed"), "{refusal}");
+        let after = handle.view();
+        assert_eq!(after.session, before.session);
+        assert_eq!(after.history, before.history);
+        assert_eq!(after.history_cursor, before.history_cursor);
+    }
+
+    let moved = Edit::Move.apply(observed, 3840.0, 3840);
+    timeline.edit(&handle, before.epoch(), track, replacement, observed, moved);
+    timeline
+        .changes
+        .pop()
+        .unwrap()
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    let after = handle.view();
+    assert_eq!(after.session.project.tracks[0].timeline, [moved]);
+    assert_eq!(after.history_cursor, before.history_cursor + 1);
 }
 
 #[test]
@@ -241,7 +324,7 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            timeline.placements(ui, &handle, project, selection)
+            timeline.placements(ui, &handle, view.epoch(), project, selection)
         });
         out.textures_delta.clear();
         let tree = out.platform_output.accesskit_update.unwrap();
@@ -279,8 +362,10 @@ fn an_edit_keeps_the_material_where_it_sounds() {
     let track = TrackId(0);
     let mut timeline = Timeline::default();
     let mut edit = |change: &dyn Fn(Placement) -> Placement| {
-        let old = handle.view().session.project.tracks[0].timeline[0];
-        timeline.edit(&handle, track, old, change(old));
+        let frame = handle.view();
+        let old = frame.session.project.tracks[0].timeline[0];
+        let (_, clip) = frame.session.project.clip(old.clip).unwrap();
+        timeline.edit(&handle, frame.epoch(), track, clip, old, change(old));
         let landed = timeline.changes.pop().unwrap().recv_timeout(wait).unwrap();
         landed.unwrap();
         let now = handle.view().session.project.tracks[0].timeline[0];

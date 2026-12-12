@@ -198,57 +198,114 @@ fn ci_next_timeline_replaced_placement_ignores_held_drag() {
         &app,
         json!({"cmd":"place_clip","clip":a,"start":0,"len":len,"offset":bar}),
     );
-    let lane = app.by_id(&format!("timeline.track.{track}.lane"));
-    let [left, _, right, _] = lane.bounds.unwrap();
-    let bar_width = (right - left) / 8.0;
-    let placement = format!("timeline.placement.{track}.0");
-
-    // Press the body to move A, then press B's end grip to resize it.
-    // In each case the other clip takes the slot before the first motion.
     for (suffix, pressed, replacement, name) in [
         ("", "Original A", b, "Replacement B"),
         (".resize", "Replacement B", a, "Original A"),
     ] {
-        let control = app.until("the placement to press", 5.0, |app| {
-            let tree = app.tree();
-            if tree.by_id(&placement)?.name()? != pressed {
-                return None;
-            }
-            tree.by_id(&format!("{placement}{suffix}")).cloned()
+        let project = drag_across_replacement(&app, track, suffix, pressed, name, || {
+            command(
+                &app,
+                json!({"cmds":[
+                    {"cmd":"remove_placement","track":track,"start":0},
+                    {"cmd":"place_clip","clip":replacement,"start":0,"len":len,"offset":bar}
+                ]}),
+            )
         });
-        let rev = app.get("/api/project").1["project"]["rev"]
-            .as_u64()
-            .unwrap()
-            + 1;
-        app.drag_with(
-            &control,
-            bar_width,
-            0.0,
-            || {
-                let replaced = command(
-                    &app,
-                    json!({"cmds":[
-                        {"cmd":"remove_placement","track":track,"start":0},
-                        {"cmd":"place_clip","clip":replacement,"start":0,"len":len,"offset":bar}
-                    ]}),
-                );
-                assert_eq!(replaced["rev"], rev);
-                app.until(
-                    "the replacement to appear under the held pointer",
-                    5.0,
-                    |app| (app.tree().by_id(&placement)?.name()? == name).then_some(()),
-                );
-            },
-            || {},
-        );
-        let project = app.get("/api/project").1;
         assert_eq!(
             project["project"]["tracks"][0]["timeline"],
-            json!([{"clip":replacement,"start":0,"len":len,"offset":bar}]),
-            "the gesture on {pressed} edited {name}"
+            json!([{"clip":replacement,"start":0,"len":len,"offset":bar}])
         );
-        assert_eq!(project["project"]["rev"], rev, "the release added an edit");
     }
+}
+
+#[test]
+#[ignore = "holds a Timeline placement across Undo and reuse of its clip ID"]
+fn ci_next_timeline_reused_clip_ignores_held_drag() {
+    let app = App::start(Opts::default());
+    app.click(&app.by_id("view.timeline"));
+    let track = command(&app, json!({"cmd":"add_track","name":"Placed"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let clip = app.get("/api/project").1["project"]["next_id"]
+        .as_u64()
+        .unwrap();
+    let bar = 3840;
+    let len = 2 * bar;
+    let add_and_place = |name| {
+        let receipt = command(
+            &app,
+            json!({"label":name,"cmds":[
+                {"cmd":"add_clip","track":track,"name":name,"bars":2},
+                {"cmd":"place_clip","clip":clip,"start":0,"len":len,"offset":bar}
+            ]}),
+        );
+        assert_eq!(receipt["created"][0]["clip"], clip);
+        receipt
+    };
+    let undo = || assert_eq!(app.post("/api/undo", json!(null)).0, 200);
+    for suffix in ["", ".resize"] {
+        add_and_place("Original A");
+        let project =
+            drag_across_replacement(&app, track, suffix, "Original A", "Replacement B", || {
+                undo();
+                add_and_place("Replacement B")
+            });
+        assert_eq!(
+            project["project"]["tracks"][0]["timeline"],
+            json!([{"clip":clip,"start":0,"len":len,"offset":bar}])
+        );
+        assert_eq!(project["undo"], "Replacement B");
+        undo();
+        let undone = app.get("/api/project").1;
+        assert_eq!(undone["redo"], "Replacement B");
+        assert_eq!(undone["project"]["tracks"][0]["clips"], json!([]));
+        assert_eq!(undone["project"]["tracks"][0]["timeline"], json!([]));
+    }
+}
+
+// Replace the clip between pointer-down and the first motion, waiting until
+// the replacement has been drawn. Releasing must not add another history step.
+fn drag_across_replacement(
+    app: &App,
+    track: u64,
+    suffix: &str,
+    pressed: &str,
+    replacement: &str,
+    replace: impl FnOnce() -> serde_json::Value,
+) -> serde_json::Value {
+    let placement = format!("timeline.placement.{track}.0");
+    let control = app.until("the placement to press", 5.0, |app| {
+        let tree = app.tree();
+        if tree.by_id(&placement)?.name()? != pressed {
+            return None;
+        }
+        tree.by_id(&format!("{placement}{suffix}")).cloned()
+    });
+    let lane = app.by_id(&format!("timeline.track.{track}.lane"));
+    let [left, _, right, _] = lane.bounds.unwrap();
+    let bar_width = (right - left) / 8.0;
+    let mut replaced_at = None;
+    app.drag_with(
+        &control,
+        bar_width,
+        0.0,
+        || {
+            replaced_at = replace()["rev"].as_u64();
+            app.until(
+                "the replacement to appear under the held pointer",
+                5.0,
+                |app| (app.tree().by_id(&placement)?.name()? == replacement).then_some(()),
+            );
+        },
+        || {},
+    );
+    let project = app.get("/api/project").1;
+    assert_eq!(
+        project["project"]["rev"],
+        replaced_at.expect("replacement revision"),
+        "the gesture on {pressed} edited {replacement}"
+    );
+    project
 }
 
 fn queued_placement(app: &App, track: u64, clip: u64, bar: u32) {

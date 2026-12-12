@@ -23,6 +23,7 @@ use egui::{
 };
 use geometry::{Axis, Edit};
 use lanes::LaneFrame;
+use std::sync::Arc;
 
 pub(super) struct Timeline {
     first: f64,
@@ -90,8 +91,9 @@ impl Grid {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Drag {
+    clip: Arc<Clip>,
     widget: egui::Id,
     track: TrackId,
     original: Placement,
@@ -131,13 +133,11 @@ pub(super) fn show(
     });
     let project = timeline.displayed_project(view, tick, *selection);
     timeline.retain_drag(project, ui.ctx());
-    let playing_timeline =
-        view.session.perf.playing && view.session.perf.song.as_ref().is_some_and(|s| s.timeline);
 
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, project, playing_timeline, *selection);
+            timeline.toolbar(ui, state, handle, project, view, *selection);
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -489,13 +489,20 @@ impl Timeline {
     /// Only the original gesture may move this placement. Its release frame still
     /// needs the drag origin to commit the edit.
     fn retain_drag(&mut self, project: &Project, ctx: &egui::Context) {
-        self.drag = self.drag.filter(|d| {
-            ctx.interaction_snapshot(|i| {
-                i.dragged == Some(d.widget) || i.drag_stopped == Some(d.widget)
-            }) && project
-                .track(d.track)
-                .is_some_and(|track| track.timeline.contains(&d.original))
-        });
+        if let Some(d) = &self.drag {
+            let held = ctx.input(|i| i.pointer.primary_down())
+                || ctx.interaction_snapshot(|i| {
+                    i.dragged == Some(d.widget) || i.drag_stopped == Some(d.widget)
+                });
+            let original = project.clip(d.original.clip).is_some_and(|(track, clip)| {
+                track.id == d.track
+                    && track.timeline.contains(&d.original)
+                    && Arc::ptr_eq(clip, &d.clip)
+            });
+            if !held || !original {
+                self.drag = None;
+            }
+        }
     }
 
     fn select(&mut self, track: TrackId, p: Placement, selection: &mut Selection) {
@@ -515,7 +522,15 @@ impl Timeline {
         }));
     }
 
-    fn edit(&mut self, handle: &Handle, track: TrackId, old: Placement, new: Placement) {
+    fn edit(
+        &mut self,
+        handle: &Handle,
+        epoch: u64,
+        track: TrackId,
+        clip: &Arc<Clip>,
+        old: Placement,
+        new: Placement,
+    ) {
         // A move or the right edge keeps the offset; the left edge moves it
         // with the start, so the notes stay where they sound.
         let offset = if new.end() == old.end() && new.start != old.start {
@@ -525,10 +540,11 @@ impl Timeline {
             old.offset
         };
         let new = Placement { offset, ..new };
-        self.command(
-            handle,
-            "Edit placement",
-            vec![
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Edit placement".into(),
+            cmds: vec![
                 Command::remove_observed_placement(track, old),
                 Command::PlaceClip {
                     clip: old.clip,
@@ -537,7 +553,19 @@ impl Timeline {
                     offset: Some(offset),
                 },
             ],
-        );
+        };
+        let observed = Arc::clone(clip);
+        self.message.clear();
+        self.changes.push(handle.submit_checked(
+            epoch,
+            tx,
+            "The clip changed before the placement edit.",
+            move |project| {
+                project
+                    .clip(old.clip)
+                    .is_some_and(|(owner, live)| owner.id == track && Arc::ptr_eq(live, &observed))
+            },
+        ));
         self.selected = Some((track, new));
         self.cursor = new.start;
         self.len = new.len;
