@@ -666,6 +666,18 @@ impl App {
 
     /// Run an interaction while the pointer still holds the dragged control.
     pub fn drag_then(&self, node: &Node, dx: f64, dy: f64, before_release: impl FnOnce()) {
+        self.drag_with(node, dx, dy, || {}, before_release);
+    }
+
+    /// Keep the same button press through both callbacks and the intervening motion.
+    pub fn drag_with(
+        &self,
+        node: &Node,
+        dx: f64,
+        dy: f64,
+        after_press: impl FnOnce(),
+        before_release: impl FnOnce(),
+    ) {
         const STEPS: i32 = 5;
         self.focus();
         let tree = self.tree();
@@ -675,6 +687,7 @@ impl App {
         self.display.button(1, true);
         self.display.sync();
         self.wait_frames(tree.frame);
+        after_press();
         for step in 1..=STEPS {
             let before = self.frame();
             let along = f64::from(step) / f64::from(STEPS);
