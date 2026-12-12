@@ -27,6 +27,7 @@ impl Band {
         ScrollArea::vertical()
             .id_salt("band.avatars")
             .show(ui, |ui| {
+                ui.spacing_mut().button_padding = egui::Vec2::ZERO;
                 for name in std::iter::once(PRODUCER).chain(players.iter().map(String::as_str)) {
                     let activity = agent.status(|s| s.activity(name));
                     let (label, color) = activity_label(activity);

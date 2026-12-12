@@ -15,6 +15,43 @@ fn frame(ctx: &Context, input: RawInput, controls: impl FnMut(&mut Ui)) -> egui:
 }
 
 #[test]
+fn the_send_destination_is_painted_below_its_dial() {
+    let output = frame(&context(), RawInput::default(), |ui| {
+        parameter_knob(
+            ui,
+            "send",
+            "Hall",
+            &mut 0.5,
+            tokens::TEXT,
+            KnobFace {
+                compact: true,
+                ..Default::default()
+            },
+        );
+    });
+    let label = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(text) if text.galley.text() == "Hall" => Some(text.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("destination name");
+    let dial = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Circle(circle) if circle.fill == tokens::CONTROL => {
+                Some(s.shape.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("send dial");
+    assert!(dial.bottom() <= label.top(), "{dial:?} above {label:?}");
+    assert!((dial.center().x - label.center().x).abs() <= 1.0);
+}
+
+#[test]
 fn controls_expose_their_name_id_bounds_role_and_live_state() {
     let ctx = context();
     let mut gain = 0.5;

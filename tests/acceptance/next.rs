@@ -294,9 +294,17 @@ fn ci_window_menus_and_shortcuts() {
 fn ci_editing_panels() {
     use serde_json::json;
     let app = App::start(Opts::default());
-    app.fullscreen();
+    let (screen_width, _) = app.fullscreen();
     let folded = app.by_id("browser.folded.instruments");
     let avatar = app.by_id("band.folded.Producer");
+    let [left, _, right, _] = folded.bounds.unwrap();
+    let [x, y, end_x, end_y] = avatar.bounds.unwrap();
+    let width = f64::from(screen_width) / app.tree().pixels_per_point;
+    assert!(
+        (end_x - x - (end_y - y)).abs() <= 1.0 && end_x <= width - left + 1.0,
+        "the whole round avatar must fit inside the Band rail: {x}..{end_x} in {width}"
+    );
+    assert!(((end_x - x) - (right - left)).abs() <= 1.0);
     assert!(app.by_id("layout.panel.detail").disabled);
     assert!(app.tree().by_id("panel.detail.resize").is_none());
     assert!(app.tree().by_id("panel.mixer.resize").is_none());
