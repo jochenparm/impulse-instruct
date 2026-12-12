@@ -6,6 +6,8 @@
 //! slider is heard (or shown) at once and becomes one undoable command when
 //! it is let go; everything else is a command at once.
 
+mod slider_handoff;
+
 use std::sync::Arc;
 
 use egui::{ComboBox, Frame, Response, RichText, ScrollArea, Slider, TextEdit, Ui};
@@ -70,12 +72,8 @@ pub(super) fn submit_send_level(
 
 /// A button that began a press on this slider during the current frame.
 fn pressed_slider_button(rail: &Response) -> Option<egui::PointerButton> {
+    let rect = slider_handoff::painted(rail);
     rail.interact_pointer_pos()?;
-    let rect = rail
-        .ctx
-        .layer_transform_to_global(rail.layer_id)
-        .unwrap_or_default()
-        * rail.interact_rect;
     rail.ctx.input(|input| {
         let mut presses = input.events.iter().filter_map(|event| match event {
             egui::Event::PointerButton {
@@ -570,12 +568,12 @@ impl MixerRouting {
                         kit::slider(ui, fader, tokens::TEXT),
                         &format!("{prefix}.level"),
                     );
+                    let button = pressed_slider_button(&rail);
                     if let Some(draft) = held {
                         if rail.changed() {
                             *draft = Some(level);
                         }
                     } else if self.drag.is_none() {
-                        let button = pressed_slider_button(&rail);
                         let nonpointer_edit =
                             rail.changed() && rail.interact_pointer_pos().is_none();
                         if button.is_some() || nonpointer_edit {
@@ -661,7 +659,12 @@ impl MixerRouting {
             Some(Drag::Send { button, .. }) => *button,
             _ => Some(egui::PointerButton::Primary),
         };
-        if button.is_some_and(|button| ui.input(|i| i.pointer.button_down(button))) {
+        if let Some(button) = button
+            && ui.input(|i| i.pointer.button_down(button))
+        {
+            if let Some(Drag::Send { epoch, .. }) = &self.drag {
+                slider_handoff::watch(ui, button, handle, *epoch);
+            }
             return;
         }
         let Some(drag) = self.drag.take() else {
@@ -1124,3 +1127,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod send_handoff_tests;
