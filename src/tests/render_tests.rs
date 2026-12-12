@@ -301,6 +301,88 @@ fn an_overlapping_note_of_the_same_pitch_retriggers() {
     assert_eq!(events, [on(0, 60), off(480, 60), on(480, 60), off(720, 60)]);
 }
 
+/// At 120 BPM and 1920 Hz each sample is one tick. Keep the velocities to
+/// distinguish rolls that retrigger the same pitch.
+fn roll_events(cur: &PlaybackSnapshot, block: u32, stop: u32) -> Vec<(u32, EventKind)> {
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    state.end_at(Some(f64::from(stop)));
+    let mut out = Events::with_capacity(64);
+    let mut events = Vec::new();
+    for at in (0..stop + 2 * block).step_by(block as usize) {
+        render_block(cur, None, &mut state, block, 1920.0, &mut out);
+        assert_eq!(out.dropped, 0);
+        events.extend(out.as_slice().iter().map(|e| (at + e.frame, e.kind)));
+    }
+    assert_eq!(state.sounding(), 0);
+    events
+}
+
+#[test]
+fn interleaved_rolls_retrigger_the_same_pitch_in_time_order() {
+    let mut first = n(1, 3330, 720, 41);
+    first.ratchet = 4;
+    let mut second = n(2, 3660, 810, 41);
+    second.ratchet = 3;
+    second.vel = 80;
+    let mut cur = snap(120.0, 0.0, 2 * BAR, vec![first, second]);
+    cur.tracks[0].launch = 990;
+    cur.tracks[0].offset = 3450;
+
+    // At tick 1200 the second roll starts between two repeats of the first.
+    let on = |vel| EventKind::NoteOn { pitch: 41, vel };
+    let off = EventKind::NoteOff { pitch: 41 };
+    let expected = [
+        (1050, on(100)),
+        (1140, off),
+        (1200, on(80)),
+        (1230, off),
+        (1230, on(100)),
+        (1320, off),
+        (1410, on(100)),
+        (1470, off),
+        (1470, on(80)),
+        (1605, off),
+        (1740, on(80)),
+        (1800, off), // Stop during the final repeat.
+    ];
+    for block in [1, 256] {
+        assert_eq!(
+            roll_events(&cur, block, 1800),
+            expected,
+            "block size {block}"
+        );
+    }
+}
+
+#[test]
+fn rolls_starting_on_the_same_pitch_and_sample_sound_one_attack() {
+    let mut first = n(1, 0, 32, 41);
+    first.ratchet = 2;
+    let mut second = n(2, 16, 28, 41);
+    second.ratchet = 2;
+    second.vel = 80;
+    let cur = snap(120.0, 0.0, BAR, vec![first, second, n(3, 16, 32, 55)]);
+
+    // At 16 the first roll repeats just as the second begins. The later
+    // roll supplies both velocity 80 and the seven-tick gate.
+    let on = |pitch, vel| EventKind::NoteOn { pitch, vel };
+    let off = |pitch| EventKind::NoteOff { pitch };
+    let expected = [
+        (0, on(41, 100)),
+        (8, off(41)),
+        (16, on(41, 80)),
+        (16, on(55, 100)),
+        (23, off(41)),
+        (30, on(41, 80)),
+        (37, off(41)),
+        (48, off(55)),
+    ];
+    for block in [1, 256] {
+        assert_eq!(roll_events(&cur, block, 50), expected, "block size {block}");
+    }
+}
+
 #[test]
 fn stopping_ends_every_sounding_note_at_once() {
     let mut state = RenderState::default();
