@@ -2012,6 +2012,27 @@ impl Conductor {
                         Arc::make_mut(before).allocation = bus.allocation.clone();
                     }
                 }
+                for cmd in &tx.cmds {
+                    if let Command::SetInstrument {
+                        track,
+                        plugin: Some(_),
+                    } = cmd
+                        && let Some(installed) = self.session.project.instrument(*track)
+                        && let Some(t) = replay
+                            .session
+                            .project
+                            .tracks
+                            .iter_mut()
+                            .find(|t| t.id == *track)
+                        && let Some(replayed) = Arc::make_mut(t).instrument.as_mut()
+                    {
+                        replayed.align_replayed_install(
+                            installed,
+                            switch.before.project.instrument(*track),
+                            before.project.instrument(*track),
+                        );
+                    }
+                }
                 switch.before = replay.session;
             }
             self.send_snapshot(bar);

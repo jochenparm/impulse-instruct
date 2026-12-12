@@ -1174,10 +1174,7 @@ fn guarded_device_edit_preserves_the_other_instrument_until_the_bar() {
         id: 7,
     };
     let mut a = Track::new(track, "Lead".into(), Role::Lead);
-    a.instrument = Some(Instrument {
-        plugin: "A".into(),
-        params: Default::default(),
-    });
+    a.instrument = Some(Instrument::new("A".into()));
     let mut session = Session::default();
     session.project.next_id = 1;
     session.project.tracks.push(a.into());
@@ -1318,4 +1315,116 @@ fn locks_and_remove_from_a_previous_device_refuse_the_replacement() {
         }
         assert_eq!(h.view().session.project, current.session.project);
     }
+}
+
+#[test]
+fn instrument_instance_follows_undo_and_redo_across_a_fresh_install() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let plugin = "clap:sine";
+    let install = || Command::SetInstrument {
+        track,
+        plugin: Some(plugin.into()),
+    };
+    let apply = |cmds| {
+        h.submit(tx(Author::User, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    let instrument = || {
+        h.view()
+            .session
+            .project
+            .track(track)
+            .unwrap()
+            .instrument
+            .clone()
+            .unwrap()
+    };
+
+    apply(vec![install()]);
+    let first = instrument();
+    apply(vec![install()]);
+    assert_eq!(instrument().instance(), first.instance());
+    publish_level(&h, track, plugin);
+    apply(vec![Command::SetParam {
+        track,
+        plugin: plugin.into(),
+        id: 7,
+        value: 0.25,
+    }]);
+    let edited = instrument();
+    assert_eq!(edited.instance(), first.instance());
+    let saved = serde_json::to_value(&edited).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"plugin": plugin, "params": {"7": 0.25}})
+    );
+    let decoded: crate::model::Instrument = serde_json::from_value(saved).unwrap();
+    assert_eq!(decoded, edited);
+    assert_ne!(decoded.instance(), edited.instance());
+
+    apply(vec![
+        Command::SetInstrument {
+            track,
+            plugin: None,
+        },
+        install(),
+    ]);
+    let fresh = instrument();
+    assert_eq!(fresh, first);
+    assert_ne!(fresh.instance(), first.instance());
+    assert!(h.undo().recv_timeout(WAIT).unwrap().is_some());
+    assert_eq!(instrument(), edited);
+    assert_eq!(instrument().instance(), first.instance());
+    assert!(h.redo().recv_timeout(WAIT).unwrap().is_some());
+    assert_eq!(instrument(), fresh);
+    assert_eq!(instrument().instance(), fresh.instance());
+}
+
+#[test]
+fn instrument_instance_across_a_pending_bar_tracks_the_install_that_created_it() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let assign = |plugin: Option<&str>| Command::SetInstrument {
+        track,
+        plugin: plugin.map(str::to_owned),
+    };
+    let apply = |at, cmds| {
+        h.submit(tx(Author::User, at, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    let instances = || {
+        let view = h.view();
+        [3648.0, 3840.0].map(|tick| {
+            view.project_at(tick)
+                .track(track)
+                .unwrap()
+                .instrument
+                .as_ref()
+                .unwrap()
+                .instance()
+        })
+    };
+
+    apply(At::Now, vec![Command::Play]);
+    h.shared().clock.set(true, 3648.0);
+    apply(At::NextBar, vec![Command::SetTempo { bpm: 115.0 }]);
+    apply(At::Now, vec![assign(Some("clap:sine"))]);
+    let [before, after] = instances();
+    assert_eq!(before, after, "one immediate install owns both snapshots");
+
+    apply(At::NextBar, vec![assign(None), assign(Some("clap:sine"))]);
+    let [live, queued] = instances();
+    assert_eq!(live, before);
+    assert_ne!(queued, live);
+    apply(At::Now, vec![assign(Some("clap:sine"))]);
+    assert_eq!(
+        instances(),
+        [live, queued],
+        "a same-key edit keeps each owner"
+    );
 }

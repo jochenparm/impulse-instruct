@@ -56,7 +56,7 @@ pub struct Insert {
 
 /// Identity of a particular allocation for live plugin helpers and gestures.
 #[derive(Clone, Debug)]
-pub(crate) struct InsertInstance(Arc<()>);
+pub(crate) struct InsertInstance(pub(super) Arc<()>);
 
 impl PartialEq for InsertInstance {
     fn eq(&self, other: &Self) -> bool {

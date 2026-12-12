@@ -493,10 +493,7 @@ fn the_conductor_refuses_plugins_the_registry_lacks() {
 fn track(id: u32, name: &str) -> crate::model::Track {
     let role = crate::model::Role::default();
     let mut track = crate::model::Track::new(TrackId(id), name.into(), role);
-    track.instrument = Some(crate::model::Instrument {
-        plugin: SINE.into(),
-        params: Default::default(),
-    });
+    track.instrument = Some(crate::model::Instrument::new(SINE.into()));
     track
 }
 
