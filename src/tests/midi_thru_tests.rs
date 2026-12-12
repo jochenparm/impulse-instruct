@@ -392,11 +392,19 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         },
     ]);
     let (_events, from_clock) = rtrb::RingBuffer::new(16);
-    // The armed track would also record traffic from connected keyboards.
-    crate::midi::io::spawn_with_ports(from_clock, handle.clone(), |_| Ok(Vec::new()));
-    wait_for(&shared, "live route", |s| {
-        s.routes.first().is_some_and(|r| r.live)
+    // Let Play land after the worker sampled the stopped transport but
+    // before it drains the first input. Do not subscribe to real keyboards.
+    let (scanning, entered) = crossbeam_channel::bounded(1);
+    let (resume, wait) = crossbeam_channel::bounded(1);
+    let mut first = Some(scanning);
+    crate::midi::io::spawn_with_ports(from_clock, handle.clone(), move |_| {
+        if let Some(scanning) = first.take() {
+            scanning.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Ok(Vec::new())
     });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
 
     // No engine here: the song is anchored by hand, bar 1 heard from t0.
     let t0 = Instant::now() + Duration::from_millis(100);
@@ -412,7 +420,7 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
             .take_pending
             .load(std::sync::atomic::Ordering::Acquire)
     };
-    wait_for(&shared, "armed take", |_| pending());
+    assert!(!pending(), "the worker is still scanning ports");
     let play = |msg: Msg, ms: u64| MidiRequest::Arrive {
         from: keys.clone(),
         msgs: vec![msg],
@@ -473,7 +481,14 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
             1_250,
         ),
     ];
-    for (msg, ms) in events {
+    let (first, rest) = events.split_first().unwrap();
+    shared.midi(play(first.0, first.1)).unwrap();
+    resume.send(()).unwrap();
+    wait_for(&shared, "live route", |s| {
+        s.routes.first().is_some_and(|r| r.live)
+    });
+    wait_for(&shared, "armed take", |_| pending());
+    for &(msg, ms) in rest {
         shared.midi(play(msg, ms)).unwrap();
     }
     // Stop only after the real router has forwarded the final controller.
