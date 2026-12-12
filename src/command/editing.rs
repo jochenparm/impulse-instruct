@@ -32,7 +32,7 @@ pub(super) fn apply(
         }
         Command::Quantize {
             clip,
-            notes,
+            ids,
             grid,
             strength,
             ends,
@@ -46,18 +46,18 @@ pub(super) fn apply(
                 return invalid(format!("strength {strength} is outside 0..=1"));
             }
             project = edit_clip(project, author, *clip, |c| {
-                each_note(c, notes.as_deref(), |n| {
+                each_note(c, ids.as_deref(), |n| {
                     Ok(quantize(n, c.len, *grid, *strength, *ends))
                 })
             })?;
         }
         Command::Transpose {
             clip,
-            notes,
+            ids,
             semitones,
         } => {
             project = edit_clip(project, author, *clip, |c| {
-                each_note(c, notes.as_deref(), |n| {
+                each_note(c, ids.as_deref(), |n| {
                     let pitch = i64::from(n.pitch) + i64::from(*semitones);
                     if !(0..=127).contains(&pitch) {
                         return invalid(format!("note {} would leave the MIDI range", n.id));
@@ -71,13 +71,13 @@ pub(super) fn apply(
         }
         Command::Humanize {
             clip,
-            notes,
+            ids,
             timing,
             velocity,
             seed,
         } => {
             project = edit_clip(project, author, *clip, |c| {
-                each_note(c, notes.as_deref(), |n| {
+                each_note(c, ids.as_deref(), |n| {
                     Ok(humanize(n, c.len, *timing, *velocity, *seed))
                 })
             })?;

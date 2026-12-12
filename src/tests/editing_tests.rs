@@ -151,7 +151,7 @@ fn quantize_moves_starts_onto_the_grid_and_keeps_ids_and_lengths() {
 fn quantize_by_half_moves_half_way_and_ends_follow_their_own_line() {
     let s = edit(
         bass(),
-        json!([{ "cmd": "quantize", "clip": 1, "notes": [1], "grid": 240, "strength": 0.5,
+        json!([{ "cmd": "quantize", "clip": 1, "ids": [1], "grid": 240, "strength": 0.5,
                  "ends": false }]),
     );
     assert_eq!(notes(&s, 1)[2], (1, 245, 200, 40, 90));
@@ -177,7 +177,7 @@ fn quantize_by_half_moves_half_way_and_ends_follow_their_own_line() {
 fn quantize_refuses_a_grid_of_nothing_a_strength_past_one_and_unknown_notes() {
     let s = bass();
     let q = |grid: u32, strength: f32, ids: Value| {
-        json!([{ "cmd": "quantize", "clip": 1, "notes": ids, "grid": grid,
+        json!([{ "cmd": "quantize", "clip": 1, "ids": ids, "grid": grid,
                  "strength": strength, "ends": false }])
     };
     assert!(refusal(&s, Author::User, q(0, 1.0, Value::Null)).contains("grid of 0"));
@@ -194,7 +194,7 @@ fn quantize_refuses_a_grid_of_nothing_a_strength_past_one_and_unknown_notes() {
 fn transpose_shifts_the_named_notes_and_refuses_the_whole_edit_past_the_range() {
     let s = edit(
         bass(),
-        json!([{ "cmd": "transpose", "clip": 1, "notes": [1, 2], "semitones": -12 }]),
+        json!([{ "cmd": "transpose", "clip": 1, "ids": [1, 2], "semitones": -12 }]),
     );
     let pitches: Vec<(u32, u8)> = notes(&s, 1).iter().map(|n| (n.0, n.3)).collect();
     assert_eq!(pitches, [(4, 50), (2, 31), (1, 28), (3, 47)]);
@@ -212,7 +212,7 @@ fn transpose_shifts_the_named_notes_and_refuses_the_whole_edit_past_the_range() 
         ),
         "note 4 would leave the MIDI range"
     );
-    let below = json!([{ "cmd": "transpose", "clip": 1, "notes": [2], "semitones": -109 }]);
+    let below = json!([{ "cmd": "transpose", "clip": 1, "ids": [2], "semitones": -109 }]);
     assert!(refusal(&s, Author::User, below).contains("note 2"));
     let far = json!([{ "cmd": "transpose", "clip": 1, "semitones": i32::MIN }]);
     assert!(refusal(&s, Author::User, far).contains("MIDI range"));
@@ -265,7 +265,7 @@ fn humanize_is_the_same_for_a_seed_and_stays_inside_the_clip_and_the_velocities(
 fn humanize_moves_only_the_named_notes() {
     let s = edit(
         bass(),
-        json!([{ "cmd": "humanize", "clip": 1, "notes": [3], "timing": 500, "velocity": 50,
+        json!([{ "cmd": "humanize", "clip": 1, "ids": [3], "timing": 500, "velocity": 50,
                  "seed": 1 }]),
     );
     let (before, after) = (notes(&bass(), 1), notes(&s, 1));
@@ -325,7 +325,7 @@ fn a_quantize_through_the_conductor_is_one_undo_step() {
         at: At::Now,
         cmds: vec![Command::Quantize {
             clip: ClipId(1),
-            notes: None,
+            ids: None,
             grid: 240,
             strength: 1.0,
             ends: true,
