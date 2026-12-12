@@ -536,6 +536,40 @@ exec git \"$@\"
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn warm_undo_and_redo_do_not_request_a_journal_flush() {
+    let (writer, events) = crossbeam_channel::unbounded();
+    let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
+    handle.attach_journal(writer);
+    let response = Duration::from_secs(5);
+    handle
+        .submit(tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo { bpm: 105.0 }],
+        ))
+        .recv_timeout(response)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handle.undo().recv_timeout(response).unwrap().as_deref(),
+        Some("Tempo")
+    );
+    assert_eq!(
+        handle.redo().recv_timeout(response).unwrap().as_deref(),
+        Some("Tempo")
+    );
+    let mut moves = 0;
+    for event in events.try_iter() {
+        match event {
+            JournalEvent::Flush(_) => panic!("a warm history move requested a journal flush"),
+            JournalEvent::Landed { restored: true, .. } => moves += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(moves, 2);
+}
+
 fn git_with_commit_gate(dir: &Path) -> PathBuf {
     write_script(
         dir,
