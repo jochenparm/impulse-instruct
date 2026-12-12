@@ -472,10 +472,12 @@ pub fn parameter_knob(
             }
         }
 
-        let center = pos2(
-            rect.center().x,
-            rect.top() + label.size().y + diameter * 0.5,
-        );
+        let (dial_top, label_top) = if face.compact {
+            (rect.top(), rect.top() + diameter)
+        } else {
+            (rect.top() + label.size().y, rect.top())
+        };
+        let center = pos2(rect.center().x, dial_top + diameter * 0.5);
         let radius = diameter * 0.5 - tokens::SPACE_XS;
         let painter = ui.painter();
         let direction =
@@ -526,7 +528,7 @@ pub fn parameter_knob(
             Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
         );
         painter.galley(
-            pos2(center.x - label.size().x * 0.5, rect.top()),
+            pos2(center.x - label.size().x * 0.5, label_top),
             label,
             tokens::TEXT,
         );
