@@ -111,6 +111,7 @@ mod tests {
             den: 4,
             changes: &[],
             start: 0,
+            cycle: None,
         };
         let rect = Rect::from_min_size(pos2(40.0, 0.0), vec2(256.0, 30.0));
         for (start_bar, zoom) in [(0, 8.0), (12, 4.0), (2112, 1.0)] {
@@ -152,6 +153,7 @@ mod tests {
             den: 4,
             changes: &changes,
             start: 0,
+            cycle: None,
         };
         assert_eq!(snap(7000.0, Snap::Bars(meter)), 7680);
         assert_eq!(snap(9500.0, Snap::Bars(meter)), 11_040);

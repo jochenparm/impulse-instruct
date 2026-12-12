@@ -67,7 +67,7 @@ impl Leader {
                 stopped.clone(),
             );
         }
-        let bars = view.session.project.bars(&view.session.perf);
+        let bars = view.bars(&view.session.project);
         let at = if playing { tick.max(0.0) as u64 } else { 0 };
         let state = JamState {
             section_start: bars.bar_of(at) as u32,
@@ -107,7 +107,7 @@ impl Leader {
         let view = self.conductor.view();
         let project = &view.session.project;
         let tempo = project.tempo;
-        let bars = project.bars(&view.session.perf);
+        let bars = view.bars(project);
         let at = tick.max(0.0) as u64;
         let clock = JamClock {
             bar: bars.bar_of(at) as u32,

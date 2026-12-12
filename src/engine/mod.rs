@@ -366,10 +366,7 @@ impl Engine {
         let change = switched.zip(next.map(|n| n.epoch));
         crate::clock::send_midi(&mut self.midi, &self.events, heard, sr, cur.epoch, change);
 
-        let bars = cur.bars();
-        let at = start_tick.max(0.0) as u64;
-        let bar_index = bars.bar_of(at);
-        let (sig_num, sig_den) = bars.signature_at(at);
+        let (bar_index, bar_start, (sig_num, sig_den)) = cur.bar_at(start_tick);
         let transport = Transport {
             flags: if self.state.playing {
                 TRANSPORT_PLAYING
@@ -380,7 +377,7 @@ impl Engine {
             sample_pos: start_sample as i64,
             tempo: bpm,
             beat: start_tick / f64::from(PPQ),
-            bar_beat: bars.tick_of_bar(bar_index) as f64 / f64::from(PPQ),
+            bar_beat: bar_start as f64 / f64::from(PPQ),
             bar: bar_index as i32,
             sig_num: u16::from(sig_num),
             sig_den: u16::from(sig_den),
