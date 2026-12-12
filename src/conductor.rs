@@ -1072,16 +1072,29 @@ struct CommitOptions<'a> {
     from_tick: Option<u64>,
     matches: Option<&'a dyn Fn(&Project) -> bool>,
     stopped: Option<&'a AtomicBool>,
+    tracks: &'a [Arc<()>],
 }
 
-/// A bar-line transaction waiting for its bar: where to answer, what it
-/// is expected to create and its request's stop, if it said so.
+/// What `schedule` is given: the transaction, where to answer, what it is
+/// expected to create and its request's stop, if it said so.
 type Pending = (
     Transaction,
     Option<Reply>,
     Option<Vec<Created>>,
     Option<Arc<AtomicBool>>,
 );
+
+/// A bar-line transaction waiting for its bar.
+struct Queued {
+    tx: Transaction,
+    reply: Option<Reply>,
+    expect: Option<Vec<Created>>,
+    /// Its request's stop, if it said so.
+    stopped: Option<Arc<AtomicBool>>,
+    /// The allocations of the tracks it adds, in order: every preview of the
+    /// bar and the landing give them, so a queued track is one track throughout.
+    tracks: Vec<Arc<()>>,
+}
 
 struct BarSwitch {
     tick: u64,
@@ -1106,8 +1119,9 @@ struct Conductor {
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
     cursor_revision: u64,
-    /// Bar-line transactions waiting for their bar.
-    pending: VecDeque<Pending>,
+    /// Bar-line transactions waiting for their bar, each with what it is
+    /// expected to create, if it said so.
+    pending: VecDeque<Queued>,
     pending_bar: Option<u64>,
     to_clock: Producer<ClockMsg>,
     /// Messages the full ring did not take yet, oldest first.
@@ -1191,6 +1205,19 @@ pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
     ((tick / bar).floor() + 1.0) as u64 * u64::from(bar_ticks)
 }
 
+/// Give the tracks a transaction added (`created`) the allocations `tracks`, in order.
+fn adopt_track_allocations(project: &mut Project, created: &[Created], tracks: &[Arc<()>]) {
+    let added = created.iter().filter_map(|c| match c {
+        Created::Track(id) => Some(*id),
+        _ => None,
+    });
+    for (id, allocation) in added.zip(tracks) {
+        if let Some(track) = project.tracks.iter_mut().find(|t| t.id == id) {
+            Arc::make_mut(track).allocation = allocation.clone();
+        }
+    }
+}
+
 impl Conductor {
     fn run(&mut self) {
         loop {
@@ -1226,7 +1253,7 @@ impl Conductor {
             Request::SetClosing(closing, reply) => {
                 self.closing = closing;
                 if closing {
-                    for (_, reply, ..) in self.pending.drain(..) {
+                    for Queued { reply, .. } in self.pending.drain(..) {
                         if let Some(reply) = reply {
                             let _ = reply.send(Err(Refusal::Invalid(CLOSING.into())));
                         }
@@ -1535,7 +1562,7 @@ impl Conductor {
         label: String,
     ) -> u64 {
         // What waited for a bar line was meant for the project that goes.
-        for (tx, reply, ..) in std::mem::take(&mut self.pending) {
+        for Queued { tx, reply, .. } in std::mem::take(&mut self.pending) {
             log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
             if let Some(reply) = reply {
                 let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
@@ -1606,7 +1633,19 @@ impl Conductor {
                 )
             });
         if playing && on_bar {
-            self.pending.push_back((tx, reply, expect, stopped));
+            let tracks = tx
+                .cmds
+                .iter()
+                .filter(|cmd| matches!(cmd, Command::AddTrack { .. }))
+                .map(|_| Arc::default())
+                .collect();
+            self.pending.push_back(Queued {
+                tx,
+                reply,
+                expect,
+                stopped,
+                tracks,
+            });
             self.pending_bar = Some(self.bar_target(tick).0);
             self.publish();
         } else {
@@ -1689,7 +1728,11 @@ impl Conductor {
     /// Refuse the bar-line transactions whose request was stopped as soon as
     /// the stop is seen, so that what comes next no longer shows them.
     fn drop_stopped(&mut self) {
-        let is_stopped = |p: &Pending| p.3.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+        let is_stopped = |p: &Queued| {
+            p.stopped
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire))
+        };
         if !self.pending.iter().any(is_stopped) {
             return;
         }
@@ -1697,7 +1740,7 @@ impl Conductor {
             .into_iter()
             .partition::<VecDeque<_>, _>(is_stopped);
         self.pending = waiting;
-        for (tx, reply, ..) in stopped {
+        for Queued { tx, reply, .. } in stopped {
             log::warn!("{} refused ({}): {STOPPED}", tx.author, tx.label);
             if let Some(reply) = reply {
                 let _ = reply.send(Err(Refusal::Invalid(STOPPED.into())));
@@ -1741,7 +1784,14 @@ impl Conductor {
             self.publish();
             None
         };
-        while let Some((tx, reply, expect, stopped)) = self.pending.pop_front() {
+        while let Some(Queued {
+            tx,
+            reply,
+            expect,
+            stopped,
+            tracks,
+        }) = self.pending.pop_front()
+        {
             self.commit(
                 tx,
                 reply,
@@ -1749,6 +1799,7 @@ impl Conductor {
                     bar: target,
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
+                    tracks: &tracks,
                     ..Default::default()
                 },
             );
@@ -1935,6 +1986,7 @@ impl Conductor {
         at_tick: u64,
         gesture_start: Option<f64>,
         expect: Option<&[Created]>,
+        tracks: &[Arc<()>],
     ) -> Result<(Session, Applied), Refusal> {
         let mut before = session.clone();
         self.check_plugins(tx, &mut before.project, gesture_start)?;
@@ -1942,6 +1994,7 @@ impl Conductor {
         if expect.is_some_and(|ids| ids != applied.created) {
             return Err(Refusal::Invalid(IDS_MOVED.into()));
         }
+        adopt_track_allocations(&mut applied.session.project, &applied.created, tracks);
         self.keep_knobs(tx, &mut before.project);
         self.keep_knobs(tx, &mut applied.session.project);
         Ok((before, applied))
@@ -1984,12 +2037,13 @@ impl Conductor {
             from_tick,
             matches,
             stopped,
+            tracks,
         } = options;
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
         let result = match stopped.is_some_and(|s| s.load(Ordering::Acquire)) {
             true => Err(Refusal::Invalid(STOPPED.into())),
-            false => self.prepare(&self.session, &tx, at_tick, gesture_start, expect),
+            false => self.prepare(&self.session, &tx, at_tick, gesture_start, expect, tracks),
         };
         let outcome = result.map(|(before, applied)| {
             let mut session = applied.session;
@@ -2281,9 +2335,12 @@ impl Conductor {
         let mut session = self.session.clone();
         let mut authors = switch.map(|s| s.authors.clone()).unwrap_or_default();
         if self.pending_bar == Some(landing_bar) {
-            for (tx, _, expect, _) in &self.pending {
+            for Queued {
+                tx, expect, tracks, ..
+            } in &self.pending
+            {
                 if let Ok((_, applied)) =
-                    self.prepare(&session, tx, landing_bar, None, expect.as_deref())
+                    self.prepare(&session, tx, landing_bar, None, expect.as_deref(), tracks)
                 {
                     session = applied.session;
                     authors.push(tx.author.clone());
