@@ -353,7 +353,15 @@ mod tests {
                 assert!(sent.try_recv().is_err(), "{id} accepted a queued press");
             }
 
+            // The release belongs to the old jam even when a fresh press on
+            // the same button is delivered in that frame. Its own release works.
             draw(press(at));
+            agent.show(|s| s.jam_generation += 2);
+            draw(vec![]);
+            let mut events = release(at);
+            events.extend(press(at));
+            draw(events);
+            assert!(sent.try_recv().is_err(), "{id} reused the fresh press");
             draw(release(at));
             let (epoch, generation) = match (sent.try_recv().expect(id), adjustment) {
                 (Input::Jam(false, Some(stamp)), None) => stamp,
