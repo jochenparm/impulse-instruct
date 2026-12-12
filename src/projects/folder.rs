@@ -440,6 +440,35 @@ pub(super) fn validate_manifest(bytes: &[u8]) -> Result<(), String> {
 /// Read a project folder back into a validated [`Content`], holding the
 /// project to [`check`].
 pub fn read(files: &Files) -> Result<Content, String> {
+    if files.contains_key(super::baseline::FILE) {
+        let mut effective = files.clone();
+        super::baseline::apply(&mut effective)?;
+        return read(&effective);
+    }
+    let project = read_project(files)?;
+    let slot_plugins = slots(&project);
+    let mut states: Vec<Seed> = Vec::new();
+    for (path, bytes) in files {
+        if !path.starts_with("states/") {
+            continue;
+        }
+        let slot = parse_state_path(path)?;
+        if let Some(plugin) = slot_plugins.get(&slot) {
+            states.push((slot, (*plugin).to_string(), bytes.clone()));
+        }
+    }
+    states.sort_by_key(|(slot, _, _)| *slot);
+
+    let perf = match files.get(PERF_FILE) {
+        Some(bytes) => {
+            serde_json::from_slice(bytes).map_err(|e| format!("cannot read {PERF_FILE}: {e}"))?
+        }
+        None => Performance::default(),
+    };
+    Ok(Content::of(&project, &perf, states))
+}
+
+pub(super) fn read_project(files: &Files) -> Result<Project, String> {
     let meta_bytes = files
         .get(META_FILE)
         .ok_or_else(|| format!("missing {META_FILE}"))?;
@@ -562,24 +591,5 @@ pub fn read(files: &Files) -> Result<Content, String> {
     };
     check(&project)?;
 
-    let slot_plugins = slots(&project);
-    let mut states: Vec<Seed> = Vec::new();
-    for (path, bytes) in files {
-        if !path.starts_with("states/") {
-            continue;
-        }
-        let slot = parse_state_path(path)?;
-        if let Some(plugin) = slot_plugins.get(&slot) {
-            states.push((slot, (*plugin).to_string(), bytes.clone()));
-        }
-    }
-    states.sort_by_key(|(slot, _, _)| *slot);
-
-    let perf = match files.get(PERF_FILE) {
-        Some(bytes) => {
-            serde_json::from_slice(bytes).map_err(|e| format!("cannot read {PERF_FILE}: {e}"))?
-        }
-        None => Performance::default(),
-    };
-    Ok(Content::of(&project, &perf, states))
+    Ok(project)
 }

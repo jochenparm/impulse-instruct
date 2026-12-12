@@ -169,6 +169,9 @@ fn inspect_owner(dir: &Path) -> Result<Owner, String> {
             "refs/heads",
             "refs/tags",
             "refs/tags/checkpoints",
+            "refs/tags/checkpoint",
+            "refs/kapellmeister",
+            "refs/kapellmeister/lines",
             "info",
         ] {
             real_dir(&dir.join(".git").join(path))?;
@@ -482,27 +485,31 @@ impl Git {
         self.reference("refs/heads/main")
     }
 
-    fn reference(&self, reference: &str) -> Result<Option<String>, Fail> {
+    pub(super) fn reference(&self, reference: &str) -> Result<Option<String>, Fail> {
         let out = self.run(&["for-each-ref", "--format=%(objectname)", reference])?;
         let oid = String::from_utf8_lossy(&out).trim().to_owned();
         if !oid.is_empty() {
             return super::transaction::oid(out).map(Some).map_err(Into::into);
         }
         // git passes over a branch it cannot read: one that is there is not new.
-        let packed = super::recovery::optional_bytes(&self.dir.join(".git/packed-refs"))?
-            .unwrap_or_default();
-        let packed = std::str::from_utf8(&packed).map_err(|e| e.to_string())?;
         if super::recovery::file_type(&self.dir.join(".git").join(reference))?.is_some()
-            || packed.lines().any(|line| {
-                line.split_once(' ')
-                    .is_some_and(|(_, name)| name == reference)
-            })
+            || self.is_packed(reference)?
         {
             return Err(Fail::Error(format!(
                 "{reference} is there but cannot be read"
             )));
         }
         Ok(None)
+    }
+
+    pub(super) fn is_packed(&self, reference: &str) -> Result<bool, Fail> {
+        let packed = super::recovery::optional_bytes(&self.dir.join(".git/packed-refs"))?
+            .unwrap_or_default();
+        let packed = std::str::from_utf8(&packed).map_err(|e| e.to_string())?;
+        Ok(packed.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(_, name)| name == reference)
+        }))
     }
 
     /// Move `refs/heads/main` to `new` only from `old` (`None`: only while
@@ -733,46 +740,99 @@ pub fn loose_objects(dir: &Path) -> u64 {
         .sum()
 }
 
+fn checkpoint_component(name: &str) -> String {
+    use std::fmt::Write;
+    let mut component = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            component.push(char::from(byte));
+        } else {
+            write!(component, "%{byte:02X}").expect("String write");
+        }
+    }
+    component
+}
+
+fn checkpoint_name(component: &str) -> Result<String, Fail> {
+    let mut out = Vec::new();
+    let mut bytes = component.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let digit = |b: Option<u8>| {
+                b.and_then(|c| char::from(c).to_digit(16))
+                    .ok_or_else(|| Fail::Error("Invalid checkpoint name in Git".into()))
+            };
+            out.push((16 * digit(bytes.next())? + digit(bytes.next())?) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).map_err(|why| Fail::Error(why.to_string()))
+}
+
 impl Git {
+    pub(super) fn store_before_image(&self, parent: &str, bytes: Vec<u8>) -> Result<(), Fail> {
+        let reference = format!("{}/{parent}", super::baseline::REFS);
+        let old = self.reference(&reference)?;
+        let blob = super::transaction::oid(self.feed(&["hash-object", "-w", "--stdin"], bytes)?)?;
+        self.publish_ref(&reference, &blob, old.as_deref(), true, || Ok(()))
+    }
+
+    pub(super) fn keep_line(&self, id: u64, head: &str) -> Result<(), Fail> {
+        self.publish_ref(
+            &format!("refs/kapellmeister/lines/{id}"),
+            head,
+            None,
+            true,
+            || Ok(()),
+        )
+    }
+
     pub(super) fn checkpoint(&self, name: &str, head: &str) -> Result<(), Fail> {
-        let mut reference = String::from("refs/tags/checkpoints/");
-        for byte in name.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
-                reference.push(char::from(byte));
-            } else {
-                use std::fmt::Write;
-                write!(reference, "%{byte:02X}").expect("String write");
+        let component = checkpoint_component(name);
+        if self
+            .reference(&format!("refs/tags/checkpoints/{component}"))?
+            .is_some()
+        {
+            return Err(format!("Checkpoint {name} already exists").into());
+        }
+        let reference = format!("refs/tags/checkpoint/{component}");
+        let tag = format!(
+            "object {head}\ntype commit\ntag checkpoint/{component}\ntagger Kapellmeister <journal@kapellmeister.invalid> {} +0000\n\n{name}\n",
+            super::recovery::unix_now()
+        );
+        let oid = super::transaction::oid(self.feed(&["mktag"], tag.into_bytes())?)?;
+        self.publish_ref(&reference, &oid, None, false, || Ok(()))
+    }
+
+    pub(super) fn checkpoint_targets(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, Fail> {
+        let raw = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=3)%09%(objecttype)%09%(objectname)%09%(*objectname)",
+            "refs/tags/checkpoint/",
+            "refs/tags/checkpoints/",
+        ])?;
+        let mut points = std::collections::BTreeMap::new();
+        for row in std::str::from_utf8(&raw)
+            .map_err(|e| e.to_string())?
+            .lines()
+        {
+            let fields: Vec<_> = row.split('\t').collect();
+            let (name, target) = match fields.as_slice() {
+                [name, "commit", oid, ""] | [name, "tag", _, oid] => (checkpoint_name(name)?, *oid),
+                _ => return Err("Invalid project checkpoint".to_owned().into()),
+            };
+            let oid = super::transaction::oid(target.as_bytes().to_vec())?;
+            if points.insert(name, oid).is_some() {
+                return Err("Duplicate checkpoint name".to_owned().into());
             }
         }
-        self.publish_ref(&reference, head, None, false, || Ok(()))
+        Ok(points)
     }
 
     pub(super) fn checkpoints(&self) -> Result<Vec<String>, Fail> {
-        let raw = self.run(&[
-            "for-each-ref",
-            "--format=%(refname:lstrip=3)",
-            "refs/tags/checkpoints/",
-        ])?;
-        String::from_utf8(raw)
-            .map_err(|e| e.to_string())?
-            .lines()
-            .map(|name| {
-                let mut out = Vec::new();
-                let mut bytes = name.as_bytes().iter().copied();
-                while let Some(b) = bytes.next() {
-                    if b == b'%' {
-                        let digit = |b: Option<u8>| {
-                            b.and_then(|c| char::from(c).to_digit(16))
-                                .ok_or_else(|| Fail::Error("Invalid checkpoint name in Git".into()))
-                        };
-                        let hi = digit(bytes.next())?;
-                        out.push((16 * hi + digit(bytes.next())?) as u8);
-                    } else {
-                        out.push(b);
-                    }
-                }
-                String::from_utf8(out).map_err(|e| Fail::Error(e.to_string()))
-            })
-            .collect()
+        Ok(self.checkpoint_targets()?.into_keys().collect())
     }
 }

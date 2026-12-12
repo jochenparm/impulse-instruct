@@ -47,7 +47,7 @@ use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
 use history::{ProjectHistory, Snapshot};
 
-const UNDO_DEPTH: usize = 200;
+pub(crate) const UNDO_DEPTH: usize = 200;
 /// A bar-line transaction is applied when its bar line is at most this far
 /// ahead ...
 const LEAD: Duration = Duration::from_millis(150);
@@ -284,6 +284,11 @@ pub enum Request {
     /// Reply: its label, if anything moved; a step no longer retained moves nothing.
     GoTo(u64, Sender<Option<String>>, Option<u64>),
     MoveHistory(CursorAction, u64, Sender<Result<Option<String>, String>>),
+    WatchHistory(
+        CursorAction,
+        u64,
+        tokio::sync::watch::Sender<Option<HistoryOutcome>>,
+    ),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -296,6 +301,7 @@ pub enum Request {
         author: Author,
         label: String,
         journal: Sender<JournalEvent>,
+        recovered: Option<Box<(ProjectHistory, BTreeMap<String, u64>)>>,
         reply: Sender<Result<u64, &'static str>>,
     },
     CheckpointNamed {
@@ -310,7 +316,8 @@ pub enum Request {
     PersistJournal {
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::CapturedSounds>,
+        history: Option<history::PreparedSounds>,
+        accepted: Sender<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
@@ -319,7 +326,8 @@ pub enum Request {
         path: std::path::PathBuf,
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::CapturedSounds>,
+        history: Option<history::PreparedSounds>,
+        accepted: Sender<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         reply: Sender<Result<(), String>>,
     },
@@ -372,6 +380,7 @@ pub struct View {
     /// Stable step id at the cursor. The project epoch scopes this id.
     pub current_step: u64,
     pub history_notice: Option<String>,
+    pub(crate) history_sounds: history::Sounds,
     /// Names of durable checkpoints and the steps they identify.
     pub checkpoints: Arc<BTreeMap<String, u64>>,
     pub(crate) restored_sounds: Option<Arc<Snapshot>>,
@@ -712,6 +721,8 @@ pub struct ClockPorts {
     /// Notes routed to tracks' instruments, played at the next block.
     pub live: Consumer<(u64, OutEvent)>,
 }
+
+type CapturedWrite = (Receiver<Result<(), String>>, Receiver<(u64, u64)>);
 
 /// How everyone else reaches the conductor.
 #[derive(Clone)]
@@ -1075,6 +1086,18 @@ impl Handle {
         rx
     }
 
+    pub(crate) fn watch_history(
+        &self,
+        action: CursorAction,
+    ) -> tokio::sync::watch::Receiver<Option<HistoryOutcome>> {
+        let (reply, result) = tokio::sync::watch::channel(None);
+        let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
+        let _ = self
+            .requests
+            .send(Request::WatchHistory(action, epoch, reply));
+        result
+    }
+
     /// Replace the window wakeup called after each newly opened project is
     /// published. It runs on the conductor thread and should return promptly.
     pub fn on_project_opened(&self, wake: impl Fn() + Send + 'static) {
@@ -1112,6 +1135,7 @@ impl Handle {
         author: Author,
         label: &str,
         journal: Sender<JournalEvent>,
+        recovered: Option<Box<(ProjectHistory, BTreeMap<String, u64>)>>,
     ) -> Receiver<Result<u64, &'static str>> {
         let (reply, outcome) = bounded(1);
         let _ = self.requests.send(Request::OpenAtRevision {
@@ -1121,6 +1145,7 @@ impl Handle {
             author,
             label: label.into(),
             journal,
+            recovered,
             reply,
         });
         outcome
@@ -1171,17 +1196,32 @@ impl Handle {
         states: impl Into<crate::projects::sound::SoundUpdate>,
         checkpoint: Option<(String, Author)>,
     ) -> Receiver<Result<(), String>> {
+        self.persist_snapshot(rev, stamp, states.into(), checkpoint)
+            .0
+    }
+
+    pub(crate) fn persist_snapshot(
+        &self,
+        rev: u64,
+        stamp: Option<(u64, u64)>,
+        states: crate::projects::sound::SoundUpdate,
+        checkpoint: Option<(String, Author)>,
+    ) -> CapturedWrite {
         let (reply, result) = bounded(1);
-        let states = states.into();
+        let (accepted, receipt) = bounded(1);
+        let view = self.view();
         let _ = self.requests.send(Request::PersistJournal {
-            history: history::CapturedSounds::from_update(&states),
+            history: view
+                .history_sounds
+                .after_capture(&view.session.project, &states),
+            accepted,
             rev,
             stamp,
             states,
             checkpoint,
             reply,
         });
-        result
+        (result, receipt)
     }
 
     pub(crate) fn duplicate_project(
@@ -1190,17 +1230,22 @@ impl Handle {
         stamp: Option<(u64, u64)>,
         states: crate::projects::sound::SoundUpdate,
         path: std::path::PathBuf,
-    ) -> Receiver<Result<(), String>> {
+    ) -> CapturedWrite {
         let (reply, result) = bounded(1);
+        let (accepted, receipt) = bounded(1);
+        let view = self.view();
         let _ = self.requests.send(Request::DuplicateProject {
-            history: history::CapturedSounds::from_update(&states),
+            history: view
+                .history_sounds
+                .after_capture(&view.session.project, &states),
+            accepted,
             rev,
             stamp,
             states,
             path,
             reply,
         });
-        result
+        (result, receipt)
     }
 
     /// Hand landed edits, undo/redo steps and project openings to the
@@ -1258,9 +1303,13 @@ struct BarSwitch {
     authors: Vec<Author>,
 }
 
+pub type HistoryOutcome = Result<Option<String>, String>;
+
+#[derive(Clone)]
 enum CursorReply {
     Label(Sender<Option<String>>),
     Detailed(Sender<Result<Option<String>, String>>),
+    Watched(tokio::sync::watch::Sender<Option<HistoryOutcome>>),
 }
 
 impl CursorReply {
@@ -1272,11 +1321,36 @@ impl CursorReply {
             Self::Detailed(reply) => {
                 let _ = reply.send(result);
             }
+            Self::Watched(reply) => {
+                reply.send_replace(Some(result));
+            }
         }
     }
 }
 
+enum JournalReply {
+    Loaded(LoadedStep),
+    Source {
+        epoch: u64,
+        parent: u64,
+        step: u64,
+        rev: u64,
+        snapshot: Snapshot,
+    },
+}
+
+struct LoadedStep {
+    id: u64,
+    epoch: u64,
+    revision: u64,
+    action: CursorAction,
+    state: Result<Snapshot, String>,
+    reply: Option<CursorReply>,
+}
+
 struct Conductor {
+    loaded_tx: Sender<JournalReply>,
+    loaded: Receiver<JournalReply>,
     closing: bool,
     tempo_source: Option<(ClockSource, f64)>,
     transport_source: Option<ClockSource>,
@@ -1313,6 +1387,7 @@ struct Conductor {
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
 pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<()>) {
     let (requests_tx, requests) = unbounded();
+    let (loaded_tx, loaded) = unbounded();
     let (to_clock, from_conductor) = RingBuffer::new(RING);
     let (retire, retired) = RingBuffer::new(RING);
     let (midi_requests, midi_inbox) = bounded(256);
@@ -1338,6 +1413,8 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         edit_epoch: None,
     };
     let mut conductor = Conductor {
+        loaded,
+        loaded_tx,
         tempo_source: None,
         transport_source: None,
         song: None,
@@ -1528,6 +1605,22 @@ impl Conductor {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            while let Ok(loaded) = self.loaded.try_recv() {
+                match loaded {
+                    JournalReply::Loaded(load) => self.install_loaded(load),
+                    JournalReply::Source {
+                        epoch,
+                        parent,
+                        step,
+                        rev,
+                        snapshot,
+                    } if self.epoch() == epoch => {
+                        self.history.add_capture(parent, step, rev, snapshot);
+                        self.publish();
+                    }
+                    JournalReply::Source { .. } => {}
+                }
+            }
             while self.retired.pop().is_ok() {}
             if !self.closing {
                 self.drop_stopped();
@@ -1716,6 +1809,9 @@ impl Conductor {
                 None,
                 Some(CursorReply::Detailed(reply)),
             ),
+            Request::WatchHistory(action, epoch, reply) => {
+                self.request_cursor(action, Some(epoch), None, Some(CursorReply::Watched(reply)))
+            }
             Request::CheckpointNamed {
                 epoch,
                 step,
@@ -1744,9 +1840,14 @@ impl Conductor {
                 if self
                     .sounds
                     .settled(&event, self.epoch(), self.session.project.rev)
-                    && self.history.settle(&self.session.project, &event)
                 {
-                    self.sound_step("Update plugin sounds".into());
+                    if let Some(before) = self.history.learn_previous(&self.session.project, &event)
+                    {
+                        self.learn_history(before);
+                    }
+                    if self.history.settle(&event) {
+                        self.sound_step("Update plugin sounds".into());
+                    }
                 }
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
@@ -1759,7 +1860,20 @@ impl Conductor {
             }
             Request::Open(session, states, author, label, reply) => {
                 if !self.closing {
-                    let _ = reply.send(self.open(*session, states, author, label));
+                    let recovered = self.journal.as_ref().map(|_| {
+                        let next = self.history.reserve_capture();
+                        Box::new((
+                            ProjectHistory::new_at(
+                                next,
+                                &session.project,
+                                states.clone(),
+                                &label,
+                                true,
+                            ),
+                            BTreeMap::new(),
+                        ))
+                    });
+                    let _ = reply.send(self.open(*session, states, author, label, recovered));
                 }
             }
             Request::OpenAtRevision {
@@ -1769,6 +1883,7 @@ impl Conductor {
                 author,
                 label,
                 journal,
+                recovered,
                 reply,
             } => {
                 let result = if self.closing {
@@ -1781,11 +1896,12 @@ impl Conductor {
                     Err("the project changed while opening: try again")
                 } else {
                     self.journal = Some(journal);
-                    Ok(self.open(*session, states, author, label))
+                    Ok(self.open(*session, states, author, label, recovered))
                 };
                 let _ = reply.send(result);
             }
             Request::PersistJournal {
+                accepted,
                 history,
                 rev,
                 stamp,
@@ -1799,11 +1915,12 @@ impl Conductor {
                     checkpoint,
                     reply: reply.clone(),
                 };
-                if let Err(why) = self.send_at_revision(rev, stamp, history, event) {
+                if let Err(why) = self.send_at_revision(rev, stamp, history, accepted, event) {
                     let _ = reply.send(Err(why));
                 }
             }
             Request::DuplicateProject {
+                accepted,
                 history,
                 rev,
                 stamp,
@@ -1817,13 +1934,25 @@ impl Conductor {
                     path,
                     reply: reply.clone(),
                 };
-                if let Err(why) = self.send_at_revision(rev, stamp, history, event) {
+                if let Err(why) = self.send_at_revision(rev, stamp, history, accepted, event) {
                     let _ = reply.send(Err(why));
                 }
             }
             Request::AttachJournal(tx) => {
                 self.journal = Some(tx);
                 self.history.attach_journal();
+                self.emit_journal(JournalEvent::Landed {
+                    session: Box::new(self.session.clone()),
+                    entry: LogEntry {
+                        rev: self.session.project.rev,
+                        author: Author::User,
+                        label: "New project".into(),
+                        lines: Vec::new(),
+                    },
+                    opened: Some(Vec::new()),
+                    restored: false,
+                    step: self.journal_step(true),
+                });
             }
         }
     }
@@ -1832,15 +1961,57 @@ impl Conductor {
         &mut self,
         rev: u64,
         stamp: Option<(u64, u64)>,
-        history: Option<history::CapturedSounds>,
-        event: JournalEvent,
+        history: Option<history::PreparedSounds>,
+        accepted: Sender<(u64, u64)>,
+        mut event: JournalEvent,
     ) -> Result<(), String> {
         if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
             return Err("The project changed during capture".into());
         }
-        if let Some(captured) = history {
-            self.history.captured(&self.session.project, captured);
+        let update = match &event {
+            JournalEvent::Persist { states, .. } | JournalEvent::Duplicate { states, .. } => states,
+            _ => unreachable!("captured write"),
+        };
+        let changed = match history {
+            Some(prepared) => {
+                prepared.resolve(&self.history.sounds, &self.session.project, update)?
+            }
+            None => None,
+        };
+        if let crate::projects::sound::SoundUpdate::BeforeLoad(states) = update {
+            self.history.observe_before_load(states);
         }
+        if let Some(sounds) = changed {
+            if self.history.has_deferred()
+                && !matches!(update, crate::projects::sound::SoundUpdate::BeforeLoad(_))
+            {
+                return Err("The project changed during capture".into());
+            }
+            self.history.sounds = sounds;
+            match &mut event {
+                JournalEvent::Persist {
+                    states: crate::projects::sound::SoundUpdate::BeforeLoad(_),
+                    ..
+                } => {
+                    let snapshot = Snapshot {
+                        project: self.session.project.clone(),
+                        sounds: self.history.sounds.clone(),
+                    };
+                    let id = self.history.cursor();
+                    self.history.hydrate(id, snapshot.clone());
+                    if let Some(held) = self.history.before_at_boundary.get_mut(&id) {
+                        *held = snapshot;
+                    }
+                    self.publish();
+                }
+                JournalEvent::Persist { session, .. } | JournalEvent::Duplicate { session, .. } => {
+                    self.sound_step("Capture plugin sounds".into());
+                    **session = self.session.clone();
+                }
+                _ => unreachable!("captured write"),
+            }
+        }
+        let _ = accepted.send((self.session.project.rev, self.history.cursor()));
         self.journal
             .as_ref()
             .ok_or("There is no open project folder")?
@@ -1864,11 +2035,39 @@ impl Conductor {
             if revision.is_some_and(|r| r != self.session.project.rev) {
                 Err("A newer edit has landed.".to_owned())
             } else {
-                match self.history.move_cursor(action) {
+                match self.history.move_cursor(action, None) {
                     Ok((snapshot, label, result)) => {
                         self.history_notice = None;
                         self.restore(snapshot, label);
                         Ok(Some(result))
+                    }
+                    Err(crate::history_tree::Refusal::Evicted(id)) if self.journal.is_some() => {
+                        let loaded = self.loaded_tx.clone();
+                        let epoch = self.epoch();
+                        let revision = self.session.project.rev;
+                        let respond = reply.clone();
+                        let callback = Box::new(move |state| {
+                            let _ = loaded.send(JournalReply::Loaded(LoadedStep {
+                                id,
+                                epoch,
+                                revision,
+                                action,
+                                state,
+                                reply: respond,
+                            }));
+                        });
+                        if self
+                            .journal
+                            .as_ref()
+                            .expect("checked above")
+                            .send(JournalEvent::LoadStep(id, callback))
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        Err(format!(
+                            "The project writer could not load history step {id}."
+                        ))
                     }
                     Err(crate::history_tree::Refusal::Evicted(id)) => Err(format!(
                         "History step {id} needs its saved snapshot from the project folder."
@@ -1886,7 +2085,63 @@ impl Conductor {
         }
     }
 
+    fn install_loaded(&mut self, load: LoadedStep) {
+        // A large plugin edit can arrive without advancing the source revision.
+        // Finish the same source boundary again before testing the revision.
+        if !self.closing && self.epoch() == load.epoch && self.session.project.rev == load.revision
+        {
+            self.finish_deferred_sounds();
+        }
+        let result = if self.closing {
+            Err(CLOSING.to_owned())
+        } else if self.epoch() != load.epoch {
+            Err(REPLACED.to_owned())
+        } else if self.session.project.rev != load.revision {
+            Err("Another edit landed while this history step was loading.".into())
+        } else {
+            match load.state {
+                Ok(state) => {
+                    self.history.hydrate(load.id, state);
+                    match self.history.move_cursor(load.action, Some(load.id)) {
+                        Ok((snapshot, label, result)) => {
+                            self.history_notice = None;
+                            self.restore(snapshot, label);
+                            Ok(Some(result))
+                        }
+                        Err(_) => Ok(None),
+                    }
+                }
+                Err(why) => Err(format!(
+                    "History step {} could not be loaded ({why}).",
+                    load.id
+                )),
+            }
+        };
+        if let Err(why) = &result
+            && self.epoch() == load.epoch
+            && !self.closing
+        {
+            self.history_notice = Some(why.clone());
+            self.publish();
+        }
+        if let Some(reply) = load.reply {
+            reply.send(result);
+        }
+    }
+
+    fn learn_history(&mut self, snapshot: Snapshot) {
+        let id = self.history.cursor();
+        if let Some(held) = self.history.before_at_boundary.get_mut(&id) {
+            *held = snapshot;
+        } else {
+            self.emit_journal(JournalEvent::Learned(id, Box::new(snapshot)));
+        }
+    }
+
     fn finish_deferred_sounds(&mut self) {
+        for (id, before) in std::mem::take(&mut self.history.before_at_boundary) {
+            self.emit_journal(JournalEvent::Learned(id, Box::new(before)));
+        }
         if let Some(label) = self.history.finish_deferred(&self.session.project) {
             self.sound_step(label);
         }
@@ -1969,6 +2224,7 @@ impl Conductor {
         states: Vec<Seed>,
         author: Author,
         label: String,
+        recovered: Option<Box<(ProjectHistory, BTreeMap<String, u64>)>>,
     ) -> u64 {
         // What waited for a bar line was meant for the project that goes.
         for Queued { tx, reply, .. } in std::mem::take(&mut self.pending) {
@@ -2005,12 +2261,18 @@ impl Conductor {
         self.log.push(entry.clone());
         log::info!("rev {}: {label}", self.last_rev);
         self.session = session;
-        self.history = ProjectHistory::new(
-            &self.session.project,
-            states.clone(),
-            &label,
-            self.journal.is_some(),
-        );
+        if let Some(tree) = recovered {
+            let (history, tags) = *tree;
+            self.history = history;
+            self.checkpoints = Arc::new(tags);
+        } else {
+            self.history = ProjectHistory::new(
+                &self.session.project,
+                states.clone(),
+                &label,
+                self.journal.is_some(),
+            );
+        }
         self.opened = Some(Arc::new(Opened {
             rev: self.last_rev,
             states: states.clone(),
@@ -2504,6 +2766,22 @@ impl Conductor {
                     session.project.rev = self.last_rev + 1;
                 }
                 self.last_rev = session.project.rev;
+                if self.journal.is_some()
+                    && tx.cmds.iter().any(|c| {
+                        matches!(
+                            c,
+                            Command::SetModulator { .. }
+                                | Command::SetParam { .. }
+                                | Command::SetInsertParam { .. }
+                        )
+                    })
+                    && before.project != self.session.project
+                {
+                    self.learn_history(Snapshot {
+                        project: before.project.clone(),
+                        sounds: self.history.sounds.clone(),
+                    });
+                }
                 self.history.edit(
                     tx.author.clone(),
                     &tx.label,
@@ -2629,7 +2907,27 @@ impl Conductor {
             );
             let deadline = capture.deadline;
             if writer.send(capture).is_ok() {
+                let parent = self
+                    .shared
+                    .view
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .current_step;
+                let id = self.history.reserve_capture();
+                let epoch = self.epoch();
+                let rev = self.session.project.rev;
+                let results = self.loaded_tx.clone();
+                let done = Box::new(move |snapshot| {
+                    let _ = results.send(JournalReply::Source {
+                        epoch,
+                        parent,
+                        step: id,
+                        rev,
+                        snapshot,
+                    });
+                });
                 self.emit_journal(JournalEvent::Departing {
+                    extra: crate::projects::journal::SourceStep { id, parent, done },
                     rev: self.session.project.rev,
                     sounds,
                     deadline,
@@ -2786,6 +3084,7 @@ impl Conductor {
             history_tree: Arc::clone(&self.history.steps),
             current_step: self.history.cursor(),
             history_notice: self.history_notice.clone(),
+            history_sounds: self.history.sounds.clone(),
             checkpoints: Arc::clone(&self.checkpoints),
             restored_sounds: self.restored_sounds.clone(),
             cursor_revision: self.cursor_revision,

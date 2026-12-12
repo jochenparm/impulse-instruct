@@ -32,6 +32,31 @@ impl Sounds {
             .collect()
     }
 
+    pub(crate) fn stored(mut self) -> Self {
+        if self.0.values().any(|(_, bytes)| bytes.is_empty()) {
+            Arc::make_mut(&mut self.0).retain(|_, (_, bytes)| !bytes.is_empty());
+        }
+        self
+    }
+
+    /// Reuse the unchanged state of each slot when the writer freezes another revision.
+    pub(crate) fn replace_stored(&mut self, seeds: Vec<Seed>) {
+        let map = seeds
+            .into_iter()
+            .filter(|(_, _, bytes)| !bytes.is_empty())
+            .map(|(key, plugin, bytes)| {
+                let sound = match self.0.get(&key) {
+                    Some((owner, previous)) if *owner == plugin && previous.as_ref() == bytes => {
+                        previous.clone()
+                    }
+                    _ => Arc::from(bytes),
+                };
+                (key, (plugin, sound))
+            })
+            .collect();
+        self.0 = Arc::new(map);
+    }
+
     fn update(&mut self, project: &Project, mut capture: CapturedSounds) {
         let map = Arc::make_mut(&mut self.0);
         let owners = all_slots(project);
@@ -61,8 +86,22 @@ impl Sounds {
         }
     }
 
+    pub(crate) fn after_capture(
+        &self,
+        project: &Project,
+        update: &crate::projects::sound::SoundUpdate,
+    ) -> Option<PreparedSounds> {
+        let captured = CapturedSounds::from_update(update)?;
+        let mut next = self.clone();
+        next.update(project, captured);
+        Some(PreparedSounds {
+            before: self.clone(),
+            changed: (next != *self).then_some(next),
+        })
+    }
+
     /// Keep a sound only if the new project still has the same allocation in that slot.
-    fn keep(&mut self, before: &Project, after: &Project) {
+    pub(crate) fn keep(&mut self, before: &Project, after: &Project) {
         if self.0.is_empty() {
             return;
         }
@@ -93,6 +132,32 @@ impl Sounds {
     }
 }
 
+/// Complete captures are compared off the conductor. Sparse observations can arrive
+/// at the same revision and must be applied to the latest observation of other slots.
+pub struct PreparedSounds {
+    before: Sounds,
+    changed: Option<Sounds>,
+}
+
+impl PreparedSounds {
+    pub(super) fn resolve(
+        self,
+        current: &Sounds,
+        project: &Project,
+        update: &crate::projects::sound::SoundUpdate,
+    ) -> Result<Option<Sounds>, String> {
+        if Arc::ptr_eq(&self.before.0, &current.0) {
+            Ok(self.changed)
+        } else if matches!(update, crate::projects::sound::SoundUpdate::BeforeLoad(_)) {
+            Ok(current
+                .after_capture(project, update)
+                .and_then(|capture| capture.changed))
+        } else {
+            Err("The project changed during capture".into())
+        }
+    }
+}
+
 /// The capture thread shares the blobs before sending the conductor its receipt.
 pub struct CapturedSounds {
     states: SlotSounds,
@@ -113,6 +178,10 @@ impl CapturedSounds {
         Some(Self {
             states: states
                 .iter()
+                .filter(|(_, _, bytes)| {
+                    unavailable.is_some()
+                        || crate::projects::journal::keep_state(bytes.len(), false)
+                })
                 .map(|(key, plugin, bytes)| (*key, (plugin.clone(), Arc::from(bytes.as_slice()))))
                 .collect(),
             unavailable,
@@ -121,7 +190,7 @@ impl CapturedSounds {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     pub(crate) project: Project,
     pub(crate) sounds: Sounds,
 }
@@ -141,20 +210,31 @@ impl Snapshot {
     }
 }
 
-pub(super) struct ProjectHistory {
+pub struct ProjectHistory {
     tree: HistoryTree<Snapshot>,
     pub steps: Arc<Vec<StepInfo>>,
     pub line: Arc<Vec<Step>>,
     pub position: usize,
     pub sounds: Sounds,
     deferred: BTreeMap<SlotKey, (String, Arc<[u8]>, usize)>,
+    pub(super) before_at_boundary: BTreeMap<u64, Snapshot>,
 }
 
 impl ProjectHistory {
     pub fn new(project: &Project, seeds: Vec<Seed>, label: &str, journaled: bool) -> Self {
+        Self::new_at(0, project, seeds, label, journaled)
+    }
+
+    pub(super) fn new_at(
+        id: u64,
+        project: &Project,
+        seeds: Vec<Seed>,
+        label: &str,
+        journaled: bool,
+    ) -> Self {
         let state = Snapshot::new(project.clone(), seeds);
         let sounds = state.sounds.clone();
-        let tree = HistoryTree::new(label, project.rev, state, journaled);
+        let tree = HistoryTree::new_at(id, label, project.rev, state, journaled);
         let steps = tree.steps();
         Self {
             tree,
@@ -163,11 +243,52 @@ impl ProjectHistory {
             position: 0,
             sounds,
             deferred: BTreeMap::new(),
+            before_at_boundary: BTreeMap::new(),
         }
     }
 
     pub fn attach_journal(&mut self) {
         self.tree.set_journaled(true);
+    }
+
+    pub(crate) fn from_saved(
+        mut saved: crate::projects::history::SavedHistory,
+        state: Snapshot,
+    ) -> Result<(Self, BTreeMap<String, u64>), String> {
+        let sounds = state.sounds.clone();
+        let cursor = saved
+            .records
+            .iter_mut()
+            .find(|r| r.id == saved.cursor)
+            .ok_or("Missing project cursor")?;
+        cursor.snapshot = Some(state);
+        let tree = HistoryTree::from_records(saved.records, saved.cursor, true)
+            .map_err(|why| format!("Invalid project history: {why:?}"))?;
+        let mut history = Self {
+            tree,
+            steps: Arc::default(),
+            line: Arc::default(),
+            position: 0,
+            sounds,
+            deferred: BTreeMap::new(),
+            before_at_boundary: BTreeMap::new(),
+        };
+        history.refresh();
+        Ok((history, saved.checkpoints))
+    }
+
+    pub(super) fn reserve_capture(&mut self) -> u64 {
+        self.tree.reserve()
+    }
+    pub(super) fn add_capture(&mut self, parent: u64, id: u64, rev: u64, state: Snapshot) {
+        self.tree.add_capture(parent, id, rev, state);
+        self.tree.evict(UNDO_DEPTH);
+        self.tree.prune_unreachable(UNDO_DEPTH);
+        self.refresh();
+    }
+
+    pub fn hydrate(&mut self, id: u64, state: Snapshot) {
+        self.tree.restore(id, state);
     }
 
     pub fn cursor(&self) -> u64 {
@@ -187,31 +308,47 @@ impl ProjectHistory {
         self.push(author, label, after);
     }
 
-    pub fn captured(&mut self, project: &Project, update: CapturedSounds) {
-        self.sounds.update(project, update);
-        self.tree.restore(
-            self.cursor(),
-            Snapshot {
-                project: project.clone(),
-                sounds: self.sounds.clone(),
-            },
-        );
+    pub(super) fn observe_before_load(&mut self, states: &[Seed]) {
+        for (slot, plugin, bytes) in states {
+            if crate::projects::journal::keep_state(bytes.len(), false)
+                && self
+                    .deferred
+                    .get(slot)
+                    .is_some_and(|(owner, _, _)| owner == plugin)
+            {
+                self.deferred.remove(slot);
+            }
+        }
     }
 
-    pub fn settle(&mut self, project: &Project, event: &SettledState) -> bool {
-        if !self.sounds.0.contains_key(&event.slot)
-            && let Some(previous) = &event.previous
-        {
-            Arc::make_mut(&mut self.sounds.0)
-                .insert(event.slot, (event.plugin.clone(), previous.clone()));
-            self.tree.restore(
-                self.cursor(),
-                Snapshot {
-                    project: project.clone(),
-                    sounds: self.sounds.clone(),
-                },
-            );
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    pub(super) fn learn_previous(
+        &mut self,
+        project: &Project,
+        event: &SettledState,
+    ) -> Option<Snapshot> {
+        if self.sounds.0.contains_key(&event.slot) {
+            return None;
         }
+        let bytes = event.previous.as_ref()?;
+        Arc::make_mut(&mut self.sounds.0).insert(event.slot, (event.plugin.clone(), bytes.clone()));
+        let snapshot = Snapshot {
+            project: project.clone(),
+            sounds: self.sounds.clone(),
+        };
+        self.tree.restore(self.cursor(), snapshot.clone());
+        if bytes.len() > crate::projects::journal::LARGE_STATE_BYTES {
+            self.before_at_boundary.insert(self.cursor(), snapshot);
+            None
+        } else {
+            Some(snapshot)
+        }
+    }
+
+    pub fn settle(&mut self, event: &SettledState) -> bool {
         if let Some(bytes) = &event.deferred {
             let pending = self
                 .deferred
@@ -327,9 +464,13 @@ impl ProjectHistory {
     pub fn move_cursor(
         &mut self,
         action: CursorAction,
+        loaded_step: Option<u64>,
     ) -> Result<(Snapshot, String, String), Refusal> {
         let old = self.cursor();
-        let (id, state) = match action {
+        // A disk read already selected its step. A later source capture can
+        // change the preferred Redo child while the snapshot is in flight.
+        let destination = loaded_step.map_or(action, CursorAction::GoTo);
+        let (id, state) = match destination {
             CursorAction::Undo => self.tree.undo()?,
             CursorAction::Redo => self.tree.redo()?,
             CursorAction::GoTo(id) => (id, self.tree.go_to(id)?),
@@ -395,6 +536,69 @@ mod tests {
     }
 
     #[test]
+    fn observations_prepared_at_the_same_revision_keep_both_slots() {
+        let session = Session {
+            project: project(),
+            ..Session::default()
+        };
+        let tx = Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Second synth".into(),
+            cmds: vec![
+                Command::AddTrack {
+                    name: "Lead".into(),
+                    role: None,
+                },
+                Command::SetInstrument {
+                    track: TrackId(1),
+                    plugin: Some("synth".into()),
+                },
+            ],
+        };
+        let project = apply_tx(session, &tx, 0).unwrap().session.project;
+        let a = seed(vec![2]);
+        let b = (
+            SlotKey::Instrument { track: TrackId(1) },
+            "synth".into(),
+            vec![3],
+        );
+        let first = SoundUpdate::BeforeLoad(vec![a.clone()]);
+        let second = SoundUpdate::BeforeLoad(vec![b.clone()]);
+        let original = Sounds::default();
+        let pending = original.after_capture(&project, &second).unwrap();
+        let current = original
+            .after_capture(&project, &first)
+            .unwrap()
+            .resolve(&original, &project, &first)
+            .unwrap()
+            .unwrap();
+        let merged = pending
+            .resolve(&current, &project, &second)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.seeds(), vec![a, b]);
+    }
+
+    #[test]
+    fn queued_revisions_share_unchanged_sound_bytes() {
+        let (slot, _, _) = seed(vec![]);
+        let other = SlotKey::Instrument { track: TrackId(1) };
+        let mut stored = Sounds::from_seeds(vec![
+            seed(vec![9; LARGE_STATE_BYTES]),
+            (other, "lead".into(), vec![1]),
+        ]);
+        let first = stored.clone();
+        stored.replace_stored(vec![
+            seed(vec![9; LARGE_STATE_BYTES]),
+            (other, "lead".into(), vec![2]),
+        ]);
+        assert!(Arc::ptr_eq(&first.0[&slot].1, &stored.0[&slot].1));
+        assert_eq!(&*first.0[&other].1, &[1]);
+        assert_eq!(&*stored.0[&other].1, &[2]);
+    }
+
+    #[test]
     fn complete_and_sparse_captures_preserve_unavailable_and_explicitly_empty_sounds() {
         let p = project();
         let mut sounds = Sounds::from_seeds(vec![seed(vec![1])]);
@@ -441,14 +645,14 @@ mod tests {
             deferred: None,
             previous: None,
         };
-        assert!(history.settle(&p, &event));
-        assert!(!history.settle(&p, &event));
+        assert!(history.settle(&event));
+        assert!(!history.settle(&event));
         event.bytes = None;
         let a = Arc::<[u8]>::from(vec![3; LARGE_STATE_BYTES + 1]);
         let b = Arc::<[u8]>::from(vec![4; LARGE_STATE_BYTES + 1]);
         for bytes in [&a, &b] {
             event.deferred = Some(bytes.clone());
-            assert!(!history.settle(&p, &event));
+            assert!(!history.settle(&event));
         }
         assert_eq!(history.sounds.seeds(), [seed(vec![2])]);
         assert_eq!(
@@ -457,15 +661,15 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&history.sounds.0[&slot].1, &b));
         assert!(history.finish_deferred(&p).is_none());
-        assert!(!history.settle(&p, &event));
+        assert!(!history.settle(&event));
         event.deferred = None;
         event.bytes = Some(vec![]);
-        assert!(history.settle(&p, &event));
+        assert!(history.settle(&event));
         assert!(history.finish_deferred(&p).is_none());
         assert_eq!(history.sounds.seeds(), [seed(vec![])]);
         event.bytes = None;
         event.deferred = Some(a);
-        assert!(!history.settle(&p, &event));
+        assert!(!history.settle(&event));
         let replacement = project();
         assert!(history.finish_departing(&p, &replacement).is_some());
         history.edit(Author::Api, "Replace track", &p, &replacement);
@@ -492,7 +696,7 @@ mod tests {
             bytes: None,
             deferred: Some(Arc::from(original.as_slice())),
         };
-        assert!(!history.settle(&p, &unchanged));
+        assert!(!history.settle(&unchanged));
         assert_eq!(
             history.finish_deferred(&p),
             None,

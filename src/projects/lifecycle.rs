@@ -498,9 +498,13 @@ impl Handle {
             .as_mut()
             .map_or(SoundUpdate::Stored, SoundUpdate::captured);
         let tag = name.as_ref().map(|(name, _)| name.to_string());
-        self.0
-            .conductor
-            .persist_sounds(rev, stamp, states, name.map(|(n, a)| (n.to_owned(), a)))
+        let (written, receipt) = self.0.conductor.persist_snapshot(
+            rev,
+            stamp,
+            states,
+            name.map(|(n, a)| (n.to_owned(), a)),
+        );
+        written
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| match e {
                 crossbeam_channel::RecvTimeoutError::Disconnected => {
@@ -510,12 +514,13 @@ impl Handle {
                     format!("The project did not finish writing: {e}")
                 }
             })??;
+        let (rev, step) = receipt.recv().map_err(|e| e.to_string())?;
         if let Some(tag) = tag {
             // The tag is durable. A busy window may receive its notification after this call returns.
             let _ = self
                 .0
                 .conductor
-                .checkpoint_named(view.epoch(), view.current_step, tag)
+                .checkpoint_named(view.epoch(), step, tag)
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         Ok((rev, capture))
@@ -553,6 +558,20 @@ impl Handle {
             project: content.project.clone(),
             perf: content.perf.clone(),
         };
+        let recovered = next
+            .journal
+            .history()?
+            .map(|saved| {
+                crate::conductor::history::ProjectHistory::from_saved(
+                    saved,
+                    crate::conductor::history::Snapshot::new(
+                        content.project.clone(),
+                        content.states.clone(),
+                    ),
+                )
+                .map(Box::new)
+            })
+            .transpose()?;
         let previous_name = self
             .0
             .active
@@ -591,6 +610,7 @@ impl Handle {
                     author,
                     &next.label,
                     next.journal.sender(),
+                    recovered,
                 )
                 .recv()
                 .map_err(|e| e.to_string())

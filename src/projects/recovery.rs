@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::file::Content;
-use super::folder::{Files, is_local, read};
+use super::folder::{Files, read};
 use super::git::{Fail, Git, INIT_PENDING, Owner, git_supported, owner, probe};
 use super::journal::{DEFAULT_GIT_TIMEOUT, parse_commit_message};
 use super::transaction::{self, project_path};
@@ -94,20 +94,23 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
         drop(idle);
         transaction::resume(git, history)?;
         let mut leftovers = Vec::new();
-        let disk = project_files(dir, &mut leftovers)?;
+        let mut disk = project_files(dir, &mut leftovers)?;
         if disk.is_empty() && (!existing_git || !history || git.main()?.is_none()) {
             remove_leftovers(leftovers)?;
             return Ok((None, disk));
         }
         // Validate the working folder before considering its differences from Git.
-        let content = read(&disk)?;
+        let mut content = read(&disk)?;
         let offline = offline_revision(dir)?;
-        let mut entry = offline.clone().unwrap_or_else(|| LogEntry {
-            rev: 0,
-            author: Author::User,
-            label: "Recovered folder".into(),
-            lines: Vec::new(),
-        });
+        let mut entry = offline
+            .as_ref()
+            .map(|o| o.entry.clone())
+            .unwrap_or_else(|| LogEntry {
+                rev: 0,
+                author: Author::User,
+                label: "Recovered folder".into(),
+                lines: Vec::new(),
+            });
         let mut head = None;
         if history {
             let has_git = file_type(&dir.join(".git"))?.is_some();
@@ -117,7 +120,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             let mut changed = true;
             if let Some(old) = head.as_deref() {
                 let tree = git.read_tree(old)?;
-                changed = tree.iter().ne(disk.iter().filter(|(p, _)| !is_local(p)));
+                changed = !super::baseline::matches_cursor(git, old, tree, &disk)?;
                 let msg = git.run(&[
                     "log",
                     "-1",
@@ -146,13 +149,24 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
                 .into();
                 entry.rev = entry.rev.saturating_add(1);
                 entry.lines = vec![entry.label.clone()];
-                head = Some(transaction::record_folder(
+                // Use the active offline step's ID when that ID is free in the returning history.
+                let mut step = offline.as_ref().and_then(|o| o.step);
+                if let (Some(id), Some(parent)) = (step, head.as_deref())
+                    && super::history::Catalog::read(git, parent)?.oid(id).is_ok()
+                {
+                    step = None;
+                }
+                let (new_head, effective, recovered_content) = transaction::record_folder_at(
                     git,
                     &disk,
                     head.as_deref(),
                     &entry,
                     unix_now(),
-                )?);
+                    step,
+                )?;
+                head = Some(new_head);
+                disk = effective;
+                content = recovered_content;
             }
         }
         remove_leftovers(leftovers)?;
@@ -367,7 +381,7 @@ pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn offline_revision(dir: &Path) -> Result<Option<LogEntry>, String> {
+fn offline_revision(dir: &Path) -> Result<Option<transaction::Offline>, String> {
     let path = dir.join(transaction::OFFLINE);
     optional_bytes(&path)?
         .map(|bytes| {
@@ -435,14 +449,10 @@ fn project_files(dir: &Path, leftovers: &mut Vec<fs::DirEntry>) -> Result<Files,
                         leftovers.push(child);
                     }
                 }
-                let perf = "local/performance.json";
-                let path = checked_file(root, perf)?;
-                match read_regular(&path) {
-                    Ok(bytes) => {
-                        out.insert(perf.to_owned(), bytes);
+                for local in ["local/performance.json", super::baseline::FILE] {
+                    if let Some(bytes) = optional_bytes(&checked_file(root, local)?)? {
+                        out.insert(local.to_owned(), bytes);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string()),
                 }
                 continue;
             }

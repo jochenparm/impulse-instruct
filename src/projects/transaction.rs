@@ -22,6 +22,24 @@ pub(super) fn has_pending(dir: &Path) -> Result<bool, String> {
     Ok(file_type(&dir.join(PENDING))?.is_some())
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum StepWrite {
+    Land {
+        id: u64,
+        parent: Option<u64>,
+    },
+    Local,
+    Learned {
+        id: u64,
+    },
+    Move {
+        id: u64,
+        target: String,
+        keep: Option<u64>,
+        choices: std::collections::BTreeMap<u64, u64>,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 struct Intent {
     format: u8,
@@ -33,6 +51,8 @@ struct Intent {
     removes: Vec<String>,
     tracked: Vec<String>,
     full_index: bool,
+    #[serde(default)]
+    step: Option<StepWrite>,
     #[serde(default)]
     before: Option<Vec<Option<[u8; 32]>>>,
 }
@@ -64,6 +84,7 @@ impl Intent {
             .collect();
         Self {
             format: 3,
+            step: None,
             history,
             parent: parent.map(str::to_owned),
             entry: entry.clone(),
@@ -92,9 +113,28 @@ impl Intent {
     fn validate(&self) -> Result<(), String> {
         let valid_preimages = match (self.format, &self.before) {
             (1, None) => true,
-            (2 | 3, Some(before)) => before.len() == self.writes.len() + self.removes.len(),
+            (2..=4, Some(before)) => before.len() == self.writes.len() + self.removes.len(),
             _ => false,
         };
+        if let Some(StepWrite::Move { target, .. }) = &self.step {
+            oid(target.as_bytes().to_vec())?;
+            if self.parent.is_none() {
+                return Err("Missing source for a history move".to_owned());
+            }
+        }
+        if (matches!(
+            self.step,
+            Some(StepWrite::Local | StepWrite::Learned { .. })
+        ) && self.parent.is_none())
+            || (matches!(self.step, Some(StepWrite::Local))
+                && self
+                    .writes
+                    .iter()
+                    .chain(&self.removes)
+                    .any(|p| !is_local(p)))
+        {
+            return Err("Invalid local history update".into());
+        }
         if !valid_preimages
             || self.parent.as_ref().is_some_and(|s| {
                 !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit())
@@ -124,7 +164,7 @@ pub(super) fn project_path(path: &str) -> Result<bool, String> {
     use super::folder::file_id;
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["kapellmeister.json" | "project.json" | "scenes.json" | "brief.md"]
-        | ["local", "performance.json"] => {}
+        | ["local", "performance.json" | "history-baseline.json"] => {}
         ["tracks", id, "track.json"] => {
             file_id(id, path)?;
         }
@@ -155,11 +195,65 @@ pub(super) fn write(
     entry: &LogEntry,
     timestamp: u64,
 ) -> Result<Option<String>, Fail> {
-    let intent = Intent::from_files(prev, next, parent, entry, timestamp, history, false);
+    let intent = Intent::from_files(
+        prev,
+        next,
+        parent,
+        entry,
+        timestamp,
+        history,
+        history && prev.contains_key(super::baseline::FILE),
+    );
     publish(git, &intent, next)
 }
 
+pub(super) fn write_step(
+    git: &Git,
+    prev: &Files,
+    next: &Files,
+    parent: Option<&str>,
+    entry: &LogEntry,
+    timestamp: u64,
+    step: StepWrite,
+) -> Result<Option<String>, Fail> {
+    // A learned value may already be visible in the folder but absent from the parent commit.
+    let full_index =
+        matches!(step, StepWrite::Land { .. }) && prev.contains_key(super::baseline::FILE);
+    let mut intent = Intent::from_files(prev, next, parent, entry, timestamp, true, full_index);
+    intent.format = 4;
+    intent.step = Some(step);
+    publish(git, &intent, next)
+}
+
+pub(super) fn write_offline(
+    git: &Git,
+    prev: &Files,
+    next: &Files,
+    entry: &LogEntry,
+    timestamp: u64,
+    id: u64,
+) -> Result<(), Fail> {
+    let mut intent = Intent::from_files(prev, next, None, entry, timestamp, false, false);
+    intent.format = 4;
+    intent.step = Some(StepWrite::Land { id, parent: None });
+    publish(git, &intent, next)?;
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Offline {
+    #[serde(flatten)]
+    pub entry: LogEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+}
+
 fn publish(git: &Git, intent: &Intent, next: &Files) -> Result<Option<String>, Fail> {
+    let pending = prepare_intent(git, intent, next)?;
+    finish(git, intent.history, &pending, intent, false)
+}
+
+fn prepare_intent(git: &Git, intent: &Intent, next: &Files) -> Result<std::path::PathBuf, Fail> {
     let pending = git.dir.join(PENDING);
     intent.validate()?;
     let stage = staging_dir(&git.dir.join("local"))?;
@@ -176,7 +270,7 @@ fn publish(git: &Git, intent: &Intent, next: &Files) -> Result<Option<String>, F
         let _ = fs::remove_dir_all(stage);
         return Err(e.into());
     }
-    finish(git, intent.history, &pending, intent, false)
+    Ok(pending)
 }
 
 fn pending_intent(dir: &Path) -> Result<Option<Intent>, String> {
@@ -349,7 +443,16 @@ fn finish(
         let tip = parent
             .as_deref()
             .ok_or("The project's Git branch was removed".to_owned())?;
-        reconcile_tip(git, pending, intent, tip)?
+        if let Some(StepWrite::Move { target, .. }) = &intent.step {
+            if target != tip {
+                return Err("The project branch changed during a history move"
+                    .to_owned()
+                    .into());
+            }
+            true
+        } else {
+            reconcile_tip(git, pending, intent, tip)?
+        }
     } else {
         false
     };
@@ -367,15 +470,73 @@ fn finish(
         if file_type(&git.dir.join(".git"))?.is_none() {
             git.init()?;
         }
-        let head = if recorded {
-            parent.expect("observed project commit")
+        let head = if let Some(StepWrite::Move {
+            id,
+            target,
+            keep,
+            choices,
+        }) = &intent.step
+        {
+            let from = intent.parent.as_deref().expect("validated move source");
+            if let Some(leaf) = keep {
+                git.keep_line(*leaf, from)?;
+            }
+            if !recorded {
+                let stage = staging_dir(&git.dir.join("local"))?;
+                let index = stage.join("index");
+                let mut cmd = git.command(&["read-tree", target]);
+                cmd.env("GIT_INDEX_FILE", &index);
+                git.call(cmd, None, git.timeout, &|| false)?;
+                git.move_main_with_index(target, Some(from), Some(&index))?;
+                fs::remove_dir_all(stage).map_err(|why| why.to_string())?;
+            }
+            atomic_write(
+                &git.dir.join(super::history::CHOICES),
+                &serde_json::to_vec(choices).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            super::git_lock::remove_redundant(git, *id, target)?;
+            target.clone()
+        } else if let Some(StepWrite::Learned { .. }) = intent.step {
+            let from = intent
+                .parent
+                .as_deref()
+                .ok_or("Missing before-image parent".to_owned())?;
+            if git.main()?.as_deref() != Some(from) {
+                return Err("The observed step changed".to_owned().into());
+            }
+            let bytes = read_regular(&git.dir.join(super::baseline::FILE))
+                .map_err(|why| why.to_string())?;
+            git.store_before_image(from, bytes)?;
+            from.to_owned()
+        } else if matches!(intent.step, Some(StepWrite::Local)) {
+            parent.clone().expect("local update has a parent")
+        } else if recorded {
+            parent.clone().expect("observed project commit")
         } else {
             commit_files(git, intent, parent.as_deref())?
         };
+        if let Some(StepWrite::Land {
+            parent: Some(id), ..
+        }) = &intent.step
+            && let Some(base) = &intent.parent
+        {
+            super::git_lock::remove_redundant(git, *id, base)?;
+        }
         remove_if_present(&offline)?;
         Some(head)
     } else {
-        let bytes = serde_json::to_vec(&intent.entry).map_err(|e| e.to_string())?;
+        let step = match intent.step {
+            Some(
+                StepWrite::Land { id, .. } | StepWrite::Move { id, .. } | StepWrite::Learned { id },
+            ) => Some(id),
+            _ => None,
+        };
+        let bytes = serde_json::to_vec(&Offline {
+            entry: intent.entry.clone(),
+            step,
+        })
+        .map_err(|e| e.to_string())?;
         atomic_write(&offline, &bytes).map_err(|e| e.to_string())?;
         None
     };
@@ -425,9 +586,29 @@ pub(super) fn record_folder(
     entry: &LogEntry,
     timestamp: u64,
 ) -> Result<String, Fail> {
-    let intent = Intent::from_files(files, files, parent, entry, timestamp, true, true);
-    publish(git, &intent, files)?
-        .ok_or_else(|| "Git did not record the recovered folder".to_owned().into())
+    record_folder_at(git, files, parent, entry, timestamp, None).map(|(head, _, _)| head)
+}
+
+pub(super) fn record_folder_at(
+    git: &Git,
+    files: &Files,
+    parent: Option<&str>,
+    entry: &LogEntry,
+    timestamp: u64,
+    step: Option<u64>,
+) -> Result<(String, Files, super::file::Content), Fail> {
+    let mut effective = files.clone();
+    super::baseline::apply_recovered(git, parent, &mut effective)?;
+    let content = super::folder::read(&effective)?;
+    let mut intent = Intent::from_files(files, &effective, parent, entry, timestamp, true, true);
+    if let Some(id) = step {
+        intent.format = 4;
+        intent.step = Some(StepWrite::Land { id, parent: None });
+    }
+
+    let head = publish(git, &intent, &effective)?
+        .ok_or("Git did not record the recovered folder".to_owned())?;
+    Ok((head, effective, content))
 }
 
 fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<String, Fail> {
@@ -518,7 +699,10 @@ fn commit_files(git: &Git, intent: &Intent, parent: Option<&str>) -> Result<Stri
     }
     let tree = oid(indexed(&["write-tree"], None)?)?;
     let (name, email) = author_identity(&intent.entry.author);
-    let msg = commit_message(&intent.entry.label, &intent.entry.lines, intent.entry.rev);
+    let mut msg = commit_message(&intent.entry.label, &intent.entry.lines, intent.entry.rev);
+    if let Some(StepWrite::Land { id, .. }) = &intent.step {
+        msg.push_str(&format!("Step: {id}\n"));
+    }
     let mut args = vec!["commit-tree", tree.as_str()];
     if let Some(old) = parent {
         args.extend(["-p", old]);
@@ -546,5 +730,151 @@ pub(super) fn oid(bytes: Vec<u8>) -> Result<String, String> {
         Ok(oid.into())
     } else {
         Err("Git returned an invalid object ID".into())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::command::Author;
+    use crate::projects::{file::Content, folder, recovery};
+
+    #[test]
+    fn interrupted_history_moves_keep_the_source_leaf_and_complete_the_destination() {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|r| r.status.success())
+        {
+            return;
+        }
+        for after_ref in [false, true] {
+            let dir = staging_dir(&std::env::temp_dir()).unwrap();
+            fs::create_dir(dir.join("local")).unwrap();
+            let git = Git {
+                bin: "git".into(),
+                dir: dir.clone(),
+                timeout: std::time::Duration::from_secs(8),
+                cancelled: Default::default(),
+            };
+            let entry = |rev, label: &str| LogEntry {
+                rev,
+                author: Author::User,
+                label: label.into(),
+                lines: Vec::new(),
+            };
+            let mut beat = Content::default();
+            beat.project.brief = "First".into();
+            let first = folder::files(&beat).unwrap();
+            let root = write_step(
+                &git,
+                &Files::new(),
+                &first,
+                None,
+                &entry(0, "New project"),
+                1_700_000_000,
+                StepWrite::Land {
+                    id: 0,
+                    parent: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            beat.project.tempo.bpm = 135.0;
+            beat.project.brief = "Second".into();
+            let second = folder::files(&beat).unwrap();
+            let new = write_step(
+                &git,
+                &first,
+                &second,
+                Some(&root),
+                &entry(1, "Edit"),
+                1_700_000_001,
+                StepWrite::Land {
+                    id: 1,
+                    parent: Some(0),
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let mut intent = Intent::from_files(
+                &second,
+                &first,
+                Some(&new),
+                &entry(2, "Undo Edit"),
+                1_700_000_002,
+                true,
+                false,
+            );
+            intent.format = 4;
+            intent.step = Some(StepWrite::Move {
+                id: 0,
+                target: root.clone(),
+                keep: Some(1),
+                choices: Default::default(),
+            });
+            let pending = prepare_intent(&git, &intent, &first).unwrap();
+            if after_ref {
+                apply_files(&git, &pending, &intent, true, false).unwrap();
+                git.keep_line(1, &new).unwrap();
+                git.run(&["read-tree", &root]).unwrap();
+                git.move_main(&root, Some(&new)).unwrap();
+            } else {
+                // A crash between two visible writes.
+                assert!(intent.writes.len() >= 2);
+                atomic_write(&dir.join(&intent.writes[0]), &first[&intent.writes[0]]).unwrap();
+            }
+            let (_, files) = recovery::recover(&git, true).map_err(String::from).unwrap();
+            assert_eq!(files, first);
+            assert_eq!(git.main().unwrap().as_deref(), Some(root.as_str()));
+            assert_eq!(
+                String::from_utf8(
+                    git.run(&["rev-parse", "refs/kapellmeister/lines/1"])
+                        .unwrap()
+                )
+                .unwrap()
+                .trim(),
+                new
+            );
+            assert_eq!(git.run(&["rev-list", "--all", "--count"]).unwrap(), b"2\n");
+            assert!(!has_pending(&dir).unwrap());
+            // A previous Git version could leave either lock after moving main.
+            // Simulate that cut point and preserve even a live writer's lock.
+            if after_ref {
+                git.run(&["pack-refs", "--all", "--prune"]).unwrap();
+            }
+            let mut redo = Intent::from_files(
+                &first,
+                &second,
+                Some(&root),
+                &entry(3, "Redo Edit"),
+                1_700_000_003,
+                true,
+                false,
+            );
+            redo.format = 4;
+            redo.step = Some(StepWrite::Move {
+                id: 1,
+                target: new.clone(),
+                keep: None,
+                choices: Default::default(),
+            });
+            let pending = prepare_intent(&git, &redo, &second).unwrap();
+            apply_files(&git, &pending, &redo, true, false).unwrap();
+            git.run(&["read-tree", &new]).unwrap();
+            git.move_main(&new, Some(&root)).unwrap();
+            let lock = if after_ref {
+                ".git/packed-refs.lock"
+            } else {
+                ".git/refs/kapellmeister/lines/1.lock"
+            };
+            fs::write(dir.join(lock), b"another writer").unwrap();
+            let (_, files) = recovery::recover(&git, true).map_err(String::from).unwrap();
+            assert_eq!(files, second);
+            assert_eq!(git.main().unwrap(), Some(new));
+            assert_eq!(fs::read(dir.join(lock)).unwrap(), b"another writer");
+            assert!(!has_pending(&dir).unwrap());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

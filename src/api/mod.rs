@@ -53,12 +53,13 @@ pub fn build_router(
             .route("/api/ui/tree", get(get_ui_tree))
             .layer(axum::Extension(latest))
     });
+    let moves = history::Moves::default();
     Router::new()
         .route("/api/status", get(get_status))
         .merge(ui_tree)
         .merge(cmd::routes())
-        .merge(history::routes())
-        .merge(mcp::routes(handle.clone(), engine.projects.clone()))
+        .merge(history::routes(moves.clone()))
+        .merge(mcp::routes(handle.clone(), engine.projects.clone(), moves))
         .merge(projects::routes(engine.projects.clone()))
         .merge(engine::routes(engine))
         .merge(midi::routes())

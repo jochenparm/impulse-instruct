@@ -15,14 +15,23 @@ const INDEX_RECEIPT: &str = "local/git-index-publication";
 
 fn paths(dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let tag = rel
-        .strip_prefix("refs/tags/checkpoints/")
+        .strip_prefix("refs/tags/checkpoint/")
+        .or_else(|| rel.strip_prefix("refs/tags/checkpoints/"))
         .is_some_and(|name| {
             !name.is_empty()
                 && name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'%'))
         });
-    if !matches!(rel, "index" | "refs/heads/main") && !tag {
+    let line = rel
+        .strip_prefix("refs/kapellmeister/lines/")
+        .is_some_and(|id| id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit()));
+    let observed = rel
+        .strip_prefix("refs/kapellmeister/before/")
+        .is_some_and(|oid| {
+            matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    if !matches!(rel, "index" | "refs/heads/main") && !tag && !line && !observed {
         return Err("Invalid pending Git publication".into());
     }
     let repo = dir.join(".git");
@@ -114,6 +123,46 @@ pub(super) fn publish(
     prepare: impl FnOnce(&Path) -> io::Result<()>,
     check: impl FnOnce() -> Result<bool, Fail>,
 ) -> Result<(), Fail> {
+    change(git, rel, Change::Publish, prepare, check)
+}
+
+enum Change {
+    Publish,
+    RemoveRedundant,
+}
+
+/// main already reaches this step. Only retire its loose alias when we can
+/// lock it. Packed refs and another client's lock can safely stay as they are.
+pub(super) fn remove_redundant(git: &Git, id: u64, expected: &str) -> Result<(), Fail> {
+    let rel = format!("refs/kapellmeister/lines/{id}");
+    let (dest, _) = paths(&git.dir, &rel)?;
+    if file_type(&dest)?.is_none() {
+        return Ok(());
+    }
+    change(
+        git,
+        &rel,
+        Change::RemoveRedundant,
+        |p| fs::write(p, []),
+        || match read_regular_limit(&dest, 1024) {
+            // Removing a loose override could expose an older packed value.
+            Ok(bytes) => Ok(
+                bytes.strip_suffix(b"\n").unwrap_or(&bytes) == expected.as_bytes()
+                    && !git.is_packed(&rel)?,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_fail(e)),
+        },
+    )
+}
+
+fn change(
+    git: &Git,
+    rel: &str,
+    operation: Change,
+    prepare: impl FnOnce(&Path) -> io::Result<()>,
+    check: impl FnOnce() -> Result<bool, Fail>,
+) -> Result<(), Fail> {
     let (dest, lock) = paths(&git.dir, rel)?;
     let local = git.dir.join("local");
     let name = if rel == "index" {
@@ -130,15 +179,32 @@ pub(super) fn publish(
             .into());
     }
     let parent = dest.parent().expect("Git file parent");
-    if file_type(parent)?.is_none() {
-        fs::create_dir(parent)
-            .and_then(|()| sync_dir(parent.parent().expect("ref parent")))
-            .map_err(io_fail)?;
+    let repo = git.dir.join(".git");
+    let mut directory = repo.clone();
+    for component in parent
+        .strip_prefix(&repo)
+        .expect("Git ref is inside the repository")
+        .components()
+    {
+        directory.push(component);
+        if file_type(&directory)?.is_none() {
+            match fs::create_dir(&directory) {
+                Ok(()) => sync_dir(directory.parent().expect("Git ref parent")).map_err(io_fail)?,
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(why) => return Err(io_fail(why)),
+            }
+        }
+        if !file_type(&directory)?.is_some_and(|kind| kind.is_dir()) {
+            return Err(format!("Invalid Git ref directory {}", directory.display()).into());
+        }
     }
     if file_type(&dest)?.is_some_and(|t| !t.is_file()) {
         return Err(format!("Invalid Git file {rel}").into());
     }
     if file_type(&lock)?.is_some() {
+        if matches!(operation, Change::RemoveRedundant) {
+            return Ok(());
+        }
         return Err(format!("Git file {} is locked", dest.display()).into());
     }
     let stage = staging_dir(&local)?;
@@ -150,8 +216,14 @@ pub(super) fn publish(
     rename_new(&stage, &receipt)?;
     sync_dir(&local).map_err(io_fail)?;
     // Git's lockfile convention excludes external writers before the expected ref is read.
-    fs::hard_link(receipt.join("payload"), &lock)
-        .map_err(|e| format!("cannot acquire {}: {e}", lock.display()))?;
+    if let Err(e) = fs::hard_link(receipt.join("payload"), &lock) {
+        if e.kind() == io::ErrorKind::AlreadyExists && matches!(operation, Change::RemoveRedundant)
+        {
+            retire_one(&git.dir, name)?;
+            return Ok(());
+        }
+        return Err(format!("cannot acquire {}: {e}", lock.display()).into());
+    }
     drop(idle);
     let result = check();
     let _idle = git.wait_for_orphans()?;
@@ -162,9 +234,12 @@ pub(super) fn publish(
         if !owns_lock(&receipt.join("payload"), &lock)? {
             return Err("The Git publication lock changed".to_owned().into());
         }
-        fs::rename(&lock, &dest)
-            .and_then(|()| sync_dir(parent))
-            .map_err(io_fail)
+        match operation {
+            Change::Publish => fs::rename(&lock, &dest),
+            Change::RemoveRedundant => fs::remove_file(&dest),
+        }
+        .and_then(|()| sync_dir(parent))
+        .map_err(io_fail)
     });
     retire_one(&git.dir, name)?;
     result

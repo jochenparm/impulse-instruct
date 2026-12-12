@@ -1027,6 +1027,7 @@ fn project_wakeup_observes_the_external_open_after_publication() {
                 Author::Api,
                 "Open",
                 journal.clone(),
+                None,
             )
             .recv_timeout(WAIT)
             .unwrap()
@@ -1163,6 +1164,7 @@ fn opening_waits_until_the_last_take_is_written() {
             Author::User,
             "Open",
             journal.clone(),
+            None,
         );
         opened.recv_timeout(WAIT).unwrap()
     };
