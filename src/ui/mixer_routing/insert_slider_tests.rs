@@ -108,6 +108,14 @@ fn frame_rows<'a>(
     ctx: &'a Context,
     handle: &'a conductor::Handle,
 ) -> impl FnMut(&InsertParamTarget, Vec<Event>) -> Vec<(egui::accesskit::NodeId, Rect)> + 'a {
+    frame_controls(ctx, handle, egui::accesskit::Role::Slider)
+}
+
+fn frame_controls<'a>(
+    ctx: &'a Context,
+    handle: &'a conductor::Handle,
+    role: egui::accesskit::Role,
+) -> impl FnMut(&InsertParamTarget, Vec<Event>) -> Vec<(egui::accesskit::NodeId, Rect)> + 'a {
     let mut panel = MixerRouting::default();
     move |target, events| {
         let mut output = ctx.run_ui(
@@ -128,7 +136,7 @@ fn frame_rows<'a>(
         let mut rows: Vec<_> = update
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == egui::accesskit::Role::Slider)
+            .filter(|(_, n)| n.role() == role)
             .map(|(id, node)| {
                 let b = node.bounds().unwrap();
                 (
@@ -268,23 +276,60 @@ fn check_slider(change: Change, physical: PointerButton) {
     assert_eq!(saved(&handle.view()), Some(0.5));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Grouped,
+    Separate,
+    OtherButtonTapped,
+}
+
+#[test]
+fn tapping_another_button_keeps_the_held_parameter_moving() {
+    check_handoff(
+        Transfer::OtherButtonTapped,
+        PointerButton::Primary,
+        PointerButton::Secondary,
+    );
+    check_handoff(
+        Transfer::OtherButtonTapped,
+        PointerButton::Secondary,
+        PointerButton::Primary,
+    );
+}
+
 #[test]
 fn same_frame_handoff_between_insert_parameters_uses_each_release_position() {
-    check_handoff(true, PointerButton::Primary, PointerButton::Primary);
-    check_handoff(true, PointerButton::Secondary, PointerButton::Primary);
+    check_handoff(
+        Transfer::Grouped,
+        PointerButton::Primary,
+        PointerButton::Primary,
+    );
+    check_handoff(
+        Transfer::Grouped,
+        PointerButton::Secondary,
+        PointerButton::Primary,
+    );
 }
 
 #[test]
 fn same_frame_handoff_preserves_a_fresh_secondary_parameter_drag() {
-    check_handoff(true, PointerButton::Primary, PointerButton::Secondary);
+    check_handoff(
+        Transfer::Grouped,
+        PointerButton::Primary,
+        PointerButton::Secondary,
+    );
 }
 
 #[test]
 fn separate_frame_handoff_preserves_each_insert_edit() {
-    check_handoff(false, PointerButton::Primary, PointerButton::Secondary);
+    check_handoff(
+        Transfer::Separate,
+        PointerButton::Primary,
+        PointerButton::Secondary,
+    );
 }
 
-fn check_handoff(grouped: bool, a: PointerButton, b: PointerButton) {
+fn check_handoff(transfer: Transfer, a: PointerButton, b: PointerButton) {
     let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
     let target = install(&handle);
     let history = handle.view().history_cursor;
@@ -312,7 +357,7 @@ fn check_handoff(grouped: bool, a: PointerButton, b: PointerButton) {
     // A ends on the right, while B begins on the left. Both coordinates
     // are physically meaningful even when both transitions reach one UI pass.
     let mut release = vec![Event::PointerMoved(a_release), event(a_release, a, false)];
-    if grouped {
+    if transfer == Transfer::Grouped {
         release.extend(press(b_press, b));
         frame(&target, release);
     } else {
@@ -338,6 +383,20 @@ fn check_handoff(grouped: bool, a: PointerButton, b: PointerButton) {
         "the first parameter must use its physical release position"
     );
     assert_eq!(handle.view().history_cursor, history + 1);
+    if transfer == Transfer::OtherButtonTapped {
+        frame(&target, vec![Event::PointerMoved(b_release)]);
+        assert_eq!(target.bank.value(1), 1.0);
+        frame(&target, vec![event(b_release, a, true)]);
+        frame(&target, vec![event(b_release, a, false)]);
+        frame(&target, vec![Event::PointerMoved(b_press)]);
+        assert_eq!(
+            target.bank.value(1),
+            0.0,
+            "the owner keeps its live preview after the other button releases"
+        );
+        submit(&handle, vec![]);
+        assert_eq!(handle.view().history_cursor, history + 1);
+    }
     frame(&target, vec![Event::PointerMoved(b_release)]);
     assert_eq!(
         target.bank.value(1),
@@ -356,6 +415,52 @@ fn check_handoff(grouped: bool, a: PointerButton, b: PointerButton) {
             .unwrap();
         assert_eq!((saved(1), saved(2)), expected);
     }
+}
+
+#[test]
+fn the_parameter_number_field_keeps_its_normal_click_and_type_edit() {
+    let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
+    let target = install(&handle);
+    let history = handle.view().history_cursor;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut frame = frame_controls(&ctx, &handle, egui::accesskit::Role::SpinButton);
+    let pos = frame(&target, vec![])[0].1.center();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(&target, vec![Event::PointerMoved(pos), button(true)]);
+    frame(&target, vec![button(false)]);
+    frame(&target, vec![]);
+    let key = |key, modifiers, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    frame(
+        &target,
+        vec![
+            key(egui::Key::A, egui::Modifiers::COMMAND, true),
+            key(egui::Key::A, egui::Modifiers::NONE, false),
+            Event::Text("1".into()),
+        ],
+    );
+    frame(
+        &target,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE, true)],
+    );
+    submit(&handle, vec![]);
+    let view = handle.view();
+    assert_eq!(view.history_cursor, history + 1);
+    assert_eq!(
+        view.session.project.insert(target.insert).unwrap().2.params[&1],
+        1.0
+    );
 }
 
 #[test]

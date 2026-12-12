@@ -11,6 +11,7 @@ enum Handoff {
     SeparateClick,
     TailMove,
     SeparateTail,
+    OtherButtonTapped,
     Grouped,
     SecondaryClick,
     ThirdPress,
@@ -29,6 +30,16 @@ fn each_send_keeps_its_release_value_and_undo_step() {
     }
     let clicked = edit_both_sends(Handoff::SecondaryClick, Primary, Secondary);
     assert!(clicked[0] > 1.5 && clicked[1] < 0.9);
+}
+
+#[test]
+fn tapping_another_button_keeps_the_held_send_moving() {
+    for owner in [PointerButton::Primary, PointerButton::Secondary] {
+        assert_eq!(
+            edit_both_sends(Handoff::OtherButtonTapped, Primary, owner),
+            edit_both_sends(Handoff::Separate, Primary, owner)
+        );
+    }
 }
 
 #[test]
@@ -199,7 +210,10 @@ fn edit_both_sends(
             let _ = frame(vec![motion]);
         }
         let _ = frame(press);
-    } else if matches!(handoff, Handoff::Separate | Handoff::SeparateClick) {
+    } else if matches!(
+        handoff,
+        Handoff::Separate | Handoff::SeparateClick | Handoff::OtherButtonTapped
+    ) {
         let _ = frame(release);
         let _ = frame(press);
     } else {
@@ -214,6 +228,23 @@ fn edit_both_sends(
             }
         }
     } else {
+        if handoff == Handoff::OtherButtonTapped {
+            let other = if second_button == Primary {
+                PointerButton::Secondary
+            } else {
+                Primary
+            };
+            let mid = point(2, 0.67);
+            let _ = frame(vec![Event::PointerMoved(mid)]);
+            let _ = frame(vec![button(mid, other, true)]);
+            let _ = frame(vec![button(mid, other, false)]);
+            submit(vec![]);
+            assert_eq!(
+                handle.view().session.project.tracks[0].sends[1].level,
+                1.0,
+                "the other button's release cannot commit the held send"
+            );
+        }
         let _ = frame(vec![Event::PointerMoved(b_release)]);
         let _ = frame(vec![button(b_release, second_button, false)]);
     }

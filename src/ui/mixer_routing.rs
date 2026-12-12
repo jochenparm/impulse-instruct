@@ -490,14 +490,15 @@ impl MixerRouting {
             .max_height(160.0)
             .show(ui, |ui| {
                 for (i, p) in bank.info.iter().enumerate() {
-                    let held = match &mut self.drag {
+                    let (held, owner) = match &mut self.drag {
                         Some(Drag::Param {
                             target: start,
                             id,
                             value,
+                            button,
                             ..
-                        }) if *id == p.id && start.same_instance(&target) => Some(value),
-                        _ => None,
+                        }) if *id == p.id && start.same_instance(&target) => (Some(value), *button),
+                        _ => (None, None),
                     };
                     let before = bank.value(i);
                     let mut value = held.as_deref().copied().unwrap_or(before);
@@ -514,6 +515,7 @@ impl MixerRouting {
                     );
                     let button = pressed_slider_button(&rail, handle, target.epoch);
                     if let Some(draft) = held {
+                        slider_handoff::continue_drag(&rail, owner);
                         if rail.changed() && target.preview(handle, p.id, value) {
                             *draft = value;
                         }
@@ -567,20 +569,21 @@ impl MixerRouting {
                     let Some(send) = send else {
                         return;
                     };
-                    let held = match &mut self.drag {
+                    let (held, owner) = match &mut self.drag {
                         Some(Drag::Send {
                             epoch,
                             track: t,
                             target,
                             level,
+                            button,
                             ..
                         }) if *epoch == seen.epoch
                             && *t == track.id
                             && Arc::ptr_eq(&target.allocation, &send.allocation) =>
                         {
-                            Some(level)
+                            (Some(level), *button)
                         }
-                        _ => None,
+                        _ => (None, None),
                     };
                     let mut level = held.as_deref().copied().flatten().unwrap_or(send.level);
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
@@ -590,6 +593,7 @@ impl MixerRouting {
                     );
                     let button = pressed_slider_button(&rail, seen.handle, seen.epoch);
                     if let Some(draft) = held {
+                        slider_handoff::continue_drag(&rail, owner);
                         if rail.changed() {
                             *draft = Some(level);
                         }
