@@ -10,8 +10,10 @@
 //! so no edit can leave a note hanging.
 
 mod modulation;
+mod ordering;
 mod tempo;
 
+use ordering::Queued;
 use tempo::next_tempo_change;
 pub use tempo::{bpm_at, pace_at, samples_between};
 
@@ -250,8 +252,9 @@ struct Attack {
 /// A fixed-capacity event list: pushing never allocates; when full, events
 /// are counted as dropped.
 pub struct Events {
-    list: Vec<OutEvent>,
-    live_attacks: Vec<OutEvent>,
+    list: Vec<Queued>,
+    output: Vec<OutEvent>,
+    live_attacks: Vec<Queued>,
     // Key and pedal releases from a route whose snapshot has already left.
     late_live_releases: Vec<(u64, OutEvent)>,
     // Outgoing notes belong to the old plugin plan, even when both projects
@@ -273,6 +276,7 @@ impl Events {
     pub fn with_capacity(capacity: usize) -> Events {
         Events {
             list: Vec::with_capacity(capacity),
+            output: Vec::with_capacity(capacity),
             live_attacks: Vec::with_capacity(capacity),
             late_live_releases: Vec::with_capacity(capacity),
             // The current snapshot and one mid-block switch can each retire a project.
@@ -287,9 +291,9 @@ impl Events {
         }
     }
 
-    fn push(&mut self, event: OutEvent) -> bool {
+    fn push(&mut self, event: impl Into<Queued>) -> bool {
         if self.list.len() < self.list.capacity() {
-            self.list.push(event);
+            self.list.push(event.into());
             true
         } else {
             self.dropped += 1;
@@ -321,15 +325,18 @@ impl Events {
     pub fn add(&mut self, mut event: OutEvent) {
         if let EventKind::Expression(expression) = &mut event.kind {
             expression.order = self.controls.len() + self.list.len();
-            if expression.releases_notes() {
-                self.push(event);
-            } else if self.controls.len() < self.controls.capacity() {
-                self.controls.push(event);
-            } else {
-                self.dropped += 1;
+            if !expression.releases_notes() {
+                if self.controls.len() < self.controls.capacity() {
+                    self.controls.push(event);
+                } else {
+                    self.dropped += 1;
+                }
+                return;
             }
-        } else {
-            self.push(event);
+        }
+        // Public callers may inspect an admitted event before sorting.
+        if self.push(event) {
+            self.output.push(event);
         }
     }
 
@@ -390,7 +397,9 @@ impl Events {
         }
         let waiting = self.plan_epoch.is_some_and(|plan| plan < epoch);
         let first_live = self.list.len();
-        for (owner, event) in live {
+        let mut saw_press = false;
+        let mut may_tap = false;
+        for (index, (owner, event)) in live.enumerate() {
             if owner != epoch {
                 let releases = matches!(event.kind, EventKind::NoteOff { .. })
                     || matches!(event.kind, EventKind::Expression(e) if e.releases_notes());
@@ -408,12 +417,17 @@ impl Events {
             if waiting || (!press && !self.waiting_keys.is_empty()) {
                 self.update_waiting_key(event, waiting);
             }
-            if !pending_offs.is_empty() && matches!(event.kind, EventKind::NoteOn { .. }) {
+            let later_up = saw_press && matches!(event.kind, EventKind::NoteOff { .. });
+            saw_press |= press;
+            may_tap |= later_up;
+            if press && !pending_offs.is_empty() {
                 if self.live_attacks.len() < self.list.capacity() {
-                    self.live_attacks.push(event);
+                    self.live_attacks.push(Queued::live(event, index));
                 } else {
                     self.dropped += 1;
                 }
+            } else if press || later_up {
+                self.push(Queued::live(event, index));
             } else {
                 self.add(event);
             }
@@ -436,16 +450,19 @@ impl Events {
         // Sequenced attacks have not yet been added to this block.
         if self.plan_epoch == Some(epoch) && !self.waiting_keys.is_empty() {
             for i in first_live..self.list.len() {
-                let event = self.list[i];
+                let event = self.list[i].event;
                 if matches!(event.kind, EventKind::NoteOn { vel: 1.., .. }) {
                     self.update_waiting_key(event, false);
                 }
             }
         }
+        if may_tap {
+            Queued::order_live(&mut self.list[first_live..]);
+        }
     }
 
-    /// Order by frame; at one frame notes end first, then parameters
-    /// change, then notes start (with the new values).
+    /// At each frame, prior notes end before parameter changes. Live taps
+    /// keep the key-up after the press that sounded at that same frame.
     pub fn sort(&mut self) {
         // A burst of controller values cannot take the slots a later piece of
         // this block needs for its notes or for restoring a plugin parameter.
@@ -453,39 +470,22 @@ impl Events {
             .controls
             .len()
             .min(self.list.capacity() - self.list.len());
-        self.list.extend_from_slice(&self.controls[..take]);
+        self.list
+            .extend(self.controls[..take].iter().copied().map(Queued::from));
         self.dropped += (self.controls.len() - take) as u32;
         self.controls.clear();
-        Self::sort_slice(&mut self.list);
+        Queued::sort(&mut self.list);
+        self.publish();
     }
 
-    fn sort_slice(list: &mut [OutEvent]) {
-        list.sort_unstable_by_key(|e| {
-            let (rank, order) = match e.kind {
-                EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
-                EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
-                    (1, 0)
-                }
-                EventKind::Param { .. } => (2, 0),
-                EventKind::Expression(expression) => {
-                    let rank = match expression.message {
-                        Msg::Control { controller: 0, .. } => 3,
-                        Msg::Control { controller: 32, .. } => 4,
-                        Msg::Program { .. } => 5,
-                        _ => 6,
-                    };
-                    (rank, expression.order)
-                }
-                EventKind::ModParam { value: Some(_), .. }
-                | EventKind::ModCc { value: Some(_), .. } => (6, 0),
-                EventKind::NoteOn { pitch, .. } => (7, usize::from(pitch)),
-            };
-            (e.frame, rank, e.track, order)
-        });
+    fn publish(&mut self) {
+        self.output.clear();
+        self.output
+            .extend(self.list.iter().map(|entry| entry.event));
     }
 
     pub fn as_slice(&self) -> &[OutEvent] {
-        &self.list
+        &self.output
     }
 
     fn make_room_for_releases(&mut self, releases: usize) {
@@ -493,9 +493,9 @@ impl Events {
         if shortage == 0 {
             return;
         }
-        let parameter = |event: &OutEvent| {
+        let parameter = |entry: &Queued| {
             matches!(
-                event.kind,
+                entry.event.kind,
                 EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. }
             )
         };
@@ -527,7 +527,7 @@ impl Events {
         epoch: u64,
         change: Option<(u32, u64)>,
     ) -> impl Iterator<Item = (u64, OutEvent)> + '_ {
-        let mut playing = self.list.iter().copied().peekable();
+        let mut playing = self.output.iter().copied().peekable();
         let mut retired = self.retired.iter().copied().peekable();
         let sequenced = std::iter::from_fn(move || {
             if let Some((_, release)) = retired.peek()
@@ -552,9 +552,9 @@ impl Events {
     ) -> &[OutEvent] {
         let handover = change.is_some_and(|(_, next)| next != epoch);
         if plan != epoch || handover {
-            self.list.retain(|e| match e.kind {
+            self.list.retain(|entry| match entry.event.kind {
                 EventKind::Expression(_) | EventKind::NoteOn { .. } | EventKind::NoteOff { .. } => {
-                    epoch_at(e.frame, epoch, change) == plan
+                    epoch_at(entry.event.frame, epoch, change) == plan
                 }
                 _ => true,
             });
@@ -568,14 +568,19 @@ impl Events {
         // events from that snapshot can have survived the epoch filter above.
         let room = self.list.capacity() - self.list.len();
         self.dropped += late.saturating_sub(room) as u32;
-        self.list
-            .extend(self.late_live_releases.drain(..).take(room).map(|(_, e)| e));
+        self.list.extend(
+            self.late_live_releases
+                .drain(..)
+                .take(room)
+                .map(|(_, e)| Queued::from(e)),
+        );
         let count = self.list.len();
         let take = self.plan_offs.len().min(self.list.capacity() - count);
-        self.list.extend(self.plan_offs.drain(..take));
+        self.list
+            .extend(self.plan_offs.drain(..take).map(Queued::from));
         for (_, release) in self.retired.drain(..) {
             if self.list.len() < self.list.capacity() {
-                self.list.push(release);
+                self.list.push(release.into());
             } else {
                 debug_assert!(self.plan_offs.len() < MAX_SOUNDING);
                 self.plan_offs.push(OutEvent {
@@ -598,17 +603,23 @@ impl Events {
                         frame: 0,
                         track,
                         kind: EventKind::NoteOn { pitch, vel },
-                    }),
+                    })
+                    .map(Queued::from),
             );
         }
         if late > 0 || self.list.len() != count {
-            Self::sort_slice(&mut self.list);
+            Queued::sort(&mut self.list);
+            self.publish();
+        } else if self.output.len() != count {
+            // Filtering an outgoing epoch removed entries without adding any.
+            self.publish();
         }
         self.as_slice()
     }
 
     pub fn clear(&mut self) {
         self.list.clear();
+        self.output.clear();
         self.retired.clear();
         self.late_live_releases.clear();
         self.controls.clear();
