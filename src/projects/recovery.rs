@@ -100,7 +100,7 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
             return Ok((None, disk));
         }
         // Validate the working folder before considering its differences from Git.
-        let content = read(&disk)?;
+        let mut content = read(&disk)?;
         let offline = offline_revision(dir)?;
         let mut entry = offline
             .as_ref()
@@ -156,15 +156,17 @@ pub(super) fn recover(git: &Git, history: bool) -> Result<(Option<Recovered>, Fi
                 {
                     step = None;
                 }
-                head = Some(transaction::record_folder_at(
+                let (new_head, effective, recovered_content) = transaction::record_folder_at(
                     git,
                     &disk,
                     head.as_deref(),
                     &entry,
                     unix_now(),
                     step,
-                )?);
-                super::baseline::apply(&mut disk)?;
+                )?;
+                head = Some(new_head);
+                disk = effective;
+                content = recovered_content;
             }
         }
         remove_leftovers(leftovers)?;

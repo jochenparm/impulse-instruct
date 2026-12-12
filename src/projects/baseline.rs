@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::folder::{Files, is_local};
+use super::git::{Fail, Git};
+use crate::model::StripRef;
 
 pub(super) const FILE: &str = "local/history-baseline.json";
 pub(super) const REFS: &str = "refs/kapellmeister/before";
@@ -13,8 +15,45 @@ pub(super) const REFS: &str = "refs/kapellmeister/before";
 #[derive(Serialize, Deserialize)]
 struct BeforeImage {
     source: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paths: Option<BTreeMap<String, Source>>,
+
     // Only the project files containing a newly observed knob or sound.
     values: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Source {
+    hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<(StripRef, String)>,
+}
+
+// The same state-file name can belong to a different plugin after an outside edit.
+fn sources(
+    files: &Files,
+    values: &BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Source>, String> {
+    let mut owners = BTreeMap::new();
+    if values.keys().any(|path| path.starts_with("states/")) {
+        let project = super::folder::read_project(files)?;
+        for (slot, (strip, name, _)) in crate::engine::supervisor::all_slots(&project) {
+            owners.insert(super::folder::state_path(slot), (strip, name.to_owned()));
+        }
+    }
+    Ok(values
+        .keys()
+        .map(|path| {
+            let hash = super::working_file::digest(files.get(path).map(Vec::as_slice));
+            (
+                path.clone(),
+                Source {
+                    hash,
+                    plugin: owners.remove(path),
+                },
+            )
+        })
+        .collect())
 }
 
 fn tracked(files: &Files) -> impl Iterator<Item = (&String, &Vec<u8>)> {
@@ -53,24 +92,41 @@ pub(super) fn between(
     }
     serde_json::to_vec(&BeforeImage {
         source: digest(original),
+        paths: Some(sources(original, &values)?),
         values,
     })
     .map(Some)
     .map_err(|why| why.to_string())
 }
 
-/// Outside changes invalidate the old observation. The folder itself stays authoritative.
+/// Apply each observation only while its source file and plugin still match.
 pub(super) fn apply(files: &mut Files) -> Result<(), String> {
     let Some(bytes) = files.remove(FILE) else {
         return Ok(());
     };
     let before: BeforeImage = serde_json::from_slice(&bytes).map_err(|why| why.to_string())?;
-    if before.source != digest(files) {
+    overlay(before, files)
+}
+
+fn overlay(before: BeforeImage, files: &mut Files) -> Result<(), String> {
+    let current = if before.paths.is_some() {
+        sources(files, &before.values)?
+    } else if before.source == digest(files) {
+        BTreeMap::new()
+    } else {
         return Ok(());
-    }
+    };
     for (path, value) in before.values {
         if is_local(&path) || !super::transaction::project_path(&path)? {
             return Err(format!("Invalid before-image path {path}"));
+        }
+        if let Some(paths) = &before.paths {
+            let source = paths
+                .get(&path)
+                .ok_or_else(|| format!("Missing before-image source for {path}"))?;
+            if current.get(&path) != Some(source) {
+                continue;
+            }
         }
         if let Some(value) = value {
             files.insert(path, STANDARD.decode(value).map_err(|why| why.to_string())?);
@@ -79,6 +135,31 @@ pub(super) fn apply(files: &mut Files) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Older images recorded one digest for the entire tree. The saved Git blob and
+/// its original commit supply the per-file preconditions when that tree changed.
+pub(super) fn apply_recovered(
+    git: &Git,
+    head: Option<&str>,
+    files: &mut Files,
+) -> Result<(), Fail> {
+    let Some(bytes) = files.remove(FILE) else {
+        return Ok(());
+    };
+    let mut before: BeforeImage = serde_json::from_slice(&bytes).map_err(|why| why.to_string())?;
+    if before.paths.is_none()
+        && before.source != digest(files)
+        && let Some(head) = head
+        && let Some(blob) = git.reference(&format!("{REFS}/{head}"))?
+        && git.run(&["cat-file", "blob", &blob])? == bytes
+    {
+        let original = git.read_tree(head)?;
+        if before.source == digest(&original) {
+            before.paths = Some(sources(&original, &before.values)?);
+        }
+    }
+    overlay(before, files).map_err(Into::into)
 }
 
 /// Recognize a materialized before-image only if the journal's ref vouches for it.
