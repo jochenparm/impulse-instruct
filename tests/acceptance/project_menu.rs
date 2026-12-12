@@ -76,17 +76,25 @@ fn project_menu(ui: &'static str) {
     let original = project(&app);
 
     app.key("ctrl+s");
+    app.by_id("project.dialog.checkpoint");
+    click(&app, "project.dialog.dismiss");
+    app.until("the checkpoint dialog is closed", 5.0, |a| {
+        a.tree()
+            .by_id("project.dialog.checkpoint")
+            .is_none()
+            .then_some(())
+    });
+
+    click(&app, "project.menu");
+    click(&app, "project.checkpoint");
     confirm_name(&app, "checkpoint", "First take");
-    app.until(
-        "the shortcut named a checkpoint in the original",
-        10.0,
-        |a| {
-            (listing(a)["current"]["checkpoints"] == json!(["First take"])
-                && !a.tree().by_id("project.menu")?.disabled)
-                .then_some(())
-        },
-    );
-    app.key("ctrl+shift+s");
+    app.until("the menu named a checkpoint in the original", 10.0, |a| {
+        (listing(a)["current"]["checkpoints"] == json!(["First take"])
+            && !a.tree().by_id("project.menu")?.disabled)
+            .then_some(())
+    });
+    click(&app, "project.menu");
+    click(&app, "project.duplicate");
     confirm_name(&app, "duplicate", "Alternate");
     ready(&app, &display, "Alternate");
     assert_eq!(project(&app), original);
