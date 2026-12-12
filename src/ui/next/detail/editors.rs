@@ -152,10 +152,19 @@ fn toolbar(ui: &mut Ui, id: &str, controls: impl FnOnce(&mut Ui)) {
         .id_salt(id)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 controls(ui);
             });
+            if let Some(focus) = ui
+                .memory(|m| m.focused())
+                .and_then(|id| ui.ctx().read_response(id))
+                && focus.gained_focus()
+                && row.response.rect.contains(focus.rect.center())
+                && !ui.clip_rect().contains_rect(focus.rect)
+            {
+                focus.scroll_to_me(Some(egui::Align::Center));
+            }
         });
 }
 
@@ -223,7 +232,13 @@ pub(super) fn show(
                 ..Default::default()
             })
             .show(ui, |ui| {
+                // Three pickers plus Fold need roughly four combo widths.
+                let compact_pitch =
+                    ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
                 toolbar(ui, "clip.header", |ui| {
+                    if compact_pitch && editors.mode == Mode::Roll {
+                        editors.roll.tools.launcher(ui, &ctx);
+                    }
                     super::tabs(ui, selection, view, track, tick);
                     editors.header.name(ui, &ctx);
                     super::note(ui, &track.name);
@@ -323,9 +338,13 @@ pub(super) fn show(
                 });
                 match editors.mode {
                     Mode::Roll => {
-                        toolbar(ui, "clip.pitch_tools", |ui| {
-                            editors.roll.tools.show(ui, &ctx)
-                        });
+                        if compact_pitch || editors.roll.tools.open {
+                            editors.roll.tools.dialog(ui, &ctx);
+                        } else {
+                            toolbar(ui, "clip.pitch_tools", |ui| {
+                                editors.roll.tools.show(ui, &ctx)
+                            });
+                        }
                         editors
                             .roll
                             .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid)

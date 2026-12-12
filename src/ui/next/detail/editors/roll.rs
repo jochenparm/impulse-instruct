@@ -177,7 +177,17 @@ impl Roll {
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
             + ui.spacing().item_spacing.y;
-        let height = (ui.available_height() - inspector).max(tokens::ROW_HEIGHT);
+        // In a short Detail, give empty inspector space to the keys. The canvas
+        // tooltip also explains selection, and selecting a note brings its fields back.
+        let available = ui.available_height();
+        let octave = tokens::SPACE_XL + tokens::SPACE_MD * 8.0;
+        let show_inspector = !self.selected.is_empty() || available >= inspector + octave;
+        let height = if show_inspector {
+            (available - inspector).max(octave.min(available))
+        } else {
+            available
+        }
+        .max(tokens::ROW_HEIGHT);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         let keys = tokens::SPACE_XXXL.min(outer.width() / 4.0);
@@ -283,6 +293,7 @@ impl Roll {
             );
         }
         if !self.selected.is_empty()
+            && !self.tools.open
             && !ui.ctx().text_edit_focused()
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete))
@@ -545,7 +556,9 @@ impl Roll {
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.motion = None;
         }
-        self.inspector(ui, ctx);
+        if show_inspector {
+            self.inspector(ui, ctx);
+        }
     }
 
     fn inspector(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
