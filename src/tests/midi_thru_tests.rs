@@ -454,6 +454,7 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         Author::Api,
         "Open",
         journal,
+        None,
     );
     let refused = open.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(refused, Err(crate::conductor::TAKE_PENDING));

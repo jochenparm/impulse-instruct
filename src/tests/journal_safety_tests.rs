@@ -129,6 +129,79 @@ fn recovery_bootstraps_the_whole_offline_folder_even_with_an_unborn_branch() {
 }
 
 #[test]
+fn returning_git_keeps_the_complete_current_step_and_saves_moves_to_older_offline_edits() {
+    if !have_git() {
+        return;
+    }
+    let root = test_dir("live-history-return");
+    let dir = root.join("project");
+    let wait = Duration::from_secs(15);
+    let journal = Journal::start_with(
+        dir.clone(),
+        JournalOpts {
+            git_bin: root.join("journal-git"),
+            ..Default::default()
+        },
+    );
+    let (h, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    h.attach_journal(journal.sender());
+    let (source, states) = project_with_sound();
+    h.open(source, states.clone(), Author::User, "Keys")
+        .recv_timeout(wait)
+        .unwrap();
+    let tempo = |bpm| {
+        h.submit(tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo { bpm }],
+        ))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+        h.view().current_step
+    };
+    let first = tempo(111.0);
+    let second = tempo(122.0);
+    journal.flush(wait).unwrap();
+    assert!(!journal.status().history_enabled);
+    write_script(&root, "journal-git", "#!/bin/sh\nexec git \"$@\"\n");
+    wait_until("full history root", wait, || {
+        journal.status().history_enabled
+    });
+    assert_eq!(
+        git_out(&dir, &["show", "main:states/instrument-0.state"]),
+        "my sound"
+    );
+    assert!(git_ok(
+        &dir,
+        &["cat-file", "-e", "main:tracks/0/track.json"]
+    ));
+    assert!(git_out(&dir, &["log", "-1", "--format=%B"]).contains(&format!("Step: {second}")));
+    tempo(133.0);
+    journal.flush(wait).unwrap();
+    assert_eq!(git_out(&dir, &["rev-list", "--count", "main"]).trim(), "2");
+    h.go_to(first).recv_timeout(wait).unwrap().unwrap();
+    journal.flush(wait).unwrap();
+    assert_eq!(h.view().session.project.tempo.bpm, 111.0);
+    assert!(
+        journal
+            .status()
+            .history_off_reason
+            .as_deref()
+            .is_some_and(|why| why.contains("Reopen"))
+    );
+    assert!(!journal.status().history_enabled);
+    tempo(144.0);
+    journal.flush(wait).unwrap();
+    journal.close(None, wait);
+    let rec = reopen_repo(&dir).unwrap().unwrap();
+    assert_eq!(rec.content.project.tempo.bpm, 144.0);
+    assert_eq!(rec.content.states, states);
+    assert_eq!(git_out(&dir, &["rev-list", "--count", "main"]).trim(), "3");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn recovery_keeps_offline_edits_and_git_ancestry_when_history_returns() {
     if !have_git() {
         return;

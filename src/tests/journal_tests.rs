@@ -357,26 +357,26 @@ fn conductor_commits_edits_undo_redo_and_open_with_synthetic_authors() {
     let st = journal.status();
     assert!(st.history_enabled);
     assert_eq!(st.last_error, None);
-    assert_eq!(st.committed, 5);
+    assert_eq!(st.committed, 4);
 
     let log = git_out(&dir, &["log", "--format=%an <%ae> %cn | %s"]);
     let rows: Vec<&str> = log.lines().collect();
-    assert_eq!(rows.len(), 5, "{log}");
+    assert_eq!(rows.len(), 4, "{log}");
     assert_eq!(
         rows[0],
         "You <you@kapellmeister.invalid> Kapellmeister | Open another"
     );
     assert_eq!(
         rows[1],
-        "You <you@kapellmeister.invalid> Kapellmeister | redo Producer pattern"
-    );
-    assert_eq!(
-        rows[3],
         "Producer <producer@agents.kapellmeister.invalid> Kapellmeister | Producer pattern"
     );
     assert_eq!(
-        rows[4],
+        rows[2],
         "You <you@kapellmeister.invalid> Kapellmeister | Add Drums"
+    );
+    assert_eq!(
+        rows[3],
+        "You <you@kapellmeister.invalid> Kapellmeister | New project"
     );
 
     let tracked = git_out(&dir, &["ls-files"]);
@@ -580,7 +580,7 @@ exec git \"$@\"
         handle.redo().recv_timeout(Duration::from_secs(5)).unwrap(),
         Some("Tempo 9".into())
     );
-    // 12 commits * 150 ms = 1.8 s on the journal thread; conductor stays instant.
+    // Each commit stalls the journal. Undo and Redo must still complete in memory.
     assert!(
         started.elapsed() < Duration::from_millis(250),
         "conductor waited {:?} on a stalled journal",
@@ -588,9 +588,9 @@ exec git \"$@\"
     );
 
     journal.flush(Duration::from_secs(15)).unwrap();
-    assert_eq!(journal.status().committed, 12);
+    assert_eq!(journal.status().committed, 11);
     let count = git_out(&repo, &["rev-list", "--count", "HEAD"]);
-    assert_eq!(count.trim(), "12");
+    assert_eq!(count.trim(), "11");
 
     journal.close(None, Duration::from_secs(5));
     let _ = std::fs::remove_dir_all(dir);

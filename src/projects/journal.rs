@@ -46,6 +46,14 @@ pub struct JournalStep {
     pub sounds: Option<crate::conductor::history::Sounds>,
 }
 
+type StepLoaded = Box<dyn FnOnce(Result<crate::conductor::history::Snapshot, String>) + Send>;
+
+pub struct SourceStep {
+    pub(crate) id: u64,
+    pub(crate) parent: u64,
+    pub(crate) done: Box<dyn FnOnce(crate::conductor::history::Snapshot) + Send>,
+}
+
 /// Events handed to the journal thread without blocking the caller.
 pub enum JournalEvent {
     Landed {
@@ -62,6 +70,7 @@ pub enum JournalEvent {
     },
     Settled(SettledState),
     Departing {
+        extra: SourceStep,
         rev: u64,
         sounds: Receiver<SoundUpdate>,
         deadline: Instant,
@@ -81,6 +90,8 @@ pub enum JournalEvent {
         reply: Sender<Result<(), String>>,
     },
     ReadForReopen(Sender<Result<Content, String>>),
+    History(Sender<Result<Option<super::history::SavedHistory>, String>>),
+    LoadStep(u64, StepLoaded),
     Flush(Sender<Result<(), String>>),
     /// A checkpoint labelled "Close session" (with the states of a revision,
     /// if given), then the thread ends.
@@ -175,6 +186,10 @@ impl Journal {
         let recovered = Arc::new(OnceLock::new());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            pending_steps: Default::default(),
+            live_step: None,
+            resume_on_open: false,
+            catalog: Default::default(),
             git: Git {
                 bin: opts.git_bin.clone(),
                 dir,
@@ -243,6 +258,14 @@ impl JournalHandle {
         self.tx.clone()
     }
 
+    pub(super) fn history(&self) -> Result<Option<super::history::SavedHistory>, String> {
+        let (reply, rx) = bounded(1);
+        self.tx
+            .send(JournalEvent::History(reply))
+            .map_err(|_| WRITER_STOPPED.to_owned())?;
+        rx.recv().map_err(|_| WRITER_STOPPED.to_owned())?
+    }
+
     pub(super) fn read_for_reopen(&self) -> Result<Content, String> {
         let (reply, result) = bounded(1);
         self.tx
@@ -274,7 +297,11 @@ impl JournalHandle {
                 entry: own_entry(0, label),
                 opened: Some(content.states.clone()),
                 restored: false,
-                step: None,
+                step: Some(JournalStep {
+                    id: 0,
+                    parent: None,
+                    sounds: None,
+                }),
             })
             .map_err(|e| e.to_string())?;
         self.flush(DEFAULT_GIT_TIMEOUT)
@@ -376,7 +403,19 @@ fn dormant_handle(dir: PathBuf, reason: String) -> JournalHandle {
     }
 }
 
+struct QueuedStep {
+    step: JournalStep,
+    entry: LogEntry,
+    next: Files,
+    restored: bool,
+    opening: bool,
+}
+
 struct Worker {
+    pending_steps: std::collections::VecDeque<QueuedStep>,
+    live_step: Option<u64>,
+    resume_on_open: bool,
+    catalog: super::history::Catalog,
     git: Git,
     opts: JournalOpts,
     history_enabled: bool,
@@ -441,13 +480,15 @@ impl Worker {
                         self.read_only = false;
                         self.last_session = None;
                         self.missed.clear();
+                        self.pending_steps.clear();
                         self.status
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
                             .reopen_required = false;
                         self.record_outcome(Ok(()));
                     }
-                    if opened.is_some() || restored {
+                    let opening = opened.is_some();
+                    if step.is_none() && (opening || restored) {
                         // History moves on: what was held back is kept first.
                         self.commit_all("Keep plugin sounds");
                     }
@@ -473,15 +514,22 @@ impl Worker {
                     self.playing = session.perf.playing;
                     self.last_rev = entry.rev;
                     self.last_session = Some(*session);
-                    let mut entries = vec![entry];
-                    if step.is_none() && rx.len() >= FOLD_AT {
-                        self.fold(&rx, &mut entries);
+                    self.live_step = step.as_ref().map(|s| s.id);
+                    if let Some(step) = step.filter(|_| self.history_enabled && self.writable()) {
+                        let outcome = self.record_step(step, entry, opening, restored);
+                        self.record_outcome(outcome);
+                    } else {
+                        let mut entries = vec![entry];
+                        if rx.len() >= FOLD_AT {
+                            self.fold(&rx, &mut entries);
+                        }
+                        self.commit_landed(entries);
                     }
-                    self.commit_landed(entries);
                 }
                 JournalEvent::Transport { playing } => self.playing = playing,
                 JournalEvent::Settled(event) => self.settled(event),
                 JournalEvent::Departing {
+                    extra,
                     rev,
                     sounds,
                     deadline,
@@ -490,7 +538,33 @@ impl Worker {
                         && let Some(source) = &self.last_session
                         && let Ok(update) = sounds.recv_deadline(deadline)
                     {
+                        let previous = self.known.states.clone();
                         update.apply(&source.project, &mut self.known);
+                        if self.known.states != previous {
+                            let snapshot = crate::conductor::history::Snapshot::new(
+                                source.project.clone(),
+                                self.known.states.clone(),
+                            );
+                            if self.history_enabled
+                                && self.writable()
+                                && self.catalog.cursor == Some(extra.parent)
+                            {
+                                let step = JournalStep {
+                                    id: extra.id,
+                                    parent: Some(extra.parent),
+                                    sounds: None,
+                                };
+                                self.committed_states = self.known.states.clone();
+                                let result = self.record_step(
+                                    step,
+                                    own_entry(rev, "Capture plugin sounds"),
+                                    false,
+                                    false,
+                                );
+                                self.record_outcome(result);
+                            }
+                            (extra.done)(snapshot);
+                        }
                         self.states_given = true;
                     }
                 }
@@ -535,6 +609,21 @@ impl Worker {
                 } => {
                     let result = self.duplicate(&session, states, &path);
                     let _ = reply.send(result);
+                }
+                JournalEvent::History(reply) => {
+                    let result = if self.history_enabled && self.writable() {
+                        self.catalog.opened(&self.git).map_err(String::from)
+                    } else {
+                        Ok(None)
+                    };
+                    let _ = reply.send(result);
+                }
+                JournalEvent::LoadStep(id, done) => {
+                    done(if self.history_enabled {
+                        self.catalog.snapshot(&self.git, id).map_err(String::from)
+                    } else {
+                        Err("Project history is unavailable".into())
+                    });
                 }
                 JournalEvent::ReadForReopen(reply) => {
                     let result = self.read_for_reopen();
@@ -594,6 +683,12 @@ impl Worker {
         match recover(&self.git, self.history_enabled) {
             Ok((rec, files)) => {
                 self.prev_files = files;
+                if let Err(fail) =
+                    self.load_catalog(rec.as_ref().and_then(|r| r.head_oid.as_deref()))
+                {
+                    self.record_outcome(Err(fail));
+                    return;
+                }
                 self.adopt(rec);
             }
             Err(Halt::Foreign(why)) => {
@@ -617,6 +712,163 @@ impl Worker {
                 self.retry_at = Instant::now() + self.retry_wait;
                 self.retry_wait = (self.retry_wait * 2).min(RETRY_MAX);
             }
+        }
+    }
+
+    fn load_catalog(&mut self, head: Option<&str>) -> Result<(), Fail> {
+        self.catalog = if let Some(head) = head.filter(|_| self.history_enabled) {
+            super::history::Catalog::read(&self.git, head)?
+        } else {
+            Default::default()
+        };
+        Ok(())
+    }
+
+    fn record_step(
+        &mut self,
+        step: JournalStep,
+        entry: LogEntry,
+        opening: bool,
+        restored: bool,
+    ) -> Result<(), Fail> {
+        let session = self.last_session.as_ref().expect("landed session");
+        let content = Content::of(
+            &session.project,
+            &session.perf,
+            self.committed_states.clone(),
+        );
+        self.pending_steps.push_back(QueuedStep {
+            step,
+            entry,
+            opening,
+            restored,
+            next: super::folder::files(&content)?,
+        });
+        self.drain_steps()
+    }
+
+    fn drain_steps(&mut self) -> Result<(), Fail> {
+        while let Some(mut pending) = self.pending_steps.pop_front() {
+            let outcome = match self.write_step(&mut pending) {
+                Err(Fail::Unavailable(why)) if self.history_enabled => {
+                    self.history_off(why);
+                    self.write_step(&mut pending)
+                }
+                outcome => outcome,
+            };
+            if let Err(why) = outcome {
+                self.pending_steps.push_front(pending);
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_step(&mut self, pending: &mut QueuedStep) -> Result<(), Fail> {
+        use super::transaction::StepWrite;
+        self.retry_pending()?;
+        let QueuedStep {
+            step,
+            entry,
+            next,
+            restored,
+            opening,
+        } = pending;
+        let restored = *restored;
+        // A step from the plain-folder session can still be in the conductor's memory
+        // after Git resumes. Preserve that snapshot in the folder until a fresh Open
+        // installs IDs from the complete durable history.
+        if self.history_enabled && self.catalog.cursor != Some(step.id) {
+            let known = self.catalog.oid(step.id).is_ok();
+            if restored != known {
+                self.suspend_history_until_open();
+            }
+        }
+        if !self.history_enabled {
+            let write = super::transaction::write_offline(
+                &self.git,
+                &self.prev_files,
+                next,
+                entry,
+                self.opts.timestamp.unwrap_or_else(unix_now),
+                step.id,
+            );
+            if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
+                self.prev_files.clone_from(next);
+            }
+            return write;
+        }
+        if self.catalog.cursor == Some(step.id) {
+            return Ok(());
+        }
+        if *opening && step.parent.is_none() {
+            step.parent = self.catalog.cursor;
+        }
+        let mut choices = std::collections::BTreeMap::new();
+        let operation = if restored {
+            let target = self.catalog.oid(step.id)?.to_owned();
+            choices = self.catalog.choices_at(step.id);
+            let from = self
+                .catalog
+                .cursor
+                .ok_or("Missing source step".to_owned())?;
+            // The checked commit supplies the durable project. Live performance is local.
+            let tracked = self.git.read_tree(&target)?;
+            next.retain(|p, _| is_local(p));
+            next.extend(tracked);
+            StepWrite::Move {
+                id: step.id,
+                target,
+                keep: self.catalog.leaf(from).then_some(from),
+                choices: choices.clone(),
+            }
+        } else {
+            if step.parent != self.catalog.cursor {
+                return Err("The cursor's durable parent changed".to_owned().into());
+            }
+            StepWrite::Land {
+                id: step.id,
+                parent: step.parent,
+            }
+        };
+        let write = super::transaction::write_step(
+            &self.git,
+            &self.prev_files,
+            next,
+            self.head_oid.as_deref(),
+            entry,
+            self.opts.timestamp.unwrap_or_else(unix_now),
+            operation,
+        );
+        if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
+            self.prev_files.clone_from(next);
+        }
+        match write {
+            Ok(Some(oid)) => {
+                self.head_oid = Some(oid.clone());
+                if restored {
+                    self.catalog.moved(step.id, choices);
+                } else {
+                    self.catalog.insert(
+                        step.id,
+                        step.parent,
+                        oid,
+                        entry.author.clone(),
+                        entry.label.clone(),
+                        entry.rev,
+                    );
+                }
+                self.gc_due = true;
+                if !restored {
+                    self.status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .committed += 1;
+                }
+                Ok(())
+            }
+            Err(why) => Err(why),
+            Ok(None) => Err("Missing durable history step".to_owned().into()),
         }
     }
 
@@ -867,6 +1119,12 @@ impl Worker {
 
     fn read_for_reopen(&mut self) -> Result<Content, String> {
         self.reopening = false;
+        if self.resume_on_open {
+            self.resume_on_open = false;
+            self.live_step = None;
+            self.retry_at = Instant::now();
+            self.check_history();
+        }
         let (snapshot, files) = recover(&self.git, self.history_enabled).map_err(String::from)?;
         let saved = snapshot.ok_or("The project folder has no saved state")?;
         if self.history_enabled {
@@ -876,6 +1134,7 @@ impl Worker {
                 .unwrap_or_else(|e| e.into_inner())
                 .checkpoints = checkpoints;
         }
+        self.load_catalog(saved.head_oid.as_deref())?;
         self.prev_files = files;
         self.head_oid = saved.head_oid;
         self.reopening = true;
@@ -965,6 +1224,7 @@ impl Worker {
                 .outcome()
                 .and(Err("The project is waiting for recovery".into()));
         }
+        self.drain_steps()?;
         self.retry_pending()?;
         let rev = session.project.rev;
         self.last_rev = rev;
@@ -1001,6 +1261,9 @@ impl Worker {
                 }
                 return Err(fail.into());
             }
+            if let Some(id) = self.catalog.cursor {
+                self.catalog.checkpoint(name, id);
+            }
             self.status
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1017,19 +1280,51 @@ impl Worker {
             self.committed_states.clone(),
         );
         let next = super::folder::files(&content)?;
-        let write = super::transaction::write(
-            &self.git,
-            self.history_enabled,
-            &self.prev_files,
-            &next,
-            self.head_oid.as_deref(),
-            entry,
-            self.opts.timestamp.unwrap_or_else(unix_now),
-        );
+        let timestamp = self.opts.timestamp.unwrap_or_else(unix_now);
+        let write = if let Some(id) = self.live_step.filter(|_| !self.history_enabled) {
+            super::transaction::write_offline(
+                &self.git,
+                &self.prev_files,
+                &next,
+                entry,
+                timestamp,
+                id,
+            )
+            .map(|_| None)
+        } else if self.history_enabled
+            && self.head_oid.is_some()
+            && self.catalog.cursor.is_some()
+            && self
+                .prev_files
+                .iter()
+                .filter(|(p, _)| !is_local(p))
+                .eq(next.iter().filter(|(p, _)| !is_local(p)))
+        {
+            super::transaction::write_step(
+                &self.git,
+                &self.prev_files,
+                &next,
+                self.head_oid.as_deref(),
+                entry,
+                timestamp,
+                super::transaction::StepWrite::Local,
+            )
+        } else {
+            super::transaction::write(
+                &self.git,
+                self.history_enabled,
+                &self.prev_files,
+                &next,
+                self.head_oid.as_deref(),
+                entry,
+                timestamp,
+            )
+        };
         // A published write set is already our next durable snapshot, even if Git must retry.
         if write.is_ok() || super::transaction::has_pending(&self.git.dir)? {
             self.prev_files = next;
         }
+        let previous_head = self.head_oid.clone();
         match write {
             Ok(head) => self.head_oid = head,
             // Git first runs after the complete write set has been published.
@@ -1039,7 +1334,7 @@ impl Worker {
             }
             Err(fail) => return Err(fail),
         }
-        if self.history_enabled {
+        if self.history_enabled && self.head_oid != previous_head {
             self.gc_due = true;
             self.status
                 .write()
@@ -1062,6 +1357,7 @@ impl Worker {
 
     fn check_history(&mut self) {
         if self.history_enabled
+            || self.resume_on_open
             || !self.recovered
             || self.read_only
             || Instant::now() < self.retry_at
@@ -1095,8 +1391,17 @@ impl Worker {
                 if self.check_live_model(&files).is_err() {
                     return;
                 }
-                self.head_oid = head;
                 self.history_enabled = true;
+                if let Err(fail) = self.load_catalog(head.as_deref()) {
+                    self.resume_blocked = true;
+                    self.record_outcome(Err(fail));
+                    return;
+                }
+                self.head_oid = head;
+                if self.live_step.is_some() && self.live_step != self.catalog.cursor {
+                    self.suspend_history_until_open();
+                    return;
+                }
                 self.resume_blocked = false;
                 self.record_outcome(Ok(()));
                 let mut status = self.status.write().unwrap_or_else(|e| e.into_inner());
@@ -1119,6 +1424,16 @@ impl Worker {
                 self.record_outcome(Err(fail));
             }
         }
+    }
+
+    fn suspend_history_until_open(&mut self) {
+        self.history_off("Reopen the project to use its restored history. Edits continue to be saved in the project folder.".into());
+        self.resume_blocked = false;
+        self.resume_on_open = true;
+        self.status
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .reopen_required = true;
     }
 
     fn check_live_model(&mut self, files: &Files) -> Result<(), Fail> {
@@ -1147,7 +1462,9 @@ impl Worker {
                 Err(why) => return Err(String::from(why).into()),
             };
             self.check_live_model(&files)?;
-            self.head_oid = recovered.and_then(|r| r.head_oid);
+            let head = recovered.and_then(|r| r.head_oid);
+            self.load_catalog(head.as_deref())?;
+            self.head_oid = head;
             self.record_outcome(Ok(()));
         }
         Ok(())
@@ -1231,7 +1548,11 @@ pub fn commit_message(label: &str, lines: &[String], rev: u64) -> String {
 
 /// Extract `(label, lines, rev)` from a message formatted by [`commit_message`].
 pub fn parse_commit_message(msg: &str) -> Option<(String, Vec<String>, u64)> {
-    let trimmed = msg.trim_end();
+    let full = msg.trim_end();
+    let trimmed = full
+        .rsplit_once("\nStep: ")
+        .filter(|(_, id)| id.parse::<u64>().is_ok())
+        .map_or(full, |(body, _)| body);
     let (head_and_body, rev_line) = trimmed.rsplit_once("\n\nRevision: ")?;
     let rev: u64 = rev_line.trim().parse().ok()?;
     let (label, lines) = match head_and_body.split_once("\n\n") {
