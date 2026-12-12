@@ -66,6 +66,7 @@ struct ClipView<'a> {
     handle: &'a Handle,
     bar: u32,
     key: Option<crate::model::Key>,
+    epoch: u64,
     color: Color32,
     playhead: Option<u32>,
     upcoming: Option<&'a Clip>,
@@ -211,6 +212,7 @@ pub(super) fn show(
         track,
         bar: project.tempo.bar_ticks(),
         key: project.key,
+        epoch: view.epoch(),
         handle: &workspace.handle,
         color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         playhead,
@@ -338,12 +340,16 @@ pub(super) fn show(
                 });
                 match editors.mode {
                     Mode::Roll => {
+                        editors.roll.tools.poll();
                         if compact_pitch || editors.roll.tools.open {
                             editors.roll.tools.dialog(ui, &ctx);
                         } else {
                             toolbar(ui, "clip.pitch_tools", |ui| {
                                 editors.roll.tools.show(ui, &ctx)
                             });
+                        }
+                        if !editors.roll.tools.open {
+                            editors.roll.tools.feedback(ui, &ctx);
                         }
                         editors
                             .roll

@@ -101,6 +101,7 @@ fn clip_frame(
         track,
         bar: 3840,
         key: view.session.project.key,
+        epoch: view.epoch(),
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,
@@ -557,5 +558,71 @@ fn typing_replaces_the_whole_off_grid_clip_header_length() {
     assert_eq!(
         h.view().session.project.clip(ClipId(1)).unwrap().1.len,
         7680
+    );
+}
+
+#[test]
+fn stale_root_choice_preserves_the_other_writers_key() {
+    stale_key_choice("scale.root.2");
+}
+
+#[test]
+fn stale_mode_choice_preserves_the_other_writers_key() {
+    stale_key_choice("scale.mode.dorian");
+}
+
+fn stale_key_choice(suffix: &str) {
+    use crate::{model::Key, music::Scale};
+    let (handle, _ports) = setup();
+    let initial = Key {
+        root: 9,
+        scale: Scale::NaturalMinor,
+    };
+    let concurrent = Key {
+        root: 4,
+        scale: Scale::Lydian,
+    };
+    let set = |key| transact(&handle, vec![Command::SetKey { key: Some(key) }]);
+    set(initial);
+    let context = Context::default();
+    context.enable_accesskit();
+    let mut tools = scale::Tools::default();
+    let mut show = |events| {
+        clip_frame(
+            &context,
+            &handle,
+            &handle.view(),
+            events,
+            None,
+            |ui, data| {
+                tools.poll();
+                ui.horizontal(|ui| tools.show(ui, data));
+                tools.feedback(ui, data);
+            },
+        )
+    };
+    let center = |snapshot: &probe::Snapshot, suffix: &str| {
+        let [l, t, r, b] = node(snapshot, &format!("clip.1.{suffix}")).bounds.unwrap();
+        pos2((l + r) as f32 / 2.0, (t + b) as f32 / 2.0)
+    };
+    let key = center(&show(vec![]), "scale.key");
+    show(click(key));
+    let choice = center(&show(vec![]), suffix);
+    // Keep the popup open while a second writer changes both displayed fields.
+    set(concurrent);
+    show(click(choice));
+    transact(&handle, vec![Command::Stop]); // Wait for this click to reach the conductor.
+    assert_eq!(
+        handle.view().session.project.key,
+        Some(concurrent),
+        "stale {suffix}"
+    );
+    let result = show(vec![]);
+    assert!(
+        node(&result, "clip.1.scale.error")
+            .label
+            .as_deref()
+            .unwrap()
+            .contains("key changed")
     );
 }
