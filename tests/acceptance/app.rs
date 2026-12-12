@@ -743,6 +743,19 @@ impl App {
         Held { app: self, keysym }
     }
 
+    /// Whether a rectangle in UI points fits inside the window's current client area.
+    pub fn client_contains(
+        &self,
+        [left, top, right, bottom]: [f64; 4],
+        pixels_per_point: f64,
+    ) -> bool {
+        let (width, height) = self.display.size(self.window());
+        left >= 0.0
+            && top >= 0.0
+            && right * pixels_per_point <= f64::from(width)
+            && bottom * pixels_per_point <= f64::from(height)
+    }
+
     /// Wait for the app's client area to cover the private screen, including its title-bar space.
     pub fn fullscreen(&self) -> (u16, u16) {
         let window = self.window();
