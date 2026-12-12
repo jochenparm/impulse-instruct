@@ -175,7 +175,8 @@ fn ci_next_band_rail() {
         let card = t.by_id("band.agent.Player 0.name")?;
         let foot = t.by_id("band.jam.hold")?.bounds?;
         // A visible first player and footer bracket the independently scrolling region.
-        (card.bounds?[3] < foot[1] && foot[3] <= 1080.0).then(|| (card.clone(), foot))
+        (card.bounds?[3] < foot[1] && a.client_contains(foot, t.pixels_per_point))
+            .then(|| (card.clone(), foot))
     });
     let y = member.bounds.unwrap()[1];
     app.scroll_down(&member);
@@ -184,7 +185,8 @@ fn ci_next_band_rail() {
         (t.by_id("band.agent.Player 0.name")
             .and_then(|n| n.bounds)
             .is_none_or(|r| r[1] < y)
-            && t.by_id("band.jam.hold")?.bounds? == footer)
-            .then_some(())
+            && t.by_id("band.jam.hold")?.bounds? == footer
+            && a.client_contains(footer, t.pixels_per_point))
+        .then_some(())
     });
 }
