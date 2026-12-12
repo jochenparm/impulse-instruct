@@ -445,6 +445,7 @@ impl Worker {
                         self.retain_sounds(&session.project);
                     }
                     if let Some(states) = opened {
+                        self.known.deferred.clear();
                         self.known.cleared.clear();
                         self.known.states = kept(&session.project, &states);
                         self.committed_states = self.known.states.clone();
@@ -478,7 +479,9 @@ impl Worker {
 
                 JournalEvent::StatesAt(rev, reply) => {
                     let result = if rev == self.last_rev {
-                        Ok(self.known.clone())
+                        let mut sounds = self.known.clone();
+                        sounds.include_deferred();
+                        Ok(sounds)
                     } else {
                         Err("The project changed during capture".into())
                     };
@@ -683,6 +686,7 @@ impl Worker {
     fn take_states(&mut self, rev: u64, states: Vec<Seed>) {
         match &self.last_session {
             Some(session) if rev == self.last_rev => {
+                self.known.deferred.clear();
                 self.known.cleared.clear();
                 self.known.states = kept(&session.project, &states);
                 self.states_given = true;
@@ -699,6 +703,7 @@ impl Worker {
         let Some(session) = self.last_session.clone() else {
             return;
         };
+        self.known.include_deferred();
         let all = pick_states(&self.committed_states, &self.known.states, true);
         if all == self.committed_states {
             return;
@@ -719,24 +724,35 @@ impl Worker {
         if let Some(previous) = &self.last_session {
             let before = crate::engine::supervisor::all_slots(&previous.project);
             let after = crate::engine::supervisor::all_slots(project);
-            let belongs = |(slot, plugin, _): &Seed| {
+            let belongs = |slot: &_, plugin: &String| {
                 before
                     .get(slot)
                     .is_some_and(|owner| owner.1 == plugin && Some(owner) == after.get(slot))
             };
-            self.known.cleared.retain(|slot, plugin| {
-                before
-                    .get(slot)
-                    .is_some_and(|owner| owner.1 == plugin && Some(owner) == after.get(slot))
-            });
-            self.known.states.retain(belongs);
-            self.committed_states.retain(belongs);
+            self.known
+                .cleared
+                .retain(|slot, plugin| belongs(slot, plugin));
+            self.known
+                .deferred
+                .retain(|slot, (plugin, _)| belongs(slot, plugin));
+            self.known.states.retain(|s| belongs(&s.0, &s.1));
+            self.committed_states.retain(|s| belongs(&s.0, &s.1));
         }
     }
 
     fn settled(&mut self, event: SettledState) {
-        let Some(bytes) = event.bytes else { return };
-        let Some(session) = self.last_session.clone() else {
+        let Some(session) = &self.last_session else {
+            return;
+        };
+        let Some(bytes) = event.bytes else {
+            if let Some(deferred) = event.deferred {
+                self.known.cleared.remove(&event.slot);
+                self.known
+                    .deferred
+                    .insert(event.slot, (event.plugin, deferred));
+            } else {
+                self.known.deferred.remove(&event.slot);
+            }
             return;
         };
         self.known.set((event.slot, event.plugin, bytes));
@@ -744,7 +760,10 @@ impl Worker {
         let next = pick_states(&self.committed_states, &self.known.states, false);
         if next != self.committed_states {
             self.committed_states = next;
-            self.commit(&session, &own_entry(self.last_rev, "Update plugin sounds"));
+            self.commit(
+                &session.clone(),
+                &own_entry(self.last_rev, "Update plugin sounds"),
+            );
         }
     }
 
