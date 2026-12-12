@@ -436,3 +436,88 @@ fn ci_next_scenes_interrupted_fader() {
         "a release outside Scenes discards the drag"
     );
 }
+
+#[test]
+#[ignore = "holds the Scenes launch button across a reassignment on the private display"]
+fn ci_scene_launch_keeps_the_clip_that_was_pressed() {
+    let app = App::start(Opts::default());
+    let track = create(
+        &app,
+        vec![json!({"cmd":"add_track","name":"Keys"})],
+        "track",
+    )[0];
+    let scene = create(
+        &app,
+        vec![json!({"cmd":"add_scene","name":"Verse"})],
+        "scene",
+    )[0];
+    let clips = create(
+        &app,
+        vec![clip(track, "Pulse", 0), clip(track, "Answer", 1)],
+        "clip",
+    );
+    let (a, b) = (clips[0], clips[1]);
+    let launch_id = id(scene, track, "launch");
+    let launch = |name| {
+        let label = format!("Launch {name}");
+        app.until(&label, 5.0, |app| {
+            let tree = app.tree();
+            let node = tree.by_id(&launch_id)?;
+            (!node.disabled && node.name() == Some(&label)).then(|| node.clone())
+        })
+    };
+    let stopped = || {
+        let state = app.get("/api/project").1;
+        assert_eq!(
+            state["performance"]["playing"], false,
+            "unexpected playback after a held Launch"
+        );
+        assert!(
+            state["performance"]["active"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "a clip was launched: {}",
+            state["performance"]["active"]
+        );
+    };
+    let reset = || {
+        command(
+            &app,
+            json!({"cmds":[{"cmd":"stop"},{"cmd":"stop_clip","track":track},assign(scene,track,a)]}),
+        );
+        stopped();
+        launch("Pulse")
+    };
+
+    let original = reset();
+    app.drag_then(&original, 0.0, 0.0, stopped);
+    app.until("releasing an unchanged Launch starts Pulse", 5.0, |app| {
+        playing(app, track, a).then_some(())
+    });
+
+    for restore in [false, true] {
+        let pressed = reset();
+        let press_bounds = bounds(&pressed);
+        app.drag_then(&pressed, 0.0, 0.0, || {
+            command(&app, assign(scene, track, b));
+            assert_eq!(bounds(&launch("Answer")), press_bounds);
+            if restore {
+                command(&app, assign(scene, track, a));
+                assert_eq!(bounds(&launch("Pulse")), press_bounds);
+            }
+            stopped();
+        });
+        let (current, name) = if restore { (a, "Pulse") } else { (b, "Answer") };
+        // The release frame has drawn. Wait for the conductor behind any launch it submitted.
+        command(&app, assign(scene, track, current));
+        stopped();
+
+        app.click(&launch(name));
+        app.until(
+            "a fresh press launches the currently assigned clip",
+            5.0,
+            |app| playing(app, track, current).then_some(()),
+        );
+    }
+}
