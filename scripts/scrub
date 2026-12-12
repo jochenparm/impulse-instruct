@@ -53,21 +53,23 @@ def seq_clients(text):
         if client:
             keep = client[1] not in ("System", "Midi Through") and not client[1].startswith(("km_", "Kapellmeister"))
             names += [client[1]] if keep else []
-        elif port and keep and len(port[1]) > 3:  # "in" or "out" names no device
+        elif port and keep and len(port[1]) > 1 and not GENERIC_PORT.fullmatch(port[1]):
             names.append(port[1])
     return names
 
 
-def owner(url):
-    """The account name in a remote URL such as git@github.com:owner/repo.git."""
-    found = re.search(r"[:/]([^/:]+)/[^/:]+/?$", url)
+GENERIC_PORT = re.compile(r"(?i)(?:(?:in|out|input|output|midi|port)(?![^\W\d_])|[\W\d_])*")  # "out", "MIDI 2"
+
+
+def repository(url):
+    """owner/repo of a remote URL such as git@github.com:owner/repo.git."""
+    found = re.search(r"[:/]([^/:]+/[^/:]+?)(?:\.git)?/?$", url)
     return found[1] if found else ""
 
 
-def name_words(full_names, public):
-    """Words of real names, but initials and the words of the public account name."""
-    keep = {w.lower() for w in re.findall(r"[^\W_]+", public)}
-    return sorted({w for n in full_names for w in re.findall(r"[^\W_]+", n) if len(w) > 1 and w.lower() not in keep})
+def name_words(full_names):
+    """Words of real names, but initials."""
+    return sorted({w for n in full_names for w in re.findall(r"[^\W_]+", n) if len(w) > 1})
 
 
 def _git(*args):
@@ -85,14 +87,15 @@ def identity():
         users.add(getpass.getuser())
     except (OSError, KeyError):
         pass
-    full = [_git("config", "--global", "user.name"), _git("config", "--global", "user.email").split("@")[0]]
+    here = Path(__file__).resolve().parent
+    full = [_git(*where, key).split("@")[0] for key in ("user.name", "user.email")
+            for where in (["config", "--global"], ["config"], ["-C", str(here), "config"])]  # global, effective here
     for user in users:
         try:
             full.append(pwd.getpwnam(user).pw_gecos.split(",")[0])
         except KeyError:
             pass
     host = socket.gethostname()
-    here = Path(__file__).resolve().parent
     listing = _git("-C", str(here), "worktree", "list", "--porcelain")
     trees = re.findall(r"^worktree (.+)$", listing, re.M) or [str(here.parent)]
     keep = lambda values: sorted(v for v in values if v and v != "localhost")
@@ -101,7 +104,8 @@ def identity():
         users=keep(users),
         hosts=keep({host, host.split(".")[0]}),
         machine_ids=keep({_read("/etc/machine-id").strip()}),
-        names=name_words(full, owner(_git("-C", str(here), "remote", "get-url", "origin"))),
+        names=name_words(full),
+        public=repository(_git("-C", str(here), "remote", "get-url", "origin")),
         repo=trees[0],
         worktrees=trees[1:],
         devices=cards(_read("/proc/asound/cards")) + seq_clients(_read("/proc/asound/seq/clients")),
@@ -140,11 +144,34 @@ def paths(text, ident):
     return re.sub(rf"/(?:home|Users)/{PART}+", "~", text)
 
 
+def references(ident):
+    """The public owner in its repository's owner/repo and in github.com URLs, where it stays readable."""
+    owner, _, repo = ident["public"].partition("/")
+    if not repo:
+        return None
+    owner, repo, end = re.escape(owner), re.escape(repo), r"(?![\w-]|\.\w)"  # a full stop may end the sentence
+    return re.compile(rf"(?i)(?<![\w.-]){owner}(?=/{repo}(?:\.git)?{end})|(?<=github\.com[/:]){owner}{end}")
+
+
+def outside(pattern, text, change):
+    """change applied to the text between the matches of pattern."""
+    if not pattern:
+        return change(text)
+    pieces, at = [], 0
+    for m in pattern.finditer(text):
+        pieces += [change(text[at:m.start()]), m[0]]
+        at = m.end()
+    return "".join(pieces + [change(text[at:])])
+
+
 def names(text, ident):
-    text = _replace(text, ident["hosts"], "<host>", re.I)
-    text = _replace(text, ident["users"], "<user>", re.I)
-    text = _replace(text, ident["names"], "<name>", re.I)
-    return _replace(text, ident["machine_ids"], "<machine-id>", re.I)
+    def change(text):
+        text = _replace(text, ident["hosts"], "<host>", re.I)
+        text = _replace(text, ident["users"], "<user>", re.I)
+        text = _replace(text, ident["names"], "<name>", re.I)
+        return _replace(text, ident["machine_ids"], "<machine-id>", re.I)
+
+    return outside(references(ident), text, change)
 
 
 PRIVATE = re.compile(
@@ -163,7 +190,8 @@ def devices(text, ident):
     text = _replace(text, found + [names(n, ident) for n in found], "<device>")
     text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
     text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
-    return re.sub(r"(?i)\b((?:id_)?serial(?:_short|[ _]?number)?[ \t]*[:=][ \t]*)[^\s,;'\"]+", r"\1<device>", text)
+    key = r"(?:id_)?serial(?:_short|[ _]?number)?['\"]?"  # also a quoted JSON key
+    return re.sub(rf"(?i)\b({key}[ \t]*[:=][ \t]*(['\"])?)(?(2)[^'\"\n]+|[^\s,;'\"]+)", r"\1<device>", text)
 
 
 def _ipv6(m):
@@ -198,16 +226,17 @@ def processes(text):
     return re.sub(r"(\bDISPLAY=|\bXvfb[ \t]+|-display[ \t]+):\d+", r"\1:<n>", text)
 
 
+CLOCK = r"\d{2}:\d{2}(?::\d{2}|(?![.,]\d))"  # with seconds, or minutes not followed by a fraction (a duration)
 TIME = re.compile(
-    r"(?<![\d:.])(?:(?P<date>\d{4}-\d{2}-\d{2})[T ](?P<time>\d{2}:\d{2}:\d{2})"
-    r"|(?P<bdate>\d{8})[T-](?P<btime>\d{6})(?!\d)|(?P<only>\d{2}:\d{2}:\d{2}))"
+    rf"(?<![\d:.])(?:(?P<date>\d{{4}}-\d{{2}}-\d{{2}})[T ](?P<time>{CLOCK})"
+    rf"|(?P<bdate>\d{{8}})[T-](?P<btime>\d{{6}})(?!\d)|(?P<only>{CLOCK}))"
     r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|[+-]\d{2}:?\d{2})?(?![\d:])"
 )
 
 
 def _when(m):
     """(day number or None, seconds into the day, the zone's seconds east of UTC)."""
-    h, mi, s = (int(x) for x in re.findall(r"\d\d", m["time"] or m["btime"] or m["only"]))
+    h, mi, s = (int(x) for x in (re.findall(r"\d\d", m["time"] or m["btime"] or m["only"]) + ["0"])[:3])
     if h > 23 or mi > 59 or s > 60:
         raise ValueError
     zone = re.sub(r"\D", "", m["tz"] or "") or "0000"
@@ -251,6 +280,9 @@ SECRETS = [
     ("an OpenAI or Anthropic key", re.compile(r"\bsk-[\w-]{20,}")),
     ("a GitHub token", re.compile(r"\b(?:gh[pousr]_|github_pat_)\w{10,}")),
     ("a bearer token", re.compile(r"(?i)\bBearer[ \t]+(?=[\w.~+/=-]*\d)[\w.~+/=-]{8,}")),
+    ("an Authorization header with a credential",  # a scheme and a value, or a value alone; not $VARIABLE or <token>
+     re.compile(r"(?i)\bauthorization['\"]?[ \t]*[:=][ \t]*['\"]?"
+                r"(?:[\w-]+[ \t]+[\w.~+/=-]|[\w.~+/=-]+[ \t]*(?:['\",]|$))")),
     ("an API key or token with a value",
      re.compile(r"\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|KAPELLMEISTER_API_TOKEN)[ \t]*=[ \t]*['\"]?[^\s'\"]")),
     ("a dollar amount (spend)", re.compile(r"\$[ \t]?\d[\d,]*\.\d\d")),
@@ -268,11 +300,12 @@ def refusals(text, ident):
     checks = [(why, p.search) for why, p in SECRETS] + [("a long base64 run (a secret?)", _base64)]
     if ident["homes"]:
         checks.append(("the home directory", re.compile("|".join(map(re.escape, ident["homes"]))).search))
+    refs = references(ident)
     for why, values in (("the user name", ident["users"]), ("the host name", ident["hosts"]),
                         ("a real name", ident["names"])):
         pattern = _words(values, re.I)
         if pattern:
-            checks.append((why, pattern.search))
+            checks.append((why, lambda line, p=pattern: p.search(refs.sub(" ", line) if refs else line)))
     return [(n, why) for n, line in enumerate(text.splitlines(), 1) for why, found in checks if found(line)]
 
 
@@ -289,8 +322,8 @@ def main():
             text = "".join(Path(f).read_bytes().decode("utf-8", "replace") for f in args.files)
         else:
             text = sys.stdin.buffer.read().decode("utf-8", "replace")
-    except OSError as e:
-        sys.exit(f"scrub: {e}")
+    except OSError as e:  # its text names the path, which may be private
+        sys.exit(f"scrub: cannot read the input: {e.strerror or type(e).__name__}")
     ident = identity()
     out = scrub(text, ident)
     if args.trim is not None:
