@@ -37,13 +37,14 @@ pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str
     match view.tempo_source {
         Some(ClockSource::Midi) => Some(("MIDI", view.effective_bpm)),
         Some(ClockSource::Link) => Some(("Link", view.effective_bpm)),
-        None if !view.session.project.tempo_changes.is_empty() => handle
+        None => handle
             .shared()
             .clock
             .anchor()
-            .filter(|anchor| anchor.rate > 0.0)
+            .filter(|anchor| {
+                anchor.rate > 0.0 && !view.project_at(anchor.tick).tempo_changes.is_empty()
+            })
             .map(|anchor| ("Song", anchor.rate * 60.0 / f64::from(PPQ))),
-        None => None,
     }
 }
 
@@ -272,5 +273,49 @@ mod tests {
             view.tempo_source = Some(clock);
             assert_eq!(shown(&view, 0.0).as_deref(), Some(label));
         }
+    }
+
+    #[test]
+    fn last_song_marker_stays_audible_until_its_removal_lands() {
+        use crate::command::{At, Author, Transaction};
+        use std::time::{Duration, Instant};
+
+        let mut session = Session::default();
+        session.project.tempo_changes.push(TempoChange {
+            tick: 3840,
+            bpm: 96.0,
+        });
+        session.perf.playing = true;
+        let (handle, _ports, _thread) = conductor::spawn(session, Box::new(|_| true));
+        let clock = &handle.shared().clock;
+        clock.set(true, 7560.0);
+        let done = handle
+            .submit(Transaction {
+                author: Author::User,
+                label: "Remove tempo marker".into(),
+                at: At::NextBar,
+                cmds: vec![Command::SetTempoChange {
+                    tick: 3840,
+                    bpm: None,
+                }],
+            })
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.landing_bar, Some(7680));
+        let view = handle.view();
+
+        // The render head can reach the bar while the audible block still has the old rate.
+        clock.set(true, 7680.0);
+        let source = |tick, bpm| {
+            clock.set_anchor(Anchor {
+                at: Instant::now(),
+                tick,
+                rate: bpm * f64::from(PPQ) / 60.0,
+            });
+            tempo_source(&handle, &view)
+        };
+        assert_eq!(source(7679.0, 96.0), Some(("Song", 96.0)));
+        assert_eq!(source(7680.0, 120.0), None);
     }
 }
