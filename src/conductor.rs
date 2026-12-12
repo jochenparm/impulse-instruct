@@ -335,12 +335,39 @@ impl View {
     }
 
     pub fn active_at(&self, track: TrackId, tick: u64) -> Option<crate::model::Active> {
+        self.active_with_offset(track, tick)
+            .map(|(active, _)| active)
+    }
+
+    /// The sounding clip's local tick, including the source offset of a split
+    /// arrangement placement. A scene or live launch starts from zero.
+    pub(crate) fn clip_phase_at(
+        &self,
+        track: TrackId,
+        clip: &crate::model::Clip,
+        tick: u64,
+    ) -> Option<u32> {
+        let (active, offset) = self.active_with_offset(track, tick)?;
+        if active.clip != clip.id {
+            return None;
+        }
+        let len = u64::from(clip.len.max(1));
+        let elapsed = tick.checked_sub(active.launch)? % len;
+        Some(((elapsed + u64::from(offset)) % len) as u32)
+    }
+
+    fn active_with_offset(&self, track: TrackId, tick: u64) -> Option<(crate::model::Active, u32)> {
         self.song
             .as_ref()
             .and_then(|song| song.active(song.lanes.get(&track)?, tick))
-            .map(|(p, launch)| crate::model::Active {
-                clip: p.clip,
-                launch,
+            .map(|(p, launch)| {
+                (
+                    crate::model::Active {
+                        clip: p.clip,
+                        launch,
+                    },
+                    p.offset,
+                )
             })
             .or_else(|| {
                 let perf = &self.session.perf;
@@ -351,7 +378,7 @@ impl View {
                 {
                     None
                 } else {
-                    perf.active.get(&track).copied()
+                    perf.active.get(&track).copied().map(|active| (active, 0))
                 }
             })
     }
