@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::agent::tools::{player_tools, producer_tools};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
-use crate::command::digest::{describe, summarize};
+use crate::command::digest::{describe, log_entry, summarize};
 use crate::command::{
     Applied, At, Author, Command, NoteSpec, Refusal, Session, Transaction, apply_tx,
 };
@@ -405,5 +405,29 @@ fn the_producer_has_every_key_command_and_a_player_those_for_its_clips() {
     assert!(
         !player.iter().any(|n| n == "set_key"),
         "the key is the Producer's"
+    );
+}
+
+#[test]
+fn a_fold_after_a_key_change_is_logged_with_the_new_key() {
+    let s = clip_in(Some(key(0, Scale::Major)), &[61]);
+    let tx = Transaction {
+        author: Author::Agent("Producer".into()),
+        label: "Dorian".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::SetKey {
+                key: Some(key(2, Scale::Dorian)),
+            },
+            fold(None),
+        ],
+    };
+    let entry = log_entry(&tx, &s.project, 3);
+    assert_eq!(
+        entry.lines,
+        [
+            "set the key to D dorian",
+            "folded every note of clip 1 \"A\" into D dorian"
+        ]
     );
 }
