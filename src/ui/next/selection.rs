@@ -1,0 +1,202 @@
+//! The window's focused object, edit selection and paste position.
+pub(super) mod band;
+use super::Selection;
+use crate::model::{ClipId, ParamTarget, Placement, SceneId, TrackId};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Cell {
+    pub track: TrackId,
+    pub scene: Option<SceneId>,
+    pub clip: ClipId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Items {
+    #[default]
+    None,
+    Clips(Vec<Cell>),
+    Placements(Vec<(TrackId, Placement)>),
+    Time {
+        tracks: Vec<TrackId>,
+        start: u64,
+        end: u64,
+    },
+    Notes {
+        clip: ClipId,
+        ids: BTreeSet<u32>,
+    },
+    Points {
+        clip: ClipId,
+        target: ParamTarget,
+        ticks: BTreeSet<u32>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cursor {
+    Scene(TrackId, SceneId),
+    Timeline(TrackId, u64),
+    Editor(ClipId, u32),
+    Lane(ClipId, ParamTarget, u32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct EditSelection {
+    pub focus: Selection,
+    pub items: Items,
+    pub cursor: Option<Cursor>,
+}
+
+impl EditSelection {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn track(&mut self, track: TrackId) {
+        *self = Self {
+            focus: Selection::Track(track),
+            ..Default::default()
+        };
+    }
+
+    pub fn scene_cursor(&mut self, track: TrackId, scene: SceneId) {
+        self.track(track);
+        self.cursor = Some(Cursor::Scene(track, scene));
+    }
+
+    pub fn timeline_cursor(&mut self, track: TrackId, tick: u64) {
+        self.track(track);
+        self.cursor = Some(Cursor::Timeline(track, tick));
+    }
+
+    pub fn cell(&mut self, cell: Cell, extend: bool) {
+        if extend
+            && let Items::Clips(cells) = &mut self.items
+            && let Some(i) = cells.iter().position(|c| *c == cell)
+        {
+            cells.remove(i);
+            let remaining = std::mem::take(cells);
+            self.cells(remaining, false);
+            return;
+        }
+        self.cells(vec![cell], extend);
+    }
+
+    pub fn cells(&mut self, cells: Vec<Cell>, extend: bool) {
+        let start = cells.first().copied();
+        let mut selected = match std::mem::take(&mut self.items) {
+            Items::Clips(existing) if extend => existing,
+            _ => Vec::new(),
+        };
+        for cell in cells {
+            if !selected.contains(&cell) {
+                selected.push(cell);
+            }
+        }
+        if let Some(cell) = start.or_else(|| selected.first().copied()) {
+            self.focus = Selection::Clip(cell.track, cell.clip);
+            self.cursor = cell.scene.map(|scene| Cursor::Scene(cell.track, scene));
+            self.items = Items::Clips(selected);
+        } else {
+            self.clear();
+        }
+    }
+
+    pub fn has_cell(&self, cell: Cell) -> bool {
+        matches!(&self.items, Items::Clips(cells) if cells.contains(&cell))
+    }
+
+    pub fn placement(&mut self, track: TrackId, p: Placement, extend: bool) {
+        if extend
+            && let Items::Placements(ps) = &mut self.items
+            && let Some(i) = ps.iter().position(|pair| *pair == (track, p))
+        {
+            ps.remove(i);
+            let remaining = std::mem::take(ps);
+            self.placements(remaining, false);
+            return;
+        }
+        self.placements(vec![(track, p)], extend);
+    }
+
+    pub fn placements(&mut self, placements: Vec<(TrackId, Placement)>, extend: bool) {
+        let start = placements.first().copied();
+        let mut selected = match std::mem::take(&mut self.items) {
+            Items::Placements(existing) if extend => existing,
+            _ => Vec::new(),
+        };
+        for p in placements {
+            if !selected.contains(&p) {
+                selected.push(p);
+            }
+        }
+        if let Some((track, p)) = start.or_else(|| selected.first().copied()) {
+            self.focus = Selection::Clip(track, p.clip);
+            self.cursor = Some(Cursor::Timeline(track, u64::from(p.start)));
+            self.items = Items::Placements(selected);
+        } else {
+            self.clear();
+        }
+    }
+
+    pub fn has_placement(&self, track: TrackId, p: Placement) -> bool {
+        matches!(&self.items, Items::Placements(ps) if ps.contains(&(track,p)))
+    }
+
+    pub fn time(&mut self, tracks: Vec<TrackId>, start: u64, end: u64) {
+        if let Some(&first) = tracks.first() {
+            self.timeline_cursor(first, start.min(end));
+            if start != end {
+                self.items = Items::Time {
+                    tracks,
+                    start: start.min(end),
+                    end: start.max(end),
+                };
+            }
+        } else {
+            self.clear();
+        }
+    }
+
+    pub fn note_ids(&self, clip: ClipId) -> BTreeSet<u32> {
+        match &self.items {
+            Items::Notes { clip: owner, ids } if *owner == clip => ids.clone(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    pub fn notes(&mut self, track: TrackId, clip: ClipId, tick: u32, ids: BTreeSet<u32>) {
+        self.focus = Selection::Clip(track, clip);
+        self.cursor = Some(Cursor::Editor(clip, tick));
+        self.items = Items::Notes { clip, ids };
+    }
+
+    pub fn point_ticks(&self, clip: ClipId, target: ParamTarget) -> BTreeSet<u32> {
+        match &self.items {
+            Items::Points {
+                clip: owner,
+                target: t,
+                ticks,
+            } if *owner == clip && *t == target => ticks.clone(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    pub fn points(
+        &mut self,
+        track: TrackId,
+        clip: ClipId,
+        target: ParamTarget,
+        tick: u32,
+        ticks: BTreeSet<u32>,
+    ) {
+        self.focus = Selection::Clip(track, clip);
+        self.cursor = Some(Cursor::Lane(clip, target, tick));
+        self.items = Items::Points {
+            clip,
+            target,
+            ticks,
+        };
+    }
+}

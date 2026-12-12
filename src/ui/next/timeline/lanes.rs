@@ -8,6 +8,7 @@ pub(super) struct LaneFrame<'a> {
     pub bar: u32,
     pub grid: u32,
     pub agent_preview: bool,
+    pub origin: egui::Pos2,
 }
 
 impl LaneFrame<'_> {
@@ -27,7 +28,7 @@ impl Timeline {
         axis: Axis,
         track: &Track,
         frame: &LaneFrame<'_>,
-        selection: &mut Selection,
+        selection: &mut EditSelection,
     ) -> bool {
         let mut open_detail = false;
         let lane = axis.rect;
@@ -45,19 +46,21 @@ impl Timeline {
         let lane_response = ui.interact(
             lane,
             ui.scope_id().with(("timeline.lane", track.id)),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
         named(
             &lane_response,
             &format!("timeline.track.{}.lane", track.id.0),
             &format!("{} placements", track.name),
         );
+        if let Some(band) = Band::start(&lane_response, frame.origin) {
+            self.band = Some(band);
+        }
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
         {
             self.cursor = axis.containing_bar(pos.x, bar);
-            self.selected = None;
-            *selection = Selection::Track(track.id);
+            selection.timeline_cursor(track.id, u64::from(self.cursor));
             open_detail = true;
         }
         if let Some(payload) = lane_response.dnd_release_payload::<DragPayload>()
@@ -76,7 +79,17 @@ impl Timeline {
                     offset: None,
                 }],
             );
-            *selection = Selection::Clip(track.id, id);
+            selection.placement(
+                track.id,
+                Placement {
+                    clip: id,
+                    start,
+                    len: clip.len,
+                    offset: 0,
+                },
+                false,
+            );
+            self.follow_placement(selection);
             open_detail = true;
         }
         let future = frame.upcoming.and_then(|u| u.project.track(track.id));
@@ -94,7 +107,15 @@ impl Timeline {
                 ui.scope_id()
                     .with((&id, view.epoch(), Arc::as_ptr(clip), p.len, p.offset));
             let body = ui.interact(rect, widget, Sense::click_and_drag());
-            named(&body, &id, &clip.name);
+            body.widget_info(|| {
+                WidgetInfo::selected(
+                    Role::Button,
+                    body.enabled(),
+                    selection.has_placement(track.id, p),
+                    &clip.name,
+                )
+            });
+            probe::identify(&body, &id);
             let end = axis.x(f64::from(p.end()));
             let visible = rect.intersect(ui.clip_rect());
             let resize = resize_grip(visible, end).map(|grip| {
@@ -109,8 +130,10 @@ impl Timeline {
                 .filter(|r| r.is_pointer_button_down_on() || r.dragged() || r.drag_stopped())
                 .unwrap_or(&body);
             if body.clicked() || gesture.drag_started() {
-                self.select(track.id, p, selection);
-                open_detail = true;
+                let extend = body.clicked() && ui.input(|i| i.modifiers.shift);
+                selection.placement(track.id, p, extend);
+                self.follow_placement(selection);
+                open_detail = !extend;
             }
             if ui.input(|i| i.pointer.primary_pressed())
                 && gesture.is_pointer_button_down_on()
@@ -155,7 +178,7 @@ impl Timeline {
                     clip,
                     TRACKS[usize::from(track.color)].1,
                 );
-                if self.selected == Some((track.id, p))
+                if selection.has_placement(track.id, p)
                     || body.has_focus()
                     || resize.as_ref().is_some_and(Response::has_focus)
                 {
@@ -184,7 +207,8 @@ impl Timeline {
                         .track(track.id)
                         .is_some_and(|t| t.timeline.contains(&p))
                     {
-                        self.edit(handle, view.epoch(), track.id, clip, p, moved);
+                        let edited = self.edit(handle, view.epoch(), track.id, clip, p, moved);
+                        selection.placement(track.id, edited, false);
                     } else {
                         self.message = "This placement changed during the drag.".into();
                     }
@@ -194,7 +218,77 @@ impl Timeline {
         if let Some(t) = future {
             preview(ui, axis, t, Some(track), frame.preview_color(t));
         }
+        if let Items::Time { tracks, start, end } = &selection.items
+            && tracks.contains(&track.id)
+            && let Some(area) = interval(axis, lane, *start as f64, *end as f64)
+        {
+            Band::paint(ui, area);
+            marker(
+                ui,
+                &format!("timeline.track.{}.range", track.id.0),
+                &format!("Ticks {start} to {end}"),
+                area,
+            );
+        }
         open_detail
+    }
+
+    pub(super) fn finish_band(
+        &mut self,
+        ui: &Ui,
+        axis: Axis,
+        rows: &[(&Track, Rect)],
+        frame: &LaneFrame<'_>,
+        selection: &mut EditSelection,
+    ) {
+        let Some(band) = self.band else { return };
+        let clip = rows
+            .iter()
+            .fold(Rect::NOTHING, |bounds, (_, lane)| bounds.union(*lane))
+            .intersect(ui.clip_rect());
+        let Some((area, released)) = clip
+            .is_positive()
+            .then(|| band.bounds(ui, frame.origin, clip))
+            .flatten()
+        else {
+            self.band = None;
+            return;
+        };
+        Band::paint(ui, area);
+        if released {
+            self.band = None;
+            if band.extend {
+                let mut hits = Vec::new();
+                for &(track, lane) in rows {
+                    let blocks = lane.shrink2(egui::Vec2::Y * SPACE_XS);
+                    if !area.intersects(blocks) {
+                        continue;
+                    }
+                    hits.extend(
+                        track
+                            .timeline
+                            .iter()
+                            .filter(|p| {
+                                interval(axis, blocks, f64::from(p.start), f64::from(p.end()))
+                                    .is_some_and(|block| area.intersects(block))
+                            })
+                            .map(|&p| (track.id, p)),
+                    );
+                }
+                selection.placements(hits, true);
+                self.follow_placement(selection);
+            } else {
+                let tracks = rows
+                    .iter()
+                    .filter(|(_, lane)| area.intersects(*lane))
+                    .map(|(track, _)| track.id)
+                    .collect();
+                let start = geometry::snap(axis.at(area.left()), frame.grid);
+                let end = geometry::snap(axis.at(area.right()), frame.grid);
+                self.cursor = start;
+                selection.time(tracks, u64::from(start), u64::from(end));
+            }
+        }
     }
 }
 

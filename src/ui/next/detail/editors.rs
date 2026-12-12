@@ -6,6 +6,7 @@ mod roll;
 mod steps;
 mod time;
 
+use super::super::selection::EditSelection;
 use super::{WindowState, Workspace};
 use crate::{
     command::{At, Author, Command, Transaction},
@@ -220,6 +221,7 @@ pub(super) fn show(
                         {
                             editors.roll.cancel_gesture();
                             editors.steps.cancel_gesture();
+                            editors.automation.select_on_open = mode == Mode::Automation;
                             editors.mode = mode;
                         }
                     }
@@ -304,16 +306,23 @@ pub(super) fn show(
                     .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
                 });
                 match editors.mode {
-                    Mode::Roll => {
+                    Mode::Roll => editors.roll.show(
+                        ui,
+                        &ctx,
+                        viewport,
+                        &mut state.roll_zoom,
+                        *grid,
+                        selection,
+                    ),
+                    Mode::Steps => {
                         editors
-                            .roll
-                            .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid)
+                            .steps
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
                     }
-                    Mode::Steps => editors.steps.show(ui, &ctx, viewport, &mut state.roll_zoom),
                     Mode::Automation => {
                         editors
                             .automation
-                            .show(ui, &ctx, viewport, &mut state.roll_zoom)
+                            .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
                     }
                 }
             });

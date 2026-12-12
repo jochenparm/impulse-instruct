@@ -234,8 +234,8 @@ pub(super) fn draw(
     track: &Track,
     frame: &Frame,
     cache: &mut Cache,
-    selection: Selection,
-) -> Option<Selection> {
+    selection: &EditSelection,
+) -> Option<(Response, Option<Cell>)> {
     let id = format!("scenes.cell.{}.{}", scene.id.0, track.id.0);
     let ui = child(ui, &id, rect, rect);
     let future = frame
@@ -388,7 +388,12 @@ pub(super) fn draw(
     } else {
         String::new()
     };
-    let selected = id_clip.is_some_and(|c| selection == Selection::Clip(track.id, c));
+    let cell = current.map(|c| Cell {
+        track: track.id,
+        scene: Some(scene.id),
+        clip: c.id,
+    });
+    let selected = cell.is_some_and(|target| selection.has_cell(target));
     let locked = frame.project.is_locked(LockTarget::Track(track.id))
         || id_clip.is_some_and(|c| frame.project.is_locked(LockTarget::Clip(c)));
     let ink = color(track);
@@ -555,11 +560,7 @@ pub(super) fn draw(
     } else {
         egui::Popup::menu(&r).show(|ui| assign_menu(ui, frame, scene, track));
     }
-    if r.clicked() {
-        current.map(|c| Selection::Clip(track.id, c.id))
-    } else {
-        None
-    }
+    Some((r, cell))
 }
 
 fn assign(frame: &Frame, scene: &Scene, track: &Track, clip: Option<ClipId>) {

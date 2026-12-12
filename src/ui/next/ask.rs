@@ -356,7 +356,7 @@ impl Line {
             let ask = if always_ask {
                 Ok(Ask::Producer(self.text.trim().to_string()))
             } else {
-                parse(&self.text, space.selection)
+                parse(&self.text, space.selection.focus)
             };
             action = self.run(ask, space);
         }
@@ -664,7 +664,8 @@ mod tests {
                 handle,
                 engine,
                 agent,
-                selection: Selection::None,
+                selection: Default::default(),
+                clipboard: Default::default(),
                 gallery: Default::default(),
                 studio: Default::default(),
                 timeline: Default::default(),
