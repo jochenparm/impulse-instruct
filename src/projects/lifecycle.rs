@@ -279,11 +279,15 @@ impl Directory {
 
     fn discard_stage(journal: &JournalHandle, stage: &Path) -> Result<(), String> {
         let _ = journal.finish(None, WAIT);
+        Self::remove_idle_stage(stage, WAIT)
+    }
+
+    fn remove_idle_stage(stage: &Path, timeout: Duration) -> Result<(), String> {
         let _writer = super::recovery::try_lock_folder(stage)?;
         let git = super::git::Git {
             bin: "git".into(),
             dir: stage.into(),
-            timeout: WAIT,
+            timeout,
             cancelled: Arc::default(),
         };
         let _helpers = git.wait_for_orphans()?;
@@ -356,7 +360,8 @@ impl Directory {
         self.available(name)?;
         let stage = super::recovery::staging_dir(&self.root)?;
         if let Err(why) = copy(&stage) {
-            fs::remove_dir_all(&stage)
+            // A failed destination Git command can still have a helper in the staged copy.
+            Self::remove_idle_stage(&stage, Duration::ZERO)
                 .map_err(|e| format!("{why}. Could not remove {}: {e}", stage.display()))?;
             return Err(why);
         }
@@ -616,4 +621,28 @@ impl Handle {
         *self.0.active.write().unwrap_or_else(|e| e.into_inner()) = active;
         Ok(new_rev)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_duplicate_keeps_its_stage_while_a_git_helper_holds_it() {
+    let home = super::recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let directory = Directory::new(home.clone()).unwrap();
+    let mut held = None;
+    let result = directory.duplicate("Copy", |stage| {
+        fs::create_dir(stage.join("local")).unwrap();
+        let lock = fs::File::create_new(stage.join("local/git-errors")).unwrap();
+        lock.lock().unwrap();
+        held = Some((stage.to_owned(), lock));
+        Err("copy failed".into())
+    });
+    assert!(result.is_err());
+    let (stage, lock) = held.unwrap();
+    assert!(
+        stage.join("local/git-errors").is_file(),
+        "the destination helper still owns this stage"
+    );
+    assert!(!directory.root.join("Copy").exists());
+    drop(lock);
+    fs::remove_dir_all(home).unwrap();
 }
