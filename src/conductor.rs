@@ -1083,6 +1083,18 @@ struct CommitOptions<'a> {
     matches: Option<&'a dyn Fn(&Project) -> bool>,
 }
 
+struct TargetGuard {
+    changed: &'static str,
+    matches: Box<dyn Fn(&Project) -> bool + Send>,
+}
+
+struct Pending {
+    tx: Transaction,
+    reply: Option<Reply>,
+    expect: Option<Vec<Created>>,
+    guard: Option<TargetGuard>,
+}
+
 struct BarSwitch {
     tick: u64,
     before: Session,
@@ -1108,7 +1120,7 @@ struct Conductor {
     cursor_revision: u64,
     /// Bar-line transactions waiting for their bar, each with what it is
     /// expected to create, if it said so.
-    pending: VecDeque<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
+    pending: VecDeque<Pending>,
     pending_bar: Option<u64>,
     to_clock: Producer<ClockMsg>,
     /// Messages the full ring did not take yet, oldest first.
@@ -1226,8 +1238,8 @@ impl Conductor {
             Request::SetClosing(closing, reply) => {
                 self.closing = closing;
                 if closing {
-                    for (_, reply, _) in self.pending.drain(..) {
-                        if let Some(reply) = reply {
+                    for edit in self.pending.drain(..) {
+                        if let Some(reply) = edit.reply {
                             let _ = reply.send(Err(Refusal::Invalid(CLOSING.into())));
                         }
                     }
@@ -1294,7 +1306,7 @@ impl Conductor {
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
-                    self.schedule(tx, reply, gesture_start, None);
+                    self.schedule(tx, reply, gesture_start, None, None);
                 }
             }
             Request::NativeEdit {
@@ -1316,7 +1328,17 @@ impl Conductor {
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.commit_checked(tx, Some(reply), None, changed, matches);
+                    if !(matches)(&self.session.project) {
+                        let _ = reply.send(Err(Refusal::Invalid(changed.into())));
+                    } else {
+                        self.schedule(
+                            tx,
+                            Some(reply),
+                            None,
+                            None,
+                            Some(TargetGuard { changed, matches }),
+                        );
+                    }
                 }
             }
             Request::InsertParamGesture(target, tx, before) => {
@@ -1329,7 +1351,7 @@ impl Conductor {
             }
             Request::TxExpecting(tx, reply, expect, epoch) => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.schedule(tx, Some(reply), None, Some(expect));
+                    self.schedule(tx, Some(reply), None, Some(expect), None);
                 }
             }
             Request::Undo(reply, epoch, revision) => {
@@ -1535,7 +1557,7 @@ impl Conductor {
         label: String,
     ) -> u64 {
         // What waited for a bar line was meant for the project that goes.
-        for (tx, reply, _) in std::mem::take(&mut self.pending) {
+        for Pending { tx, reply, .. } in std::mem::take(&mut self.pending) {
             log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
             if let Some(reply) = reply {
                 let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
@@ -1598,6 +1620,7 @@ impl Conductor {
         reply: Option<Reply>,
         gesture_start: Option<f64>,
         expect: Option<Vec<Created>>,
+        guard: Option<TargetGuard>,
     ) {
         let (playing, tick) = self.shared.clock.get();
         let on_bar = tx.at == At::NextBar
@@ -1611,7 +1634,12 @@ impl Conductor {
                 )
             });
         if playing && on_bar {
-            self.pending.push_back((tx, reply, expect));
+            self.pending.push_back(Pending {
+                tx,
+                reply,
+                expect,
+                guard,
+            });
             self.pending_bar = Some(self.bar_target(tick).0);
             self.publish();
         } else {
@@ -1621,6 +1649,9 @@ impl Conductor {
                 CommitOptions {
                     gesture_start,
                     expect: expect.as_deref(),
+                    matches: guard
+                        .as_ref()
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
                     ..Default::default()
                 },
             );
@@ -1722,12 +1753,29 @@ impl Conductor {
             self.publish();
             None
         };
-        while let Some((tx, reply, expect)) = self.pending.pop_front() {
+        while let Some(Pending {
+            tx,
+            reply,
+            expect,
+            guard,
+        }) = self.pending.pop_front()
+        {
+            if let Some(guard) = &guard
+                && !(guard.matches)(&self.session.project)
+            {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(Refusal::Invalid(guard.changed.into())));
+                }
+                continue;
+            }
             self.commit(
                 tx,
                 reply,
                 CommitOptions {
                     bar: target,
+                    matches: guard
+                        .as_ref()
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
                     expect: expect.as_deref(),
                     ..Default::default()
                 },
@@ -2257,7 +2305,16 @@ impl Conductor {
         let mut session = self.session.clone();
         let mut authors = switch.map(|s| s.authors.clone()).unwrap_or_default();
         if self.pending_bar == Some(landing_bar) {
-            for (tx, _, expect) in &self.pending {
+            for Pending {
+                tx, expect, guard, ..
+            } in &self.pending
+            {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !(g.matches)(&session.project))
+                {
+                    continue;
+                }
                 if let Ok((_, applied)) =
                     self.prepare(&session, tx, landing_bar, None, expect.as_deref())
                 {
