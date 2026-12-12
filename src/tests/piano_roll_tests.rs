@@ -14,6 +14,7 @@ fn drawing_in_either_direction_stops_at_the_clip_end_and_moving_preserves_an_off
         notes: Arc::default(),
         next_note: 1,
         automation: Vec::new(),
+        midi: Default::default(),
     };
     for (from, to) in [(12, 680), (680, 12)] {
         let drag = Drag {
@@ -74,6 +75,7 @@ fn four_bars() -> crate::model::Clip {
         notes: std::sync::Arc::default(),
         next_note: 1,
         automation: Vec::new(),
+        midi: Default::default(),
     }
 }
 

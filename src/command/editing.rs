@@ -17,6 +17,33 @@ pub(super) fn apply(
 ) -> Result<(Project, Option<Created>), Refusal> {
     let mut created = None;
     match cmd {
+        Command::SetMidiLane { clip, lane, points } => {
+            project = edit_clip(project, author, *clip, |c| {
+                lane.check().map_err(Refusal::Invalid)?;
+                for point in points {
+                    lane.check_point(*point).map_err(Refusal::Invalid)?;
+                    if point.tick >= c.len {
+                        return invalid(format!(
+                            "tick {} is outside the clip's {} ticks",
+                            point.tick, c.len
+                        ));
+                    }
+                }
+                let mut next = c.clone();
+                let events = Arc::make_mut(&mut next.midi);
+                events.retain(|e| e.lane != *lane);
+                // Reverse first so the stable sort keeps the last value at a tick.
+                events.extend(
+                    points
+                        .iter()
+                        .rev()
+                        .map(|&point| crate::model::MidiEvent { lane: *lane, point }),
+                );
+                events.sort_by_key(crate::model::MidiEvent::order);
+                events.dedup_by_key(|e| e.order());
+                Ok(next)
+            })?;
+        }
         Command::DuplicateClip { clip } => {
             let (track, source) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
             writable(&project, author, track, None)?;
@@ -261,6 +288,7 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         notes: Arc::new(after.into_iter().map(moved).collect()),
         next_note: clip.next_note,
         automation: lanes.collect(),
+        midi: Default::default(),
     };
     let first = Clip {
         len: at,

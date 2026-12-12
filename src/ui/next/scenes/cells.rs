@@ -997,6 +997,7 @@ mod tests {
             notes: Default::default(),
             next_note: 1,
             automation: vec![],
+            midi: Default::default(),
         });
         let mut lane = Track::new(track, "Lead".into(), Role::Lead);
         lane.clips.push(clip.clone());

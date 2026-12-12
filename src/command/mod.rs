@@ -261,6 +261,13 @@ pub enum Command {
         target: ParamTarget,
         points: Vec<AutoPoint>,
     },
+    /// Replace one clip MIDI lane, or clear it with no points. Ticks start at
+    /// zero. At one tick the last value given wins. CC and key numbers are 0..=127.
+    SetMidiLane {
+        clip: ClipId,
+        lane: crate::model::MidiLane,
+        points: Vec<crate::model::MidiPoint>,
+    },
     /// Drive a track's plug-in parameter or MIDI controller with an LFO, sample-and-hold
     /// random values, a step sequence or a note-triggered envelope. A null modulator removes it.
     SetModulator {
@@ -1112,6 +1119,7 @@ pub fn apply(
                 notes: Arc::new(Vec::new()),
                 next_note: 1,
                 automation: Vec::new(),
+                midi: Default::default(),
             };
             let clip = with_notes(&empty, Vec::new(), notes.as_deref().unwrap_or(&[]))?;
             project = edit_track(project, *track, |mut t| {
@@ -1618,7 +1626,8 @@ pub fn apply(
         | Command::Unbind { .. } => {
             (project, created) = routing::apply(project, cmd, author)?;
         }
-        Command::DuplicateClip { .. }
+        Command::SetMidiLane { .. }
+        | Command::DuplicateClip { .. }
         | Command::Quantize { .. }
         | Command::Transpose { .. }
         | Command::Humanize { .. }

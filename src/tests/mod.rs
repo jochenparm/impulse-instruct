@@ -38,6 +38,7 @@ mod midi_device_tests;
 mod midi_export_tests;
 mod midi_import_tests;
 mod midi_io_tests;
+mod midi_lane_tests;
 mod midi_loopback_tests;
 mod midi_monitor_tests;
 mod midi_router_tests;

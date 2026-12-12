@@ -119,6 +119,8 @@ struct ClipDoc {
     notes: Vec<crate::model::Note>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automation: Vec<Automation>,
+    #[serde(default)]
+    midi: Vec<crate::model::MidiEvent>,
 }
 
 /// Format a list of JSON items with one record per line at `indent` spaces.
@@ -330,6 +332,9 @@ fn format_clip(clip: &Clip) -> Result<Vec<u8>, String> {
     push_field(&mut out, &mut first, "len", &clip.len)?;
     push_field(&mut out, &mut first, "next_note", &clip.next_note)?;
     push_array_field(&mut out, &mut first, "notes", &clip.notes)?;
+    if !clip.midi.is_empty() {
+        push_array_field(&mut out, &mut first, "midi", &clip.midi)?;
+    }
     if !clip.automation.is_empty() {
         out.push_str(",\n  \"automation\": ");
         format_automation(&mut out, &clip.automation)?;
@@ -537,6 +542,7 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                     notes: Arc::new(doc.notes),
                     next_note: doc.next_note,
                     automation: doc.automation,
+                    midi: Arc::new(doc.midi),
                 },
             );
         } else {

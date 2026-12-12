@@ -30,6 +30,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         notes: Arc::default(),
         next_note: 1,
         automation: Vec::new(),
+        midi: Default::default(),
     });
     let mut track = Track::new(TrackId(1), "Bass".into(), Role::Bass);
     track.clips.push(clip.clone());

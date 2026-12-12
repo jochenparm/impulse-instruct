@@ -287,6 +287,7 @@ mod tests {
             next_note: 1,
             notes: Default::default(),
             automation: vec![],
+            midi: Default::default(),
         };
         assert_eq!(
             preview(Some(&clip), Some(target), &points),
