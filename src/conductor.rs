@@ -2035,7 +2035,7 @@ impl Conductor {
             if revision.is_some_and(|r| r != self.session.project.rev) {
                 Err("A newer edit has landed.".to_owned())
             } else {
-                match self.history.move_cursor(action) {
+                match self.history.move_cursor(action, None) {
                     Ok((snapshot, label, result)) => {
                         self.history_notice = None;
                         self.restore(snapshot, label);
@@ -2102,7 +2102,7 @@ impl Conductor {
             match load.state {
                 Ok(state) => {
                     self.history.hydrate(load.id, state);
-                    match self.history.move_cursor(load.action) {
+                    match self.history.move_cursor(load.action, Some(load.id)) {
                         Ok((snapshot, label, result)) => {
                             self.history_notice = None;
                             self.restore(snapshot, label);
