@@ -160,13 +160,20 @@ fn ci_next_timeline_drag() {
     let last_chord = format!("timeline.placement.{keys}.{}", bar * 5);
     let far_grip = format!("{last_chord}.resize");
     app.by_id(&far_grip);
-    app.click(&app.by_id("timeline.zoom.in"));
+    let mut at_start = app.by_id("timeline.ruler");
+    let [x, y, _, bottom] = at_start.bounds.unwrap();
+    at_start.bounds = Some([x + 1.0, y, x + 1.0, bottom]);
+    app.scroll_up(&at_start);
     app.until(
         "the placement expands as the timeline zooms in",
         10.0,
         |app| {
-            let b = app.tree().by_id(&id)?.bounds?;
-            (width(b) > before * 1.1).then_some(())
+            let tree = app.tree();
+            let b = tree.by_id(&id)?.bounds?;
+            (width(b) > before * 1.1
+                && tree.by_id(&last_chord).is_some()
+                && tree.by_id(&far_grip).is_none())
+            .then_some(())
         },
     );
     let zoomed = app.tree();
@@ -188,7 +195,8 @@ fn ci_next_timeline_drag() {
 }
 
 fn ruler_and_locator(app: &App, bar: u64) {
-    app.click(&app.by_id("timeline.ruler"));
+    app.fullscreen();
+    app.right_click(&app.by_id("timeline.ruler"));
     app.click(&app.by_id("timeline.marker.add"));
     let (marker, tick) = app.until("one locator under the middle of the ruler", 5.0, |app| {
         let project = app.get("/api/project").1;
@@ -219,15 +227,28 @@ fn ruler_and_locator(app: &App, bar: u64) {
         (app.get("/api/project").1["project"]["markers"][0]["tick"] == tick).then_some(())
     });
     // Position the wheel over the flag's tick. A second flag a bar away measures scale.
-    let other = command(
-        app,
-        json!({"cmd":"add_marker","name":"Drop","tick":tick + bar}),
-    )["created"][0]["marker"]
-        .as_u64()
-        .unwrap();
-    let next = format!("timeline.marker.{other}");
     let mut at = app.by_id("timeline.ruler");
     let [_, y, _, bottom] = at.bounds.unwrap();
+    let next_bar = x + bar_width + 2.0;
+    at.bounds = Some([next_bar, y, next_bar, bottom]);
+    app.click(&at);
+    app.key("shift+l");
+    let other = app.until(
+        "shortcut sets another locator at the next bar",
+        5.0,
+        |app| {
+            let project = app.get("/api/project").1;
+            let markers = project["project"]["markers"].as_array()?;
+            let m = markers.iter().find(|m| m["tick"] == tick + bar)?;
+            m["id"].as_u64()
+        },
+    );
+    let next = format!("timeline.marker.{other}");
+    app.right_click(&app.by_id(&next));
+    app.click(&app.by_id("timeline.marker.name"));
+    app.key("ctrl+a");
+    app.type_text("Drop");
+    app.click(&app.by_id("timeline.marker.rename"));
     at.bounds = Some([x, y, x, bottom]);
     let prev_span = app.by_id(&next).bounds.unwrap()[0] - x;
     app.scroll_up(&at);
@@ -252,6 +273,28 @@ fn ruler_and_locator(app: &App, bar: u64) {
         app.get("/api/project").1["project"]["markers"][0]["tick"],
         tick
     );
+    command(
+        app,
+        json!({"cmd":"set_loop_region","region":{"start":tick,"end":tick+bar}}),
+    );
+    app.until(
+        "both flags and the brace align in the same bar ruler",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            let [_, top, _, bottom] = tree.by_id("timeline.ruler")?.bounds?;
+            let [start, flag_y, _, flag_end] = tree.by_id(&id)?.bounds?;
+            let end = tree.by_id(&next)?.bounds?[0];
+            let [left, brace_y, right, brace_end] = tree.by_id("timeline.loop.region")?.bounds?;
+            (top <= flag_y
+                && flag_end <= bottom
+                && top <= brace_y
+                && brace_end <= bottom
+                && (left - start).abs() < 1.0
+                && (right - end).abs() < 1.0)
+                .then_some(())
+        },
+    );
     app.shot("timeline-ruler-locators");
     app.right_click(&app.by_id(&id));
     app.click(&app.by_id("timeline.marker.remove"));
@@ -263,6 +306,46 @@ fn ruler_and_locator(app: &App, bar: u64) {
     app.until("undo restores the renamed locator", 5.0, |app| {
         (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
     });
+    let tick = tick + bar / 2;
+    let add_cue = || {
+        command(
+            app,
+            json!({"label":"New cue","cmds":[{"cmd":"add_marker","name":"Cue","tick":tick}]}),
+        )
+    };
+    let cue = add_cue()["created"][0]["marker"].as_u64().unwrap();
+    let cue_id = format!("timeline.marker.{cue}");
+    let replace_cue = || {
+        assert_eq!(app.post("/api/undo", json!(null)).0, 200);
+        assert_eq!(add_cue()["created"][0]["marker"], cue);
+    };
+    app.right_click(&app.by_id(&cue_id));
+    app.by_id("timeline.marker.remove");
+    replace_cue();
+    app.until("retiring the locator closes its old menu", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&cue_id)?.name() == Some("Cue")
+            && tree.by_id("timeline.marker.remove").is_none())
+        .then_some(())
+    });
+    let before = app.get("/api/project").1["project"]["rev"]
+        .as_u64()
+        .unwrap();
+    app.drag_with(&app.by_id(&cue_id), distance, 0.0, replace_cue, || {});
+    let after = app.get("/api/project").1;
+    assert_eq!(
+        after["project"]["rev"],
+        before + 2,
+        "only Undo and the replacement earn revisions"
+    );
+    assert_eq!(after["undo"], "New cue");
+    let held = after["project"]["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == cue)
+        .unwrap();
+    assert_eq!(held["tick"], tick);
 }
 
 #[test]
