@@ -18,6 +18,7 @@ mod conductor_tests;
 mod control_tests;
 mod devices_tests;
 mod digest_tests;
+mod editing_tests;
 pub(crate) mod engine_tests;
 mod history_tests;
 mod history_tree_tests;

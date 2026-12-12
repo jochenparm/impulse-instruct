@@ -346,6 +346,40 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 clip_name(*clip)
             )
         }
+        Command::DuplicateClip { clip } => format!("duplicated {}", clip_name(*clip)),
+        Command::Quantize {
+            clip,
+            notes,
+            grid,
+            strength,
+            ends,
+        } => format!(
+            "quantized {} in {} to {grid} ticks at {:.0} %{}",
+            which(notes),
+            clip_name(*clip),
+            strength * 100.0,
+            if *ends { ", ends too" } else { "" }
+        ),
+        Command::Transpose {
+            clip,
+            notes,
+            semitones,
+        } => format!(
+            "transposed {} in {} by {semitones} semitones",
+            which(notes),
+            clip_name(*clip)
+        ),
+        Command::Humanize {
+            clip,
+            notes,
+            timing,
+            velocity,
+            ..
+        } => format!(
+            "humanized {} in {} by up to {timing} ticks and {velocity} velocity",
+            which(notes),
+            clip_name(*clip)
+        ),
         Command::SetTempo { bpm } => format!("set the tempo to {bpm} BPM"),
         Command::SetTempoChange {
             tick,
@@ -406,6 +440,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(track) => format!("armed {} for recording", track_name(*track)),
             None => "stopped recording".into(),
         },
+    }
+}
+
+/// The notes an edit names: some by id, or all of them.
+fn which(notes: &Option<Vec<u32>>) -> String {
+    match notes {
+        Some(ids) => format!("{} notes", ids.len()),
+        None => "every note".into(),
     }
 }
 
