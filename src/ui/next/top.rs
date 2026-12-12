@@ -253,7 +253,7 @@ impl Shell {
         let ask = Align2::LEFT_CENTER.align_size_within_rect(vec2(width, t::ASK_HEIGHT), room);
         let action = part(ui, ask, row, |ui| {
             ui.add_enabled_ui(!self.projects.has_dialog(), |ui| {
-                self.ask.show(ui, &self.workspace)
+                self.ask.show(ui, &self.workspace, self.epoch)
             })
             .inner
         })

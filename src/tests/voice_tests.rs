@@ -368,6 +368,7 @@ fn what_the_user_says_becomes_a_prompt_marked_as_spoken() {
         mock: false,
     });
     let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    let epoch = conductor.view().epoch();
     let heard = Arc::new(Heard::default());
     let agents = agent::spawn_with(
         conductor,
@@ -377,8 +378,8 @@ fn what_the_user_says_becomes_a_prompt_marked_as_spoken() {
     );
     let lines = || agents.status(|s| s.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>());
     // A slip of the finger is not a request.
-    agents.hear(clip(0.1));
-    let heard = agents.hear(clip(1.5));
+    agents.hear(epoch, clip(0.1));
+    let heard = agents.hear(epoch, clip(1.5));
     until(&agents, "the answer", &|| {
         lines().len() >= 2 && agents.status(|s| !s.busy)
     });
@@ -415,7 +416,7 @@ fn a_clip_that_cannot_be_heard_says_why() {
         scripted(speaks),
         failing,
     );
-    let why = agents.hear(clip(1.0));
+    let why = agents.hear(conductor.view().epoch(), clip(1.0));
     let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
     until(&agents, "the reason", &|| {
         said("Could not hear you: the service is away.")
@@ -432,7 +433,7 @@ fn a_clip_that_cannot_be_heard_says_why() {
         scripted(speaks),
         silent,
     );
-    let why = agents.hear(clip(1.0));
+    let why = agents.hear(conductor.view().epoch(), clip(1.0));
     let said = |text: &str| agents.status(|s| s.lines.iter().any(|l| l.text.contains(text)));
     until(&agents, "the note", &|| said("Heard no words."));
     let why = why.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -464,8 +465,9 @@ fn a_clip_heard_once_another_project_is_open_is_refused_not_asked() {
         }),
         ..Outside::new(None, "/nonexistent".into()).without_provider()
     };
+    let epoch = conductor.view().epoch();
     let agents = agent::spawn_with(conductor, Registry::default(), scripted(speaks), outside);
-    let heard = agents.hear(clip(1.0));
+    let heard = agents.hear(epoch, clip(1.0));
     let why = heard.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         why.unwrap_err(),
@@ -474,6 +476,64 @@ fn a_clip_heard_once_another_project_is_open_is_refused_not_asked() {
     assert!(
         agents.status(|s| s.lines.iter().all(|l| l.who != agent::Who::You)),
         "the Producer was asked"
+    );
+}
+
+#[test]
+fn a_clip_sent_before_open_and_dequeued_afterwards_cannot_change_the_new_project() {
+    let wait = Duration::from_secs(5);
+    let (at_factory, factory_entered) = crossbeam_channel::bounded(1);
+    let (resume, gate) = crossbeam_channel::bounded(1);
+    let first = Mutex::new(Some((at_factory, gate)));
+    let models: Models = Arc::new(move |_, _| {
+        if let Some((entered, gate)) = first.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            gate.recv_timeout(wait).expect("release the band leader");
+        }
+        Model {
+            backend: Box::new(MockBackend::scripted(vec![
+                Ok(calls(&[("set_tempo", json!({ "bpm": 97 }))])),
+                Ok(says("97 it is.")),
+            ])),
+            name: "stand-in".into(),
+            note: None,
+            mock: true,
+        }
+    });
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        models,
+        outside(Arc::new(Heard::default()), Ok("set the tempo to 97")),
+    );
+    // Jam chooses its model on the leader thread. The stand-in refuses the jam
+    // when released, so no jam worker can edit either project.
+    agents.jam(true);
+    factory_entered.recv_timeout(wait).expect("leader is held");
+    let original = conductor.view().epoch();
+    let heard = agents.hear(original, clip(1.0));
+    conductor
+        .open(Session::default(), vec![], Author::Api, "Open B")
+        .recv_timeout(wait)
+        .expect("open B");
+    assert_ne!(conductor.view().epoch(), original);
+    resume.send(()).unwrap();
+    let outcome = heard.recv_timeout(wait).expect("heard result");
+    if let Ok(asked) = &outcome {
+        asked
+            .answer
+            .recv_timeout(wait)
+            .expect("spoken turn finished");
+    }
+    assert_eq!(
+        conductor.view().session.project.tempo.bpm,
+        120.0,
+        "the recording submitted in A edited B"
+    );
+    assert_eq!(
+        outcome.unwrap_err(),
+        "What you said was for the project before; say it again."
     );
 }
 
@@ -492,7 +552,7 @@ fn a_spoken_request_still_waiting_when_another_project_opens_says_why_it_ends() 
         outside(Arc::new(Heard::default()), Ok("set the tempo to 97")),
     );
     let _typed = agents.ask("one");
-    let spoken = agents.hear(clip(1.0));
+    let spoken = agents.hear(conductor.view().epoch(), clip(1.0));
     let spoken = spoken
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
