@@ -145,11 +145,14 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
         .unwrap();
     let source = handle.view();
     assert_eq!(source.cursor_status, CursorStatus::Ready);
+    assert_eq!(source.cursor_started_ns, 0);
+    let before = km_ipc::handover::now_ns();
     let undone = handle.undo();
     let (epoch, cursor, done) = editor.recv_timeout(wait).unwrap();
     let destination = handle.view();
     assert_ne!(destination.current_step, source.current_step);
     assert_eq!(destination.cursor_status, CursorStatus::Restoring);
+    assert!((before..=km_ipc::handover::now_ns()).contains(&destination.cursor_started_ns));
     assert_eq!(
         (epoch, cursor),
         (destination.epoch(), destination.cursor_revision)
@@ -168,6 +171,10 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
     );
     assert!(editor.is_empty());
     assert_eq!(handle.view().cursor_status, CursorStatus::Restoring);
+    assert_eq!(
+        handle.view().cursor_started_ns,
+        destination.cursor_started_ns
+    );
     done(Ok(()));
     assert_eq!(
         undone.recv_timeout(wait).unwrap().as_deref(),
@@ -175,8 +182,14 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
     );
 
     assert_eq!(handle.view().cursor_status, CursorStatus::Ready);
+    assert_eq!(
+        handle.view().cursor_started_ns,
+        destination.cursor_started_ns
+    );
+    let before_redo = km_ipc::handover::now_ns();
     let redone = handle.move_history(CursorAction::Redo);
     let (_, _, done) = editor.recv_timeout(wait).unwrap();
+    assert!(handle.view().cursor_started_ns >= before_redo);
     done(Err("editor stopped".into()));
     assert_eq!(
         redone.recv_timeout(wait).unwrap(),
@@ -192,7 +205,7 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
 
 #[test]
 fn editor_completion_belongs_only_to_its_history_move_and_project() {
-    use crate::command::{Command, Session};
+    use crate::command::{At, Command, Session, Transaction};
     use crate::conductor::{CursorAction, CursorStatus, spawn};
     use std::time::Duration;
 
@@ -208,6 +221,16 @@ fn editor_completion_belongs_only_to_its_history_move_and_project() {
     let older = editor.recv_timeout(wait).unwrap();
     let second = h.move_history(CursorAction::Undo);
     let newer = editor.recv_timeout(wait).unwrap();
+    let started = h.view().cursor_started_ns;
+    h.submit(Transaction {
+        author: Author::User,
+        label: "Tempo".into(),
+        at: At::Now,
+        cmds: vec![Command::SetTempo { bpm: 105.0 }],
+    })
+    .recv_timeout(wait)
+    .unwrap()
+    .unwrap();
     older(Err("another step was selected".into()));
     assert_eq!(
         first.recv_timeout(wait).unwrap().unwrap_err(),
@@ -215,17 +238,25 @@ fn editor_completion_belongs_only_to_its_history_move_and_project() {
     );
     assert_eq!(h.view().cursor_status, CursorStatus::Restoring);
     assert!(h.view().history_notice.is_none());
+    assert_eq!(h.view().cursor_started_ns, started);
 
     h.open(Session::default(), vec![], Author::User, "replacement")
         .recv_timeout(wait)
         .unwrap();
     assert_eq!(h.view().cursor_status, CursorStatus::Ready);
+    assert_eq!(h.view().cursor_started_ns, 0);
+    let notice = h.view().history_notice.clone().unwrap();
+    assert!(notice.contains("pending plugin edits"));
     newer(Err("old editor stopped".into()));
     assert_eq!(
         second.recv_timeout(wait).unwrap().unwrap_err(),
         "old editor stopped"
     );
     assert_eq!(h.view().cursor_status, CursorStatus::Ready);
+    assert_eq!(h.view().history_notice.as_deref(), Some(notice.as_str()));
+    h.open(Session::default(), vec![], Author::User, "next")
+        .recv_timeout(wait)
+        .unwrap();
     assert!(h.view().history_notice.is_none());
 }
 
