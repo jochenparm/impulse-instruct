@@ -8,6 +8,7 @@ use crate::producer::{log_since, project, rev, submit};
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_device_chain() {
     let app = App::start(Opts::default());
+    app.expand_rail("browser");
     app.fullscreen();
     const DELAY: &str = "clap:kapellmeister.test.delay";
     const PLAIN: &str = "clap:kapellmeister.test.plain";
@@ -246,6 +247,7 @@ fn ci_next_device_chain() {
     app.resize(800, 500);
     let width = 800.0 / app.tree().pixels_per_point;
     app.drag(&app.by_id("panel.browser.resize"), width, 0.0);
+    app.expand_rail("band");
     app.drag(&app.by_id("panel.band.resize"), -width, 0.0);
     let tree = app.tree();
     let left = tree.by_id("panel.browser.resize").unwrap().bounds.unwrap()[2];

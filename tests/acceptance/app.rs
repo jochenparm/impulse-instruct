@@ -623,6 +623,29 @@ impl App {
         self.wait_frames(before);
     }
 
+    pub fn expand_rail(&self, name: &str) {
+        let toggle = self.by_id(&format!("layout.panel.{name}"));
+        if toggle.toggled != Some(true) {
+            self.click(&toggle);
+        }
+        self.by_id(&format!("panel.{name}.resize"));
+    }
+
+    pub fn mixer(&self) {
+        if self.tree().by_id("panel.mixer.resize").is_none() {
+            self.key("ctrl+alt+m");
+        }
+        self.by_id("panel.mixer.resize");
+    }
+
+    pub fn hover(&self, node: &Node) {
+        let tree = self.tree();
+        let (x, y) = self.screen(node, tree.pixels_per_point);
+        self.display.motion(x, y);
+        self.display.sync();
+        self.wait_frames(tree.frame);
+    }
+
     pub fn click(&self, node: &Node) {
         self.press(node, 1);
     }

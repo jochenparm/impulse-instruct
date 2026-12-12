@@ -67,6 +67,7 @@ pub const PANEL_INSET: f32 = 10.0;
 /// The top bar's two rows; its panel adds its frame's margins.
 pub const TOP_HEIGHT: f32 = TOP_ROW_HEIGHT + BUTTON_HEIGHT;
 pub const TOP_ROW_HEIGHT: f32 = 58.0;
+pub const FOLDED_RAIL_WIDTH: f32 = BUTTON_HEIGHT + 2.0 * SPACE_XS;
 pub const BROWSER_WIDTH: f32 = 260.0;
 pub const BAND_WIDTH: f32 = 340.0;
 pub const DETAIL_HEIGHT: f32 = 280.0;
@@ -75,7 +76,6 @@ pub const BAND_LIMITS: RangeInclusive<f32> = 256.0..=560.0;
 pub const DETAIL_LIMITS: RangeInclusive<f32> = 100.0..=840.0;
 pub const SCENE_LABEL_WIDTH: f32 = 164.0;
 pub const SCENE_TRACK_WIDTH: f32 = 176.0;
-pub const SCENE_STRIP_HEIGHT: f32 = 252.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;
 pub const ASK_WIDTH: f32 = 540.0;

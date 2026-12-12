@@ -102,6 +102,13 @@ fn ci_next_window_state() {
     }
 
     app.click(&app.by_id("view.timeline"));
+    crate::producer::submit(
+        &app,
+        serde_json::json!([{"cmd":"add_track","name":"Panel test"}]),
+    );
+    app.click(&app.by_id("track.0.select"));
+    app.expand_rail("browser");
+    app.expand_rail("band");
     let panels = [
         ("layout.panel.browser", "panel.browser.resize", 44.0, 0.0),
         ("layout.panel.band", "panel.band.resize", -36.0, 0.0),
@@ -137,7 +144,15 @@ fn ci_next_window_state() {
     for (toggle, splitter, _, _) in panels {
         assert_eq!(app.by_id(toggle).toggled, Some(false), "{toggle} restored");
         assert!(app.tree().by_id(splitter).is_none());
-        app.click(&app.by_id(toggle));
+        if toggle == "layout.panel.detail" {
+            assert!(
+                app.by_id(toggle).disabled,
+                "Detail needs a selected track or clip"
+            );
+            app.click(&app.by_id("track.0.select"));
+        } else {
+            app.click(&app.by_id(toggle));
+        }
     }
     for ((toggle, id, _, _), before) in panels.into_iter().zip(expanded) {
         app.until(&format!("{id} restored to {before:?}"), 10.0, |app| {
@@ -271,5 +286,81 @@ fn ci_window_menus_and_shortcuts() {
     app.click(&app.by_id("menu.file.setup"));
     app.until("audio setup opens in Studio", 5.0, |app| {
         (app.tree().by_id("view.studio")?.toggled == Some(true)).then_some(())
+    });
+}
+
+#[test]
+#[ignore = "opens and folds workspace panels on the private display"]
+fn ci_editing_panels() {
+    use serde_json::json;
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    let folded = app.by_id("browser.folded.instruments");
+    let avatar = app.by_id("band.folded.Producer");
+    assert!(app.by_id("layout.panel.detail").disabled);
+    assert!(app.tree().by_id("panel.detail.resize").is_none());
+    assert!(app.tree().by_id("panel.mixer.resize").is_none());
+    app.shot("folded-workspace");
+    app.hover(&avatar);
+    app.by_id("band.producer.settings");
+    assert_eq!(
+        app.by_id("layout.panel.band").toggled,
+        Some(false),
+        "hover does not pin the Band"
+    );
+    app.hover(&folded);
+    app.by_id("band.folded.Producer");
+    app.click(&folded);
+    app.by_id("browser.search");
+    app.by_id("browser.group.instruments");
+    app.click(&app.by_id("layout.panel.browser"));
+    app.by_id("browser.folded.instruments");
+
+    crate::producer::submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Bass"},{"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"add_scene","name":"Verse"},{"cmd":"set_scene_clip","track":0,"scene":2,"clip":1},
+            {"cmd":"add_bus","name":"Hall"}
+        ]),
+    );
+    app.click(&app.by_id("scenes.cell.2.0.select"));
+    app.by_id("panel.detail.resize");
+    app.click(&app.by_id("layout.panel.detail"));
+    app.until("manual close holds with the clip selected", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("scenes.cell.2.0.select")?.toggled == Some(true)
+            && t.by_id("panel.detail.resize").is_none())
+        .then_some(())
+    });
+    app.click(&app.by_id("track.0.select"));
+    app.by_id("panel.detail.resize");
+    app.mixer();
+    assert!(app.tree().by_id("panel.detail.resize").is_none());
+    let channel = app.by_id("mixer.track.0.gain");
+    let master = app.by_id("mixer.master.gain");
+    assert!(channel.center().unwrap().0 < master.center().unwrap().0);
+    app.shot("scenes-mixer");
+    app.click(&app.by_id("view.timeline"));
+    app.by_id("panel.mixer.resize");
+    app.click(&app.by_id("view.studio"));
+    app.until("Studio keeps the central workspace", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("view.studio")?.toggled == Some(true) && t.by_id("panel.mixer.resize").is_none())
+            .then_some(())
+    });
+    app.click(&app.by_id("view.timeline"));
+    app.by_id("panel.mixer.resize");
+    app.key("ctrl+alt+m");
+    app.until("the mixer releases the bottom area", 5.0, |a| {
+        a.tree().by_id("panel.mixer.resize").is_none().then_some(())
+    });
+    app.click(&app.by_id("track.0.select"));
+    app.by_id("panel.detail.resize");
+    crate::producer::submit(&app, json!([{"cmd":"remove_track","track":0}]));
+    app.until("removing the selected track closes Detail", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("layout.panel.detail")?.disabled && t.by_id("panel.detail.resize").is_none())
+            .then_some(())
     });
 }

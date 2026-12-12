@@ -173,6 +173,28 @@ impl Browser {
         self.selected = Some(item);
     }
 
+    pub(super) fn folded(&mut self, ui: &mut Ui) -> bool {
+        let mut open = false;
+        egui::ScrollArea::vertical()
+            .id_salt("browser.icons")
+            .show(ui, |ui| {
+                for group in Group::ALL {
+                    let name = group.name();
+                    let id = format!("browser.folded.{}", name.to_lowercase());
+                    if super::kit::icon_button(ui, &id, name, group.icon(), false)
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        self.query.clear();
+                        self.expanded = [false; 7];
+                        self.expanded[group as usize] = true;
+                        open = true;
+                    }
+                }
+            });
+        open
+    }
+
     fn rows(
         &mut self,
         ui: &mut Ui,

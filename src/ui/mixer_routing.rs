@@ -47,13 +47,18 @@ enum Drag {
 }
 
 #[derive(Clone, Copy)]
-enum BusLevel {
+pub(super) enum BusLevel {
     Gain(f32),
     Pan(f32),
 }
 
 impl BusLevel {
-    fn submit(self, handle: &Handle, epoch: u64, bus: Arc<Bus>) -> Receiver<Result<Done, Refusal>> {
+    pub(super) fn submit(
+        self,
+        handle: &Handle,
+        epoch: u64,
+        bus: Arc<Bus>,
+    ) -> Receiver<Result<Done, Refusal>> {
         let (label, gain, pan) = match self {
             Self::Gain(value) => ("Set bus gain", Some(value), None),
             Self::Pan(value) => ("Set bus pan", None, Some(value)),
@@ -82,6 +87,28 @@ impl BusLevel {
     }
 }
 
+/// Keep a held send control bound to the connection it first displayed.
+pub(super) fn submit_send_level(
+    handle: &Handle,
+    epoch: u64,
+    track: TrackId,
+    target: Send,
+    level: f32,
+) {
+    let bus = target.bus;
+    let tx = Transaction {
+        author: Author::User,
+        at: At::Now,
+        label: "Set send".into(),
+        cmds: vec![Command::SetSendLevel { track, bus, level }],
+    };
+    handle.submit_checked(epoch, tx, "The send was disconnected", move |project| {
+        project
+            .send(track, bus)
+            .is_some_and(|send| Arc::ptr_eq(&target.allocation, &send.allocation))
+    });
+}
+
 /// What every part of the panel reads.
 struct Seen<'a> {
     epoch: u64,
@@ -95,27 +122,33 @@ fn bus_pan(ui: &mut Ui, pan: &mut f32) -> Response {
     ui.horizontal(|ui| {
         ui.label("Pan");
         ui.weak("L");
-        // A click can still become half of a double-click. Only a drag sets a
-        // pointer value, so Undo of a center reset restores the original pan.
-        let click_pending = ui.input(|input| input.pointer.could_any_button_be_click());
-        let slider = Slider::from_get_set(-1.0..=1.0, |value| {
-            if !click_pending && let Some(value) = value {
-                *pan = value as f32;
-            }
-            f64::from(*pan)
-        })
-        .show_value(false);
-        let mut rail = kit::slider(ui, slider, tokens::TEXT)
-            .accessible_name("Pan")
-            .on_hover_text("Drag to pan. Double-click to center.");
+        let rail = pan_rail(ui, pan);
         ui.weak("R");
-        if pan_double_click(&rail) && *pan != 0.0 {
-            *pan = 0.0;
-            rail.mark_changed();
-        }
         rail
     })
     .inner
+}
+
+/// Drag to pan, or double-click the rail to return to the center.
+pub(super) fn pan_rail(ui: &mut Ui, pan: &mut f32) -> Response {
+    // A click can still become half of a double-click. Only a drag sets a
+    // pointer value, so Undo of a center reset restores the original pan.
+    let click_pending = ui.input(|input| input.pointer.could_any_button_be_click());
+    let slider = Slider::from_get_set(-1.0..=1.0, |value| {
+        if !click_pending && let Some(value) = value {
+            *pan = value as f32;
+        }
+        f64::from(*pan)
+    })
+    .show_value(false);
+    let mut rail = kit::slider(ui, slider, tokens::TEXT)
+        .accessible_name("Pan")
+        .on_hover_text("Drag to pan. Double-click to center.");
+    if pan_double_click(&rail) && *pan != 0.0 {
+        *pan = 0.0;
+        rail.mark_changed();
+    }
+    rail
 }
 
 /// Hit-test the two releases. The final hover can come from a later move and
@@ -641,18 +674,7 @@ impl MixerRouting {
                 level,
             } => {
                 if let Some(level) = level {
-                    let bus = target.bus;
-                    let tx = Transaction {
-                        author: Author::User,
-                        at: At::Now,
-                        label: "Set send".into(),
-                        cmds: vec![Command::SetSendLevel { track, bus, level }],
-                    };
-                    handle.submit_checked(epoch, tx, "The send was disconnected", move |project| {
-                        project
-                            .send(track, bus)
-                            .is_some_and(|send| Arc::ptr_eq(&target.allocation, &send.allocation))
-                    });
+                    submit_send_level(handle, epoch, track, target, level);
                 }
             }
             Drag::Bus {
