@@ -40,6 +40,10 @@ impl ShortcutSheet {
             .backdrop_color(tokens::SHORTCUT_SCRIM)
             .frame(super::style::panel().inner_margin(tokens::SPACE_LG as i8))
             .show(ctx, |ui| {
+                // Area starts with its previous height. Let the list measure against
+                // the window even when the previous filter returned a single row.
+                ui.set_max_height(bounds.bottom() - ui.cursor().top());
+                ui.spacing_mut().scroll.floating = false;
                 ui.set_width(
                     tokens::SHORTCUT_SHEET_WIDTH.min(bounds.width() - tokens::SPACE_XXXL * 2.0),
                 );
