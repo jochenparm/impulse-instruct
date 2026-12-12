@@ -49,7 +49,8 @@ pub(super) fn show(
             let action = if running { "Stop jam" } else { "Start jam" };
             super::wrap_action(ui, action);
             let jam = kit::pill(ui, "band.jam", action, running);
-            if kit::clicked_on(&jam, (view.epoch(), generation, running))
+            if let Some((generation, running)) =
+                kit::clicked_target(&jam, view.epoch(), (generation, running))
                 && handle.view().epoch() == view.epoch()
             {
                 agent.jam_when(view.epoch(), generation, !running);

@@ -481,8 +481,8 @@ pub(super) fn draw(
         );
         let glyph = play.with_max_y(rect.top() + t::SPACE_XL);
         triangle(&ui, glyph, ink, active.is_some());
-        if kit::clicked_on(&r, target.clone()) {
-            target.submit(frame);
+        if let Some(pressed) = kit::clicked_target(&r, frame.view.epoch(), target) {
+            pressed.submit(frame);
         }
         body.min.x = play.right();
     }
