@@ -312,7 +312,7 @@ impl ChainPlan {
             let crowded = prefix != 0 && cycle.events.len() > room;
             if crowded {
                 for e in incoming.clone() {
-                    if e.kind.releases_notes() {
+                    if e.kind.is_release() {
                         attacks = attacks.saturating_sub(1);
                         controls = controls.saturating_sub(1);
                     } else if matches!(e.kind, EventKind::NoteOn { .. }) {
@@ -388,7 +388,7 @@ impl ChainPlan {
                 if scratch.len() == scratch.capacity() {
                     break;
                 }
-                if crowded && !e.kind.releases_notes() {
+                if crowded && !e.kind.is_release() {
                     let budget = if event.kind == EV_NOTE_ON {
                         &mut attacks
                     } else {

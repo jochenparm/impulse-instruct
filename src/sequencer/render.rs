@@ -156,6 +156,8 @@ pub fn compile_playback(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expression {
     message: Msg,
+    /// Only the first centre after a delivered bend needs the release reserve.
+    wheel_release: bool,
     /// Arrival order within one same-frame controller group.
     order: usize,
 }
@@ -166,8 +168,9 @@ impl Expression {
     }
 
     /// Keep pedal-up, reset and channel-mode releases even under controller load.
-    pub(crate) fn releases_notes(self) -> bool {
-        matches!(self.message.pedal(), Some((_, _, 0..=63)))
+    pub(crate) fn is_release(self) -> bool {
+        self.wheel_release
+            || matches!(self.message.pedal(), Some((_, _, 0..=63)))
             || matches!(
                 self.message,
                 Msg::Control {
@@ -214,13 +217,17 @@ impl EventKind {
             Msg::Control { controller: 120 | 123..=127, .. }))
     }
 
-    pub(crate) fn releases_notes(self) -> bool {
+    pub(crate) fn is_release(self) -> bool {
         matches!(self, Self::NoteOff { .. })
-            || matches!(self, Self::Expression(e) if e.releases_notes())
+            || matches!(self, Self::Expression(e) if e.is_release())
     }
 
     /// Channel messages a track can play. The transport follows its own MIDI route.
     pub fn from_midi(message: Msg) -> Option<Self> {
+        Self::from_live_midi(message, false)
+    }
+
+    pub(crate) fn from_live_midi(message: Msg, bent: bool) -> Option<Self> {
         match message {
             Msg::NoteOn { key, velocity, .. } => Some(Self::NoteOn {
                 pitch: key,
@@ -231,7 +238,11 @@ impl EventKind {
             | Msg::PitchBend { .. }
             | Msg::ChannelPressure { .. }
             | Msg::PolyPressure { .. }
-            | Msg::Program { .. } => Some(Self::Expression(Expression { message, order: 0 })),
+            | Msg::Program { .. } => Some(Self::Expression(Expression {
+                message,
+                wheel_release: bent && matches!(message, Msg::PitchBend { value: 0, .. }),
+                order: 0,
+            })),
             Msg::Clock | Msg::Start | Msg::Continue | Msg::Stop | Msg::SongPosition { .. } => None,
         }
     }
@@ -355,7 +366,7 @@ impl Events {
         let mut entry = entry.into();
         if let EventKind::Expression(expression) = &mut entry.event.kind {
             expression.order = self.controls.len() + self.list.len();
-            if defer || !expression.releases_notes() {
+            if defer || !expression.is_release() {
                 self.control(entry);
                 return;
             }
@@ -424,7 +435,7 @@ impl Events {
         let mut saw_press = false;
         for (index, (owner, event)) in live.enumerate() {
             if owner != epoch {
-                if owner < epoch && event.kind.releases_notes() {
+                if owner < epoch && event.kind.is_release() {
                     if self.late_live_releases.len() < self.late_live_releases.capacity() {
                         self.late_live_releases
                             .push((owner, OutEvent { frame: 0, ..event }));
@@ -446,7 +457,7 @@ impl Events {
                 }
             } else if let EventKind::Expression(expression) = event.kind {
                 let entry = Queued::live(event, index);
-                if expression.releases_notes() {
+                if expression.is_release() {
                     self.push(entry);
                 } else {
                     self.control(entry);
@@ -553,12 +564,7 @@ impl Events {
         if slots >= retiring + self.output.len() {
             return 0;
         }
-        retiring
-            + self
-                .output
-                .iter()
-                .filter(|e| e.kind.releases_notes())
-                .count()
+        retiring + self.output.iter().filter(|e| e.kind.is_release()).count()
     }
 
     /// Deliver the departing project's releases before a replacement can play
