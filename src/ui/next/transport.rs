@@ -41,9 +41,7 @@ pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str
             .shared()
             .clock
             .anchor()
-            .filter(|anchor| {
-                anchor.rate > 0.0 && !view.project_at(anchor.tick).tempo_changes.is_empty()
-            })
+            .filter(|anchor| anchor.rate > 0.0 && view.has_tempo_markers_at(anchor.tick))
             .map(|anchor| ("Song", anchor.rate * 60.0 / f64::from(PPQ))),
     }
 }
@@ -273,6 +271,10 @@ mod tests {
             view.tempo_source = Some(clock);
             assert_eq!(shown(&view, 0.0).as_deref(), Some(label));
         }
+        // A base-tempo edit can differ from the last rendered rate with no song marker.
+        view.tempo_source = None;
+        view.session.project.tempo_changes.clear();
+        assert_eq!(shown(&view, 96.0), None);
     }
 
     #[test]
@@ -303,19 +305,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(done.landing_bar, Some(7680));
-        let view = handle.view();
-
-        // The render head can reach the bar while the audible block still has the old rate.
-        clock.set(true, 7680.0);
-        let source = |tick, bpm| {
+        let prepared = handle.view();
+        assert_eq!(prepared.upcoming.as_ref().unwrap().landing_bar, 7680);
+        let set_anchor = |at, tick, bpm| {
             clock.set_anchor(Anchor {
-                at: Instant::now(),
+                at,
                 tick,
                 rate: bpm * f64::from(PPQ) / 60.0,
             });
-            tempo_source(&handle, &view)
         };
-        assert_eq!(source(7679.0, 96.0), Some(("Song", 96.0)));
-        assert_eq!(source(7680.0, 120.0), None);
+
+        // One block crosses the bar: rendering has landed, but its audible anchor hasn't.
+        set_anchor(Instant::now() + Duration::from_secs(3), 7679.0, 96.0);
+        clock.set(true, 7680.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let landed = loop {
+            let view = handle.view();
+            if view.upcoming.is_none() {
+                break view;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bar crossing was never published"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        };
+        assert_eq!(tempo_source(&handle, &prepared), Some(("Song", 96.0)));
+        assert_eq!(tempo_source(&handle, &landed), Some(("Song", 96.0)));
+        set_anchor(Instant::now(), 7680.0, 120.0);
+        assert_eq!(tempo_source(&handle, &landed), None);
+
+        for cmd in [Command::Stop, Command::Play] {
+            handle
+                .submit(Transaction {
+                    author: Author::User,
+                    label: "Restart playback".into(),
+                    at: At::Now,
+                    cmds: vec![cmd],
+                })
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+        }
+        set_anchor(Instant::now(), 0.0, 120.0);
+        assert_eq!(tempo_source(&handle, &handle.view()), None);
     }
 }
