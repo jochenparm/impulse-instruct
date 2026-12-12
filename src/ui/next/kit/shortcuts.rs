@@ -18,6 +18,7 @@ pub(crate) enum Action {
     Redo,
     AddTrack,
     AddScene,
+    AddLocator,
     PlayStop,
     SwitchView,
     Detail,
@@ -62,6 +63,12 @@ impl Action {
             Self::Undo => ("Edit", "edit.undo", "Undo", key(CMD, Key::Z)),
             Self::Redo => ("Edit", "edit.redo", "Redo", key(SHIFT_CMD, Key::Z)),
             Self::AddTrack => ("Create", "create.track", "Add track", key(CMD, Key::T)),
+            Self::AddLocator => (
+                "Create",
+                "create.locator",
+                "Add locator",
+                key(Modifiers::SHIFT, Key::L),
+            ),
             Self::AddScene => ("Create", "create.scene", "Add scene", None),
             Self::PlayStop => (
                 "View",
@@ -126,6 +133,7 @@ const ACTIONS: &[Action] = &[
     Action::Paste,
     Action::AddTrack,
     Action::AddScene,
+    Action::AddLocator,
     Action::SwitchView,
     Action::Detail,
     Action::Mixer,
