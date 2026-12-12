@@ -590,3 +590,59 @@ fn ci_next_mixer_returns() {
     );
     app.shot("mixer-returns");
 }
+
+#[test]
+#[ignore = "holds mixer buttons across an undo and a fresh channel allocation"]
+fn ci_next_mixer_switches_keep_the_pressed_channel() {
+    let app = App::start(Opts::default());
+    app.mixer();
+    for (kind, control, label) in [
+        ("bus", "mute", "Mute"),
+        ("track", "mute", "Mute"),
+        ("track", "solo", "Solo"),
+        ("track", "arm", "Arm"),
+        ("track", "select", ""),
+    ] {
+        let add = format!("add_{kind}");
+        let retired = create(&app, vec![json!({"cmd":add, "name":"Temporary"})], kind)[0];
+        let key = format!("mixer.{kind}.{retired}.{control}");
+        let replacement = format!("{label} Replacement");
+        let revision = std::cell::Cell::new(0);
+        app.drag_with(
+            &app.by_id(&key),
+            0.0,
+            0.0,
+            || {
+                assert_eq!(app.post("/api/undo", Value::Null).0, 200);
+                assert_eq!(
+                    create(&app, vec![json!({"cmd":add, "name":"Replacement"})], kind),
+                    [retired]
+                );
+                app.until("the held button displays its new owner", 5.0, |app| {
+                    (app.tree().by_id(&key)?.name() == Some(replacement.trim())).then_some(())
+                });
+                revision.set(crate::producer::rev(&app));
+            },
+            || {},
+        );
+        assert_eq!(
+            crate::producer::rev(&app),
+            revision.get(),
+            "{kind} {control} wrote to the new project state"
+        );
+        let witness = if control == "select" {
+            format!("track.{retired}.select")
+        } else {
+            key.clone()
+        };
+        assert_eq!(
+            app.by_id(&witness).toggled,
+            Some(false),
+            "{kind} {control} received the old press"
+        );
+        app.click(&app.by_id(&key));
+        app.until("a fresh click operates the replacement", 5.0, |app| {
+            (app.tree().by_id(&witness)?.toggled == Some(true)).then_some(())
+        });
+    }
+}
