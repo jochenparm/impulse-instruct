@@ -133,7 +133,11 @@ impl Kind {
 
 impl Clipboard {
     pub(super) fn copy_at(&mut self, project: &Project, selection: &EditSelection) -> bool {
-        if let Some(payload) = Payload::copy(project, &selection.items) {
+        // A pending edit may still own missing items. Copy only what was visible
+        // in the shortcut frame or the context menu's captured project.
+        let mut visible = selection.clone();
+        visible.retain_live_items(project, true);
+        if let Some(payload) = Payload::copy(project, &visible.items) {
             self.payload = Some(payload);
             self.system_text = Some(format!(
                 "Kapellmeister selection in window {}",
@@ -254,10 +258,7 @@ impl Workspace {
     }
     pub fn copy_selection(&mut self, view: &View) -> bool {
         let project = view.project_at(self.handle.clock().1);
-        // Copy what is visible even if a pending edit still owns the live gesture selection.
-        let mut selection = self.selection.clone();
-        selection.retain_live_items(project, true);
-        self.clipboard.copy_at(project, &selection)
+        self.clipboard.copy_at(project, &self.selection)
     }
     pub fn can_paste_selection(&self, view: &View) -> bool {
         let p = view.project_at(self.handle.clock().1);
