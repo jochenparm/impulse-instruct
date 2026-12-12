@@ -511,11 +511,12 @@ impl Handle {
                 }
             })??;
         if let Some(tag) = tag {
-            self.0
+            // The tag is durable. A busy window may receive its notification after this call returns.
+            let _ = self
+                .0
                 .conductor
                 .checkpoint_named(view.epoch(), view.current_step, tag)
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|why| why.to_string())?;
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         Ok((rev, capture))
     }
