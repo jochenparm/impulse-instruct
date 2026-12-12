@@ -17,6 +17,8 @@ pub(crate) enum Action {
     Duplicate,
     Split,
     Join,
+    SelectNotes,
+    Grid(GridAction),
     Notes(NoteAction),
     Draw,
     Undo,
@@ -36,7 +38,23 @@ pub(crate) enum Action {
 pub(crate) enum NoteAction {
     Quantize,
     Transpose(Interval),
+    Nudge(Nudge),
     Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Nudge {
+    Earlier,
+    Later,
+    Shorten,
+    Lengthen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridAction {
+    Narrow,
+    Widen,
+    Toggle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +101,20 @@ impl Action {
             Self::Duplicate => ("Edit", "edit.duplicate", "Duplicate", key(CMD, Key::D)),
             Self::Split => ("Edit", "edit.split", "Split placements", key(CMD, Key::E)),
             Self::Join => ("Edit", "edit.join", "Join placements", key(CMD, Key::J)),
+            Self::SelectNotes => (
+                "Notes",
+                "notes.select",
+                "Select all notes",
+                key(CMD, Key::A),
+            ),
+            Self::Grid(action) => {
+                let (id, label, code) = match action {
+                    GridAction::Narrow => ("notes.narrow", "Narrow the grid", Key::Num1),
+                    GridAction::Widen => ("notes.widen", "Widen the grid", Key::Num2),
+                    GridAction::Toggle => ("notes.snap", "Toggle snapping", Key::Num4),
+                };
+                ("Notes", id, label, key(CMD, code))
+            }
             Self::Draw => (
                 "Edit",
                 "edit.draw",
@@ -91,6 +123,32 @@ impl Action {
             ),
             Self::Notes(action) => {
                 let (id, label, modifiers, key_code) = match action {
+                    NoteAction::Nudge(nudge) => match nudge {
+                        Nudge::Earlier => (
+                            "notes.earlier",
+                            "Move left by one step",
+                            Modifiers::NONE,
+                            Key::ArrowLeft,
+                        ),
+                        Nudge::Later => (
+                            "notes.later",
+                            "Move right by one step",
+                            Modifiers::NONE,
+                            Key::ArrowRight,
+                        ),
+                        Nudge::Shorten => (
+                            "notes.shorten",
+                            "Shorten by one step",
+                            Modifiers::SHIFT,
+                            Key::ArrowLeft,
+                        ),
+                        Nudge::Lengthen => (
+                            "notes.lengthen",
+                            "Lengthen by one step",
+                            Modifiers::SHIFT,
+                            Key::ArrowRight,
+                        ),
+                    },
                     NoteAction::Quantize => ("edit.quantize", "Quantize…", CMD, Key::U),
                     NoteAction::Delete => ("edit.delete", "Delete", Modifiers::NONE, Key::Delete),
                     NoteAction::Transpose(interval) => match interval {
@@ -109,7 +167,12 @@ impl Action {
                         ),
                     },
                 };
-                ("Edit", id, label, key(modifiers, key_code))
+                let group = if matches!(action, NoteAction::Nudge(_) | NoteAction::Transpose(_)) {
+                    "Notes"
+                } else {
+                    "Edit"
+                };
+                (group, id, label, key(modifiers, key_code))
             }
             Self::Undo => ("Edit", "edit.undo", "Undo", key(CMD, Key::Z)),
             Self::Redo => ("Edit", "edit.redo", "Redo", key(SHIFT_CMD, Key::Z)),
@@ -169,6 +232,9 @@ impl Action {
 }
 
 pub(crate) const GROUPS: [&str; 5] = ["File", "Edit", "Create", "View", "Help"];
+/// The keyboard sheet adds the editor-specific bindings between Create and View
+/// to balance the two columns at desktop widths.
+pub(crate) const SHEET_GROUPS: [&str; 6] = ["File", "Edit", "Create", "Notes", "View", "Help"];
 
 const ACTIONS: &[Action] = &[
     Action::New,
@@ -185,6 +251,14 @@ const ACTIONS: &[Action] = &[
     Action::Duplicate,
     Action::Split,
     Action::Join,
+    Action::SelectNotes,
+    Action::Grid(GridAction::Narrow),
+    Action::Grid(GridAction::Widen),
+    Action::Grid(GridAction::Toggle),
+    Action::Notes(NoteAction::Nudge(Nudge::Earlier)),
+    Action::Notes(NoteAction::Nudge(Nudge::Later)),
+    Action::Notes(NoteAction::Nudge(Nudge::Shorten)),
+    Action::Notes(NoteAction::Nudge(Nudge::Lengthen)),
     Action::Draw,
     Action::AddTrack,
     Action::AddScene,
@@ -254,9 +328,13 @@ pub(crate) struct Binding {
 
 impl Binding {
     pub fn keycap(self, ctx: &Context) -> String {
-        if self.key.modifiers.is_none() {
+        if self.key.modifiers.is_none()
+            && !matches!(self.key.logical_key, Key::ArrowLeft | Key::ArrowRight)
+        {
             self.key.logical_key.symbol_or_name().into()
         } else {
+            // Use “Left” and “Right” with or without Shift. The keycap font
+            // doesn't have egui's triangle symbols for the unmodified keys.
             ctx.format_shortcut(&self.key)
         }
     }
@@ -296,7 +374,7 @@ pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
 /// Remove repeats as well as the initial press so a held Space never reaches a focused button.
 pub(crate) fn pressed(
     ctx: &Context,
-    notes: bool,
+    editor_enabled: impl Fn(Action) -> bool,
     clipboard_owns: impl Fn(&str) -> bool,
 ) -> Vec<Action> {
     ctx.input_mut(|input| {
@@ -331,8 +409,15 @@ pub(crate) fn pressed(
             }) else {
                 return true;
             };
-            if matches!(entry.action, Action::Notes(_)) && !notes {
-                return true;
+            match entry.action {
+                // Dispatch will apply Select All first and recheck the selection.
+                Action::Notes(_) if actions.contains(&Action::SelectNotes) => {}
+                Action::Notes(_) | Action::Grid(_) | Action::SelectNotes
+                    if !editor_enabled(entry.action) =>
+                {
+                    return true;
+                }
+                _ => {}
             }
             if !repeat {
                 actions.push(entry.action);
@@ -368,5 +453,48 @@ impl Entry {
             Some(key) => format!("{} ({})", self.label, ctx.format_shortcut(&key)),
             None => self.label.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_arrow_keycaps_use_the_same_names_with_and_without_shift() {
+        let ctx = Context::default();
+        let names = bindings("Notes")
+            .filter(|b| matches!(b.key.logical_key, Key::ArrowLeft | Key::ArrowRight))
+            .map(|b| b.keycap(&ctx))
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Left", "Right", "Shift+Left", "Shift+Right"]);
+    }
+
+    #[test]
+    fn select_all_can_be_followed_by_an_arrow_in_the_same_input_packet() {
+        let ctx = Context::default();
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            modifiers,
+            pressed: true,
+            repeat: false,
+        };
+        let raw = egui::RawInput {
+            events: vec![key(Key::A, CMD), key(Key::ArrowRight, Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(raw, |ui| {
+            actions.extend(pressed(ui.ctx(), |a| a == Action::SelectNotes, |_| false));
+        });
+        output.textures_delta.clear();
+        assert!(
+            actions
+                == [
+                    Action::SelectNotes,
+                    Action::Notes(NoteAction::Nudge(Nudge::Later))
+                ]
+        );
     }
 }

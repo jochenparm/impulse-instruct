@@ -7,6 +7,22 @@ use crate::{
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, pos2, vec2};
 use std::time::Duration;
 
+#[test]
+fn snap_remembers_the_triplet_grid_and_steps_use_sixteenths() {
+    let mut editors = Editors::default();
+    editors.grid.choose(320);
+    editors.adjust_grid(GridAction::Narrow);
+    assert_eq!(editors.note_step(), 160);
+    editors.grid.choose(1);
+    assert_eq!(editors.note_step(), 1);
+    editors.adjust_grid(GridAction::Toggle);
+    assert_eq!(editors.note_step(), 160);
+    editors.adjust_grid(GridAction::Widen);
+    assert_eq!(editors.note_step(), 320);
+    editors.mode = Mode::Steps;
+    assert_eq!(editors.note_step(), SIXTEENTH);
+}
+
 fn transact(handle: &Handle, cmds: Vec<Command>) -> Done {
     handle
         .submit(Transaction {
