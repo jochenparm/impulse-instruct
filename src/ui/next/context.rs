@@ -347,6 +347,7 @@ pub(super) fn finish(
             open.epoch,
             &open.project,
             &open.selection,
+            workspace.editors.note_step(),
         ),
         _ => {}
     }

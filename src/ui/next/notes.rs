@@ -3,7 +3,7 @@ use super::{
     Selection, Workspace, clipboard,
     kit::{
         self,
-        shortcuts::{Action, NoteAction},
+        shortcuts::{Action, NoteAction, Nudge},
     },
     selection::{EditSelection, Items},
     style, tokens,
@@ -16,7 +16,7 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{Context, Key};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Actions {
@@ -34,6 +34,68 @@ struct Target {
 }
 
 impl Target {
+    /// Like a pointer drag, move the selection by a common delta. Length edits
+    /// apply to each note's own end, including when lengths differ.
+    fn nudge(&self, nudge: Nudge, step: u32) -> Vec<Command> {
+        let clip = self.clip.id;
+        let mut selected = self
+            .clip
+            .notes
+            .iter()
+            .filter(|n| self.ids.binary_search(&n.id).is_ok());
+        match nudge {
+            Nudge::Earlier | Nudge::Later => {
+                let Some(first) = selected.next() else {
+                    return Vec::new();
+                };
+                let last = selected.next_back().unwrap_or(first);
+                let ticks = if nudge == Nudge::Earlier {
+                    -i64::from(step.min(first.start))
+                } else {
+                    i64::from(step.min(self.clip.len - 1 - last.start))
+                };
+                if ticks == 0 {
+                    return Vec::new();
+                }
+                vec![Command::MoveNotes {
+                    clip,
+                    ids: self.ids.clone(),
+                    ticks,
+                    semitones: 0,
+                }]
+            }
+            Nudge::Shorten | Nudge::Lengthen => {
+                let mut groups = BTreeMap::<u32, Vec<u32>>::new();
+                for n in selected {
+                    let len = if nudge == Nudge::Shorten {
+                        n.len.saturating_sub(step).max(1)
+                    } else {
+                        // An existing tail can extend past a shortened loop.
+                        n.len
+                            .saturating_add(step)
+                            .min(self.clip.len - n.start)
+                            .max(n.len)
+                    };
+                    if len != n.len {
+                        groups.entry(len).or_default().push(n.id);
+                    }
+                }
+                groups
+                    .into_iter()
+                    .map(|(len, ids)| Command::EditNotes {
+                        clip,
+                        ids,
+                        len: Some(len),
+                        vel: None,
+                        prob: None,
+                        ratchet: None,
+                        cond: None,
+                    })
+                    .collect()
+            }
+        }
+    }
+
     fn matches(&self, project: &Project) -> bool {
         project.clip(self.clip.id).is_some_and(|(t, c)| {
             t.id == self.track
@@ -69,6 +131,7 @@ impl Actions {
         epoch: u64,
         project: &Project,
         selection: &EditSelection,
+        step: u32,
     ) {
         let Items::Notes { clip, ids } = &selection.items else {
             return;
@@ -86,6 +149,17 @@ impl Actions {
             ids: ids.iter().copied().collect(),
         };
         let (label, cmds, duplicate) = match action {
+            Action::Notes(NoteAction::Nudge(nudge)) => {
+                let cmds = target.nudge(nudge, step);
+                if cmds.is_empty() {
+                    return;
+                }
+                let label = match nudge {
+                    Nudge::Earlier | Nudge::Later => "Move notes",
+                    Nudge::Shorten | Nudge::Lengthen => "Resize notes",
+                };
+                (label, cmds, None)
+            }
             Action::Notes(NoteAction::Quantize) => {
                 self.draft = Some(Quantize {
                     target,
@@ -293,6 +367,43 @@ mod tests {
         model::ClipId,
     };
     use serde_json::json;
+
+    #[test]
+    fn nudging_respects_the_outermost_start_and_keeps_long_tails() {
+        let session = apply_tx(
+            Session::default(),
+            &Transaction {
+                at: At::Now,
+                author: Author::User,
+                label: "Phrase".into(),
+                cmds: serde_json::from_value(json!([
+                    {"cmd":"add_track","name":"Keys"},
+                    {"cmd":"add_clip","track":0,"bars":1,"notes":[
+                        {"start":10,"len":1,"pitch":60},
+                        {"start":3600,"len":480,"pitch":62}
+                    ]}
+                ]))
+                .unwrap(),
+            },
+            0,
+        )
+        .unwrap()
+        .session;
+        let mut target = Target {
+            epoch: 0,
+            track: TrackId(0),
+            clip: session.project.tracks[0].clips[0].clone(),
+            ids: vec![1, 2],
+        };
+        assert!(matches!(target.nudge(Nudge::Earlier, 240).as_slice(),
+            [Command::MoveNotes { ticks: -10, ids, .. }] if ids == &[1, 2]));
+        assert!(matches!(target.nudge(Nudge::Later, 240).as_slice(),
+            [Command::MoveNotes { ticks: 239, ids, .. }] if ids == &[1, 2]));
+        target.ids = vec![2];
+        assert!(target.nudge(Nudge::Lengthen, 240).is_empty());
+        target.ids = vec![1];
+        assert!(target.nudge(Nudge::Shorten, 240).is_empty());
+    }
 
     #[test]
     fn copied_notes_follow_the_receipt_only_in_the_original_clip_and_selection() {

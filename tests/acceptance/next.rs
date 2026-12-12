@@ -386,6 +386,14 @@ fn assert_shortcuts_fit(tree: &crate::tree::Tree) {
     // AccessKit can report document bounds even for rows below the viewport.
     assert!(tree.by_id("help.view.play_stop").is_some());
     assert!(tree.by_id("help.view.search").is_some());
+    for action in [
+        "select", "narrow", "widen", "snap", "earlier", "later", "shorten", "lengthen",
+    ] {
+        assert!(
+            tree.by_id(&format!("help.notes.{action}")).is_some(),
+            "missing {action}"
+        );
+    }
     for row in &tree.nodes {
         if let Some(id) = row.id.as_deref()
             && id.starts_with("help.")
