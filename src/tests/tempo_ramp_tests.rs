@@ -246,6 +246,28 @@ fn a_point_on_a_straight_ramp_keeps_the_note_on_it_where_it_was() {
 }
 
 #[test]
+fn a_block_s_course_follows_the_tempo_map_through_its_ramp_and_beyond() {
+    // One block of 2048 frames: 20 BPM ramping to 400 by tick 40, then steady.
+    let s = edit(
+        ramped(0, &[40], 40, 400.0),
+        json!({"cmd":"set_tempo","bpm":20.0}),
+    );
+    let (changes, snap) = (
+        &s.project.tempo_changes,
+        compile_playback(&s.project, &s.perf, None),
+    );
+    let (mut state, mut out) = (RenderState::default(), Events::with_capacity(64));
+    state.play_from(0.0);
+    render_block(&snap, None, &mut state, 2048, RATE, &mut out);
+    let course = crate::clock::block_end(&snap, &state, 2048, RATE).unwrap();
+    for secs in [0.001, 0.0197, 0.02, 0.04, 0.0426, 0.5] {
+        let tick = tick_after(changes, 20.0, 0.0, secs);
+        assert!((course.tick_at(secs) - tick).abs() < 1e-6, "{secs} s");
+        assert!((course.secs_at(tick) - secs).abs() < 1e-9, "tick {tick}");
+    }
+}
+
+#[test]
 fn a_carried_release_still_comes_before_a_note_on_a_ramp_point_in_its_frame() {
     // Bass sounds; the song moves to half a frame before a point on the
     // ramp, where the next note starts in the same first frame.
@@ -277,10 +299,15 @@ fn a_carried_release_still_comes_before_a_note_on_a_ramp_point_in_its_frame() {
 }
 
 /// What the MIDI clock sends for `snap` over `seconds`: the callback renders
-/// blocks of `frames` and publishes an anchor for each, the MIDI thread
-/// schedules with the newest every millisecond. Each message with the
-/// seconds it is due at.
-fn clock_out(snap: &PlaybackSnapshot, frames: u32, seconds: u64) -> Vec<(f64, Msg)> {
+/// blocks of `frames` and publishes an anchor for each, heard `latency`
+/// later; the MIDI thread schedules with the newest every millisecond. Each
+/// message with the seconds it is due at.
+fn clock_out(
+    snap: &PlaybackSnapshot,
+    frames: u32,
+    seconds: u64,
+    latency: Duration,
+) -> Vec<(f64, Msg)> {
     let origin = Instant::now();
     let mut state = RenderState::default();
     state.play_from(0.0);
@@ -289,21 +316,21 @@ fn clock_out(snap: &PlaybackSnapshot, frames: u32, seconds: u64) -> Vec<(f64, Ms
     while state.sample() < seconds * RATE as u64 {
         let (tick, at) = (
             state.tick(),
-            crate::clock::due(origin, state.sample(), RATE),
+            crate::clock::due(origin, state.sample(), RATE) + latency,
         );
         render_block(snap, None, &mut state, frames, RATE, &mut out);
         anchors.push(Anchor {
             at,
             tick,
             rate: bpm_at(snap, tick) * f64::from(PPQ) / 60.0,
-            end: crate::clock::block_end(snap, &state, at, frames, RATE),
+            end: crate::clock::block_end(snap, &state, frames, RATE),
         });
     }
     let mut sender = Sender::default();
     let mut sent = Vec::new();
     for ms in 0..seconds * 1000 {
         let now = origin + Duration::from_millis(ms);
-        let newest = anchors.partition_point(|a| a.at <= now) - 1;
+        let newest = anchors.partition_point(|a| a.at <= now + latency) - 1;
         sender.schedule(now, anchors[newest], |at, msg| {
             sent.push(((at - origin).as_secs_f64(), msg));
         });
@@ -317,7 +344,7 @@ fn the_midi_clock_quickens_with_the_ramp_pulse_by_pulse() {
     let s = ramped(0, &[0], 4 * BAR, 150.0);
     let changes = &s.project.tempo_changes;
     let snap = compile_playback(&s.project, &s.perf, None);
-    let pulses: Vec<f64> = (clock_out(&snap, 128, 10).into_iter())
+    let pulses: Vec<f64> = (clock_out(&snap, 128, 10, Duration::ZERO).into_iter())
         .filter_map(|(at, msg)| (msg == Msg::Clock).then_some(at))
         .collect();
     // 40 ticks a pulse; 384 pulses through the ramp; within a frame.
@@ -349,22 +376,73 @@ fn a_steep_ramp_neither_stops_nor_relocates_the_midi_clock() {
         json!({"cmd":"set_tempo","bpm":20.0}),
     );
     let snap = compile_playback(&s.project, &s.perf, None);
-    let sent = clock_out(&snap, 512, 2);
-    let kinds: Vec<Msg> = sent.iter().map(|&(_, msg)| msg).collect();
-    assert_eq!(kinds[0], Msg::Start);
-    assert!(kinds[1..].iter().all(|&msg| msg == Msg::Clock), "{kinds:?}");
-    // Each pulse near where the song reaches it, none skipped: within a
-    // block the clock goes straight from where it starts to where it ends,
-    // a fraction of the 0.32 ms one MIDI byte takes to send.
-    let pulses: Vec<f64> = (sent.iter())
-        .filter_map(|&(at, msg)| (msg == Msg::Clock).then_some(at))
-        .collect();
+    let pulses = steady_pulses(clock_out(&snap, 512, 2, Duration::ZERO));
+    // Each pulse within a frame of where the song reaches it, none skipped.
     let changes = &s.project.tempo_changes;
     for (i, at) in pulses.iter().enumerate() {
         let expected = seconds_between(changes, 20.0, 0.0, i as f64 * 40.0);
-        assert!((at - expected).abs() < 2e-4, "pulse {i}: {at} {expected}");
+        assert!(
+            (at - expected).abs() < 1.0 / RATE,
+            "pulse {i}: {at} {expected}"
+        );
     }
     assert!(pulses.len() > 300);
+}
+
+/// The pulses of what the clock sent, after checking it only started once.
+fn steady_pulses(sent: Vec<(f64, Msg)>) -> Vec<f64> {
+    let kinds: Vec<Msg> = sent.iter().map(|&(_, msg)| msg).collect();
+    assert_eq!(kinds[0], Msg::Start);
+    assert!(kinds[1..].iter().all(|&msg| msg == Msg::Clock), "{kinds:?}");
+    (sent.iter())
+        .filter_map(|&(at, msg)| (msg == Msg::Clock).then_some(at))
+        .collect()
+}
+
+#[test]
+fn a_pulse_inside_a_long_block_meets_the_note_on_its_tick() {
+    // From 20 BPM to 400 BPM by tick 40, where a note sounds after 19.7 ms.
+    let s = edit(
+        ramped(0, &[40], 40, 400.0),
+        json!({"cmd":"set_tempo","bpm":20.0}),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let note = onsets(&snap, 128, 4800)[0] as f64 / RATE;
+    assert!((note - 0.0197).abs() < 1e-4, "{note}");
+    for frames in [512, 2048] {
+        let pulses = steady_pulses(clock_out(&snap, frames, 1, Duration::ZERO));
+        assert!(
+            (pulses[1] - note).abs() < 1.0 / RATE,
+            "{frames} frames: {} {note}",
+            pulses[1]
+        );
+    }
+}
+
+#[test]
+fn output_latency_neither_stops_nor_moves_the_clock_through_a_steep_ramp() {
+    // 400 BPM to 20 BPM over ticks 240 to 241, heard 35 ms after each
+    // block of 256 frames is rendered.
+    let mut s = edit(
+        ramped(0, &[0], 241, 20.0),
+        json!({"cmd":"set_tempo","bpm":400.0}),
+    );
+    s = edit(
+        s,
+        json!({"cmd":"set_tempo_change","tick":240,"bpm":400.0,"ramp":false}),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let latency = Duration::from_millis(35);
+    let pulses = steady_pulses(clock_out(&snap, 256, 2, latency));
+    let changes = &s.project.tempo_changes;
+    for (i, at) in pulses.iter().enumerate() {
+        let expected = seconds_between(changes, 400.0, 0.0, i as f64 * 40.0) + 0.035;
+        assert!(
+            (at - expected).abs() < 1.0 / RATE,
+            "pulse {i}: {at} {expected}"
+        );
+    }
+    assert!(pulses.len() > 15);
 }
 
 #[test]

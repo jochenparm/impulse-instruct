@@ -362,7 +362,7 @@ impl Engine {
             false => 0.0,
         };
         let playing_now = switched.and(next).unwrap_or(cur);
-        let end = crate::clock::block_end(playing_now, &self.state, heard, frames as u32, sr);
+        let end = crate::clock::block_end(playing_now, &self.state, frames as u32, sr);
         self.shared.clock.set_anchor(Anchor {
             at: heard,
             tick: start_tick,

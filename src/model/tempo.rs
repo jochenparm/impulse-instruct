@@ -93,6 +93,90 @@ impl Pace {
     }
 }
 
+/// The most knots a [`Course`] keeps.
+pub const KNOTS: usize = 6;
+
+/// A point where the song takes a course: `secs` into a block, at song tick
+/// `tick`, going on at `pace`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Knot {
+    pub secs: f64,
+    pub tick: f64,
+    pub pace: Pace,
+}
+
+/// How the song moves through one block, in closed form: knots at its start,
+/// at each change of tempo inside it and at its end (the last, steady from
+/// there). The block's start is second 0; paces are in ticks a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Course {
+    pub knots: [Knot; KNOTS],
+    pub len: usize,
+}
+
+impl Course {
+    /// The course through `turns` (in samples at `sample_rate`: frames into
+    /// the block, ticks a sample; the block's start first) to `end`.
+    pub fn new(turns: &[Knot], sample_rate: f64, end: Knot) -> Course {
+        let mut course = Course::default();
+        // shortcut: a block with more tempo changes than KNOTS - 2 runs
+        // straight to its end from the last kept; raise KNOTS if that is heard.
+        for (knot, turn) in course
+            .knots
+            .iter_mut()
+            .zip(&turns[..turns.len().min(KNOTS - 1)])
+        {
+            let pace = Pace {
+                rate: turn.pace.rate * sample_rate,
+                growth: turn.pace.growth * sample_rate,
+            };
+            *knot = Knot {
+                secs: turn.secs / sample_rate,
+                pace,
+                ..*turn
+            };
+            course.len += 1;
+        }
+        course.knots[course.len] = end;
+        course.len += 1;
+        course
+    }
+
+    fn knots(&self) -> &[Knot] {
+        &self.knots[..self.len.min(KNOTS)]
+    }
+
+    /// The block's end.
+    pub fn end(&self) -> Option<Knot> {
+        self.knots().last().copied()
+    }
+
+    /// The tick `secs` into the block.
+    pub fn tick_at(&self, secs: f64) -> f64 {
+        let knots = self.knots();
+        let i = knots.partition_point(|k| k.secs <= secs).saturating_sub(1);
+        let k = knots[i];
+        let tick = k.tick + k.pace.ticks(secs - k.secs);
+        knots.get(i + 1).map_or(tick, |next| tick.min(next.tick))
+    }
+
+    /// The seconds into the block song tick `tick` is reached.
+    pub fn secs_at(&self, tick: f64) -> f64 {
+        let knots = self.knots();
+        let i = knots.partition_point(|k| k.tick <= tick).saturating_sub(1);
+        let k = knots[i];
+        let secs = k.secs + k.pace.time(tick - k.tick);
+        knots.get(i + 1).map_or(secs, |next| secs.min(next.secs))
+    }
+
+    /// The same course `ticks` later in the song.
+    pub fn shift(&mut self, ticks: f64) {
+        for knot in &mut self.knots {
+            knot.tick += ticks;
+        }
+    }
+}
+
 /// Seconds the song takes from position `from` to `to` (none backwards).
 pub fn seconds_between(changes: &[TempoChange], base: f64, from: f64, to: f64) -> f64 {
     let (mut at, mut seconds) = (from, 0.0);
