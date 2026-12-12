@@ -390,11 +390,7 @@ pub(super) fn marker(project: &mut Project, cmd: &Command) -> Result<Option<Crea
             let id = MarkerId(project.next_id);
             let name = named(name)?;
             project.next_id += 1;
-            project.markers.push(Marker {
-                id,
-                tick: *tick,
-                name,
-            });
+            project.markers.push(Marker::new(id, *tick, name));
             created = Some(Created::Marker(id));
         }
         Command::MoveMarker { marker, tick } => marker_mut(project, *marker)?.tick = *tick,
