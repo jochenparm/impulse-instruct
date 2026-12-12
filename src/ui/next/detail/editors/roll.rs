@@ -859,6 +859,7 @@ mod tests {
                 cond: Cond::ALWAYS,
             };
             let clip = Clip {
+                allocation: Default::default(),
                 id: ClipId(1),
                 name: "Pair".into(),
                 len: 1920,
@@ -894,6 +895,7 @@ mod tests {
             cond: Cond::ALWAYS,
         };
         let clip = Clip {
+            allocation: Default::default(),
             id: ClipId(1),
             name: "Answer".into(),
             len: 1920,

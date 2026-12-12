@@ -280,6 +280,7 @@ mod tests {
             },
         ];
         let mut clip = Clip {
+            allocation: Default::default(),
             id: ClipId(1),
             name: "Answer".into(),
             len: 3840,

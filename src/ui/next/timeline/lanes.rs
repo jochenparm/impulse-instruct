@@ -506,6 +506,7 @@ mod tests {
             cond: Default::default(),
         };
         let clip = Clip {
+            allocation: Default::default(),
             id: ClipId(1),
             name: "Loop".into(),
             len: 3840,

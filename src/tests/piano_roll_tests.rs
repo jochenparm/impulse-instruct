@@ -7,6 +7,7 @@ fn drawing_in_either_direction_stops_at_the_clip_end_and_moving_preserves_an_off
     use crate::ui::piano_roll::{Drag, Gesture};
     use std::sync::Arc;
     let clip = Clip {
+        allocation: Default::default(),
         id: ClipId(12),
         name: "Lead".into(),
         len: 700,
@@ -66,6 +67,7 @@ fn note(id: u32, start: u32, len: u32) -> Note {
 
 fn four_bars() -> crate::model::Clip {
     crate::model::Clip {
+        allocation: Default::default(),
         id: crate::model::ClipId(1),
         name: "Keys".into(),
         len: 3840,
