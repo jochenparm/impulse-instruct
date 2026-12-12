@@ -21,6 +21,8 @@ struct Screen {
     neighbors: usize,
     overlay_clicks: usize,
     status: Option<Rect>,
+    reply: Option<Rect>,
+    focused: bool,
 }
 
 impl Screen {
@@ -31,6 +33,8 @@ impl Screen {
             neighbors: 0,
             overlay_clicks: 0,
             status: None,
+            reply: None,
+            focused: true,
         };
         screen.frame(1, false, vec![]);
         screen.frame(1, false, vec![]);
@@ -38,9 +42,15 @@ impl Screen {
     }
 
     fn frame(&mut self, shown: u8, overlay: bool, events: Vec<Event>) {
+        for event in &events {
+            if let Event::WindowFocused(focused) = event {
+                self.focused = *focused;
+            }
+        }
         let mut out = self.ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 120.0))),
+                focused: self.focused,
                 events,
                 ..Default::default()
             },
@@ -60,6 +70,14 @@ impl Screen {
                 }
                 if let Some(rect) = self.status {
                     ui.interact(rect, ui.make_persistent_id("status"), Sense::hover());
+                }
+                if let Some(rect) = self.reply {
+                    let reply = ui.interact(
+                        rect,
+                        ui.make_persistent_id("reply"),
+                        Sense::click_and_drag(),
+                    );
+                    assert!(!reply.clicked(), "press transferred to the reply");
                 }
                 if overlay {
                     egui::Modal::new(Id::unique("cover")).show(ui.ctx(), |ui| {
@@ -260,4 +278,60 @@ fn a_passive_status_resize_preserves_the_next_native_button_click() {
     assert_eq!((s.launches.as_slice(), s.neighbors), (&[1][..], 0));
     s.frame(1, false, vec![]);
     assert_eq!(s.neighbors, 1);
+}
+
+#[test]
+fn losing_focus_cancels_only_unfinished_clicks() {
+    for (completed, event) in [(false, true), (true, true), (false, false), (true, false)] {
+        for target in [LAUNCH, NEIGHBOR] {
+            let mut s = Screen::new();
+            s.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let first = if target == LAUNCH { EMPTY } else { LAUNCH };
+            let mut packet = vec![edge(first, true), edge(first, false), edge(target, true)];
+            if completed {
+                packet.push(edge(target, false));
+            }
+            s.frame(1, false, packet);
+            s.focused = false;
+            let loss = event.then_some(Event::WindowFocused(false));
+            s.frame(1, false, loss.into_iter().collect());
+            s.frame(1, false, vec![]);
+            s.frame(1, false, vec![Event::WindowFocused(true)]);
+            if !completed {
+                s.frame(1, false, vec![edge(target, false)]);
+            }
+            let count = if target == LAUNCH {
+                s.launches.len()
+            } else {
+                s.neighbors
+            };
+            assert_eq!(count, usize::from(completed), "destination {target:?}");
+        }
+    }
+}
+
+#[test]
+fn a_nearby_label_only_invalidates_the_button_when_it_takes_the_hit() {
+    let at = NEIGHBOR + vec2(12., 0.);
+    let reply = |gap| Some(Rect::from_min_size(at + vec2(gap, -10.), vec2(60., 20.)));
+    for (gap, expected) in [(4., 1), (6., 1), (-1., 0)] {
+        let mut s = Screen::new();
+        s.ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        s.reply = reply(3.);
+        s.frame(1, false, vec![]);
+        s.reply = reply(gap);
+        s.frame(
+            1,
+            false,
+            vec![
+                edge(LAUNCH, true),
+                edge(LAUNCH, false),
+                edge(at, true),
+                edge(at, false),
+            ],
+        );
+        s.frame(1, false, vec![]);
+        assert_eq!(s.launches, vec![1]);
+        assert_eq!(s.neighbors, expected, "gap {gap}");
+    }
 }
