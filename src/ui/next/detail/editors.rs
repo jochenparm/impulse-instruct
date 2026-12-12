@@ -253,6 +253,10 @@ pub(super) fn show(
     let viewport = &mut editors.viewport;
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
+        // A shallow Detail needs the pitch-toolbar row for its keys even if the
+        // folded side rails leave plenty of horizontal room for the controls.
+        let compact_pitch = ui.available_height() < tokens::DETAIL_HEIGHT
+            || ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
         // A short panel scrolls, so the canvas keeps its minimum and the inspector stays reachable.
         let scroll = egui::ScrollArea::vertical()
             .id_salt("clip.scroll")
@@ -262,9 +266,6 @@ pub(super) fn show(
                 ..Default::default()
             })
             .show(ui, |ui| {
-                // Three pickers plus Fold need roughly four combo widths.
-                let compact_pitch =
-                    ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
                 toolbar(ui, "clip.header", |ui| {
                     if compact_pitch && editors.mode == Mode::Roll {
                         editors.roll.tools.launcher(ui, &ctx);
@@ -308,25 +309,6 @@ pub(super) fn show(
                             probe::identify(&ui.label(label), &ctx.id("upcoming"));
                         }
                     }
-                    let (page, range) = if editors.mode == Mode::Steps {
-                        ("steps.page", "steps.range")
-                    } else {
-                        ("view.bar", "view.range")
-                    };
-                    let mut bar = 1 + (viewport.first as u32) / ctx.bar;
-                    if control(
-                        ui.add(
-                            egui::DragValue::new(&mut bar)
-                                .prefix("Bar ")
-                                .range(1..=clip.len.div_ceil(ctx.bar)),
-                        ),
-                        &ctx.id(page),
-                        "First bar",
-                    )
-                    .changed()
-                    {
-                        viewport.first = f64::from((bar - 1) * ctx.bar);
-                    }
                     if editors.mode != Mode::Automation {
                         control(
                             ui.add(
@@ -334,7 +316,11 @@ pub(super) fn show(
                                     .prefix("Lowest key ")
                                     .range(0..=127),
                             ),
-                            &ctx.id(range),
+                            &ctx.id(if editors.mode == Mode::Steps {
+                                "steps.range"
+                            } else {
+                                "view.range"
+                            }),
                             "Lowest key",
                         );
                     }
@@ -353,19 +339,6 @@ pub(super) fn show(
                             });
                         control(combo.response, &ctx.id("view.grid"), "Snap grid");
                     }
-                    let zoom = &mut state.roll_zoom;
-                    control(
-                        ui.add(
-                            egui::DragValue::new(zoom)
-                                .speed(0.02)
-                                .range(crate::ui::next::state::ZOOM)
-                                .prefix("Zoom ")
-                                .suffix("×"),
-                        ),
-                        &ctx.id("view.zoom"),
-                        "Time zoom",
-                    )
-                    .on_hover_text("Ctrl+wheel zooms at the pointer. Shift+wheel scrolls in time.");
                 });
                 match editors.mode {
                     Mode::Roll => {

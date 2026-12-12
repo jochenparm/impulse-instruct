@@ -69,6 +69,26 @@ fn ci_piano_roll_key_and_chords() {
     };
     let original = notes(&app);
 
+    // Give the roll the space of the expanded Detail, with a full octave
+    // visible so the root, other scale rows and chromatic rows can be compared.
+    let splitter = app.by_id("panel.detail.resize");
+    let height = f64::from(screen_height) / app.tree().pixels_per_point;
+    let desired_top = height * 0.55;
+    let (_, top) = splitter.center().unwrap();
+    if top > desired_top {
+        app.drag(&splitter, 0.0, desired_top - top);
+    }
+    app.until(
+        "at least an octave visible in the expanded roll",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            (tree.by_id(&id("roll.pitch.57")).is_some()
+                && tree.by_id(&id("roll.pitch.69")).is_some())
+            .then_some(())
+        },
+    );
+
     app.click(&app.by_id(&id("scale.key")));
     app.click(&app.by_id(&id("scale.root.2")));
     // The conductor can commit the root before the popup closes and the
@@ -113,25 +133,6 @@ fn ci_piano_roll_key_and_chords() {
         },
     );
 
-    // Give the roll the space of the expanded Detail, with a full octave
-    // visible so the root, other scale rows and chromatic rows can be compared.
-    let splitter = app.by_id("panel.detail.resize");
-    let height = f64::from(screen_height) / app.tree().pixels_per_point;
-    let desired_top = height * 0.55;
-    let (_, top) = splitter.center().unwrap();
-    if top > desired_top {
-        app.drag(&splitter, 0.0, desired_top - top);
-    }
-    app.until(
-        "at least an octave visible in the expanded roll",
-        5.0,
-        |a| {
-            let tree = a.tree();
-            (tree.by_id(&id("roll.pitch.57")).is_some()
-                && tree.by_id(&id("roll.pitch.69")).is_some())
-            .then_some(())
-        },
-    );
     app.shot("piano-roll-d-dorian");
 
     // Use the gap between the two painted seed notes. The keyboard row supplies
@@ -325,7 +326,23 @@ fn ci_next_clip_editors() {
         let _shift = app.hold("shift");
         app.drag(&origin, right - left + 6.0, top - bottom - 6.0);
     }
-    let velocity = app.by_id("notes.selection.velocity");
+    let velocity = app.until(
+        "selected notes leave room for keys and Velocity",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            let field = tree.by_id("notes.selection.velocity")?;
+            let visible = |id: &str| {
+                let node = tree.by_id(id)?;
+                app.client_contains(node.bounds?, tree.pixels_per_point)
+                    .then_some(())
+            };
+            visible(&key("roll.pitch.57"))?;
+            visible(&key("roll.pitch.64"))?;
+            visible("notes.selection.velocity")?;
+            Some(field.clone())
+        },
+    );
     app.click(&velocity);
     app.key("ctrl+a");
     app.type_text("80");
