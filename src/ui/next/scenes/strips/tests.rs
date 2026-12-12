@@ -1,94 +1,177 @@
 use super::*;
-use egui::{Context, Event, RawInput};
+use egui::{
+    Context, Event,
+    PointerButton::{Primary, Secondary},
+    RawInput,
+};
 
-/// Feed the same physical mouse events, varying how they fall between frames.
-fn click_frames(
-    current: f32,
-    draw: fn(&mut Ui, &mut f32) -> Response,
-    clicks: &[&[bool]],
-) -> Vec<f32> {
-    click_targets(current, draw, clicks, |_| Owner::Master)
+#[derive(Clone, Copy, Debug)]
+enum Control {
+    Gain,
+    Pan,
+    Send,
 }
+use Control::*;
 
-fn click_targets(
-    mut current: f32,
-    draw: fn(&mut Ui, &mut f32) -> Response,
-    clicks: &[&[bool]],
-    owner: impl Fn(usize) -> Owner,
+#[derive(Clone, Copy)]
+enum Input {
+    Down,
+    Move,
+    Up,
+    MovedUp,
+}
+use Input::*;
+
+/// Play the same pointer edges with different paint boundaries. Frame zero
+/// displays the original strip, and the final empty frames drain deferred input.
+fn gestures(
+    control: Control,
+    button: PointerButton,
+    frames: &[&[Input]],
+    target: impl Fn(usize) -> (u64, usize),
 ) -> Vec<f32> {
     let ctx = Context::default();
     let mut edits = Edits::default();
     let mut pos = egui::Pos2::ZERO;
+    let owners = [Arc::new(()), Arc::new(())];
+    let mut current = 0.6;
     let mut commits = vec![];
-    for (frame, buttons) in std::iter::once(&[][..])
-        .chain(clicks.iter().copied())
+    for (frame, events) in std::iter::once(&[][..])
+        .chain(frames.iter().copied())
+        .chain([&[][..], &[][..]])
         .enumerate()
     {
-        let events = std::iter::once(Event::PointerMoved(pos))
-            .chain(buttons.iter().map(|pressed| Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed: *pressed,
-                modifiers: Default::default(),
-            }))
-            .collect();
-        let mut output = ctx.run_ui(
-            RawInput {
-                time: Some(frame as f64 / 60.0),
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                if let Some(value) = edits.adjust(ui, current, owner(frame), |ui, value| {
-                    let r = draw(ui, value);
-                    if frame == 0 {
-                        pos = r.rect.center();
+        let (epoch, strip) = target(frame);
+        if edits.epoch != epoch {
+            edits.drag = None;
+            edits.epoch = epoch;
+        }
+        let mut input = RawInput {
+            time: Some(frame as f64 / 60.0),
+            ..Default::default()
+        };
+        for edge in events {
+            if matches!(edge, Move | MovedUp) {
+                pos += if matches!(control, Pan) {
+                    vec2(23.0, 0.0)
+                } else {
+                    vec2(0.0, -23.0)
+                };
+            }
+            match edge {
+                Move => {
+                    input.events.push(Event::PointerMoved(pos));
+                }
+                Down | Up | MovedUp => {
+                    if matches!(edge, Down) {
+                        input.events.push(Event::PointerMoved(pos));
                     }
-                    r
-                }) {
-                    current = value;
-                    commits.push(value);
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: matches!(edge, Down),
+                        modifiers: Default::default(),
+                    });
                 }
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    edits.drag = None;
+            }
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let owner = Owner::Allocation(owners[strip].clone());
+            if let Some(value) = edits.adjust(ui, current, owner, |ui, value| {
+                let r = match control {
+                    Gain => kit::fader(ui, "gain", "Gain", value),
+                    Pan => pan_slider(ui, value, "pan"),
+                    Send => kit::parameter_knob(
+                        ui,
+                        "send",
+                        "Send",
+                        value,
+                        t::TEXT,
+                        kit::KnobFace {
+                            compact: true,
+                            ..Default::default()
+                        },
+                    ),
+                };
+                if frame == 0 {
+                    pos = r.rect.center();
                 }
-            },
-        );
+                r
+            }) {
+                current = value;
+                commits.push(value);
+            }
+            if !ui.input(|i| i.pointer.button_down(button)) {
+                edits.drag = None;
+            }
+        });
         output.textures_delta.clear();
     }
     commits
 }
 
+fn same(_: usize) -> (u64, usize) {
+    (1, 0)
+}
+fn replaced(frame: usize) -> (u64, usize) {
+    (1, usize::from(frame > 0))
+}
+
 #[test]
 fn a_gain_press_cannot_transfer_to_a_replacement_strip() {
-    let gain = |ui: &mut Ui, v: &mut f32| kit::fader(ui, "gain", "Gain", v);
-    let old = Owner::Allocation(Arc::new(()));
-    let new = Owner::Allocation(Arc::new(()));
-    let replacement = |frame| if frame == 0 { old.clone() } else { new.clone() };
-    for edges in [&[&[true, false][..]][..], &[&[true][..], &[false][..]]] {
-        assert!(click_targets(0.5, gain, edges, replacement).is_empty());
-    }
-    let edits = click_targets(0.5, gain, &[&[], &[true], &[false]], replacement);
+    assert!(gestures(Gain, Primary, &[&[Down, Up]], replaced).is_empty());
+    assert!(gestures(Gain, Primary, &[&[Down], &[Up]], replaced).is_empty());
+    let edits = gestures(Gain, Primary, &[&[], &[Down], &[Up]], replaced);
     assert_eq!(edits.len(), 1);
-    assert_ne!(edits[0], 0.5);
+    assert_ne!(edits[0], 0.6);
 }
 
 #[test]
 fn gain_click_commits_once_even_when_press_and_release_share_a_frame() {
-    let gain = |ui: &mut Ui, v: &mut f32| kit::fader(ui, "gain", "Gain", v);
-    let deliberate = click_frames(0.5, gain, &[&[true], &[false]]);
+    let deliberate = gestures(Gain, Primary, &[&[Down], &[Up]], same);
     assert_eq!(deliberate.len(), 1);
-    assert_ne!(deliberate[0], 0.5);
-    assert_eq!(click_frames(0.5, gain, &[&[true, false]]), deliberate);
+    assert_ne!(deliberate[0], 0.6);
+    assert_eq!(gestures(Gain, Primary, &[&[Down, Up]], same), deliberate);
 }
 
 #[test]
 fn pan_double_click_resets_once_even_when_clicks_share_a_frame() {
-    let pan = |ui: &mut Ui, v: &mut f32| pan_slider(ui, v, "test");
-    for frames in [
-        &[&[true, false, true, false][..]][..],
-        &[&[true, false][..], &[true, false][..]],
-    ] {
-        assert_eq!(click_frames(0.6, pan, frames), vec![0.0]);
+    assert_eq!(
+        gestures(Pan, Primary, &[&[Down, Up, Down, Up]], same),
+        [0.0]
+    );
+    assert_eq!(
+        gestures(Pan, Primary, &[&[Down, Up], &[Down, Up]], same),
+        [0.0]
+    );
+}
+
+#[test]
+fn both_clicks_to_center_pan_must_belong_to_the_same_strip_and_project() {
+    let clicks: &[&[Input]] = &[&[Down, Up], &[], &[Down, Up]];
+    assert!(gestures(Pan, Primary, clicks, replaced).is_empty());
+    assert!(gestures(Pan, Primary, clicks, |f| (1, usize::from(f >= 2))).is_empty());
+    assert!(gestures(Pan, Primary, clicks, |f| (1 + u64::from(f >= 2), 0)).is_empty());
+}
+
+#[test]
+fn drag_commits_once_to_the_pressed_strip_even_in_one_frame() {
+    for control in [Gain, Pan, Send] {
+        let split: &[&[Input]] = &[&[Down], &[Move], &[Up]];
+        let fast: &[&[Input]] = &[&[Down, Move, Up]];
+        let release_only: &[&[Input]] = &[&[Down, MovedUp]];
+        let expected = gestures(control, Primary, split, same);
+        assert_eq!(expected.len(), 1, "{control:?}");
+        assert_ne!(expected[0], 0.6);
+        for button in [Primary, Secondary] {
+            for events in [split, fast, release_only] {
+                assert!(gestures(control, button, events, replaced).is_empty());
+                assert_eq!(
+                    gestures(control, button, events, same),
+                    expected,
+                    "{control:?} {button:?}"
+                );
+            }
+        }
     }
 }

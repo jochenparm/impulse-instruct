@@ -1,8 +1,7 @@
 //! egui hit-tests once per pass at the last pointer position. A button edge and
 //! a later pointer move can therefore reach the wrong widget when batched.
 use egui::{
-    Context, Event, Id, LayerId, PointerButton, Pos2, RawInput, Rect, Response, Ui, ViewportId,
-    plugin::Plugin,
+    Context, Event, Id, LayerId, Pos2, RawInput, Rect, Response, Ui, ViewportId, plugin::Plugin,
 };
 use std::collections::VecDeque;
 
@@ -89,7 +88,7 @@ pub(super) fn painted(r: &Response, generation: u64) {
         .unwrap_or_default()
         * r.interact_rect;
     let radius = r.ctx.global_style().interaction.interact_radius;
-    let held = r.is_pointer_button_down_on() && r.ctx.input(|i| i.pointer.primary_down());
+    let held = r.is_pointer_button_down_on() && r.ctx.input(|i| i.pointer.any_down());
     let plugin = r.ctx.plugin_or_default::<ClickInput>();
     let mut input = plugin.lock();
     input.painted.push((rect.expand(radius), r.id, generation));
@@ -103,13 +102,9 @@ fn pos(e: &Event) -> Option<Pos2> {
     }
 }
 
-fn primary(e: &Event) -> Option<bool> {
+fn button_edge(e: &Event) -> Option<bool> {
     match e {
-        Event::PointerButton {
-            button: PointerButton::Primary,
-            pressed,
-            ..
-        } => Some(*pressed),
+        Event::PointerButton { pressed, .. } => Some(*pressed),
         _ => None,
     }
 }
@@ -129,11 +124,11 @@ fn boundary<'a>(events: impl Iterator<Item = &'a Event>) -> Option<usize> {
         }
         if let Some(at) = pos(event) {
             if edge.is_some_and(|p| p != at)
-                || ((released || cancelled) && primary(event) == Some(true))
+                || ((released || cancelled) && button_edge(event) == Some(true))
             {
                 return Some(i);
             }
-            if let Some(down) = primary(event) {
+            if let Some(down) = button_edge(event) {
                 edge = Some(at);
                 released = !down;
             }
@@ -182,12 +177,12 @@ impl ClickInput {
                 && let Some(i) = self
                     .pending
                     .iter()
-                    .rposition(|(e, _)| primary(e).is_some() || cancels(e))
-                && primary(&self.pending[i].0) == Some(true)
+                    .rposition(|(e, _)| button_edge(e).is_some() || cancels(e))
+                && button_edge(&self.pending[i].0) == Some(true)
             {
                 self.pending.remove(i);
             }
-            let origin = if primary(&event) == Some(true) {
+            let origin = if button_edge(&event) == Some(true) {
                 Some(self.origin(ctx, pos(&event).unwrap()))
             } else {
                 None
@@ -288,12 +283,34 @@ impl Plugin for ClickInput {
                 input.events.push(event);
             }
         }
+        // Egui needs to see motion while the button is still down. The release
+        // itself may carry the last position, with no preceding motion event.
+        if self.held
+            && let Some((
+                i,
+                &Event::PointerButton {
+                    pressed: false,
+                    pos,
+                    ..
+                },
+            )) = input
+                .events
+                .iter()
+                .enumerate()
+                .find(|(_, e)| button_edge(e).is_some() || cancels(e))
+            && ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| p != pos))
+        {
+            for event in input.events.drain(i..).rev() {
+                self.pending.push_front((event, None));
+            }
+            input.events.push(Event::PointerMoved(pos));
+        }
         self.painted.clear();
         // Cancellations are delivered in order by boundary(), after any completed click.
         if input
             .events
             .iter()
-            .any(|e| cancels(e) || primary(e) == Some(false))
+            .any(|e| cancels(e) || button_edge(e) == Some(false))
         {
             self.held = false;
         }
