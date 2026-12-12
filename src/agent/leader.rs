@@ -18,8 +18,8 @@ use super::tools::{Effect, PluginInfo};
 use super::turns::{Outcome, prompt_turn_in};
 use super::{
     Activity, Answer, Asked, CANCELLED, Cancel, Handle, Input, Line, Memory, Models, Outside,
-    PRODUCER, Role, SETTLE, StandIn, Status, Who, check_instrument, models, note, project_files,
-    scripted_models, sounds, voice, wait_for_instrument,
+    PRODUCER, Role, SETTLE, StandIn, Status, Who, models, note, project_files, scripted_models,
+    sounds, voice, wait_for_instrument,
 };
 use crate::audio::capture::Recording;
 use crate::command::Author;
@@ -539,11 +539,15 @@ impl Leader {
     }
 
     /// Give a dismissed player's tracks back in the project of `epoch`.
-    fn release(&self, name: &str, epoch: u64) {
-        let view = self.conductor.view();
-        if let Some(release) = jam::release(&view.session.project, name) {
-            // Computed on the open project; refused there if it is not that one.
-            self.conductor.in_epoch(epoch).send(release);
+    fn release(&self, dismissal: &jam::Dismissal, epoch: u64) {
+        if let Some(tx) = dismissal.transaction() {
+            let dismissal = dismissal.clone();
+            self.conductor.submit_checked(
+                epoch,
+                tx,
+                "The player's assignments or style changed.",
+                move |project| dismissal.matches(project),
+            );
         }
     }
 
@@ -562,25 +566,36 @@ impl Leader {
                 | Effect::DuplicateProject { .. } => {
                     files.push(effect.clone());
                 }
-                Effect::Dismiss { name } => self.release(name, epoch),
+                Effect::Dismiss(dismissal) => self.release(dismissal, epoch),
                 Effect::Plan { .. } => {}
-                Effect::SaveSound { track, sound } => {
+                Effect::SaveSound {
+                    track,
+                    sound,
+                    instance,
+                } => {
                     let (outside, conductor) = (self.outside.clone(), self.conductor.clone());
                     let registry = self.registry.clone();
-                    let (track, sound) = (*track, sound.clone());
+                    let (track, sound, instance) = (*track, sound.clone(), instance.clone());
                     self.sound_job(track, move || {
                         // What the turn changed reaches the plugin a moment after it lands.
                         std::thread::sleep(SETTLE);
                         let name = sound.name.clone();
-                        if conductor.view().epoch() != epoch {
-                            return note(format!(
-                                "Did not keep \"{name}\": {}.",
-                                conductor::REPLACED
-                            ));
-                        }
-                        let kept =
-                            check_instrument(&conductor, track, &sound.plugin).and_then(|()| {
-                                sounds::keep(&outside, &registry, conductor.clock().0, track, sound)
+                        let kept = instance
+                            .as_ref()
+                            .ok_or_else(|| {
+                                format!(
+                                    "{track}'s instrument changed before the sound could be kept"
+                                )
+                            })
+                            .and_then(|instance| {
+                                sounds::keep_for(
+                                    &outside,
+                                    &registry,
+                                    conductor.clock().0,
+                                    track,
+                                    sound,
+                                    Some((&conductor, epoch, instance)),
+                                )
                             });
                         note(match kept {
                             Ok(id) => format!("Kept the sound of {track} as \"{name}\" ({id})."),

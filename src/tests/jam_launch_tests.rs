@@ -144,9 +144,11 @@ fn a_player_dismissed_before_another_project_opened_keeps_its_tracks_there() {
         conductor.submit(flush).recv_timeout(WAIT).unwrap().unwrap();
         conductor.view().session.project.tracks[0].owner.clone()
     };
-    leader.release("Drummer", dismissed_in);
+    // Both projects deliberately have a Drummer at the same track id.
+    let here = jam::Dismissal::new(&conductor.view().session.project, "Drummer");
+    leader.release(&here, dismissed_in);
     assert_eq!(owner().as_deref(), Some("Drummer"), "released in project B");
-    leader.release("Drummer", conductor.view().epoch());
+    leader.release(&here, conductor.view().epoch());
     assert_eq!(owner(), None);
 }
 

@@ -77,7 +77,11 @@ pub(super) fn sound(
                 .collect(),
             author: stage.author.to_string(),
         };
-        stage.effects.push(Effect::SaveSound { track, sound });
+        stage.effects.push(Effect::SaveSound {
+            track,
+            instance: Some(plugin.instance()),
+            sound,
+        });
         return Ok(json!({ "ok": true, "saved": "once this turn is over" }));
     }
     let id = text_arg(args, "sound")?;

@@ -119,6 +119,7 @@ pub fn run_turn(
     left: &dyn Fn() -> Option<Duration>,
     listening: &AtomicBool,
 ) -> Turn {
+    let original_tracks = stage.session.project.tracks.clone();
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
     let end = loop {
@@ -199,6 +200,28 @@ pub fn run_turn(
         }
     };
     let keep = matches!(end, TurnEnd::Done | TurnEnd::OutOfRounds | TurnEnd::Late);
+    // A turn can install an instrument and keep its sound. Only its final
+    // installation can be resolved on commit. Older or replaced sources keep
+    // their identity so a later same-key install cannot satisfy the save.
+    for effect in &mut stage.effects {
+        if let Effect::Dismiss(dismissal) = effect {
+            dismissal.staged_assignments(&original_tracks, &stage.session.project);
+        }
+        if let Effect::SaveSound {
+            track, instance, ..
+        } = effect
+            && let Some(final_instrument) = stage.session.project.instrument(*track)
+            && instance.as_ref() == Some(&final_instrument.instance())
+            && !original_tracks.iter().any(|t| {
+                t.id == *track
+                    && t.instrument
+                        .as_ref()
+                        .is_some_and(|i| i.instance() == final_instrument.instance())
+            })
+        {
+            *instance = None;
+        }
+    }
     Turn {
         cmds: if keep { stage.cmds } else { Vec::new() },
         created: if keep { stage.created } else { Vec::new() },
