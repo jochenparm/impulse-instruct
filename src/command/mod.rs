@@ -450,6 +450,14 @@ pub enum Command {
     SetKey {
         key: Option<crate::model::Key>,
     },
+    /// Move notes to the nearest pitch of the project's scale; a note
+    /// halfway between two goes down. Refused while the project has no key.
+    /// The notes keep their ids.
+    FoldToScale {
+        clip: ClipId,
+        /// Ids of the notes to fold; every note when absent.
+        ids: Option<Vec<u32>>,
+    },
     Lock {
         target: LockTarget,
     },
@@ -1535,7 +1543,8 @@ pub fn apply(
         | Command::Quantize { .. }
         | Command::Transpose { .. }
         | Command::Humanize { .. }
-        | Command::SplitClip { .. } => {
+        | Command::SplitClip { .. }
+        | Command::FoldToScale { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
         }
     }

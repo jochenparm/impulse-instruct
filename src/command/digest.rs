@@ -407,6 +407,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetBrief { .. } => "rewrote the brief".into(),
         Command::SetKey { key: Some(key) } => format!("set the key to {key}"),
         Command::SetKey { key: None } => "removed the key".into(),
+        Command::FoldToScale { clip, ids } => {
+            let which = match ids {
+                Some(ids) => format!("{} notes", ids.len()),
+                None => "every note".into(),
+            };
+            let key = project.key.map_or("the key".into(), |k| k.to_string());
+            format!("folded {which} of {} into {key}", clip_name(*clip))
+        }
         Command::Lock { target } => format!("locked {}", lock_name(*target)),
         Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
         Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),
