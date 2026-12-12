@@ -294,7 +294,7 @@ fn a_take_starts_on_the_bar_line_of_the_meter_it_was_played_in() {
     let mut take = crate::midi::record::Take::new(TrackId(0));
     take.note_on(12_000.0, 60, 100);
     take.note_off(12_100.0, 60);
-    let (_, notes) = take.finish(12_100.0, meter(0)).unwrap();
+    let notes = take.finish(12_100.0, meter(0)).unwrap().notes;
     // Bar 4 (7/8) starts on 11040; in 4/4 the line would be 11520.
     assert_eq!(notes[0].start, 12_000 - 11_040);
 }
@@ -407,7 +407,7 @@ fn a_take_keeps_a_pickup_played_before_the_song_started() {
     take.note_off(-60.0, 60);
     take.note_on(0.0, 62, 100);
     take.note_off(60.0, 62);
-    let (_, notes) = take.finish(60.0, meter(0)).unwrap();
+    let notes = take.finish(60.0, meter(0)).unwrap().notes;
     let kept: Vec<(u32, u32)> = notes.iter().map(|n| (n.start, n.len)).collect();
     assert_eq!(kept, [(3720, 60), (3840, 60)]);
 }
