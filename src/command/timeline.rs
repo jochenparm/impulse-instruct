@@ -6,6 +6,7 @@ use crate::model::{
     Clip, ClipId, Cond, LoopRegion, Marker, MarkerId, Note, Performance, Placement, Project,
     SceneId, SongTransport, TempoChange, TrackId, tempo_at,
 };
+use crate::sequencer::{prob_hit, render::swing_tick};
 use std::sync::Arc;
 
 pub(super) fn use_if_arranged(project: &Project, perf: &mut Performance) {
@@ -179,7 +180,15 @@ pub(super) fn join(
         let Some(clip) = t.clips.iter().find(|c| c.id == p.clip) else {
             return Err(Refusal::NoClip(p.clip));
         };
-        notes.extend(sounding(clip, *p, from));
+        if !clip.automation.is_empty() {
+            return invalid(format!("joining would drop the automation of {}", clip.id));
+        }
+        notes.extend(sounding(
+            clip,
+            *p,
+            (track, project.tempo.swing),
+            (from, from + len),
+        )?);
     }
     sort_notes(&mut notes);
     for (note, id) in notes.iter_mut().zip(1..) {
@@ -208,27 +217,95 @@ pub(super) fn join(
     Ok(id)
 }
 
-/// The notes of `clip` as placement `p` plays them, at ticks from `zero`
-/// on the timeline: each pass's notes that start inside the placement,
-/// ending where it does at the latest, those whose condition skips their
-/// pass left out.
-fn sounding(clip: &Clip, p: Placement, zero: u32) -> impl Iterator<Item = Note> + '_ {
-    let len = u64::from(clip.len.max(1));
-    let origin = i64::from(p.start) - i64::from(p.offset);
-    let (start, end) = (i64::from(p.start), i64::from(p.end()));
-    let passes = u64::from(p.offset) / len..(u64::from(p.offset) + u64::from(p.len)).div_ceil(len);
-    passes.flat_map(move |pass| {
-        let pass_start = origin + (pass * len) as i64;
-        clip.notes.iter().filter_map(move |n| {
-            let at = pass_start + i64::from(n.start);
-            (n.cond.plays(pass) && (start..end).contains(&at)).then(|| Note {
-                start: (at - i64::from(zero)) as u32,
-                len: n.len.min((end - at) as u32),
+/// The notes of `clip` as placement `p` of `track` plays them with `swing`,
+/// for the one pass of a joined clip placed from tick `zero` to `end`: of
+/// each pass, the notes its condition and chance let play and the repeats
+/// that start and end inside the placement, as `render::start_notes` has
+/// them.  A note sounds alike in the joined clip or refuses the join: a
+/// whole one keeps its ratchet, the repeats of a cut one become notes.
+fn sounding(
+    clip: &Clip,
+    p: Placement,
+    (track, swing): (TrackId, f32),
+    (zero, end): (u32, u32),
+) -> Result<Vec<Note>, Refusal> {
+    let len = clip.len.max(1);
+    let origin = f64::from(p.start) - f64::from(p.offset);
+    let (launch, stop) = (f64::from(p.start), f64::from(p.end()));
+    let passes = u64::from(p.offset) / u64::from(len)
+        ..(u64::from(p.offset) + u64::from(p.len)).div_ceil(u64::from(len));
+    // Note start `at` of the joined clip, if it is a tick from which the
+    // renderer plays repeats `slot` apart at `ticks`.
+    let lands = |at: f64, slot: f64, ticks: &[(u8, f64, f64)]| {
+        let swung = swing_tick(at, swing);
+        let alike = ticks
+            .iter()
+            .enumerate()
+            .all(|(r, &(_, tick, _))| f64::from(zero) + (swung + r as f64 * slot) == tick);
+        (at >= 0.0 && at.fract() == 0.0 && alike).then_some(at as u32)
+    };
+    let mut notes = Vec::new();
+    for pass in passes {
+        let pass_start = origin + pass as f64 * f64::from(len);
+        let joined = |at: f64| at + pass_start - f64::from(zero);
+        for n in clip.notes.iter() {
+            if !n.cond.plays(pass) || !prob_hit(n.prob, n.id as usize, pass as u32, track.0) {
+                continue;
+            }
+            let ratchet = n.ratchet.max(1);
+            let slot = f64::from(n.len) / f64::from(ratchet);
+            let sound = (if ratchet > 1 { slot * 0.5 } else { slot }).max(1.0);
+            let first = swing_tick(f64::from(n.start), swing);
+            // The repeats that play: each one's number, tick and end.
+            let repeats: Vec<(u8, f64, f64)> = (0..ratchet)
+                .map(|r| (r, first + f64::from(r) * slot))
+                .filter(|&(_, on)| on < f64::from(len))
+                .map(|(r, on)| (r, pass_start + on))
+                .filter(|&(_, tick)| tick >= launch && tick < stop)
+                .map(|(r, tick)| (r, tick, (tick + sound).min(stop)))
+                .collect();
+            let decided = Note {
+                prob: 1.0,
                 cond: Cond::ALWAYS,
                 ..*n
-            })
-        })
-    })
+            };
+            let whole = repeats.len() == usize::from(ratchet)
+                && repeats
+                    .iter()
+                    .all(|&(_, tick, off)| off == (tick + sound).min(f64::from(end)));
+            if whole {
+                let Some(start) = lands(joined(f64::from(n.start)), slot, &repeats) else {
+                    return invalid(format!(
+                        "joining would move note {} of {} at tick {:.0}: one clip would \
+                         swing it on another grid",
+                        n.id, clip.id, repeats[0].1
+                    ));
+                };
+                notes.push(Note { start, ..decided });
+                continue;
+            }
+            for &(r, tick, off) in &repeats {
+                let at = joined(f64::from(n.start) + f64::from(r) * slot);
+                let held = off - tick;
+                let start = lands(at, 0.0, &[(r, tick, off)])
+                    .filter(|_| held >= 1.0 && held.fract() == 0.0 && tick + held == off);
+                let Some(start) = start else {
+                    return invalid(format!(
+                        "joining would change note {} of {} at tick {:.0}: its placement \
+                         cuts it where one clip cannot, between ticks or off the swing",
+                        n.id, clip.id, tick
+                    ));
+                };
+                notes.push(Note {
+                    start,
+                    len: held as u32,
+                    ratchet: 1,
+                    ..decided
+                });
+            }
+        }
+    }
+    Ok(notes)
 }
 
 /// Replace every placement of every track by what `f` makes of it (none,
