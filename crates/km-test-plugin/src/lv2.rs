@@ -31,6 +31,7 @@ struct Instance {
     out: [*mut f32; 2],
     /// Gain and octave.
     controls: [*const f32; 2],
+    last_controls: [Option<f32>; 2],
 }
 
 /// The host's `urid:map`, from the feature list.
@@ -69,6 +70,7 @@ unsafe extern "C" fn instantiate(
         notes: ptr::null(),
         out: [ptr::null_mut(); 2],
         controls: [ptr::null(); 2],
+        last_controls: [None; 2],
     };
     Box::into_raw(Box::new(instance)).cast()
 }
@@ -80,8 +82,8 @@ unsafe extern "C" fn connect_port(handle: LV2_Handle, port: u32, data: *mut c_vo
         NOTES => instance.notes = data.cast(),
         LEFT => instance.out[0] = data.cast(),
         RIGHT => instance.out[1] = data.cast(),
-        PORT_GAIN => instance.controls[0] = data.cast(),
-        PORT_OCTAVE => instance.controls[1] = data.cast(),
+        PORT_GAIN => instance.controls[GAIN] = data.cast(),
+        PORT_OCTAVE => instance.controls[OCTAVE] = data.cast(),
         _ => {}
     }
 }
@@ -100,9 +102,14 @@ unsafe extern "C" fn run(handle: LV2_Handle, frames: u32) {
     if left.is_null() || right.is_null() {
         return;
     }
-    for (index, port) in [GAIN, OCTAVE].into_iter().zip(instance.controls) {
+    // A steady host port must leave changes made by MIDI in effect.
+    for index in [GAIN, OCTAVE] {
+        let port = instance.controls[index];
         if !port.is_null() {
-            instance.params.set(index, f64::from(unsafe { *port }));
+            let value = unsafe { *port };
+            if instance.last_controls[index].replace(value) != Some(value) {
+                instance.params.set(index, f64::from(value));
+            }
         }
     }
     let out = unsafe { slice::from_raw_parts_mut(left, frames) };

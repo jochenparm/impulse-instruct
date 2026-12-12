@@ -326,15 +326,31 @@ fn program_and_pressure_change_the_sound_on_their_frames() {
             event(97, EV_CC, 7, 64.0 / 127.0),
         ]
         .map(|e| Event { chan: 12, ..e });
-        let [left, right] = s.run(&events);
+        let [mut left, right] = s.run(&events);
         assert_eq!(left, right, "{plugin:?}");
+        // Keep the key down. Change one control on the last frame of each
+        // block, ending with a host adjustment after the MIDI changes.
+        for change in [
+            event(127, EV_PROGRAM_CHANGE, 0, 1.0),
+            event(127, EV_CHANNEL_PRESSURE, 0, 95.0 / 127.0),
+            event(127, EV_PARAM, plugin.param(0), 0.75),
+        ] {
+            let [l, r] = s.run(&[Event { chan: 12, ..change }]);
+            assert_eq!(l, r, "{plugin:?}");
+            left.extend(l);
+        }
+        left.extend(s.run_on(1));
+        let pressure = 31.0 / 127.0;
         for (frame, sample) in left.into_iter().enumerate() {
             let level = match frame {
                 0..17 => 0.5,
                 17..43 => 0.25,
                 43..79 => 95.0 / 127.0,
-                79..97 => 95.0 * 31.0 / (127.0 * 127.0),
-                _ => 64.0 * 31.0 / (127.0 * 127.0),
+                79..97 => 95.0 / 127.0 * pressure,
+                97..255 => 64.0 / 127.0 * pressure,
+                255..383 => 0.25 * pressure,
+                383..511 => 95.0 / 127.0 * pressure,
+                _ => 0.75 * pressure,
             };
             let expected = level * (TAU * 440.0 * frame as f64 / f64::from(RATE)).cos();
             assert!(
