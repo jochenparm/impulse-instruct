@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{Checkbox, TextEdit, Ui};
@@ -8,7 +8,7 @@ use crate::{
     agent::jam,
     command::{At, Author, Refusal, Transaction},
     conductor::{Done, Handle, View},
-    model::{Project, TrackId},
+    model::{Project, Role, TrackId},
     ui::probe,
 };
 
@@ -18,9 +18,20 @@ pub(super) struct Hiring {
     pub error: String,
     name: String,
     style: String,
-    tracks: BTreeSet<TrackId>,
+    /// Each chosen track with the name and role it showed: tracks have no
+    /// allocation identity, and Undo can give a replacement the same id.
+    tracks: BTreeMap<TrackId, Shown>,
     // Only a successful hire clears the form; dismissing may happen while editing.
     pending: Option<(Receiver<Result<Done, Refusal>>, bool)>,
+}
+
+type Shown = (String, Role);
+
+/// Whether the track at `id` is still the free one that was chosen.
+fn still_free(project: &Project, id: TrackId, (name, role): &Shown) -> bool {
+    project
+        .track(id)
+        .is_some_and(|t| t.owner.is_none() && &t.name == name && t.role == *role)
 }
 
 /// Only the assignments and style this action can overwrite must still match
@@ -29,7 +40,7 @@ fn submit(
     handle: &Handle,
     view: &View,
     name: &str,
-    needs_free: BTreeSet<TrackId>,
+    needs_free: BTreeMap<TrackId, Shown>,
     tx: Transaction,
 ) -> Receiver<Result<Done, Refusal>> {
     let name = name.trim().to_owned();
@@ -39,13 +50,13 @@ fn submit(
     handle.submit_checked(
         view.epoch(),
         tx,
-        "The player's tracks or style changed. Check the band before trying again.",
+        "The tracks or the player's style changed. Check the band before trying again.",
         move |p| {
             p.styles.get(&name) == style.as_ref()
                 && owned(p, &name) == before
                 && needs_free
                     .iter()
-                    .all(|id| p.track(*id).is_some_and(|t| t.owner.is_none()))
+                    .all(|(id, shown)| still_free(p, *id, shown))
         },
     )
 }
@@ -71,7 +82,7 @@ impl Hiring {
     pub(super) fn form(&mut self, ui: &mut Ui, handle: &Handle, view: &View) {
         let project = &view.session.project;
         self.tracks
-            .retain(|id| project.track(*id).is_some_and(|t| t.owner.is_none()));
+            .retain(|id, shown| still_free(project, *id, shown));
         let mut transaction = None;
         ui.add_enabled_ui(self.pending.is_none(), |ui| {
             let field = ui
@@ -87,7 +98,7 @@ impl Hiring {
             } else {
                 ui.weak("Tracks");
                 for track in &project.tracks {
-                    let mut give = self.tracks.contains(&track.id);
+                    let mut give = self.tracks.contains_key(&track.id);
                     let label = match &track.owner {
                         Some(owner) => format!("{} · {owner}", track.name),
                         None => track.name.clone(),
@@ -96,7 +107,8 @@ impl Hiring {
                     probe::identify(&r, &format!("band.hire.track.{}", track.id.0));
                     if r.changed() {
                         if give {
-                            self.tracks.insert(track.id);
+                            let shown = (track.name.clone(), track.role);
+                            self.tracks.insert(track.id, shown);
                         } else {
                             self.tracks.remove(&track.id);
                         }
@@ -111,7 +123,7 @@ impl Hiring {
                 )
                 .accessible_name("Player style");
             probe::identify(&field, "band.hire.style");
-            let tracks: Vec<_> = self.tracks.iter().copied().collect();
+            let tracks: Vec<_> = self.tracks.keys().copied().collect();
             let style = self.style.trim();
             let checked = jam::hire(
                 project,
@@ -124,8 +136,10 @@ impl Hiring {
                     kit::button(ui, "band.hire.submit", "Hire")
                 })
                 .inner;
+            // The hire pressed, or none: the form may change while it is held.
+            let pressed = kit::clicked_on(&go, (view.epoch(), checked.clone()));
             match checked {
-                Ok(cmds) if go.clicked() => {
+                Ok(cmds) if pressed => {
                     transaction = Some(Transaction {
                         author: Author::User,
                         label: format!("Hire {}", self.name.trim()),
@@ -175,7 +189,7 @@ impl Hiring {
             tx.author = Author::User;
             tx.label = format!("Dismiss {name}");
             self.error.clear();
-            self.pending = Some((submit(handle, view, name, BTreeSet::new(), tx), false));
+            self.pending = Some((submit(handle, view, name, BTreeMap::new(), tx), false));
         }
     }
 }
@@ -232,14 +246,14 @@ mod tests {
             Some("Legato".into()),
         )
         .unwrap();
-        submit(h, frame, "Ada", BTreeSet::from([KEYS]), tx(cmds))
-            .recv()
-            .unwrap()
+        let keys = frame.session.project.track(KEYS).unwrap();
+        let chosen = BTreeMap::from([(KEYS, (keys.name.clone(), keys.role))]);
+        submit(h, frame, "Ada", chosen, tx(cmds)).recv().unwrap()
     }
     fn dismiss(h: &Handle, frame: &View) -> Result<Done, Refusal> {
         let mut release = jam::release(&frame.session.project, "Ada").unwrap();
         release.author = Author::User;
-        submit(h, frame, "Ada", BTreeSet::new(), release)
+        submit(h, frame, "Ada", BTreeMap::new(), release)
             .recv()
             .unwrap()
     }
@@ -280,6 +294,85 @@ mod tests {
                 .as_deref(),
             Some("Ada")
         );
+    }
+
+    /// Undo the two tracks and add Pad and Bass: Pad gets the id Keys had.
+    fn replace_keys(h: &Handle) {
+        h.undo().recv().unwrap().unwrap();
+        apply(
+            h,
+            ["Pad", "Bass"]
+                .map(|name| Command::AddTrack {
+                    name: name.into(),
+                    role: None,
+                })
+                .into(),
+        );
+        assert_eq!(h.view().session.project.track(KEYS).unwrap().name, "Pad");
+    }
+
+    #[test]
+    fn a_hire_never_binds_a_track_that_replaced_the_chosen_one() {
+        let (h, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+        tracks(&h);
+        let frame = h.view();
+        replace_keys(&h);
+        assert!(hire(&h, &frame).is_err());
+        assert!(
+            h.view()
+                .session
+                .project
+                .track(KEYS)
+                .unwrap()
+                .owner
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_hire_pressed_before_its_track_was_replaced_hires_nobody() {
+        use crate::ui::next::screen_tests::{Screen, press, release};
+        let (h, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+        tracks(&h);
+        let screen = Screen::new(egui::vec2(400.0, 400.0));
+        let draw = |hiring: &mut Hiring, events| {
+            let view = h.view();
+            let shown = screen.frame(events, |ui| hiring.form(ui, &h, &view));
+            hiring.poll();
+            shown
+        };
+        let choose = |hiring: &mut Hiring| {
+            let view = h.view();
+            let track = view.session.project.track(KEYS).unwrap();
+            hiring.tracks.insert(KEYS, (track.name.clone(), track.role));
+        };
+        // An empty transaction lands after anything the release sent.
+        let owner = || {
+            apply(&h, vec![]);
+            h.view().session.project.track(KEYS).unwrap().owner.clone()
+        };
+        let mut hiring = Hiring {
+            open: true,
+            name: "Ada".into(),
+            ..Hiring::default()
+        };
+        choose(&mut hiring);
+        let at = draw(&mut hiring, vec![])["band.hire.submit"].rect.center();
+        draw(&mut hiring, press(at));
+        replace_keys(&h);
+        draw(&mut hiring, release(at));
+        assert_eq!(
+            owner(),
+            None,
+            "hired the track that replaced the chosen one"
+        );
+
+        // egui hit-tests a press against the frame before, where Hire was disabled.
+        choose(&mut hiring);
+        draw(&mut hiring, vec![]);
+        draw(&mut hiring, press(at));
+        draw(&mut hiring, release(at));
+        assert_eq!(owner().as_deref(), Some("Ada"));
     }
 
     #[test]
