@@ -449,3 +449,46 @@ fn files_with_two_spellings_of_one_project_id_are_refused() {
         assert!(read(&map).is_err(), "accepted {alias} alongside {real}");
     }
 }
+
+#[test]
+fn a_folder_with_a_nameless_or_unordered_marker_is_refused() {
+    let tx = Transaction {
+        author: Author::User,
+        label: "markers".into(),
+        at: At::Now,
+        cmds: [(1920, "A"), (3840, "B"), (9600, "C")]
+            .map(|(tick, name)| Command::AddMarker {
+                tick,
+                name: name.into(),
+            })
+            .into(),
+    };
+    let s = apply_tx(super::project_file_tests::full(), &tx, 0)
+        .unwrap()
+        .session;
+    let base = files(&Content::of(&s.project, &s.perf, Vec::new())).unwrap();
+    assert!(read(&base).is_ok(), "the folder as written reads");
+    let edited = |edit: &dyn Fn(&mut Vec<Value>)| {
+        let mut doc: Value = serde_json::from_slice(&base["project.json"]).unwrap();
+        edit(doc["markers"].as_array_mut().unwrap());
+        let mut map = base.clone();
+        map.insert("project.json".into(), serde_json::to_vec(&doc).unwrap());
+        read(&map).unwrap_err()
+    };
+    let b = s.project.markers[1].id;
+    assert_eq!(
+        edited(&|m| m[1]["name"] = json!(" \t")),
+        format!("{b} needs a name")
+    );
+    let why = edited(&|m| m.reverse());
+    assert!(
+        why.starts_with("markers come in order of their ticks")
+            && why.contains(&format!("{b} at tick 3840")),
+        "{why}"
+    );
+    let why = edited(&|m| {
+        let id = m[0]["id"].clone();
+        m[2]["id"] = id;
+    });
+    assert!(why.contains("used twice"), "{why}");
+}

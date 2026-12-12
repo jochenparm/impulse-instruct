@@ -56,6 +56,21 @@ pub fn check(project: &Project) -> Result<(), String> {
     if project.loop_region.is_some_and(|l| l.end <= l.start) {
         return Err("the loop end must follow the start".into());
     }
+    // Markers as their commands keep them: named, in order of tick, then id.
+    if let Some(m) = project.markers.iter().find(|m| m.name.trim().is_empty()) {
+        return Err(format!("{} needs a name", m.id));
+    }
+    if let Some(pair) = project
+        .markers
+        .windows(2)
+        .find(|pair| (pair[1].tick, pair[1].id) <= (pair[0].tick, pair[0].id))
+    {
+        let (before, after) = (&pair[0], &pair[1]);
+        return Err(format!(
+            "markers come in order of their ticks, then ids: {} at tick {} follows {} at tick {}",
+            after.id, after.tick, before.id, before.tick
+        ));
+    }
     for m in &project.modulators {
         m.modulator.check(m.target)?;
     }
