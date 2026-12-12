@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub(super) enum Target {
     Cell(Cell),
     Track(TrackId),
-    Placement(TrackId, Placement, u32),
+    Placement(TrackId, Placement, u32, u32),
     Time(TrackId, u32, u32),
     Note(TrackId, ClipId, u32, u32),
 }
@@ -35,8 +35,8 @@ impl Target {
                 s.cursor = c.scene.map(|scene| Cursor::Scene(c.track, scene));
             }
             Self::Track(t) => s.track(t),
-            Self::Placement(t, _, tick) | Self::Time(t, tick, _) if inside_range(t, tick) => {}
-            Self::Placement(t, p, _) => {
+            Self::Placement(t, _, tick, _) | Self::Time(t, tick, _) if inside_range(t, tick) => {}
+            Self::Placement(t, p, ..) => {
                 if !s.has_placement(t, p) {
                     s.placement(t, p, false);
                 }
@@ -77,6 +77,10 @@ impl Press {
             project: Arc::new(project.clone()),
             selection,
             workspace_selection: self.selection,
+            split_at: match target {
+                Target::Placement(_, _, _, snap) | Target::Time(_, _, snap) => Some(snap),
+                _ => None,
+            },
         }
     }
 }
@@ -89,6 +93,7 @@ pub(super) struct Open {
     project: Arc<Project>,
     selection: EditSelection,
     workspace_selection: EditSelection,
+    split_at: Option<u32>,
 }
 
 impl Open {
@@ -141,7 +146,28 @@ impl Open {
         }
     }
 
-    pub fn remove(&self, ui: &mut Ui, handle: &Handle) {
+    pub fn placements(
+        &self,
+        ui: &mut Ui,
+        handle: &Handle,
+        timeline: &mut super::timeline::Timeline,
+    ) {
+        let Some(at) = self.split_at else { return };
+        if !matches!(
+            self.selection.items,
+            Items::Time { .. } | Items::Placements(_)
+        ) {
+            return;
+        }
+        for action in [Action::Split, Action::Join] {
+            let plan = timeline.plan(action, &self.project, &self.selection, at);
+            if action.entry().item_in(ui, plan.is_some(), "context")
+                && let Some(plan) = plan
+            {
+                timeline.arrange(handle, self.epoch, &self.workspace_selection, plan);
+            }
+        }
+
         let Items::Placements(ps) = &self.selection.items else {
             return;
         };
