@@ -91,6 +91,11 @@ pub(super) fn apply(
                     source.len
                 ));
             }
+            if track.timeline.iter().any(|p| p.clip == *clip) {
+                return invalid(format!(
+                    "{clip} is placed on the Timeline: split its placements on the Timeline instead"
+                ));
+            }
             let id = ClipId(project.next_id);
             let (first, second) = halves(source, *at, id, numbered(&source.name, &track.clips));
             let track = track.id;

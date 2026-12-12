@@ -704,6 +704,24 @@ fn a_split_clip_keeps_the_start_and_gives_the_rest_to_a_new_clip_beside_it() {
 }
 
 #[test]
+fn split_clip_leaves_a_clip_the_timeline_plays_alone() {
+    let placed = edit(
+        to_split(),
+        json!([{ "cmd": "place_clip", "clip": 1, "start": 0, "len": 3840 }]),
+    );
+    let split = json!([{ "cmd": "split_clip", "clip": 1, "at": 1920 }]);
+    assert_eq!(
+        refusal(&placed, Author::User, split.clone()),
+        "clip 1 is placed on the Timeline: split its placements on the Timeline instead"
+    );
+    let unplaced = edit(
+        placed,
+        json!([{ "cmd": "remove_placement", "track": 0, "start": 0 }]),
+    );
+    assert!(run(unplaced, Author::User, split).is_ok());
+}
+
+#[test]
 fn split_clip_refuses_a_tick_outside_the_clip_and_follows_owners_and_locks() {
     let s = to_split();
     let at = |at: u32| json!([{ "cmd": "split_clip", "clip": 1, "at": at }]);

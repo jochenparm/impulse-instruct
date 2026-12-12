@@ -411,7 +411,8 @@ pub enum Command {
     /// new clip right after it on its track, named with the next free
     /// number, gets the rest from its start, its automation going on from
     /// the value at `at`.  A note crossing `at` stays in the first part and
-    /// ends there.  The clip's scene cells and placements keep the first.
+    /// ends there; its scene cells keep the first part.  A clip placed on
+    /// the Timeline is refused: split its placements there instead.
     SplitClip {
         clip: ClipId,
         at: u32,
