@@ -791,6 +791,7 @@ fn hardware_wait_requires_a_heard_block_even_if_render_ahead_crossed_the_bar() {
         at: now - Duration::from_secs(1),
         tick: 3840.0 - 1e-8,
         rate: 1920.0,
+        end: None,
     });
     assert!(clock.anchor().unwrap().tick_at(Instant::now()) >= 3840.0);
     assert!(h.wait_for_audible_bar(3840, Duration::ZERO).is_err());
@@ -799,6 +800,7 @@ fn hardware_wait_requires_a_heard_block_even_if_render_ahead_crossed_the_bar() {
         at: future,
         tick: 3840.0,
         rate: 960.0,
+        end: None,
     });
     assert!(
         h.wait_for_audible_bar(3840, Duration::from_millis(2))
@@ -811,6 +813,7 @@ fn hardware_wait_requires_a_heard_block_even_if_render_ahead_crossed_the_bar() {
         at: now,
         tick: 3840.0,
         rate: 960.0,
+        end: None,
     });
     assert!(h.wait_for_audible_bar(3840, Duration::ZERO).is_err());
     clock.set(true, 4012.0);
@@ -822,12 +825,14 @@ fn hardware_wait_requires_a_heard_block_even_if_render_ahead_crossed_the_bar() {
         at: future,
         tick: 250.0,
         rate: 0.0,
+        end: None,
     });
     assert!(h.wait_for_audible_bar(3840, Duration::ZERO).is_err());
     clock.set_anchor(Anchor {
         at: now,
         tick: 250.0,
         rate: 0.0,
+        end: None,
     });
     assert!(h.wait_for_audible_bar(3840, Duration::ZERO).is_ok());
 }

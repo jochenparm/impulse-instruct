@@ -202,6 +202,12 @@ impl<'a> Parsed<'a> {
     }
 }
 
+/// Whether the first tempo change ramps from the song's start, so the
+/// export writes the tempo at tick 0 as that ramp's first step.
+fn ramps_from_start(project: &Project) -> bool {
+    project.tempo_changes.first().is_some_and(|c| c.ramp)
+}
+
 fn lane_ids(first: u32, index: usize) -> Result<(TrackId, ClipId), String> {
     let n = u32::try_from(index)
         .ok()
@@ -547,7 +553,10 @@ impl<'a> Writer<'a> {
                         has_name = true;
                         TrackEventKind::Meta(MetaMessage::TrackName(rename.unwrap_or(bytes)))
                     }
-                    TrackEventKind::Meta(MetaMessage::Tempo(_)) if edits.tempo && tick == 0 => {
+                    // A ramp from the song's start writes the first tempo itself.
+                    TrackEventKind::Meta(MetaMessage::Tempo(_))
+                        if tick == 0 && (edits.tempo || ramps_from_start(project)) =>
+                    {
                         continue;
                     }
                     // The project's own tempo changes replace the file's later ones.
@@ -669,7 +678,7 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
         writer.ends.push(0);
     }
     let master = &mut writer.tracks[0];
-    if edits.tempo {
+    if edits.tempo && !ramps_from_start(project) {
         master.push((
             0,
             0,

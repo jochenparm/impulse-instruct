@@ -402,6 +402,7 @@ fn midi_thru_records_notes_on_the_ticks_they_were_played() {
         at: t0,
         tick: 0.0,
         rate: 1_920.0,
+        end: None,
     });
     submit(vec![Command::Play]);
     std::thread::sleep(Duration::from_millis(50));
@@ -720,6 +721,7 @@ fn midi_open_does_not_finish_the_previous_projects_take_in_the_new_project() {
         at: Instant::now(),
         tick: 0.0,
         rate: 1_920.0,
+        end: None,
     });
     let (_events, from_clock) = rtrb::RingBuffer::new(16);
     crate::midi::io::spawn(from_clock, handle.clone());

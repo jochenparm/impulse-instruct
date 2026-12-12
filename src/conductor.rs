@@ -371,16 +371,57 @@ pub struct Anchor {
     pub tick: f64,
     /// Ticks per second; 0 while stopped.
     pub rate: f64,
+    /// Where the block ends, if it plays on: when that is heard, the tick
+    /// and the rate then. Between the two the song moves however its tempo
+    /// does (through a ramp or a change), and the end is where it arrives.
+    pub end: Option<(Instant, f64, f64)>,
+}
+
+/// Seconds from `from` to `to`, negative before it.
+fn seconds(from: Instant, to: Instant) -> f64 {
+    match to.checked_duration_since(from) {
+        Some(later) => later.as_secs_f64(),
+        None => -(from - to).as_secs_f64(),
+    }
+}
+
+/// `s` seconds after `at` (before it when negative).
+fn after(at: Instant, s: f64) -> Instant {
+    let span = Duration::from_secs_f64(s.abs().min(1e9));
+    match s >= 0.0 {
+        true => at + span,
+        false => at.checked_sub(span).unwrap_or(at),
+    }
 }
 
 impl Anchor {
+    /// The end, when it is later than the anchor and plays on.
+    fn ends(&self) -> Option<(Instant, f64, f64)> {
+        self.end
+            .filter(|&(at, tick, rate)| at > self.at && tick >= self.tick && rate > 0.0)
+    }
+
     /// The song tick heard at `t`.
     pub fn tick_at(&self, t: Instant) -> f64 {
-        let secs = match t.checked_duration_since(self.at) {
-            Some(later) => later.as_secs_f64(),
-            None => -(self.at - t).as_secs_f64(),
-        };
-        self.tick + secs * self.rate
+        match self.ends() {
+            Some((at, tick, rate)) if t >= at => tick + seconds(at, t) * rate,
+            Some((at, tick, _)) if t > self.at => {
+                self.tick + (tick - self.tick) * seconds(self.at, t) / seconds(self.at, at)
+            }
+            _ => self.tick + seconds(self.at, t) * self.rate,
+        }
+    }
+
+    /// When song tick `tick` is heard (the inverse of [`tick_at`](Self::tick_at)).
+    pub fn heard_at(&self, tick: f64) -> Instant {
+        match self.ends() {
+            Some((at, end, rate)) if tick >= end => after(at, (tick - end) / rate),
+            Some((at, end, _)) if tick > self.tick => after(
+                self.at,
+                seconds(self.at, at) * (tick - self.tick) / (end - self.tick),
+            ),
+            _ => after(self.at, (tick - self.tick) / self.rate),
+        }
     }
 }
 
@@ -396,6 +437,9 @@ pub struct ClockStatus {
     anchor_at: AtomicU64,
     anchor_tick: AtomicU64,
     anchor_rate: AtomicU64,
+    /// The end's instant (nanoseconds from `epoch`, plus 1; 0 for none),
+    /// tick and rate.
+    anchor_end: [AtomicU64; 3],
 }
 
 impl Default for ClockStatus {
@@ -409,6 +453,7 @@ impl Default for ClockStatus {
             anchor_at: AtomicU64::new(0),
             anchor_tick: AtomicU64::new(0),
             anchor_rate: AtomicU64::new(0),
+            anchor_end: Default::default(),
         }
     }
 }
@@ -426,6 +471,14 @@ impl ClockStatus {
             .store(anchor.tick.to_bits(), Ordering::Relaxed);
         self.anchor_rate
             .store(anchor.rate.to_bits(), Ordering::Relaxed);
+        let (end_at, end_tick, end_rate) = anchor.end.map_or((0, 0.0, 0.0), |(at, tick, rate)| {
+            let at = at.saturating_duration_since(self.epoch).as_nanos() as u64;
+            (at + 1, tick, rate)
+        });
+        let [at_slot, tick_slot, rate_slot] = &self.anchor_end;
+        at_slot.store(end_at, Ordering::Relaxed);
+        tick_slot.store(end_tick.to_bits(), Ordering::Relaxed);
+        rate_slot.store(end_rate.to_bits(), Ordering::Relaxed);
         self.anchor_seq.store(seq + 2, Ordering::Release);
     }
 
@@ -443,10 +496,23 @@ impl ClockStatus {
             let at = self.anchor_at.load(Ordering::Relaxed);
             let tick = f64::from_bits(self.anchor_tick.load(Ordering::Relaxed));
             let rate = f64::from_bits(self.anchor_rate.load(Ordering::Relaxed));
+            let [at_slot, tick_slot, rate_slot] = &self.anchor_end;
+            let end = at_slot.load(Ordering::Relaxed).checked_sub(1).map(|at| {
+                (
+                    self.epoch + Duration::from_nanos(at),
+                    f64::from_bits(tick_slot.load(Ordering::Relaxed)),
+                    f64::from_bits(rate_slot.load(Ordering::Relaxed)),
+                )
+            });
             std::sync::atomic::fence(Ordering::Acquire);
             if self.anchor_seq.load(Ordering::Relaxed) == before {
                 let at = self.epoch + Duration::from_nanos(at);
-                return Some(Anchor { at, tick, rate });
+                return Some(Anchor {
+                    at,
+                    tick,
+                    rate,
+                    end,
+                });
             }
         }
     }

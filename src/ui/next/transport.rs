@@ -255,6 +255,7 @@ mod tests {
                 at: std::time::Instant::now(),
                 tick: 0.0,
                 rate: audible_bpm * f64::from(PPQ) / 60.0,
+                end: None,
             });
             transport_tree(&handle, view, true)
                 .nodes
@@ -315,6 +316,7 @@ mod tests {
                 at: Instant::now(),
                 tick,
                 rate: bpm * f64::from(PPQ) / 60.0,
+                end: None,
             });
             tempo_source(&handle, &view)
         };

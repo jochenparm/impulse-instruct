@@ -30,6 +30,7 @@ fn an_anchor_tells_the_tick_heard_before_and_after_it() {
         at,
         tick: 3_840.0,
         rate: 1_920.0,
+        end: None,
     };
     assert_eq!(anchor.tick_at(at), 3_840.0);
     assert_eq!(anchor.tick_at(at + Duration::from_millis(500)), 4_800.0);
@@ -49,6 +50,7 @@ fn the_clock_publishes_its_anchor_whole() {
         at: Instant::now() + Duration::from_millis(20),
         tick: 1_234.5,
         rate: 1_920.0,
+        end: None,
     };
     clock.set_anchor(anchor);
     let read = clock.anchor().unwrap();
@@ -65,6 +67,7 @@ fn recorded_ticks_match_the_instants_notes_were_played() {
         at: t0,
         tick: f64::from(BAR),
         rate: 1_920.0,
+        end: None,
     };
     let at = |ms: u64| anchor.tick_at(t0 + Duration::from_millis(ms));
     let mut take = Take::new(TrackId(2));

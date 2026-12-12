@@ -42,6 +42,7 @@ fn link_observations_drive_the_conductor_without_changing_the_project_or_undo() 
         at: now,
         tick: 0.0,
         rate,
+        end: None,
     });
     handle.shared().clock.set(true, 64.0);
     let mut follower = Follower::default();

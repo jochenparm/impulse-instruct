@@ -359,10 +359,13 @@ impl Engine {
             true => bpm * f64::from(PPQ) / 60.0,
             false => 0.0,
         };
+        let playing_now = switched.and(next).unwrap_or(cur);
+        let end = crate::clock::block_end(playing_now, &self.state, heard, frames as u32, sr);
         self.shared.clock.set_anchor(Anchor {
             at: heard,
             tick: start_tick,
             rate,
+            end: end.filter(|_| was_playing),
         });
         let change = switched.zip(next.map(|n| n.epoch));
         crate::clock::send_midi(&mut self.midi, &self.events, heard, sr, cur.epoch, change);

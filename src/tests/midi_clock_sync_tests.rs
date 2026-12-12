@@ -21,12 +21,14 @@ fn pulse_clock_loop_keeps_phase_and_follows_a_tempo_change() {
                 at: origin,
                 tick: 0.0,
                 rate: 1920.0,
+                end: None,
             }
         } else {
             Anchor {
                 at: origin + Duration::from_millis(500),
                 tick: 960.0,
                 rate: 960.0,
+                end: None,
             }
         };
         sender.schedule(now, anchor, |at, msg| {
@@ -179,7 +181,16 @@ fn output_locates_and_stops_once_at_a_loop_or_transport_boundary() {
     let mut events = Vec::new();
     let mut update = |ms, tick, rate| {
         let at = t + Duration::from_millis(ms);
-        clock.schedule(at, Anchor { at, tick, rate }, |_, msg| events.push(msg));
+        clock.schedule(
+            at,
+            Anchor {
+                at,
+                tick,
+                rate,
+                end: None,
+            },
+            |_, msg| events.push(msg),
+        );
     };
     update(0, 1920.0, 1920.0);
     update(1, 1921.92, 1920.0);
@@ -295,6 +306,7 @@ fn midi_clock_alsa_loop_carries_spp_continue_pulses_and_stop() {
         at,
         tick: from_tick,
         rate: 1920.0,
+        end: None,
     });
     let mut received = Vec::new();
     while received.len() < 5 {
@@ -322,6 +334,7 @@ fn midi_clock_alsa_loop_carries_spp_continue_pulses_and_stop() {
         at: Instant::now(),
         tick: from_tick + 100.0,
         rate: 0.0,
+        end: None,
     });
     loop {
         if let Some(Input::Midi { msg: Msg::Stop, .. }) = peer.read() {

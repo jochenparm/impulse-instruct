@@ -39,6 +39,27 @@ pub fn due(origin: Instant, sample: u64, sample_rate: f64) -> Instant {
     origin + Duration::from_secs_f64(sample as f64 / sample_rate)
 }
 
+/// Where a block of `frames` heard from `heard` left the song, for the clock
+/// anchor: when its end is heard, the tick there and the rate `snap` (the
+/// snapshot playing at the end) goes on at; none once the song stopped.
+pub fn block_end(
+    snap: &PlaybackSnapshot,
+    state: &RenderState,
+    heard: Instant,
+    frames: u32,
+    sample_rate: f64,
+) -> Option<(Instant, f64, f64)> {
+    state.playing.then(|| {
+        let tick = state.tick();
+        let rate = crate::sequencer::render::bpm_at(snap, tick) * f64::from(crate::model::PPQ);
+        (
+            due(heard, u64::from(frames), sample_rate),
+            tick,
+            rate / 60.0,
+        )
+    })
+}
+
 /// Dense MIDI control streams leave space for notes in both real-time rings.
 pub(crate) fn has_midi_room<T>(ring: &Producer<T>, kind: EventKind) -> bool {
     match kind {
@@ -160,6 +181,9 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         };
         let change = switched.zip(next.as_deref().map(|n| n.epoch));
         send_midi(&mut events, &out, heard, SAMPLE_RATE, snap.epoch, change);
+        let at = due(origin, start, SAMPLE_RATE);
+        let playing_now = switched.and(next.as_deref()).unwrap_or(snap);
+        let end = block_end(playing_now, &state, at, BLOCK, SAMPLE_RATE).filter(|_| was_playing);
         if switched.is_some()
             && let Some(new) = next.take()
             && let Some(old) = cur.replace(new)
@@ -172,9 +196,10 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             false => 0.0,
         };
         shared.clock.set_anchor(crate::conductor::Anchor {
-            at: due(origin, start, SAMPLE_RATE),
+            at,
             tick: start_tick,
             rate,
+            end,
         });
         if !state.playing {
             std::thread::sleep(
