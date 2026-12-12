@@ -395,3 +395,48 @@ fn an_edit_keeps_the_material_where_it_sounds() {
     // Never before the clip's own start.
     assert_eq!(edit(&left(-2000)), (400, 6320, 0));
 }
+
+#[test]
+fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_it() {
+    use serde_json::json;
+
+    let (handle, _clock, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":960}
+        ]),
+    );
+    let before = handle.view();
+    let track = &before.session.project.tracks[0];
+    let old = track.timeline[0];
+    let (_, clip) = before.session.project.clip(old.clip).unwrap();
+    let mut timeline = Timeline::default();
+    let mut selection = EditSelection::default();
+    let mut detail = true;
+    let moved = timeline.edit(
+        &handle,
+        before.epoch(),
+        track.id,
+        clip,
+        old,
+        Placement { start: 2880, ..old },
+    );
+    selection.placement(track.id, moved, false);
+    // A newer displayed frame can also include another writer's subsequent edit.
+    external_edit(&handle, json!([{"cmd":"set_tempo","bpm":97.0}]));
+    let after = handle.view();
+    assert!(after.session.project.tracks[0].timeline.contains(&moved));
+    for frame in [&before, &after] {
+        timeline.refresh_selection(frame, 0.0, &mut selection, &mut detail);
+        assert!(selection.has_placement(track.id, moved));
+    }
+    external_edit(
+        &handle,
+        json!([{"cmd":"remove_placement","track":0,"start":2880}]),
+    );
+    timeline.refresh_selection(&handle.view(), 0.0, &mut selection, &mut detail);
+    assert!(!selection.has_placement(track.id, moved));
+}

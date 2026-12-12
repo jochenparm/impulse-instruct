@@ -40,6 +40,7 @@ pub(super) struct Timeline {
     bpm: f64,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
+    committed: Vec<Done>,
 }
 
 impl Default for Timeline {
@@ -61,6 +62,7 @@ impl Default for Timeline {
             bpm: 120.0,
             message: String::new(),
             changes: Vec::new(),
+            committed: Vec::new(),
         }
     }
 }
@@ -474,10 +476,7 @@ impl Timeline {
     ) {
         self.changes.retain(|reply| match reply.try_recv() {
             Ok(Ok(done)) => {
-                if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                    selection.reconcile(|s| s.track(*track));
-                    *detail = true;
-                }
+                self.committed.push(done);
                 false
             }
             Ok(Err(err)) => {
@@ -487,8 +486,23 @@ impl Timeline {
             Err(crossbeam_channel::TryRecvError::Empty) => true,
             _ => false,
         });
+        // A reply may arrive after the shell captured this frame. Keep the edit
+        // pending for selection purposes until a frame includes its revision.
+        self.committed.retain(|done| {
+            if view.session.project.rev < done.rev {
+                return true;
+            }
+            if let Some(crate::command::Created::Track(track)) = done.created.first() {
+                selection.reconcile(|s| s.track(*track));
+                *detail = true;
+            }
+            false
+        });
         let old_cursor = selection.cursor;
-        selection.retain_live_items(view.project_at(tick), self.changes.is_empty());
+        selection.retain_live_items(
+            view.project_at(tick),
+            self.changes.is_empty() && self.committed.is_empty(),
+        );
         if old_cursor != selection.cursor {
             self.follow_placement(selection);
         }
