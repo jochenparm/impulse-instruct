@@ -226,6 +226,16 @@ impl eframe::App for Shell {
             self.workspace.gallery.show(root);
         } else {
             Panel::top("window.menu").show(root, |ui| self.menus(ui, &view, projects.as_ref()));
+            // The modal owns this frame's input, including keys held across frames.
+            // Raw shortcuts in the panels must not see it before the modal widgets do.
+            let modal_input = self.sheet.open.then(|| {
+                root.input_mut(|input| {
+                    (
+                        std::mem::take(&mut input.events),
+                        std::mem::take(&mut input.keys_down),
+                    )
+                })
+            });
             let frame = style::panel().inner_margin(egui::Margin::symmetric(
                 tokens::SPACE_LG as i8,
                 tokens::SPACE_XS as i8,
@@ -243,6 +253,12 @@ impl eframe::App for Shell {
                 &view,
             );
             self.workspace.devices.finish(root, &self.workspace.handle);
+            if let Some((events, held)) = modal_input {
+                root.input_mut(|input| {
+                    input.events = events;
+                    input.keys_down = held;
+                });
+            }
         }
         self.sheet.show(root.ctx());
         self.workspace.clipboard.finish(root.ctx());

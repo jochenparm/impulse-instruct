@@ -45,6 +45,62 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
 }
 
 #[test]
+#[ignore = "opens the shortcut sheet over a selected note on a private display"]
+fn ci_shortcut_sheet_owns_the_keyboard() {
+    let app = App::start(Opts::default());
+    let track = keys_track(&app);
+    let clip = open_clip(&app, track, "Phrase", "Intro");
+    let notes = || by_id(&clips_on(&app, track), clip)["notes"].clone();
+    let before = notes();
+    let note = before[0]["id"].as_u64().unwrap();
+    let id = format!("clip.{clip}.note.{note}.select");
+    app.click(&app.by_id(&id));
+    app.until("note selected", 5.0, |app| {
+        (app.tree().by_id(&id)?.toggled == Some(true)).then_some(())
+    });
+
+    app.key("F1");
+    let focused = |app: &App, id: &str| {
+        let tree = app.tree();
+        (tree.nodes.get(tree.focused?)?.id.as_deref() == Some(id)).then_some(())
+    };
+    app.until("Help filter focused", 5.0, |app| {
+        focused(app, "help.shortcuts.filter")
+    });
+    app.key("Tab");
+    app.until("Help Close button focused", 5.0, |app| {
+        focused(app, "help.shortcuts.close")
+    });
+    app.key("Delete");
+    app.click(&app.by_id("help.shortcuts.filter"));
+    app.key("ctrl+k");
+    app.type_text("library");
+    app.until("Help keeps the text after Ctrl+K", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("help.shortcuts.filter")?.value.as_deref() == Some("library")
+            && tree.by_id("help.view.library").is_some()
+            && tree.by_id("help.edit.undo").is_none())
+        .then_some(())
+    });
+    assert_eq!(
+        notes(),
+        before,
+        "Delete behind Help changed the selected note"
+    );
+
+    app.click(&app.by_id("help.shortcuts.close"));
+    app.until("the selected note is back in the editor", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("help.shortcuts.filter").is_none() && tree.by_id(&id)?.toggled == Some(true))
+            .then_some(())
+    });
+    app.key("Delete");
+    app.until("Delete removes only the selected note", 5.0, |_| {
+        (notes().as_array()?.as_slice() == &before.as_array()?[1..]).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "drives the clip editors on a virtual display: scripts/acceptance.sh"]
 fn ci_next_clip_editors() {
     let app = App::start(Opts::default());
