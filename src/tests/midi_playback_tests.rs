@@ -363,6 +363,94 @@ fn the_same_program_in_a_new_bank_reaches_the_track() {
     }
 }
 
+fn from_tick(s: &Session, start: u32, length: u32, block: u32) -> Vec<(u32, Msg)> {
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(32);
+    state.play_from(f64::from(start));
+    let mut events = Vec::new();
+    let mut offset = 0;
+    while offset < length {
+        let n = block.min(length - offset);
+        render_block(&snap, None, &mut state, n, 1920., &mut out);
+        events.extend(
+            out.as_slice()
+                .iter()
+                .filter_map(|e| Some((offset + e.frame, expression(e.kind)?))),
+        );
+        offset += n;
+    }
+    events
+}
+
+#[test]
+fn seeking_chases_the_selected_bank_and_keeps_each_later_byte_for_the_next_program() {
+    for (msb, lsb) in [(120, 120), (120, 240), (240, 120), (240, 240)] {
+        let s = edit(
+            keys(),
+            json!([
+                lane(
+                    json!({"kind":"cc","controller":0}),
+                    json!([{"tick":0,"value":1},{"tick":msb,"value":2}])
+                ),
+                lane(
+                    json!({"kind":"cc","controller":32}),
+                    json!([{"tick":0,"value":23},{"tick":lsb,"value":24}])
+                ),
+                lane(
+                    json!({"kind":"program"}),
+                    json!([{"tick":0,"value":7},{"tick":240,"value":7}])
+                )
+            ]),
+        );
+        for block in [1, 37, 512] {
+            assert_eq!(
+                from_tick(&s, 180, 120, block),
+                [
+                    (0, cc(0, 1)),
+                    (0, cc(32, 23)),
+                    (0, program(7)),
+                    (60, cc(0, 2)),
+                    (60, cc(32, 24)),
+                    (60, program(7)),
+                ]
+            );
+            assert_eq!(
+                from_tick(&s, 240, 41, block),
+                [(0, cc(0, 2)), (0, cc(32, 24)), (0, program(7)),]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_bank_overrides_the_pending_selection_across_a_wrap() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(
+                json!({"kind":"cc","controller":0}),
+                json!([{"tick":90,"value":1},{"tick":210,"value":2},{"tick":310,"value":3}])
+            ),
+            lane(
+                json!({"kind":"program"}),
+                json!([{"tick":120,"value":7},{"tick":250,"value":9}])
+            )
+        ]),
+    );
+    for block in [1, 37, 512] {
+        assert_eq!(
+            from_tick(&s, 3840, 180, block),
+            [
+                (0, cc(0, 2)),
+                (0, program(9)),
+                (90, cc(0, 1)),
+                (120, program(7)),
+            ]
+        );
+    }
+}
+
 fn pedalled(controller: u8) -> Session {
     edit(
         keys(),

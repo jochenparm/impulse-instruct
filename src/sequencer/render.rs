@@ -993,14 +993,13 @@ fn note_on(
 /// Emit controller samples and note attacks for each pass inside the span.
 fn play_clip(
     track: &TrackPlay,
-    launch: u64,
+    launch_tick: u64,
     swing: f32,
     span: &Span,
     state: &mut RenderState,
     out: &mut Events,
 ) {
-    let owner = (track, launch);
-    let (len, launch) = (f64::from(track.len), launch as f64);
+    let (len, launch) = (f64::from(track.len), launch_tick as f64);
     // Where the clip's first pass began; nothing sounds before the launch.
     let origin = launch - f64::from(track.offset);
     let from = span.from.max(launch);
@@ -1026,9 +1025,14 @@ fn play_clip(
             continue;
         }
         let chase = pass == first && (state.chase_midi || launch >= span.from);
-        state
-            .midi
-            .render(owner, pass_start, lo..hi, chase, span, out);
+        state.midi.render(
+            (track, launch_tick, pass),
+            pass_start,
+            lo..hi,
+            chase,
+            span,
+            out,
+        );
         for note in track.notes.iter() {
             if !note.cond.plays(pass)
                 || !prob_hit(note.prob, note.id as usize, pass as u32, track.track.0)
