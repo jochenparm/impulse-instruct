@@ -37,6 +37,8 @@ pub(super) enum Items {
 pub(super) enum Cursor {
     Scene(TrackId, SceneId),
     Timeline(TrackId, u64),
+    /// A time explicitly chosen on the ruler or in Arrange. Keep the edit selection intact.
+    TimelineInsert(u32),
     Editor(ClipId, u32),
     Lane(ClipId, ParamTarget, u32),
 }

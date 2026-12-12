@@ -168,7 +168,7 @@ pub(super) fn show(
                 axis = Axis::new(timeline.first, state.timeline_zoom, bar, lanes);
             }
             timeline.first = axis.first;
-            timeline.header(ui, axis, project, handle, playhead);
+            timeline.header(ui, axis, project, handle, playhead, selection);
             let upcoming = view
                 .upcoming
                 .as_ref()
@@ -393,7 +393,15 @@ impl Timeline {
         }
     }
 
-    fn ruler(&mut self, ui: &mut Ui, axis: Axis, r: Rect, project: &Project, handle: &Handle) {
+    fn ruler(
+        &mut self,
+        ui: &mut Ui,
+        axis: Axis,
+        r: Rect,
+        project: &Project,
+        handle: &Handle,
+        selection: &mut EditSelection,
+    ) {
         let response = ui.interact(
             r,
             ui.scope_id().with("timeline.ruler"),
@@ -466,6 +474,7 @@ impl Timeline {
             && let Some(x) = pointer
         {
             self.cursor = axis.containing_bar(x, bar);
+            selection.cursor = Some(Cursor::TimelineInsert(self.cursor));
         }
     }
 
