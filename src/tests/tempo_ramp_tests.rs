@@ -1,12 +1,21 @@
-//! Tempo ramps: the tempo map in closed form, and what agents and edits
-//! make of a ramp.
+//! Tempo ramps: the tempo map in closed form, the renderer and the clocks
+//! that follow it, and what agents and edits make of a ramp.
+
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::command::{Author, Command, Session, apply, digest};
+use crate::conductor::Anchor;
+use crate::midi::clock_sync::Sender;
+use crate::model::routing::Msg;
 use crate::model::tempo::{seconds_between, tick_after};
 use crate::model::{PPQ, TempoChange, tempo_at};
+use crate::sequencer::render::{
+    EventKind, Events, FRAME_EPSILON, RenderState, bpm_at, compile_playback, render_block,
+};
 
+const RATE: f64 = 48_000.0;
 const BAR: u32 = 3840;
 /// 64 bars from 90 to 150 BPM, from the song's start.
 const LONG: [TempoChange; 1] = [change(64 * BAR, 150.0, true)];
@@ -112,6 +121,154 @@ fn a_short_span_of_a_ramp_lasts_as_long_as_at_its_average_tempo() {
         let exact = seconds_between(&LONG, 90.0, at, at + 10.0);
         assert!(((exact - approx) / exact).abs() < 1e-9, "{at}");
     }
+}
+
+#[test]
+fn blocks_through_a_long_ramp_reach_the_tick_the_tempo_map_gives() {
+    let s = ramped(0, &[0], 64 * BAR, 150.0);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut out = Events::with_capacity(64);
+    let ramp = seconds_between(&LONG, 90.0, 0.0, f64::from(64 * BAR));
+    for block in [128, 77] {
+        let mut state = RenderState::default();
+        state.play_from(0.0);
+        // Every 10 seconds; the ramp ends after about 131.
+        for checkpoint in 1..=15u64 {
+            let until = checkpoint * 10 * RATE as u64;
+            while state.sample() < until {
+                let frames = block.min((until - state.sample()) as u32);
+                render_block(&snap, None, &mut state, frames, RATE, &mut out);
+            }
+            let seconds = state.sample() as f64 / RATE;
+            let expected = tick_after(&LONG, 90.0, 0.0, seconds);
+            let frame = bpm_at(&snap, expected) * f64::from(PPQ) / 60.0 / RATE;
+            let drift = (state.tick() - expected).abs() / frame;
+            // Nothing adds up through the ramp; its end, as any change,
+            // takes effect on the first frame at or after it.
+            let limit = if seconds < ramp { 1e-3 } else { 1.0 };
+            assert!(
+                drift < limit,
+                "block {block} at {seconds} s: {drift} frames"
+            );
+        }
+        assert_eq!(bpm_at(&snap, state.tick()), 150.0);
+    }
+}
+
+#[test]
+fn a_song_that_starts_later_ramps_from_its_own_start() {
+    let mut s = ramped(0, &[0], 4 * BAR, 150.0);
+    s.perf.song.as_mut().unwrap().start = u64::from(BAR);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let (mut state, mut out) = (RenderState::default(), Events::with_capacity(64));
+    state.play_from(0.0);
+    let waits = f64::from(BAR) * 60.0 / (90.0 * f64::from(PPQ));
+    for _ in 0..1000 {
+        render_block(&snap, None, &mut state, 333, RATE, &mut out);
+    }
+    let seconds = state.sample() as f64 / RATE - waits;
+    let expected = f64::from(BAR) + tick_after(&s.project.tempo_changes, 90.0, 0.0, seconds);
+    assert!(
+        (state.tick() - expected).abs() < 1e-6,
+        "{} {expected}",
+        state.tick()
+    );
+}
+
+#[test]
+fn notes_inside_a_ramp_start_on_the_frame_the_tempo_map_gives() {
+    let starts = [0, 1000, 2345, 3001];
+    let s = ramped(5 * BAR, &starts, 8 * BAR, 150.0);
+    let changes = &s.project.tempo_changes;
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let expected: Vec<u64> = (starts.iter())
+        .map(|&at| {
+            let secs = seconds_between(changes, 90.0, 0.0, f64::from(5 * BAR + at));
+            (secs * RATE + FRAME_EPSILON) as u64
+        })
+        .collect();
+    let total = (seconds_between(changes, 90.0, 0.0, f64::from(6 * BAR)) * RATE) as u64;
+    let mut out = Events::with_capacity(64);
+    for block in [64, 77, 128, 1000] {
+        let mut state = RenderState::default();
+        state.play_from(0.0);
+        let mut ons = Vec::new();
+        while state.sample() < total {
+            let at = state.sample();
+            render_block(&snap, None, &mut state, block, RATE, &mut out);
+            ons.extend(out.as_slice().iter().filter_map(|e| match e.kind {
+                EventKind::NoteOn { .. } => Some(at + u64::from(e.frame)),
+                _ => None,
+            }));
+        }
+        assert_eq!(ons, expected, "block {block}");
+    }
+}
+
+#[test]
+fn the_midi_clock_quickens_with_the_ramp_pulse_by_pulse() {
+    // 90 to 150 BPM over 4 bars: about 8.2 seconds.
+    let s = ramped(0, &[0], 4 * BAR, 150.0);
+    let changes = &s.project.tempo_changes;
+    let snap = compile_playback(&s.project, &s.perf, None);
+    // The anchors the audio callback publishes, one a block.
+    let origin = Instant::now();
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    let mut out = Events::with_capacity(64);
+    let mut anchors = Vec::new();
+    while state.sample() < 10 * RATE as u64 {
+        let tick = state.tick();
+        anchors.push(Anchor {
+            at: origin + Duration::from_secs_f64(state.sample() as f64 / RATE),
+            tick,
+            rate: bpm_at(&snap, tick) * f64::from(PPQ) / 60.0,
+        });
+        render_block(&snap, None, &mut state, 128, RATE, &mut out);
+    }
+    // The MIDI thread sends with the newest anchor, every millisecond.
+    let mut sender = Sender::default();
+    let mut pulses = Vec::new();
+    for ms in 0..10_000 {
+        let now = origin + Duration::from_millis(ms);
+        let newest = anchors.partition_point(|a| a.at <= now) - 1;
+        sender.schedule(now, anchors[newest], |at, msg| {
+            if msg == Msg::Clock {
+                pulses.push((at - origin).as_secs_f64());
+            }
+        });
+    }
+    // 40 ticks a pulse; 384 pulses through the ramp; within a frame.
+    for (i, due) in pulses.iter().enumerate().take(400) {
+        let expected = seconds_between(changes, 90.0, 0.0, i as f64 * 40.0);
+        assert!(
+            (due - expected).abs() < 1.0 / RATE,
+            "pulse {i}: {due} {expected}"
+        );
+    }
+    let gaps: Vec<f64> = pulses.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps[..384].windows(2).all(|g| g[1] < g[0]),
+        "shorter each pulse"
+    );
+    assert!((gaps[0] - 60.0 / 90.0 / 24.0).abs() < 1e-4);
+    assert!(
+        gaps[390..]
+            .iter()
+            .all(|g| (g - 60.0 / 150.0 / 24.0).abs() < 1e-6)
+    );
+}
+
+#[test]
+fn alone_link_hears_the_tempo_the_song_plays_and_the_projects_once_it_stops() {
+    let mut feed = crate::sync::runtime::Feed::default();
+    assert_eq!(feed.next(None, 90.0), None, "nothing played yet");
+    assert_eq!(feed.next(Some(90.0), 90.0), Some(90.0));
+    assert_eq!(feed.next(Some(90.000_01), 90.0), None, "jitter");
+    assert_eq!(feed.next(Some(90.01), 90.0), Some(90.01));
+    assert_eq!(feed.next(Some(150.0), 90.0), Some(150.0));
+    assert_eq!(feed.next(None, 90.0), Some(90.0), "stopped");
+    assert_eq!(feed.next(None, 90.0), None);
 }
 
 #[test]

@@ -14,6 +14,7 @@ mod modulation;
 use std::sync::Arc;
 
 use crate::model::routing::Msg;
+use crate::model::tempo::{Pace, stretch_at};
 use crate::model::{
     Automation, ClipId, InsertId, ModTarget, Modulation, Note, PPQ, Performance, Project,
     SIXTEENTH, Tempo, TrackId,
@@ -132,6 +133,19 @@ pub fn bpm_at(snap: &PlaybackSnapshot, tick: f64) -> f64 {
     }
 }
 
+/// How fast song ticks of `snap` pass in samples at `sample_rate` from song
+/// tick `tick` on, up to its next tempo change: steady, or through a ramp.
+pub fn pace_at(snap: &PlaybackSnapshot, tick: f64, sample_rate: f64) -> Pace {
+    let base = snap.tempo.bpm;
+    match snap.song.as_ref().and_then(|song| song.place(tick)) {
+        Some((position, _)) if !snap.tempo_changes.is_empty() => {
+            let stretch = stretch_at(&snap.tempo_changes, base, position);
+            Pace::new(stretch.bpm, stretch.slope, sample_rate)
+        }
+        _ => Pace::new(base, 0.0, sample_rate),
+    }
+}
+
 /// How many samples at `sample_rate` the song of `snap` takes from tick
 /// `from` to tick `to`, each part at the tempo it plays (none backwards).
 pub fn samples_between(snap: &PlaybackSnapshot, from: f64, to: f64, sample_rate: f64) -> f64 {
@@ -141,20 +155,22 @@ pub fn samples_between(snap: &PlaybackSnapshot, from: f64, to: f64, sample_rate:
         let end = next_tempo_change(snap, at)
             .filter(|&next| next > at)
             .map_or(to, |next| next.min(to));
-        samples += (end - at) / ticks_per_sample(bpm_at(snap, at), sample_rate);
+        samples += pace_at(snap, at, sample_rate).time(end - at);
         at = end;
     }
     samples
 }
 
-/// The first song tick after `tick` at which the tempo of `snap` may change:
-/// one of its song's tempo changes, or the end of a looped song's pass.
+/// The first song tick after `tick` at which the tempo of `snap` may change
+/// its course: one of its song's tempo changes, the start of a ramp into the
+/// first, or the end of a looped song's pass.
 fn next_tempo_change(snap: &PlaybackSnapshot, tick: f64) -> Option<f64> {
     let first = snap.tempo_changes.first()?;
     let song = snap.song.as_ref()?;
     let Some((position, ends)) = song.place(tick) else {
         let start = song.start as f64;
-        return (tick < start).then(|| start + f64::from(first.tick));
+        let course = if first.ramp { 0 } else { first.tick };
+        return (tick < start).then(|| start + f64::from(course));
     };
     let next = snap
         .tempo_changes
@@ -385,8 +401,9 @@ struct Sounding {
 /// What the renderer carries from block to block.
 ///
 /// The song position is not summed block by block, which would drift: it is
-/// the tick of an anchor plus whole samples since then at the anchor's
-/// tempo, re-anchored when a snapshot with another tempo takes over.
+/// the tick of an anchor plus the ticks whole samples since then pass at the
+/// anchor's pace (in closed form through a ramp), re-anchored where the
+/// tempo changes its course, and on each block that starts inside a ramp.
 pub struct RenderState {
     pub(crate) recheck_mutes: bool,
     release_modulators: bool,
@@ -396,8 +413,8 @@ pub struct RenderState {
     sample: u64,
     anchor_sample: u64,
     anchor_tick: f64,
-    /// Ticks per sample since the anchor.
-    tps: f64,
+    /// How fast ticks pass from the anchor on.
+    pace: Pace,
     /// Where the song ends, if anywhere but its own end.
     end: Option<f64>,
     sounding: Vec<Sounding>,
@@ -415,7 +432,7 @@ impl Default for RenderState {
             sample: 0,
             anchor_sample: 0,
             anchor_tick: 0.0,
-            tps: 0.0,
+            pace: Pace::default(),
             end: None,
             sounding: Vec::with_capacity(MAX_SOUNDING),
             gates: modulation::Gates::default(),
@@ -459,14 +476,19 @@ impl RenderState {
     }
 
     fn tick_at(&self, sample: u64) -> f64 {
-        self.anchor_tick + (sample - self.anchor_sample) as f64 * self.tps
+        self.anchor_tick + self.pace.ticks((sample - self.anchor_sample) as f64)
     }
 
-    /// Move the anchor to `sample` at `tick`, with `tps` from there on.
-    fn anchor(&mut self, sample: u64, tick: f64, tps: f64) {
+    /// The pace at song tick `tick`, on the anchor's course.
+    fn pace_at(&self, tick: f64) -> Pace {
+        self.pace.after(tick - self.anchor_tick)
+    }
+
+    /// Move the anchor to `sample` at `tick`, with `pace` from there on.
+    fn anchor(&mut self, sample: u64, tick: f64, pace: Pace) {
         self.anchor_sample = sample;
         self.anchor_tick = tick;
-        self.tps = tps;
+        self.pace = pace;
     }
 
     /// Notes sounding now.
@@ -508,25 +530,26 @@ struct Span {
     to: f64,
     frame: u32,
     end: u32,
-    tps: f64,
+    /// How fast ticks pass from `from` on.
+    pace: Pace,
 }
 
 impl Span {
     fn tick_of(&self, frame: u32) -> f64 {
-        self.from + f64::from(frame - self.frame) * self.tps
+        self.from + self.pace.ticks(f64::from(frame - self.frame))
     }
 
     /// The first frame at or after a control breakpoint, possibly in the next piece.
     fn control_frame(&self, tick: f64) -> u32 {
         self.frame
-            + (((tick - self.from) / self.tps - FRAME_EPSILON)
+            + ((self.pace.time(tick - self.from) - FRAME_EPSILON)
                 .ceil()
                 .max(0.0) as u32)
     }
 
     /// The block frame of song tick `tick` (which lies in the span).
     fn frame_of(&self, tick: f64) -> u32 {
-        let offset = ((tick - self.from).max(0.0) / self.tps + FRAME_EPSILON) as u32;
+        let offset = (self.pace.time((tick - self.from).max(0.0)) + FRAME_EPSILON) as u32;
         (self.frame + offset).min(self.end.saturating_sub(1).max(self.frame))
     }
 }
@@ -784,7 +807,7 @@ fn render_span(
             to,
             frame,
             end,
-            tps: span.tps,
+            pace: span.pace.after(from - span.from),
         };
         for t in &snap.tracks {
             if song
@@ -870,13 +893,13 @@ pub fn render_with_live(
             if next.is_some() {
                 modulation::release(cur, next, 0, out);
             }
-            let tps = ticks_per_sample(snap.tempo.bpm, sample_rate);
+            let pace = Pace::new(snap.tempo.bpm, 0.0, sample_rate);
             let span = Span {
                 from: state.idle_tick,
-                to: state.idle_tick + f64::from(frames) * tps,
+                to: state.idle_tick + pace.ticks(f64::from(frames)),
                 frame: 0,
                 end: frames,
-                tps,
+                pace,
             };
             state.gates.render(snap, &span, &mut first, out, false);
             state.idle_tick = span.to;
@@ -884,11 +907,12 @@ pub fn render_with_live(
             return next.map(|_| 0);
         }
     }
-    let tps = ticks_per_sample(bpm_at(cur, state.tick()), sample_rate);
-    if state.tps != tps {
-        // First block, or the tempo of `cur` differs from the anchor's.
+    let pace = pace_at(cur, state.tick(), sample_rate);
+    if state.pace != pace {
+        // First block, the tempo of `cur` differs from the anchor's, or a
+        // ramp goes on: from here in closed form, as the anchor's would.
         let now = state.tick_at(state.sample);
-        state.anchor(state.sample, now, tps);
+        state.anchor(state.sample, now, pace);
     }
     let block_start = state.sample;
     let block_end = block_start + u64::from(frames);
@@ -898,6 +922,7 @@ pub fn render_with_live(
     while frame < frames {
         let from = state.tick_at(block_start + u64::from(frame));
         let end = state.tick_at(block_end);
+        let pace = state.pace_at(from);
         // Does `next` take over inside the rest of the block?
         let switch = match (switched, next) {
             (None, Some(n)) => {
@@ -908,7 +933,7 @@ pub fn render_with_live(
         };
         let (mut to, mut to_frame) = match switch {
             Some((_, at)) => {
-                let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
+                let left = (pace.time(at - from) - FRAME_EPSILON).ceil().max(0.0) as u32;
                 (at, frame + left.min(frames - frame))
             }
             None => (end, frames),
@@ -917,7 +942,7 @@ pub fn render_with_live(
         // The song changes tempo first: up to there, then on at the new one.
         let mut change = None;
         if let Some(at) = next_tempo_change(snap, from).filter(|&at| at < to) {
-            let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
+            let left = (pace.time(at - from) - FRAME_EPSILON).ceil().max(0.0) as u32;
             (to, to_frame) = (at, frame + left.min(frames - frame));
             change = Some(at);
             switch = None;
@@ -925,7 +950,7 @@ pub fn render_with_live(
         // The song ends first: up to there, then everything stops.
         let mut ending = false;
         if let Some(at) = state.end.filter(|&at| at < to) {
-            let left = ((at - from) / state.tps - FRAME_EPSILON).ceil().max(0.0) as u32;
+            let left = (pace.time(at - from) - FRAME_EPSILON).ceil().max(0.0) as u32;
             (to, to_frame) = (at.max(from), frame + left.min(frames - frame));
             switch = None;
             change = None;
@@ -936,7 +961,7 @@ pub fn render_with_live(
             to,
             frame,
             end: to_frame.max(frame + 1).min(frames),
-            tps: state.tps,
+            pace,
         };
         let stop = render_span(snap, &span, state, out, &mut first)
             .map(|(frame, tick)| (frame, tick as f64))
@@ -946,7 +971,7 @@ pub fn render_with_live(
                 note_off(state, state.sounding.len() - 1, stop_frame, out);
             }
             state.sample = block_start + u64::from(stop_frame);
-            state.anchor(state.sample, tick, state.tps);
+            state.anchor(state.sample, tick, state.pace_at(tick));
             state.stop();
             state.release_modulators = false;
             modulation::release(snap, None, stop_frame, out);
@@ -958,11 +983,11 @@ pub fn render_with_live(
             snap = n;
             release_changed(n, state, at as u64, frame.min(frames - 1), out);
             switched = Some(frame.min(frames - 1));
-            let tps = ticks_per_sample(bpm_at(n, at), sample_rate);
-            state.anchor(block_start + u64::from(frame), at, tps);
+            let pace = pace_at(n, at, sample_rate);
+            state.anchor(block_start + u64::from(frame), at, pace);
         } else if let Some(at) = change {
-            let tps = ticks_per_sample(bpm_at(snap, at), sample_rate);
-            state.anchor(block_start + u64::from(frame), at, tps);
+            let pace = pace_at(snap, at, sample_rate);
+            state.anchor(block_start + u64::from(frame), at, pace);
         }
     }
     if state.playing {
