@@ -136,7 +136,10 @@ fn projects(app: &App, plugin: &str, octave: impl Fn(&Value) -> bool, octaves: u
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_08_projects() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        ui: "classic",
+        ..Opts::default()
+    });
     // -2 to 2.
     projects(&app, SINE, |p| p["name"] == "octave", 4);
 }

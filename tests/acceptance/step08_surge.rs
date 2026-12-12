@@ -88,6 +88,7 @@ fn restored(app: &App, (id, value): (u64, f64), level: f32, unsaved_now: bool, s
 /// project and opened; then changed again, interrupted and restarted.
 fn surge_state(bundle: &str, shot: &str) {
     let app = App::start(Opts {
+        ui: "classic",
         plugins: vec![surge(bundle)],
         ..Opts::default()
     });
