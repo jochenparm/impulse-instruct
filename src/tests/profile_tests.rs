@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use km_ipc::wire::ParamInfo;
 use serde_json::{Value, json};
@@ -401,7 +401,7 @@ fn a_turn_opens_with_what_is_known_about_its_plugins() {
         &Outside::new(None, dir),
         &mut Memory::default(),
         "make the bass darker",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     let asked = opening(&backend, 0);
     assert!(asked.contains("The user asks:\nmake the bass darker"));

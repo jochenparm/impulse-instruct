@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::f32::consts::TAU;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
@@ -392,7 +391,7 @@ fn told(session: Session, ears: Ears, args: Value) -> String {
         &outside(ears),
         &mut Memory::default(),
         "how does it sound?",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     let Some(Item::Results(results)) = backend.seen[1].last() else {
         panic!("no tool result was sent back")
@@ -441,7 +440,7 @@ fn a_track_made_in_this_turn_does_not_sound_yet() {
         &outside(never),
         &mut Memory::default(),
         "add a pad",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     let Some(Item::Results(results)) = backend.seen[2].last() else {
         panic!("no tool result was sent back")
@@ -623,7 +622,7 @@ fn live_producer_listens_and_uncovers_a_masked_kick() {
         &outside(ears),
         &mut Memory::default(),
         "I can hardly hear the kick drum any more. Find out why and fix it.",
-        &AtomicBool::new(false),
+        &Default::default(),
     );
     let spent = session_spent_usd() - before;
     for line in &outcome.lines {

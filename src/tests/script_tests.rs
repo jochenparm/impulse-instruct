@@ -3,7 +3,6 @@
 // it, its ear and its voice.  No network.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -178,7 +177,7 @@ fn a_scripted_turn_runs_its_calls_and_the_profile_writer_gets_the_mock() {
         &Outside::new(None, "/nonexistent".into()),
         &mut Memory::default(),
         "drums please",
-        &AtomicBool::new(false),
+        &Default::default(),
     )
     .lines;
     assert_eq!(

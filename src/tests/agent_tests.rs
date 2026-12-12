@@ -34,7 +34,7 @@ fn ask(
         &Outside::new(None, "/nonexistent".into()),
         memory,
         prompt,
-        &AtomicBool::new(false),
+        &Default::default(),
     )
     .lines
 }
@@ -207,7 +207,7 @@ fn a_turn_overtaken_by_another_project_lands_nowhere() {
             &Outside::new(None, "/nonexistent".into()),
             &mut Memory::default(),
             "slower",
-            &AtomicBool::new(false),
+            &Default::default(),
         );
         let note = notes(&outcome.lines).join(" ");
         assert!(note.contains("another project was opened"), "{note}");
@@ -450,6 +450,46 @@ fn slow_97() -> crate::llm::mock::Scripted {
         reply: calls(&[("set_tempo", json!({ "bpm": 97 }))]),
         delay: Duration::from_millis(500),
     }
+}
+
+#[test]
+fn stopping_a_producer_edit_waiting_for_its_bar_prevents_the_commit() {
+    let handle = conductor();
+    user(&handle, "Play", Command::Play);
+    let clock = &handle.shared().clock;
+    clock.set(true, 1_000.0);
+    let before = handle.view();
+    let agents = two_requests(
+        &handle,
+        vec![
+            calls(&[("set_tempo", json!({ "bpm": 97 }))]).into(),
+            says("Changed.").into(),
+        ],
+    );
+    let asked = agents.ask("set the tempo to 97");
+    let deadline = std::time::Instant::now() + WAIT;
+    while !handle
+        .view()
+        .upcoming
+        .as_ref()
+        .is_some_and(|p| p.landing_bar == 3_840 && p.project.tempo.bpm == 97.0)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Producer's queued tempo"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
+    asked.cancel.cancel();
+    clock.set(true, 3_648.0);
+    let (landed, lines) = asked.answer.recv_timeout(WAIT).unwrap();
+    let after = handle.view();
+    assert_eq!(
+        (landed, after.session.project.tempo.bpm, &after.undo),
+        (false, before.session.project.tempo.bpm, &before.undo),
+        "{lines:?}"
+    );
 }
 
 #[test]

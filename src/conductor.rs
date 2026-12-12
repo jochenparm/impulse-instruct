@@ -75,6 +75,9 @@ pub type Reply = Sender<Result<Done, Refusal>>;
 const CLOSING: &str = "The project is closing";
 pub const REPLACED: &str = "another project was opened, so nothing was applied";
 
+/// Why a transaction whose request was stopped is refused where it would land.
+pub const STOPPED: &str = "the request was stopped, so nothing was applied";
+
 /// Why an interactive project replacement must wait for the take to end.
 pub const RECORDING: &str = "a take is being recorded: stop the song first";
 
@@ -208,9 +211,10 @@ pub enum Request {
         owns_parameter: Box<dyn Fn(&Project) -> bool + Send>,
     },
     /// A transaction prepared on a copy of the project, with what it created
-    /// there and that project's epoch.  It is refused whole if it would
-    /// create anything else here, or if another project is open by now.
-    TxExpecting(Transaction, Reply, Vec<Created>, u64),
+    /// there, that project's epoch and its request's stop.  It is refused
+    /// whole if it would create anything else here, if another project is
+    /// open by now, or if the stop is set.
+    TxExpecting(Transaction, Reply, Vec<Created>, u64, Arc<AtomicBool>),
     /// An immediate edit of something observed in the window or controller.
     TxChecked {
         tx: Transaction,
@@ -820,8 +824,21 @@ impl Handle {
         expect: Vec<Created>,
         epoch: u64,
     ) -> Receiver<Result<Done, Refusal>> {
+        self.submit_stoppable(tx, expect, epoch, Arc::default())
+    }
+
+    /// [`Handle::submit_expecting`] for a request with a stop: once `stopped`
+    /// is set, the transaction is refused with [`STOPPED`] where it would
+    /// land, also on its bar line.
+    pub fn submit_stoppable(
+        &self,
+        tx: Transaction,
+        expect: Vec<Created>,
+        epoch: u64,
+        stopped: Arc<AtomicBool>,
+    ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
-        let tx = Request::TxExpecting(tx, reply, expect, epoch);
+        let tx = Request::TxExpecting(tx, reply, expect, epoch, stopped);
         let _ = self.requests.send(tx);
         outcome
     }
@@ -1054,7 +1071,17 @@ struct CommitOptions<'a> {
     expect: Option<&'a [Created]>,
     from_tick: Option<u64>,
     matches: Option<&'a dyn Fn(&Project) -> bool>,
+    stopped: Option<&'a AtomicBool>,
 }
+
+/// A bar-line transaction waiting for its bar: where to answer, what it
+/// is expected to create and its request's stop, if it said so.
+type Pending = (
+    Transaction,
+    Option<Reply>,
+    Option<Vec<Created>>,
+    Option<Arc<AtomicBool>>,
+);
 
 struct BarSwitch {
     tick: u64,
@@ -1079,9 +1106,8 @@ struct Conductor {
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
     cursor_revision: u64,
-    /// Bar-line transactions waiting for their bar, each with what it is
-    /// expected to create, if it said so.
-    pending: VecDeque<(Transaction, Option<Reply>, Option<Vec<Created>>)>,
+    /// Bar-line transactions waiting for their bar.
+    pending: VecDeque<Pending>,
     pending_bar: Option<u64>,
     to_clock: Producer<ClockMsg>,
     /// Messages the full ring did not take yet, oldest first.
@@ -1199,7 +1225,7 @@ impl Conductor {
             Request::SetClosing(closing, reply) => {
                 self.closing = closing;
                 if closing {
-                    for (_, reply, _) in self.pending.drain(..) {
+                    for (_, reply, ..) in self.pending.drain(..) {
                         if let Some(reply) = reply {
                             let _ = reply.send(Err(Refusal::Invalid(CLOSING.into())));
                         }
@@ -1267,7 +1293,7 @@ impl Conductor {
             }
             Request::Tx(tx, reply, gesture_start, epoch) => {
                 if self.still_open(epoch, &tx, reply.as_ref()) {
-                    self.schedule(tx, reply, gesture_start, None);
+                    self.schedule((tx, reply, None, None), gesture_start);
                 }
             }
             Request::NativeEdit {
@@ -1300,9 +1326,9 @@ impl Conductor {
                     });
                 }
             }
-            Request::TxExpecting(tx, reply, expect, epoch) => {
+            Request::TxExpecting(tx, reply, expect, epoch, stopped) => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    self.schedule(tx, Some(reply), None, Some(expect));
+                    self.schedule((tx, Some(reply), Some(expect), Some(stopped)), None);
                 }
             }
             Request::Undo(reply, epoch, revision) => {
@@ -1508,7 +1534,7 @@ impl Conductor {
         label: String,
     ) -> u64 {
         // What waited for a bar line was meant for the project that goes.
-        for (tx, reply, _) in std::mem::take(&mut self.pending) {
+        for (tx, reply, ..) in std::mem::take(&mut self.pending) {
             log::warn!("{} refused ({}): {REPLACED}", tx.author, tx.label);
             if let Some(reply) = reply {
                 let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
@@ -1565,13 +1591,8 @@ impl Conductor {
         self.last_rev
     }
 
-    fn schedule(
-        &mut self,
-        tx: Transaction,
-        reply: Option<Reply>,
-        gesture_start: Option<f64>,
-        expect: Option<Vec<Created>>,
-    ) {
+    fn schedule(&mut self, pending: Pending, gesture_start: Option<f64>) {
+        let (tx, reply, expect, stopped) = pending;
         let (playing, tick) = self.shared.clock.get();
         let on_bar = tx.at == At::NextBar
             || tx.cmds.iter().any(|c| {
@@ -1584,7 +1605,7 @@ impl Conductor {
                 )
             });
         if playing && on_bar {
-            self.pending.push_back((tx, reply, expect));
+            self.pending.push_back((tx, reply, expect, stopped));
             self.pending_bar = Some(self.bar_target(tick).0);
             self.publish();
         } else {
@@ -1594,6 +1615,7 @@ impl Conductor {
                 CommitOptions {
                     gesture_start,
                     expect: expect.as_deref(),
+                    stopped: stopped.as_deref(),
                     ..Default::default()
                 },
             );
@@ -1695,13 +1717,14 @@ impl Conductor {
             self.publish();
             None
         };
-        while let Some((tx, reply, expect)) = self.pending.pop_front() {
+        while let Some((tx, reply, expect, stopped)) = self.pending.pop_front() {
             self.commit(
                 tx,
                 reply,
                 CommitOptions {
                     bar: target,
                     expect: expect.as_deref(),
+                    stopped: stopped.as_deref(),
                     ..Default::default()
                 },
             );
@@ -1936,10 +1959,14 @@ impl Conductor {
             expect,
             from_tick,
             matches,
+            stopped,
         } = options;
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
-        let result = self.prepare(&self.session, &tx, at_tick, gesture_start, expect);
+        let result = match stopped.is_some_and(|s| s.load(Ordering::Acquire)) {
+            true => Err(Refusal::Invalid(STOPPED.into())),
+            false => self.prepare(&self.session, &tx, at_tick, gesture_start, expect),
+        };
         let outcome = result.map(|(before, applied)| {
             let mut session = applied.session;
             if from_tick.is_none()
@@ -2218,7 +2245,7 @@ impl Conductor {
         let mut session = self.session.clone();
         let mut authors = switch.map(|s| s.authors.clone()).unwrap_or_default();
         if self.pending_bar == Some(landing_bar) {
-            for (tx, _, expect) in &self.pending {
+            for (tx, _, expect, _) in &self.pending {
                 if let Ok((_, applied)) =
                     self.prepare(&session, tx, landing_bar, None, expect.as_deref())
                 {
