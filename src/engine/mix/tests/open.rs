@@ -122,13 +122,10 @@ fn rebuilding_before_the_first_block_preserves_one_pending_instrument_reset() {
     assert!(!instrument.status.reset_notes.load(Ordering::Relaxed));
 }
 
-#[test]
-fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
-    use km_ipc::shm::MAX_EVENTS;
+fn instrument_with_knob() -> ChainPlan {
     use km_ipc::wire::ParamInfo;
 
     let (chain, _fd) = Chain::create().unwrap();
-    let track = TrackId(0);
     let knob = ParamInfo {
         id: 1,
         min: 0.0,
@@ -136,8 +133,7 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
         ..Default::default()
     };
     let parameters = Arc::new(Parameters::new("source".into(), vec![knob]));
-    assert!(parameters.preview(1, 0.75));
-    let plan = ChainPlan {
+    ChainPlan {
         chain: Arc::new(chain),
         stages: vec![Stage {
             helper_instance: 1,
@@ -146,7 +142,16 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
             parameters,
         }],
         status: Default::default(),
-    };
+    }
+}
+
+#[test]
+fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
+    use km_ipc::shm::MAX_EVENTS;
+
+    let plan = instrument_with_knob();
+    let track = TrackId(0);
+    assert!(plan.stages[0].parameters.preview(1, 0.75));
     plan.status.reset_notes.store(true, Ordering::Relaxed);
     let mut scratch = Vec::with_capacity(MAX_EVENTS);
     let mut input = vec![
@@ -246,4 +251,81 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
     assert_eq!(events[MAX_EVENTS - 2].kind, EV_NOTE_ON);
     assert_eq!(events[MAX_EVENTS - 1].kind, EV_NOTE_OFF);
     stage_done(&plan.chain, 0, 3);
+}
+
+#[test]
+fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact() {
+    use km_ipc::handover::forward_midi;
+    use km_ipc::shm::MAX_EVENTS;
+
+    let track = TrackId(0);
+    let mut plan = instrument_with_knob();
+    plan.stages.insert(
+        0,
+        Stage {
+            helper_instance: 2,
+            slot: 1,
+            insert: Some(crate::model::InsertId(3)),
+            parameters: Arc::new(Parameters::new("octave".into(), vec![])),
+        },
+    );
+    plan.status.reset_notes.store(true, Ordering::Relaxed);
+    let mut scratch = Vec::with_capacity(MAX_EVENTS);
+    let count = MAX_EVENTS - (6 + 128);
+    let mut input: Vec<_> = (0..count)
+        .map(|i| {
+            let frame = (i / 16) as u32;
+            let pitch = 32 + (i % 16) as u8;
+            let kind = if frame % 2 == 0 {
+                EventKind::NoteOn { pitch, vel: 100 }
+            } else {
+                EventKind::NoteOff { pitch }
+            };
+            OutEvent { track, frame, kind }
+        })
+        .collect();
+    input.push(OutEvent {
+        track,
+        frame: 60,
+        kind: EventKind::Param {
+            insert: None,
+            id: 1,
+            value: 0.25,
+        },
+    });
+    let cycle = Cycle {
+        number: 1,
+        transport: Transport {
+            frames: 64,
+            ..Default::default()
+        },
+        deadline: Instant::now() + Duration::from_secs(2),
+        frames: 64,
+        events: &input,
+    };
+    assert!(plan.start(Some(track), None, &cycle, &mut scratch));
+    assert_eq!(
+        wait_go(&plan.chain, 1, 0, Duration::ZERO, Some(cycle.deadline)),
+        Some(1)
+    );
+    // SAFETY: stage 1 owns this input and its sleeping successor until stage_done.
+    unsafe {
+        let events = block(&plan.chain, 1).events;
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert_eq!(forward_midi(&plan.chain, 1, &events[6 + 128..]), count);
+    }
+    stage_done(&plan.chain, 1, 1);
+    assert_eq!(
+        wait_go(&plan.chain, 0, 0, Duration::ZERO, Some(cycle.deadline)),
+        Some(1)
+    );
+    // SAFETY: stage 0 is now running, and has not signalled completion.
+    let events = unsafe { block(&plan.chain, 0) }.events;
+    let knob = events.last().unwrap();
+    assert_eq!(
+        (knob.offset, knob.kind, knob.id, knob.value),
+        (60, EV_PARAM, 1, 0.25)
+    );
+    assert_eq!(events.len(), MAX_EVENTS + 1);
+    stage_done(&plan.chain, 0, 1);
 }

@@ -332,7 +332,9 @@ impl ChainPlan {
             // attacks before automation in the budget, without reordering playback.
             let mut attacks = room;
             let mut controls = room;
-            let crowded = prefix != 0 && cycle.events.len() > room;
+            // Downstream stages receive notes in the separate forward_midi
+            // budget. Reserve app-side space for them only at the input.
+            let crowded = accepts_notes && prefix != 0 && cycle.events.len() > room;
             if crowded {
                 for e in incoming.clone() {
                     if e.kind.is_release() {
