@@ -30,14 +30,34 @@ def shard(value):
     raise argparse.ArgumentTypeError("expected I/M, with 1 <= I <= M")
 
 
+def session(sid):
+    """The live processes of session `sid`: the scenario's own, in any process group."""
+    pids = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError, IndexError, ValueError):
+            state, _, _, member = stat.read_text().rsplit(") ", 1)[1].split()[:4]
+            if int(member) == sid and state != "Z":
+                pids.append(int(stat.parent.name))
+    return pids
+
+
+def kill(pids, sig):
+    for pid in pids:
+        # A process may end, and its parent reap it, at any time.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sig)
+
+
 async def end(child):
-    """Stop a scenario's process group: SIGTERM, then SIGKILL after 4 s."""
-    os.killpg(child.pid, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(child.wait(), 4)
-    except asyncio.TimeoutError:
-        os.killpg(child.pid, signal.SIGKILL)
-        await child.wait()
+    """Stop every process of a scenario's session: SIGTERM, then SIGKILL to those left after 4 s."""
+    kill(session(child.pid), signal.SIGTERM)
+    escalate = time.monotonic() + 4
+    # Bounded: a process that SIGKILL cannot end within 2 s is left behind.
+    while (left := session(child.pid)) and time.monotonic() < escalate + 2:
+        if time.monotonic() >= escalate:
+            kill(left, signal.SIGKILL)
+        await asyncio.sleep(0.05)
+    await child.wait()
 
 
 async def threads(child, stream):
