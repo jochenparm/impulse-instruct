@@ -220,12 +220,17 @@ fn ci_next_studio_routes_and_devices() {
 
     click("engine.status");
     let playing = app.by_id("studio.audio.playing");
-    assert!(playing.name().unwrap().contains("Hz"), "{playing:?}");
+    let engine = app.get("/api/engine").1;
+    let rate = engine["audio"]["sample_rate"].as_u64().unwrap();
+    let frames = engine["audio"]["frames"]
+        .as_u64()
+        .map_or_else(|| "auto".into(), |n| n.to_string());
+    let expected = format!("{rate} Hz · {frames} frames");
+    assert!(playing.name().unwrap().contains(&expected), "{playing:?}");
     app.until("outputs enumerated", 10.0, |app| {
         (!app.tree().by_id("studio.audio.output")?.disabled).then_some(())
     });
     // Select the very same private PulseAudio output the harness opened.
-    let engine = app.get("/api/engine").1;
     let device = engine["audio"]["device"]["id"].as_str().unwrap();
     let output = format!("studio.audio.output.{device}");
     click(&output);

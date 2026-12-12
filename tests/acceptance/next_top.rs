@@ -45,20 +45,24 @@ fn ci_next_top_bar() {
         });
         (reply && !agent.is_empty()).then_some(())
     });
-    for id in [
-        "spend.session",
-        "spend.model",
-        "log.open",
-        "engine.status",
-        "project.menu",
-    ] {
-        app.by_id(id);
-    }
+    app.by_id("log.open");
+    app.by_id("project.menu");
+    let readout = app.by_id("engine.status");
+    let name = readout.name().unwrap();
+    assert!(name.starts_with("Load ") && name.contains('%'), "{name}");
+    assert!(!name.contains("Hz") && !name.contains("frames"), "{name}");
+    assert!(app.tree().by_id("spend.model").is_none());
     let spent = app.by_id("spend.session");
-    assert!(
-        spent.name().unwrap().starts_with("Spent this session $"),
-        "{spent:?}"
-    );
+    assert_eq!(spent.value.as_deref(), Some("$0.000"));
+    let detail = "Spent this session $0.000 of $0.50";
+    assert_eq!(spent.name(), Some(detail));
+    app.hover(&spent);
+    app.until("the budget on hover", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("spend.detail")?.name()? == detail).then_some(())
+    });
+    app.shot("top-bar-spend");
+    app.hover(&app.by_id("log.open"));
     // A control reports its whole rectangle, also where the bar cuts it off.
     // The bar's frame (outer margin, hairline, inner margin: 10 points) lies
     // between its second row and the panels below, so a control that reaches
