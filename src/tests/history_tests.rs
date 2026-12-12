@@ -122,6 +122,66 @@ fn chip_request(view: &crate::conductor::View, index: usize) -> u64 {
 }
 
 #[test]
+fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
+    use crate::command::{At, Command, Session, Transaction};
+    use crate::conductor::{CursorAction, spawn};
+    use std::time::Duration;
+
+    let wait = Duration::from_secs(2);
+    let (handle, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
+    let (entered, editor) = crossbeam_channel::unbounded();
+    handle.after_cursor(Box::new(move |epoch, cursor, done| {
+        entered.send((epoch, cursor, done)).unwrap();
+    }));
+    handle
+        .submit(Transaction {
+            author: Author::User,
+            label: "Tempo 91".into(),
+            at: At::Now,
+            cmds: vec![Command::SetTempo { bpm: 91.0 }],
+        })
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    let source = handle.view();
+    let undone = handle.undo();
+    let (epoch, cursor, done) = editor.recv_timeout(wait).unwrap();
+    let destination = handle.view();
+    assert_ne!(destination.current_step, source.current_step);
+    assert_eq!(
+        (epoch, cursor),
+        (destination.epoch(), destination.cursor_revision)
+    );
+    assert!(matches!(
+        undone.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    ));
+    // A refused second Undo must complete while the first editor reply is outstanding.
+    assert_eq!(
+        handle
+            .move_history(CursorAction::Undo)
+            .recv_timeout(wait)
+            .unwrap(),
+        Ok(None)
+    );
+    assert!(editor.is_empty());
+    done(Ok(()));
+    assert_eq!(
+        undone.recv_timeout(wait).unwrap().as_deref(),
+        Some("Tempo 91")
+    );
+
+    let redone = handle.move_history(CursorAction::Redo);
+    let (_, _, done) = editor.recv_timeout(wait).unwrap();
+    done(Err("editor stopped".into()));
+    assert_eq!(
+        redone.recv_timeout(wait).unwrap(),
+        Err("editor stopped".into())
+    );
+    assert_eq!(handle.view().current_step, source.current_step);
+}
+
+#[test]
 fn a_step_on_another_line_is_reachable_until_its_snapshot_is_evicted() {
     use crate::command::{At, Command, Session, Transaction};
     use std::time::Duration;
