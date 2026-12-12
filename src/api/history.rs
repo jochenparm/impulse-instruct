@@ -394,7 +394,7 @@ pub(super) fn routes(moves: Moves) -> Router<Handle> {
 mod tests {
     use super::*;
     use crate::command::{At, Author, Command, Session, Transaction};
-    use crate::conductor::{UNDO_DEPTH, history::Snapshot, spawn};
+    use crate::conductor::{CursorStatus, UNDO_DEPTH, history::Snapshot, spawn};
     use crate::projects::journal::JournalEvent;
 
     fn tempo(handle: &Handle, bpm: f64) {
@@ -581,7 +581,14 @@ mod tests {
                 assert_eq!(view.current_step, target);
                 assert_eq!((epoch, cursor), (view.epoch(), view.cursor_revision));
                 assert_eq!(receipt(), pending);
+                assert_eq!(view.cursor_status, CursorStatus::Restoring);
+                let mut answer = moves.lock().get(id).unwrap().result.clone();
                 done(Ok(()));
+                tokio::time::timeout(wait, answer.changed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(handle.view().cursor_status, CursorStatus::Ready);
             }
             let result = receipt();
             if superseded {

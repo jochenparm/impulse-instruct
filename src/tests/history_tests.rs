@@ -124,7 +124,7 @@ fn chip_request(view: &crate::conductor::View, index: usize) -> u64 {
 #[test]
 fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
     use crate::command::{At, Command, Session, Transaction};
-    use crate::conductor::{CursorAction, spawn};
+    use crate::conductor::{CursorAction, CursorStatus, spawn};
     use std::time::Duration;
 
     let wait = Duration::from_secs(2);
@@ -144,10 +144,12 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
         .unwrap()
         .unwrap();
     let source = handle.view();
+    assert_eq!(source.cursor_status, CursorStatus::Ready);
     let undone = handle.undo();
     let (epoch, cursor, done) = editor.recv_timeout(wait).unwrap();
     let destination = handle.view();
     assert_ne!(destination.current_step, source.current_step);
+    assert_eq!(destination.cursor_status, CursorStatus::Restoring);
     assert_eq!(
         (epoch, cursor),
         (destination.epoch(), destination.cursor_revision)
@@ -165,12 +167,14 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
         Ok(None)
     );
     assert!(editor.is_empty());
+    assert_eq!(handle.view().cursor_status, CursorStatus::Restoring);
     done(Ok(()));
     assert_eq!(
         undone.recv_timeout(wait).unwrap().as_deref(),
         Some("Tempo 91")
     );
 
+    assert_eq!(handle.view().cursor_status, CursorStatus::Ready);
     let redone = handle.move_history(CursorAction::Redo);
     let (_, _, done) = editor.recv_timeout(wait).unwrap();
     done(Err("editor stopped".into()));
@@ -179,6 +183,50 @@ fn a_move_publishes_immediately_and_replies_when_its_editor_is_ready() {
         Err("editor stopped".into())
     );
     assert_eq!(handle.view().current_step, source.current_step);
+    assert_eq!(handle.view().cursor_status, CursorStatus::Failed);
+    assert_eq!(
+        handle.view().history_notice.as_deref(),
+        Some("editor stopped")
+    );
+}
+
+#[test]
+fn editor_completion_belongs_only_to_its_history_move_and_project() {
+    use crate::command::{Command, Session};
+    use crate::conductor::{CursorAction, CursorStatus, spawn};
+    use std::time::Duration;
+
+    let wait = Duration::from_secs(2);
+    let (h, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
+    h.user("Tempo", Command::SetTempo { bpm: 91.0 });
+    h.undo().recv_timeout(wait).unwrap().unwrap();
+    assert_eq!(h.view().cursor_status, CursorStatus::Ready);
+
+    let (entered, editor) = crossbeam_channel::unbounded();
+    h.after_cursor(Box::new(move |_, _, done| entered.send(done).unwrap()));
+    let first = h.move_history(CursorAction::Redo);
+    let older = editor.recv_timeout(wait).unwrap();
+    let second = h.move_history(CursorAction::Undo);
+    let newer = editor.recv_timeout(wait).unwrap();
+    older(Err("another step was selected".into()));
+    assert_eq!(
+        first.recv_timeout(wait).unwrap().unwrap_err(),
+        "another step was selected"
+    );
+    assert_eq!(h.view().cursor_status, CursorStatus::Restoring);
+    assert!(h.view().history_notice.is_none());
+
+    h.open(Session::default(), vec![], Author::User, "replacement")
+        .recv_timeout(wait)
+        .unwrap();
+    assert_eq!(h.view().cursor_status, CursorStatus::Ready);
+    newer(Err("old editor stopped".into()));
+    assert_eq!(
+        second.recv_timeout(wait).unwrap().unwrap_err(),
+        "old editor stopped"
+    );
+    assert_eq!(h.view().cursor_status, CursorStatus::Ready);
+    assert!(h.view().history_notice.is_none());
 }
 
 #[test]
