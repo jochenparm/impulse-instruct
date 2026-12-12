@@ -56,7 +56,7 @@ pub(super) enum Cursor {
     Scene(TrackId, SceneId),
     Timeline(TrackId, u64),
     /// A time explicitly chosen on the ruler or in Arrange. Keep the edit selection intact.
-    TimelineInsert(u32),
+    TimelineInsert(Option<TrackId>, u32),
     Editor(ClipId, u32),
     Lane(ClipId, ParamTarget, u32),
 }
@@ -88,6 +88,27 @@ impl EditSelection {
     pub fn timeline_cursor(&mut self, track: TrackId, tick: u64) {
         self.track(track);
         self.cursor = Some(Cursor::Timeline(track, tick));
+    }
+
+    pub fn choose_insertion(&mut self, project: &Project, tick: u32) {
+        let track = self
+            .focused_track()
+            .or_else(|| project.tracks.first().map(|t| t.id));
+        self.cursor = Some(Cursor::TimelineInsert(track, tick));
+    }
+
+    pub fn clip_paste_track(&self) -> Option<TrackId> {
+        match self.cursor {
+            Some(Cursor::TimelineInsert(track, _)) => track,
+            _ => self.focused_track(),
+        }
+    }
+
+    fn focused_track(&self) -> Option<TrackId> {
+        match self.focus {
+            Selection::Track(t) | Selection::Clip(t, _) => Some(t),
+            Selection::None => None,
+        }
     }
 
     pub fn cell(&mut self, cell: Cell, extend: bool) {
@@ -127,20 +148,25 @@ impl EditSelection {
         let Items::Clips(cells) = &mut self.items else {
             return;
         };
+        let insertion = self
+            .cursor
+            .filter(|c| matches!(c, Cursor::TimelineInsert(..)));
         let count = cells.len();
         cells.retain(|c| c.is_live(project));
         if count == cells.len()
             || cells.iter().any(|c| {
-                self.focus == Selection::Clip(c.track, c.clip) && self.cursor == c.cursor()
+                self.focus == Selection::Clip(c.track, c.clip)
+                    && (insertion.is_some() || self.cursor == c.cursor())
             })
         {
             return;
         }
         if let Some(first) = cells.first() {
             self.focus = Selection::Clip(first.track, first.clip);
-            self.cursor = first.cursor();
+            self.cursor = insertion.or_else(|| first.cursor());
         } else {
             self.clear();
+            self.cursor = insertion;
         }
     }
 

@@ -263,7 +263,7 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
         .clear();
     }
     assert_eq!(timeline.cursor, 0);
-    assert_eq!(selection.cursor, Some(Cursor::TimelineInsert(0)));
+    assert_eq!(selection.cursor, Some(Cursor::TimelineInsert(None, 0)));
 }
 
 #[test]

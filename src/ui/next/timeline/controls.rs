@@ -230,7 +230,7 @@ impl Timeline {
         )
         .changed()
         {
-            selection.cursor = Some(Cursor::TimelineInsert(self.cursor));
+            selection.choose_insertion(project, self.cursor);
         }
         field(
             ui,
