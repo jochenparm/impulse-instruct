@@ -5,8 +5,8 @@ pub(super) struct LaneFrame<'a> {
     pub view: &'a View,
     pub upcoming: Option<&'a Upcoming>,
     pub handle: &'a Handle,
-    pub bar: u32,
-    pub grid: u32,
+    pub meter: Meter<'a>,
+    pub grid: Snap<'a>,
     pub agent_preview: bool,
 }
 
@@ -34,12 +34,12 @@ impl Timeline {
         let LaneFrame {
             view,
             handle,
-            bar,
+            meter,
             grid,
             ..
         } = *frame;
         let painter = ui.painter_at(lane);
-        for (_, x) in grid_lines(axis, bar) {
+        for (_, x) in bar_lines(axis, meter) {
             painter.vline(x, lane.y_range(), Stroke::new(HAIRLINE, LINE));
         }
         let lane_response = ui.interact(
@@ -55,7 +55,7 @@ impl Timeline {
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
         {
-            self.cursor = axis.containing_bar(pos.x, bar);
+            self.cursor = axis.containing_bar(pos.x, meter);
             self.selected = None;
             *selection = Selection::Track(track.id);
             open_detail = true;

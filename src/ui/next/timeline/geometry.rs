@@ -1,5 +1,5 @@
 //! Musical time is measured in ticks; the viewport is independent of panel width.
-use crate::model::Placement;
+use crate::model::{Meter, Placement};
 use egui::Rect;
 
 #[derive(Clone, Copy)]
@@ -27,8 +27,10 @@ impl Axis {
         self.first + self.delta(x - self.rect.left())
     }
 
-    pub fn containing_bar(self, x: f32, bar: u32) -> u32 {
-        self.at(x) as u32 / bar * bar
+    pub fn containing_bar(self, x: f32, meter: Meter<'_>) -> u32 {
+        meter
+            .bar_start(self.at(x).max(0.0) as u64)
+            .min(u64::from(u32::MAX)) as u32
     }
 
     pub fn delta(self, points: f32) -> f64 {
@@ -41,8 +43,35 @@ impl Axis {
     }
 }
 
-pub(super) fn snap(tick: f64, grid: u32) -> u32 {
-    ((tick / f64::from(grid)).round() * f64::from(grid)) as u32
+/// What an edit snaps to: steps of ticks from 0, or the song's bar lines, or
+/// the beats of the bar it is in.
+#[derive(Clone, Copy)]
+pub(super) enum Snap<'a> {
+    Ticks(u32),
+    Bars(Meter<'a>),
+    Beats(Meter<'a>),
+}
+
+/// The nearest point of `grid` to `tick` (the later one halfway).
+pub(super) fn snap(tick: f64, grid: Snap<'_>) -> u32 {
+    let nearest = |from: u64, step: u64, to: u64| {
+        let steps = ((tick - from as f64) / step as f64).round().max(0.0) as u64;
+        (from + steps * step).min(to)
+    };
+    let at = tick.max(0.0) as u64;
+    let snapped = match grid {
+        Snap::Ticks(step) => nearest(0, u64::from(step.max(1)), u64::MAX),
+        Snap::Bars(meter) => {
+            let (from, to) = (meter.bar_start(at), meter.next_bar(at as f64));
+            nearest(from, to - from, to)
+        }
+        Snap::Beats(meter) => {
+            let (from, to) = (meter.bar_start(at), meter.next_bar(at as f64));
+            let beats = u64::from(meter.signature_at(at).0.max(1));
+            nearest(from, ((to - from) / beats).max(1), to)
+        }
+    };
+    snapped.min(u64::from(u32::MAX)) as u32
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +81,7 @@ pub(super) enum Edit {
 }
 
 impl Edit {
-    pub fn apply(self, p: Placement, delta: f64, grid: u32) -> Placement {
+    pub fn apply(self, p: Placement, delta: f64, grid: Snap<'_>) -> Placement {
         match self {
             Self::Move => Placement {
                 start: snap(f64::from(p.start) + delta, grid).min(u32::MAX - p.len),
@@ -77,6 +106,12 @@ mod tests {
     #[test]
     fn musical_time_and_bar_edges_round_trip_after_scrolling_and_zooming() {
         const BAR: u32 = 3840;
+        let four = Meter {
+            num: 4,
+            den: 4,
+            changes: &[],
+            start: 0,
+        };
         let rect = Rect::from_min_size(pos2(40.0, 0.0), vec2(256.0, 30.0));
         for (start_bar, zoom) in [(0, 8.0), (12, 4.0), (2112, 1.0)] {
             let first = start_bar * BAR;
@@ -86,8 +121,8 @@ mod tests {
                 assert_eq!(axis.at(axis.x(tick)), tick);
             }
             let boundary = axis.x(f64::from(first + BAR));
-            assert_eq!(axis.containing_bar(boundary - 0.25, BAR), first);
-            assert_eq!(axis.containing_bar(boundary, BAR), first + BAR);
+            assert_eq!(axis.containing_bar(boundary - 0.25, four), first);
+            assert_eq!(axis.containing_bar(boundary, four), first + BAR);
         }
     }
 
@@ -105,6 +140,28 @@ mod tests {
     }
 
     #[test]
+    fn snapping_to_bars_and_beats_follows_the_meter() {
+        // 4/4, then 7/8 from bar 3 (on 7680): its beats are eighths.
+        let changes = [crate::model::MeterChange {
+            bar: 3,
+            num: 7,
+            den: 8,
+        }];
+        let meter = Meter {
+            num: 4,
+            den: 4,
+            changes: &changes,
+            start: 0,
+        };
+        assert_eq!(snap(7000.0, Snap::Bars(meter)), 7680);
+        assert_eq!(snap(9500.0, Snap::Bars(meter)), 11_040);
+        assert_eq!(snap(9000.0, Snap::Bars(meter)), 7680);
+        assert_eq!(snap(11_000.0, Snap::Beats(meter)), 11_040);
+        assert_eq!(snap(8000.0, Snap::Beats(meter)), 8160);
+        assert_eq!(snap(1900.0, Snap::Beats(meter)), 1920);
+    }
+
+    #[test]
     fn dragging_snaps_the_moved_edge_and_preserves_a_positive_extent() {
         let p = Placement {
             clip: ClipId(3),
@@ -113,15 +170,18 @@ mod tests {
             offset: 0,
         };
         assert_eq!(
-            Edit::Move.apply(p, 2000.0, 960),
+            Edit::Move.apply(p, 2000.0, Snap::Ticks(960)),
             Placement { start: 3840, ..p }
         );
         assert_eq!(
-            Edit::Resize.apply(p, 2000.0, 960),
+            Edit::Resize.apply(p, 2000.0, Snap::Ticks(960)),
             Placement { len: 3860, ..p }
         );
-        assert_eq!(Edit::Resize.apply(p, -9000.0, 960).len, 1);
-        assert_eq!(Edit::Move.apply(p, -9000.0, 960).start, 0);
-        assert_eq!(Edit::Move.apply(p, f64::MAX, 1).end(), u32::MAX);
+        assert_eq!(Edit::Resize.apply(p, -9000.0, Snap::Ticks(960)).len, 1);
+        assert_eq!(Edit::Move.apply(p, -9000.0, Snap::Ticks(960)).start, 0);
+        assert_eq!(
+            Edit::Move.apply(p, f64::MAX, Snap::Ticks(1)).end(),
+            u32::MAX
+        );
     }
 }

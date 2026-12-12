@@ -42,10 +42,11 @@ impl Timeline {
             overview.shrink2(egui::Vec2::Y * SPACE_XS),
         );
         let sections = row("Sections", ROW_HEIGHT);
-        let bar = project.tempo.bar_ticks();
-        let mut start = 0_u64;
+        let meter = project.meter();
+        let (mut start, mut bars) = (0_u64, 0_u64);
         for (index, slot) in project.song.slots.iter().enumerate() {
-            let end = start.saturating_add(u64::from(slot.bars) * u64::from(bar));
+            bars += u64::from(slot.bars);
+            let end = meter.tick_of_bar(bars);
             if let Some(scene) = project.scene(slot.scene)
                 && let Some(rect) = interval(axis, sections, start as f64, end as f64)
             {

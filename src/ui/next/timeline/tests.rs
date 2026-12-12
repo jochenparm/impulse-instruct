@@ -134,7 +134,7 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
             track,
             clip,
             observed,
-            edit.apply(observed, 960.0, 960),
+            edit.apply(observed, 960.0, Snap::Ticks(960)),
         );
         let refusal = timeline
             .changes
@@ -149,7 +149,7 @@ fn moving_and_resizing_refuse_a_replaced_placement_without_an_undo_step() {
         assert_eq!(after.history, before.history);
         assert_eq!(after.history_cursor, before.history_cursor);
 
-        let new = edit.apply(replacement, 960.0, 960);
+        let new = edit.apply(replacement, 960.0, Snap::Ticks(960));
         let (_, clip) = before.session.project.clip(replacement.clip).unwrap();
         timeline.edit(&handle, before.epoch(), track, clip, replacement, new);
         timeline
@@ -196,7 +196,7 @@ fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
 
     let mut timeline = Timeline::default();
     for edit in [Edit::Move, Edit::Resize] {
-        let new = edit.apply(observed, 3840.0, 3840);
+        let new = edit.apply(observed, 3840.0, Snap::Ticks(3840));
         timeline.edit(&handle, pressed.epoch(), track, original, observed, new);
         let refusal = timeline
             .changes
@@ -212,7 +212,7 @@ fn a_placement_edit_refuses_a_recreated_clip_with_the_same_id_and_contents() {
         assert_eq!(after.history_cursor, before.history_cursor);
     }
 
-    let moved = Edit::Move.apply(observed, 3840.0, 3840);
+    let moved = Edit::Move.apply(observed, 3840.0, Snap::Ticks(3840));
     timeline.edit(&handle, before.epoch(), track, replacement, observed, moved);
     timeline
         .changes
