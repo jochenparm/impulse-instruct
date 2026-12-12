@@ -173,6 +173,7 @@ fn sounds_are_found_by_words_and_say_when_their_plugin_is_missing() {
         name: "Test Synth".into(),
         vendor: "Kapellmeister".into(),
         instrument: true,
+        midi_effect: false,
     }];
     assert_eq!(
         rows(&library, &installed, None),
@@ -514,6 +515,7 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
         name: "Test Synth".into(),
         vendor: "Kapellmeister".into(),
         instrument: true,
+        midi_effect: false,
     });
     let world = World {
         device_dir: std::path::Path::new("unused-device-profiles"),
@@ -716,6 +718,7 @@ fn a_turn_can_save_the_instrument_it_installs() {
         name: "Test Synth".into(),
         vendor: String::new(),
         instrument: true,
+        midi_effect: false,
     }];
     let outcome = prompt_turn(
         &mut backend,
@@ -908,6 +911,7 @@ fn a_real_plugins_preset_joins_the_library_and_loads() {
         name: "KM Test Sine".into(),
         vendor: "Kapellmeister".into(),
         instrument: true,
+        midi_effect: false,
     }];
     let found = rows(&sounds.list(), &installed, Some("quiet"));
     assert_eq!(

@@ -52,6 +52,7 @@ fn plugins(registry: &Registry) -> Vec<PluginInfo> {
             name: entry.desc.name.clone(),
             vendor: entry.desc.vendor.clone(),
             instrument: entry.desc.is_instrument,
+            midi_effect: entry.desc.is_midi_effect,
         })
         .collect()
 }
