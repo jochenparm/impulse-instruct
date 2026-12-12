@@ -148,7 +148,9 @@ impl Sender {
         if let Some(at) = self.last_due {
             send(at.max(now), Msg::Stop);
         }
-        *self = Self::default();
+        // In place: the queue keeps its room for the next start.
+        self.blocks.clear();
+        (self.next_pulse, self.starting, self.last_due) = (0, false, None);
     }
 
     /// The song tick heard at `t`, by the last block heard by then (the
