@@ -271,12 +271,28 @@ fn ci_window_menus_and_shortcuts() {
         (tree.nodes.get(tree.focused?)?.id.as_deref() == Some("help.shortcuts.filter"))
             .then_some(())
     });
+    let sheet = |app: &App| {
+        let tree = app.tree();
+        let top = tree.by_id("help.shortcuts.filter")?.bounds?[1];
+        let bottom = tree.by_id("help.shortcuts.close")?.bounds?[3];
+        Some((top, bottom))
+    };
+    let (top, bottom) = app.until("the full shortcut sheet", 5.0, sheet);
+    app.shot("keyboard-shortcuts");
     app.type_text("library");
     app.until("only matching shortcuts remain", 5.0, |app| {
         let tree = app.tree();
         (tree.by_id("help.view.library").is_some() && tree.by_id("help.edit.undo").is_none())
             .then_some(())
     });
+    app.until(
+        "the filtered sheet shrinks below its stationary search field",
+        5.0,
+        |app| {
+            let (filtered_top, filtered_bottom) = sheet(app)?;
+            ((filtered_top - top).abs() <= 2.0 && filtered_bottom < bottom - 30.0).then_some(())
+        },
+    );
     app.shot("filtered-shortcuts");
     app.click(&app.by_id("help.shortcuts.close"));
     app.click(&app.by_id("menu.file"));
