@@ -530,8 +530,8 @@ impl Timeline {
 
         self.placement_edits.retain_mut(|edit| {
             let still_selected = selection.focus == Selection::Clip(edit.track, edit.old.clip)
-                && selection.cursor == Some(Cursor::Timeline(edit.track, u64::from(edit.old.start)))
                 && matches!(&selection.items, Items::Placements(ps) if ps.as_slice() == [(edit.track, edit.old)]);
+            let follows_source = selection.cursor == Some(Cursor::Timeline(edit.track, u64::from(edit.old.start)));
             let same_fields = (self.cursor, self.len) == edit.fields;
             let rev = match edit.committed {
                 Some(rev) => rev,
@@ -542,7 +542,7 @@ impl Timeline {
                     }
                     Ok(Err(err)) => {
                         self.message = err.to_string();
-                        if still_selected && same_fields {
+                        if still_selected && follows_source && same_fields {
                             (self.cursor, self.len) = (edit.old.start, edit.old.len);
                         }
                         return false;
@@ -559,8 +559,12 @@ impl Timeline {
                 return true;
             }
             if edit.visible_in(view.project_at(tick)) {
+                // An explicit paste position is independent of the selected placement.
+                let cursor = selection.cursor;
                 selection.placement(edit.track, edit.new, false);
-                if same_fields {
+                if !follows_source {
+                    selection.cursor = cursor;
+                } else if same_fields {
                     (self.cursor, self.len) = (edit.new.start, edit.new.len);
                 }
                 return false;

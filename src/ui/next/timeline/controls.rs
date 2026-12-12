@@ -129,7 +129,10 @@ impl Timeline {
             if kit::button(ui, "track.add", "+ Track").clicked() {
                 self.add_track(handle, project, state);
             }
-            let menu = ui.menu_button("Arrange", |ui| {
+            let form = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let arrange = egui::containers::menu::MenuButton::new("Arrange").config(form);
+            let (menu, _) = arrange.ui(ui, |ui| {
                 ui.set_min_width(TIMELINE_LABEL_WIDTH);
                 ui.horizontal(|ui| {
                     let mut first = (self.first / f64::from(bar)).floor() as u32 + 1;
@@ -284,7 +287,7 @@ impl Timeline {
                 });
                 probe::identify(&placement.response, "timeline.placement");
             });
-            probe::identify(&menu.response, "timeline.arrange");
+            probe::identify(&menu, "timeline.arrange");
         });
     }
 
