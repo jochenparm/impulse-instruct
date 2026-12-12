@@ -996,12 +996,12 @@ struct Slot {
     cursor: u64,
     /// On a cursor change reapply destination overrides and restore known
     /// values for discarded editor gestures, even if they had no override.
-    cursor_edits: Option<BTreeMap<u32, f64>>,
+    cursor_edits: Option<BTreeMap<u32, Option<f64>>>,
     /// The start of an unfinished gesture survives a replacement parameter scan.
     gesture_starts: BTreeMap<u32, Option<f64>>,
-    /// First trusted value and latest submitted value for each native edit
-    /// that this helper has yet to see applied on its cursor.
-    submitted_edits: BTreeMap<u32, (f64, f64)>,
+    /// Earliest start (possibly unknown) and latest submitted value for each
+    /// native edit this helper has yet to see applied on its cursor.
+    submitted_edits: BTreeMap<u32, (Option<f64>, f64)>,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
     latency: u32,
@@ -1014,9 +1014,9 @@ struct Slot {
     /// When the supervisor last gave the plugin a state or started it.
     loaded_at: Option<Instant>,
     parameters: Arc<Parameters>,
-    /// Notices already received when GetParams sampled this bank. Its values
-    /// may include those edits, so cannot establish their starting positions.
-    notices_at_scan: usize,
+    /// Old knob values by index in the helper's notice queue. GetParams
+    /// may already include these edits. None until this sound has a bank.
+    scanned_edits: Option<Vec<Option<f64>>>,
     rescan_pending: bool,
     applied: BTreeMap<u32, f64>,
     gestures: Gestures,
@@ -1047,7 +1047,7 @@ impl Slot {
             dirty_since: None,
             loaded_at: None,
             parameters: Arc::default(),
-            notices_at_scan: 0,
+            scanned_edits: None,
             rescan_pending: false,
             applied: BTreeMap::new(),
             gestures: Gestures::default(),
@@ -1064,7 +1064,7 @@ impl Slot {
         self.cursor_edits = None;
         self.gesture_starts.clear();
         self.submitted_edits.clear();
-        self.notices_at_scan = 0;
+        self.scanned_edits = None;
         self.stage = None;
         self.editor = false;
         self.gestures = Gestures::default();
@@ -1134,13 +1134,28 @@ impl Slot {
         self.rescan_pending = false;
         match self.request(Request::GetParams, &[]) {
             Ok((Reply::Params { params }, _)) => {
+                let notices = &self.helper.as_ref().expect("answered GetParams").notices;
+                let same_sound = self.scanned_edits.is_some();
+                let scanned = self.scanned_edits.get_or_insert_with(Vec::new);
+                let mut last_values = BTreeMap::new();
+                for notice in notices.iter().skip(scanned.len()) {
+                    let before = match *notice {
+                        Notice::ParamEdit { id, edit } => {
+                            let before = last_values.get(&id).copied().or_else(|| {
+                                self.parameters
+                                    .current(id)
+                                    .filter(|_| same_sound && !self.parameters.assumed(id))
+                            });
+                            if let Edit::Value(value) = edit {
+                                last_values.insert(id, value);
+                            }
+                            before
+                        }
+                        _ => None,
+                    };
+                    scanned.push(before);
+                }
                 self.parameters = Arc::new(Parameters::new(self.plugin.clone(), params));
-                self.notices_at_scan = self
-                    .helper
-                    .as_ref()
-                    .expect("answered GetParams")
-                    .notices
-                    .len();
             }
             other => log::warn!("{}: could not read its parameters: {other:?}", self.name),
         }
@@ -1159,7 +1174,7 @@ impl Slot {
         let mut refresh = false;
         let mut completed = Vec::new();
         let mut restore = BTreeSet::new();
-        let sampled = std::mem::take(&mut self.notices_at_scan);
+        let scanned = self.scanned_edits.as_mut().map(std::mem::take);
         for (index, notice) in notices.into_iter().enumerate() {
             match notice {
                 Notice::EditorClosed => {
@@ -1180,8 +1195,12 @@ impl Slot {
                         self.dirty_since = Some(now);
                     }
                     if let Some(before) = self.parameters.current(id) {
-                        let before =
-                            (index >= sampled && !self.parameters.assumed(id)).then_some(before);
+                        let before = scanned.as_ref().and_then(|values| {
+                            values
+                                .get(index)
+                                .copied()
+                                .unwrap_or_else(|| (!self.parameters.assumed(id)).then_some(before))
+                        });
                         if !retired {
                             match edit {
                                 Edit::Begin => {
@@ -1246,11 +1265,10 @@ impl Slot {
             let label = format!("Set {}", p.name);
             // Undo can win after watch sampled this view. The gesture is
             // complete here even if the conductor subsequently refuses it.
-            if let Some((_, sent)) = self.submitted_edits.get_mut(&id) {
-                *sent = value;
-            } else if let Some(before) = before {
-                self.submitted_edits.insert(id, (before, value));
-            }
+            self.submitted_edits
+                .entry(id)
+                .and_modify(|(_, sent)| *sent = value)
+                .or_insert((before, value));
             conductor.native_edit(view, label, cmd, before);
         }
         self.rescan_parameters(refresh);
@@ -1262,6 +1280,17 @@ impl Slot {
         if self.cursor != cursor {
             self.request(Request::FlushEditorEdits, &[])?;
             let notices = &mut self.helper.as_mut().expect("running helper").notices;
+            let scanned = self.scanned_edits.as_mut().map(std::mem::take);
+            let mut starts = std::mem::take(&mut self.gesture_starts);
+            for (notice, before) in notices.iter().zip(scanned.iter().flatten()) {
+                if let Notice::ParamEdit {
+                    id,
+                    edit: Edit::Begin | Edit::Value(_),
+                } = notice
+                {
+                    starts.entry(*id).or_insert(*before);
+                }
+            }
             let moved = self
                 .gestures
                 .cursor_moved(notices.iter().filter_map(|n| match n {
@@ -1272,19 +1301,15 @@ impl Slot {
             for (id, (before, _)) in std::mem::take(&mut self.submitted_edits) {
                 restore.entry(id).or_insert(before);
             }
-            let starts = std::mem::take(&mut self.gesture_starts);
             for id in moved {
                 let before = starts.get(&id).copied().unwrap_or_else(|| {
                     self.parameters
                         .current(id)
-                        .filter(|_| !self.parameters.assumed(id))
+                        .filter(|_| scanned.is_some() && !self.parameters.assumed(id))
                 });
-                if let Some(before) = before {
-                    restore.entry(id).or_insert(before);
-                }
+                restore.entry(id).or_insert(before);
             }
             discard_source_notices(notices, notices.len());
-            self.notices_at_scan = 0;
             self.dirty_since = None;
             self.cursor = cursor;
         }
@@ -1312,7 +1337,10 @@ impl Slot {
         for (id, before) in cursor_edits.into_iter().flatten() {
             // With no project override on either cursor, an uncommitted editor
             // gesture restores the last known live value, including a MIDI ride.
-            if !desired.contains_key(&id) && !self.applied.contains_key(&id) {
+            if let Some(before) = before
+                && !desired.contains_key(&id)
+                && !self.applied.contains_key(&id)
+            {
                 queued |= self.parameters.preview(id, before);
             }
         }
@@ -1389,17 +1417,14 @@ impl Slot {
     }
 
     fn discard_native_edits(&mut self, received: usize) {
+        self.scanned_edits = None;
         self.gesture_starts.clear();
         self.submitted_edits.clear();
         if let Some(edits) = &mut self.cursor_edits {
             edits.clear();
         }
         if let Some(helper) = &mut self.helper {
-            let len = helper.notices.len();
             discard_source_notices(&mut helper.notices, received);
-            self.notices_at_scan = self
-                .notices_at_scan
-                .saturating_sub(len - helper.notices.len());
         }
         self.gestures = Gestures::default();
         self.dirty_since = None;
@@ -2965,15 +2990,51 @@ mod settled_tests {
 
     #[test]
     fn a_gesture_drained_with_an_old_view_restores_the_live_knob_after_undo() {
-        check_drained_gesture(true);
+        check_drained_gesture(EditDrain::Released);
     }
 
     #[test]
     fn a_held_gesture_drained_before_undo_preserves_the_live_knob_on_release() {
-        check_drained_gesture(false);
+        check_drained_gesture(EditDrain::Held);
     }
 
-    fn check_drained_gesture(release_before_undo: bool) {
+    #[test]
+    fn a_gesture_sampled_before_the_old_view_drains_restores_the_live_knob() {
+        check_drained_gesture(EditDrain::RescanBeforeWatch);
+    }
+
+    #[test]
+    fn a_gesture_sampled_and_still_buffered_at_undo_restores_the_live_knob() {
+        check_drained_gesture(EditDrain::RescanBeforeCursor);
+    }
+
+    enum EditDrain {
+        Held,
+        Released,
+        RescanBeforeWatch,
+        RescanBeforeCursor,
+    }
+
+    fn add_test_instrument(handle: &Handle, slot: &Slot) -> TrackId {
+        let track = TrackId(0);
+        handle.user(
+            "Track",
+            Command::AddTrack {
+                name: "Test".into(),
+                role: None,
+            },
+        );
+        handle.user(
+            "Instrument",
+            Command::SetInstrument {
+                track,
+                plugin: Some(slot.plugin.clone()),
+            },
+        );
+        track
+    }
+
+    fn check_drained_gesture(drain: EditDrain) {
         use crate::tests::engine_tests::p19::{sine_editor_button, sine_editor_id};
         use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
         use km_ipc::shm::Transport;
@@ -3000,21 +3061,7 @@ mod settled_tests {
         assert_eq!(live_gain(&mut slot), 0.5);
 
         let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
-        let track = TrackId(0);
-        handle.user(
-            "Track",
-            Command::AddTrack {
-                name: "Test".into(),
-                role: None,
-            },
-        );
-        handle.user(
-            "Instrument",
-            Command::SetInstrument {
-                track,
-                plugin: Some(slot.plugin.clone()),
-            },
-        );
+        let track = add_test_instrument(&handle, &slot);
         handle
             .shared()
             .publish_controls(std::iter::once((track, slot.parameters.clone())));
@@ -3045,7 +3092,8 @@ mod settled_tests {
                 Some("Tempo")
             )
         };
-        if release_before_undo {
+        let held = matches!(drain, EditDrain::Held);
+        if !held {
             sine_editor_button(&title, 64, false);
             wait_edit(&mut slot, Edit::End);
             // Undo lands after the supervisor sampled the source but before it drains End.
@@ -3054,17 +3102,28 @@ mod settled_tests {
             wait_edit(&mut slot, Edit::Value(0.25));
         }
         assert_eq!(live_gain(&mut slot), 0.25);
-        slot.apply_notices(
-            SlotKey::Instrument { track },
-            &handle,
-            &source,
-            Instant::now(),
-        );
+        if matches!(
+            drain,
+            EditDrain::RescanBeforeWatch | EditDrain::RescanBeforeCursor
+        ) {
+            assert_eq!(slot.parameters.current(1), Some(0.5));
+            slot.rescan_parameters(true);
+            assert_eq!(slot.parameters.current(1), Some(0.25));
+            slot.rescan_parameters(true);
+        }
+        if !matches!(drain, EditDrain::RescanBeforeCursor) {
+            slot.apply_notices(
+                SlotKey::Instrument { track },
+                &handle,
+                &source,
+                Instant::now(),
+            );
+        }
         // The rescan reports the temporary knob position; only the original
         // source bank knew the live value before the pointer went down.
         slot.refresh_parameters();
         assert_eq!(slot.parameters.current(1), Some(0.25));
-        if !release_before_undo {
+        if held {
             undo_tempo();
         }
         handle.set_closing(false).recv_timeout(wait).unwrap();
@@ -3111,7 +3170,7 @@ mod settled_tests {
             0.5,
             "Undo did not restore the live knob"
         );
-        if !release_before_undo {
+        if held {
             assert_eq!(sine_editor_id(&title), xid, "Undo replaced the held editor");
             sine_editor_button(&title, 64, false);
             wait_edit(&mut slot, Edit::End);
@@ -3199,6 +3258,10 @@ mod settled_tests {
         };
         let session = apply_tx(Session::default(), &tx, 0).unwrap().session;
         let (handle, _ports, _thread) = conductor::spawn(session, Box::new(|_| true));
+        // A previous sound used the same parameter ID at the new gesture's
+        // end value. That old bank cannot supply the start of the new edit.
+        slot.refresh_parameters();
+        assert!(slot.parameters.preview(1, 0.75));
         let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
         slot.request(Request::SetState, &state).unwrap();
         // The helper has replied to the replacement. Its next parameter read
@@ -3246,6 +3309,63 @@ mod settled_tests {
                 .is_some()
         );
         assert_eq!(value(), 0.75);
+    }
+
+    #[test]
+    fn a_later_buffered_gesture_cannot_supply_an_unknown_start_for_undo() {
+        let Some(mut slot) = sine_slot() else { return };
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = add_test_instrument(&handle, &slot);
+        handle.user("Tempo", Command::SetTempo { bpm: 149.0 });
+        let wait = Duration::from_secs(2);
+        handle.set_closing(false).recv_timeout(wait).unwrap();
+        let source = handle.view();
+        assert_eq!(
+            handle.undo().recv_timeout(wait).unwrap().as_deref(),
+            Some("Tempo")
+        );
+        let destination = handle.view();
+
+        for second_ends in [true, false] {
+            slot.start_cursor(source.cursor_revision).unwrap();
+            let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
+            slot.request(Request::SetState, &state).unwrap();
+            let notices = &mut slot.helper.as_mut().unwrap().notices;
+            for edit in [
+                Edit::Begin,
+                Edit::Value(0.25),
+                Edit::End,
+                Edit::Begin,
+                Edit::Value(0.75),
+            ] {
+                notices.push_back(Notice::ParamEdit { id: 1, edit });
+            }
+            if second_ends {
+                notices.push_back(Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::End,
+                });
+            }
+            slot.refresh_parameters();
+            slot.apply_notices(
+                SlotKey::Instrument { track },
+                &handle,
+                &source,
+                Instant::now(),
+            );
+            slot.start_cursor(destination.cursor_revision).unwrap();
+            slot.apply_parameters(&BTreeMap::new());
+            // Undo discarded both gestures. The second started at 0.25,
+            // but that says nothing about the knob before the first.
+            let mut events = Vec::with_capacity(2);
+            slot.parameters.drain(&mut events);
+            assert!(events.is_empty(), "second gesture ended: {second_ends}");
+            assert_eq!(slot.parameters.current(1), Some(0.75));
+        }
+        assert_eq!(
+            handle.redo().recv_timeout(wait).unwrap().as_deref(),
+            Some("Tempo")
+        );
     }
 
     #[test]
