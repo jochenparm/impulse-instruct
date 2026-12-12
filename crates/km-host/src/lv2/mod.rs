@@ -144,6 +144,7 @@ struct Ports {
     atom_out: Vec<(u32, usize)>,
     /// Which of `atom_in` takes MIDI, `patch:Set` and the transport.
     midi: Option<usize>,
+    midi_out: Option<usize>,
     patch: Option<usize>,
     time: Option<usize>,
     latency: Option<usize>,
@@ -499,8 +500,8 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     let takes = |what| supports(&atom_in, what);
     let midi_event = "http://lv2plug.in/ns/ext/midi#MidiEvent";
     let midi = takes(midi_event);
-    let is_midi_effect =
-        counts.audio_outputs == 0 && midi.is_some() && supports(&atom_out, midi_event).is_some();
+    let midi_out = supports(&atom_out, midi_event);
+    let is_midi_effect = counts.audio_outputs == 0 && midi.is_some() && midi_out.is_some();
     let me = raw.uri();
     let rdf_type = n("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     let is_instrument = !is_midi_effect
@@ -508,6 +509,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             || lw.ask(Some(&me), Some(&rdf_type), Some(&core("InstrumentPlugin"))));
     let ports = Ports {
         midi,
+        midi_out,
         patch: takes("http://lv2plug.in/ns/ext/patch#Message"),
         time: takes("http://lv2plug.in/ns/ext/time#Position"),
         atom_out,
@@ -698,6 +700,7 @@ impl Lv2Backend {
             atom_in: p.atom_in.iter().map(|port| port.0).collect(),
             atom_out: p.atom_out.iter().map(|port| port.0).collect(),
             midi: p.midi,
+            midi_out: p.midi_out,
             patch: p.patch,
             time: p.time,
             audio_in: p.audio_in,

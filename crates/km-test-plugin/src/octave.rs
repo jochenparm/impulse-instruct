@@ -84,6 +84,18 @@ impl<'a> PluginAudioProcessor<'a, (), Octave> for Octave {
                         let _ = events.output.try_push(e.with_key((key + 12).into()));
                     }
                 }
+                Some(CoreEventSpace::NoteExpression(e)) => match e.pckn().key.as_specific() {
+                    Some(&key @ 0..=115) => {
+                        let _ = events.output.try_push(e.with_key((key + 12).into()));
+                    }
+                    None => {
+                        let _ = events.output.try_push(e);
+                    }
+                    _ => {}
+                },
+                Some(CoreEventSpace::Midi(e)) => {
+                    let _ = events.output.try_push(e);
+                }
                 _ => {}
             }
         }

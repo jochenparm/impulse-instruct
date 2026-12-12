@@ -37,8 +37,8 @@ const COMPONENT: u8 = 1;
 const CONTROLLER: u8 = 2;
 const OCTAVE: u8 = 3;
 
-/// Notes and parameter points one block can carry; more are dropped.
-const MAX_CHANGES: usize = 256;
+/// Room for a full block of notes and a full block of parameter points.
+const MAX_CHANGES: usize = 2 * 1024;
 /// The program-change parameter, after the sound's parameters.
 const PROGRAM: ParamID = PARAMS.len() as ParamID + 1;
 /// The one program list, of the root unit.
@@ -100,19 +100,20 @@ enum What {
 #[derive(Clone, Copy, Default)]
 struct Change {
     offset: i32,
+    sequence: usize,
     what: What,
 }
 
 impl Change {
-    /// Within one frame: parameters first, then note-offs, then note-ons.
-    fn order(&self) -> (i32, u8) {
+    /// Apply programs and parameter points first. Keep equal-frame notes
+    /// in input order so an effect can release a key it just played.
+    fn order(&self) -> (i32, u8, usize) {
         let rank = match self.what {
             What::Nothing | What::Program(_) => 0,
-            What::Param(..) | What::Pressure(..) => 1,
-            What::Off(_) => 2,
-            What::On(..) => 3,
+            What::Param(..) => 1,
+            What::Off(_) | What::On(..) | What::Pressure(..) => 2,
         };
-        (self.offset, rank)
+        (self.offset, rank, self.sequence)
     }
 }
 
@@ -222,6 +223,7 @@ impl<const ROLE: u8> Sine<ROLE> {
                 };
                 out[n] = Change {
                     offset: e.sampleOffset,
+                    sequence: n,
                     what,
                 };
                 n += 1;
@@ -244,7 +246,11 @@ impl<const ROLE: u8> Sine<ROLE> {
                         && unsafe { queue.getPoint(point, &mut offset, &mut value) } == kResultOk
                         && let Some(what) = what(value)
                     {
-                        out[n] = Change { offset, what };
+                        out[n] = Change {
+                            offset,
+                            sequence: n,
+                            what,
+                        };
                         n += 1;
                     }
                 }
