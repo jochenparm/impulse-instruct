@@ -772,6 +772,7 @@ impl Backend for ClapBackend {
                 let info = params.get_info(&plugin, index, &mut buffer)?;
                 let stepped = info.flags.contains(ParamInfoFlags::IS_STEPPED);
                 let range = info.max_value - info.min_value;
+                let value = params.get_value(&plugin, info.id);
                 Some(wire::ParamInfo {
                     id: info.id.get(),
                     name: String::from_utf8_lossy(info.name).into_owned(),
@@ -779,13 +780,11 @@ impl Backend for ClapBackend {
                     min: info.min_value,
                     max: info.max_value,
                     default: info.default_value,
-                    value: params
-                        .get_value(&plugin, info.id)
-                        .unwrap_or(info.default_value),
+                    value: value.unwrap_or(info.default_value),
                     unit: String::new(),
                     steps: if stepped { (range as u32).max(1) } else { 0 },
                     automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
-                    assumed: false,
+                    assumed: value.is_none(),
                 })
             })
             .collect()

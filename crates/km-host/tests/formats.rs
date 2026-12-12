@@ -470,6 +470,27 @@ fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
 }
 
 #[test]
+fn an_unreadable_clap_value_is_not_a_known_undo_start() {
+    let (mut helper, _) = Plugin::Clap.load();
+    let (reply, _) = helper
+        .request_with_params_after_load(
+            Request::SetState,
+            b"km-test: omit gain from the next parameter read",
+            true,
+        )
+        .unwrap();
+    let Reply::Params { params: loaded } = reply else {
+        panic!("missing load parameters")
+    };
+    assert_eq!(loaded[0].value, loaded[0].default);
+    assert!(loaded[0].assumed);
+    assert!(!loaded[1].assumed);
+    let reported = params(&mut helper);
+    assert_eq!(reported[0].value, 0.375);
+    assert!(!reported[0].assumed);
+}
+
+#[test]
 fn a_replacement_can_return_its_parameters_in_the_load_reply() {
     for &plugin in ALL {
         let (mut helper, _) = plugin.load();
