@@ -1,6 +1,7 @@
 //! Release controls and centre the pitch wheel at the output that heard them.
 
-use super::{Addr, HeldControl, Msg, TrackId};
+use super::{Addr, Msg, TrackId};
+use crate::midi::rules::HeldControl;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
