@@ -15,7 +15,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Signal, set_parent_process_death_signal};
 
 use crate::audio_thread::AudioThread;
-use crate::backend::{self, Backend, Host};
+use crate::backend::{self, Backend, EditFlush, Host};
 use crate::window::{EditorWindow, WindowEvent};
 
 /// Longest the loop sleeps while a plugin is loaded, so callbacks the
@@ -202,15 +202,19 @@ impl Helper {
 
     /// Deliver the accepted prefix even if the plugin overflowed the edit ring:
     /// on a refused handoff those edits still belong to the source.
-    fn finish_editor_edits(&mut self, closing: bool) -> Result<(), String> {
+    fn finish_editor_edits(&mut self, closing: bool, for_project: bool) -> Result<bool, String> {
         let Some(backend) = &mut self.backend else {
-            return Ok(());
+            return Ok(true);
         };
         let finished = backend.finish_editor_edits();
-        if closing || !matches!(finished, Ok(false)) {
+        if closing || !matches!(finished, Ok(EditFlush::Idle)) {
             self.serve_plugin();
         }
-        finished.map(|_| ())
+        let complete = finished? != EditFlush::Incomplete;
+        if !complete && !for_project {
+            return Err("CLAP parameter edit queue overflowed; the gesture is incomplete. Restore a known plugin state or replace the plugin before capture.".into());
+        }
+        Ok(complete)
     }
 
     fn deactivate(&mut self) {
@@ -313,13 +317,20 @@ impl Helper {
                 self.deactivate();
                 plain(Reply::Ok)
             }
+            Request::FlushEditorEdits => {
+                self.loaded()?.flush_editor_edits()?;
+                self.serve_plugin();
+                plain(Reply::Ok)
+            }
             Request::GetParams => {
                 let params = self.loaded()?.params();
                 plain(Reply::Params { params })
             }
-            Request::GetState => {
+            Request::GetState | Request::GetStateForProject => {
                 // A window can also close itself, without a CloseEditor request.
-                self.finish_editor_edits(false)?;
+                if !self.finish_editor_edits(false, request == Request::GetStateForProject)? {
+                    return plain(Reply::StateUnavailable);
+                }
                 Ok((Reply::State, self.loaded()?.state()?))
             }
             Request::SetState => {
@@ -339,9 +350,9 @@ impl Helper {
                 self.window = Some(window);
                 plain(Reply::EditorOpened { width, height })
             }
-            Request::CloseEditor => {
+            Request::CloseEditor | Request::CloseEditorForProject => {
                 self.close_editor();
-                self.finish_editor_edits(true)?;
+                self.finish_editor_edits(true, request == Request::CloseEditorForProject)?;
                 plain(Reply::Ok)
             }
             Request::Presets => {

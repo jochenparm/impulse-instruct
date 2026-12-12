@@ -50,7 +50,7 @@ use km_ipc::shm::{
 };
 use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 
-use crate::backend::{Activated, Backend, Host, Processor, TimerRequest};
+use crate::backend::{Activated, Backend, EditFlush, Host, Processor, TimerRequest};
 use crate::clap_presets::{self, Found};
 
 /// The only kind of editor the helper's window can hold.
@@ -393,11 +393,8 @@ impl EditInbox {
         });
     }
 
-    fn confirm(&self) -> Result<(), String> {
-        if self.stream.last_drop.load(Acquire) > self.retired {
-            return Err("CLAP parameter edit queue overflowed; the gesture is incomplete. Restore a known plugin state or replace the plugin before capture.".into());
-        }
-        Ok(())
+    fn complete(&self) -> bool {
+        self.stream.last_drop.load(Acquire) <= self.retired
     }
 }
 
@@ -774,22 +771,34 @@ impl Backend for ClapBackend {
         }
     }
 
-    fn finish_editor_edits(&mut self) -> Result<bool, String> {
+    fn finish_editor_edits(&mut self) -> Result<EditFlush, String> {
         if !self.closed_edits {
-            return self.edits.confirm().map(|()| false);
+            return Ok(if self.edits.complete() {
+                EditFlush::Idle
+            } else {
+                EditFlush::Incomplete
+            });
         }
         // Make the whole ring available for the closing Value/End. Only the
         // main thread consumes it, including while device DSP is stopped.
+        self.flush_editor_edits()?;
+        self.closed_edits = false;
+        Ok(if self.edits.complete() {
+            EditFlush::Delivered
+        } else {
+            EditFlush::Incomplete
+        })
+    }
+
+    fn flush_editor_edits(&mut self) -> Result<(), String> {
         self.edits.collect();
         if self.instance.is_active() {
             self.flush_audio_edits()?;
         } else {
-            // idle() flushes inactive plugins directly on this thread.
             self.instance
                 .access_shared_handler(|h| h.flush.store(true, Relaxed));
         }
-        self.closed_edits = false;
-        self.edits.confirm().map(|()| true)
+        Ok(())
     }
 
     fn editor_resized(&mut self, width: u32, height: u32) {
@@ -1102,12 +1111,7 @@ mod tests {
         assert!(output.try_push(ParamGestureEndEvent::new(0, id)).is_err());
         // The plugin swallowed both errors. Draining the surviving Begin or
         // finishing a later empty flush cannot certify this incomplete batch.
-        assert!(
-            inbox
-                .confirm()
-                .unwrap_err()
-                .contains("gesture is incomplete")
-        );
+        assert!(!inbox.complete());
         inbox.collect();
         assert_eq!(
             inbox.notices,
@@ -1116,7 +1120,7 @@ mod tests {
                 edit: Edit::Begin
             }]
         );
-        assert!(inbox.confirm().is_err());
+        assert!(!inbox.complete());
     }
 
     #[test]
@@ -1182,7 +1186,7 @@ mod tests {
                 }
                 // A late old drop cannot overwrite a newer recorded loss.
                 reject(&mut old_call);
-                assert_eq!(inbox.confirm().is_ok(), success && !new_drop);
+                assert_eq!(inbox.complete(), success && !new_drop);
             }
         }
     }
@@ -1212,7 +1216,7 @@ mod tests {
             .try_push(ParamValueEvent::new(0, id, Pckn::match_all(), 0.75))
             .unwrap();
         output.try_push(ParamGestureEndEvent::new(0, id)).unwrap();
-        inbox.confirm().unwrap();
+        assert!(inbox.complete());
         inbox.collect();
         assert_eq!(inbox.notices.len(), EDIT_RING + 2);
         assert_eq!(

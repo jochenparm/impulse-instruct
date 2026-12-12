@@ -1225,12 +1225,7 @@ fn cursor_boundaries_keep_seeded_states_including_ones_above_one_mib() {
     }
 }
 
-/// Send a press or release directly to the test plugin's embedded gain control.
-/// Destroying this editor during a drag sends its final End to the helper.
-fn sine_editor_button(title: &str, x: i16, pressed: bool) {
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
-
+fn sine_editor_id(title: &str) -> u32 {
     let info = std::process::Command::new("xwininfo")
         .args(["-name", title])
         .output()
@@ -1244,7 +1239,15 @@ fn sine_editor_button(title: &str, x: i16, pressed: bool) {
         .split_whitespace()
         .next()
         .unwrap();
-    let host = u32::from_str_radix(id, 16).unwrap();
+    u32::from_str_radix(id, 16).unwrap()
+}
+
+/// Send a press or release directly to the test plugin's embedded gain control.
+fn sine_editor_button(title: &str, x: i16, pressed: bool) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+
+    let host = sine_editor_id(title);
     let (conn, screen) = x11rb::connect(None).unwrap();
     let children = conn.query_tree(host).unwrap().reply().unwrap().children;
     let [editor] = children[..] else {
@@ -1275,6 +1278,48 @@ fn sine_editor_button(title: &str, x: i16, pressed: bool) {
         .unwrap();
 }
 
+fn observe_without_dsp(rig: &Rig, gain: f64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig
+        .supervisor
+        .params(TRACK)
+        .unwrap()
+        .iter()
+        .any(|p| p.id == 1 && p.value == gain)
+    {
+        assert!(Instant::now() < deadline, "editor did not change its gain");
+    }
+}
+
+/// The project and the live helper must both have reached the displayed gain before
+/// another physical gesture. Drive the actual callback while its receipt is pending.
+fn expect_committed_gain(rig: &mut Rig, gain: f64) {
+    let view = rig.handle.view();
+    let capture = rig
+        .supervisor
+        .capture_boundary(
+            view.epoch(),
+            view.session.project.rev,
+            supervisor::CaptureAt::Checkpoint,
+        )
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match capture.try_recv() {
+            Ok(result) => {
+                assert_eq!(result.unwrap().states[0].2, sine_state(gain, 0.0));
+                return;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => panic!("capture worker stopped"),
+            Err(crossbeam_channel::TryRecvError::Empty) => rig.run(1),
+        };
+        assert!(
+            Instant::now() < until,
+            "project gain did not reach the helper"
+        );
+    }
+}
+
 #[test]
 fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
     if std::env::var("KM_XVFB").as_deref() != Ok("1") {
@@ -1287,8 +1332,15 @@ fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
     let name = format!("Cursor {pid}");
     let title = format!("{name}: KM Test Sine");
     rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
+    rig.submit(vec![Command::SetParam {
+        track: TRACK,
+        plugin: SINE.into(),
+        id: 1,
+        value: 0.625,
+    }]);
     rig.submit(vec![Command::SetTempo { bpm: 149.0 }]);
     rig.supervisor.editor(TRACK, true).unwrap();
+    expect_committed_gain(&mut rig, 0.625);
     sine_editor_button(&title, 64, true);
     super::p4::wait_gain(&mut rig, 0.25);
     // An active CLAP plugin emits its gesture on the audio thread. Run
@@ -1302,9 +1354,8 @@ fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
     rig.supervisor.params(TRACK).unwrap();
     let wait = Duration::from_secs(5);
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
-    source.cursor_applied();
     drop(source);
-    // Two replies let the supervisor consume notices following the reopen,
+    // Two replies let the supervisor consume notices following the cursor move,
     // before Redo checks the conductor's actual history.
     for _ in 0..2 {
         rig.supervisor.state(TRACK).unwrap();
@@ -1314,20 +1365,31 @@ fn a_native_drag_ending_at_cursor_capture_belongs_to_the_source_history() {
         "a source drag erased Redo"
     );
 
-    // A canceled write leaves its drag valid; a new one after reopening must
-    // also reach the project normally.
+    // Release the original button on the restored cursor before starting a new drag.
+    expect_committed_gain(&mut rig, 0.625);
+    sine_editor_button(&title, 64, false);
+    observe_without_dsp(&rig, 0.25);
+    super::p4::wait_gain(&mut rig, 0.625);
+
+    // A canceled write leaves its drag valid; releasing it in the same editor
+    // must reach the project normally.
     sine_editor_button(&title, 96, true);
     super::p4::wait_gain(&mut rig, 0.375);
     drop(rig.boundary(supervisor::CaptureAt::CursorMove));
+    sine_editor_button(&title, 96, false);
     let handle = rig.handle.clone();
     let wait_for_gain_edit = |rig: &mut Rig, gain| {
-        rig.wait_for("the native gain change in the project", |_| {
-            let view = handle.view();
-            let track = view.session.project.track(TRACK).unwrap();
-            track.instrument.as_ref().unwrap().params.get(&1) == Some(&gain)
-        });
+        rig.wait_for(
+            &format!("the native gain to reach {gain} in the project"),
+            |_| {
+                let view = handle.view();
+                let track = view.session.project.track(TRACK).unwrap();
+                track.instrument.as_ref().unwrap().params.get(&1) == Some(&gain)
+            },
+        );
     };
     wait_for_gain_edit(&mut rig, 0.375);
+    expect_committed_gain(&mut rig, 0.375);
     sine_editor_button(&title, 128, true);
     sine_editor_button(&title, 128, false);
     wait_for_gain_edit(&mut rig, 0.5);
@@ -1347,33 +1409,31 @@ fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
     rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
     rig.submit(vec![Command::SetTempo { bpm: 149.0 }]);
     rig.supervisor.editor(TRACK, true).unwrap();
+    let editor = sine_editor_id(&title);
 
     // While no audio blocks run, the plugin's main thread still changes its
     // gain. The complete Begin/Value/End triplet waits for a CLAP flush.
     sine_editor_button(&title, 64, true);
     sine_editor_button(&title, 64, false);
-    let observe_without_dsp = |rig: &Rig, gain| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !rig
-            .supervisor
-            .params(TRACK)
-            .unwrap()
-            .iter()
-            .any(|p| p.id == 1 && p.value == gain)
-        {
-            assert!(Instant::now() < deadline, "editor did not change its gain");
-        }
-    };
     observe_without_dsp(&rig, 0.25);
 
-    let source = rig.boundary(supervisor::CaptureAt::CursorMove);
-    assert_eq!(source.states[0].2, sine_state(0.25, 0.0));
+    let source = rig.handle.view();
     let wait = Duration::from_secs(5);
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
-    source.cursor_applied();
-    drop(source);
-    // Finish reopening the editor before the first destination audio block.
+    let late = rig
+        .supervisor
+        .capture_boundary(
+            source.epoch(),
+            source.session.project.rev,
+            supervisor::CaptureAt::CursorMove,
+        )
+        .unwrap()
+        .recv_timeout(wait)
+        .unwrap();
+    assert!(late.is_err(), "late source capture must be refused");
+    // Let the supervisor adopt the cursor before the first destination block.
     rig.supervisor.params(TRACK).unwrap();
+    assert_eq!(sine_editor_id(&title), editor, "Undo replaced the window");
     assert!(rig.handle.view().redo.is_some());
     rig.run(8);
     // Synchronize the helper's main loop and the supervisor's notice reader.
@@ -1384,6 +1444,9 @@ fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
         rig.handle.redo().recv_timeout(wait).unwrap().is_some(),
         "a gesture withheld by DSP erased Redo when audio resumed"
     );
+
+    rig.supervisor.params(TRACK).unwrap();
+    assert_eq!(sine_editor_id(&title), editor, "Redo replaced the window");
 
     // A refused cursor move keeps the very same kind of flushed gesture on
     // the source, without needing a destination block to deliver it.
@@ -1404,6 +1467,43 @@ fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
             "canceled move lost the withheld gesture"
         );
     }
+}
+
+#[test]
+fn a_cursor_that_leaves_an_insert_dormant_keeps_its_open_editor() {
+    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let name = format!("Dormant editor {}", rig.strip().pid.unwrap());
+    let title = format!("{name}: KM Test Sine");
+    rig.submit(vec![Command::RenameTrack { track: TRACK, name }]);
+    let insert = rig.insert_running(StripRef::Track { track: TRACK }, SINE);
+    let slot = SlotKey::Insert { insert };
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: None,
+    }]);
+    rig.wait_for("the insert without an input to go dormant", |s| {
+        s.iter().all(|i| i.slot != slot)
+    });
+    let wait = Duration::from_secs(5);
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+    rig.wait_for("Undo restored the insert's source", |s| {
+        s.iter()
+            .any(|i| i.slot == slot && i.state == SlotState::Running)
+    });
+    rig.supervisor.slot_editor(slot, true).unwrap();
+    let window = sine_editor_id(&title);
+    assert!(rig.handle.redo().recv_timeout(wait).unwrap().is_some());
+    rig.supervisor.slot_params(slot).unwrap();
+    assert_eq!(sine_editor_id(&title), window);
+    rig.supervisor.slot_editor(slot, false).unwrap();
+    rig.wait_for("the closed, dormant insert to leave", |s| {
+        s.iter().all(|i| i.slot != slot)
+    });
 }
 
 #[test]

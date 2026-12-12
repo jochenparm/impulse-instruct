@@ -16,6 +16,14 @@ pub struct Activated {
     pub tail: u32,
 }
 
+/// Whether a completed native edit flush has notices to deliver, or lost a gesture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditFlush {
+    Idle,
+    Delivered,
+    Incomplete,
+}
+
 /// A timer a plugin asked the main loop to run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimerRequest {
@@ -76,9 +84,13 @@ pub trait Backend {
     fn close_editor(&mut self);
     /// Finish any pending parameter output from a closed editor before the
     /// helper acknowledges the close or captures its state. Returns whether
-    /// the main loop should forward the resulting notices.
-    fn finish_editor_edits(&mut self) -> Result<bool, String> {
-        Ok(false)
+    /// the main loop should forward the resulting notices, including any accepted prefix.
+    fn finish_editor_edits(&mut self) -> Result<EditFlush, String> {
+        Ok(EditFlush::Idle)
+    }
+    /// A cursor handoff must also drain edits withheld by an open editor's DSP.
+    fn flush_editor_edits(&mut self) -> Result<(), String> {
+        Ok(())
     }
     /// The user resized the window.
     fn editor_resized(&mut self, width: u32, height: u32);

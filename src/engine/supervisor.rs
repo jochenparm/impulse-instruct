@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -491,26 +491,13 @@ pub struct CapturedStates {
     pub states: Vec<Seed>,
     /// Current owners whose helper could only supply a cached or shelved fallback.
     pub unavailable: Vec<(SlotKey, String)>,
-    pub(crate) _hold: Option<Arc<AtomicBool>>,
-}
-
-impl CapturedStates {
-    /// The conductor installed the cursor's destination. Pending input from the
-    /// closed source editor must not become a new edit of that destination.
-    pub fn cursor_applied(&self) {
-        if let Some(hold) = &self._hold {
-            hold.store(true, Ordering::Release);
-        }
-    }
+    pub(crate) _hold: Option<Arc<()>>,
 }
 
 struct SealedSource {
     epoch: u64,
-    hold: Arc<AtomicBool>,
-    revision: u64,
-    /// For each surviving source helper, the prefix observed before the
-    /// conductor installed the destination. Later notices must be delivered.
-    cursor_notices: Vec<(SlotKey, u64, usize)>,
+    hold: Arc<()>,
+    cursor: u64,
     /// Native windows to reopen if the handoff is abandoned.
     editors: Vec<(SlotKey, u64)>,
 }
@@ -996,6 +983,9 @@ struct Slot {
     state: SlotState,
     message: Option<String>,
     helper: Option<HelperClient>,
+    /// The cursor whose native input this helper has started serving.
+    cursor: u64,
+    reapply_params: bool,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
     latency: u32,
@@ -1022,6 +1012,8 @@ impl Slot {
     fn new(strip: StripRef, plugin: &str, name: &str, instance: Option<InsertInstance>) -> Slot {
         Slot {
             helper_instance: 0,
+            cursor: 0,
+            reapply_params: false,
             strip,
             instance,
             plugin: plugin.into(),
@@ -1133,11 +1125,12 @@ impl Slot {
         }
     }
 
-    fn apply_notices(&mut self, key: SlotKey, conductor: &Handle, epoch: u64, now: Instant) {
+    fn apply_notices(&mut self, key: SlotKey, conductor: &Handle, view: &View, now: Instant) {
         let notices = std::mem::take(&mut self.helper.as_mut().expect("running helper").notices);
         let mut closed = false;
         let mut refresh = false;
         let mut completed = Vec::new();
+        let mut restore = BTreeSet::new();
         let sampled = std::mem::take(&mut self.notices_at_scan);
         for (index, notice) in notices.into_iter().enumerate() {
             match notice {
@@ -1151,7 +1144,12 @@ impl Slot {
                     self.dirty_since = Some(now);
                 }
                 Notice::ParamEdit { id, edit } => {
-                    self.dirty_since = Some(now);
+                    if self.gestures.continues_source(id, edit) {
+                        restore.insert(id);
+                    } else {
+                        restore.remove(&id);
+                        self.dirty_since = Some(now);
+                    }
                     if let Some(before) = self.parameters.current(id) {
                         let before =
                             (index >= sampled && !self.parameters.assumed(id)).then_some(before);
@@ -1162,6 +1160,21 @@ impl Slot {
                 }
                 Notice::LatencyChanged { samples } => self.latency = samples,
                 Notice::EditorResized { .. } => {}
+            }
+        }
+        // A release can write its last value inside the plugin even when its
+        // source gesture was retired. Put the destination knob back there too.
+        for id in restore {
+            let known = self.applied.get(&id).copied().or_else(|| {
+                self.parameters
+                    .get(id)
+                    .filter(|p| !p.assumed)
+                    .map(|p| p.value)
+            });
+            if let Some(value) = known
+                && self.parameters.preview(id, value)
+            {
+                self.parameters.project_changed();
             }
         }
         self.gestures.finish(now, closed, &mut completed);
@@ -1182,18 +1195,39 @@ impl Slot {
                 SlotKey::Insert { insert } => Command::SetInsertParam { insert, id, value },
             };
             let label = format!("Set {}", p.name);
-            conductor.user_edit_in(epoch, &label, cmd, before);
+            conductor.native_edit(view, label, cmd, before);
         }
         self.rescan_parameters(refresh);
     }
 
+    /// The helper flushes even without a device callback. Its reply separates
+    /// all source edits from the first edit received on this cursor.
+    fn start_cursor(&mut self, cursor: u64) -> Result<(), String> {
+        if self.cursor != cursor {
+            self.request(Request::FlushEditorEdits, &[])?;
+            let notices = &mut self.helper.as_mut().expect("running helper").notices;
+            self.gestures
+                .cursor_moved(notices.iter().filter_map(|n| match n {
+                    Notice::ParamEdit { id, edit } => Some((*id, *edit)),
+                    _ => None,
+                }));
+            discard_source_notices(notices, notices.len());
+            self.notices_at_scan = 0;
+            self.dirty_since = None;
+            self.cursor = cursor;
+            self.reapply_params = true;
+        }
+        Ok(())
+    }
+
     fn apply_parameters(&mut self, desired: &BTreeMap<u32, f64>) {
-        if desired == &self.applied {
+        let force = std::mem::take(&mut self.reapply_params);
+        if !force && desired == &self.applied {
             return;
         }
         let mut queued = false;
         for (&id, &value) in desired {
-            if self.applied.get(&id) != Some(&value) {
+            if force || self.applied.get(&id) != Some(&value) {
                 queued |= self.parameters.preview(id, value);
             }
         }
@@ -1249,6 +1283,14 @@ impl Slot {
             );
         }
         Ok(state)
+    }
+
+    fn project_state(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self.request(Request::GetStateForProject, &[])? {
+            (Reply::State, bytes) => Ok(Some(bytes)),
+            (Reply::StateUnavailable, _) => Ok(None),
+            (other, _) => Err(format!("unexpected project state reply: {other:?}")),
+        }
     }
 
     /// Give the plugin `state` as the supervisor itself does (a project
@@ -1331,6 +1373,13 @@ pub(crate) fn reported_change_counts(
 /// The persisted slot id can be reused after Undo. Keep the actual insert
 /// allocation with transient states, including after its helper has gone.
 type SlotOwner = (SlotKey, StripRef, String, Option<InsertInstance>);
+
+#[derive(Default)]
+struct SlotStates {
+    states: Vec<Seed>,
+    unavailable: Vec<(SlotKey, String)>,
+}
+
 pub(crate) type SlotSpec<'a> = (StripRef, &'a str, Option<InsertInstance>);
 
 fn owned_slots(slots: BTreeMap<SlotKey, SlotSpec<'_>>) -> Vec<SlotOwner> {
@@ -1470,7 +1519,7 @@ impl State {
         if found.is_empty() {
             return;
         }
-        self.checkpoint(&view.session, &self.feeds());
+        self.checkpoint(view, &self.feeds());
         for key in found {
             self.launch(key);
         }
@@ -1499,13 +1548,26 @@ impl State {
             .into_iter()
             .any(|(key, spec)| self.slots.get(&key).is_none_or(|slot| !slot.matches(&spec)));
         if starts {
-            self.checkpoint(&view.session, &fed);
+            self.checkpoint(view, &fed);
         }
-        self.reconcile(project, &fed);
+        self.reconcile(view, &fed);
+        for slot in self
+            .slots
+            .values_mut()
+            .filter(|s| s.state == SlotState::Running)
+        {
+            if let Err(why) = slot.start_cursor(view.cursor_revision) {
+                log::warn!(
+                    "engine: {} could not finish its source edits: {why}",
+                    slot.name
+                );
+            }
+        }
     }
 
     /// Flush current small plugin sounds before starting another helper.
-    fn checkpoint(&mut self, session: &crate::command::Session, fed: &Feeds) {
+    fn checkpoint(&mut self, view: &View, fed: &Feeds) {
+        let session = &view.session;
         let hook = self
             .before_load
             .lock()
@@ -1537,6 +1599,8 @@ impl State {
             // Reconcile calls this hook before the new revision's mix plan is published.
             if slot.state != SlotState::Running
                 || !slot.matches(&spec)
+                || slot.cursor != view.cursor_revision
+                || slot.reapply_params
                 || desired != Some(&slot.applied)
                 || !slot.parameters.project_applied()
             {
@@ -1710,12 +1774,17 @@ impl State {
     }
 
     /// Start and stop helpers until the project's plugins run.
-    fn reconcile(&mut self, project: &Project, fed: &Feeds) {
-        let wanted = wanted(project, fed);
+    fn reconcile(&mut self, view: &View, fed: &Feeds) {
+        let wanted = wanted(&view.session.project, fed);
         let gone: Vec<SlotKey> = self
             .slots
             .iter()
-            .filter(|(key, slot)| wanted.get(key).is_none_or(|spec| !slot.matches(spec)))
+            .filter(|(key, slot)| {
+                // Losing the track's instrument or live input can make its inserts dormant.
+                // Keep an open editor until the user closes it or its insert is replaced.
+                wanted.get(key).is_none_or(|spec| !slot.matches(spec))
+                    && !(slot.editor && slot.belongs_to(&view.session.project, **key))
+            })
             .map(|(key, _)| *key)
             .collect();
         for key in gone {
@@ -1723,7 +1792,7 @@ impl State {
         }
         for (key, (strip, plugin, instance)) in wanted {
             if !self.slots.contains_key(&key) {
-                self.start(key, strip, plugin, instance);
+                self.start(key, strip, plugin, instance, view.cursor_revision);
             }
         }
     }
@@ -1764,10 +1833,12 @@ impl State {
         strip: StripRef,
         plugin: &str,
         instance: Option<InsertInstance>,
+        cursor: u64,
     ) {
         let entry = self.registry.get(plugin);
         let name = entry.as_ref().map_or(plugin, |e| e.desc.name.as_str());
         let mut slot = Slot::new(strip, plugin, name, instance);
+        slot.cursor = cursor;
         let shelved = self.shelf.iter().rposition(|((k, s, p, instance), _)| {
             *k == key && *s == strip && p == plugin && *instance == slot.instance
         });
@@ -1960,9 +2031,13 @@ impl State {
                 rebuild.insert(slot.strip);
                 continue;
             }
+            if slot.cursor != view.cursor_revision {
+                continue;
+            }
             let now = Instant::now();
-            slot.apply_notices(*key, &self.conductor, epoch, now);
+            slot.apply_notices(*key, &self.conductor, view, now);
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
+                && slot.parameters.project_applied()
                 && epoch == view.epoch()
                 && slot.belongs_to(&view.session.project, *key)
                 && same_snapshot(view, &self.conductor.view())
@@ -2261,7 +2336,12 @@ impl State {
         // A request made for a project that is no longer open: once the
         // conductor has opened another, the slot it names is that one's.
         let view = self.conductor.view();
-        if self.opened.unwrap_or(0) != view.epoch() {
+        if self.opened.unwrap_or(0) != view.epoch()
+            || self
+                .slots
+                .values()
+                .any(|s| s.state == SlotState::Running && s.cursor != view.cursor_revision)
+        {
             self.sync(&view, &self.feeds());
         }
         let sealed = self.source_sealed(&view);
@@ -2421,32 +2501,14 @@ impl State {
         let Some(seal) = &mut self.sealed else {
             return false;
         };
-        if seal.epoch == view.epoch() && Arc::strong_count(&seal.hold) > 1 {
-            if seal.revision == view.session.project.rev {
-                for (key, instance, received) in &mut seal.cursor_notices {
-                    if let Some(slot) = self.slots.get_mut(key)
-                        && slot.helper_instance == *instance
-                        && let Some(helper) = &mut slot.helper
-                        && helper.poll_notices().is_ok()
-                        && same_snapshot(view, &self.conductor.view())
-                    {
-                        *received = helper.notices.len();
-                    }
-                }
-            }
+        if seal.epoch == view.epoch()
+            && seal.cursor == view.cursor_revision
+            && Arc::strong_count(&seal.hold) > 1
+        {
             return true;
         }
         let seal = self.sealed.take().expect("checked above");
         if seal.epoch == view.epoch() {
-            if seal.hold.load(Ordering::Acquire) {
-                for (key, instance, received) in seal.cursor_notices {
-                    if let Some(slot) = self.slots.get_mut(&key)
-                        && slot.helper_instance == instance
-                    {
-                        slot.discard_native_edits(received);
-                    }
-                }
-            }
             for (key, instance) in seal.editors {
                 let title = self.title(key);
                 if let Some(slot) = self.slots.get_mut(&key)
@@ -2478,20 +2540,22 @@ impl State {
             at,
             CaptureAt::CursorMove | CaptureAt::Switch | CaptureAt::Close
         ) {
-            let guard = Arc::new(AtomicBool::new(false));
+            let guard = Arc::new(());
             let seal = self.sealed.insert(SealedSource {
                 epoch,
                 hold: Arc::clone(&guard),
-                revision,
-                cursor_notices: Vec::new(),
+                cursor: view.cursor_revision,
                 editors: Vec::new(),
             });
             for (key, slot) in &mut self.slots {
-                if slot.editor {
+                if at == CaptureAt::CursorMove && slot.state == SlotState::Running {
+                    slot.request(Request::FlushEditorEdits, &[])?;
+                } else if slot.editor {
                     // A helper can close the window and then fail its final flush.
                     // Return that editor to the source if the handoff is canceled.
                     seal.editors.push((*key, slot.helper_instance));
-                    slot.close_editor()?;
+                    slot.request(Request::CloseEditorForProject, &[])?;
+                    slot.editor = false;
                 }
             }
             hold = Some(guard);
@@ -2499,30 +2563,12 @@ impl State {
         // Capture without consuming a pending dirty report. A failed disk write must
         // leave the quiet observer able to publish the same edit to the source.
         let slots = owned_slots(all_slots(&view.session.project));
-        let unavailable = slots
-            .iter()
-            .filter(|(key, strip, plugin, instance)| {
-                !self.slots.get(key).is_some_and(|slot| {
-                    slot.state == SlotState::Running
-                        && slot.matches(&(*strip, plugin, instance.clone()))
-                })
-            })
-            .map(|(key, _, plugin, _)| (*key, plugin.clone()))
-            .collect();
-        let states = self.states_of(&slots, CaptureMode::Boundary)?;
+        let SlotStates {
+            states,
+            unavailable,
+        } = self.states_of(&slots, CaptureMode::Boundary)?;
         if !same_snapshot(view, &self.conductor.view()) {
             return Err("the project changed during plugin capture".into());
-        }
-        if at == CaptureAt::CursorMove {
-            let seal = self.sealed.as_mut().expect("cursor source is sealed");
-            seal.cursor_notices = self
-                .slots
-                .iter()
-                .filter_map(|(key, slot)| {
-                    let helper = slot.helper.as_ref()?;
-                    Some((*key, slot.helper_instance, helper.notices.len()))
-                })
-                .collect();
         }
         Ok(CapturedStates {
             epoch,
@@ -2557,6 +2603,7 @@ impl State {
                 CaptureMode::BestEffort
             },
         )
+        .map(|capture| capture.states)
     }
 
     /// See [`Supervisor::last_known_states`].
@@ -2608,51 +2655,56 @@ impl State {
             Some(opened) if opened > rev => Err(format!(
                 "another project was opened (revision {opened}) after revision {rev}"
             )),
-            _ => self.states_of(slots, CaptureMode::BestEffort),
+            _ => self
+                .states_of(slots, CaptureMode::BestEffort)
+                .map(|capture| capture.states),
         }
     }
 
-    /// The state of each plugin `slots` names: a running one's captured
-    /// now, another's last one, a removed one's from the shelf.  A plugin
-    /// with no state yet, or one that keeps none, is left out: it starts
-    /// with its defaults.  A running plugin that does not give its state
-    /// fails a save or a boundary; a best-effort capture uses its last state.
-    fn states_of(&mut self, slots: &[SlotOwner], mode: CaptureMode) -> Result<Vec<Seed>, String> {
-        let mut states = Vec::new();
+    /// Keep unavailable owners distinct from a helper that confirmed an empty state.
+    fn states_of(&mut self, slots: &[SlotOwner], mode: CaptureMode) -> Result<SlotStates, String> {
+        let mut capture = SlotStates::default();
         for owner @ (key, strip, plugin, instance) in slots {
-            let state = match self.slots.get_mut(key) {
-                Some(slot)
-                    if slot.strip == *strip
-                        && slot.plugin == *plugin
-                        && slot.instance == *instance =>
-                {
-                    match slot.state {
-                        // A save settles what a plugin reported; the autosave, a
-                        // checkpoint or a bounce leaves it to the quiet check.
-                        SlotState::Running => match slot.capture(if self.sealed.is_some() {
+            let mut slot = self.slots.get_mut(key).filter(|slot| {
+                slot.strip == *strip && slot.plugin == *plugin && slot.instance == *instance
+            });
+            if let Some(running) = slot.as_deref_mut()
+                && running.state == SlotState::Running
+            {
+                let live = if mode == CaptureMode::Boundary {
+                    running.project_state()
+                } else {
+                    running
+                        .capture(if self.sealed.is_some() {
                             CaptureMode::Boundary
                         } else {
                             mode
-                        }) {
-                            Ok(state) => (!state.is_empty()).then_some(state),
-                            Err(why) if mode != CaptureMode::BestEffort => {
-                                return Err(format!("{} did not give its state: {why}", slot.name));
-                            }
-                            Err(why) => {
-                                log::warn!("engine: {} gives its last state: {why}", slot.name);
-                                slot.saved.clone()
-                            }
-                        },
-                        _ => slot.saved.clone().or_else(|| self.shelved(owner)),
+                        })
+                        .map(Some)
+                };
+                match live {
+                    Ok(Some(state)) => {
+                        if !state.is_empty() {
+                            capture.states.push((*key, plugin.clone(), state));
+                        }
+                        continue;
                     }
+                    Ok(None) => {}
+                    Err(why) if mode != CaptureMode::BestEffort => {
+                        return Err(format!("{} did not give its state: {why}", running.name));
+                    }
+                    Err(why) => log::warn!("engine: {} gives its last state: {why}", running.name),
                 }
-                _ => self.shelved(owner),
-            };
-            if let Some(state) = state {
-                states.push((*key, plugin.clone(), state));
+            }
+            capture.unavailable.push((*key, plugin.clone()));
+            let saved = slot
+                .and_then(|slot| slot.saved.clone())
+                .or_else(|| self.shelved(owner));
+            if let Some(state) = saved {
+                capture.states.push((*key, plugin.clone(), state));
             }
         }
-        Ok(states)
+        Ok(capture)
     }
 
     /// A plugin window's title: its strip and the plugin.
@@ -2913,7 +2965,7 @@ mod settled_tests {
         slot.apply_notices(
             SlotKey::Instrument { track },
             &handle,
-            handle.view().epoch(),
+            &handle.view(),
             Instant::now(),
         );
         let value = || {

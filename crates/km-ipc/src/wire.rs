@@ -58,9 +58,13 @@ pub enum Request {
         cpu: Option<u16>,
     },
     Deactivate,
+    /// Deliver the current native edit prefix without closing its window.
+    FlushEditorEdits,
     GetParams,
     /// Reply blob = the plugin's state.
     GetState,
+    /// A project may keep its last known bytes if the native edit stream lost events.
+    GetStateForProject,
     /// Request blob = a state from `GetState`.
     SetState,
     OpenEditor {
@@ -70,6 +74,8 @@ pub enum Request {
         restored: bool,
     },
     CloseEditor,
+    /// Close for a project handoff even when GetStateForProject must use its fallback.
+    CloseEditorForProject,
     /// The presets the plugin exposes.
     Presets,
     /// Load one of them by its id.
@@ -94,6 +100,8 @@ pub enum Reply {
         params: Vec<ParamInfo>,
     },
     State,
+    /// Only returned to GetStateForProject. An empty State still means explicitly stateless.
+    StateUnavailable,
     EditorOpened {
         width: u32,
         height: u32,

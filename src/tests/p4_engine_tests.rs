@@ -97,6 +97,22 @@ fn editor_gestures_finish_once_on_end_quiet_or_window_close() {
 }
 
 #[test]
+fn history_move_retires_held_gestures_until_release_or_a_fresh_press() {
+    let mut g = Gestures::default();
+    let now = Instant::now();
+    g.edit(1, Edit::Begin, Some(0.1), now);
+    g.cursor_moved([(2, Edit::Begin), (2, Edit::Value(0.3))].into_iter());
+    for id in [1, 2] {
+        g.edit(id, Edit::Value(0.8), Some(0.2), now);
+        assert_eq!(g.edit(id, Edit::End, None, now), None);
+    }
+    g.cursor_moved([(1, Edit::Begin)].into_iter());
+    g.edit(1, Edit::Begin, Some(0.2), now);
+    g.edit(1, Edit::Value(0.8), None, now);
+    assert_eq!(g.edit(1, Edit::End, None, now), Some((1, Some(0.2), 0.8)));
+}
+
+#[test]
 fn a_value_is_only_assumed_until_the_host_sends_one() {
     let assumed = ParamInfo {
         assumed: true,
