@@ -1,6 +1,6 @@
 // ─── tests/api_projects_tests.rs ─────────────────────────────────────────────
 // Projects by name over HTTP and MCP (src/api/projects.rs, src/api/mcp.rs)
-// and through the Producer's tools (src/agent/tools.rs): names only, every
+// and through the Producer's tools (src/agent/tools/projects.rs): names only, every
 // project always saved, and the handle's refusals passed on unchanged.
 
 use std::path::PathBuf;

@@ -1,5 +1,5 @@
 // ─── tests/agent_tests.rs ─────────────────────────────────────────────────────
-// A whole Producer turn (src/agent/mod.rs) against a real conductor, with a
+// A whole Producer turn (src/agent/turns.rs) against a real conductor, with a
 // scripted or keyword-driven stand-in for the model.  No network.
 
 use std::sync::atomic::AtomicBool;
