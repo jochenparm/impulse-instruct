@@ -36,7 +36,8 @@ fn ci_next_stage_room() {
     let panels: Vec<_> = ["browser", "band", "detail"]
         .map(|p| {
             let id = format!("layout.panel.{p}");
-            (id.clone(), app.by_id(&id).toggled)
+            let control = app.by_id(&id);
+            (id, (control.toggled, control.disabled))
         })
         .into();
     app.click(&app.by_id("view.stage"));
@@ -54,7 +55,7 @@ fn ci_next_stage_room() {
             .all(|(id, _)| t.by_id(id).is_some_and(|node| node.disabled))
             .then_some(())
     });
-    for (id, before) in &panels {
+    for (id, (before, _)) in &panels {
         let control = app.by_id(id);
         app.click(&control);
         assert_eq!(app.by_id(id).toggled, *before);
@@ -243,9 +244,9 @@ fn ci_next_stage_room() {
     app.until("the previous panel arrangement returns", 5.0, |a| {
         let t = a.tree();
         (t.by_id("view.scenes")?.toggled == Some(true)
-            && panels.iter().all(|(id, enabled)| {
+            && panels.iter().all(|(id, before)| {
                 t.by_id(id)
-                    .is_some_and(|n| !n.disabled && n.toggled == *enabled)
+                    .is_some_and(|n| (n.toggled, n.disabled) == *before)
             }))
         .then_some(())
     });
