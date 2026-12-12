@@ -252,6 +252,7 @@ fn the_placement_gates_the_envelope_at_each_loop_and_its_trim_releases_it() {
 #[test]
 fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
     use crate::clock::send_midi;
+    use crate::model::routing::Msg;
     use std::time::Instant;
 
     let mut snapshot = snap(120.0, 0.0, 128, vec![]);
@@ -267,12 +268,24 @@ fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
         vel: 111,
     });
     let up = key(EventKind::NoteOff { pitch: 60 });
+    let high = key(EventKind::NoteOn { pitch: 72, vel: 80 });
+    let cut = |controller| {
+        key(EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller,
+            value: 0,
+        })
+        .unwrap())
+    };
 
     for input in [
         &[down, up][..],
         &[up, down],
         &[down, up, loud],
         &[down, up, loud, up],
+        &[down, cut(120)],
+        &[high, down, cut(123), loud],
+        &[cut(123), high, cut(120), down],
     ] {
         for frames in [1, 128] {
             for plan in [7, 8] {
@@ -308,6 +321,54 @@ fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_channel_release_ends_only_its_tracks_envelope() {
+    use crate::model::routing::Msg;
+    let mut snapshot = snap(120., 0., 128, vec![]);
+    lanes(&mut snapshot, Shape::Envelope);
+    for (track, controller, held) in [
+        (0, 120, false),
+        (0, 123, false),
+        (1, 123, true),
+        (0, 121, true),
+    ] {
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(64);
+        let down = EventKind::NoteOn { pitch: 60, vel: 77 };
+        let release = EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller,
+            value: 0,
+        })
+        .unwrap();
+        let live = [(0, down), (track, release)]
+            .into_iter()
+            .map(|(track, kind)| {
+                (
+                    snapshot.epoch,
+                    OutEvent {
+                        frame: 0,
+                        track: TrackId(track),
+                        kind,
+                    },
+                )
+            });
+        render_with_live(&snapshot, None, &mut state, 16, 1920., &mut out, live);
+        render_block(&snapshot, None, &mut state, 16, 1920., &mut out);
+        assert_eq!(
+            out.as_slice().iter().any(|e| matches!(
+                e.kind,
+                EventKind::ModCc {
+                    value: Some(1..),
+                    ..
+                }
+            )),
+            held,
+            "track {track} CC{controller}"
+        );
     }
 }
 
