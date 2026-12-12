@@ -145,6 +145,20 @@ fn control(response: egui::Response, id: &str, name: &str) -> egui::Response {
     response
 }
 
+/// Keep the roll usable when the side panels leave little room for its toolbar.
+/// A narrow toolbar scrolls sideways rather than growing by one line per word.
+fn toolbar(ui: &mut Ui, id: &str, controls: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                controls(ui);
+            });
+        });
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     state: &mut WindowState,
@@ -209,7 +223,7 @@ pub(super) fn show(
                 ..Default::default()
             })
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                toolbar(ui, "clip.header", |ui| {
                     super::tabs(ui, selection, view, track, tick);
                     editors.header.name(ui, &ctx);
                     super::note(ui, &track.name);
@@ -292,7 +306,6 @@ pub(super) fn show(
                                 }
                             });
                         control(combo.response, &ctx.id("view.grid"), "Snap grid");
-                        editors.roll.tools.show(ui, &ctx);
                     }
                     let zoom = &mut state.roll_zoom;
                     control(
@@ -310,6 +323,9 @@ pub(super) fn show(
                 });
                 match editors.mode {
                     Mode::Roll => {
+                        toolbar(ui, "clip.pitch_tools", |ui| {
+                            editors.roll.tools.show(ui, &ctx)
+                        });
                         editors
                             .roll
                             .show(ui, &ctx, viewport, &mut state.roll_zoom, *grid)
