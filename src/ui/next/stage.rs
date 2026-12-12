@@ -925,11 +925,26 @@ mod tests {
             assert!(sent.try_recv().is_err(), "queued press stopped the new jam");
         }
 
+        // Egui can still report Stop as clicked when a second, complete
+        // click on empty Stage space follows the old release in the batch.
+        draw(press(at));
+        workspace.agent.show(|s| s.jam_generation = 9);
+        draw(vec![]);
+        let empty = at - vec2(0.0, 100.0);
+        let mut events = release(at);
+        events.extend(press(empty));
+        events.extend(release(empty));
+        draw(events);
+        assert!(
+            sent.try_recv().is_err(),
+            "click in empty space stopped the jam"
+        );
+
         draw(press(at));
         draw(release(at));
         assert!(matches!(
             sent.try_recv(),
-            Ok(Input::Jam(false, Some((epoch, 7)))) if epoch == view.epoch()
+            Ok(Input::Jam(false, Some((epoch, 9)))) if epoch == view.epoch()
         ));
     }
 
