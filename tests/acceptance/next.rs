@@ -320,7 +320,11 @@ fn ci_window_menus_and_shortcuts() {
     app.click(&app.by_id("menu.file"));
     app.click(&app.by_id("menu.file.setup"));
     app.until("audio setup opens in Studio", 5.0, |app| {
-        (app.tree().by_id("view.studio")?.toggled == Some(true)).then_some(())
+        let tree = app.tree();
+        (tree.by_id("view.studio")?.toggled == Some(true)
+            && tree.by_id("studio.audio")?.toggled == Some(true)
+            && tree.by_id("studio.audio.output").is_some())
+        .then_some(())
     });
 }
 
