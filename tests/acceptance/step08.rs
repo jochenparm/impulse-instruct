@@ -138,3 +138,81 @@ fn ci_08_projects() {
     // -2 to 2.
     projects(&app, SINE, |p| p["name"] == "octave", 4);
 }
+
+#[test]
+#[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
+fn ci_08_first_commit() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // Hold the real writer at commit-tree on this app's private PATH.
+    let bin = crate::report::run_dir()
+        .join(crate::report::scenario_name())
+        .join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let hold = fs::File::create(bin.join("hold")).unwrap();
+    hold.lock().unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+dir=${0%/*}
+for arg do
+    if [ "$arg" = commit-tree ]; then
+        touch "$dir/waiting"
+        flock -w 20 "$dir/hold" true || exit 1
+        if [ -f "$dir/reject" ]; then
+            echo 'first commit refused' >&2
+            exit 1
+        fi
+    fi
+done
+PATH=${PATH#*:} exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let app = App::start(Opts::default());
+    app.until("the first commit to reach Git", 30.0, |_| {
+        bin.join("waiting").exists().then_some(())
+    });
+    assert!(
+        app.dir
+            .join("data/projects/Untitled/project.json")
+            .is_file()
+    );
+    assert_eq!(current(&app)["history_pending"], true);
+    assert_eq!(app.by_id("history.pending").name(), Some("History pending"));
+    submit(&app, json!([{ "cmd": "set_tempo", "bpm": 101.0 }]));
+    submit(&app, json!([{ "cmd": "add_track", "name": "Lead" }]));
+    assert_eq!(tempo(&app), Some(101.0));
+
+    let reject = bin.join("reject");
+    fs::write(&reject, "").unwrap();
+    drop(hold);
+    assert!(
+        app.by_id("project.status.error")
+            .name()
+            .unwrap()
+            .contains("first commit refused")
+    );
+    fs::remove_file(reject).unwrap();
+    app.until("history to catch up", 30.0, |a| {
+        let status = current(a);
+        (status["history_enabled"] == true
+            && status["history_pending"] == false
+            && status["error"].is_null()
+            && a.tree().by_id("history.pending").is_none())
+        .then_some(())
+    });
+    let (status, body) = app.post("/api/projects/checkpoint", json!({ "name": "First take" }));
+    assert_eq!(status, 200, "{body}");
+    app.restart();
+    assert_eq!(tempo(&app), Some(101.0));
+    assert_eq!(current(&app)["checkpoints"], json!(["First take"]));
+    assert_eq!(tracks(&app), 1);
+    app.click(&app.by_id("history.undo"));
+    app.until("Undo keeps the earlier tempo edit", 10.0, |a| {
+        (tracks(a) == 0 && tempo(a) == Some(101.0)).then_some(())
+    });
+}

@@ -258,7 +258,7 @@ impl Projects {
             self.title = title;
         }
         let checkpoint_refusal = status.checkpoint_refusal();
-        let history_off = (!status.history_enabled).then(|| {
+        let history_off = (!status.history_enabled && !status.history_pending).then(|| {
             status
                 .history_off_reason
                 .unwrap_or_else(|| CHECKPOINT_NEEDS_GIT.to_owned())

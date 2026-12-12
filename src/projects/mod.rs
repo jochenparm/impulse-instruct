@@ -39,6 +39,7 @@ pub struct Status {
     pub name: String,
     pub busy: bool,
     pub history_enabled: bool,
+    pub history_pending: bool,
     pub history_off_reason: Option<String>,
     pub checkpoints: Vec<String>,
     pub error: Option<String>,
@@ -50,6 +51,9 @@ impl Status {
     pub(crate) fn checkpoint_refusal(&self) -> Option<String> {
         if self.error.as_deref() == Some(journal::WRITER_STOPPED) {
             return self.error.clone();
+        }
+        if self.history_pending {
+            return Some("Waiting for the first project commit.".into());
         }
         (!self.history_enabled).then(|| match &self.history_off_reason {
             Some(why) if why != CHECKPOINT_NEEDS_GIT => format!("{why}\n{CHECKPOINT_NEEDS_GIT}"),
@@ -181,6 +185,7 @@ impl Handle {
             name: folder.name.clone(),
             busy: self.0.busy.load(Ordering::Acquire),
             history_enabled: state.history_enabled,
+            history_pending: state.history_pending,
             history_off_reason: state.history_off_reason,
             checkpoints: state.checkpoints,
             error: folder
@@ -486,6 +491,29 @@ fn close_reopens_the_saved_project_while_both_lock_descriptors_are_inherited() {
     assert_eq!(status.name, name);
     assert_eq!(status.error, None);
     assert_eq!(bpm, 149.0);
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_folder_survives_exit_before_its_first_commit_even_without_git() {
+    let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let stage = recovery::staging_dir(&home).unwrap();
+    let mut initial = Content::default();
+    initial.project.tempo.bpm = 137.0;
+    let writer = journal::Journal::stage(stage, &initial, "Recovered autosave").unwrap();
+    let folder = home.join("Recovered");
+    writer.rename_to(&folder).unwrap();
+    assert!(writer.status().history_pending);
+    assert!(recovery::try_lock_folder(&folder).is_err());
+    writer.finish(None, lifecycle::WAIT).unwrap();
+    assert!(!folder.join(".git").exists());
+    let recovered = recovery::reopen_repo_with(&folder, &home.join("missing-git"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.content.project.tempo.bpm, 137.0);
+    assert_eq!(recovered.label, "Recovered autosave");
+    assert!(!transaction::has_pending(&folder).unwrap());
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(test)]
