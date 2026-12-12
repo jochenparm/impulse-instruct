@@ -129,10 +129,24 @@ impl ClipView<'_> {
 
     fn playhead(&self, ui: &Ui, rect: Rect, axis: Axis) {
         if let Some(tick) = self.playhead {
+            let x = axis.x(tick);
             ui.painter_at(rect).vline(
-                axis.x(tick),
+                x,
                 rect.y_range(),
                 Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+            );
+            let bounds = Rect::from_center_size(
+                egui::pos2(x, rect.center().y),
+                egui::vec2(tokens::STROKE_WIDTH, rect.height()),
+            )
+            .intersect(rect);
+            time::described(
+                ui,
+                ("clip.playhead", self.clip.id),
+                format_args!("clip.{}.playhead", self.clip.id.0),
+                || format!("Clip tick {tick}"),
+                bounds,
+                |node| node.set_role(egui::accesskit::Role::Label),
             );
         }
     }
@@ -157,10 +171,11 @@ pub(super) fn show(
     let Some((track, clip)) = project.clip(clip_id).filter(|(t, _)| t.id == track_id) else {
         return;
     };
-    let playhead = view
-        .active_at(track_id, tick.max(0.0) as u64)
-        .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
-        .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len)) as u32);
+    let playhead = if playing {
+        view.clip_phase_at(track_id, clip, tick.max(0.0) as u64)
+    } else {
+        None
+    };
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
