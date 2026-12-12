@@ -984,4 +984,83 @@ mod held_live_keys {
         block(8, 8, &[], &[PRESS]);
         block(8, 8, &[], &[]);
     }
+
+    #[test]
+    fn a_held_key_starts_once_after_a_full_release_block_even_if_pressed_again() {
+        use crate::clock::EVENTS;
+
+        let mut snapshot = snap(120.0, 0.0, BAR, vec![n(0, 0, 1, 41)]);
+        snapshot.epoch = 8;
+        let held = OutEvent {
+            frame: 0,
+            track: TrackId(1),
+            kind: PRESS,
+        };
+        let louder = OutEvent { kind: LOUD, ..held };
+        let lift = OutEvent { kind: UP, ..held };
+
+        for capacity in [2, EVENTS] {
+            let other_keys = |down| {
+                (0..capacity - 1).map(move |i| {
+                    let pitch = (i % 128) as u8;
+                    OutEvent {
+                        frame: 0,
+                        track: TrackId(2 + (i / 128) as u32),
+                        kind: if down {
+                            EventKind::NoteOn { pitch, vel: 50 }
+                        } else {
+                            EventKind::NoteOff { pitch }
+                        },
+                    }
+                })
+            };
+            for repeat in [None, Some(louder)] {
+                let mut state = RenderState::default();
+                let mut out = Events::with_capacity(capacity);
+                let mut block = |state: &mut RenderState, plan, input: &[OutEvent]| {
+                    out.set_mix_plan(plan);
+                    let live = input.iter().map(|&e| (snapshot.epoch, e));
+                    render_with_live(&snapshot, None, state, 64, RATE, &mut out, live);
+                    let midi = out
+                        .midi_events(snapshot.epoch, None)
+                        .map(|(_, e)| e)
+                        .collect::<Vec<_>>();
+                    let plugin = out.for_mix_plan(plan, snapshot.epoch, None).to_vec();
+                    (midi, plugin)
+                };
+
+                let (midi, plugin) = block(&mut state, 7, &[held]);
+                assert_eq!(midi, [held]);
+                assert!(plugin.is_empty());
+                // The roll starts in the last slot. Its release must wait until the plan changes.
+                state.play_from(0.0);
+                let (midi, plugin) = block(&mut state, 7, &other_keys(true).collect::<Vec<_>>());
+                assert_eq!(midi.len(), capacity);
+                assert!(plugin.is_empty());
+
+                let live = other_keys(false).chain(repeat).collect::<Vec<_>>();
+                let (midi, plugin) = block(&mut state, 8, &live);
+                let roll_up = OutEvent {
+                    frame: 0,
+                    track: TrackId(0),
+                    kind: EventKind::NoteOff { pitch: 41 },
+                };
+                let releases = [roll_up]
+                    .into_iter()
+                    .chain(other_keys(false))
+                    .collect::<Vec<_>>();
+                assert_eq!(midi, releases);
+                assert_eq!(plugin, releases);
+
+                let (midi, plugin) = block(&mut state, 8, &[]);
+                assert!(midi.is_empty());
+                assert_eq!(plugin, [held], "capacity {capacity}, repeat {repeat:?}");
+                let (midi, plugin) = block(&mut state, 8, &[]);
+                assert!(midi.is_empty() && plugin.is_empty());
+                let (midi, plugin) = block(&mut state, 8, &[lift]);
+                assert_eq!(midi, [lift]);
+                assert_eq!(plugin, [lift]);
+            }
+        }
+    }
 }

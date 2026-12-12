@@ -414,6 +414,7 @@ impl Events {
             self.waiting_epoch = epoch;
         }
         let waiting = self.plan_epoch.is_some_and(|plan| plan < epoch);
+        let first_live = self.list.len();
         for (owner, event) in live {
             if owner != epoch {
                 let releases = matches!(event.kind, EventKind::NoteOff { .. })
@@ -428,7 +429,8 @@ impl Events {
                 }
                 continue;
             }
-            if waiting || !self.waiting_keys.is_empty() {
+            let press = matches!(event.kind, EventKind::NoteOn { vel: 1.., .. });
+            if waiting || (!press && !self.waiting_keys.is_empty()) {
                 self.update_waiting_key(event, waiting);
             }
             if !pending_offs.is_empty() && matches!(event.kind, EventKind::NoteOn { .. }) {
@@ -453,6 +455,18 @@ impl Events {
         self.list.extend_from_slice(&self.live_attacks[..take]);
         self.dropped += (self.live_attacks.len() - take) as u32;
         self.live_attacks.clear();
+
+        // A release cancels a held key immediately. A repeated press on the
+        // arriving plan replaces it only if the press survived admission.
+        // Sequenced attacks have not yet been added to this block.
+        if self.plan_epoch == Some(epoch) && !self.waiting_keys.is_empty() {
+            for i in first_live..self.list.len() {
+                let event = self.list[i];
+                if matches!(event.kind, EventKind::NoteOn { vel: 1.., .. }) {
+                    self.update_waiting_key(event, false);
+                }
+            }
+        }
     }
 
     /// Order by frame; at one frame notes end first, then parameters
