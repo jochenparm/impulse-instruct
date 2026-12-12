@@ -11,6 +11,7 @@
 //! [`Handle::open`] replaces the whole session with another project: the
 //! only thing that carries over is the revision count.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1072,7 +1073,8 @@ struct CommitOptions<'a> {
     from_tick: Option<u64>,
     matches: Option<&'a dyn Fn(&Project) -> bool>,
     stopped: Option<&'a AtomicBool>,
-    tracks: &'a [Arc<()>],
+    /// What the tracks the transaction adds are given, as for [`Queued::tracks`].
+    tracks: Option<&'a mut Vec<Arc<()>>>,
 }
 
 /// What `schedule` is given: the transaction, where to answer, what it is
@@ -1091,9 +1093,10 @@ struct Queued {
     expect: Option<Vec<Created>>,
     /// Its request's stop, if it said so.
     stopped: Option<Arc<AtomicBool>>,
-    /// The allocations of the tracks it adds, in order: every preview of the
-    /// bar and the landing give them, so a queued track is one track throughout.
-    tracks: Vec<Arc<()>>,
+    /// The allocations of the tracks it adds, in project order, from its first
+    /// preview: every later preview and the landing give them, so a queued
+    /// track is one track throughout, whatever its id.
+    tracks: RefCell<Vec<Arc<()>>>,
 }
 
 struct BarSwitch {
@@ -1205,15 +1208,19 @@ pub fn next_bar(tick: f64, bar_ticks: u32) -> u64 {
     ((tick / bar).floor() + 1.0) as u64 * u64::from(bar_ticks)
 }
 
-/// Give the tracks a transaction added (`created`) the allocations `tracks`, in order.
-fn adopt_track_allocations(project: &mut Project, created: &[Created], tracks: &[Arc<()>]) {
-    let added = created.iter().filter_map(|c| match c {
-        Created::Track(id) => Some(*id),
-        _ => None,
+/// Give the tracks `after` holds and `before` does not, in their order, the
+/// allocations in `tracks`; a track beyond them adds its own to `tracks`.
+fn adopt_track_allocations(before: &Project, after: &mut Project, tracks: &mut Vec<Arc<()>>) {
+    let added = after.tracks.iter_mut().filter(|t| {
+        !before
+            .tracks
+            .iter()
+            .any(|b| Arc::ptr_eq(&b.allocation, &t.allocation))
     });
-    for (id, allocation) in added.zip(tracks) {
-        if let Some(track) = project.tracks.iter_mut().find(|t| t.id == id) {
-            Arc::make_mut(track).allocation = allocation.clone();
+    for (at, track) in added.enumerate() {
+        match tracks.get(at) {
+            Some(allocation) => Arc::make_mut(track).allocation = allocation.clone(),
+            None => tracks.push(track.allocation.clone()),
         }
     }
 }
@@ -1633,18 +1640,12 @@ impl Conductor {
                 )
             });
         if playing && on_bar {
-            let tracks = tx
-                .cmds
-                .iter()
-                .filter(|cmd| matches!(cmd, Command::AddTrack { .. }))
-                .map(|_| Arc::default())
-                .collect();
             self.pending.push_back(Queued {
                 tx,
                 reply,
                 expect,
                 stopped,
-                tracks,
+                tracks: RefCell::default(),
             });
             self.pending_bar = Some(self.bar_target(tick).0);
             self.publish();
@@ -1799,7 +1800,7 @@ impl Conductor {
                     bar: target,
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
-                    tracks: &tracks,
+                    tracks: Some(&mut tracks.into_inner()),
                     ..Default::default()
                 },
             );
@@ -1986,7 +1987,7 @@ impl Conductor {
         at_tick: u64,
         gesture_start: Option<f64>,
         expect: Option<&[Created]>,
-        tracks: &[Arc<()>],
+        tracks: &mut Vec<Arc<()>>,
     ) -> Result<(Session, Applied), Refusal> {
         let mut before = session.clone();
         self.check_plugins(tx, &mut before.project, gesture_start)?;
@@ -1994,7 +1995,7 @@ impl Conductor {
         if expect.is_some_and(|ids| ids != applied.created) {
             return Err(Refusal::Invalid(IDS_MOVED.into()));
         }
-        adopt_track_allocations(&mut applied.session.project, &applied.created, tracks);
+        adopt_track_allocations(&session.project, &mut applied.session.project, tracks);
         self.keep_knobs(tx, &mut before.project);
         self.keep_knobs(tx, &mut applied.session.project);
         Ok((before, applied))
@@ -2039,6 +2040,8 @@ impl Conductor {
             stopped,
             tracks,
         } = options;
+        let mut added = Vec::new();
+        let tracks = tracks.unwrap_or(&mut added);
         let (playing, tick) = self.shared.clock.get();
         let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
         let result = match stopped.is_some_and(|s| s.load(Ordering::Acquire)) {
@@ -2140,21 +2143,15 @@ impl Conductor {
                         target.allocation.clone_from(&source.allocation);
                     }
                 }
-                // A track, insert or bus created in both snapshots has one identity,
-                // even where the queued bar numbered it differently.
+                // The tracks it added are the same tracks in both, whatever their ids.
+                adopt_track_allocations(
+                    &switch.before.project,
+                    &mut replay.session.project,
+                    tracks,
+                );
+                // An insert or bus created in both snapshots has one runtime identity.
                 for (actual, earlier) in applied.created.iter().zip(&replay.created) {
-                    if let (Created::Track(id), Created::Track(earlier)) = (actual, earlier)
-                        && let Some(track) = self.session.project.track(*id)
-                        && let Some(before) = replay
-                            .session
-                            .project
-                            .tracks
-                            .iter_mut()
-                            .find(|t| t.id == *earlier)
-                    {
-                        Arc::make_mut(before).allocation = track.allocation.clone();
-                    } else if let (Created::Insert(id), Created::Insert(earlier)) =
-                        (actual, earlier)
+                    if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
                         && let Some((_, _, insert)) = self.session.project.insert(*id)
                         && let Some(slot) = replay.session.project.insert_mut(*earlier)
                     {
@@ -2339,6 +2336,7 @@ impl Conductor {
                 tx, expect, tracks, ..
             } in &self.pending
             {
+                let tracks = &mut tracks.borrow_mut();
                 if let Ok((_, applied)) =
                     self.prepare(&session, tx, landing_bar, None, expect.as_deref(), tracks)
                 {
