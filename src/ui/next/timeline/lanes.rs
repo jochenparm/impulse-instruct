@@ -234,9 +234,6 @@ impl Timeline {
                 }
             }
         }
-        if let Some(t) = future {
-            preview(ui, axis, t, Some(track), frame.preview_color(t));
-        }
         if let Items::Time { tracks, start, end } = &selection.items
             && tracks.contains(&track.id)
             && let Some(area) = interval(axis, lane, *start as f64, *end as f64)
@@ -367,20 +364,35 @@ fn resize_grip(visible: Rect, end: f32) -> Option<Rect> {
 }
 
 pub(super) fn preview(
-    ui: &Ui,
+    ui: &mut Ui,
     axis: Axis,
+    labels: f32,
     future: &Track,
     audible: Option<&Track>,
     color: egui::Color32,
 ) {
-    let painter = ui.painter_at(axis.rect);
-    for &p in &future.timeline {
-        let Some(clip) = future.clips.iter().find(|c| c.id == p.clip) else {
-            continue;
-        };
-        if audible.is_some_and(|t| t.timeline.contains(&p) && t.clips.iter().any(|c| c == clip)) {
-            continue;
-        }
+    let mut changes = future
+        .timeline
+        .iter()
+        .filter_map(|&p| {
+            let clip = future.clips.iter().find(|c| c.id == p.clip)?;
+            let unchanged = audible
+                .is_some_and(|t| t.timeline.contains(&p) && t.clips.iter().any(|c| c == clip));
+            (!unchanged).then_some((p, clip))
+        })
+        .peekable();
+    if audible.is_some() && changes.peek().is_none() {
+        return;
+    }
+    let caption = if audible.is_some() {
+        "Queued"
+    } else {
+        &future.name
+    };
+    let (_, lane) = row(ui, labels, caption, CLIP_HEIGHT);
+    let axis = Axis { rect: lane, ..axis };
+    let painter = ui.painter_at(lane);
+    for (p, clip) in changes {
         if let Some(visible) = interval(axis, axis.rect, f64::from(p.start), f64::from(p.end())) {
             let r = visible.shrink2(egui::Vec2::Y * SPACE_XS);
             clip_block(

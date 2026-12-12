@@ -676,15 +676,8 @@ fn drag_across_replacement(
 
 fn queued_placement(app: &App, track: u64, clip: u64, bar: u32) {
     command(app, json!({"cmd":"set_loop_region","region":null}));
-    command(app, json!({"cmd":"set_tempo","bpm":40}));
     app.click(&app.by_id("layout.panel.detail"));
-    app.click(&app.by_id("timeline.play"));
-    let playing_bar = app.until("the clock advancing in a bar's first beat", 8.0, |app| {
-        let tree = app.tree();
-        let mut fields = tree.by_id("transport.position")?.name()?.split('.');
-        let bar: u64 = fields.next()?.parse().ok()?;
-        (fields.next()? == "1" && fields.next()? != "000").then_some(bar)
-    });
+    let playing_bar = play_from_first_beat(app);
 
     let start = 5 * bar;
     let live = format!("timeline.placement.{track}.{start}");
@@ -738,5 +731,110 @@ fn queued_placement(app: &App, track: u64, clip: u64, bar: u32) {
     app.until("selecting the landed placement opens Detail", 5.0, |app| {
         (app.tree().by_id("layout.panel.detail")?.toggled == Some(true)).then_some(())
     });
+    app.click(&app.by_id("transport.stop"));
+}
+
+fn play_from_first_beat(app: &App) -> u64 {
+    command(app, json!({"cmd":"set_tempo","bpm":40}));
+    app.click(&app.by_id("timeline.play"));
+    app.until("the clock advancing in a bar's first beat", 8.0, |app| {
+        let tree = app.tree();
+        let mut fields = tree.by_id("transport.position")?.name()?.split('.');
+        let bar: u64 = fields.next()?.parse().ok()?;
+        (fields.next()? == "1" && fields.next()? != "000").then_some(bar)
+    })
+}
+
+#[test]
+#[ignore = "clicks a Timeline slot before and after its queued replacement lands"]
+fn ci_next_timeline_same_slot_preview() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    app.click(&app.by_id("view.timeline"));
+    let track = command(&app, json!({"cmd":"add_track","name":"Placed"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let (_, a) = part(&app, track, 7, "Original A", &[36]);
+    let (_, b) = part(&app, track, 7, "Replacement B", &[72]);
+    let len = 4 * 3840;
+    command(
+        &app,
+        json!({"cmd":"place_clip","clip":a,"start":0,"len":len}),
+    );
+    let live_id = format!("timeline.placement.{track}.0");
+    let preview_id = format!("timeline.preview.{track}.0");
+    let detail_a = format!("clip.{a}.name");
+    let detail_b = format!("clip.{b}.name");
+    let assert_placed = |clip| {
+        assert_eq!(
+            app.get("/api/project").1["project"]["tracks"][0]["timeline"],
+            json!([{"clip":clip,"start":0,"len":len}])
+        );
+    };
+    let landing = format!("API · bar {} · in ", play_from_first_beat(&app) + 1);
+    let http = app.http.clone();
+    let url = app.url("/api/cmd");
+    std::thread::scope(|scope| {
+        let request = scope.spawn(move || {
+            let tx = json!({"at":"next_bar","cmds":[
+                {"cmd":"remove_placement","track":track,"start":0},
+                {"cmd":"place_clip","clip":b,"start":0,"len":len}
+            ]});
+            let reply = http.post(url).send_json(tx).expect("queue replacement");
+            assert_eq!(reply.status(), 200);
+        });
+        let tree = app.until("replacement queued for the next bar", 8.0, |app| {
+            let tree = app.tree();
+            tree.by_id("timeline.upcoming")?
+                .name()?
+                .strip_prefix(&landing)?;
+            Some(tree)
+        });
+        let live = tree.by_id(&live_id).unwrap();
+        let preview = tree.by_id(&preview_id).unwrap();
+        assert_eq!(live.name(), Some("Original A"));
+        assert_eq!(live.role, "Button");
+        assert!(!live.disabled);
+        assert_eq!(preview.name(), Some("Queued Replacement B"));
+        assert_eq!(preview.role, "Label");
+        let [l, t, r, bottom] = live.bounds.unwrap();
+        let [pl, pt, pr, pb] = preview.bounds.unwrap();
+        assert_eq!([l, r], [pl, pr], "the clips occupy the same interval");
+        assert!(
+            bottom <= pt || pb <= t,
+            "live {live:?} overlaps queued {preview:?}"
+        );
+        assert_placed(a);
+        app.shot("timeline-same-slot-preview");
+        app.click(live);
+        let preview = app.until("Detail shows A while B remains queued", 5.0, |app| {
+            let tree = app.tree();
+            let preview = tree.by_id(&preview_id)?;
+            (tree.by_id("detail.clip")?.toggled == Some(true)
+                && tree.by_id(&detail_a)?.value.as_deref() == Some("Original A"))
+            .then(|| preview.clone())
+        });
+        app.click(&preview);
+        let tree = app.tree();
+        assert!(tree.by_id(&preview_id).is_some());
+        assert!(
+            tree.by_id(&detail_b).is_none(),
+            "clicking the preview selected B"
+        );
+        request.join().expect("next-bar command");
+    });
+    let landed = app.until("Replacement B takes over the live slot", 8.0, |app| {
+        let tree = app.tree();
+        let live = tree.by_id(&live_id)?;
+        (tree.by_id(&preview_id).is_none()
+            && tree.by_id("timeline.upcoming").is_none()
+            && live.name() == Some("Replacement B"))
+        .then(|| live.clone())
+    });
+    assert_eq!(landed.role, "Button");
+    assert!(!landed.disabled);
+    assert_placed(b);
+    app.click(&landed);
+    assert_eq!(app.by_id(&detail_b).value.as_deref(), Some("Replacement B"));
     app.click(&app.by_id("transport.stop"));
 }
