@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::midi::io::{Port, find_port, queue_time, route};
-use crate::midi::seq::{Addr, Message};
+use crate::midi::seq::Addr;
 use crate::model::TrackId;
+use crate::model::routing::Msg;
 use crate::sequencer::render::EventKind;
 
 fn ports() -> Vec<Port> {
@@ -52,10 +53,10 @@ fn a_note_off_follows_its_note_on_even_after_the_output_changed() {
         route(&mut sounding, track, on, Some((a, 2))),
         Some((
             a,
-            Message::NoteOn {
+            Msg::NoteOn {
                 channel: 2,
-                pitch: 60,
-                vel: 90
+                key: 60,
+                velocity: 90
             }
         ))
     );
@@ -65,9 +66,10 @@ fn a_note_off_follows_its_note_on_even_after_the_output_changed() {
         route(&mut sounding, track, off, Some((b, 5))),
         Some((
             a,
-            Message::NoteOff {
+            Msg::NoteOff {
                 channel: 2,
-                pitch: 60
+                key: 60,
+                velocity: 0
             }
         ))
     );
@@ -93,4 +95,148 @@ fn instants_map_onto_queue_time() {
         queue_time((now, Duration::ZERO), now - Duration::from_secs(1)),
         Duration::ZERO
     );
+}
+
+#[test]
+fn expressive_midi_keeps_bank_program_and_controller_order_on_the_tracks_output_channel() {
+    use crate::sequencer::render::{
+        Events, OutEvent, RenderState, compile_playback, render_with_live,
+    };
+    let cc = |controller, value| Msg::Control {
+        channel: 9,
+        controller,
+        value,
+    };
+    let program = Msg::Program {
+        channel: 9,
+        program: 14,
+    };
+    let bend = Msg::PitchBend {
+        channel: 9,
+        value: -5789,
+    };
+    let pressure = Msg::ChannelPressure {
+        channel: 9,
+        value: 95,
+    };
+    let poly = Msg::PolyPressure {
+        channel: 9,
+        key: 67,
+        value: 72,
+    };
+    let on = Msg::NoteOn {
+        channel: 9,
+        key: 67,
+        velocity: 100,
+    };
+    let input = [on, bend, pressure, program, poly, cc(32, 4), cc(0, 3)];
+    let track = TrackId(3);
+    let at = |msg| OutEvent {
+        frame: 0,
+        track,
+        kind: EventKind::from_midi(msg).unwrap(),
+    };
+    let snap = compile_playback(&Default::default(), &Default::default(), None);
+    let live = std::iter::once((snap.epoch + 1, at(cc(44, 99)))).chain(
+        input
+            .into_iter()
+            .chain((0..40).map(|v| cc(7, v)))
+            .map(|msg| (snap.epoch, at(msg))),
+    );
+    let mut out = Events::with_capacity(64);
+    render_with_live(
+        &snap,
+        None,
+        &mut RenderState::default(),
+        64,
+        48_000.,
+        &mut out,
+        live,
+    );
+    let (mut ring, mut timed) = rtrb::RingBuffer::new(128);
+    let now = Instant::now();
+    crate::clock::send_midi(&mut ring, &out, now, 48_000., snap.epoch, None);
+    let mut sounding = HashMap::new();
+    let dest = Addr {
+        client: 20,
+        port: 1,
+    };
+    let mut messages = vec![];
+    while let Ok(event) = timed.pop() {
+        assert_eq!(
+            (event.due, event.epoch, event.track),
+            (now, snap.epoch, track)
+        );
+        assert_eq!(route(&mut sounding, track, event.kind, None), None);
+        let (addr, message) = route(&mut sounding, track, event.kind, Some((dest, 4))).unwrap();
+        assert_eq!(addr, dest);
+        messages.push(message);
+    }
+    let expected = [cc(0, 3), cc(32, 4), program, bend, pressure, poly]
+        .into_iter()
+        .chain((0..40).map(|v| cc(7, v)))
+        .chain([on])
+        .map(|msg| msg.on_channel(4))
+        .collect::<Vec<_>>();
+    assert_eq!(messages, expected);
+    assert_eq!(EventKind::from_midi(Msg::Clock), None);
+}
+
+#[test]
+fn expressive_flood_leaves_room_for_note_and_pedal_releases() {
+    use crate::sequencer::render::{Events, RenderState, compile_playback, render_with_live};
+    let track = TrackId(0);
+    let kind = |cc, value| {
+        EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller: cc,
+            value,
+        })
+        .unwrap()
+    };
+    let on = kind(64, 127);
+    let up = kind(64, 0);
+    let off = EventKind::NoteOff { pitch: 60 };
+    let snap = compile_playback(&Default::default(), &Default::default(), None);
+    let (mut input, mut live) = rtrb::RingBuffer::new(16);
+    for kind in [on]
+        .into_iter()
+        .chain((0..127).map(|value| kind(1, value)))
+        .chain([up, off])
+    {
+        crate::midi::io::queue_live(&mut input, snap.epoch, track, kind);
+    }
+    let mut out = Events::with_capacity(8);
+    render_with_live(
+        &snap,
+        None,
+        &mut RenderState::default(),
+        64,
+        48_000.,
+        &mut out,
+        std::iter::from_fn(|| live.pop().ok()),
+    );
+    assert!(out.dropped > 0);
+    let (mut ring, mut timed) = rtrb::RingBuffer::new(4);
+    crate::clock::send_midi(&mut ring, &out, Instant::now(), 48_000., snap.epoch, None);
+    let mut pedal = vec![];
+    let mut released = false;
+    while let Ok(e) = timed.pop() {
+        match e.kind {
+            EventKind::Expression(expression) => {
+                if let Msg::Control {
+                    controller: 64,
+                    value,
+                    ..
+                } = expression.message()
+                {
+                    pedal.push(value);
+                }
+            }
+            EventKind::NoteOff { pitch: 60 } => released = true,
+            _ => {}
+        }
+    }
+    assert_eq!(pedal, [127, 0]);
+    assert!(released);
 }

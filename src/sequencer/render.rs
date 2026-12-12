@@ -13,6 +13,7 @@ mod modulation;
 
 use std::sync::Arc;
 
+use crate::model::routing::Msg;
 use crate::model::{
     Automation, ClipId, InsertId, ModTarget, Modulation, Note, PPQ, Performance, Project,
     SIXTEENTH, Tempo, TrackId,
@@ -167,8 +168,39 @@ fn next_tempo_change(snap: &PlaybackSnapshot, tick: f64) -> Option<f64> {
     }
 }
 
+/// A channel message played alongside notes. Only the five expressive message
+/// kinds enter through `EventKind::from_midi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expression {
+    message: Msg,
+    /// Arrival order within one same-frame controller group.
+    order: usize,
+}
+
+impl Expression {
+    pub fn message(self) -> Msg {
+        self.message
+    }
+
+    /// Keep pedal-up, reset and channel-mode releases even under controller load.
+    pub(crate) fn releases_notes(self) -> bool {
+        matches!(
+            self.message,
+            Msg::Control {
+                controller: 64 | 66 | 69,
+                value: 0..=63,
+                ..
+            } | Msg::Control {
+                controller: 120 | 121 | 123..=127,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EventKind {
+    Expression(Expression),
     NoteOn {
         pitch: u8,
         vel: u8,
@@ -196,7 +228,26 @@ pub enum EventKind {
     },
 }
 
-/// A note or parameter event at a sample offset within the block.
+impl EventKind {
+    /// Channel messages a track can play. The transport follows its own MIDI route.
+    pub fn from_midi(message: Msg) -> Option<Self> {
+        match message {
+            Msg::NoteOn { key, velocity, .. } => Some(Self::NoteOn {
+                pitch: key,
+                vel: velocity,
+            }),
+            Msg::NoteOff { key, .. } => Some(Self::NoteOff { pitch: key }),
+            Msg::Control { .. }
+            | Msg::PitchBend { .. }
+            | Msg::ChannelPressure { .. }
+            | Msg::PolyPressure { .. }
+            | Msg::Program { .. } => Some(Self::Expression(Expression { message, order: 0 })),
+            Msg::Clock | Msg::Start | Msg::Continue | Msg::Stop | Msg::SongPosition { .. } => None,
+        }
+    }
+}
+
+/// A track event at a sample offset within the block.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutEvent {
     pub frame: u32,
@@ -229,10 +280,20 @@ impl Events {
         }
     }
 
-    /// Add an event from elsewhere (a live note); [`sort`](Self::sort)
-    /// puts it in its place.
-    pub fn add(&mut self, event: OutEvent) {
-        self.push(event);
+    /// Live controls borrow only the slots left after all notes and releases.
+    pub fn add(&mut self, mut event: OutEvent) {
+        if let EventKind::Expression(expression) = &mut event.kind {
+            expression.order = self.controls.len() + self.list.len();
+            if expression.releases_notes() {
+                self.push(event);
+            } else if self.controls.len() < self.controls.capacity() {
+                self.controls.push(event);
+            } else {
+                self.dropped += 1;
+            }
+        } else {
+            self.push(event);
+        }
     }
 
     /// Order by frame; at one frame notes end first, then parameters
@@ -251,15 +312,28 @@ impl Events {
     }
 
     fn sort_slice(list: &mut [OutEvent]) {
-        let rank = |e: &OutEvent| match e.kind {
-            EventKind::NoteOff { .. } => 0,
-            EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => 1,
-            EventKind::Param { .. } => 2,
-            EventKind::ModParam { value: Some(_), .. }
-            | EventKind::ModCc { value: Some(_), .. } => 3,
-            EventKind::NoteOn { .. } => 4,
-        };
-        list.sort_unstable_by_key(|e| (e.frame, rank(e), e.track, pitch_of(e)));
+        list.sort_unstable_by_key(|e| {
+            let (rank, order) = match e.kind {
+                EventKind::NoteOff { pitch } => (0, usize::from(pitch)),
+                EventKind::ModParam { value: None, .. } | EventKind::ModCc { value: None, .. } => {
+                    (1, 0)
+                }
+                EventKind::Param { .. } => (2, 0),
+                EventKind::Expression(expression) => {
+                    let rank = match expression.message {
+                        Msg::Control { controller: 0, .. } => 3,
+                        Msg::Control { controller: 32, .. } => 4,
+                        Msg::Program { .. } => 5,
+                        _ => 6,
+                    };
+                    (rank, expression.order)
+                }
+                EventKind::ModParam { value: Some(_), .. }
+                | EventKind::ModCc { value: Some(_), .. } => (6, 0),
+                EventKind::NoteOn { pitch, .. } => (7, usize::from(pitch)),
+            };
+            (e.frame, rank, e.track, order)
+        });
     }
 
     pub fn as_slice(&self) -> &[OutEvent] {
@@ -735,7 +809,7 @@ pub fn render_block(
     )
 }
 
-/// Routed live notes enter the same render span as sequenced notes, including
+/// Routed live events enter the same render span as sequenced notes, including
 /// while the transport is stopped. They are never added to a clip here.
 pub fn render_with_live(
     cur: &PlaybackSnapshot,
@@ -750,9 +824,9 @@ pub fn render_with_live(
     let at_start = next
         .filter(|n| !state.playing || n.switch_at.is_none_or(|t| t as f64 <= state.tick()))
         .unwrap_or(cur);
-    for (epoch, note) in live {
+    for (epoch, event) in live {
         if epoch == at_start.epoch {
-            out.add(note);
+            out.add(event);
         }
     }
     let mut first = 0;
@@ -871,11 +945,4 @@ pub fn render_with_live(
     }
     out.sort();
     switched
-}
-
-fn pitch_of(e: &OutEvent) -> u8 {
-    match e.kind {
-        EventKind::NoteOn { pitch, .. } | EventKind::NoteOff { pitch } => pitch,
-        EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. } => 0,
-    }
 }

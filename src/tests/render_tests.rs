@@ -89,8 +89,8 @@ fn play(
             let (on, pitch) = match e.kind {
                 EventKind::NoteOn { pitch, .. } => (true, pitch),
                 EventKind::NoteOff { pitch } => (false, pitch),
-                EventKind::ModParam { .. } | EventKind::ModCc { .. } | EventKind::Param { .. } => {
-                    panic!("no automation here")
+                other => {
+                    panic!("unexpected event {other:?}")
                 }
             };
             events.push((at + u64::from(e.frame), on, pitch));
@@ -363,8 +363,8 @@ fn the_song_ends_on_its_end_tick_whatever_the_block_size() {
                         }
                         continue;
                     }
-                    EventKind::Param { .. } | EventKind::ModCc { .. } => {
-                        panic!("no automation here")
+                    other => {
+                        panic!("unexpected event {other:?}")
                     }
                 };
                 events.push((sample, on, pitch));
