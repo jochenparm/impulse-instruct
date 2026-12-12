@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{Checkbox, TextEdit, Ui};
@@ -18,20 +19,17 @@ pub(super) struct Hiring {
     pub error: String,
     name: String,
     style: String,
-    /// Each chosen track with the name and role it showed: tracks have no
-    /// allocation identity, and Undo can give a replacement the same id.
-    tracks: BTreeMap<TrackId, Shown>,
+    /// Each chosen track with its allocation: undo can give a replacement its id.
+    tracks: BTreeMap<TrackId, Arc<()>>,
     // Only a successful hire clears the form; dismissing may happen while editing.
     pending: Option<(Receiver<Result<Done, Refusal>>, bool)>,
 }
 
-type Shown = (String, Role);
-
 /// Whether the track at `id` is still the free one that was chosen.
-fn still_free(project: &Project, id: TrackId, (name, role): &Shown) -> bool {
+fn still_free(project: &Project, id: TrackId, chosen: &Arc<()>) -> bool {
     project
-        .track(id)
-        .is_some_and(|t| t.owner.is_none() && &t.name == name && t.role == *role)
+        .track_by_allocation(chosen)
+        .is_some_and(|t| t.id == id && t.owner.is_none())
 }
 
 /// Only the assignments and style this action can overwrite must still match
@@ -40,7 +38,7 @@ fn submit(
     handle: &Handle,
     view: &View,
     name: &str,
-    needs_free: BTreeMap<TrackId, Shown>,
+    needs_free: BTreeMap<TrackId, Arc<()>>,
     tx: Transaction,
 ) -> Receiver<Result<Done, Refusal>> {
     let name = name.trim().to_owned();
@@ -56,7 +54,7 @@ fn submit(
                 && owned(p, &name) == before
                 && needs_free
                     .iter()
-                    .all(|(id, shown)| still_free(p, *id, shown))
+                    .all(|(id, chosen)| still_free(p, *id, chosen))
         },
     )
 }
@@ -82,7 +80,7 @@ impl Hiring {
     pub(super) fn form(&mut self, ui: &mut Ui, handle: &Handle, view: &View) {
         let project = &view.session.project;
         self.tracks
-            .retain(|id, shown| still_free(project, *id, shown));
+            .retain(|id, chosen| still_free(project, *id, chosen));
         let mut transaction = None;
         ui.add_enabled_ui(self.pending.is_none(), |ui| {
             let field = ui
@@ -107,8 +105,7 @@ impl Hiring {
                     probe::identify(&r, &format!("band.hire.track.{}", track.id.0));
                     if r.changed() {
                         if give {
-                            let shown = (track.name.clone(), track.role);
-                            self.tracks.insert(track.id, shown);
+                            self.tracks.insert(track.id, track.allocation.clone());
                         } else {
                             self.tracks.remove(&track.id);
                         }
@@ -247,7 +244,7 @@ mod tests {
         )
         .unwrap();
         let keys = frame.session.project.track(KEYS).unwrap();
-        let chosen = BTreeMap::from([(KEYS, (keys.name.clone(), keys.role))]);
+        let chosen = BTreeMap::from([(KEYS, keys.allocation.clone())]);
         submit(h, frame, "Ada", chosen, tx(cmds)).recv().unwrap()
     }
     fn dismiss(h: &Handle, frame: &View) -> Result<Done, Refusal> {
@@ -373,6 +370,30 @@ mod tests {
         draw(&mut hiring, press(at));
         draw(&mut hiring, release(at));
         assert_eq!(owner().as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn a_hire_never_binds_a_same_named_track_that_replaced_the_chosen_one() {
+        let (h, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+        tracks(&h);
+        let frame = h.view();
+        let chosen = frame.session.project.track(KEYS).unwrap().clone();
+        h.undo().recv().unwrap().unwrap();
+        tracks(&h);
+        let replaced = h.view();
+        let keys = replaced.session.project.track(KEYS).unwrap();
+        assert_eq!(**keys, *chosen, "the same id, name and role");
+        // The form drops the choice, and the conductor refuses one already sent.
+        assert!(still_free(&frame.session.project, KEYS, &chosen.allocation));
+        assert!(!still_free(
+            &replaced.session.project,
+            KEYS,
+            &chosen.allocation
+        ));
+        assert!(hire(&h, &frame).is_err());
+        let keys = h.view().session.project.track(KEYS).unwrap().clone();
+        assert_eq!(keys.owner, None);
+        assert!(hire(&h, &h.view()).is_ok());
     }
 
     #[test]
