@@ -127,6 +127,34 @@ fn a_duplicate_copies_the_clip_beside_it_under_the_next_free_number() {
     );
 }
 
+#[test]
+fn duplicating_again_after_undo_creates_a_fresh_clip_under_the_reused_id() {
+    let (handle, _ports, _) = crate::conductor::spawn(bass(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let source = clip(&handle.view().session, 1);
+    let duplicate = || {
+        let tx = Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Duplicate".into(),
+            cmds: vec![Command::DuplicateClip { clip: source.id }],
+        };
+        let done = handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+        assert_eq!(done.created, [Created::Clip(ClipId(2))]);
+        clip(&handle.view().session, 2)
+    };
+    let first = duplicate();
+    assert!(!first.same_instance(&source));
+    assert_eq!(
+        handle.undo().recv_timeout(wait).unwrap().as_deref(),
+        Some("Duplicate")
+    );
+    assert!(source.same_instance(&clip(&handle.view().session, 1)));
+    let replacement = duplicate();
+    assert_eq!(replacement, first);
+    assert!(!replacement.same_instance(&first));
+}
+
 // ─── quantize ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -701,8 +729,10 @@ fn to_split() -> Session {
 
 #[test]
 fn a_split_clip_keeps_the_start_and_gives_the_rest_to_a_new_clip_beside_it() {
+    let original = to_split();
+    let source = clip(&original, 1);
     let done = run(
-        to_split(),
+        original,
         Author::User,
         json!([{ "cmd": "split_clip", "clip": 1, "at": 1920 }]),
     )
@@ -710,6 +740,8 @@ fn a_split_clip_keeps_the_start_and_gives_the_rest_to_a_new_clip_beside_it() {
     assert_eq!(done.created, [Created::Clip(ClipId(3))]);
     let s = done.session;
     let (first, second) = (clip(&s, 1), clip(&s, 3));
+    assert!(first.same_instance(&source));
+    assert!(!second.same_instance(&source));
     assert_eq!((first.len, second.len), (1920, 1920));
     // The note crossing the split stays in the first part and ends there.
     assert_eq!(

@@ -116,6 +116,9 @@ pub struct Note {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
+    /// Edits and undo snapshots retain the allocation; a newly made clip receives its own.
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
     pub id: ClipId,
     pub name: String,
     /// Loop length in ticks.
@@ -127,6 +130,12 @@ pub struct Clip {
     /// Plugin parameters the clip moves while it plays, one per target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+}
+
+impl Clip {
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
 }
 
 /// What a track is for: helps agents and the layout, changes no sound.

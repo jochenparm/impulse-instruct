@@ -486,6 +486,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
             clips.entry(track_id).or_default().insert(
                 doc.id,
                 Clip {
+                    allocation: Default::default(),
                     id: doc.id,
                     name: doc.name,
                     len: doc.len,

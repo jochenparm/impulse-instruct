@@ -188,6 +188,7 @@ pub(super) fn join(
     let first_clip = t.clips.iter().find(|c| c.id == joined[0].clip);
     let id = ClipId(project.next_id);
     let clip = Clip {
+        allocation: Default::default(),
         id,
         name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| c.name.clone()),
         len,

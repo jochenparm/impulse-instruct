@@ -702,6 +702,7 @@ mod tests {
             cond: Cond::ALWAYS,
         };
         let clip = Clip {
+            allocation: Default::default(),
             id: ClipId(1),
             name: "Answer".into(),
             len: 1920,
