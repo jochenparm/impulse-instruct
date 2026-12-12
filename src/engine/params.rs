@@ -1,7 +1,7 @@
 //! A running instrument's controls. Writers coalesce knob rides to the last
 //! plain value for each parameter. Only the audio callback drains the bank.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,14 @@ struct Gesture {
 }
 
 impl Gestures {
-    pub fn cursor_moved(&mut self, pending: impl Iterator<Item = (u32, Edit)>) {
+    /// Retire source gestures and return the knobs they actually moved, including
+    /// a complete gesture that the helper first delivered at the cursor boundary.
+    pub fn cursor_moved(&mut self, pending: impl Iterator<Item = (u32, Edit)>) -> BTreeSet<u32> {
+        let mut moved: BTreeSet<_> = self
+            .0
+            .iter()
+            .filter_map(|(&id, g)| g.value.map(|_| id))
+            .collect();
         self.0
             .retain(|_, gesture| gesture.last_unbracketed.is_none());
         for (id, edit) in pending {
@@ -42,13 +49,16 @@ impl Gestures {
                 Edit::End => {
                     self.0.remove(&id);
                 }
-                Edit::Value(_) => {}
+                Edit::Value(_) => {
+                    moved.insert(id);
+                }
             }
         }
         for gesture in self.0.values_mut() {
             gesture.retired = true;
             gesture.value = None;
         }
+        moved
     }
 
     pub fn continues_source(&self, id: u32, edit: Edit) -> bool {

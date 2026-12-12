@@ -1435,7 +1435,7 @@ fn a_native_drag_withheld_by_dsp_cannot_land_after_a_cursor_move() {
     rig.supervisor.params(TRACK).unwrap();
     assert_eq!(sine_editor_id(&title), editor, "Undo replaced the window");
     assert!(rig.handle.view().redo.is_some());
-    rig.run(8);
+    super::p4::wait_gain(&mut rig, 0.5);
     // Synchronize the helper's main loop and the supervisor's notice reader.
     for _ in 0..3 {
         rig.supervisor.params(TRACK).unwrap();

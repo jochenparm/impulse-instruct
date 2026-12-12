@@ -1259,7 +1259,7 @@ impl Conductor {
                 cursor,
                 before,
             } => {
-                if epoch == self.epoch() && cursor == self.cursor_revision {
+                if cursor == self.cursor_revision && self.still_open(Some(epoch), &tx, None) {
                     self.schedule(tx, None, before, None);
                 }
             }

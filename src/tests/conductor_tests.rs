@@ -92,6 +92,54 @@ fn native_gestures_cannot_cross_a_history_move() {
     assert!(!h.view().log.iter().any(|e| e.label.starts_with("Late")));
 }
 
+#[test]
+fn closing_freezes_native_parameter_edits_at_the_current_cursor() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let plugin = "clap:sine";
+    h.submit(tx(
+        Author::User,
+        At::Now,
+        vec![Command::SetInstrument {
+            track,
+            plugin: Some(plugin.into()),
+        }],
+    ))
+    .recv_timeout(WAIT)
+    .unwrap()
+    .unwrap();
+    publish_level(&h, track, plugin);
+    let set_level = |value| Command::SetParam {
+        track,
+        plugin: plugin.into(),
+        id: 7,
+        value,
+    };
+    h.submit(tx(Author::User, At::Now, vec![set_level(0.5)]))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let level = |view: &crate::conductor::View| {
+        let track = view.session.project.track(track).unwrap();
+        track.instrument.as_ref().unwrap().params.get(&7).copied()
+    };
+    h.set_closing(true).recv_timeout(WAIT).unwrap();
+    let frozen = h.view();
+    assert_eq!(level(&frozen), Some(0.5));
+    h.native_edit(&frozen, "Late gain".into(), set_level(0.75), Some(0.5));
+    // Both requests share the same FIFO. The reply acknowledges that the edit was handled.
+    h.set_closing(false).recv_timeout(WAIT).unwrap();
+    let after = h.view();
+    assert_eq!(
+        level(&after),
+        Some(0.5),
+        "late native edit changed the frozen parameter"
+    );
+    assert_eq!(after.session.project.rev, frozen.session.project.rev);
+    assert_eq!(after.history_cursor, frozen.history_cursor);
+    assert_eq!(after.history, frozen.history);
+}
+
 /// The latest snapshot the conductor handed to the clock.
 fn last_snapshot(
     ports: &mut ClockPorts,
