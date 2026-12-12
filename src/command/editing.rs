@@ -1,5 +1,5 @@
-//! Everyday clip edits: duplicate, quantize, transpose and humanize.  Each
-//! keeps note ids, so a selection survives the edit.
+//! Everyday clip edits: duplicate, quantize, transpose, humanize and split.
+//! Each keeps note ids, so a selection survives the edit.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use super::{
     Author, Command, Created, MAX_CLIP_TICKS, Refusal, edit_clip, edit_track, invalid, sort_notes,
     writable,
 };
-use crate::model::{Clip, ClipId, Note, Project, TrackId};
+use crate::model::{AutoPoint, Automation, Clip, ClipId, Note, Project, TrackId};
 
 pub(super) fn apply(
     mut project: Project,
@@ -81,6 +81,23 @@ pub(super) fn apply(
                     Ok(humanize(n, c.len, *timing, *velocity, *seed))
                 })
             })?;
+        }
+        Command::SplitClip { clip, at } => {
+            let (track, source) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
+            writable(&project, author, track, Some(*clip))?;
+            if *at == 0 || *at >= source.len {
+                return invalid(format!(
+                    "tick {at} is not inside {clip}, which is {} ticks long",
+                    source.len
+                ));
+            }
+            let id = ClipId(project.next_id);
+            let (first, second) = halves(source, *at, id, numbered(&source.name, &track.clips));
+            let track = track.id;
+            project.next_id += 1;
+            project = edit_clip(project, author, *clip, |_| Ok(first))?;
+            project = beside(project, track, *clip, second)?;
+            created = Some(Created::Clip(id));
         }
         _ => unreachable!("not one of the clip edits: {cmd:?}"),
     }
@@ -159,6 +176,53 @@ fn humanize(note: Note, clip_len: u32, timing: u32, velocity: u8, seed: u32) -> 
         vel: vel.clamp(1, 127) as u8,
         ..note
     }
+}
+
+/// `clip` in two at tick `at` inside it: the first keeps its id, its
+/// automation and the notes that start before `at`, cut there; the second,
+/// clip `id` called `name`, gets the rest from its start, each automation
+/// lane going on from its value at `at`.
+fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
+    let (before, after): (Vec<Note>, Vec<Note>) = clip.notes.iter().partition(|n| n.start < at);
+    let cut = |n: Note| Note {
+        len: n.len.min(at - n.start),
+        ..n
+    };
+    let moved = |n: Note| Note {
+        start: n.start - at,
+        ..n
+    };
+    let lanes = clip.automation.iter().filter_map(|lane| {
+        let value = lane.value_at(f64::from(at))?;
+        let rest = lane
+            .points
+            .iter()
+            .filter(|p| p.tick > at)
+            .map(|p| AutoPoint {
+                tick: p.tick - at,
+                ..*p
+            });
+        Some(Automation {
+            target: lane.target,
+            points: std::iter::once(AutoPoint { tick: 0, value })
+                .chain(rest)
+                .collect(),
+        })
+    });
+    let second = Clip {
+        id,
+        name,
+        len: clip.len - at,
+        notes: Arc::new(after.into_iter().map(moved).collect()),
+        next_note: clip.next_note,
+        automation: lanes.collect(),
+    };
+    let first = Clip {
+        len: at,
+        notes: Arc::new(before.into_iter().map(cut).collect()),
+        ..clip.clone()
+    };
+    (first, second)
 }
 
 /// SplitMix64's finaliser: a repeatable hash of `x`.
