@@ -13,6 +13,10 @@ struct Held {
     gate: NoteGate,
 }
 
+fn gate_event(kind: EventKind) -> bool {
+    matches!(kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }) || kind.ends_all_notes()
+}
+
 fn edge(held: Option<Held>, event: OutEvent, tick: f64) -> Option<Held> {
     match event.kind {
         EventKind::NoteOn { pitch, .. } if pitch < 128 => {
@@ -36,6 +40,11 @@ fn edge(held: Option<Held>, event: OutEvent, tick: f64) -> Option<Held> {
             if h.keys == [0; 128] && h.gate.released_at.is_none() {
                 h.gate.released_at = Some(tick);
             }
+            h
+        }),
+        kind if kind.ends_all_notes() => held.map(|mut h| {
+            h.keys.fill(0);
+            h.gate.released_at.get_or_insert(tick);
             h
         }),
         _ => held,
@@ -95,12 +104,7 @@ impl Gates {
             let mut cursor = span.frame;
             for i in notes.clone() {
                 let event = out.list[i].event;
-                if event.track != lane.track
-                    || !matches!(
-                        event.kind,
-                        EventKind::NoteOn { .. } | EventKind::NoteOff { .. }
-                    )
-                {
+                if event.track != lane.track || !gate_event(event.kind) {
                     continue;
                 }
                 envelope(lane, held, span, cursor, event.frame, playing, out);
@@ -112,7 +116,7 @@ impl Gates {
         if envelopes {
             for i in notes {
                 let e = out.list[i].event;
-                if !matches!(e.kind, EventKind::NoteOn { .. } | EventKind::NoteOff { .. }) {
+                if !gate_event(e.kind) {
                     continue;
                 }
                 if let Some(h) = self.0.iter_mut().find(|h| h.track == e.track) {

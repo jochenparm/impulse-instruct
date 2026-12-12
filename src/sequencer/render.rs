@@ -206,6 +206,11 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    fn ends_all_notes(self) -> bool {
+        matches!(self, Self::Expression(e) if matches!(e.message,
+            Msg::Control { controller: 120 | 123..=127, .. }))
+    }
+
     pub(crate) fn releases_notes(self) -> bool {
         matches!(self, Self::NoteOff { .. })
             || matches!(self, Self::Expression(e) if e.releases_notes())
@@ -356,15 +361,7 @@ impl Events {
         let (pitch, attack) = match event.kind {
             EventKind::NoteOn { pitch, vel } => (pitch, (waiting && vel != 0).then_some(vel)),
             EventKind::NoteOff { pitch } => (pitch, None),
-            EventKind::Expression(e)
-                if matches!(
-                    e.message(),
-                    Msg::Control {
-                        controller: 120 | 123..=127,
-                        ..
-                    }
-                ) =>
-            {
+            kind if kind.ends_all_notes() => {
                 self.waiting_keys
                     .retain(|(track, _, _)| *track != event.track);
                 return;
@@ -422,7 +419,8 @@ impl Events {
             if waiting || (!press && !self.waiting_keys.is_empty()) {
                 self.update_waiting_key(event, waiting);
             }
-            let later_up = saw_press && matches!(event.kind, EventKind::NoteOff { .. });
+            let later_up = saw_press
+                && (matches!(event.kind, EventKind::NoteOff { .. }) || event.kind.ends_all_notes());
             saw_press |= press;
             may_tap |= later_up;
             if press && !pending_offs.is_empty() {
@@ -600,12 +598,13 @@ impl Events {
         for (_, release) in self.retired.drain(..) {
             if self.list.len() < self.list.capacity() {
                 self.list.push(release.into());
-            } else {
-                debug_assert!(self.plan_offs.len() < MAX_SOUNDING);
+            } else if self.plan_offs.len() < self.plan_offs.capacity() {
                 self.plan_offs.push(OutEvent {
                     frame: 0,
                     ..release
                 });
+            } else {
+                self.dropped += 1;
             }
         }
         // A release or retrigger on this block has already removed its pending
