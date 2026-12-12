@@ -777,8 +777,8 @@ fn a_stationary_range_cannot_gain_the_track_below_its_endpoint() {
         view: &view,
         upcoming: None,
         handle: &handle,
-        bar: 3840,
-        grid: 240,
+        meter: project.meter(),
+        grid: Snap::Ticks(240),
         agent_preview: false,
         origin: egui::Pos2::ZERO,
     };
