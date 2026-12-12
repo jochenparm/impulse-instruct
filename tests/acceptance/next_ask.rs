@@ -51,12 +51,9 @@ fn chips(app: &App) -> Vec<Node> {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_ask_command() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     focus_line(&app);
     app.type_text("add tr");
     let rows = app.until("suggestions under the line", 5.0, |app| {
@@ -105,10 +102,9 @@ fn ci_next_ask_command() {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_ask_producer() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({ "producer": [
             { "calls": [["set_tempo", { "bpm": 97 }]] },
             { "text": "97 it is." },
@@ -133,10 +129,9 @@ fn ci_next_ask_producer() {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_ask_cancel() {
     let app = App::start(Opts {
-        ui: "next",
         // The stand-in takes its time over the change, as a slow model would;
         // a stop counts between rounds, so the turn ends once that reply is in.
         script: Some(json!({ "producer": [
@@ -178,10 +173,9 @@ fn ci_next_ask_cancel() {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_ask_stop_while_the_last_reply_comes() {
     let app = App::start(Opts {
-        ui: "next",
         // The change is staged in the first round; the last words are slow.
         script: Some(json!({ "producer": [
             { "calls": [["set_tempo", { "bpm": 97 }]] },
@@ -219,10 +213,9 @@ fn ci_next_ask_stop_while_the_last_reply_comes() {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_history_steps() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({ "producer": [
             { "calls": [["add_track", { "name": "Drums", "role": "drums" }]] },
             { "text": "Drums are in." },

@@ -24,10 +24,7 @@ fn single_line(control: &Node, label: &str, left: f64, right: f64) {
 fn ci_next_minimum_rails() {
     const PLAYER: &str = "Counterpoint Synthesizer";
     const TRACK: &str = "Kick · Evolving counterpoint melody";
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     app.resize(960, 720);
     let width = 960.0 / app.tree().pixels_per_point;
     let tracks = [

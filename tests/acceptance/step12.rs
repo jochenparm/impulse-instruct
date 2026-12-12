@@ -108,10 +108,7 @@ fn export_plays_a4(app: &App) {
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_12_export() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     add_track(&app);
     load_instrument(&app, "KM Test Sine");
     export_plays_a4(&app);
@@ -124,7 +121,6 @@ fn local_12_export_surge() {
     let surge = PathBuf::from(home).join(".clap/Surge XT.clap");
     assert!(surge.exists(), "{} is missing", surge.display());
     let app = App::start(Opts {
-        ui: "next",
         plugins: vec![surge],
         ..Opts::default()
     });

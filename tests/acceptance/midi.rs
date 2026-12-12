@@ -73,7 +73,7 @@ fn take_notes(state: &Value, track: i64) -> Option<&Vec<Value>> {
 }
 
 fn play_and_record(opts: Opts, instrument: &str) {
-    let app = App::start(Opts { ui: "next", ..opts });
+    let app = App::start(opts);
     let armed = cmd(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
         .as_i64()
         .unwrap();

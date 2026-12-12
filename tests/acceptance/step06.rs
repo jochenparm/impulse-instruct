@@ -165,10 +165,9 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_06_jam() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -178,10 +177,7 @@ fn ci_06_jam() {
 #[test]
 #[ignore = "bills a jam of two sections: scripts/acceptance.sh --billed"]
 fn billed_06_jam() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..billed(0.23)
-    });
+    let app = App::start(billed(0.23));
     // A real band chooses its own scenes and notes.
     jam(&app, 300.0, None);
     // A jam names no model in the panel; what it spent shows it was real.

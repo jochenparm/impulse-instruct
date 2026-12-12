@@ -13,10 +13,7 @@ fn get(app: &App, path: &str) -> Value {
 #[test]
 #[ignore = "requires virtual display and private sound server"]
 fn ci_11_tempo_change_and_drum_rows() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let created = command(&app, json!({"cmd":"add_track","name":"Kit","role":"drums"}));
     let track = created["created"][0]["track"].as_u64().unwrap();
     let created = command(
@@ -88,7 +85,7 @@ fn local_07_mixer_with_surge_effects() {
 }
 
 fn mixer(opts: Opts, effect: &str) {
-    let app = App::start(Opts { ui: "next", ..opts });
+    let app = App::start(opts);
     let effect_key = app.until("instrument and effect are available", 30.0, |app| {
         let plugins = get(app, "/api/plugins");
         let plugins = plugins.as_array()?;
@@ -262,10 +259,7 @@ fn mixer(opts: Opts, effect: &str) {
 #[test]
 #[ignore = "holds a Studio send fader while the API disconnects its bus"]
 fn ci_07_disconnecting_a_send_cancels_its_fader() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let track = command(&app, json!({"cmd":"add_track","name":"Keys"}))["created"][0]["track"]
         .as_u64()
         .unwrap();
@@ -298,10 +292,7 @@ fn ci_07_disconnecting_a_send_cancels_its_fader() {
 #[test]
 #[ignore = "holds a Studio slider across an insert replacement on the private display"]
 fn ci_07_replacing_an_insert_cancels_its_parameter_drag() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let bus = command(&app, json!({"cmd":"add_bus","name":"Echo"}))["created"][0]["bus"].clone();
     let add = |strip: Value| {
         command(

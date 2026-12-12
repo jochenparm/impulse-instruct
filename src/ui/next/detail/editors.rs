@@ -1,4 +1,4 @@
-//! Detail views use one clip, one time viewport and the same conductor actions as Classic.
+//! Detail views edit a clip through one time viewport and submit commands to the conductor.
 mod automation;
 mod ghosts;
 mod header;

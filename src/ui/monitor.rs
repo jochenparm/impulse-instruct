@@ -16,7 +16,10 @@ use crate::midi::monitor::{Dir, Filter, PortStats, Record, TRACK_CLIENT};
 use crate::midi::router::RouterStatus;
 use crate::model::Project;
 use crate::model::routing::{Kind, Msg};
-use crate::ui::{midi_panel::MidiPanel, next::tokens, probe};
+use crate::ui::{
+    next::{kit, tokens},
+    probe,
+};
 
 /// Records the panel keeps on screen.
 const SHOWN: usize = 500;
@@ -189,21 +192,11 @@ impl MonitorPanel {
         self.since = 0;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
-        self.panel(ui, project, handle, MidiPanel::Classic);
-    }
-
-    pub(super) fn panel(
-        &mut self,
-        ui: &mut Ui,
-        project: &Project,
-        handle: &Handle,
-        style: MidiPanel,
-    ) {
+    pub(super) fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
         let shared = handle.shared();
         let status = shared.routing();
-        style.heading(ui, "MIDI monitor");
-        self.controls(ui, project, handle, style);
+        ui.heading("MIDI monitor");
+        self.controls(ui, project, handle);
         if !self.paused {
             let new = shared.monitor.since(self.since, &self.filter(), SHOWN);
             if let Some(last) = new.last() {
@@ -218,61 +211,52 @@ impl MonitorPanel {
             .id_salt("midi_monitor_log")
             .max_height(240.0)
             .stick_to_bottom(true);
-        if matches!(style, MidiPanel::Studio) {
-            events.auto_shrink([false, false]).show(ui, |ui| {
-                Grid::new("studio_monitor_events")
-                    .num_columns(4)
-                    .striped(true)
-                    .spacing(egui::vec2(tokens::SPACE_LG, tokens::SPACE_XS))
-                    .show(ui, |ui| {
-                        for (label, id) in [
-                            ("Time (s)", "time"),
-                            ("Direction", "direction"),
-                            ("Port / track", "port"),
-                            ("Message", "message"),
-                        ] {
-                            probe::identify(&ui.strong(label), &format!("monitor.events.{id}"));
-                        }
+        events.auto_shrink([false, false]).show(ui, |ui| {
+            Grid::new("studio_monitor_events")
+                .num_columns(4)
+                .striped(true)
+                .spacing(egui::vec2(tokens::SPACE_LG, tokens::SPACE_XS))
+                .show(ui, |ui| {
+                    for (label, id) in [
+                        ("Time (s)", "time"),
+                        ("Direction", "direction"),
+                        ("Port / track", "port"),
+                        ("Message", "message"),
+                    ] {
+                        probe::identify(&ui.strong(label), &format!("monitor.events.{id}"));
+                    }
+                    ui.end_row();
+                    for r in &self.shown {
+                        let (time, way, port, message) = event_row(r, &status, project);
+                        ui.monospace(&time);
+                        ui.label(way);
+                        ui.label(&port);
+                        let full = format!("{time} {way} {port} {message}");
+                        let cell = ui.monospace(&message).accessible_name(full);
+                        probe::identify(&cell, &format!("monitor.event.{}", r.seq));
                         ui.end_row();
-                        for r in &self.shown {
-                            let (time, way, port, message) = event_row(r, &status, project);
-                            ui.monospace(&time);
-                            ui.label(way);
-                            ui.label(&port);
-                            let full = format!("{time} {way} {port} {message}");
-                            let cell = ui.monospace(&message).accessible_name(full);
-                            probe::identify(&cell, &format!("monitor.event.{}", r.seq));
-                            ui.end_row();
-                        }
-                    });
-                if self.shown.is_empty() {
-                    ui.weak("No matching events");
-                }
-            });
-        } else {
-            events.show(ui, |ui| {
-                for r in &self.shown {
-                    let (time, way, port, message) = event_row(r, &status, project);
-                    ui.monospace(format!("{time:>9}  {way:<3}  {port:<26} {message}"));
-                }
-            });
-        }
+                    }
+                });
+            if self.shown.is_empty() {
+                ui.weak("No matching events");
+            }
+        });
         if self.counted.is_none_or(|at| at.elapsed() >= STATS_EVERY) {
             self.stats = shared.monitor.stats();
             self.counted = Some(Instant::now());
         }
         self.statistics(ui, &status, project);
-        self.bindings(ui, project, handle, style);
+        self.bindings(ui, project, handle);
     }
 
-    fn controls(&mut self, ui: &mut Ui, project: &Project, handle: &Handle, style: MidiPanel) {
+    fn controls(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
         let shared = handle.shared();
         ui.horizontal_wrapped(|ui| {
             let pause = if self.paused { "Resume" } else { "Pause" };
-            if style.button(ui, "monitor.pause", pause).clicked() {
+            if kit::button(ui, "monitor.pause", pause).clicked() {
                 self.paused = !self.paused;
             }
-            if style.button(ui, "monitor.clear", "Clear").clicked() {
+            if kit::button(ui, "monitor.clear", "Clear").clicked() {
                 shared.monitor.clear();
                 self.refilter();
             }
@@ -282,7 +266,7 @@ impl MonitorPanel {
             } else {
                 "Capture"
             };
-            if style.button(ui, "monitor.capture", capture).clicked() {
+            if kit::button(ui, "monitor.capture", capture).clicked() {
                 let file = capturing.is_none().then(|| {
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -305,7 +289,7 @@ impl MonitorPanel {
                     "monitor.capture.path",
                 );
             }
-            if style.button(ui, "midi.panic", "Panic").clicked()
+            if kit::button(ui, "midi.panic", "Panic").clicked()
                 && let Err(why) = shared.midi(MidiRequest::Panic)
             {
                 log::warn!("MIDI: {why}");
@@ -406,11 +390,11 @@ impl MonitorPanel {
         });
     }
 
-    fn bindings(&self, ui: &mut Ui, project: &Project, handle: &Handle, style: MidiPanel) {
+    fn bindings(&self, ui: &mut Ui, project: &Project, handle: &Handle) {
         if project.bindings.is_empty() {
             return;
         }
-        style.heading(ui, "Controllers");
+        ui.heading("Controllers");
         for b in &project.bindings {
             ui.horizontal(|ui| {
                 let track = project
@@ -425,10 +409,7 @@ impl MonitorPanel {
                     b.from.label(),
                     b.target.id
                 ));
-                if style
-                    .button(ui, &format!("controller.{}.remove", b.id.0), "Remove")
-                    .clicked()
-                {
+                if kit::button(ui, &format!("controller.{}.remove", b.id.0), "Remove").clicked() {
                     handle.user("Remove controller", Command::Unbind { binding: b.id });
                 }
             });

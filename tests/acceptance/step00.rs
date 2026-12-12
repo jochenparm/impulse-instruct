@@ -12,10 +12,7 @@ fn tempo(app: &App) -> Option<f64> {
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_00_screens() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let (cell, clip) = window::screens(&app, SINE);
     app.click(&app.by_id("view.scenes"));
     app.click(&app.by_id(&cell));
@@ -53,10 +50,7 @@ fn ci_00_screens() {
 #[ignore = "requires Surge XT on the acceptance display"]
 fn local_00_screens_with_surge() {
     let clap = PathBuf::from(std::env::var_os("HOME").expect("home directory")).join(".clap");
-    let mut opts = Opts {
-        ui: "next",
-        ..Opts::default()
-    };
+    let mut opts = Opts::default();
     opts.plugins.extend([
         clap.join("Surge XT.clap"),
         clap.join("Surge XT Effects.clap"),

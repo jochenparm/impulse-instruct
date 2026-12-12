@@ -16,7 +16,7 @@ use crate::midi::seq::Addr;
 use crate::midi::studio;
 use crate::model::Project;
 use crate::model::routing::{Endpoint, Route, RouteId, Rule};
-use crate::ui::{midi_panel::MidiPanel, probe};
+use crate::ui::{next::kit, probe};
 
 /// What a row or column stands for.
 #[derive(Clone, PartialEq)]
@@ -117,21 +117,11 @@ fn rules_for(route: &Route, text: &str) -> Result<Vec<Rule>, String> {
 }
 
 impl Routing {
-    pub fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
-        self.panel(ui, project, handle, MidiPanel::Classic);
-    }
-
-    pub(super) fn panel(
-        &mut self,
-        ui: &mut Ui,
-        project: &Project,
-        handle: &Handle,
-        style: MidiPanel,
-    ) {
+    pub(super) fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
         let shared = handle.shared();
         let status = shared.routing();
         let studio = shared.studio();
-        style.heading(ui, "MIDI routing");
+        ui.heading("MIDI routing");
         if status.client.is_none() {
             ui.weak("No ALSA sequencer: routes wait.");
         }
@@ -147,7 +137,7 @@ impl Routing {
                 .hint_text("Virtual port")
                 .desired_width(110.0);
             probe::identify(&ui.add(name).accessible_name("Virtual port"), "studio.virtual-port.name");
-            if style.button(ui, "studio.virtual-port.add", "+ Port").clicked() && !self.new_port.trim().is_empty() {
+            if kit::button(ui, "studio.virtual-port.add", "+ Port").clicked() && !self.new_port.trim().is_empty() {
                 self.new_ports.push(self.new_port.trim().to_string());
                 self.new_port.clear();
             }
@@ -218,7 +208,7 @@ impl Routing {
         for route in &routes {
             ui.push_id(("route", self.studio, route.id), |ui| {
                 let state = states.iter().find(|s| s.id == route.id);
-                self.route_row(ui, route, state.copied(), &routes, handle, style);
+                self.route_row(ui, route, state.copied(), &routes, handle);
             });
         }
     }
@@ -332,7 +322,6 @@ impl Routing {
         state: Option<&RouteState>,
         routes: &[Route],
         handle: &Handle,
-        style: MidiPanel,
     ) {
         let how = match state {
             Some(s) if s.live => "running".to_string(),
@@ -344,7 +333,7 @@ impl Routing {
             None => "starting".to_string(),
         };
         ui.horizontal_wrapped(|ui| {
-            style.activity_light(
+            kit::activity_light(
                 ui,
                 &format!("route.{}.activity", route.id.0),
                 state.is_some_and(|s| s.live),
@@ -359,10 +348,7 @@ impl Routing {
                 &format!("route.{}.status", route.id.0),
             );
             let switch = if route.enabled { "Off" } else { "On" };
-            if style
-                .button(ui, &format!("route.{}.enabled", route.id.0), switch)
-                .clicked()
-            {
+            if kit::button(ui, &format!("route.{}.enabled", route.id.0), switch).clicked() {
                 self.set(route.id, None, Some(!route.enabled), routes, handle);
             }
             let rules = format!("Rules ({})", route.rules.len());
@@ -382,10 +368,7 @@ impl Routing {
                     false => Some((self.studio, route.id, rules_text(&route.rules))),
                 };
             }
-            if style
-                .button(ui, &format!("route.{}.remove", route.id.0), "Remove")
-                .clicked()
-            {
+            if kit::button(ui, &format!("route.{}.remove", route.id.0), "Remove").clicked() {
                 self.remove(route.id, routes, handle);
             }
         });
@@ -406,13 +389,12 @@ impl Routing {
             &editor.accessible_name("Route rules JSON"),
             &format!("route.{}.rules.json", route.id.0),
         );
-        if style
-            .button(
-                ui,
-                &format!("route.{}.rules.apply", route.id.0),
-                "Apply rules",
-            )
-            .clicked()
+        if kit::button(
+            ui,
+            &format!("route.{}.rules.apply", route.id.0),
+            "Apply rules",
+        )
+        .clicked()
         {
             match rules_for(route, text) {
                 Ok(rules) => {

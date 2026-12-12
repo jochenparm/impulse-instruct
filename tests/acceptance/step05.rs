@@ -137,10 +137,9 @@ fn producer_turn(app: &App, request: &str, secs: f64, wrote: fn(&[Value])) {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_05_producer() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -166,10 +165,7 @@ fn ci_05_producer() {
 #[test]
 #[ignore = "bills a real Producer turn: scripts/acceptance.sh --billed"]
 fn billed_05_producer() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..billed(0.12)
-    });
+    let app = App::start(billed(0.12));
     producer_turn(
         &app,
         "Add a drum track with a four-on-the-floor kick and launch it.",

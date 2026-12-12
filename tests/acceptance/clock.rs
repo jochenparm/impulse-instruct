@@ -77,12 +77,8 @@ fn midi_tempo(app: &App) {
 #[test]
 #[ignore = "requires two real windows, private sound servers and an ALSA sequencer"]
 fn ci_14_clock_sync() {
-    let options = || Opts {
-        ui: "next",
-        ..Opts::default()
-    };
-    let leader = App::start(options());
-    let follower = leader.peer(options());
+    let leader = App::start(Opts::default());
+    let follower = leader.peer(Opts::default());
     let client = |a: &App| {
         a.get("/api/midi/routes").1["client"]
             .as_i64()

@@ -1,14 +1,14 @@
-//! Clip automation uses the same plain parameter values as the instrument panel.
+//! Automation target selection and point controls for the clip editor.
 use std::sync::Arc;
 
-use egui::{ComboBox, DragValue, Sense, Stroke, Ui, pos2, vec2};
+use egui::{ComboBox, DragValue, Ui};
 use km_ipc::wire::ParamInfo;
 
-use super::{instrument::plain_value, theme, timeline::TimeAxis};
+use super::instrument::plain_value;
 use crate::command::Command;
 use crate::conductor::Handle;
 use crate::engine::params::Parameters;
-use crate::model::{AutoPoint, Clip, ClipId, InsertId, PPQ, ParamTarget, Track};
+use crate::model::{AutoPoint, Clip, ClipId, InsertId, ParamTarget, Track};
 
 #[derive(Default)]
 pub(super) struct Lane {
@@ -55,22 +55,6 @@ pub(crate) fn edit_points(
 }
 
 impl Lane {
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        track: &Track,
-        clip: &Clip,
-        playhead: Option<u32>,
-        handle: &Handle,
-    ) {
-        let Some((points, info)) = self.controls(ui, track, clip, handle) else {
-            return;
-        };
-        ui.weak("Click to place or select a point, then apply.");
-        self.graph(ui, clip.len.max(1), points, info.as_ref(), playhead);
-    }
-
-    /// Keep target discovery, selection and parameter-domain edits identical in both windows.
     pub(super) fn controls<'a>(
         &mut self,
         ui: &mut Ui,
@@ -274,100 +258,5 @@ impl Lane {
         self.tick = point.tick;
         self.value = point.value;
         self.selected = existing.then_some(point.tick);
-    }
-
-    fn graph(
-        &mut self,
-        ui: &mut Ui,
-        length: u32,
-        points: &[AutoPoint],
-        info: Option<&ParamInfo>,
-        playhead: Option<u32>,
-    ) {
-        let (min, max) = info.map_or_else(
-            || {
-                points.iter().fold((0.0_f64, 1.0_f64), |(min, max), p| {
-                    (min.min(p.value), max.max(p.value))
-                })
-            },
-            |p| (p.min, p.max),
-        );
-        let (bounds, response) = ui.allocate_exact_size(
-            vec2(
-                ui.available_width().max(1.0),
-                ui.available_height().clamp(62.0, 320.0),
-            ),
-            Sense::click(),
-        );
-        let rect = bounds.shrink(5.0);
-        if !rect.is_positive() {
-            return;
-        }
-        let painter = ui.painter_at(bounds);
-        painter.rect_filled(bounds, 0.0, theme::PIT);
-        let axis = TimeAxis {
-            first: 0,
-            span: u64::from(length),
-        };
-        let x = |tick| axis.x(rect, u64::from(tick));
-        let y = |value: f64| {
-            rect.bottom() - (((value - min) / (max - min)).clamp(0.0, 1.0) as f32) * rect.height()
-        };
-        let beats = length.div_ceil(PPQ);
-        for beat in (0..beats).step_by(beats.div_ceil(16).max(1) as usize) {
-            painter.vline(
-                x(beat * PPQ),
-                rect.y_range(),
-                Stroke::new(1.0, theme::SLATE),
-            );
-        }
-        let stroke = Stroke::new(1.5, theme::FOG);
-        if let Some(first) = points.first() {
-            let mut previous = pos2(rect.left(), y(first.value));
-            for p in points {
-                let position = pos2(x(p.tick), y(p.value));
-                painter.line_segment([previous, position], stroke);
-                let radius = 3.0;
-                super::probe::mark(
-                    ui,
-                    p.tick,
-                    format_args!("Point at {}", p.tick),
-                    egui::Rect::from_center_size(position, vec2(radius * 2.0, radius * 2.0)),
-                );
-                painter.circle_filled(position, radius, theme::CHALK);
-                previous = position;
-            }
-            painter.line_segment([previous, pos2(rect.right(), previous.y)], stroke);
-        }
-        if let Some(tick) = playhead {
-            painter.vline(x(tick), rect.y_range(), Stroke::new(1.0, theme::ASH));
-        }
-        if response.clicked()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let closest = points
-                .iter()
-                .map(|p| (p, pos.distance_sq(pos2(x(p.tick), y(p.value)))))
-                .filter(|(_, d)| *d <= 64.0)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((p, _)) = closest {
-                self.selected = Some(p.tick);
-                self.tick = p.tick;
-                self.value = p.value;
-            } else {
-                self.selected = None;
-                self.tick = axis.tick(rect, pos.x);
-                let fraction = ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0);
-                self.value = info.map_or_else(
-                    || min + f64::from(fraction) * (max - min),
-                    |p| plain_value(p, fraction),
-                );
-            }
-        }
-        painter.circle_stroke(
-            pos2(x(self.tick), y(self.value)),
-            5.0,
-            Stroke::new(1.5, theme::CHALK),
-        );
     }
 }

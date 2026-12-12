@@ -1,4 +1,4 @@
-//! Exercise the next shell's band rail with the scripted, unbilled Producer and player.
+//! Exercise the window's band rail with the scripted, unbilled Producer and player.
 use serde_json::json;
 
 use crate::{
@@ -22,7 +22,6 @@ fn ci_next_band_rail() {
         ]
     });
     let app = App::start(Opts {
-        ui: "next",
         script: Some(script),
         ..Opts::default()
     });

@@ -615,6 +615,51 @@ impl Roll {
 mod tests {
     use super::*;
     use crate::model::{ClipId, Cond};
+
+    #[test]
+    fn notes_and_pointer_share_the_scrolled_time_and_pitch_axes() {
+        let area = Rect::from_min_max(pos2(40.0, 20.0), pos2(200.0, 260.0));
+        let rows = Rows::sized(area, 48, 10.0);
+        let len = 7680;
+        let axis = Axis::new(3840.0, 1.0, 3840, len);
+        let cell = |p: Pos2| (axis.tick(area, p.x, len), rows.pitch(p));
+        assert_eq!(cell(area.left_top()), (3840, 71));
+        assert_eq!(cell(pos2(120.0, 259.9)), (5760, 48));
+        assert_eq!(cell(area.right_bottom()), (len - 1, 48));
+
+        let note = Note {
+            id: 3,
+            start: 4800,
+            len: 480,
+            pitch: 60,
+            vel: 100,
+            prob: 1.0,
+            ratchet: 1,
+            cond: Cond::ALWAYS,
+        };
+        let draw = |start, pitch| {
+            note_rect(
+                &rows,
+                axis,
+                &Note {
+                    start,
+                    pitch,
+                    ..note
+                },
+            )
+        };
+        let visible = draw(note.start, note.pitch).unwrap();
+        assert_eq!(visible.left(), axis.x(area, note.start));
+        assert_eq!(cell(visible.center()), (5040, 60));
+        for pitch in [47, 72] {
+            assert_eq!(draw(note.start, pitch), None);
+        }
+        assert_eq!(draw(3360, note.pitch), None); // Ends exactly at the viewport start.
+        assert_eq!(draw(7680, note.pitch), None);
+        assert_eq!(draw(3600, note.pitch).unwrap().left(), area.left());
+        assert_eq!(draw(7640, note.pitch).unwrap().right(), area.right());
+    }
+
     #[test]
     fn box_selects_partial_intersections_and_the_group_stays_in_range() {
         let note = Note {

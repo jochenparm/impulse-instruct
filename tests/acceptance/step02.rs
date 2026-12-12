@@ -183,10 +183,7 @@ fn one_undo_step(
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_02_plugin_window() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     add_track(&app);
     load_instrument(&app, "KM Test Sine");
     open_editor(&app);
@@ -242,7 +239,6 @@ pub fn surge_drawn(app: &App, win: &PluginWindow) {
 /// Surge XT in one format: its Global Volume slider dragged 60 pixels left.
 fn surge_window(bundle: &str, shot: &str) {
     let app = App::start(Opts {
-        ui: "next",
         plugins: vec![surge(bundle)],
         ..Opts::default()
     });

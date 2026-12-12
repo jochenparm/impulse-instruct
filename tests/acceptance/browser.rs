@@ -14,12 +14,9 @@ fn search(app: &App, words: &str) {
 }
 
 #[test]
-#[ignore = "opens the next shell and auditions a plugin on the private sink"]
+#[ignore = "opens the window and auditions a plugin on the private sink"]
 fn ci_next_browser_sound_library() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     assert_eq!(app.fullscreen(), (1920, 1080));
     const DELAY: &str = "clap:kapellmeister.test.delay";
     let label = |id: &str, name: &str| {
@@ -154,10 +151,7 @@ fn ci_next_browser_sound_library() {
 #[test]
 #[ignore = "opens the shared MIDI file panel in the real Timeline"]
 fn ci_next_browser_midi_files() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let tracks: Vec<_> = (1..=12)
         .map(|n| serde_json::json!({"cmd":"add_track","name":format!("Part {n}")}))
         .collect();

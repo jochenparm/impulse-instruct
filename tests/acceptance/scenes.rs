@@ -41,10 +41,7 @@ fn bounds(node: &Node) -> [f64; 4] {
 #[test]
 #[ignore = "drives the scene grid and mixer on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scenes() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let names = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"];
     let mut tracks = create(
         &app,
@@ -366,10 +363,7 @@ fn stress(app: &App, initial_tracks: &[u64], initial_scenes: &[u64]) {
 #[test]
 #[ignore = "drives a song with shared clips on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scenes_shared_clip() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let tracks = create(
         &app,
         vec![
@@ -411,10 +405,7 @@ fn ci_next_scenes_shared_clip() {
 #[test]
 #[ignore = "drives a fader drag across a view switch on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scenes_interrupted_fader() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let tracks = create(
         &app,
         vec![json!({"cmd":"add_track","name":"Lead"})],

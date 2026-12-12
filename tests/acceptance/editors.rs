@@ -47,10 +47,7 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
 #[test]
 #[ignore = "drives the clip editors on a virtual display: scripts/acceptance.sh"]
 fn ci_next_clip_editors() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let (_, screen_height) = app.fullscreen();
     let track = keys_track(&app);
     let first = open_clip(&app, track, "Question", "Verse");
@@ -261,7 +258,6 @@ fn ci_next_clip_editors() {
 #[ignore = "shows published note changes on a private display and clock"]
 fn ci_next_roll_ghost_notes() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(json!({"producer": [
             {"calls": [
                 ["move_notes", {"clip":1, "ids":[1], "ticks":480, "semitones":1}],

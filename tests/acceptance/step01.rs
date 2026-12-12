@@ -13,10 +13,7 @@ fn playing(app: &App) -> Option<bool> {
 #[test]
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_01_sound() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     step02::add_track(&app);
     let track = app.by_id("track.0.select");
     assert_eq!(track.name(), Some("Track 1"));

@@ -26,10 +26,7 @@ fn part(app: &App, track: u64, color: u8, clip: &str, pitches: &[u8]) -> (u64, u
 #[test]
 #[ignore = "drives timeline placement, loop and zoom on the private display"]
 fn ci_next_timeline_drag() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let bar = 3840;
     app.click(&app.by_id("view.timeline"));
     // Both Scenes and Timeline expose track.add, at different positions.

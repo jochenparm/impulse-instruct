@@ -15,10 +15,7 @@ fn fits(node: &Node, viewport: [f64; 4]) -> bool {
 #[test]
 #[ignore = "requires Surge XT on the acceptance display"]
 fn local_00_scroll_modulator_parameters() {
-    let mut opts = Opts {
-        ui: "next",
-        ..Opts::default()
-    };
+    let mut opts = Opts::default();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     opts.plugins.push(home.join(".clap/Surge XT.clap"));
     let app = App::start(opts);

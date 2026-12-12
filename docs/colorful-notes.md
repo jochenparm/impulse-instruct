@@ -118,28 +118,13 @@ horizontal bands (one per note) across five octaves.
 
 ## Integration in Kapellmeister
 
-The Huth palette is defined in `src/ui/theme.rs` as `NOTE_COLORS: [Color32; 12]`
-with the helper `note_color(midi_note: u8) -> Color32`.  It is the only
-exception to the grayscale rule (see [ui-design.md](ui-design.md)).
-
-### Step cells
-
-A step button can show its note name (e.g. "C4") in the note's Huth colour
-(`note_label` of `step_button`); notes a tritone apart get complementary
-colours.
-
-### Log output
+The window uses a track’s colour for its clips and notes. The terminal log uses Huth’s pitch colours.
 
 Note names (C4, A#3), frequencies (440 Hz) and MIDI numbers (note 60) in the
 terminal log are highlighted in their Huth colour with ANSI 24-bit escape
 codes (`src/log_fmt.rs`).  Word-boundary guards prevent false positives on
 strings like "D&B" or "E-flat"; quality words extend a span, so "A minor"
 and "G major" colour as one.
-
-### Planned
-
-- **Piano roll** - each semitone row tinted with its colour.
-- **Chord display (TAFEL IV style)** - harmonic colour triads.
 
 ---
 

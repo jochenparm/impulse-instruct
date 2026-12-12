@@ -36,10 +36,9 @@ fn reset_meters(app: &App) {
 }
 
 #[test]
-#[ignore = "drives the next shell on a virtual display: scripts/acceptance.sh"]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_09_voice() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });
@@ -73,10 +72,7 @@ fn ci_09_voice() {
 #[test]
 #[ignore = "bills two Producer turns, a spoken line or two and a transcription: scripts/acceptance.sh --billed"]
 fn billed_09_voice() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..billed(0.15)
-    });
+    let app = App::start(billed(0.15));
     choose_voice(&app);
 
     // The app's own speech makes the spoken request.

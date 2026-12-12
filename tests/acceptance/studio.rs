@@ -6,10 +6,7 @@ use serde_json::json;
 #[test]
 #[ignore = "opens the Studio mixer on the private display"]
 fn ci_next_studio_full_height() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let screen = app.fullscreen();
     let click = |id: &str| app.click(&app.by_id(id));
     let mut setup: Vec<_> = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"]
@@ -88,10 +85,7 @@ fn ci_next_studio_full_height() {
 #[test]
 #[ignore = "drives Studio on a virtual display: scripts/acceptance.sh"]
 fn ci_next_studio_routes_and_devices() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let track = add_sine_track(&app);
     let (status, reply) = app.post("/api/cmd", json!({
         "cmd":"add_route","from":{"kind":"port","name":"Missing Studio keys"},"to":{"kind":"track","track":track}
@@ -319,10 +313,7 @@ fn add_sine_track(app: &App) -> u64 {
 #[test]
 #[ignore = "requires the ALSA sequencer, a virtual display and private audio"]
 fn local_next_studio_learns_one_controller() {
-    let app = App::start(Opts {
-        ui: "next",
-        ..Opts::default()
-    });
+    let app = App::start(Opts::default());
     let track = add_sine_track(&app);
     let keyboard = Keyboard::open();
     let (client, source) = app.until("test keyboard listed in the app", 10.0, |app| {

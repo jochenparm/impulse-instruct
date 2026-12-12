@@ -21,7 +21,6 @@ fn script() -> Value {
 #[ignore = "drives the real window on a virtual display: scripts/acceptance.sh"]
 fn ci_04_agent_lock() {
     let app = App::start(Opts {
-        ui: "next",
         script: Some(script()),
         ..Opts::default()
     });

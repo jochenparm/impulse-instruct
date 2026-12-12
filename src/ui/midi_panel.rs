@@ -1,40 +1,6 @@
-//! Presentation of routing and device controls shared by the two shells.
-use super::{next::kit, probe, widgets};
+//! MIDI output choices for Studio and track routing.
+
 use crate::midi::router::PortInfo;
-use egui::{Response, Ui};
-
-#[derive(Clone, Copy)]
-pub(super) enum MidiPanel {
-    Classic,
-    Studio,
-}
-
-impl MidiPanel {
-    pub fn heading(self, ui: &mut Ui, title: &str) {
-        match self {
-            Self::Classic => widgets::section_header(ui, &title.to_ascii_uppercase()),
-            Self::Studio => {
-                ui.heading(title);
-            }
-        }
-    }
-
-    pub fn activity_light(self, ui: &mut Ui, id: &str, active: bool) {
-        match self {
-            Self::Classic => widgets::led(ui, active),
-            Self::Studio => {
-                kit::activity_light(ui, id, active);
-            }
-        }
-    }
-
-    pub fn button(self, ui: &mut Ui, id: &str, name: &str) -> Response {
-        match self {
-            Self::Classic => probe::identified(ui.small_button(name), id),
-            Self::Studio => kit::button(ui, id, name),
-        }
-    }
-}
 
 pub(super) fn output_choice(ports: &[PortInfo], port: &PortInfo) -> (String, String) {
     let outputs = ports.iter().filter(|p| p.output);

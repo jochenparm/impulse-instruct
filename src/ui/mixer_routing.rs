@@ -18,10 +18,8 @@ use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, Insert, InsertId, MAX_INSERTS, Project, Send, StripRef, Track, TrackId};
 use crate::ui::{
-    midi_panel::MidiPanel,
     next::{kit, tokens},
     probe::identified,
-    widgets,
 };
 
 /// A slider being dragged, committed once when it is let go.
@@ -91,22 +89,9 @@ struct Seen<'a> {
     status: &'a [StripInfo],
     supervisor: Option<&'a Supervisor>,
     handle: &'a Handle,
-    style: MidiPanel,
 }
 
-impl Seen<'_> {
-    fn slider(&self, ui: &mut Ui, slider: Slider<'_>) -> Response {
-        match self.style {
-            MidiPanel::Classic => ui.add(slider),
-            MidiPanel::Studio => kit::slider(ui, slider, tokens::TEXT),
-        }
-    }
-}
-
-fn bus_pan(ui: &mut Ui, style: MidiPanel, pan: &mut f32) -> Response {
-    if matches!(style, MidiPanel::Classic) {
-        return widgets::pan_slider(ui, pan, 104.0);
-    }
+fn bus_pan(ui: &mut Ui, pan: &mut f32) -> Response {
     ui.horizontal(|ui| {
         ui.label("Pan");
         ui.weak("L");
@@ -194,42 +179,24 @@ pub struct MixerRouting {
     drag: Option<Drag>,
 }
 
-fn section(ui: &mut Ui, card: Option<Frame>, name: &str, draw: impl FnOnce(&mut Ui)) {
-    if let Some(frame) = card {
-        frame.show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading(name);
-            draw(ui);
-        });
-    } else {
-        widgets::section_header(ui, &name.to_ascii_uppercase());
+fn section(ui: &mut Ui, card: Frame, name: &str, draw: impl FnOnce(&mut Ui)) {
+    card.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.heading(name);
         draw(ui);
-    }
+    });
 }
 
 impl MixerRouting {
     /// The routing of the `selected` track, then every bus, then the master.
-    pub fn show(
+    pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         view: &crate::conductor::View,
         selected: Option<TrackId>,
         engine: &EngineApi,
         handle: &Handle,
-    ) {
-        self.show_in(ui, view, selected, engine, handle, None);
-    }
-
-    /// The two shells share the controls and their pending drag; Studio can
-    /// place the selected track and master beside its buses on a wide console.
-    pub(super) fn show_in(
-        &mut self,
-        ui: &mut Ui,
-        view: &crate::conductor::View,
-        selected: Option<TrackId>,
-        engine: &EngineApi,
-        handle: &Handle,
-        card: Option<Frame>,
+        card: Frame,
     ) {
         let project = &view.session.project;
         let plugins = engine.registry.list();
@@ -244,16 +211,9 @@ impl MixerRouting {
             status: &status,
             supervisor: engine.supervisor.as_ref(),
             handle,
-            style: if card.is_some() {
-                MidiPanel::Studio
-            } else {
-                MidiPanel::Classic
-            },
         };
         let track = selected.and_then(|id| project.track(id)).map(AsRef::as_ref);
-        if card.is_some()
-            && ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP
-        {
+        if ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP {
             ui.columns(2, |cols| {
                 self.track_route(&mut cols[0], card, &seen, project, track);
                 section(&mut cols[0], card, "Master", |ui| {
@@ -274,7 +234,7 @@ impl MixerRouting {
     fn track_route(
         &mut self,
         ui: &mut Ui,
-        card: Option<Frame>,
+        card: Frame,
         seen: &Seen<'_>,
         project: &Project,
         track: Option<&Track>,
@@ -322,7 +282,7 @@ impl MixerRouting {
             _ => project.master.gain,
         };
         let fader = Slider::new(&mut gain, 0.0..=2.0).text("Gain");
-        if identified(seen.slider(ui, fader), "mixer.master.gain").changed() {
+        if identified(kit::slider(ui, fader, tokens::TEXT), "mixer.master.gain").changed() {
             self.drag = Some(Drag::MasterGain(gain));
         }
         self.chain(ui, seen, StripRef::Master, &project.master.inserts);
@@ -389,7 +349,7 @@ impl MixerRouting {
         let id = insert.id;
         let control = |r, suffix| identified(r, &format!("mixer.insert.{}.{suffix}", id.0));
         ui.horizontal(|ui| {
-            seen.style.activity_light(
+            kit::activity_light(
                 ui,
                 &format!("mixer.insert.{}.activity", id.0),
                 running && !insert.bypass,
@@ -578,7 +538,10 @@ impl MixerRouting {
                     };
                     let mut level = held.flatten().unwrap_or(send.level);
                     let fader = Slider::new(&mut level, 0.0..=2.0).show_value(false);
-                    let rail = identified(seen.slider(ui, fader), &format!("{prefix}.level"));
+                    let rail = identified(
+                        kit::slider(ui, fader, tokens::TEXT),
+                        &format!("{prefix}.level"),
+                    );
                     if (self.drag.is_none() && rail.is_pointer_button_down_on())
                         || (rail.changed() && (self.drag.is_none() || held.is_some()))
                     {
@@ -633,10 +596,14 @@ impl MixerRouting {
             None => {}
         }
         let gain_rail = control(
-            seen.slider(ui, Slider::new(&mut gain, 0.0..=2.0).text("Gain")),
+            kit::slider(
+                ui,
+                Slider::new(&mut gain, 0.0..=2.0).text("Gain"),
+                tokens::TEXT,
+            ),
             "gain",
         );
-        let pan_rail = control(bus_pan(ui, seen.style, &mut pan), "pan");
+        let pan_rail = control(bus_pan(ui, &mut pan), "pan");
         let edit = if gain_rail.changed() {
             Some(BusLevel::Gain(gain))
         } else if pan_rail.changed() {
@@ -799,7 +766,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| rail = Some(bus_pan(ui, MidiPanel::Studio, pan)),
+                |ui| rail = Some(bus_pan(ui, pan)),
             );
             output.textures_delta.clear();
             rail.unwrap()
@@ -920,7 +887,6 @@ mod tests {
                     status: &[],
                     supervisor: None,
                     handle: &handle,
-                    style: MidiPanel::Studio,
                 };
                 let mut out = ctx.run_ui(
                     RawInput {

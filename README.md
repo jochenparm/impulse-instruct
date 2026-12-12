@@ -8,7 +8,7 @@ Kapellmeister is a Linux MIDI sequencer and plugin host. Write notes in a piano 
 
 The Producer and its players can compose alongside you. Give the Producer a musical direction in the side panel, or run with `--mock` to try the workflow locally. An agent's edits land together at a bar line, carry its name and can be undone in one step. Lock a part or parameter to keep it under your control.
 
-The app opens the new window. Space starts or stops playback outside text fields, Tab switches between Scenes and Timeline, and Ctrl+K focuses the ask line. The window remembers its view and panels in `window.json` in the data folder. The old window remains available with `--ui classic` until it is removed.
+Space starts or stops playback outside text fields, Tab switches between Scenes and Timeline, and Ctrl+K focuses the ask line. The window remembers its view and panels in `window.json` in the data folder.
 
 Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The original built-in synthesizer is available at [v0.8.0](https://github.com/jochenparm/impulse-instruct/tree/v0.8.0).
 
@@ -257,7 +257,7 @@ The plugin suites start their own virtual display. Live model tests require an A
 
 ## Farbige Noten
 
-Note colours follow Ch. A. B. Huth's *Farbige Noten* (Hamburg 1888–1889), which maps each semitone to a hue. See [docs/colorful-notes.md](docs/colorful-notes.md).
+In the terminal log, note colours follow Ch. A. B. Huth's *Farbige Noten* (Hamburg 1888–1889), which maps each semitone to a hue. See [docs/colorful-notes.md](docs/colorful-notes.md).
 
 ## License
 
@@ -276,5 +276,5 @@ Material Symbols Rounded (© 2026 Google LLC) is distributed under the Apache Li
 | [docs/dev-setup.md](docs/dev-setup.md) | System packages, building, the layout of the code |
 | [docs/coding-guide.md](docs/coding-guide.md) | Pure functions, real-time rules, tests |
 | [docs/p0-probe-results.md](docs/p0-probe-results.md) | Measurements of the plugin engine, MIDI and audio paths on Linux |
-| [docs/ui-design.md](docs/ui-design.md) | Grayscale palette and widgets |
+| [docs/ui-design.md](docs/ui-design.md) | Soft machine layout, palette and controls |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
