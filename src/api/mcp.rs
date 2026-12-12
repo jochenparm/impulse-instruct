@@ -20,6 +20,7 @@ use crate::command::{
 use crate::conductor::Handle;
 use crate::projects::{Handle as Projects, Named};
 
+use super::history::Direction;
 use super::projects::{blocking, listing, scoped};
 
 struct Server(Handle, Option<Projects>, super::history::Moves);
@@ -40,6 +41,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             )
         })
         .collect();
+    let relative = json!({"type":"object","properties":{"epoch":{"type":"integer","minimum":0},"move_id":{"type":"integer","minimum":1}},"additionalProperties":false});
     let extra = [
         (
             "get_project",
@@ -78,8 +80,18 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         (
             "get_history",
-            "Read the history as a tree: every retained step (id, parent, author, label, whether it is on the current line, its other branches, whether its state is kept), the current step, the checkpoints and the epoch. Pass move_id to read the outcome of a pending goto_step.",
+            "Read the history as a tree: every retained step (id, parent, author, label, whether it is on the current line, its other branches, whether its state is kept), the current step, the checkpoints and the epoch. Pass move_id to read the outcome of a pending undo, redo or goto_step.",
             json!({"type":"object","properties":{"move_id":{"type":"integer","minimum":1}},"additionalProperties":false}),
+        ),
+        (
+            "undo",
+            "Undo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move.",
+            relative.clone(),
+        ),
+        (
+            "redo",
+            "Redo one edit in the current project. Supply its epoch to guard against a project change. If pending, pass the returned move_id to retry the same move.",
+            relative,
         ),
         (
             "goto_step",
@@ -173,6 +185,20 @@ impl Server {
                 let query =
                     serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
                 return self.2.read(&self.0, query).map_err(|(_, why)| why);
+            }
+            "undo" | "redo" => {
+                let body =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                let direction = if name == "undo" {
+                    Direction::Undo
+                } else {
+                    Direction::Redo
+                };
+                return self
+                    .2
+                    .undo_redo(&self.0, direction, body, super::history::WAIT)
+                    .await
+                    .map_err(|(_, why)| why);
             }
             "goto_step" => {
                 let body =

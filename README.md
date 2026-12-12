@@ -162,6 +162,10 @@ On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a
 
 Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each command is a tool with named arguments. `get_project` reads the arrangement and performance. `list_projects`, `open_project`, `new_project`, `checkpoint_project`, `duplicate_project` and `rename_project` work by name; a refusal comes back with its reason. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
+Use `get_history` to read the tree of edits. Use `undo`, `redo` or `goto_step` to move through it. Supply the project's `epoch` to guard against a project switch.
+
+History moves wait up to 60 seconds for completion. If a move is still running, the reply includes `"status": "pending"` and a `move_id` (HTTP 503). Read the outcome with `get_history` or `GET /api/history?move_id=N`. To retry Undo or Redo, pass the same `move_id` to the same operation. Even without the ID, the first matching call after a timeout still answers for the outstanding move. Once that call returns a final result, omit the ID to move again.
+
 ```
 GET  /api/status            name and version
 GET  /api/project           the project and what is playing, and its epoch (which opened project it is)
@@ -174,7 +178,9 @@ POST /api/projects/rename   {"name": "Song"}
 POST /api/cmd               one command, or {"label", "at", "epoch", "cmds": [...]}; with the epoch of GET /api/project it is refused once another project is open
 POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision
-POST /api/undo, /api/redo
+GET  /api/history           the project epoch, current step, checkpoints and history tree
+POST /api/history/goto      {"step": 42} or {"checkpoint": "Verse ready"}, optional epoch
+POST /api/undo, /api/redo   one edit, optional epoch or move_id for a retry
 GET  /api/midi/ports        MIDI ports a track can send to
 POST /api/midi/devices/{id}/parameter   {port,name,channel,value}; channels are 0..15
 GET  /api/midi/routes       every route: running, off or waiting for a port; the ports
