@@ -411,7 +411,7 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
 }
 
 /// Poll the conductor without moving its clock or submitting another request.
-fn wait_for_view(handle: &Handle, ready: impl Fn(&crate::conductor::View) -> bool) {
+pub(super) fn wait_for_view(handle: &Handle, ready: impl Fn(&crate::conductor::View) -> bool) {
     let start = std::time::Instant::now();
     while !ready(&handle.view()) {
         assert!(
