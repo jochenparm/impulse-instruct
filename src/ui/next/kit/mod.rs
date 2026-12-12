@@ -4,6 +4,7 @@ pub mod font;
 pub mod icon;
 mod keycap;
 mod levels;
+pub(crate) mod shortcuts;
 mod stat;
 #[cfg(test)]
 mod tests;

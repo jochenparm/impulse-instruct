@@ -10,6 +10,7 @@ use crate::engine::bounce::{self, Order, Status};
 use crate::engine::supervisor::ListenPoint;
 
 pub(super) struct Export {
+    reveal: bool,
     name: String,
     from: u64,
     to: Option<u64>,
@@ -23,6 +24,7 @@ impl Default for Export {
     fn default() -> Self {
         Self {
             name: "bounce".into(),
+            reveal: false,
             from: 0,
             to: None,
             rate: None,
@@ -34,8 +36,13 @@ impl Default for Export {
 }
 
 impl Export {
+    pub fn reveal(&mut self) {
+        self.reveal = true;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, session: &Session, engine: &EngineApi) {
-        let panel = ui.collapsing("Export audio", |ui| {
+        let header = egui::CollapsingHeader::new("Export audio").open(self.reveal.then_some(true));
+        let panel = header.show(ui, |ui| {
             let project = &session.project;
             let end = bounce::arranged_end(project);
             ui.horizontal_wrapped(|ui| {
@@ -173,6 +180,9 @@ impl Export {
                 }
             }
         });
+        if self.reveal && panel.fully_open() {
+            self.reveal = false;
+        }
         identify(&panel.header_response, "bounce");
     }
 }

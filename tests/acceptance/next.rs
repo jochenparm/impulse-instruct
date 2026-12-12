@@ -219,3 +219,57 @@ fn ci_next_component_gallery() {
     app.click(&app.by_id("gallery.close"));
     assert_eq!(app.by_id("view.studio").toggled, Some(true));
 }
+
+#[test]
+#[ignore = "drives menus and shortcuts on a virtual display: scripts/acceptance.sh"]
+fn ci_window_menus_and_shortcuts() {
+    let app = App::start(Opts::default());
+    for name in ["file", "edit", "create", "view", "help"] {
+        assert!(!app.by_id(&format!("menu.{name}")).disabled);
+    }
+    app.click(&app.by_id("menu.create"));
+    app.click(&app.by_id("menu.create.track"));
+    app.until("the created track appears in the project", 5.0, |app| {
+        (app.get("/api/project").1["project"]["tracks"]
+            .as_array()?
+            .len()
+            == 1)
+            .then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("Undo removes the track", 5.0, |app| {
+        app.get("/api/project").1["project"]["tracks"]
+            .as_array()?
+            .is_empty()
+            .then_some(())
+    });
+    app.click(&app.by_id("menu.edit"));
+    app.click(&app.by_id("menu.edit.redo"));
+    app.until("Redo restores Track 1", 5.0, |app| {
+        (app.get("/api/project").1["project"]["tracks"][0]["name"] == "Track 1").then_some(())
+    });
+    app.click(&app.by_id("menu.help"));
+    app.click(&app.by_id("menu.help.shortcuts"));
+    app.by_id("help.edit.undo");
+    app.until("the shortcut filter owns keyboard focus", 5.0, |app| {
+        let tree = app.tree();
+        (tree.nodes.get(tree.focused?)?.id.as_deref() == Some("help.shortcuts.filter"))
+            .then_some(())
+    });
+    app.type_text("library");
+    app.until("only matching shortcuts remain", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id("help.view.library").is_some() && tree.by_id("help.edit.undo").is_none())
+            .then_some(())
+    });
+    app.shot("filtered-shortcuts");
+    app.click(&app.by_id("help.shortcuts.close"));
+    app.click(&app.by_id("menu.file"));
+    app.click(&app.by_id("menu.file.audio"));
+    app.by_id("bounce.start");
+    app.click(&app.by_id("menu.file"));
+    app.click(&app.by_id("menu.file.setup"));
+    app.until("audio setup opens in Studio", 5.0, |app| {
+        (app.tree().by_id("view.studio")?.toggled == Some(true)).then_some(())
+    });
+}
