@@ -390,6 +390,31 @@ impl View {
             })
     }
 
+    /// Seconds the song takes from song tick `from` to `to` (none
+    /// backwards): through its tempo changes and ramps in closed form, or at
+    /// the outside clock's tempo while one leads.
+    pub fn seconds_between(&self, from: f64, to: f64) -> f64 {
+        let project = &self.session.project;
+        let snap = PlaybackSnapshot {
+            epoch: 0,
+            rev: project.rev,
+            tempo: crate::model::Tempo {
+                bpm: self.effective_bpm,
+                ..project.tempo
+            },
+            tracks: Vec::new(),
+            modulators: Vec::new(),
+            song: self.song.clone(),
+            muted: Default::default(),
+            switch_at: None,
+            tempo_changes: match (&self.song, self.tempo_source) {
+                (Some(_), None) => Arc::new(project.tempo_changes.clone()),
+                _ => Arc::default(),
+            },
+        };
+        crate::sequencer::render::samples_between(&snap, from, to, 1.0)
+    }
+
     pub fn timeline_position(&self, tick: u64) -> Option<u64> {
         self.song.as_ref().filter(|s| s.timeline)?.position(tick)
     }
