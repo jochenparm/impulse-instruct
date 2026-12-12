@@ -1317,10 +1317,7 @@ impl Slot {
             }
             let moved = self
                 .gestures
-                .cursor_moved(notices.iter().filter_map(|n| match n {
-                    Notice::ParamEdit { id, edit } => Some((*id, *edit)),
-                    _ => None,
-                }));
+                .cursor_moved(notices.iter().filter_map(parameter_edit));
             let restore = self.cursor_edits.get_or_insert_with(BTreeMap::new);
             for (id, (before, _)) in std::mem::take(&mut self.submitted_edits) {
                 restore.entry(id).or_insert(before);
@@ -1429,6 +1426,20 @@ impl Slot {
         }
     }
 
+    fn restore_state(&mut self, wanted: &[u8]) -> Result<bool, String> {
+        // MIDI rides can change the helper without changing its last saved patch.
+        // Confirm a cache hit against the live helper before skipping a restore.
+        if !needs_state(self.saved.as_deref(), self.dirty_since, wanted)
+            && self
+                .capture(CaptureMode::Boundary)
+                .is_ok_and(|live| live == wanted)
+        {
+            return Ok(false);
+        }
+        self.load_state(wanted)?;
+        Ok(true)
+    }
+
     /// Give the plugin `state` as the supervisor itself does (a project
     /// opened, the history moved): what it reports while it settles, and a
     /// knob turned in its window before, are no edit of the project.
@@ -1452,14 +1463,31 @@ impl Slot {
         self.scanned_edits = None;
         self.gesture_starts.clear();
         self.submitted_edits.clear();
-        if let Some(edits) = &mut self.cursor_edits {
-            edits.clear();
-        }
         if let Some(helper) = &mut self.helper {
+            if let Some(edits) = &mut self.cursor_edits {
+                // The patch takes care of the knob values, but the old editor
+                // can still deliver a physical release after this reply.
+                edits.clear();
+                self.gestures.cursor_moved(
+                    helper
+                        .notices
+                        .iter()
+                        .take(received)
+                        .filter_map(parameter_edit),
+                );
+            } else {
+                self.gestures = Gestures::default();
+            }
             discard_source_notices(&mut helper.notices, received);
         }
-        self.gestures = Gestures::default();
         self.dirty_since = None;
+    }
+}
+
+fn parameter_edit(notice: &Notice) -> Option<(u32, Edit)> {
+    match notice {
+        Notice::ParamEdit { id, edit } => Some((*id, *edit)),
+        _ => None,
     }
 }
 
@@ -1474,9 +1502,8 @@ fn discard_source_notices(notices: &mut VecDeque<Notice>, received: usize) {
     notices.extend(later);
 }
 
-/// Whether a plugin must be given `wanted`: unless it is the state last
-/// known, with no change the plugin reported since, which `saved` would
-/// not hold yet.
+/// Whether the last captured sound or a pending report already calls for
+/// a restore. A match still needs confirmation from the live helper.
 pub(crate) fn needs_state(saved: Option<&[u8]>, reported: Option<Instant>, wanted: &[u8]) -> bool {
     reported.is_some() || saved != Some(wanted)
 }
@@ -1690,14 +1717,16 @@ impl State {
             // The feeds went with the project before.
             fed = std::borrow::Cow::Owned(self.feeds());
         }
-        let starts = wanted(project, &fed)
-            .into_iter()
-            .any(|(key, spec)| self.slots.get(&key).is_none_or(|slot| !slot.matches(&spec)));
+        let wanted = wanted(project, &fed);
+        let starts = wanted
+            .iter()
+            .any(|(key, spec)| self.slots.get(key).is_none_or(|slot| !slot.matches(spec)));
         let cursor = (view.epoch(), view.cursor_revision);
         let restore = view
             .restored_sounds
             .as_ref()
             .filter(|_| self.restored_cursor != Some(cursor));
+        let mut without_patch = Vec::new();
         let seeds = restore.map(|snapshot| {
             let mut seeds = snapshot.seeds_for(project);
             let owners = all_slots(project);
@@ -1706,15 +1735,15 @@ impl State {
                 if old.get(key) != Some(spec) || seeds.iter().any(|(slot, _, _)| slot == key) {
                     continue;
                 }
-                let owner = (*key, spec.0, spec.1.to_owned(), spec.2.clone());
-                self.shelf.retain(|(saved, _)| saved != &owner);
                 if let Some(slot) = self.slots.get(key).filter(|s| s.matches(spec)) {
                     if let Some(bytes) = &slot.initial {
                         seeds.push((*key, spec.1.to_owned(), bytes.to_vec()));
+                        continue;
                     } else if slot.saved.as_ref().is_some_and(|b| !b.is_empty()) {
                         log::debug!("History has no initial patch for {}", slot.name);
                     }
                 }
+                without_patch.push((*key, spec.0, spec.1.to_owned(), spec.2.clone()));
             }
             seeds
         });
@@ -1723,8 +1752,13 @@ impl State {
         {
             self.checkpoint(view, &fed);
         }
+        // Retirement shelves the departing sound. Install the destination only
+        // after that write, while preserving any initial patch obtained above.
+        self.retire_unwanted(project, &wanted);
         if let Some(seeds) = &seeds {
             // A dormant or relaunched slot must start with the destination's sound.
+            self.shelf
+                .retain(|(owner, _)| !without_patch.contains(owner));
             for (owner, bytes) in shelved_seeds(project, seeds.iter().cloned()) {
                 self.shelf.retain(|(previous, _)| previous != &owner);
                 if let Some(slot) = self
@@ -1737,7 +1771,11 @@ impl State {
                 self.shelf.push_back((owner, bytes));
             }
         }
-        self.reconcile(view, &fed);
+        for (key, (strip, plugin, instance)) in wanted {
+            if !self.slots.contains_key(&key) {
+                self.start(key, strip, plugin, instance, view.cursor_revision);
+            }
+        }
         self.reconciled_revision = Some(project.rev);
         for slot in self
             .slots
@@ -1782,7 +1820,7 @@ impl State {
                 continue;
             };
             let desired = key.overrides(&session.project);
-            // Reconcile calls this hook before the new revision's mix plan is published.
+            // A plugin can start before the new revision's mix plan is published.
             if slot.state != SlotState::Running
                 || !slot.matches(&spec)
                 || slot.cursor != view.cursor_revision
@@ -1811,16 +1849,11 @@ impl State {
     /// plugin that stays its state, once the engine is done with what it
     /// sent it, but only the plugins whose state is not the one wanted.
     fn restore(&mut self, seeds: &[Seed]) -> Restored {
-        let due = |slot: &Slot, plugin: &str, state: &[u8]| {
-            slot.state == SlotState::Running
-                && slot.plugin == plugin
-                && needs_state(slot.saved.as_deref(), slot.dirty_since, state)
-        };
         let strips: BTreeSet<StripRef> = seeds
             .iter()
-            .filter_map(|(key, plugin, state)| {
+            .filter_map(|(key, plugin, _)| {
                 let slot = self.slots.get(key)?;
-                due(slot, plugin, state).then_some(slot.strip)
+                (slot.state == SlotState::Running && slot.plugin == *plugin).then_some(slot.strip)
             })
             .collect();
         if !strips.is_empty() {
@@ -1836,9 +1869,9 @@ impl State {
                 Some(slot) if slot.state != SlotState::Running => {
                     Some(format!("{} is not running", slot.name))
                 }
-                Some(slot) if !due(slot, plugin, state) => None,
-                Some(slot) => match slot.load_state(state) {
-                    Ok(()) => {
+                Some(slot) => match slot.restore_state(state) {
+                    Ok(false) => None,
+                    Ok(true) => {
                         restored.set.push(*key);
                         None
                     }
@@ -1959,9 +1992,7 @@ impl State {
         }
     }
 
-    /// Start and stop helpers until the project's plugins run.
-    fn reconcile(&mut self, view: &View, fed: &Feeds) {
-        let wanted = wanted(&view.session.project, fed);
+    fn retire_unwanted(&mut self, project: &Project, wanted: &BTreeMap<SlotKey, SlotSpec<'_>>) {
         let gone: Vec<SlotKey> = self
             .slots
             .iter()
@@ -1969,17 +2000,12 @@ impl State {
                 // Losing the track's instrument or live input can make its inserts dormant.
                 // Keep an open editor until the user closes it or its insert is replaced.
                 wanted.get(key).is_none_or(|spec| !slot.matches(spec))
-                    && !(slot.editor && slot.belongs_to(&view.session.project, **key))
+                    && !(slot.editor && slot.belongs_to(project, **key))
             })
             .map(|(key, _)| *key)
             .collect();
         for key in gone {
             self.remove(key);
-        }
-        for (key, (strip, plugin, instance)) in wanted {
-            if !self.slots.contains_key(&key) {
-                self.start(key, strip, plugin, instance, view.cursor_revision);
-            }
         }
     }
 
@@ -3122,6 +3148,11 @@ mod settled_tests {
     }
 
     #[test]
+    fn a_history_patch_reload_retires_the_held_drag_until_release() {
+        check_drained_gesture(EditDrain::HeldAcrossPatch);
+    }
+
+    #[test]
     fn a_gesture_sampled_before_the_old_view_drains_restores_the_live_knob() {
         check_drained_gesture(EditDrain::RescanBeforeWatch);
     }
@@ -3133,6 +3164,7 @@ mod settled_tests {
 
     enum EditDrain {
         Held,
+        HeldAcrossPatch,
         Released,
         RescanBeforeWatch,
         RescanBeforeCursor,
@@ -3197,6 +3229,8 @@ mod settled_tests {
         let title = format!("Old-view gain {}", slot.helper().unwrap().pid());
         slot.open_editor(title.clone(), false).unwrap();
         let xid = sine_editor_id(&title);
+        let patch = matches!(drain, EditDrain::HeldAcrossPatch)
+            .then(|| slot.capture(CaptureMode::Save).unwrap());
         sine_editor_button(&title, 64, true);
         let wait_edit = |slot: &mut Slot, edit| {
             let deadline = Instant::now() + wait;
@@ -3215,7 +3249,7 @@ mod settled_tests {
                 Some("Tempo")
             )
         };
-        let held = matches!(drain, EditDrain::Held);
+        let held = matches!(drain, EditDrain::Held | EditDrain::HeldAcrossPatch);
         if !held {
             sine_editor_button(&title, 64, false);
             wait_edit(&mut slot, Edit::End);
@@ -3263,6 +3297,9 @@ mod settled_tests {
         assert!(desired.is_empty());
         assert!(destination.redo.is_some());
         slot.start_cursor(destination.cursor_revision).unwrap();
+        if let Some(patch) = patch {
+            assert!(slot.restore_state(&patch).unwrap());
+        }
         slot.apply_parameters(desired);
 
         let run_block = |slot: &mut Slot, cycle| {
