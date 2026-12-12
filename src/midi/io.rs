@@ -190,11 +190,34 @@ struct Output {
     origin: (Instant, Duration),
     ports: Vec<Port>,
     scanned: Option<Instant>,
-    sounding: Sounding,
 }
 
 /// Track notes sounding on ports: where each went, and on which channel.
 type Sounding = HashMap<(TrackId, u8), (Addr, u8)>;
+
+/// Release the old hardware destinations before a newer project's first note.
+/// A delayed release from that old project has already been sent.
+pub(crate) fn track_notes_in(
+    epoch: &mut u64,
+    sounding: &mut Sounding,
+    event_epoch: u64,
+    mut release: impl FnMut(Addr, Msg),
+) -> bool {
+    if event_epoch > *epoch {
+        for ((_, key), (addr, channel)) in sounding.drain() {
+            release(
+                addr,
+                Msg::NoteOff {
+                    channel,
+                    key,
+                    velocity: 0,
+                },
+            );
+        }
+        *epoch = event_epoch;
+    }
+    event_epoch == *epoch
+}
 
 impl Output {
     fn destination(&mut self, project: &Project, track: TrackId) -> Option<(Addr, u8)> {
@@ -394,7 +417,6 @@ impl Routing {
         let shared = handle.shared();
         let project_changed = self.epoch != view.epoch();
         if project_changed {
-            self.epoch = view.epoch();
             self.follower.project_opened();
             self.take = None;
             self.takes = 0;
@@ -442,6 +464,8 @@ impl Routing {
             }
             self.deliver(client, &to, msg, Instant::now());
         }
+        // Cleanup above belongs to the project that received the presses.
+        self.epoch = view.epoch();
         for name in &next.virtuals {
             if !self.virtuals.contains_key(name) {
                 match client.create_port(name) {
@@ -1053,12 +1077,13 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let mut controllers = super::modulation::ControllerOutput::default();
             let mut pending = super::modulation::Pending::default();
             let mut pedals = track_pedals::Pedals::default();
+            let mut sounding = Sounding::new();
+            let mut note_epoch = routing.epoch;
             let mut output = Output {
                 out,
                 origin,
                 ports: Vec::new(),
                 scanned: None,
-                sounding: HashMap::new(),
             };
             loop {
                 output.out.wait(Duration::from_millis(1));
@@ -1081,7 +1106,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                                 log::warn!("MIDI: {e}");
                             }
                             pedals.forget_port(client, port);
-                            output.sounding.retain(|_, (addr, _)| {
+                            sounding.retain(|_, (addr, _)| {
                                 addr.client != client || port.is_some_and(|p| p != addr.port)
                             });
                             let before = routing.ports.len();
@@ -1144,7 +1169,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
                     view = routing.current_project(&output, &handle);
                     panic |= matches!(request, MidiRequest::Panic);
-                    routing.request(&output.out, &handle, request, &mut output.sounding);
+                    routing.request(&output.out, &handle, request, &mut sounding);
                 }
                 if previous_epoch != routing.epoch {
                     controllers.reset();
@@ -1164,6 +1189,19 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     if matches!(ev.kind, EventKind::Expression(_)) && ev.epoch != view.epoch() {
                         continue;
                     }
+                    if matches!(
+                        ev.kind,
+                        EventKind::NoteOn { .. } | EventKind::NoteOff { .. }
+                    ) && !track_notes_in(
+                        &mut note_epoch,
+                        &mut sounding,
+                        ev.epoch,
+                        |addr, msg| {
+                            sent |= output.send_at(&mut routing, ev.due, addr, msg);
+                        },
+                    ) {
+                        continue;
+                    }
                     let dest = output.destination(&view.session.project, ev.track);
                     if let EventKind::Expression(expression) = ev.kind
                         && let Msg::Control {
@@ -1176,7 +1214,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                             output.send_at(&mut routing, due, addr, msg)
                         });
                     } else if let Some((addr, message)) =
-                        track_output(&mut output.sounding, ev.track, ev.kind, dest)
+                        track_output(&mut sounding, ev.track, ev.kind, dest)
                     {
                         sent |= output.send_at(&mut routing, ev.due, addr, message);
                     }
