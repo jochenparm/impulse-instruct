@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::app::{App, Opts};
 use crate::sound;
 use crate::step02::{add_track, load_instrument, surge};
-use crate::tree::Node;
 
 fn playing(app: &App) -> Option<bool> {
     app.get("/api/project").1["performance"]["playing"].as_bool()
@@ -34,17 +33,7 @@ fn level(samples: &[f32]) -> f32 {
 /// PLAY, a second of the output, STOP: A4 is heard, at the level this
 /// returns. The window as `shot` while it plays.
 pub fn heard(app: &App, shot: &str) -> f32 {
-    heard_with(app, shot, || app.find("PLAY"), || app.find("STOP"))
-}
-
-/// The controls belong to the scenario's window. Step 8 still runs classic.
-fn heard_with(
-    app: &App,
-    shot: &str,
-    play: impl FnOnce() -> Node,
-    stop: impl FnOnce() -> Node,
-) -> f32 {
-    app.click(&play());
+    app.click(&app.by_id("transport.play"));
     app.until("the transport to play", 5.0, |a| {
         (playing(a) == Some(true)).then_some(())
     });
@@ -64,7 +53,7 @@ fn heard_with(
     let hz = sound::pitch_hz(&samples, sound::RATE).expect("a pitch on the output");
     assert!((hz - 440.0).abs() < 4.4, "A4 sounds at {hz} Hz");
 
-    app.click(&stop());
+    app.click(&app.by_id("transport.stop"));
     app.until("the transport to stop", 5.0, |a| {
         (playing(a) == Some(false)).then_some(())
     });
@@ -81,12 +70,7 @@ fn surge_sounds(bundle: &str, shot: &str) {
     add_track(&app);
     load_instrument(&app, "Surge XT");
     a4_clip(&app);
-    heard_with(
-        &app,
-        shot,
-        || app.by_id("transport.play"),
-        || app.by_id("transport.stop"),
-    );
+    heard(&app, shot);
 }
 
 #[test]
