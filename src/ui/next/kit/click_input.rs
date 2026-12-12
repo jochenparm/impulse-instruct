@@ -1,7 +1,8 @@
 //! egui hit-tests once per pass at the last pointer position. A button edge and
 //! a later pointer move can therefore reach the wrong widget when batched.
 use egui::{
-    Context, Event, Id, LayerId, Pos2, RawInput, Rect, Response, Ui, ViewportId, plugin::Plugin,
+    Context, Event, Id, LayerId, PointerButton, Pos2, RawInput, Rect, Response, Ui, ViewportId,
+    plugin::Plugin,
 };
 use std::collections::VecDeque;
 
@@ -10,6 +11,42 @@ struct ClickInput {
     painted: Vec<(Rect, Id, u64)>,
     pending: VecDeque<(Event, Option<Origin>)>,
     held: bool,
+    buttons: DragButtons,
+}
+
+/// egui ends a drag on any button release. Keep secondary edges out of an
+/// owned gesture, but retain the motion carried by those edges.
+#[derive(Default)]
+pub(in crate::ui) struct DragButtons {
+    pub(in crate::ui) held: Option<PointerButton>,
+    ignored: [bool; egui::NUM_POINTER_BUTTONS],
+}
+
+impl DragButtons {
+    pub(in crate::ui) fn filter(&mut self, ctx: &Context, events: &mut [Event]) {
+        let held = self
+            .held
+            .take()
+            .filter(|button| ctx.input(|i| i.focused && i.pointer.button_down(*button)));
+        for event in events {
+            if let Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } = *event
+            {
+                let ignored = &mut self.ignored[button as usize];
+                if pressed {
+                    *ignored = held.is_some_and(|owner| owner != button);
+                }
+                if *ignored {
+                    *event = Event::PointerMoved(pos);
+                    *ignored = pressed;
+                }
+            }
+        }
+    }
 }
 
 /// The native layer, widgets and semantic targets under a deferred press.
@@ -78,7 +115,7 @@ impl Origin {
     }
 }
 
-pub(super) fn painted(r: &Response, generation: u64) {
+pub(super) fn painted(r: &Response, generation: u64, button: PointerButton) {
     if !r.enabled() || r.ctx.viewport_id() != ViewportId::ROOT {
         return;
     }
@@ -93,6 +130,9 @@ pub(super) fn painted(r: &Response, generation: u64) {
     let mut input = plugin.lock();
     input.painted.push((rect.expand(radius), r.id, generation));
     input.held |= held;
+    if held && r.sense.senses_drag() {
+        input.buttons.held = Some(button);
+    }
 }
 
 fn pos(e: &Event) -> Option<Pos2> {
@@ -110,10 +150,9 @@ fn button_edge(e: &Event) -> Option<bool> {
 }
 
 /// Keep a complete same-position click together. Separate an edge from a
-/// different position, or a release from the next press even at the same spot.
+/// different position, or the next press even at the same spot.
 fn boundary<'a>(events: impl Iterator<Item = &'a Event>) -> Option<usize> {
     let mut edge = None;
-    let mut released = false;
     let mut cancelled = false;
     for (i, event) in events.enumerate() {
         if cancels(event) {
@@ -124,13 +163,12 @@ fn boundary<'a>(events: impl Iterator<Item = &'a Event>) -> Option<usize> {
         }
         if let Some(at) = pos(event) {
             if edge.is_some_and(|p| p != at)
-                || ((released || cancelled) && button_edge(event) == Some(true))
+                || ((edge.is_some() || cancelled) && button_edge(event) == Some(true))
             {
                 return Some(i);
             }
-            if let Some(down) = button_edge(event) {
+            if button_edge(event).is_some() {
                 edge = Some(at);
-                released = !down;
             }
         }
     }
@@ -283,6 +321,7 @@ impl Plugin for ClickInput {
                 input.events.push(event);
             }
         }
+        self.buttons.filter(ctx, &mut input.events);
         // Egui needs to see motion while the button is still down. The release
         // itself may carry the last position, with no preceding motion event.
         if self.held

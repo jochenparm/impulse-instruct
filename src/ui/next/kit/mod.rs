@@ -12,6 +12,7 @@ mod tests;
 
 use super::tokens;
 use crate::ui::probe;
+pub(in crate::ui) use click_input::DragButtons;
 use egui::{
     Button, Color32, Id, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     WidgetInfo, vec2,
@@ -208,7 +209,7 @@ pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
         }
         (captured, target.generation)
     });
-    click_input::painted(response, generation);
+    click_input::painted(response, generation, button);
     captured.map(|(_, pressed)| pressed)
 }
 
