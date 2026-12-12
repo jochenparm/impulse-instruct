@@ -237,6 +237,34 @@ impl Client {
         }
     }
 
+    /// Cancel this client's buffered and scheduled events for a port that left.
+    /// A newly created port can have the same address before those events are due.
+    pub(super) fn cancel_output(&self, dest: Addr) -> Result<(), String> {
+        use alsa::seq::Remove;
+        // SAFETY: ALSA initializes the filter, copies the destination, and
+        // finishes using the filter before we free it.
+        unsafe {
+            let mut filter = ptr::null_mut();
+            check(
+                "allocate output filter",
+                sys::snd_seq_remove_events_malloc(&mut filter),
+            )?;
+            let addr = sys::snd_seq_addr_t {
+                client: dest.client as u8,
+                port: dest.port as u8,
+            };
+            sys::snd_seq_remove_events_set_condition(
+                filter,
+                (Remove::OUTPUT | Remove::DEST).bits(),
+            );
+            sys::snd_seq_remove_events_set_queue(filter, self.queue);
+            sys::snd_seq_remove_events_set_dest(filter, &addr);
+            let result = sys::snd_seq_remove_events(self.seq, filter);
+            sys::snd_seq_remove_events_free(filter);
+            check("cancel output to departed port", result).map(|_| ())
+        }
+    }
+
     /// The port routed MIDI from other programs' ports arrives at.
     pub fn input_port(&self) -> i32 {
         self.input
