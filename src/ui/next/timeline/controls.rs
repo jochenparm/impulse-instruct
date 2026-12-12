@@ -68,7 +68,8 @@ impl Timeline {
             let menu = ui.menu_button("Arrange", |ui| {
                 ui.set_min_width(TIMELINE_LABEL_WIDTH);
                 ui.horizontal(|ui| {
-                    let mut first = (self.first / f64::from(bar)).floor() as u32 + 1;
+                    let meter = project.meter();
+                    let mut first = meter.bar_of(self.first.max(0.0) as u64) as u32 + 1;
                     if field(
                         ui,
                         "timeline.viewport.first",
@@ -77,7 +78,7 @@ impl Timeline {
                     )
                     .changed()
                     {
-                        self.first = f64::from((first - 1) * bar);
+                        self.first = meter.tick_of_bar(u64::from(first - 1)) as f64;
                     }
                 });
                 ui.horizontal(|ui| {
@@ -140,7 +141,10 @@ impl Timeline {
                             handle,
                             "Set tempo change",
                             vec![Command::SetTempoChange {
-                                tick: (self.tempo_bar - 1).saturating_mul(bar),
+                                tick: (project.meter())
+                                    .tick_of_bar(u64::from(self.tempo_bar - 1))
+                                    .min(u64::from(u32::MAX))
+                                    as u32,
                                 bpm: Some(self.bpm),
                                 ramp: None,
                             }],

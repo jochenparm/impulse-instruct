@@ -56,12 +56,13 @@ struct Landing {
 }
 
 impl Landing {
-    fn new(at: u64, now: u64, tempo: &crate::model::Tempo) -> Self {
-        let bar = tempo.bar_ticks();
+    fn new(at: u64, now: u64, bars: crate::model::Meter<'_>) -> Self {
+        let (num, den) = bars.signature_at(now);
+        let bar = crate::model::bar_ticks(num, den);
         Self {
-            bar: at / u64::from(bar) + 1,
+            bar: bars.bar_of(at) + 1,
             remaining: if at > now {
-                format!("in {}", super::preview::countdown(at - now, bar, tempo.num))
+                format!("in {}", super::preview::countdown(at - now, bar, num))
             } else {
                 "now".into()
             },
@@ -117,6 +118,7 @@ impl Frame<'_> {
             cmds,
         });
     }
+    /// A bar of the project's time signature, as clips count them.
     fn bar(&self) -> u64 {
         u64::from(self.project.tempo.bar_ticks())
     }
@@ -124,9 +126,7 @@ impl Frame<'_> {
         let song = self.view.session.perf.song.as_ref()?;
         (self.playing && !song.timeline && self.tick >= song.start)
             .then(|| {
-                self.project
-                    .song
-                    .slot_at((self.tick - song.start) / self.bar())
+                (self.project.song).slot_at(self.project.meter().bar_of(self.tick - song.start))
             })
             .flatten()
     }
@@ -218,10 +218,11 @@ pub(super) fn show(
         .upcoming
         .as_ref()
         .filter(|u| u.landing_bar > tick);
-    let queued_at = pending.map(|u| Landing::new(u.landing_bar, tick, &project.tempo));
+    let bars = project.bars(&frame_view.session.perf);
+    let queued_at = pending.map(|u| Landing::new(u.landing_bar, tick, bars));
     let section_at = sections.as_ref().filter(|s| s.next.is_some()).map(|s| {
-        let at = u64::from(s.switch_bar) * u64::from(project.tempo.bar_ticks());
-        Landing::new(at, tick, &project.tempo)
+        let at = bars.tick_of_bar(u64::from(s.switch_bar));
+        Landing::new(at, tick, bars)
     });
     let handle = &workspace.handle;
     let add_track = || {
