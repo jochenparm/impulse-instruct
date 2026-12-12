@@ -396,7 +396,7 @@ impl Engine {
                     .timeout
                     .unwrap_or_else(|| Duration::from_secs_f64(frames as f64 / sr * self.deadline)),
             frames,
-            events: self.events.as_slice(),
+            events: self.events.for_mix_plan(self.plan.epoch, cur.epoch, change),
         };
 
         let MixPlan {
