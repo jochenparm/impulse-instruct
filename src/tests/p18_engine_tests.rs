@@ -285,10 +285,7 @@ fn surge_xt_bounces_through_fresh_helpers() {
         let key = entry.key.clone();
         let mut session = song(1, a4_all_bar(), None);
         let lead = std::sync::Arc::make_mut(&mut session.project.tracks[0]);
-        lead.instrument = Some(crate::model::Instrument {
-            plugin: key.clone(),
-            params: Default::default(),
-        });
+        lead.instrument = Some(crate::model::Instrument::new(key.clone()));
         let job = job(session, 0, 3_840, 1.0);
         let registry = Registry::with(vec![entry]);
         // Surge XT starts its oscillators on random phases and drifts

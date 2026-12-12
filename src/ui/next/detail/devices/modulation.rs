@@ -303,10 +303,7 @@ mod tests {
     #[test]
     fn stale_remove_cannot_edit_the_new_plugins_modulator() {
         let mut t = Track::new(TrackId(0), "Keys".into(), Role::Other);
-        t.instrument = Some(Instrument {
-            plugin: "B".into(),
-            params: Default::default(),
-        });
+        t.instrument = Some(Instrument::new("B".into()));
         let target = ModTarget::Param {
             insert: None,
             id: 7,

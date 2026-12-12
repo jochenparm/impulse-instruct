@@ -144,10 +144,43 @@ pub struct MidiOut {
 /// `<format>:<id>`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Instrument {
+    /// Undo snapshots retain this allocation. Project files store only plugin data.
+    #[serde(skip)]
+    allocation: Arc<()>,
     pub plugin: String,
     /// Explicit values in plugin units, keyed by the plugin's parameter ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<u32, f64>,
+}
+
+impl Instrument {
+    pub fn new(plugin: String) -> Self {
+        Self {
+            allocation: Arc::default(),
+            plugin,
+            params: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn instance(&self) -> mixer::InsertInstance {
+        mixer::InsertInstance(self.allocation.clone())
+    }
+
+    /// An immediate installation is applied to both sides of a pending bar.
+    /// Share its owner only when this transaction installed the instrument on both sides.
+    pub(crate) fn align_replayed_install(
+        &mut self,
+        committed: &Self,
+        prior_replay: Option<&Self>,
+        prior_committed: Option<&Self>,
+    ) {
+        if self.plugin == committed.plugin
+            && prior_replay.is_none_or(|old| old.instance() != self.instance())
+            && prior_committed.is_none_or(|old| old.instance() != committed.instance())
+        {
+            self.allocation.clone_from(&committed.allocation);
+        }
+    }
 }
 
 /// Post-instrument stereo balance and fader. Gain is linear; one is unity.
@@ -424,6 +457,10 @@ impl Project {
     }
     pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub(crate) fn instrument(&self, track: TrackId) -> Option<&Instrument> {
+        self.track(track)?.instrument.as_ref()
     }
 
     pub fn bus(&self, id: BusId) -> Option<&Arc<Bus>> {

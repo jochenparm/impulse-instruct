@@ -863,10 +863,7 @@ pub fn apply(
                             crate::model::ModTarget::Param { insert: None, .. }
                         )
                 });
-                let instrument = plugin.as_ref().map(|plugin| Instrument {
-                    plugin: plugin.clone(),
-                    params: Default::default(),
-                });
+                let instrument = plugin.clone().map(Instrument::new);
                 project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
             }
         }
