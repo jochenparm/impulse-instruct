@@ -299,7 +299,7 @@ fn run(
         input: [&in_left, &in_right],
         output: [&mut left, &mut right],
     };
-    processor.process(&mut block);
+    processor.process(&mut block, &mut crate::midi_output::MidiOutput::new());
     [left, right]
 }
 

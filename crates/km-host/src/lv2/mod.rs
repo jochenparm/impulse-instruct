@@ -52,7 +52,8 @@ const IDLE_TIMER: u32 = 1;
 /// Bytes of an atom port's buffer unless the plugin asks for more: a block
 /// of `MAX_EVENTS` parameter changes (a 72-byte `patch:Set` event each) and
 /// the transport.
-const SEQUENCE_BYTES: usize = MAX_EVENTS * 72 + 1024;
+// A preceding MIDI effect can add MAX_EVENTS short, 8-byte aligned atoms.
+const SEQUENCE_BYTES: usize = MAX_EVENTS * (72 + 24) + 1024;
 /// Starts a line of saved state that holds a property's URI and value.
 const VALUE_LINE: &str = "# kapellmeister:value ";
 /// Bytes of the rings to the main thread and to the audio thread.

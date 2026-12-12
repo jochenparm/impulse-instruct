@@ -6,12 +6,13 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use km_ipc::handover::{block, stage_done, wait_go};
+use km_ipc::handover::{block, forward_midi, stage_done, wait_go};
 use km_ipc::shm::Chain;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use crate::backend::Processor;
+use crate::midi_output::MidiOutput;
 
 /// How long the thread sleeps between checks of the quit flag while no
 /// cycle arrives.
@@ -45,6 +46,7 @@ impl AudioThread {
         let handle = std::thread::Builder::new()
             .name("km-audio".into())
             .spawn(move || {
+                let mut midi = MidiOutput::new();
                 if let Some(cpu) = cpu {
                     let mut set = CpuSet::new();
                     set.set(usize::from(cpu));
@@ -88,7 +90,13 @@ impl AudioThread {
                     // SAFETY: this thread is the stage, between `wait_go`
                     // returning a cycle and `stage_done` for it.
                     let mut b = unsafe { block(&chain, stage) };
-                    processor.process(&mut b);
+                    let effect = chain.stages[stage].midi_effect.load(Ordering::Relaxed) != 0;
+                    midi.begin(if effect { b.output[0].len() as u32 } else { 0 });
+                    processor.process(&mut b, &mut midi);
+                    if effect {
+                        // SAFETY: this stage still owns its successor's event input.
+                        unsafe { forward_midi(&chain, stage, midi.events()) };
+                    }
                     stage_done(&chain, stage, cycle);
                     last = cycle;
                 }

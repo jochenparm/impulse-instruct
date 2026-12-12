@@ -4,6 +4,7 @@
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
+use crate::midi_output::MidiOutput;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
     self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
@@ -305,7 +306,7 @@ impl Audio {
     /// out.  A control port holds one value per `run()`, so the block runs
     /// in pieces, split where a parameter on a control port changes.
     /// Allocates nothing and waits for nothing.
-    pub fn run(&mut self, s: &Shared, block: &mut Block<'_>) {
+    pub fn run(&mut self, s: &Shared, block: &mut Block<'_>, midi: &mut MidiOutput) {
         let frames = block.output[0].len();
         if frames > self.max_frames {
             let [left, right] = &mut block.output;
@@ -344,7 +345,8 @@ impl Audio {
             } else {
                 frames
             };
-            if !self.run_piece(s, block, starts[piece], to) {
+            if !self.run_piece(s, block, starts[piece], to, midi) {
+                midi.begin(0);
                 let [left, right] = &mut block.output;
                 left.fill(0.0);
                 right.fill(0.0);
@@ -385,7 +387,14 @@ impl Audio {
     }
 
     /// Run frames `from..to` of the block; `false` if the plugin failed.
-    fn run_piece(&mut self, s: &Shared, block: &Block<'_>, from: usize, to: usize) -> bool {
+    fn run_piece(
+        &mut self,
+        s: &Shared,
+        block: &Block<'_>,
+        from: usize,
+        to: usize,
+        midi: &mut MidiOutput,
+    ) -> bool {
         let frames = block.output[0].len();
         let u = &s.urid;
         for seq in &mut self.seq_in {
@@ -456,6 +465,13 @@ impl Audio {
         for (seq, &port) in self.seq_out.iter().zip(&s.atom_out) {
             for e in seq.iter() {
                 let atom = e.event.body;
+                if midi.enabled()
+                    && atom.type_ == u.midi
+                    && let Ok(frame) = usize::try_from(e.event.time_in_frames)
+                    && frame < to - from
+                {
+                    midi.midi((from + frame) as u32, e.data);
+                }
                 let head = [atom.size.to_ne_bytes(), atom.type_.to_ne_bytes()];
                 send(&mut self.to_main, port, &[&head[0], &head[1], e.data]);
             }
@@ -514,7 +530,7 @@ impl Audio {
             input: [&silence, &silence],
             output: [&mut left, &mut right],
         };
-        self.run(s, &mut block);
+        self.run(s, &mut block, &mut MidiOutput::new());
     }
 
     /// Apply an `EV_PARAM` and tell the main thread the value in effect.
@@ -549,12 +565,12 @@ impl Audio {
 pub struct Lv2Processor(pub Arc<Shared>);
 
 impl Processor for Lv2Processor {
-    fn process(&mut self, block: &mut Block<'_>) {
+    fn process(&mut self, block: &mut Block<'_>, midi: &mut MidiOutput) {
         // `try_lock` never waits.  The main thread holds the lock only where
         // LV2 forbids `run()` anyway: while it restores state.  Those blocks
         // are silent and their events are lost.
         match self.0.audio.try_lock() {
-            Ok(mut audio) => audio.run(&self.0, block),
+            Ok(mut audio) => audio.run(&self.0, block, midi),
             Err(_) => {
                 for channel in &mut block.output {
                     channel.fill(0.0);
