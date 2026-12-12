@@ -69,7 +69,7 @@ fn event(kind: u16, offset: u32, chan: u8, key: u8, id: u32, value: f64) -> shm:
 
 #[test]
 fn the_event_list_holds_one_block_and_then_refuses() {
-    let list = EventList::new();
+    let list = EventList::new(MAX_STAGE_EVENTS);
     let on = note(&event(EV_NOTE_ON, 0, 2, 69, 0, 0.5), 7);
     for _ in 0..MAX_STAGE_EVENTS {
         assert!(list.push(on));

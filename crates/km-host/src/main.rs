@@ -10,6 +10,7 @@ mod clap;
 mod clap_presets;
 #[cfg(feature = "lv2")]
 mod lv2;
+mod midi_input;
 mod midi_output;
 mod run;
 mod vst3;

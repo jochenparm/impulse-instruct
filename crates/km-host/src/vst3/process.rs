@@ -37,6 +37,7 @@ use super::host::Change;
 use super::params::{PlainRange, ProgramMap};
 use super::raw;
 use crate::backend::Processor;
+use crate::midi_input::{MAX_CONTROLS, MAX_INPUT_EVENTS};
 
 pub const AUDIO: i32 = kAudio as i32;
 pub const EVENT: i32 = kEvent as i32;
@@ -48,7 +49,7 @@ pub const SAMPLE32: i32 = kSample32 as i32;
 /// Parameter changes each ring between the threads can hold.
 pub const RING: usize = 4096;
 /// A block's events can touch at most this many parameters.
-const QUEUES: usize = MAX_STAGE_EVENTS;
+const QUEUES: usize = MAX_CONTROLS;
 /// GUI edits or plugin output points one parameter keeps; later ones replace the last.
 const POINTS: usize = 16;
 /// MIDI controllers a plugin can map: 0..=127, aftertouch, pitch bend.
@@ -64,12 +65,12 @@ pub struct EventList {
 }
 
 impl EventList {
-    fn new() -> ComWrapper<EventList> {
+    fn new(capacity: usize) -> ComWrapper<EventList> {
         // SAFETY: `Event` is plain C data (numbers, and a raw pointer in one
         // arm of its union) for which all-zero bytes are a valid value.
         let blank: Event = unsafe { std::mem::zeroed() };
         ComWrapper::new(EventList {
-            events: (0..MAX_STAGE_EVENTS).map(|_| Cell::new(blank)).collect(),
+            events: (0..capacity).map(|_| Cell::new(blank)).collect(),
             len: Cell::new(0),
         })
     }
@@ -467,10 +468,10 @@ impl Vst3Processor {
         context.sampleRate = setup.sample_rate;
         Vst3Processor {
             processor: setup.processor,
-            events: EventList::new(),
-            out_events: EventList::new(),
-            changes: ParamChanges::new(MAX_STAGE_EVENTS),
-            pending: Vec::with_capacity(MAX_STAGE_EVENTS),
+            events: EventList::new(MAX_INPUT_EVENTS),
+            out_events: EventList::new(MAX_STAGE_EVENTS),
+            changes: ParamChanges::new(MAX_CONTROLS),
+            pending: Vec::with_capacity(MAX_CONTROLS),
             out_changes: ParamChanges::new(0),
             from_main: setup.from_main,
             to_main: setup.to_main,
@@ -565,11 +566,12 @@ impl Vst3Processor {
         }
         let last = frames.saturating_sub(1) as u32;
         self.pending.clear();
-        for event in events.iter().take(MAX_STAGE_EVENTS) {
+        for event in events.iter().take(MAX_INPUT_EVENTS) {
             let offset = event.offset.min(last) as i32;
             if matches!(event.kind, EV_NOTE_ON | EV_NOTE_OFF | EV_POLY_PRESSURE) {
                 self.events.push(note(event, offset));
-            } else if let Some((id, value)) = self.parameter_change(event)
+            } else if self.pending.len() < MAX_CONTROLS
+                && let Some((id, value)) = self.parameter_change(event)
                 && let Some((index, queue)) = self.changes.queue(id)
             {
                 queue.timed_len.set(queue.timed_len.get() + 1);

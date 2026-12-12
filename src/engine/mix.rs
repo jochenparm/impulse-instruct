@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use km_ipc::handover::{chain_idle, finish_cycle, start_cycle, write_events, write_transport};
 use km_ipc::shm::{
     Chain, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
-    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, Event, MAX_FRAMES, TAIL, Transport,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, Event, MAX_FRAMES, TAIL, Transport, release_channel,
 };
 
 use super::StripStatus;
@@ -307,23 +307,14 @@ impl ChainPlan {
             let next = self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32);
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
-            if reset && k < midi_len {
-                // All Notes Off comes first. Some instruments honour it only after pedal-up.
-                scratch.extend([123, 64, 66, 67, 69].map(|key| Event {
-                    kind: EV_CC,
-                    key,
-                    ..Event::default()
-                }));
-                scratch.push(Event {
-                    kind: EV_PITCH_BEND,
-                    ..Event::default()
-                });
-                // Native instruments can accept notes without accepting MIDI controllers.
-                scratch.extend((0..128).map(|key| Event {
-                    kind: EV_NOTE_OFF,
-                    key,
-                    ..Event::default()
-                }));
+            let retire = reset && k < midi_len;
+            words
+                .reset_notes
+                .store(u32::from(retire), Ordering::Relaxed);
+            if retire {
+                // The sequencer uses channel 0. Only the receiving helper
+                // knows which additional channels the preceding effects used.
+                scratch.extend(release_channel(0, u128::MAX));
             }
             let prefix = scratch.len();
             let incoming = cycle.events.iter().filter(|e| Some(e.track) == track);

@@ -49,7 +49,7 @@ use clack_host::utils::BeatTime;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
     self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
-    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_STAGE_EVENTS, TRANSPORT_PLAYING,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, TRANSPORT_PLAYING,
 };
 use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 
@@ -666,7 +666,7 @@ impl Backend for ClapBackend {
             output_ports: AudioPorts::with_capacity(channels(&outputs), outputs.len()),
             inputs,
             outputs,
-            events: EventBuffer::with_capacity(MAX_STAGE_EVENTS),
+            events: EventBuffer::with_capacity(crate::midi_input::MAX_INPUT_EVENTS),
             voices: midi::Voices::new(self.desc.is_midi_effect),
             dialects,
             edits,

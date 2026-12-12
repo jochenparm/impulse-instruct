@@ -19,7 +19,7 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 /// "KMC1".
 pub const MAGIC: u32 = 0x4B4D_4331;
 /// Bumped on any change to the structs below; both sides must agree.
-pub const LAYOUT: u32 = 2;
+pub const LAYOUT: u32 = 3;
 
 /// Largest block a chain can carry; larger device callbacks are split.
 pub const MAX_FRAMES: usize = 2048;
@@ -57,6 +57,40 @@ pub struct Event {
     pub key: u8,
     pub id: u32,
     pub value: f64,
+}
+
+/// All Notes Off, held pedals and pitch bend precede individual key releases.
+/// An instrument may understand notes without supporting MIDI controllers.
+pub const RESET_CONTROLS: usize = 6;
+
+pub fn release_channel(chan: u8, mut keys: u128) -> impl Iterator<Item = Event> {
+    let controls = [123, 64, 66, 67, 69].map(|key| Event {
+        kind: EV_CC,
+        chan,
+        key,
+        ..Event::default()
+    });
+    let bend = Event {
+        kind: EV_PITCH_BEND,
+        chan,
+        ..Event::default()
+    };
+    controls
+        .into_iter()
+        .chain([bend])
+        .chain(std::iter::from_fn(move || {
+            if keys == 0 {
+                return None;
+            }
+            let key = keys.trailing_zeros() as u8;
+            keys &= keys - 1;
+            Some(Event {
+                kind: EV_NOTE_OFF,
+                chan,
+                key,
+                ..Event::default()
+            })
+        }))
 }
 
 pub const TRANSPORT_PLAYING: u32 = 1;
@@ -101,6 +135,8 @@ pub struct Stage {
     pub n_in: AtomicU32,
     /// One for MIDI effects whose output feeds the next stage, zero otherwise.
     pub midi_effect: AtomicU32,
+    /// Begin a new MIDI path, releasing any channels used by the old one.
+    pub reset_notes: AtomicU32,
     ev_in: UnsafeCell<[Event; MAX_STAGE_EVENTS]>,
 }
 

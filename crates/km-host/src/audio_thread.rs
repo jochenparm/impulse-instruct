@@ -12,6 +12,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::thread::{CpuSet, sched_setaffinity};
 
 use crate::backend::Processor;
+use crate::midi_input::MidiInput;
 use crate::midi_output::MidiOutput;
 
 /// How long the thread sleeps between checks of the quit flag while no
@@ -46,6 +47,7 @@ impl AudioThread {
         let handle = std::thread::Builder::new()
             .name("km-audio".into())
             .spawn(move || {
+                let mut input = MidiInput::new();
                 let mut midi = MidiOutput::new();
                 if let Some(cpu) = cpu {
                     let mut set = CpuSet::new();
@@ -90,7 +92,10 @@ impl AudioThread {
                     // SAFETY: this thread is the stage, between `wait_go`
                     // returning a cycle and `stage_done` for it.
                     let mut b = unsafe { block(&chain, stage) };
-                    let effect = chain.stages[stage].midi_effect.load(Ordering::Relaxed) != 0;
+                    let words = &chain.stages[stage];
+                    let effect = words.midi_effect.load(Ordering::Relaxed) != 0;
+                    b.events =
+                        input.prepare(b.events, words.reset_notes.load(Ordering::Relaxed) != 0);
                     midi.begin(if effect { b.output[0].len() as u32 } else { 0 });
                     processor.process(&mut b, &mut midi);
                     if effect {
