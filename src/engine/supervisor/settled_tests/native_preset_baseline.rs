@@ -28,11 +28,18 @@ fn live_gain(slot: &mut Slot) -> f64 {
     f64::from_le_bytes(state[..8].try_into().unwrap())
 }
 
-fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
-    if std::env::var("KM_XVFB").as_deref() != Ok("1") {
-        return;
+fn check_replacement_undo(loaded: f64, replace: fn(&mut Slot)) {
+    check_gesture(loaded, replace, false);
+    if std::env::var("KM_XVFB").as_deref() == Ok("1") {
+        check_gesture(loaded, replace, true);
     }
-    let mut slot = sine_slot().expect("build km-host for the native editor test");
+}
+
+fn check_gesture(loaded: f64, replace: fn(&mut Slot), editor: bool) {
+    let Some(mut slot) = sine_slot() else {
+        assert!(!editor, "build km-host for the native editor test");
+        return;
+    };
     let (chain, fd) = Chain::create().unwrap();
     slot.helper()
         .unwrap()
@@ -50,18 +57,48 @@ fn check_replacement_undo(loaded: f64, replace: impl FnOnce(&mut Slot)) {
     assert!(key.overrides(&view.session.project).unwrap().is_empty());
     slot.start_cursor(&view).unwrap();
     let title = format!("Replacement gain {}", slot.helper().unwrap().pid());
-    slot.open_editor(title.clone(), false).unwrap();
+    if editor {
+        slot.open_editor(title.clone(), false).unwrap();
+    }
     replace(&mut slot);
     assert_eq!(live_gain(&mut slot), loaded);
 
     // The editor completes a gesture before GetParams can sample the replacement.
-    sine_editor_button(&title, 192, true);
-    sine_editor_button(&title, 192, false);
-    let deadline = Instant::now() + wait;
-    while !slot.helper().unwrap().notices.iter().any(|n| matches!(n,
-        Notice::ParamEdit { id: 1, edit: Edit::End, at_ns: Some(_) })) {
-        slot.request(Request::FlushEditorEdits, &[]).unwrap();
-        assert!(Instant::now() < deadline, "missing native gain release");
+    if editor {
+        sine_editor_button(&title, 192, true);
+        sine_editor_button(&title, 192, false);
+        let deadline = Instant::now() + wait;
+        while !slot.helper().unwrap().notices.iter().any(|n| {
+            matches!(
+                n,
+                Notice::ParamEdit {
+                    id: 1,
+                    edit: Edit::End,
+                    at_ns: Some(_)
+                }
+            )
+        }) {
+            slot.request(Request::FlushEditorEdits, &[]).unwrap();
+            assert!(Instant::now() < deadline, "missing native gain release");
+        }
+    } else {
+        // Match a real editor: the plugin already holds the new value when the
+        // supervisor sees Begin, Value and End together on the next rescan.
+        slot.request(
+            Request::ApplyEditorParameters {
+                values: vec![(1, 0.75)],
+            },
+            &[],
+        )
+        .unwrap();
+        let notices = &mut slot.helper().unwrap().notices;
+        for edit in [Edit::Begin, Edit::Value(0.75), Edit::End] {
+            notices.push_back(Notice::ParamEdit {
+                id: 1,
+                edit,
+                at_ns: Some(view.cursor_started_ns),
+            });
+        }
     }
     assert_eq!(live_gain(&mut slot), 0.75);
     slot.refresh_parameters();
