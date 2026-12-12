@@ -1,7 +1,8 @@
 use super::*;
+use crate::agent::Model;
 use crate::conductor::Anchor;
 use crate::llm::backend::BackendError;
-use crate::llm::chat::{Reply, Request};
+use crate::llm::chat::{ChatBackend, Reply, Request};
 use crate::llm::mock::{calls, says};
 use crossbeam_channel::bounded;
 
