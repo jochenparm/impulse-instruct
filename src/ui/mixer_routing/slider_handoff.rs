@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::conductor::Handle;
+use crate::{conductor::Handle, ui::next::kit};
 use egui::{
     Context, Event, Id, PointerButton, Pos2, RawInput, Rect, Response, Ui, ViewportId,
     plugin::Plugin,
@@ -13,10 +13,25 @@ use egui::{
 #[derive(Default)]
 struct Handoff {
     owner: Option<(PointerButton, Handle, u64)>,
-    buttons: crate::ui::next::kit::DragButtons,
+    buttons: kit::DragButtons,
     painted: Vec<(Id, Rect)>,
     painted_project: Option<(Handle, u64)>,
-    pending: VecDeque<(Event, Option<Id>)>,
+    pending: VecDeque<(Event, Option<Press>)>,
+}
+
+#[derive(PartialEq)]
+struct Press {
+    rail: Option<Id>,
+    targets: Vec<(Id, u64)>,
+}
+
+impl Press {
+    fn at(ctx: &Context, rails: &[(Id, Rect)], at: Pos2) -> Self {
+        Self {
+            rail: target_at(rails, at),
+            targets: kit::guarded_targets(ctx, at),
+        }
+    }
 }
 
 pub(super) fn painted(rail: &Response, handle: &Handle, epoch: u64) -> Rect {
@@ -79,25 +94,25 @@ fn target_at(rails: &[(Id, Rect)], pos: Pos2) -> Option<Id> {
 }
 
 impl Handoff {
-    fn defer(&mut self, events: impl Iterator<Item = Event>) {
+    fn defer(&mut self, ctx: &Context, events: impl Iterator<Item = Event>) {
         self.pending.extend(events.map(|event| {
             let target = match event {
                 Event::PointerButton {
                     pos, pressed: true, ..
-                } => target_at(&self.painted, pos),
+                } => Some(Press::at(ctx, &self.painted, pos)),
                 _ => None,
             };
             (event, target)
         }));
     }
 
-    fn next_gesture_step(&mut self, input: &mut RawInput) {
-        self.defer(input.events.drain(..));
+    fn next_gesture_step(&mut self, ctx: &Context, input: &mut RawInput) {
+        self.defer(ctx, input.events.drain(..));
         while let Some((event, shown)) = self.pending.pop_front() {
             if let Event::PointerButton {
                 pos, pressed: true, ..
             } = event
-                && target_at(&self.painted, pos) != shown
+                && Some(Press::at(ctx, &self.painted, pos)) != shown
             {
                 // The original target disappeared, moved, or now has a different allocation.
                 continue;
@@ -160,7 +175,7 @@ impl Plugin for Handoff {
         if owner.is_some() {
             // Stop the pass at the edge, including when a release is only
             // followed by motion. egui must see its position unchanged.
-            self.next_gesture_step(input);
+            self.next_gesture_step(ctx, input);
             if !self.pending.is_empty() {
                 self.owner = owner;
             }
@@ -263,4 +278,82 @@ fn old_rail_presses_are_ignored_while_other_input_keeps_its_order() {
     hook.input_hook(&Context::default(), &mut input);
     assert_eq!(input.events, unchanged);
     assert!(hook.pending.is_empty());
+}
+
+#[test]
+fn a_press_after_a_send_edit_stays_with_the_displayed_jam() {
+    use egui::{Modifiers, PointerButton::Primary, Sense, pos2, vec2};
+
+    let (handle, _ports, _thread) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    let epoch = handle.view().epoch();
+    let send = pos2(100., 40.);
+    let end = pos2(135., 40.);
+    let stop = pos2(225., 40.);
+    let edge = |pos, pressed| Event::PointerButton {
+        pos,
+        button: Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for slider_first in [true, false] {
+        // A send click and a full send drag can both precede Stop in one input packet.
+        for (from, next) in [(end, 1), (end, 2), (send, 1), (send, 2)] {
+            let ctx = Context::default();
+            let mut level = 0.5;
+            let mut stops = vec![];
+            let mut paint = |jam, events| {
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut slider = |ui: &mut Ui| {
+                            let rail = ui.put(
+                                Rect::from_center_size(send, vec2(100., 24.)),
+                                egui::Slider::new(&mut level, 0.0..=1.0).show_value(false),
+                            );
+                            painted(&rail, &handle, epoch);
+                        };
+                        if slider_first {
+                            slider(ui);
+                        }
+                        let button = ui.interact(
+                            Rect::from_center_size(stop, vec2(60., 28.)),
+                            Id::unique("Stop"),
+                            Sense::click(),
+                        );
+                        if let Some(target) = kit::clicked_target(&button, epoch, jam) {
+                            stops.push(target);
+                        }
+                        if !slider_first {
+                            slider(ui);
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+            };
+            paint(1, vec![]);
+            paint(1, vec![]);
+            let mut events = vec![Event::PointerMoved(from), edge(from, true)];
+            if from != end {
+                events.push(Event::PointerMoved(end));
+            }
+            events.extend([
+                edge(end, false),
+                Event::PointerMoved(stop),
+                edge(stop, true),
+                edge(stop, false),
+            ]);
+            paint(next, events);
+            for _ in 0..4 {
+                if ctx.has_requested_repaint() {
+                    paint(next, vec![]);
+                }
+            }
+            paint(next, vec![edge(stop, true), edge(stop, false)]);
+            assert!(level > 0.7);
+            assert_eq!(stops, if next == 1 { vec![1, 1] } else { vec![2] });
+        }
+    }
 }
