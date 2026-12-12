@@ -489,6 +489,58 @@ fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
 }
 
 #[test]
+fn pasting_scene_rows_counts_bars_at_the_timeline_cursor() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(
+        Session::default(),
+        serde_json::from_value(json!([
+            {"cmd":"add_track","name":"Keys"}, {"cmd":"add_clip","track":0},
+            {"cmd":"set_clip_length","clip":1,"len":480},
+            {"cmd":"add_scene","name":"Intro"}, {"cmd":"add_scene","name":"Middle"},
+            {"cmd":"add_scene","name":"End"},
+            {"cmd":"set_scene_clip","track":0,"scene":2,"clip":1},
+            {"cmd":"set_scene_clip","track":0,"scene":4,"clip":1}
+        ]))
+        .unwrap(),
+    );
+    let cell = |row| Cell {
+        track: TRACK,
+        scene: Some(SceneId(row)),
+        clip: CLIP,
+    };
+    let copied = Payload::copy(&source.project, &Items::Clips(vec![cell(2), cell(4)])).unwrap();
+    let dest = apply(
+        source.clone(),
+        serde_json::from_value(json!([
+            {"cmd":"set_meter_change","bar":2,"num":7,"den":8},
+            {"cmd":"set_meter_change","bar":3,"num":3,"den":4}
+        ]))
+        .unwrap(),
+    );
+    // The empty middle scene still takes one bar. Keep an off-beat insertion offset.
+    for (session, tick, next) in [
+        (&source, 3840, 11520),
+        (&dest, 3840, 10080),
+        (&dest, 4080, 10320),
+    ] {
+        let mut selection = EditSelection::default();
+        selection.choose_insertion(&session.project, tick);
+        let pasted = apply(
+            session.clone(),
+            copied.plan(&session.project, &selection).unwrap(),
+        );
+        let timeline = &pasted.project.tracks[0].timeline;
+        assert_eq!([timeline[0].start, timeline[1].start], [tick, next]);
+    }
+
+    let mut selection = EditSelection::default();
+    selection.choose_insertion(&dest.project, u32::MAX - 480);
+    assert!(copied.plan(&dest.project, &selection).is_none());
+}
+
+#[test]
 fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
     use crate::{model::SceneId, ui::next::selection::Cell};
     use serde_json::json;

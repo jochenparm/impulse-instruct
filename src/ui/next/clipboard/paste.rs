@@ -286,11 +286,13 @@ impl Payload {
                         (_, Some(first), loc) => {
                             let (delta, len, offset) = match loc {
                                 Location::Timeline { start, len, offset } => (start, len, offset),
-                                Location::Scene(row) => (
-                                    u32::try_from(row).ok()?.checked_mul(p.tempo.bar_ticks())?,
-                                    material.clip.len,
-                                    0,
-                                ),
+                                Location::Scene(row) => {
+                                    let meter = p.meter();
+                                    let bar = meter.bar_of(u64::from(first));
+                                    let to = bar + u64::from(u32::try_from(row).ok()?);
+                                    let span = meter.tick_of_bar(to) - meter.tick_of_bar(bar);
+                                    (u32::try_from(span).ok()?, material.clip.len, 0)
+                                }
                                 Location::Unassigned => (0, material.clip.len, 0),
                             };
                             cmds.push(Command::PlaceClip {
