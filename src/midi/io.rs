@@ -326,6 +326,8 @@ struct Routing {
     table: Table,
     armed: Option<TrackId>,
     held: BTreeMap<Key, Held>,
+    /// Routes merge on a track. Remember only bends accepted by its live queue.
+    bent: BTreeSet<TrackId>,
     /// Device profile attached to each currently present port.
     profiles: BTreeMap<Addr, Arc<PortProfile>>,
     /// The ports our input port takes MIDI from.
@@ -373,6 +375,7 @@ impl Routing {
             table: Table::default(),
             armed: None,
             held: BTreeMap::new(),
+            bent: BTreeSet::new(),
             subscribed: BTreeSet::new(),
             profiles: BTreeMap::new(),
             virtuals: BTreeMap::new(),
@@ -467,6 +470,9 @@ impl Routing {
             self.deliver(client, &to, msg, Instant::now());
         }
         // Cleanup above belongs to the project that received the presses.
+        if project_changed {
+            self.bent.clear();
+        }
         self.epoch = view.epoch();
         for name in &next.virtuals {
             if !self.virtuals.contains_key(name) {
@@ -899,13 +905,27 @@ impl Routing {
                 None => return,
             },
             End::Track(track) => {
-                let Some(kind) = EventKind::from_midi(msg) else {
+                let Some(kind) = EventKind::from_live_midi(msg, self.bent.contains(track)) else {
                     return;
                 };
                 let queued = self
                     .live
                     .as_mut()
                     .is_some_and(|ring| queue_live(ring, self.epoch, *track, kind));
+                if queued {
+                    match msg {
+                        Msg::PitchBend { value: 0, .. }
+                        | Msg::Control {
+                            controller: 121, ..
+                        } => {
+                            self.bent.remove(track);
+                        }
+                        Msg::PitchBend { .. } => {
+                            self.bent.insert(*track);
+                        }
+                        _ => {}
+                    }
+                }
                 let sent = queued
                     .then_some(())
                     .ok_or_else(|| "live MIDI queue unavailable or full".to_string());

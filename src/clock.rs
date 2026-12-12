@@ -81,7 +81,7 @@ pub fn block_end(
 pub(crate) fn has_midi_room<T>(ring: &Producer<T>, kind: EventKind) -> bool {
     match kind {
         EventKind::ModCc { value: Some(_), .. } => {}
-        EventKind::Expression(expression) if !expression.releases_notes() => {}
+        EventKind::Expression(expression) if !expression.is_release() => {}
         _ => return true,
     }
     let reserve = (ring.buffer().capacity() / 4).min(crate::sequencer::render::MAX_SOUNDING);
@@ -107,7 +107,7 @@ pub(crate) fn send_midi(
             continue;
         }
         if releases != 0 {
-            if e.kind.releases_notes() {
+            if e.kind.is_release() {
                 releases -= 1;
             } else if ring.slots() <= releases {
                 continue;
