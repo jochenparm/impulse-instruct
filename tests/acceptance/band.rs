@@ -168,6 +168,7 @@ fn ci_next_band_rail() {
 fn ci_next_band_rail_minimum() {
     let app = App::start(Opts::default());
     app.resize(800, 500);
+    app.expand_rail("band");
     // The Producer card starts inside the shorter roster viewport.
     check_pinned_hold(&app, "band.agent.Producer.name");
 }
