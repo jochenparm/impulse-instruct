@@ -536,6 +536,28 @@ mod tests {
     }
 
     #[test]
+    fn a_move_without_a_reply_still_waits_for_its_editors() {
+        use crate::conductor::{CursorStatus, Request, spawn};
+        use std::time::Duration;
+
+        let wait = Duration::from_secs(2);
+        let (h, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
+        let (entered, editor) = crossbeam_channel::unbounded();
+        h.after_cursor(Box::new(move |_, _, done| entered.send(done).unwrap()));
+        h.user("Tempo", Command::SetTempo { bpm: 91.0 });
+        h.requests.send(Request::Undo(None, None, None)).unwrap();
+        let done = editor.recv_timeout(wait).expect("no editor handoff");
+        assert_eq!(h.view().cursor_status, CursorStatus::Restoring);
+        done(Err("editor stopped".into()));
+        // Completions drain between consecutive conductor requests.
+        for _ in 0..2 {
+            h.set_closing(false).recv_timeout(wait).unwrap();
+        }
+        assert_eq!(h.view().cursor_status, CursorStatus::Failed);
+        assert_eq!(h.view().history_notice.as_deref(), Some("editor stopped"));
+    }
+
+    #[test]
     fn observations_prepared_at_the_same_revision_keep_both_slots() {
         let session = Session {
             project: project(),
