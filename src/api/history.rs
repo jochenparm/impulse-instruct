@@ -11,7 +11,7 @@ use axum::{Json, Router, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::conductor::{Handle, REPLACED, View};
+use crate::conductor::{CursorAction, Handle, REPLACED, View};
 
 /// A move is instant; this only bounds a conductor that stopped answering.
 const WAIT: Duration = Duration::from_secs(5);
@@ -46,22 +46,6 @@ pub(super) fn tree(view: &View) -> Value {
     })
 }
 
-/// Why going to `step` in the project of `epoch` moved nothing, read from
-/// the view after the refusal.
-fn why_not(view: &View, epoch: u64, step: u64) -> String {
-    if view.epoch() != epoch {
-        return REPLACED.into();
-    }
-    match view.history_tree.iter().find(|s| s.id == step) {
-        None => format!("there is no step {step} in this project's history"),
-        Some(_) if view.current_step == step => format!("step {step} is the current one"),
-        Some(s) if !s.has_snapshot => {
-            format!("step {step} ({}) is no longer kept in memory", s.label)
-        }
-        Some(_) => "nothing moved: the app is closing".into(),
-    }
-}
-
 /// Go to a step or checkpoint: `{"step", "label"}` of the step now current,
 /// or the refusal (409; 400 for a body that names no single target).
 pub(super) async fn go_to(handle: &Handle, body: GoTo) -> Result<Value, (StatusCode, String)> {
@@ -81,19 +65,23 @@ pub(super) async fn go_to(handle: &Handle, body: GoTo) -> Result<Value, (StatusC
             return Err((StatusCode::BAD_REQUEST, why.into()));
         }
     };
-    // SWITCH to `move_history(CursorAction::GoTo(step))` once #169 has it, and answer its Err(reason) as given.
-    let outcome = handle.in_epoch(epoch).go_to(step);
-    let moved = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
+    let outcome = handle
+        .in_epoch(epoch)
+        .move_history(CursorAction::GoTo(step));
+    let moved = match tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await {
+        Ok(Ok(moved)) => moved,
+        _ => Err("the history did not answer".into()),
+    };
     match moved {
-        Some(reply) => {
+        Ok(Some(reply)) => {
             let label = view.history_tree.iter().find(|s| s.id == step);
             Ok(json!({ "step": step, "label": label.map_or(reply, |s| s.label.clone()) }))
         }
-        None => Err((StatusCode::CONFLICT, why_not(&handle.view(), epoch, step))),
+        Ok(None) => {
+            let why = format!("step {step} is not in this project's history or is already current");
+            Err((StatusCode::CONFLICT, why))
+        }
+        Err(why) => Err((StatusCode::CONFLICT, why)),
     }
 }
 
