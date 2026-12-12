@@ -4,13 +4,16 @@
 
 use serde_json::json;
 
+use crate::agent::tools::{player_tools, producer_tools};
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
-use crate::command::digest::describe;
+use crate::command::digest::{describe, summarize};
 use crate::command::{
     Applied, At, Author, Command, NoteSpec, Refusal, Session, Transaction, apply_tx,
 };
 use crate::model::{ClipId, Key, LockTarget, Project, TrackId};
 use crate::music::{ChordQuality, Scale};
+use crate::projects::file::Content;
+use crate::projects::folder;
 
 fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, Refusal> {
     let tx = Transaction {
@@ -359,4 +362,48 @@ fn a_stamped_chord_is_one_undo_step_through_the_conductor() {
     let undone = handle.view();
     assert!(notes(&undone.session).is_empty());
     assert_eq!(undone.undo, None, "the chord was one step");
+}
+
+#[test]
+fn the_project_folder_keeps_the_key() {
+    let project = Project {
+        key: Some(key(4, Scale::Phrygian)),
+        ..Project::default()
+    };
+    let content = Content::of(&project, &Default::default(), Vec::new());
+    let files = folder::files(&content).unwrap();
+    let saved = String::from_utf8_lossy(&files["project.json"]).into_owned();
+    assert!(saved.contains("\"key\""), "{saved}");
+    assert_eq!(folder::read(&files).unwrap(), content);
+}
+
+#[test]
+fn agents_are_told_the_key_once_there_is_one() {
+    let mut project = Project::default();
+    let perf = Default::default();
+    assert!(!summarize(&project, &perf, None).contains("Key"));
+    project.key = Some(key(4, Scale::Phrygian));
+    assert!(summarize(&project, &perf, None).contains("Key: E phrygian.\n"));
+}
+
+#[test]
+fn the_producer_has_every_key_command_and_a_player_those_for_its_clips() {
+    let names = |tools: Vec<crate::llm::chat::ToolDef>| -> Vec<String> {
+        tools.into_iter().map(|t| t.name).collect()
+    };
+    let producer = names(producer_tools());
+    let player = names(player_tools());
+    for name in ["set_key", "fold_to_scale", "stamp_chord"] {
+        assert!(
+            producer.iter().any(|n| n == name),
+            "the Producer lacks {name}"
+        );
+    }
+    for name in ["fold_to_scale", "stamp_chord"] {
+        assert!(player.iter().any(|n| n == name), "a player lacks {name}");
+    }
+    assert!(
+        !player.iter().any(|n| n == "set_key"),
+        "the key is the Producer's"
+    );
 }

@@ -569,6 +569,9 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             .collect();
         out += &format!("Tempo changes in the song: {}.\n", changes.join(", "));
     }
+    if let Some(key) = project.key {
+        out += &format!("Key: {key}.\n");
+    }
     if !project.brief.is_empty() {
         out += &format!("Brief: {}\n", project.brief);
     }
