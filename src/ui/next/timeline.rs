@@ -33,7 +33,7 @@ pub(super) struct Timeline {
     grid: Grid,
     cursor: u32,
     len: u32,
-    band: Option<Band>,
+    band: Option<(TrackId, Band)>,
     drag: Option<Drag>,
     ruler_drag: Option<locators::Drag>,
     locator_menu: Option<locators::Menu>,
