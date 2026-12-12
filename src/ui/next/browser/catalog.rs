@@ -62,6 +62,7 @@ impl Group {
 
 pub(super) struct Item {
     pub group: Group,
+    pub midi_effect: bool,
     pub key: String,
     pub name: String,
     pub description: String,
@@ -87,6 +88,7 @@ impl Item {
         .to_lowercase();
         Self {
             group,
+            midi_effect: false,
             key: key.into(),
             name: name.into(),
             description,
@@ -139,14 +141,20 @@ pub(super) fn read(engine: &EngineApi, previous: Option<&Arc<Catalog>>) -> Arc<C
         } else {
             Group::Effects
         };
-        items.push(Item::new(
+        let mut item = Item::new(
             group,
             &plugin.key,
             &plugin.desc.name,
             plugin.desc.vendor.clone(),
             registry::format_name(plugin.format),
-            Vec::new(),
-        ));
+            if plugin.desc.is_midi_effect {
+                vec!["MIDI effect".into()]
+            } else {
+                Vec::new()
+            },
+        );
+        item.midi_effect = plugin.desc.is_midi_effect;
+        items.push(item);
     }
     items.extend(sounds(&engine.data_dir, &plugins));
     for style in StyleCatalog::get().styles() {

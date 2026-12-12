@@ -98,7 +98,7 @@ impl Payload {
                     track_name: t.name.clone(),
                     role: t.role,
                     instrument: t.instrument.as_ref().map(|i| i.plugin.clone()),
-                    inserts: t.inserts.iter().map(|i| i.plugin.clone()).collect(),
+                    inserts: t.inserts.iter().map(Effect::from).collect(),
                     clip: c.clone(),
                     devices: c
                         .automation

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use km_ipc::wire::{Format, ParamInfo, PluginDesc};
 
-use super::engine_tests::{DELAY, PLAIN, SINE, delay_entry, plain_entry, sine_entry};
+use super::engine_tests::{
+    DELAY, OCTAVE, PLAIN, SINE, delay_entry, octave_entry, plain_entry, sine_entry,
+};
 use crate::agent::profile::{Entry as Wanted, Group, Profile};
 use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
 use crate::engine::registry::{Entry, Registry};
@@ -30,6 +32,7 @@ fn registry() -> Registry {
         },
     };
     Registry::with(vec![
+        octave_entry(path.clone()),
         sine_entry(path.clone()),
         delay_entry(path.clone()),
         plain_entry(path),
@@ -235,6 +238,66 @@ fn a_plugin_dropped_into_a_chain_lands_where_it_was_dropped() {
     assert_eq!(play.label, "Play with Other Synth");
     let keys = StripRef::Track { track: keys };
     assert_eq!(after(&empty, Some(play), keys), names(&["Other Synth"]));
+}
+
+#[test]
+fn a_midi_effect_stays_ahead_of_the_instrument_in_a_mixed_chain() {
+    let (session, [delay, plain, _]) = session();
+    let registry = registry();
+    let load = |strip| devices::drop_plugin(&session.project, &registry, strip, OCTAVE, 3);
+    assert!(load(StripRef::Master).is_none());
+    assert!(
+        load(StripRef::Bus {
+            bus: session.project.buses[0].id
+        })
+        .is_none()
+    );
+
+    let gesture = load(STRIP).unwrap();
+    assert!(matches!(
+        gesture.cmds.as_slice(),
+        [Command::AddMidiEffect {
+            track: TRACK,
+            at: Some(0),
+            ..
+        }]
+    ));
+    let session = applied(session, gesture.cmds);
+    let p = &session.project;
+    let midi = p.inserts(STRIP).unwrap()[0].id;
+    let places: Vec<_> = devices::chain(p, STRIP, &registry)
+        .into_iter()
+        .map(|d| d.place)
+        .collect();
+    assert_eq!(
+        places,
+        [
+            Place::Insert(midi),
+            Place::Instrument(TRACK),
+            Place::Insert(delay),
+            Place::Insert(plain)
+        ]
+    );
+    let drag = |id, gap| devices::move_insert(p, &registry, STRIP, id, gap);
+    assert!(drag(midi, 4).is_none());
+    assert!(drag(delay, 0).is_none());
+    assert_eq!(
+        after(&session, drag(plain, 0), STRIP),
+        [
+            "MIDI · KM Test Octave",
+            "KM Test Sine",
+            "KM Test Plain",
+            "KM Test Delay"
+        ]
+    );
+
+    // Drop a second effect on the instrument's far side. Reordering
+    // the two MIDI devices uses their own gap numbers.
+    let gesture = devices::drop_on_track(p, &registry, TRACK, OCTAVE).unwrap();
+    let session = applied(session, gesture.cmds);
+    let gesture = devices::move_insert(&session.project, &registry, STRIP, midi, 4).unwrap();
+    let session = applied(session, gesture.cmds);
+    assert_eq!(session.project.inserts(STRIP).unwrap()[1].id, midi);
 }
 
 #[test]

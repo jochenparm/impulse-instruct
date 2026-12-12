@@ -171,6 +171,33 @@ fn pasting_an_intersection_keeps_relative_silence_offsets_and_shared_material() 
 }
 
 #[test]
+fn pasting_onto_a_new_track_keeps_midi_effects_before_the_instrument() {
+    let source = apply(
+        source(),
+        vec![Command::AddMidiEffect {
+            track: TRACK,
+            plugin: "clap:octave".into(),
+            at: None,
+        }],
+    );
+    let mut selected = EditSelection::default();
+    selected.time(vec![TRACK], 720, 2160);
+    let copied = Payload::copy(&source.project, &selected.items).unwrap();
+    selected.clear();
+    let dest = Session::default();
+    let cmds = copied.plan(&dest.project, &selected).unwrap();
+    let fresh = apply(dest, cmds).project;
+    let added = &fresh.tracks[0];
+    assert!(added.inserts[0].midi_effect);
+    assert_eq!(added.inserts[0].plugin, "clap:octave");
+    assert!(!added.inserts[1].midi_effect);
+    assert_eq!(
+        added.clips[0].automation[0].target.insert,
+        Some(added.inserts[1].id)
+    );
+}
+
+#[test]
 fn note_and_point_pastes_shift_material_preserve_neighbours_and_respect_locks() {
     let s = source();
     let mut selected = EditSelection::default();

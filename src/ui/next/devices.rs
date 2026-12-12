@@ -1,11 +1,9 @@
-//! The device chain of a strip, as the detail area shows it: what plays
-//! (a track's instrument, then the inserts in order) with the modulators on
-//! each device's parameters, and what each gesture on it does, as one
-//! labelled transaction.  No look: the view draws it with the widget kit.
+//! The device chain in signal order, with the modulators on each device
+//! and the transaction for each gesture.
 //!
-//! Positions are the chain's as shown: 0 is a track's instrument when it
-//! has one, and a drop lands before the device at its position (the
-//! length of the chain is its end).
+//! A drop lands before the device at its position. MIDI effects precede
+//! the instrument and audio effects follow it. The model stores inserts
+//! together, without counting the instrument itself.
 
 use km_ipc::wire::ParamInfo;
 
@@ -51,7 +49,7 @@ pub struct Device {
     pub modulators: Vec<(u32, Modulator)>,
 }
 
-/// The chain of `strip`: a track's instrument, then the inserts in order.
+/// The chain of `strip` in the same order the audio engine runs it.
 pub fn chain(project: &Project, strip: StripRef, registry: &Registry) -> Vec<Device> {
     let track = match strip {
         StripRef::Track { track } => project.track(track),
@@ -91,10 +89,19 @@ pub fn chain(project: &Project, strip: StripRef, registry: &Registry) -> Vec<Dev
         Some(device(Place::Instrument(t.id), &instrument.plugin, false))
     });
     let inserts = project.inserts(strip).unwrap_or_default();
-    let inserts = inserts
-        .iter()
-        .map(|i| device(Place::Insert(i.id), &i.plugin, i.bypass));
-    instrument.into_iter().chain(inserts).collect()
+    let split = inserts.partition_point(|i| i.midi_effect);
+    let mut result = Vec::with_capacity(inserts.len() + usize::from(instrument.is_some()));
+    for (index, insert) in inserts.iter().enumerate() {
+        let mut d = device(Place::Insert(insert.id), &insert.plugin, insert.bypass);
+        if index < split {
+            d.name = format!("MIDI · {}", d.name);
+        }
+        result.push(d);
+    }
+    if let Some(instrument) = instrument {
+        result.insert(split, instrument);
+    }
+    result
 }
 
 /// A gesture's commands, under the label the history shows.
@@ -130,12 +137,39 @@ fn plugin_name(registry: &Registry, plugin: &str) -> String {
 }
 
 /// The insert gap (in the strip's inserts) before chain position `at`.
-fn insert_gap(project: &Project, strip: StripRef, at: usize) -> usize {
+fn insert_gap(project: &Project, strip: StripRef, at: usize, midi: bool) -> Option<usize> {
+    let inserts = project.inserts(strip)?;
+    let split = inserts.partition_point(|i| i.midi_effect);
+    if midi {
+        return Some(at.min(split));
+    }
     let instrument = match strip {
         StripRef::Track { track } => project.track(track).is_some_and(|t| t.instrument.is_some()),
         StripRef::Bus { .. } | StripRef::Master => false,
     };
-    at.saturating_sub(usize::from(instrument))
+    Some(
+        at.saturating_sub(usize::from(instrument))
+            .clamp(split, inserts.len()),
+    )
+}
+
+/// MIDI effects need a track. The shared insert limit and position within
+/// each group are enforced again when the command reaches the conductor.
+pub(crate) fn add_effect(
+    strip: StripRef,
+    plugin: &str,
+    midi: bool,
+    at: Option<u32>,
+) -> Option<Command> {
+    let plugin = plugin.to_owned();
+    if midi {
+        let StripRef::Track { track } = strip else {
+            return None;
+        };
+        Some(Command::AddMidiEffect { track, plugin, at })
+    } else {
+        Some(Command::AddInsert { strip, plugin, at })
+    }
 }
 
 /// A plugin from the browser dropped into the chain of `strip` before
@@ -168,12 +202,9 @@ pub fn drop_plugin(
     if inserts.len() >= MAX_INSERTS {
         return None;
     }
-    let gap = insert_gap(project, strip, at).min(inserts.len());
-    let add = Command::AddInsert {
-        strip,
-        plugin: plugin.into(),
-        at: Some(gap as u32),
-    };
+    let midi = entry.desc.is_midi_effect;
+    let gap = insert_gap(project, strip, at, midi)?;
+    let add = add_effect(strip, plugin, midi, Some(gap as u32))?;
     Gesture::one(format!("Add {name}"), add)
 }
 
@@ -203,7 +234,7 @@ pub fn move_insert(
 ) -> Option<Gesture> {
     let inserts = project.inserts(strip)?;
     let from = inserts.iter().position(|i| i.id == insert)?;
-    let gap = insert_gap(project, strip, at).min(inserts.len());
+    let gap = insert_gap(project, strip, at, inserts[from].midi_effect)?;
     // The commands count positions after the insert has left its own.
     let to = if gap > from { gap - 1 } else { gap };
     if to == from {

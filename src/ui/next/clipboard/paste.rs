@@ -209,13 +209,14 @@ impl Payload {
                                 });
                             }
                             let mut inserts = Vec::new();
-                            for plugin in &m.inserts {
+                            for effect in &m.inserts {
                                 let id = crate::model::InsertId(allocate()?);
-                                cmds.push(Command::AddInsert {
-                                    strip: crate::model::StripRef::Track { track },
-                                    plugin: plugin.clone(),
-                                    at: None,
-                                });
+                                cmds.push(crate::ui::next::devices::add_effect(
+                                    crate::model::StripRef::Track { track },
+                                    &effect.key,
+                                    effect.midi,
+                                    None,
+                                )?);
                                 inserts.push(id);
                             }
                             new_strips.insert(track, inserts);

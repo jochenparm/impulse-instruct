@@ -6,6 +6,63 @@ use crate::producer::{log_since, project, rev, submit};
 
 #[test]
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
+fn ci_next_midi_effect_chain() {
+    use crate::{sound, step02};
+    const OCTAVE: &str = "clap:kapellmeister.test.octave";
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    step02::add_track(&app);
+    step02::load_instrument(&app, "KM Test Sine");
+    app.click(&app.by_id("browser.group.effects"));
+    app.click(&app.by_id(&format!("browser.effects.{OCTAVE}")));
+    let load = app.until("the Octave effect to be selected", 5.0, |a| {
+        let tree = a.tree();
+        (tree.by_id("browser.inspector.name")?.name()? == "KM Test Octave").then_some(())?;
+        (tree.by_id("browser.inspector.tag.0")?.name()? == "MIDI effect").then_some(())?;
+        tree.by_id("browser.load").filter(|b| !b.disabled).cloned()
+    });
+    app.click(&load);
+    step02::until_running(&app, "KM Test Octave");
+    let p = project(&app);
+    let track = &p["tracks"][0];
+    assert_eq!(track["instrument"]["plugin"], SINE);
+    let effect = &track["inserts"][0];
+    assert_eq!(effect["plugin"], OCTAVE);
+    assert_eq!(effect["midi_effect"], true);
+    let id = effect["id"].as_u64().unwrap();
+    app.until("the MIDI effect to precede the instrument", 5.0, |a| {
+        let tree = a.tree();
+        let midi = tree.by_id(&format!("insert.{id}.card"))?.center()?;
+        let sine = tree.by_id("device.0.card")?.center()?;
+        (midi.0 < sine.0).then_some(())
+    });
+    app.shot("midi-effect");
+
+    submit(
+        &app,
+        json!([{
+            "cmd":"add_clip","track":0,"bars":1,"launch":true,
+            "notes":[{"start":0,"len":3840,"pitch":69,"vel":100}]
+        }]),
+    );
+    app.click(&app.by_id("transport.play"));
+    app.until("an audible note", 10.0, |a| {
+        a.get("/api/meters").1["strips"]
+            .as_array()?
+            .iter()
+            .any(|s| s["level"][0].as_f64().is_some_and(|level| level > 0.))
+            .then_some(())
+    });
+    let sound = app.record_sink(0.5);
+    let pitch = sound::pitch_hz(&sound, sound::RATE).expect("a pitched note");
+    assert!(
+        (pitch - 880.).abs() < 8.8,
+        "expected A5, measured {pitch} Hz"
+    );
+}
+
+#[test]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_device_chain() {
     let app = App::start(Opts::default());
     app.expand_rail("browser");
