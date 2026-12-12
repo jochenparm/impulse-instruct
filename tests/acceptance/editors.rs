@@ -71,11 +71,32 @@ fn ci_piano_roll_key_and_chords() {
 
     app.click(&app.by_id(&id("scale.key")));
     app.click(&app.by_id(&id("scale.root.2")));
-    app.until("the project root is D", 5.0, |a| {
-        (crate::producer::project(a)["key"]["root"] == 2).then_some(())
+    // The conductor can commit the root before the popup closes and the
+    // picker is enabled again. Hit-testing also uses the preceding frame.
+    let mut closed = None;
+    let picker = app.until("the closed key picker shows D natural minor", 5.0, |a| {
+        let tree = a.tree();
+        let picker = tree.by_id(&id("scale.key"))?;
+        if tree.by_id(&id("scale.root.2")).is_some()
+            || picker.disabled
+            || picker.name() != Some("D Natural minor")
+            || crate::producer::project(a)["key"]["root"] != 2
+        {
+            closed = None;
+            return None;
+        }
+        let bounds = picker.bounds?;
+        let previous = closed.replace((tree.frame, bounds))?;
+        (tree.frame > previous.0 && bounds == previous.1).then(|| picker.clone())
     });
-    app.click(&app.by_id(&id("scale.key")));
-    app.click(&app.by_id(&id("scale.mode.dorian")));
+    app.click(&picker);
+    let dorian = app.until("Dorian is available for the selected root", 5.0, |a| {
+        a.tree()
+            .by_id(&id("scale.mode.dorian"))
+            .filter(|node| !node.disabled && node.bounds.is_some())
+            .cloned()
+    });
+    app.click(&dorian);
     let key = json!({"root":2,"scale":"dorian"});
     app.until(
         "the roll distinguishes root, scale and chromatic rows in D Dorian",
