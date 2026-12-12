@@ -323,6 +323,8 @@ fn devices(app: &App, track: u64, parameter: &ParamInfo) {
         "modulator.shape.Envelope",
         "menu-modulator-shape",
     );
+    app.click(&app.find("Close window"));
+    gone(app, "modulator.target.cc");
 }
 
 pub(super) fn menus(

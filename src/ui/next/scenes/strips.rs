@@ -144,7 +144,7 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
     } else {
         0.0
     };
-    let strip_size = vec2(width, (area.height() - scrollbar).max(0.0));
+    let strip_size = vec2(width, area.height() - scrollbar).max(egui::Vec2::ZERO);
     let master = Rect::from_min_size(pos2(master_x, area.top()), strip_size);
     let mut selected = None;
     if body.is_positive() {
