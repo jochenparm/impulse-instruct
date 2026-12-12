@@ -975,30 +975,14 @@ pub fn spawn_with(
         })),
     };
     let (done, finished) = unbounded();
-    let epoch = conductor.view().epoch();
-    let mut leader = Leader {
-        epoch,
+    let mut leader = Leader::new(
         conductor,
         registry,
         models,
         outside,
-        seen: BTreeMap::new(),
-        asked: BTreeSet::new(),
-        indexed: BTreeSet::new(),
-        tried_banks: BTreeMap::new(),
-        moved_rev: 0,
-        scanned: Instant::now(),
-        status: handle.status.clone(),
+        handle.status.clone(),
         done,
-        memory: Some(Memory::default()),
-        prompts: VecDeque::new(),
-        sound_jobs: BTreeMap::new(),
-        heat: 0.5,
-        jam: None,
-        last_failure: None,
-        turns: 0,
-        voice: None,
-    };
+    );
     std::thread::Builder::new()
         .name("band-leader".into())
         .spawn(move || leader.run(inbox, finished))
@@ -1041,6 +1025,39 @@ struct Leader {
 }
 
 impl Leader {
+    fn new(
+        conductor: conductor::Handle,
+        registry: Registry,
+        models: Models,
+        outside: Outside,
+        status: Arc<Mutex<Status>>,
+        done: Sender<Finished>,
+    ) -> Self {
+        Self {
+            epoch: conductor.view().epoch(),
+            conductor,
+            registry,
+            models,
+            outside,
+            seen: BTreeMap::new(),
+            asked: BTreeSet::new(),
+            indexed: BTreeSet::new(),
+            tried_banks: BTreeMap::new(),
+            moved_rev: 0,
+            scanned: Instant::now(),
+            status,
+            done,
+            memory: Some(Memory::default()),
+            prompts: VecDeque::new(),
+            sound_jobs: BTreeMap::new(),
+            heat: 0.5,
+            jam: None,
+            last_failure: None,
+            turns: 0,
+            voice: None,
+        }
+    }
+
     fn run(&mut self, inbox: Receiver<Input>, finished: Receiver<Finished>) {
         let ticks = tick(TICK);
         loop {
@@ -1410,6 +1427,7 @@ impl Leader {
             ..JamState::default()
         };
         self.jam = Some(Jam {
+            epoch: view.epoch(),
             current_scene: jam::starting_scene(&view, tick),
             due: Arc::new(AtomicU32::new(state.switch_bar())),
             state,
@@ -1421,10 +1439,20 @@ impl Leader {
 
     /// One step of the jam: ask the schedule what should start now, and do it.
     fn play(&mut self) {
-        let Some(jam) = self.jam.as_ref() else { return };
+        let Some((directives, clock, view)) = self.decide() else {
+            return;
+        };
+        for directive in directives {
+            self.carry_out(directive, &clock, &view);
+        }
+    }
+
+    /// What the schedule says should start now, and the view it decided on.
+    fn decide(&self) -> Option<(Vec<Directive>, JamClock, Arc<conductor::View>)> {
+        let jam = self.jam.as_ref()?;
         let (playing, tick) = self.conductor.clock();
         if !playing {
-            return;
+            return None;
         }
         let view = self.conductor.view();
         let project = &view.session.project;
@@ -1448,9 +1476,8 @@ impl Leader {
         if self.memory.is_none() {
             state.in_flight.push((PRODUCER.into(), Work::Plan));
         }
-        for directive in schedule(&clock, &state, self.heat, &players, &guards) {
-            self.carry_out(directive, &clock, &view);
-        }
+        let directives = schedule(&clock, &state, self.heat, &players, &guards);
+        Some((directives, clock, view))
     }
 
     fn event(&mut self, event: Event) {
@@ -1598,6 +1625,13 @@ impl Leader {
                 });
             }
             Directive::Launch { at_bar } => {
+                // Decided on another project's view: its scene ids mean other things.
+                let Some(epoch) = self.jam.as_ref().map(|jam| jam.epoch) else {
+                    return;
+                };
+                if view.epoch() != epoch {
+                    return;
+                }
                 let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
                 let scene = self
                     .jam
@@ -1609,7 +1643,7 @@ impl Leader {
                 if let Some(scene) = scene {
                     let landed = self
                         .conductor
-                        .submit(jam::launch(scene.id, &scene.name, bars));
+                        .submit_in(epoch, jam::launch(scene.id, &scene.name, bars));
                     let landing = Arc::new(std::sync::OnceLock::new());
                     if let Some(jam) = self.jam.as_mut() {
                         jam.launching = Some(jam::Launch {
@@ -1892,3 +1926,7 @@ impl Leader {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/jam_launch_tests.rs"]
+mod jam_launch_tests;
