@@ -217,7 +217,9 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             };
             format!("{action} modulation of {target} on {}", track_name(*track))
         }
-        Command::SetMidiLane { clip, lane, points } => {
+        Command::SetMidiLane {
+            clip, lane, points, ..
+        } => {
             if points.is_empty() {
                 format!("cleared {lane} in {}", clip_name(*clip))
             } else {

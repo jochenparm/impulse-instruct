@@ -17,15 +17,21 @@ pub(super) fn apply(
 ) -> Result<(Project, Option<Created>), Refusal> {
     let mut created = None;
     match cmd {
-        Command::SetMidiLane { clip, lane, points } => {
+        Command::SetMidiLane {
+            clip,
+            lane,
+            points,
+            allow_tail,
+        } => {
             project = edit_clip(project, author, *clip, |c| {
                 lane.check().map_err(Refusal::Invalid)?;
+                let end = if *allow_tail { u32::MAX } else { c.len };
                 for point in points {
                     lane.check_point(*point).map_err(Refusal::Invalid)?;
-                    if point.tick >= c.len {
+                    if point.tick >= end {
                         return invalid(format!(
-                            "tick {} is outside the clip's {} ticks",
-                            point.tick, c.len
+                            "tick {} is outside the allowed {end} ticks",
+                            point.tick
                         ));
                     }
                 }

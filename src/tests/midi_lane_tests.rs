@@ -59,6 +59,51 @@ fn midi_lanes_replace_one_controller_keep_the_last_point_and_round_trip() {
 }
 
 #[test]
+fn retaining_a_dormant_midi_tail_is_explicit_and_preserves_the_visible_ramp() {
+    use crate::command::catalog::{COMMAND_TOOLS, from_named};
+    use crate::model::{MidiLane, MidiPoint};
+
+    let s = keys();
+    let mut args = json!({
+        "clip": 1, "lane": {"kind":"cc","controller":11},
+        "points": [{"tick":0,"value":0,"shape":"linear"},
+                   {"tick":7680,"value":100},
+                   {"tick":245760,"value":64},
+                   {"tick":u32::MAX - 1,"value":32}]
+    });
+    let command = |v: &Value| from_named("set_midi_lane", v.as_object().unwrap().clone()).unwrap();
+    assert!(
+        COMMAND_TOOLS["set_midi_lane"]
+            .description
+            .contains("allow_tail")
+    );
+    for default in [Value::Null, json!(false)] {
+        args["allow_tail"] = default;
+        assert!(refusal(&s, Author::Api, json!([command(&args)])).contains("tick"));
+    }
+    args["allow_tail"] = json!(true);
+    let s = edit(s, json!([command(&args)]));
+    let clip = s.project.clip(ClipId(1)).unwrap().1;
+    let events: Vec<_> = clip
+        .midi_lane(MidiLane::Control { controller: 11 })
+        .collect();
+    assert_eq!(clip.len, 3840);
+    assert_eq!(MidiPoint::at(&events, 1920).unwrap().value, 25);
+    assert_eq!(events[2].tick, 245760);
+    assert_eq!(events[3].tick, u32::MAX - 1);
+    let longer = edit(
+        s.clone(),
+        json!([{"cmd":"set_clip_length","clip":1,"len":9600}]),
+    );
+    assert_eq!(midi(&longer), midi(&s));
+    assert_eq!(MidiPoint::at(&events, 7680).unwrap().value, 100);
+    args["points"][3]["tick"] = json!(u32::MAX);
+    assert!(refusal(&s, Author::Api, json!([command(&args)])).contains("tick"));
+    args["points"][3] = json!({"tick":9000,"value":128});
+    assert!(refusal(&s, Author::Api, json!([command(&args)])).contains("range"));
+}
+
+#[test]
 fn ordering_is_bank_program_then_the_other_lanes() {
     let events = [
         json!({"kind":"poly_pressure","key":60}),

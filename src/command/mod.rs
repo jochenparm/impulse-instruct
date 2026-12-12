@@ -264,10 +264,18 @@ pub enum Command {
     },
     /// Replace one clip MIDI lane, or clear it with no points. Ticks start at
     /// zero. At one tick the last value given wins. CC and key numbers are 0..=127.
+    /// Set allow_tail to true to retain points past the clip end without
+    /// lengthening it. Hidden points can still shape a linear ramp.
     SetMidiLane {
         clip: ClipId,
         lane: crate::model::MidiLane,
         points: Vec<crate::model::MidiPoint>,
+        #[serde(
+            default,
+            deserialize_with = "crate::model::modulation::null_as_default",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        allow_tail: bool,
     },
     /// Drive a track's plug-in parameter or MIDI controller with an LFO, sample-and-hold
     /// random values, a step sequence or a note-triggered envelope. A null modulator removes it.
