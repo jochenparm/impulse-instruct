@@ -240,3 +240,155 @@ fn paste_refuses_a_later_lock_and_another_project_even_with_reused_ids() {
         2
     );
 }
+
+#[test]
+fn copying_a_time_range_keeps_the_pass_of_a_conditional_note() {
+    let source = apply(Session::default(), serde_json::from_value(serde_json::json!([
+        {"cmd":"add_track","name":"Bass"},
+        {"cmd":"add_clip","track":0,"notes":[{"start":0,"len":60,"pitch":42,"cond":{"a":2,"b":2}}]},
+        {"cmd":"place_clip","clip":1,"start":0,"len":7680}
+    ])).unwrap());
+    let mut selection = EditSelection::default();
+    selection.time(vec![TRACK], 3840, 7680);
+    let copied = Payload::copy(&source.project, &selection.items).unwrap();
+    selection.timeline_cursor(TRACK, 7680);
+    let pasted = apply(
+        source.clone(),
+        copied.plan(&source.project, &selection).unwrap(),
+    );
+    let placement = pasted.project.tracks[0].timeline.last().unwrap();
+    let clip = pasted.project.clip(placement.clip).unwrap().1;
+    assert_eq!(placement.offset, clip.len);
+    assert!(!clip.notes[0].cond.plays(0));
+    assert!(
+        clip.notes[0]
+            .cond
+            .plays(u64::from(placement.offset / clip.len))
+    );
+}
+
+#[test]
+fn copying_a_time_range_refuses_an_unrepresentable_trimmed_offset() {
+    let source = apply(
+        source(),
+        vec![Command::PlaceClip {
+            clip: CLIP,
+            start: 3840,
+            len: 1920,
+            offset: Some(u32::MAX - 480),
+        }],
+    );
+    let mut selection = EditSelection::default();
+    selection.time(vec![TRACK], 4320, 5760);
+    let exact = Payload::copy(&source.project, &selection.items).unwrap();
+    selection.timeline_cursor(TRACK, 7680);
+    let pasted = apply(
+        source.clone(),
+        exact.plan(&source.project, &selection).unwrap(),
+    );
+    assert_eq!(
+        pasted.project.tracks[0].timeline.last().unwrap().offset,
+        u32::MAX
+    );
+    selection.time(vec![TRACK], 4321, 5760);
+    assert!(Payload::copy(&source.project, &selection.items).is_none());
+}
+
+#[test]
+fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
+    use crate::{
+        agent,
+        api::EngineApi,
+        conductor,
+        model::SceneId,
+        ui::next::{Shell, selection::Cell},
+    };
+    use serde_json::json;
+
+    let source = apply(
+        Session::default(),
+        serde_json::from_value(json!([
+            {"cmd": "add_track","name":"Bass"},
+            {"cmd": "add_clip","track":0,"name":"Old"},
+            {"cmd": "add_clip","track":0,"name":"Survivor"},
+            {"cmd": "add_scene","name":"Intro"},
+            {"cmd": "add_scene","name":"Verse"},
+            {"cmd": "set_scene_clip","track":0,"scene":3,"clip":1},
+            {"cmd": "set_scene_clip","track":0,"scene":4,"clip":2}
+        ]))
+        .unwrap(),
+    );
+    let cell = |scene, clip| Cell {
+        track: TRACK,
+        scene: Some(SceneId(scene)),
+        clip: ClipId(clip),
+    };
+    let (old, survivor) = (cell(3, 1), cell(4, 2));
+    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
+    let engine = EngineApi {
+        data_dir: std::env::temp_dir().join(format!("km-clipboard-scenes-{}", std::process::id())),
+        ..Default::default()
+    };
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
+    );
+    let mut shell = Shell::new(
+        egui::Context::default(),
+        None,
+        handle.clone(),
+        engine,
+        agent,
+    );
+    let work = &mut shell.workspace;
+    work.selection.cell(old, false);
+    assert!(work.copy_selection(&handle.view()));
+    work.selection.cells(vec![old, survivor], false);
+
+    let unassign = |scene| {
+        handle
+            .submit(Transaction {
+                cmds: vec![Command::SetSceneClip {
+                    scene: SceneId(scene),
+                    track: TRACK,
+                    clip: None,
+                }],
+                label: "Unassign".into(),
+                author: Author::Api,
+                at: At::Now,
+            })
+            .recv()
+            .unwrap()
+            .unwrap();
+        handle.view()
+    };
+    let view = unassign(3);
+    assert!(view.session.project.clip(old.clip).is_some());
+    assert!(!work.can_copy_selection(&view));
+    work.selection.retain_live_cells(&view.session.project);
+    assert_eq!(work.selection.focus, Selection::Clip(TRACK, survivor.clip));
+    assert_eq!(
+        work.selection.cursor,
+        Some(Cursor::Scene(TRACK, SceneId(4)))
+    );
+    assert!(work.can_copy_selection(&view));
+    assert!(work.copy_selection(&view));
+
+    let dest = Session::default();
+    let cmds = work
+        .clipboard
+        .payload
+        .as_ref()
+        .unwrap()
+        .plan(&dest.project, &EditSelection::default())
+        .unwrap();
+    let pasted = apply(dest, cmds).project;
+    assert_eq!(pasted.tracks[0].clips.len(), 1);
+    assert_eq!(pasted.tracks[0].clips[0].name, "Survivor");
+    let view = unassign(4);
+    work.selection.retain_live_cells(&view.session.project);
+    assert_eq!(work.selection, EditSelection::default());
+    assert!(!work.can_copy_selection(&view));
+}
