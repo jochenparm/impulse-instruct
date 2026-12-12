@@ -2,7 +2,8 @@ use super::{
     Author, MAX_CLIP_TICKS, Refusal, arrangeable, invalid, sort_notes, writable, writable_track,
 };
 use crate::model::{
-    Clip, ClipId, Cond, Note, Performance, Placement, Project, SceneId, SongTransport, TrackId,
+    Clip, ClipId, Cond, LoopRegion, Note, Performance, Placement, Project, SceneId, SongTransport,
+    TempoChange, TrackId, tempo_at,
 };
 use std::sync::Arc;
 
@@ -227,4 +228,141 @@ fn sounding(clip: &Clip, p: Placement, zero: u32) -> impl Iterator<Item = Note> 
             })
         })
     })
+}
+
+/// Replace every placement of every track by what `f` makes of it (none,
+/// one or two), after checking `author` may arrange each that changes.
+fn retime(
+    project: &mut Project,
+    author: &Author,
+    f: impl Fn(Placement) -> Result<Vec<Placement>, Refusal>,
+) -> Result<(), Refusal> {
+    for i in 0..project.tracks.len() {
+        let t = &project.tracks[i];
+        let mut timeline = Vec::with_capacity(t.timeline.len());
+        for p in &t.timeline {
+            let next = f(*p)?;
+            if next != [*p] {
+                arrangeable(project, author, t, Some(p.clip))?;
+            }
+            timeline.extend(next);
+        }
+        if timeline != t.timeline {
+            Arc::make_mut(&mut project.tracks[i]).timeline = timeline;
+        }
+    }
+    Ok(())
+}
+
+/// Move what lies at or after tick `at` of the timeline `len` ticks later.
+pub(super) fn insert_time(
+    project: &mut Project,
+    author: &Author,
+    at: u32,
+    len: u32,
+) -> Result<(), Refusal> {
+    if len == 0 {
+        return invalid("inserting time needs at least one tick");
+    }
+    let later = |tick: u32| {
+        tick.checked_add(len)
+            .ok_or_else(|| Refusal::Invalid("the timeline would run past its end".into()))
+    };
+    retime(project, author, |p| {
+        let moved = |p: Placement| -> Result<Placement, Refusal> {
+            later(p.end())?;
+            Ok(Placement {
+                start: later(p.start)?,
+                ..p
+            })
+        };
+        if p.end() <= at {
+            Ok(vec![p])
+        } else if p.start >= at {
+            Ok(vec![moved(p)?])
+        } else {
+            let (first, second) = halves(p, at)?;
+            Ok(vec![first, moved(second)?])
+        }
+    })?;
+    for change in &mut project.tempo_changes {
+        if change.tick >= at {
+            change.tick = later(change.tick)?;
+        }
+    }
+    if let Some(region) = &mut project.loop_region {
+        // A loop that ends at `at` stays; one that reaches past it grows.
+        if region.start >= at {
+            region.start = later(region.start)?;
+        }
+        if region.end > at {
+            region.end = later(region.end)?;
+        }
+    }
+    Ok(())
+}
+
+/// Cut ticks `from..from + len` out of the timeline.
+pub(super) fn delete_time(
+    project: &mut Project,
+    author: &Author,
+    from: u32,
+    len: u32,
+) -> Result<(), Refusal> {
+    let Some(end) = from.checked_add(len).filter(|_| len > 0) else {
+        return invalid("deleting time needs at least one tick within the timeline");
+    };
+    retime(project, author, |p| {
+        let mut kept = Vec::new();
+        if p.start < from {
+            kept.push(Placement {
+                len: p.end().min(from) - p.start,
+                ..p
+            });
+        }
+        if p.end() > end {
+            let rest = if p.start < end { halves(p, end)?.1 } else { p };
+            kept.push(Placement {
+                start: rest.start - len,
+                ..rest
+            });
+        }
+        Ok(kept)
+    })?;
+    let base = project.tempo.bpm;
+    let changes = std::mem::take(&mut project.tempo_changes);
+    let held = tempo_at(&changes, base, f64::from(end));
+    let mut kept: Vec<TempoChange> = changes.iter().filter(|c| c.tick < from).copied().collect();
+    if held != kept.last().map_or(base, |c| c.bpm) {
+        match from {
+            0 => project.tempo.bpm = held,
+            _ => kept.push(TempoChange {
+                tick: from,
+                bpm: held,
+            }),
+        }
+    }
+    kept.extend(
+        changes
+            .iter()
+            .filter(|c| c.tick > end)
+            .map(|c| TempoChange {
+                tick: c.tick - len,
+                ..*c
+            }),
+    );
+    project.tempo_changes = kept;
+    let pull = |tick: u32| match tick {
+        t if t <= from => t,
+        t if t >= end => t - len,
+        _ => from,
+    };
+    project.loop_region = project
+        .loop_region
+        .map(|r| LoopRegion {
+            start: pull(r.start),
+            end: pull(r.end),
+        })
+        .filter(|r| r.start < r.end);
+    Ok(())
 }

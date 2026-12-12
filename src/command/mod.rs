@@ -514,6 +514,23 @@ pub enum Command {
         from: u32,
         to: u32,
     },
+    /// Make room on the timeline: from tick `at` on, placements, tempo
+    /// changes and the loop region move `len` ticks later, and a placement
+    /// across `at` is split there.
+    InsertTime {
+        at: u32,
+        #[schemars(range(min = 1))]
+        len: u32,
+    },
+    /// Cut `len` ticks out of the timeline from tick `from`: what lies inside
+    /// goes (a placement across an edge is cut there) and what follows moves
+    /// earlier.  The tempo that played where the cut ends plays on from
+    /// `from` (at the song's start, as the project's tempo).
+    DeleteTime {
+        from: u32,
+        #[schemars(range(min = 1))]
+        len: u32,
+    },
     SetLoopRegion {
         region: Option<LoopRegion>,
     },
@@ -1384,6 +1401,10 @@ pub fn apply(
         Command::JoinPlacements { track, from, to } => {
             let clip = timeline::join(&mut project, author, *track, *from, *to)?;
             created = Some(Created::Clip(clip));
+        }
+        Command::InsertTime { at, len } => timeline::insert_time(&mut project, author, *at, *len)?,
+        Command::DeleteTime { from, len } => {
+            timeline::delete_time(&mut project, author, *from, *len)?;
         }
         Command::SetLoopRegion { region } => {
             if region.is_some_and(|r| r.start >= r.end) {
