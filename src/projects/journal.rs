@@ -39,6 +39,13 @@ const STATE_POLL: Duration = Duration::from_secs(1);
 /// The longest wait between attempts to read back a folder that failed to.
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// The stable step and its parent. A sound edit or cursor move also supplies the target sounds.
+pub struct JournalStep {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub sounds: Option<crate::conductor::history::Sounds>,
+}
+
 /// Events handed to the journal thread without blocking the caller.
 pub enum JournalEvent {
     Landed {
@@ -48,6 +55,7 @@ pub enum JournalEvent {
         opened: Option<Vec<Seed>>,
         /// An undo or redo.
         restored: bool,
+        step: Option<JournalStep>,
     },
     Transport {
         playing: bool,
@@ -266,6 +274,7 @@ impl JournalHandle {
                 entry: own_entry(0, label),
                 opened: Some(content.states.clone()),
                 restored: false,
+                step: None,
             })
             .map_err(|e| e.to_string())?;
         self.flush(DEFAULT_GIT_TIMEOUT)
@@ -424,6 +433,7 @@ impl Worker {
                     entry,
                     opened,
                     restored,
+                    step,
                 } => {
                     if opened.is_some() && self.reopening {
                         // Only the conductor’s accepted Open can resume this suspended writer.
@@ -452,11 +462,19 @@ impl Worker {
                         self.states_given = true;
                         self.opened_early |= !self.recovered;
                     }
+                    if let Some(sounds) = step.as_ref().and_then(|step| step.sounds.as_ref()) {
+                        self.known = StoredSounds::default();
+                        for seed in sounds.seeds() {
+                            self.known.set(seed);
+                        }
+                        self.committed_states = self.known.states.clone();
+                        self.states_given = true;
+                    }
                     self.playing = session.perf.playing;
                     self.last_rev = entry.rev;
                     self.last_session = Some(*session);
                     let mut entries = vec![entry];
-                    if rx.len() >= FOLD_AT {
+                    if step.is_none() && rx.len() >= FOLD_AT {
                         self.fold(&rx, &mut entries);
                     }
                     self.commit_landed(entries);
@@ -651,6 +669,7 @@ impl Worker {
                     entry,
                     opened: None,
                     restored: false,
+                    step: None,
                 } => {
                     self.retain_sounds(&session.project);
                     self.playing = session.perf.playing;
