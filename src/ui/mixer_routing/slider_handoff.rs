@@ -194,3 +194,45 @@ fn deferred_presses_stay_with_their_viewport_and_project() {
         vec![Event::WindowFocused(false), Event::WindowFocused(true)]
     );
 }
+
+#[test]
+fn old_rail_presses_are_ignored_while_other_input_keeps_its_order() {
+    use crate::command::Author;
+    use egui::Modifiers;
+
+    let (handle, _ports, _thread) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(80.0, 20.0));
+    let mut hook = Handoff {
+        painted: vec![(Id::unique("send"), rect)],
+        painted_project: Some((handle.clone(), handle.view().epoch())),
+        ..Default::default()
+    };
+    handle
+        .open(Default::default(), vec![], Author::User, "Open project")
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let other = egui::pos2(100.0, 40.0);
+    let unchanged = vec![
+        button(rect.center(), false),
+        Event::PointerMoved(other),
+        button(other, true),
+        Event::Text("x".into()),
+        button(other, false),
+        Event::WindowFocused(false),
+    ];
+    let mut events = vec![button(rect.center(), true)];
+    events.extend_from_slice(&unchanged);
+    let mut input = RawInput {
+        events,
+        ..Default::default()
+    };
+    hook.input_hook(&Context::default(), &mut input);
+    assert_eq!(input.events, unchanged);
+    assert!(hook.pending.is_empty());
+}

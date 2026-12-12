@@ -1,9 +1,16 @@
 use super::*;
+use egui::PointerButton::{Primary, Secondary};
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Handoff {
     Separate,
+    AllQueued,
+    AllQueuedReconnected,
+    QueuedClick,
+    SeparateClick,
+    TailMove,
+    SeparateTail,
     Grouped,
     SecondaryClick,
     ThirdPress,
@@ -12,29 +19,38 @@ enum Handoff {
 
 #[test]
 fn each_send_keeps_its_release_value_and_undo_step() {
-    for second_button in [PointerButton::Primary, PointerButton::Secondary] {
-        let separate = edit_both_sends(Handoff::Separate, second_button);
+    for second_button in [Primary, Secondary] {
+        let separate = edit_both_sends(Handoff::Separate, Primary, second_button);
         assert!(separate[0] > 1.5 && separate[1] < 0.5);
-        assert_eq!(edit_both_sends(Handoff::Grouped, second_button), separate);
+        assert_eq!(
+            edit_both_sends(Handoff::Grouped, Primary, second_button),
+            separate
+        );
     }
-    let clicked = edit_both_sends(Handoff::SecondaryClick, PointerButton::Secondary);
+    let clicked = edit_both_sends(Handoff::SecondaryClick, Primary, Secondary);
     assert!(clicked[0] > 1.5 && clicked[1] < 0.9);
 }
 
 #[test]
 fn three_quick_slider_gestures_keep_their_undo_order() {
-    let levels = edit_both_sends(Handoff::ThirdPress, PointerButton::Secondary);
+    let levels = edit_both_sends(Handoff::ThirdPress, Primary, Secondary);
     assert!(levels[0] < 0.6 && levels[1] < 0.9);
 }
 
 #[test]
 fn the_next_press_cannot_target_a_reconnected_send() {
-    let levels = edit_both_sends(Handoff::Reconnected, PointerButton::Primary);
-    assert!(levels[0] > 1.5);
-    assert_eq!(levels[1], 0.79);
+    for handoff in [Handoff::Reconnected, Handoff::AllQueuedReconnected] {
+        let levels = edit_both_sends(handoff, Primary, Primary);
+        assert!(levels[0] > 1.5);
+        assert_eq!(levels[1], 0.79);
+    }
 }
 
-fn edit_both_sends(handoff: Handoff, second_button: PointerButton) -> [f32; 2] {
+fn edit_both_sends(
+    handoff: Handoff,
+    first_button: PointerButton,
+    second_button: PointerButton,
+) -> [f32; 2] {
     use crate::model::BusId;
 
     let (handle, _ports, _thread) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
@@ -122,24 +138,43 @@ fn edit_both_sends(handoff: Handoff, second_button: PointerButton) -> [f32; 2] {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let primary = PointerButton::Primary;
-    let a = point(1, 0.57);
+    let a = point(
+        1,
+        if matches!(handoff, Handoff::QueuedClick | Handoff::SeparateClick) {
+            0.85
+        } else {
+            0.57
+        },
+    );
     let a_release = point(1, 0.85);
     let b = point(2, 0.40);
     let b_release = point(2, 0.18);
-    let _ = frame(vec![Event::PointerMoved(a), button(a, primary, true)]);
+    let first = vec![Event::PointerMoved(a), button(a, first_button, true)];
+    let batch = matches!(
+        handoff,
+        Handoff::AllQueued | Handoff::AllQueuedReconnected | Handoff::QueuedClick
+    );
+    if !batch {
+        let _ = frame(first.clone());
+    }
     // The last motion on A is delivered with the release, never previewed in an earlier frame.
     let mut release = vec![
         Event::PointerMoved(a_release),
-        button(a_release, primary, false),
+        button(a_release, first_button, false),
     ];
-    if handoff == Handoff::Reconnected {
+    if matches!(
+        handoff,
+        Handoff::Reconnected | Handoff::AllQueuedReconnected
+    ) {
         let reconnect = |level| Command::SetSend {
             track,
             bus: BusId(2),
             level,
         };
         submit(vec![reconnect(None), reconnect(Some(0.79))]);
+    }
+    if batch {
+        release.splice(0..0, first);
     }
     let mut press = vec![Event::PointerMoved(b), button(b, second_button, true)];
     if matches!(handoff, Handoff::SecondaryClick | Handoff::ThirdPress) {
@@ -150,11 +185,21 @@ fn edit_both_sends(handoff: Handoff, second_button: PointerButton) -> [f32; 2] {
         let a_again = point(1, 0.23);
         press.extend([
             Event::PointerMoved(a_again),
-            button(a_again, primary, true),
-            button(a_again, primary, false),
+            button(a_again, Primary, true),
+            button(a_again, Primary, false),
         ]);
     }
-    if handoff == Handoff::Separate {
+    if matches!(handoff, Handoff::TailMove | Handoff::SeparateTail) {
+        let motion = Event::PointerMoved(point(1, 0.12));
+        if handoff == Handoff::TailMove {
+            release.push(motion);
+            let _ = frame(release);
+        } else {
+            let _ = frame(release);
+            let _ = frame(vec![motion]);
+        }
+        let _ = frame(press);
+    } else if matches!(handoff, Handoff::Separate | Handoff::SeparateClick) {
         let _ = frame(release);
         let _ = frame(press);
     } else {
@@ -190,7 +235,10 @@ fn edit_both_sends(handoff: Handoff, second_button: PointerButton) -> [f32; 2] {
         assert_eq!(b, final_levels[1]);
         first_release = a;
     }
-    if handoff == Handoff::Reconnected {
+    if matches!(
+        handoff,
+        Handoff::Reconnected | Handoff::AllQueuedReconnected
+    ) {
         assert_eq!(
             handle.undo().recv_timeout(wait).unwrap().as_deref(),
             Some("Set send")
@@ -206,4 +254,26 @@ fn edit_both_sends(handoff: Handoff, second_button: PointerButton) -> [f32; 2] {
         assert_eq!(levels(), expected);
     }
     final_levels
+}
+
+#[test]
+fn complete_gestures_in_one_batch_match_separate_inputs() {
+    for first in [Primary, Secondary] {
+        for second in [Primary, Secondary] {
+            let separate = edit_both_sends(Handoff::Separate, first, second);
+            assert!(separate[0] > 1.5 && separate[1] < 0.5);
+            assert_eq!(edit_both_sends(Handoff::AllQueued, first, second), separate);
+        }
+        let click = edit_both_sends(Handoff::SeparateClick, first, Primary);
+        assert_eq!(edit_both_sends(Handoff::QueuedClick, first, Primary), click);
+    }
+}
+
+#[test]
+fn unpressed_motion_cannot_change_a_released_send() {
+    for first in [Primary, Secondary] {
+        let separate = edit_both_sends(Handoff::SeparateTail, first, Primary);
+        assert!(separate[0] > 1.5);
+        assert_eq!(edit_both_sends(Handoff::TailMove, first, Primary), separate);
+    }
 }
