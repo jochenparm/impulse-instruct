@@ -4,7 +4,7 @@ use crossbeam_channel::Receiver;
 use egui::{Key, Ui};
 
 use crate::agent;
-use crate::audio::capture::{self, Capture};
+use crate::audio::capture::{self, Capture, Recording};
 
 #[derive(Default)]
 pub(super) struct Talk {
@@ -26,16 +26,13 @@ pub fn spend_line(spent_usd: f64, budget_usd: f64) -> String {
 }
 
 impl Talk {
-    /// Capture while held and hand the clip to the agent on release, as
-    /// said in the project of `epoch`.
+    /// Capture while held and give the clip back on release.
     pub(super) fn press(
         &mut self,
         ui: &mut Ui,
-        agent: &agent::Handle,
-        epoch: u64,
         button: egui::Button<'_>,
-    ) -> (Option<f32>, Option<Heard>) {
-        let (mut level, mut heard) = (None, None);
+    ) -> (Option<f32>, Option<Recording>) {
+        let (mut level, mut clip) = (None, None);
         let talk = ui.add(button);
         super::probe::identify(&talk, "ask.talk");
         let held = ui.is_enabled()
@@ -53,12 +50,12 @@ impl Talk {
                 level = Some(take.level());
                 self.take = Some(take);
             }
-            // Released: close it and hand over what was said.
-            (false, Some(take)) => heard = Some(agent.hear(epoch, take.stop())),
+            // Released: close it; what was said is the caller's.
+            (false, Some(take)) => clip = Some(take.stop()),
             _ => {}
         }
         self.held = held;
-        (level, heard)
+        (level, clip)
     }
 
     pub(super) fn error(&self) -> &str {

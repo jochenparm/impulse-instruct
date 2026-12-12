@@ -23,6 +23,11 @@ pub const TRACK: &str = "Voice";
 pub const LINE_MAX: usize = 300;
 /// A clip shorter than this is a slip of the finger, not a request.
 pub const SHORTEST_CLIP: f32 = 0.3;
+
+/// Whether a clip is long enough to be a request ([`SHORTEST_CLIP`]).
+pub fn meant(clip: &Recording) -> bool {
+    clip.samples.len() as f32 / clip.sample_rate.max(1) as f32 >= SHORTEST_CLIP
+}
 /// What a prompt ends with when the user spoke it.
 pub const SPOKEN: &str = "\n(The user said this aloud.)";
 /// How long a track may take no sound before its input is asked for again.

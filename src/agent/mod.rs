@@ -1282,8 +1282,7 @@ impl Leader {
     /// What the user said while holding the talk key is made into words on
     /// a thread of its own, for the project it was said in.
     fn heard(&mut self, epoch: u64, clip: Recording, heard: Sender<Result<Asked, String>>) {
-        let seconds = clip.samples.len() as f32 / clip.sample_rate.max(1) as f32;
-        if seconds < voice::SHORTEST_CLIP {
+        if !voice::meant(&clip) {
             return;
         }
         let hear = self.outside.hear.clone();

@@ -8,7 +8,8 @@ use egui::{
 };
 use serde_json::{Map, Value};
 
-use crate::agent::{Answer, Asked, Who};
+use crate::agent::{self, Answer, Asked, Who, voice};
+use crate::audio::capture::Recording;
 use crate::command::catalog::{COMMAND_TOOLS, from_named};
 use crate::command::{At, Author, Command, Refusal, Transaction};
 use crate::conductor::Done;
@@ -299,9 +300,9 @@ impl Line {
                         .fill(t::CONTROL)
                         .corner_radius(t::RADIUS_PILL)
                         .min_size(Vec2::splat(t::BUTTON_HEIGHT));
-                    let (level, clip) = self.talk.press(ui, &space.agent, epoch, mic);
-                    if let Some(heard) = clip {
-                        self.hand_over(heard);
+                    let (level, clip) = self.talk.press(ui, mic);
+                    if let Some(clip) = clip {
+                        self.spoke(&space.agent, epoch, clip);
                     }
                     if cap {
                         kit::keycap(ui, KEYS);
@@ -465,6 +466,15 @@ impl Line {
             reopened: true,
             before: spoken.map(|asked| asked.answer).or(self.before.take()),
             ..Line::default()
+        }
+    }
+
+    /// What was said while the talk key was held, in the project of
+    /// `epoch`. A clip too short to be meant, which the agent ignores,
+    /// leaves the line as it was.
+    fn spoke(&mut self, agent: &agent::Handle, epoch: u64, clip: Recording) {
+        if voice::meant(&clip) {
+            self.hand_over(agent.hear(epoch, clip));
         }
     }
 

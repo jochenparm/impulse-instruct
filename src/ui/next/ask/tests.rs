@@ -405,6 +405,32 @@ fn a_newer_clip_retires_what_was_shown() {
 }
 
 #[test]
+fn a_tap_of_the_talk_key_too_short_to_be_meant_keeps_the_request_and_its_stop() {
+    let mut held = Held::new();
+    let reply = held.request("make it darker");
+    assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+    // About 100 ms: the agent ignores a clip this short.
+    let clip = |samples| Recording {
+        sample_rate: 16_000,
+        samples: vec![0.1; samples],
+    };
+    let epoch = held.space.handle.view().epoch();
+    held.line.spoke(&held.space.agent, epoch, clip(1_600));
+    assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+    assert!(
+        held.line.asked.is_some(),
+        "Stop no longer reaches the request"
+    );
+    reply.send(said("Darker it is.")).unwrap();
+    assert_eq!(held.shown().as_deref(), Some("Darker it is."));
+    // A clip long enough is the newest submission.
+    let reply = held.request("make it brighter");
+    held.line.spoke(&held.space.agent, epoch, clip(16_000));
+    assert!(held.line.asked.is_none() && held.line.heard.is_some());
+    let _ = reply.send(said("Brighter it is."));
+}
+
+#[test]
 fn a_clip_handed_over_drops_what_older_submissions_still_send() {
     let mut held = Held::new();
     // A typed command's late refusal never covers the clip's.

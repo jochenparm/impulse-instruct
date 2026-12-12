@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::agent::tools::{
     Effect, PluginInfo, Stage, World, player_tools, producer_tools, run_tool, say_tool,
 };
-use crate::agent::voice::{LINE_MAX, SPOKEN, Speech, speech_cost_micro_usd};
+use crate::agent::voice::{LINE_MAX, SHORTEST_CLIP, SPOKEN, Speech, meant, speech_cost_micro_usd};
 use crate::agent::{self, Memory, Model, Models, Outside, PRODUCER, prompt_turn};
 use crate::audio::capture::Recording;
 use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
@@ -281,6 +281,13 @@ fn clip(seconds: f32) -> Recording {
         sample_rate: 16_000,
         samples: vec![0.1; (seconds * 16_000.0) as usize],
     }
+}
+
+#[test]
+fn a_clip_is_meant_from_the_shortest_length_on() {
+    assert!(!meant(&clip(0.1)));
+    assert!(meant(&clip(SHORTEST_CLIP)));
+    assert!(!meant(&clip(0.0)));
 }
 
 fn speaks() -> Vec<Result<Reply, BackendError>> {
