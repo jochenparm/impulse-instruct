@@ -308,6 +308,19 @@ impl ProjectHistory {
         self.push(author, label, after);
     }
 
+    pub(super) fn observe_before_load(&mut self, states: &[Seed]) {
+        for (slot, plugin, bytes) in states {
+            if crate::projects::journal::keep_state(bytes.len(), false)
+                && self
+                    .deferred
+                    .get(slot)
+                    .is_some_and(|(owner, _, _)| owner == plugin)
+            {
+                self.deferred.remove(slot);
+            }
+        }
+    }
+
     pub fn has_deferred(&self) -> bool {
         !self.deferred.is_empty()
     }
