@@ -28,6 +28,7 @@ struct Instance {
     synth: Synth,
     midi_event: u32,
     notes: *const LV2_Atom_Sequence,
+    transposed: *mut LV2_Atom_Sequence,
     out: [*mut f32; 2],
     /// Gain and octave.
     controls: [*const f32; 2],
@@ -68,6 +69,7 @@ unsafe extern "C" fn instantiate(
         synth: Synth::new(sample_rate),
         midi_event,
         notes: ptr::null(),
+        transposed: ptr::null_mut(),
         out: [ptr::null_mut(); 2],
         controls: [ptr::null(); 2],
         last_controls: [None; 2],
@@ -175,10 +177,70 @@ static DESCRIPTOR: Descriptor = Descriptor(LV2_Descriptor {
     extension_data: Some(extension_data),
 });
 
+unsafe extern "C" fn connect_octave(handle: LV2_Handle, port: u32, data: *mut c_void) {
+    // SAFETY: both ports are atom sequences, connected on the live instance.
+    let instance = unsafe { &mut *handle.cast::<Instance>() };
+    match port {
+        0 => instance.notes = data.cast(),
+        1 => instance.transposed = data.cast(),
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn transpose(handle: LV2_Handle, _frames: u32) {
+    // SAFETY: the two connected sequence buffers have a valid header, an
+    // input payload and room for at least an empty output sequence. Copy
+    // only complete padded events within the advertised output capacity.
+    unsafe {
+        let instance = &*handle.cast::<Instance>();
+        let input = instance.notes;
+        let output = instance.transposed;
+        let len = (*input).atom.size as usize;
+        let capacity = (*output).atom.size as usize;
+        (*output).atom.type_ = (*input).atom.type_;
+        (*output).body = (*input).body;
+        let src = input.cast::<u8>().add(size_of::<LV2_Atom>());
+        let dst = output.cast::<u8>().add(size_of::<LV2_Atom>());
+        let mut read = size_of::<LV2_Atom_Sequence_Body>();
+        let mut written = read;
+        let header = size_of::<LV2_Atom_Event>();
+        while read + header <= len {
+            let atom = (*src.add(read).cast::<LV2_Atom_Event>()).body;
+            let size = (header + atom.size as usize).next_multiple_of(8);
+            if read + size > len || written + size > capacity {
+                break;
+            }
+            if atom.type_ == instance.midi_event && atom.size == 3 {
+                let midi = src.add(read + header);
+                let key = *midi.add(1);
+                if matches!(*midi & 0xf0, 0x80 | 0x90 | 0xa0) && key <= 115 {
+                    ptr::copy(src.add(read), dst.add(written), size);
+                    *dst.add(written + header + 1) = key + 12;
+                    written += size;
+                }
+            }
+            read += size;
+        }
+        (*output).atom.size = written as u32;
+    }
+}
+
+static OCTAVE_EFFECT: Descriptor = Descriptor(LV2_Descriptor {
+    URI: c"urn:kapellmeister:test-transpose".as_ptr(),
+    instantiate: Some(instantiate),
+    connect_port: Some(connect_octave),
+    activate: None,
+    run: Some(transpose),
+    deactivate: None,
+    cleanup: Some(cleanup),
+    extension_data: Some(extension_data),
+});
+
 #[unsafe(no_mangle)]
 pub extern "C" fn lv2_descriptor(index: u32) -> *const LV2_Descriptor {
     match index {
         0 => &DESCRIPTOR.0,
+        1 => &OCTAVE_EFFECT.0,
         _ => ptr::null(),
     }
 }

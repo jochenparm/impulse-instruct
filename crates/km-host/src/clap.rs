@@ -43,7 +43,7 @@ use clack_host::events::event_types::{
 };
 use clack_host::events::io::{OutputEventBuffer, TryPushError};
 use clack_host::events::spaces::CoreEventSpace;
-use clack_host::plugin::features::INSTRUMENT;
+use clack_host::plugin::features::{INSTRUMENT, NOTE_EFFECT};
 use clack_host::prelude::*;
 use clack_host::utils::BeatTime;
 use km_ipc::handover::Block;
@@ -493,6 +493,14 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
 
     let plugin = instance.plugin_handle();
     let audio_ports: Option<PluginAudioPorts> = plugin.get_extension();
+    let is_midi_effect = plugin
+        .get_extension::<PluginNotePorts>()
+        .is_some_and(|ports| {
+            ports.count(&plugin, true) > 0
+                && ports.count(&plugin, false) > 0
+                && (descriptor.features().any(|f| f == NOTE_EFFECT)
+                    || audio_ports.is_none_or(|audio| audio.count(&plugin, false) == 0))
+        });
     let gui = plugin
         .get_extension()
         .filter(|gui: &PluginGui| gui.is_api_supported(&plugin, EMBEDDED_X11));
@@ -502,8 +510,10 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         name: text(descriptor.name()).unwrap_or_default(),
         vendor: text(descriptor.vendor()).unwrap_or_default(),
         version: text(descriptor.version()).unwrap_or_default(),
-        is_instrument: descriptor.features().any(|f| f == INSTRUMENT)
-            || audio_ports.is_none_or(|ports| ports.count(&plugin, true) == 0),
+        is_midi_effect,
+        is_instrument: !is_midi_effect
+            && (descriptor.features().any(|f| f == INSTRUMENT)
+                || audio_ports.is_none_or(|ports| ports.count(&plugin, true) == 0)),
         has_editor: gui.is_some(),
     };
     Ok(Box::new(ClapBackend {
@@ -589,7 +599,7 @@ impl ClapBackend {
                 })
                 .collect(),
             // No ports declared: the chain's stereo output is all there is.
-            None if is_input => Vec::new(),
+            None if is_input || self.desc.is_midi_effect => Vec::new(),
             None => vec![2],
         };
         channels

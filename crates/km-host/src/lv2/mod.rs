@@ -489,21 +489,28 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         ports.collect()
     };
     let atom_in = atom_ports(PortType::AtomSequenceInput);
-    let takes = |what: &str| {
+    let atom_out = atom_ports(PortType::AtomSequenceOutput);
+    let supports = |ports: &[(u32, usize)], what: &str| {
         let supports = |port: lilv::port::Port| port.supports_event(&n(what));
-        atom_in
+        ports
             .iter()
             .position(|&(i, _)| raw.port_by_index(i as usize).is_some_and(supports))
     };
+    let takes = |what| supports(&atom_in, what);
+    let midi_event = "http://lv2plug.in/ns/ext/midi#MidiEvent";
+    let midi = takes(midi_event);
+    let is_midi_effect =
+        counts.audio_outputs == 0 && midi.is_some() && supports(&atom_out, midi_event).is_some();
     let me = raw.uri();
     let rdf_type = n("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-    let is_instrument = counts.audio_inputs == 0
-        || lw.ask(Some(&me), Some(&rdf_type), Some(&core("InstrumentPlugin")));
+    let is_instrument = !is_midi_effect
+        && (counts.audio_inputs == 0
+            || lw.ask(Some(&me), Some(&rdf_type), Some(&core("InstrumentPlugin"))));
     let ports = Ports {
-        midi: takes("http://lv2plug.in/ns/ext/midi#MidiEvent"),
+        midi,
         patch: takes("http://lv2plug.in/ns/ext/patch#Message"),
         time: takes("http://lv2plug.in/ns/ext/time#Position"),
-        atom_out: atom_ports(PortType::AtomSequenceOutput),
+        atom_out,
         atom_in,
         latency: raw.latency_port_index(),
         audio_in: counts.audio_inputs,
@@ -533,6 +540,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         vendor: text(vendor),
         version: String::new(),
         is_instrument,
+        is_midi_effect,
         has_editor: ui.is_ok(),
     };
     let main = Main {

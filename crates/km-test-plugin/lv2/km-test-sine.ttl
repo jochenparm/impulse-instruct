@@ -63,3 +63,23 @@
 
 <urn:kapellmeister:test-sine:plain>
     lv2:port [ lv2:symbol "gain" ; pset:value 0.5 ] .
+
+<urn:kapellmeister:test-transpose>
+    a lv2:Plugin ;
+    doap:name "KM Test Octave" ;
+    lv2:requiredFeature urid:map ;
+    lv2:port [
+        a lv2:InputPort , atom:AtomPort ;
+        lv2:index 0 ;
+        lv2:name "Notes" ;
+        lv2:symbol "notes" ;
+        atom:bufferType atom:Sequence ;
+        atom:supports midi:MidiEvent
+    ] , [
+        a lv2:OutputPort , atom:AtomPort ;
+        lv2:index 1 ;
+        lv2:name "Transposed" ;
+        lv2:symbol "transposed" ;
+        atom:bufferType atom:Sequence ;
+        atom:supports midi:MidiEvent
+    ] .

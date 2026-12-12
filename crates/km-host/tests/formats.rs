@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[path = "formats/midi_effect.rs"]
+mod midi_effect;
+
 use km_ipc::client::HelperClient;
 use km_ipc::handover::{finish_cycle, start_cycle, write_events, write_transport};
 use km_ipc::shm::{
@@ -162,12 +165,12 @@ fn event(offset: u32, kind: u16, key_or_id: u32, value: f64) -> Event {
     }
 }
 
-/// A helper whose plugin is the only stage of a chain.
+/// A helper whose plugin is the last stage of a chain.
 struct Session {
     plugin: Plugin,
     helper: HelperClient,
     chain: Chain,
-    _chain_fd: OwnedFd,
+    chain_fd: OwnedFd,
     frames: usize,
     cycle: u32,
 }
@@ -189,7 +192,7 @@ impl Session {
             plugin,
             helper,
             chain,
-            _chain_fd: chain_fd,
+            chain_fd,
             frames,
             cycle: 0,
         }
@@ -197,6 +200,10 @@ impl Session {
 
     /// Run one cycle with `events` and return the stereo output.
     fn run(&mut self, events: &[Event]) -> [Vec<f32>; 2] {
+        self.run_from(0, events)
+    }
+
+    fn run_from(&mut self, first: usize, events: &[Event]) -> [Vec<f32>; 2] {
         self.cycle += 1;
         let transport = Transport {
             frames: self.frames as u32,
@@ -207,7 +214,7 @@ impl Session {
             write_transport(&self.chain, transport);
             write_events(&self.chain, 0, events);
         }
-        start_cycle(&self.chain, self.cycle, 0);
+        start_cycle(&self.chain, self.cycle, first);
         let deadline = Instant::now() + Duration::from_secs(5);
         let done = finish_cycle(&self.chain, self.cycle, Duration::ZERO, Some(deadline));
         assert!(done, "{:?}: cycle {} timed out", self.plugin, self.cycle);
@@ -235,6 +242,7 @@ fn load_reports_the_descriptor() {
         assert_eq!(desc.id, plugin.id(), "{plugin:?}");
         assert_eq!(desc.name, "KM Test Sine", "{plugin:?}");
         assert!(desc.is_instrument, "{plugin:?}");
+        assert!(!desc.is_midi_effect, "{plugin:?}");
         assert_eq!(desc.has_editor, plugin == Plugin::Clap, "{plugin:?}");
     }
 }

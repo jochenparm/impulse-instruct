@@ -71,7 +71,7 @@ fn event(kind: u16, offset: u32, chan: u8, key: u8, id: u32, value: f64) -> shm:
 fn the_event_list_holds_one_block_and_then_refuses() {
     let list = EventList::new();
     let on = note(&event(EV_NOTE_ON, 0, 2, 69, 0, 0.5), 7);
-    for _ in 0..MAX_EVENTS {
+    for _ in 0..MAX_STAGE_EVENTS {
         assert!(list.push(on));
     }
     assert!(!list.push(on));
@@ -80,12 +80,15 @@ fn the_event_list_holds_one_block_and_then_refuses() {
     // that is the arm of the union to read.
     unsafe {
         let mut out: Event = std::mem::zeroed();
-        assert_eq!(l.getEventCount(), MAX_EVENTS as i32);
+        assert_eq!(l.getEventCount(), MAX_STAGE_EVENTS as i32);
         assert_eq!(l.getEvent(0, &mut out), kResultOk);
         assert_eq!((out.sampleOffset, out.r#type), (7, kNoteOnEvent as u16));
         let on = out.__field0.noteOn;
         assert_eq!((on.channel, on.pitch, on.velocity), (2, 69, 0.5));
-        assert_eq!(l.getEvent(MAX_EVENTS as i32, &mut out), kInvalidArgument);
+        assert_eq!(
+            l.getEvent(MAX_STAGE_EVENTS as i32, &mut out),
+            kInvalidArgument
+        );
         assert_eq!(l.addEvent(&mut out), kResultFalse);
     }
 }
@@ -423,7 +426,7 @@ fn a_full_block_of_pressure_keeps_every_point_and_its_order_across_queues() {
     b.edits.push((900, 0.25)).unwrap();
     // Two changes per frame, mostly to the same pressure mapping, with
     // other parameter points interleaved in the same block.
-    let events: Vec<_> = (0..MAX_EVENTS)
+    let events: Vec<_> = (0..MAX_STAGE_EVENTS)
         .map(|i| {
             let (kind, key) = if i % 7 == 0 {
                 (EV_CC, 7)
@@ -433,7 +436,7 @@ fn a_full_block_of_pressure_keeps_every_point_and_its_order_across_queues() {
             event(kind, (i / 2) as u32, 1, key, 0, (i % 128) as f64 / 127.0)
         })
         .collect();
-    b.processor.fill_events(&events, MAX_EVENTS / 2);
+    b.processor.fill_events(&events, MAX_STAGE_EVENTS / 2);
     let list: ComPtr<IParameterChanges> = b.processor.changes.to_com_ptr().unwrap();
     // SAFETY: the list and both queues are live, and the out-pointers are locals.
     unsafe {

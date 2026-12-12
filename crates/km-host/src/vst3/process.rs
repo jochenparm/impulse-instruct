@@ -10,8 +10,7 @@ use std::rc::Rc;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
     self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
-    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, MAX_STAGE_EVENTS, TRANSPORT_PLAYING,
-    Transport,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_STAGE_EVENTS, TRANSPORT_PLAYING, Transport,
 };
 use rtrb::{Consumer, Producer};
 use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
@@ -40,8 +39,9 @@ use super::raw;
 use crate::backend::Processor;
 
 pub const AUDIO: i32 = kAudio as i32;
+pub const EVENT: i32 = kEvent as i32;
 pub const INPUT: i32 = kInput as i32;
-const OUTPUT: i32 = kOutput as i32;
+pub const OUTPUT: i32 = kOutput as i32;
 pub const REALTIME: i32 = kRealtime as i32;
 pub const SAMPLE32: i32 = kSample32 as i32;
 
@@ -69,7 +69,7 @@ impl EventList {
         // arm of its union) for which all-zero bytes are a valid value.
         let blank: Event = unsafe { std::mem::zeroed() };
         ComWrapper::new(EventList {
-            events: (0..MAX_EVENTS).map(|_| Cell::new(blank)).collect(),
+            events: (0..MAX_STAGE_EVENTS).map(|_| Cell::new(blank)).collect(),
             len: Cell::new(0),
         })
     }
@@ -336,8 +336,8 @@ pub fn setup_buses(
             component.activateBus(AUDIO, OUTPUT, index, TBool::from(index == 0));
         }
         for dir in [INPUT, OUTPUT] {
-            if component.getBusCount(kEvent as i32, dir) > 0 {
-                component.activateBus(kEvent as i32, dir, 0, 1);
+            if component.getBusCount(EVENT, dir) > 0 {
+                component.activateBus(EVENT, dir, 0, 1);
             }
         }
         let channels = |dir: i32, used: bool| {

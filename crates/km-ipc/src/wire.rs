@@ -162,6 +162,9 @@ pub struct PluginDesc {
     pub vendor: String,
     pub version: String,
     pub is_instrument: bool,
+    /// Generates MIDI for a later instrument in the same track.
+    #[serde(default)]
+    pub is_midi_effect: bool,
     pub has_editor: bool,
 }
 
