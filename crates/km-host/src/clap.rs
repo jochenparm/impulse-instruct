@@ -56,6 +56,8 @@ use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 use crate::backend::{Activated, Backend, EditFlush, Host, Processor, TimerRequest};
 use crate::clap_presets::{self, Found};
 
+mod flush;
+
 /// The only kind of editor the helper's window can hold.
 const EMBEDDED_X11: GuiConfiguration<'static> = GuiConfiguration {
     api_type: GuiApiType::X11,
@@ -80,8 +82,7 @@ struct Shared {
     audio_thread: AtomicUsize,
     callback: AtomicBool,
     restart: AtomicBool,
-    /// Time of the first request in a batch, even when DSP is held across Undo.
-    flush_ns: AtomicU64,
+    flushes: flush::Requests,
     /// The main thread requests a final params.flush after destroying an editor.
     editor_flush: AtomicU32,
     /// The worker returned from params.flush; EditInbox separately confirms
@@ -108,9 +109,7 @@ impl SharedHandler<'_> for Shared {
 
 impl HostParamsImplShared for Shared {
     fn request_flush(&self) {
-        let _ = self
-            .flush_ns
-            .compare_exchange(0, km_ipc::handover::now_ns(), Release, Relaxed);
+        self.flushes.push(km_ipc::handover::now_ns());
     }
 }
 
@@ -360,17 +359,30 @@ impl OutputEventBuffer for Edits<'_> {
                 Self::Main(_, 0) | Self::Audio(_, _, _, 0) => km_ipc::handover::now_ns(),
                 Self::Main(_, t) | Self::Audio(_, _, _, t) => t,
             };
-            match self {
-                Self::Main(notices, _) => notices.push(Notice::ParamEdit {
-                    id,
-                    edit,
-                    at_ns: Some(at_ns),
-                }),
-                Self::Audio(ring, stream, generation, _) => {
-                    ring.push((*generation, id, edit, at_ns)).map_err(|_| {
-                        stream.last_drop.fetch_max(*generation, Release);
-                        TryPushError::new()
-                    })?
+            self.push(id, edit, at_ns)?;
+        }
+        Ok(())
+    }
+}
+
+impl Edits<'_> {
+    fn incomplete(&self) {
+        if let Self::Audio(_, stream, generation, _) = self {
+            stream.last_drop.fetch_max(*generation, Release);
+        }
+    }
+
+    fn push(&mut self, id: u32, edit: Edit, at_ns: u64) -> Result<(), TryPushError> {
+        match self {
+            Self::Main(notices, _) => notices.push(Notice::ParamEdit {
+                id,
+                edit,
+                at_ns: Some(at_ns),
+            }),
+            Self::Audio(ring, _, generation, _) => {
+                if ring.push((*generation, id, edit, at_ns)).is_err() {
+                    self.incomplete();
+                    return Err(TryPushError::new());
                 }
             }
         }
@@ -387,6 +399,8 @@ struct EditInbox {
     stream: Arc<EditStream>,
     /// Last generation superseded by a successful explicit replacement.
     retired: u64,
+    load_started: u64,
+    loading_gestures: std::collections::BTreeSet<u32>,
 }
 
 impl EditInbox {
@@ -395,22 +409,40 @@ impl EditInbox {
             let queued = receiver
                 .read_chunk(receiver.slots())
                 .expect("sole edit consumer");
-            self.notices.extend(
-                queued
-                    .into_iter()
-                    .filter(|(generation, ..)| *generation > self.retired)
-                    .map(|(_, id, edit, at_ns)| Notice::ParamEdit {
-                        id,
-                        edit,
-                        at_ns: Some(at_ns),
-                    }),
-            );
+            for (generation, id, edit, at_ns) in queued {
+                if generation < self.retired {
+                    continue;
+                }
+                if generation == self.retired {
+                    // A value alone can be the plugin echoing the load. A knob
+                    // turn started during that same load is still user input.
+                    let keep = match edit {
+                        Edit::Begin if at_ns >= self.load_started => {
+                            self.loading_gestures.insert(id);
+                            true
+                        }
+                        Edit::Begin => false,
+                        Edit::Value(_) => self.loading_gestures.contains(&id),
+                        Edit::End => self.loading_gestures.remove(&id),
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+                self.notices.push(Notice::ParamEdit {
+                    id,
+                    edit,
+                    at_ns: Some(at_ns),
+                });
+            }
         }
     }
 
     /// DSP can still read the old sound while the plugin loads its replacement.
     /// Start the next generation only after the load returns successfully.
-    fn retire_source(&mut self) {
+    fn retire_source(&mut self, load_started: u64) {
+        self.loading_gestures.clear();
+        self.load_started = load_started;
         self.retired = self.stream.generation.fetch_add(1, Release);
         self.notices.retain(|n| {
             !matches!(
@@ -428,6 +460,7 @@ impl EditInbox {
 // ── main-thread half ────────────────────────────────────────────────────────
 
 struct ClapBackend {
+    batch: flush::Batch,
     instance: PluginInstance<KmHost>,
     /// The plugin's file, for its preset providers.
     entry: PluginEntry,
@@ -498,7 +531,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             audio_thread: AtomicUsize::new(0),
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
-            flush_ns: AtomicU64::new(0),
+            flushes: flush::Requests::default(),
             editor_flush: AtomicU32::new(0),
             editor_flush_finished: AtomicU32::new(0),
             main: thread::current(),
@@ -528,6 +561,7 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         has_editor: gui.is_some(),
     };
     Ok(Box::new(ClapBackend {
+        batch: flush::Batch::default(),
         entry: entry.clone(),
         preset_load: plugin.get_extension(),
         presets: None,
@@ -548,6 +582,21 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
 }
 
 impl ClapBackend {
+    fn flush_inactive(&mut self, force: bool) {
+        let asked = self
+            .instance
+            .access_shared_handler(|h| h.flushes.take(&mut self.batch));
+        if (force || asked)
+            && let (Some(params), Some(mut plugin)) =
+                (self.params, self.instance.inactive_plugin_handle())
+        {
+            self.batch
+                .deliver(Edits::Main(&mut self.edits.notices, 0), |output| {
+                    params.flush(&mut plugin, &InputEvents::empty(), output);
+                });
+        }
+    }
+
     fn flush_audio_edits(&self) -> Result<(), String> {
         self.instance.access_shared_handler(|shared| {
             let serial = shared.editor_flush.fetch_add(1, Release).wrapping_add(1);
@@ -575,15 +624,8 @@ impl ClapBackend {
         if self.instance.is_active() {
             self.flush_audio_edits()?;
             self.edits.collect();
-        } else if let (Some(params), Some(mut plugin)) =
-            (self.params, self.instance.inactive_plugin_handle())
-        {
-            let mut edits = Edits::Main(&mut self.edits.notices, 0);
-            params.flush(
-                &mut plugin,
-                &InputEvents::empty(),
-                &mut OutputEvents::from_buffer(&mut edits),
-            );
+        } else {
+            self.flush_inactive(true);
         }
         // Separate pending rescans/dirty reports too: a rescan triggered by
         // the load must not be deduplicated against an old pending rescan.
@@ -592,6 +634,7 @@ impl ClapBackend {
                 .notices
                 .append(&mut h.pending.borrow_mut().notices)
         });
+        let started = km_ipc::handover::now_ns();
         apply(self)?;
         // A gesture can arrive after the supervisor's initial flush. Only
         // the supervisor knows which side of a history move it belongs to.
@@ -600,7 +643,7 @@ impl ClapBackend {
             .notices
             .extract_if(.., |n| matches!(n, Notice::ParamEdit { .. }))
             .collect();
-        self.edits.retire_source();
+        self.edits.retire_source(started);
         Ok(flushed)
     }
 
@@ -677,6 +720,7 @@ impl Backend for ClapBackend {
         self.edits.receiver = Some(consumer);
         let channels = |ports: &[Vec<Vec<f32>>]| ports.iter().map(Vec::len).sum();
         let processor = ClapProcessor {
+            batch: flush::Batch::default(),
             plugin: plugin.into(),
             is_instrument: self.desc.is_instrument,
             max_frames: frames,
@@ -842,7 +886,7 @@ impl Backend for ClapBackend {
         if self.instance.is_active() {
             self.flush_audio_edits()?;
         } else {
-            self.instance.access_shared_handler(|h| h.request_flush());
+            self.flush_inactive(true);
         }
         Ok(())
     }
@@ -864,14 +908,8 @@ impl Backend for ClapBackend {
         if self.instance.access_shared_handler(callback) {
             self.instance.call_on_main_thread_callback();
         }
-        let active = self.instance.is_active();
-        let (flush, restart, closed, resize) = self.instance.access_shared_handler(|shared| {
+        let (restart, closed, resize) = self.instance.access_shared_handler(|shared| {
             (
-                if active {
-                    0
-                } else {
-                    shared.flush_ns.swap(0, Acquire)
-                },
                 shared.restart.swap(false, Relaxed),
                 shared.editor_closed.swap(false, Relaxed),
                 shared.resize.swap(0, Relaxed),
@@ -879,16 +917,10 @@ impl Backend for ClapBackend {
         });
         // Edits left in the ring at deactivation precede an inactive flush.
         self.edits.collect();
-        host.notices.append(&mut self.edits.notices);
-        // An active plugin's audio worker also handles flushes between blocks.
-        if flush != 0
-            && let (Some(params), Some(mut plugin)) =
-                (self.params, self.instance.inactive_plugin_handle())
-        {
-            let mut edits = Edits::Main(&mut host.notices, flush);
-            let mut edits = OutputEvents::from_buffer(&mut edits);
-            params.flush(&mut plugin, &InputEvents::empty(), &mut edits);
+        if !self.instance.is_active() {
+            self.flush_inactive(false);
         }
+        host.notices.append(&mut self.edits.notices);
         // Restarting is the app's business; what can be told from here is a
         // latency the plugin already reports differently.
         let latency_changed = self.instance.access_handler(|h| h.latency_changed.take());
@@ -947,6 +979,7 @@ impl Drop for ClapBackend {
 // ── audio-thread half ───────────────────────────────────────────────────────
 
 struct ClapProcessor {
+    batch: flush::Batch,
     plugin: PluginAudioProcessor<KmHost>,
     is_instrument: bool,
     /// The block size the plugin was activated with.
@@ -1038,6 +1071,8 @@ impl ClapProcessor {
             return Some(());
         }
         self.set_audio_thread(thread_token());
+        self.plugin
+            .access_shared_handler(|h| h.flushes.take(&mut self.batch));
         let plugin = self.plugin.ensure_processing_started().ok()?;
 
         self.events.clear();
@@ -1103,16 +1138,18 @@ impl ClapProcessor {
                     port.iter_mut().map(|channel| &mut channel[..frames]),
                 ),
             }));
-        let mut edits = Edits::audio(&mut self.edits, &self.edit_stream, 0);
-        plugin
-            .process(
-                &inputs,
-                &mut outputs,
-                &self.events.as_input(),
-                &mut OutputEvents::from_buffer(&mut edits),
-                None,
-                Some(&transport),
-            )
+        let edits = Edits::audio(&mut self.edits, &self.edit_stream, 0);
+        self.batch
+            .deliver(edits, |events| {
+                plugin.process(
+                    &inputs,
+                    &mut outputs,
+                    &self.events.as_input(),
+                    events,
+                    None,
+                    Some(&transport),
+                )
+            })
             .ok()?;
 
         // The chain is stereo: a mono main output goes to both sides.
@@ -1132,22 +1169,20 @@ impl Processor for ClapProcessor {
             let requested = h.editor_flush.load(Acquire);
             (
                 (requested != h.editor_flush_finished.load(Relaxed)).then_some(requested),
-                if h.flush_ns.load(Relaxed) == 0 {
-                    0
-                } else {
-                    h.flush_ns.swap(0, Acquire)
-                },
+                h.flushes.take(&mut self.batch),
             )
         });
-        if flush != 0 || pending.is_some() {
+        if flush || pending.is_some() {
             self.set_audio_thread(thread_token());
             if let Some(params) = self.params {
-                let mut edits = Edits::audio(&mut self.edits, &self.edit_stream, flush);
-                params.flush_active(
-                    &mut self.plugin.plugin_handle(),
-                    &InputEvents::empty(),
-                    &mut OutputEvents::from_buffer(&mut edits),
-                );
+                let edits = Edits::audio(&mut self.edits, &self.edit_stream, 0);
+                self.batch.deliver(edits, |output| {
+                    params.flush_active(
+                        &mut self.plugin.plugin_handle(),
+                        &InputEvents::empty(),
+                        output,
+                    );
+                });
             }
             if let Some(serial) = pending {
                 self.plugin.access_shared_handler(|h| {
@@ -1338,6 +1373,46 @@ mod tests {
     }
 
     #[test]
+    fn a_real_gesture_survives_the_state_load_but_a_parameter_echo_does_not() {
+        let (mut ring, reader) = rtrb::RingBuffer::new(8);
+        let mut inbox = EditInbox {
+            receiver: Some(reader),
+            ..Default::default()
+        };
+        let stream = inbox.stream.clone();
+        let mut call = Edits::audio(&mut ring, &stream, 0);
+        let mut out = OutputEvents::from_buffer(&mut call);
+        let id = ClapId::new(1);
+        let value = |v| ParamValueEvent::new(0, id, Pckn::match_all(), v);
+        out.try_push(value(0.5)).unwrap();
+        out.try_push(ParamGestureBeginEvent::new(0, id)).unwrap();
+        out.try_push(value(0.75)).unwrap();
+        // The DSP invocation finishes after the loading thread has returned.
+        inbox.retire_source(0);
+        inbox.collect();
+        out.try_push(ParamGestureEndEvent::new(0, id)).unwrap();
+        out.try_push(value(0.5)).unwrap();
+        inbox.collect();
+        assert!(matches!(
+            inbox.notices.as_slice(),
+            [
+                Notice::ParamEdit {
+                    edit: Edit::Begin,
+                    ..
+                },
+                Notice::ParamEdit {
+                    edit: Edit::Value(0.75),
+                    ..
+                },
+                Notice::ParamEdit {
+                    edit: Edit::End,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
     fn a_late_source_event_keeps_its_generation_across_replacement() {
         for success in [false, true] {
             let (mut ring, reader) = rtrb::RingBuffer::new(4);
@@ -1355,7 +1430,7 @@ mod tests {
             // This callback starts inside the load and emits after it returns.
             let mut during_load = Edits::audio(&mut ring, &stream, 0);
             if success {
-                inbox.retire_source();
+                inbox.retire_source(0);
             }
             OutputEvents::from_buffer(&mut during_load)
                 .try_push(value(0.5))
@@ -1387,7 +1462,7 @@ mod tests {
                 let (mut old_ring, _old_reader) = rtrb::RingBuffer::new(1);
                 let mut old_call = Edits::audio(&mut old_ring, &stream, 0);
                 if success {
-                    inbox.retire_source();
+                    inbox.retire_source(0);
                 }
                 let id = ClapId::new(1);
                 let reject = |call: &mut Edits<'_>| {
