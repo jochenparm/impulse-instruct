@@ -145,10 +145,9 @@ fn ci_next_history_sound() {
     });
 }
 
-/// Joins the `ci_` tier once the journal rebuilds the tree on reopen.
 #[test]
-#[ignore = "needs the journal's line refs (#107, next pull request)"]
-fn next_history_restart_keeps_the_branch() {
+#[ignore = "runs the real window on a private display and reopens its project"]
+fn ci_next_history_restart_keeps_the_branch() {
     let app = App::start(Opts::default());
     branch(&app);
     // A closing app writes what landed; a killed one may not have yet.
