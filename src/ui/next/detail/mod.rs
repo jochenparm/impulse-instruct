@@ -125,6 +125,7 @@ mod tests {
                 clip: b,
                 start: 0,
                 len: 3840,
+                offset: None,
             },
             Command::PlayTimeline,
         ]);

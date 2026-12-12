@@ -516,6 +516,15 @@ impl Timeline {
     }
 
     fn edit(&mut self, handle: &Handle, track: TrackId, old: Placement, new: Placement) {
+        // A move or the right edge keeps the offset; the left edge moves it
+        // with the start, so the notes stay where they sound.
+        let offset = if new.end() == old.end() && new.start != old.start {
+            (i64::from(old.offset) + i64::from(new.start) - i64::from(old.start))
+                .clamp(0, i64::from(u32::MAX)) as u32
+        } else {
+            old.offset
+        };
+        let new = Placement { offset, ..new };
         self.command(
             handle,
             "Edit placement",
@@ -525,6 +534,7 @@ impl Timeline {
                     clip: old.clip,
                     start: new.start,
                     len: new.len,
+                    offset: Some(offset),
                 },
             ],
         );

@@ -163,12 +163,14 @@ fn append_aligns_to_the_next_bar_and_invalid_placements_leave_the_project_intact
         clip: ClipId(2),
         start: 250,
         len: 100,
+        offset: None,
     };
     assert!(apply(s.clone(), &overlap, &Author::User, 0).is_err());
     let overflow = Command::PlaceClip {
         clip: ClipId(2),
         start: u32::MAX,
         len: 1,
+        offset: None,
     };
     assert!(apply(s.clone(), &overflow, &Author::User, 0).is_err());
     assert!(

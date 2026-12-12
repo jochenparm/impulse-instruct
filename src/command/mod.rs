@@ -488,6 +488,10 @@ pub enum Command {
         clip: ClipId,
         start: u32,
         len: u32,
+        /// Ticks of the clip already played where the placement starts, so
+        /// it begins that far into its loop; default 0, from the clip's start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
     },
     RemovePlacement {
         track: TrackId,
@@ -1381,7 +1385,12 @@ pub fn apply(
             });
             perf.playing = true;
         }
-        Command::PlaceClip { clip, start, len } => {
+        Command::PlaceClip {
+            clip,
+            start,
+            len,
+            offset,
+        } => {
             timeline::place(
                 &mut project,
                 author,
@@ -1389,7 +1398,7 @@ pub fn apply(
                     clip: *clip,
                     start: *start,
                     len: *len,
-                    offset: 0,
+                    offset: offset.unwrap_or(0),
                 },
             )?;
         }
