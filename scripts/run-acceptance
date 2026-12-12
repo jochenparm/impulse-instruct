@@ -30,6 +30,11 @@ def shard(value):
     raise argparse.ArgumentTypeError("expected I/M, with 1 <= I <= M")
 
 
+def row(leaf, result, seconds):
+    """A report row the launcher writes itself."""
+    return f"| {leaf} | {leaf.split('_', 1)[0]} | {result} | {seconds:.1f} | ? |"
+
+
 def session(sid):
     """The live processes of session `sid`: the scenario's own, in any process group."""
     pids = []
@@ -181,9 +186,14 @@ async def main():
                 try:
                     code = await asyncio.wait_for(child.wait(), SCENARIO_SECONDS)
                 except asyncio.TimeoutError:
-                    await threads(child, stream)
-                    await end(child)
                     code, timed_out = 1, True
+                    # Recorded first, so that no diagnostic or cleanup can lose it.
+                    with report.open("a") as rows:
+                        print(row(artifacts[name], "timed out", time.monotonic() - start), file=rows)
+                    try:
+                        await threads(child, stream)
+                    finally:
+                        await end(child)
                 except asyncio.CancelledError:
                     await end(child)
                     raise
@@ -210,19 +220,26 @@ async def main():
     # Keep the app's timing and spend, but record the process verdict even if a
     # scenario fails before constructing its app or after dropping it.
     lines = report.read_text().splitlines()
-    rows = {line.split("|")[1].strip(): line for line in lines[2:]}
+    rows = {}
+    for line in lines[2:]:
+        # A scenario's first row: the app's, with its spend, if it came before a timeout.
+        rows.setdefault(line.split("|")[1].strip(), line)
     with report.open("w") as stream:
         print(*lines[:2], sep="\n", file=stream)
         for name in omitted:
             print(f"| {artifacts[name]} | ci | no ALSA sequencer | - | - |", file=stream)
         for name, verdict, elapsed in results:
             leaf = artifacts[name]
-            row = rows.get(leaf)
-            if row is None:
-                row = f"| {leaf} | {leaf.split('_', 1)[0]} | {verdict} | {elapsed:.1f} | ? |"
+            line = rows.get(leaf)
+            if line is None:
+                line = row(leaf, verdict, elapsed)
+            elif verdict == "timed out":
+                cells = line.split("|")
+                cells[3:5] = [f" {verdict} ", f" {elapsed:.1f} "]
+                line = "|".join(cells)
             elif verdict != "passed":
-                row = row.replace("| passed |", f"| {verdict} |")
-            print(row, file=stream)
+                line = line.replace("| passed |", f"| {verdict} |")
+            print(line, file=stream)
     if args.contact_sheet:
         contact_sheet(run)
     return int(any(verdict != "passed" for _, verdict, _ in results))
