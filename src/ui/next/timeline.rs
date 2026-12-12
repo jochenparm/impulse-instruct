@@ -38,6 +38,7 @@ pub(super) struct Timeline {
     ruler_drag: Option<locators::Drag>,
     locator_menu: Option<locators::Menu>,
     marker_press: Option<crate::model::Marker>,
+    locator_at: Option<(u64, u32)>,
     loop_draft: Option<controls::LoopDraft>,
     section_bars: u16,
     tempo_bar: u32,
@@ -68,6 +69,7 @@ impl Default for Timeline {
             ruler_drag: None,
             locator_menu: None,
             marker_press: None,
+            locator_at: None,
             loop_draft: None,
             section_bars: 1,
             tempo_bar: 2,
@@ -413,7 +415,7 @@ impl Timeline {
         project: &Project,
         zoom: &mut f32,
         selection: &mut EditSelection,
-    ) -> Axis {
+    ) -> (Axis, Response) {
         let bar = project.tempo.bar_ticks();
         let (axis, response) = time_axis::ruler(
             ui,
@@ -431,7 +433,7 @@ impl Timeline {
             self.cursor = axis.containing_bar(pos.x, bar);
             selection.choose_insertion(project, self.cursor);
         }
-        axis
+        (axis, response)
     }
 
     // A prepared edit can already be in the conductor's session while the window
