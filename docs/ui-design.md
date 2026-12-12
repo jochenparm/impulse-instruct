@@ -80,6 +80,6 @@ In the piano roll, choosing a project key highlights the scale rows and gives ro
 
 Give each actionable control a stable ID and an accessible name, including glyph-only buttons, splitters and painted items. Expose a control’s selected state, value and bounds where relevant. Pair a colour cue with a name, glyph, outline, progress mark or value.
 
-The ask line accepts commands and requests. Ctrl+K focuses it, Shift+Enter asks the Producer and holding F9 records speech. Space toggles transport outside text entry. The history strip shows author, change and position in history, including branches. Bar-line changes appear in the window from the conductor’s published state and land once at the indicated bar.
+The ask line accepts commands and requests. Ctrl+K focuses it and Shift+Enter asks the Producer. Hold F9 on its own to record speech. Shift+F9 is reserved for Record. Space toggles transport outside text entry. The history strip shows author, change and position in history, including branches. Bar-line changes appear in the window from the conductor’s published state and land once at the indicated bar.
 
 A writing agent’s activity dot eases down to 35% opacity and back over 1.6 seconds. Short UI transitions use 120 ms. Keep dots steady and finish transitions immediately with reduced motion. Musical time, meter readings and countdowns continue to report the live state.
