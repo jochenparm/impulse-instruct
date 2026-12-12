@@ -29,6 +29,9 @@ pub(super) enum StepWrite {
         parent: Option<u64>,
     },
     Local,
+    Learned {
+        id: u64,
+    },
     Move {
         id: u64,
         target: String,
@@ -119,13 +122,15 @@ impl Intent {
                 return Err("Missing source for a history move".to_owned());
             }
         }
-        if matches!(self.step, Some(StepWrite::Local))
-            && (self.parent.is_none()
-                || self
-                    .writes
-                    .iter()
-                    .chain(&self.removes)
-                    .any(|p| !is_local(p)))
+        if matches!(
+            self.step,
+            Some(StepWrite::Local | StepWrite::Learned { .. })
+        ) && (self.parent.is_none()
+            || self
+                .writes
+                .iter()
+                .chain(&self.removes)
+                .any(|p| !is_local(p)))
         {
             return Err("Invalid local history update".into());
         }
@@ -158,7 +163,7 @@ pub(super) fn project_path(path: &str) -> Result<bool, String> {
     use super::folder::file_id;
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["kapellmeister.json" | "project.json" | "scenes.json" | "brief.md"]
-        | ["local", "performance.json"] => {}
+        | ["local", "performance.json" | "history-baseline.json"] => {}
         ["tracks", id, "track.json"] => {
             file_id(id, path)?;
         }
@@ -480,6 +485,18 @@ fn finish(
             .map_err(|e| e.to_string())?;
             git.forget_line(*id, target)?;
             target.clone()
+        } else if let Some(StepWrite::Learned { .. }) = intent.step {
+            let from = intent
+                .parent
+                .as_deref()
+                .ok_or("Missing before-image parent".to_owned())?;
+            if git.main()?.as_deref() != Some(from) {
+                return Err("The observed step changed".to_owned().into());
+            }
+            let bytes = read_regular(&git.dir.join(super::baseline::FILE))
+                .map_err(|why| why.to_string())?;
+            git.store_before_image(from, bytes)?;
+            from.to_owned()
         } else if matches!(intent.step, Some(StepWrite::Local)) {
             parent.clone().expect("local update has a parent")
         } else if recorded {
@@ -498,7 +515,9 @@ fn finish(
         Some(head)
     } else {
         let step = match intent.step {
-            Some(StepWrite::Land { id, .. }) | Some(StepWrite::Move { id, .. }) => Some(id),
+            Some(
+                StepWrite::Land { id, .. } | StepWrite::Move { id, .. } | StepWrite::Learned { id },
+            ) => Some(id),
             _ => None,
         };
         let bytes = serde_json::to_vec(&Offline {
@@ -566,13 +585,15 @@ pub(super) fn record_folder_at(
     timestamp: u64,
     step: Option<u64>,
 ) -> Result<String, Fail> {
-    let mut intent = Intent::from_files(files, files, parent, entry, timestamp, true, true);
+    let mut effective = files.clone();
+    super::baseline::apply(&mut effective)?;
+    let mut intent = Intent::from_files(files, &effective, parent, entry, timestamp, true, true);
     if let Some(id) = step {
         intent.format = 4;
         intent.step = Some(StepWrite::Land { id, parent: None });
     }
 
-    publish(git, &intent, files)?
+    publish(git, &intent, &effective)?
         .ok_or_else(|| "Git did not record the recovered folder".to_owned().into())
 }
 

@@ -2,6 +2,7 @@
 //! that acknowledge a checkpoint or replace the open project wait for its
 //! durable boundary off the conductor and audio threads.
 
+mod baseline;
 pub mod file;
 pub mod folder;
 pub mod git;

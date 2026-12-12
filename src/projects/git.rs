@@ -767,6 +767,13 @@ fn checkpoint_name(component: &str) -> Result<String, Fail> {
 }
 
 impl Git {
+    pub(super) fn store_before_image(&self, parent: &str, bytes: Vec<u8>) -> Result<(), Fail> {
+        let reference = format!("{}/{parent}", super::baseline::REFS);
+        let old = self.reference(&reference)?;
+        let blob = super::transaction::oid(self.feed(&["hash-object", "-w", "--stdin"], bytes)?)?;
+        self.publish_ref(&reference, &blob, old.as_deref(), true, || Ok(()))
+    }
+
     pub(super) fn keep_line(&self, id: u64, head: &str) -> Result<(), Fail> {
         self.publish_ref(
             &format!("refs/kapellmeister/lines/{id}"),
