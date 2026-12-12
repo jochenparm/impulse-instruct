@@ -42,6 +42,7 @@ use clack_plugin::entry::prelude::*;
 
 use crate::delay::{Delay, Plain};
 use crate::editor::{Editor, Gesture, HEIGHT, WIDTH};
+use crate::octave::Octave;
 use crate::synth::{GAIN, OCTAVE, PARAMS, Params, Synth};
 
 /// Gesture events the editor made that the host has not been told yet.
@@ -664,8 +665,7 @@ impl ProviderImpl<'_> for Provider {
     }
 }
 
-/// The library's CLAP plugins: the instrument, the delay effect and the
-/// same effect without a state.
+/// The test instrument, two delay effects and a note effect.
 pub struct TestPlugins {
     factory: PluginFactoryWrapper<Factory>,
     presets: PresetDiscoveryFactoryWrapper<Presets>,
@@ -675,6 +675,7 @@ struct Factory {
     sine: PluginDescriptor,
     delay: PluginDescriptor,
     plain: PluginDescriptor,
+    octave: PluginDescriptor,
 }
 
 impl Entry for TestPlugins {
@@ -684,6 +685,7 @@ impl Entry for TestPlugins {
                 sine: Sine::get_descriptor(),
                 delay: Delay::descriptor(),
                 plain: Plain::descriptor(),
+                octave: Octave::get_descriptor(),
             }),
             presets: PresetDiscoveryFactoryWrapper::new(Presets {
                 provider: ProviderDescriptor::new("kapellmeister.test.presets", "KM Test")
@@ -700,7 +702,7 @@ impl Entry for TestPlugins {
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
-        3
+        4
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
@@ -708,6 +710,7 @@ impl PluginFactoryImpl for Factory {
             0 => Some(&self.sine),
             1 => Some(&self.delay),
             2 => Some(&self.plain),
+            3 => Some(&self.octave),
             _ => None,
         }
     }
@@ -737,6 +740,13 @@ impl PluginFactoryImpl for Factory {
                 &self.plain,
                 Delay::new_shared,
                 Delay::new_main_thread,
+            ))
+        } else if Some(plugin_id) == self.octave.id() {
+            Some(PluginInstance::new::<Octave>(
+                host_info,
+                &self.octave,
+                Octave::new_shared,
+                Octave::new_main_thread,
             ))
         } else {
             None

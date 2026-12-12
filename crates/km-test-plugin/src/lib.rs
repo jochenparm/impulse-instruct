@@ -6,6 +6,9 @@
 //! parameters are `gain` (0..1, default 0.5) and `octave` (-2..2, whole
 //! numbers); its state is their values.
 //!
+//! KM Test Octave has only event ports in all three formats. It transposes
+//! each note up twelve semitones, dropping notes outside the MIDI range.
+//!
 //! As CLAP it has an editor: a window that is a slider for `gain`, in
 //! which a drag is one gesture (see `editor.rs`).
 //!
@@ -20,5 +23,6 @@ mod clap;
 mod delay;
 mod editor;
 mod lv2;
+mod octave;
 mod synth;
 mod vst3;

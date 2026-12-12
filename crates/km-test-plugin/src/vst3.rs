@@ -30,10 +30,12 @@ const POLY_PRESSURE: EventTypes = kPolyPressureEvent;
 const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
 const SPLIT_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x53504C54);
 const CONTROLLER_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x4354524C);
+const OCTAVE_CID: TUID = uid(0x4B4D5445, 0x5354204F, 0x43544156, 0x56535433);
 
 const COMBINED: u8 = 0;
 const COMPONENT: u8 = 1;
 const CONTROLLER: u8 = 2;
+const OCTAVE: u8 = 3;
 
 /// Notes and parameter points one block can carry; more are dropped.
 const MAX_CHANGES: usize = 256;
@@ -136,6 +138,40 @@ impl Class for Sine<COMBINED> {
 
 impl Class for Sine<COMPONENT> {
     type Interfaces = (IComponent, IAudioProcessor);
+}
+
+impl Class for Sine<OCTAVE> {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
+}
+
+/// The test MIDI effect has no audio buffers or parameters.
+unsafe fn transpose(data: &ProcessData) {
+    // SAFETY: the host keeps both event lists alive throughout process.
+    let (Some(input), Some(output)) = (unsafe { ComRef::from_raw(data.inputEvents) }, unsafe {
+        ComRef::from_raw(data.outputEvents)
+    }) else {
+        return;
+    };
+    for index in 0..unsafe { input.getEventCount() } {
+        // SAFETY: getEvent fills one event. Only access the union member
+        // identified by its type, and pass the copied event back by value.
+        unsafe {
+            let mut e: Event = std::mem::zeroed();
+            if input.getEvent(index, &mut e) != kResultOk {
+                continue;
+            }
+            let key = match EventTypes::from(e.r#type) {
+                NOTE_ON => &mut e.__field0.noteOn.pitch,
+                NOTE_OFF => &mut e.__field0.noteOff.pitch,
+                POLY_PRESSURE => &mut e.__field0.polyPressure.pitch,
+                _ => continue,
+            };
+            if (0..=115).contains(key) {
+                *key += 12;
+                output.addEvent(&mut e);
+            }
+        }
+    }
 }
 
 impl Class for Sine<CONTROLLER> {
@@ -245,7 +281,9 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
 
     unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> int32 {
         match (media as MediaTypes, dir as BusDirections) {
-            (AUDIO, OUTPUT) | (EVENT, INPUT) => 1,
+            (AUDIO, OUTPUT) if ROLE != OCTAVE => 1,
+            (EVENT, OUTPUT) if ROLE == OCTAVE => 1,
+            (EVENT, INPUT) => 1,
             _ => 0,
         }
     }
@@ -258,7 +296,8 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
         bus: *mut BusInfo,
     ) -> tresult {
         let (name, channels) = match (media as MediaTypes, dir as BusDirections, index) {
-            (AUDIO, OUTPUT, 0) => ("Output", 2),
+            (AUDIO, OUTPUT, 0) if ROLE != OCTAVE => ("Output", 2),
+            (EVENT, OUTPUT, 0) if ROLE == OCTAVE => ("Output", 1),
             (EVENT, INPUT, 0) => ("Notes", 1),
             _ => return kInvalidArgument,
         };
@@ -365,7 +404,7 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
     ) -> tresult {
         // SAFETY: the host passes `num_outs` arrangements.
         let stereo = num_outs == 1 && unsafe { *outputs } == SpeakerArr::kStereo;
-        if num_ins == 0 && stereo {
+        if num_ins == 0 && (stereo || (ROLE == OCTAVE && num_outs == 0)) {
             kResultTrue
         } else {
             kResultFalse
@@ -378,7 +417,7 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
         index: int32,
         arrangement: *mut SpeakerArrangement,
     ) -> tresult {
-        if dir as BusDirections != OUTPUT || index != 0 {
+        if ROLE == OCTAVE || dir as BusDirections != OUTPUT || index != 0 {
             return kInvalidArgument;
         }
         // SAFETY: the host passes a valid out-pointer.
@@ -412,6 +451,11 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         // SAFETY: the host passes valid process data for the call.
         let data = unsafe { &*data };
+        if ROLE == OCTAVE {
+            // SAFETY: same lifetime as the host's data.
+            unsafe { transpose(data) };
+            return kResultOk;
+        }
         let mut changes = [Change::default(); MAX_CHANGES];
         let n = unsafe { self.changes(data, &mut changes) };
         let frames = data.numSamples.max(0) as usize;
@@ -515,7 +559,11 @@ impl<const ROLE: u8> IEditControllerTrait for Sine<ROLE> {
     }
 
     unsafe fn getParameterCount(&self) -> int32 {
-        PARAMS.len() as int32 + 1
+        if ROLE == OCTAVE {
+            0
+        } else {
+            PARAMS.len() as int32 + 1
+        }
     }
 
     unsafe fn getParameterInfo(&self, index: int32, info: *mut ParameterInfo) -> tresult {
@@ -752,7 +800,7 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> int32 {
-        3
+        4
     }
 
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
@@ -764,6 +812,7 @@ impl IPluginFactoryTrait for Factory {
                 "Component Controller Class",
                 "KM Test Split Controller",
             ),
+            3 => (OCTAVE_CID, "Audio Module Class", "KM Test Octave"),
             _ => return kInvalidArgument,
         };
         // SAFETY: the host passes a valid out-pointer.
@@ -786,6 +835,7 @@ impl IPluginFactoryTrait for Factory {
         unsafe {
             let instance = match *(cid as *const TUID) {
                 CID => ComWrapper::new(Sine::<COMBINED>::new()).to_com_ptr::<FUnknown>(),
+                OCTAVE_CID => ComWrapper::new(Sine::<OCTAVE>::new()).to_com_ptr::<FUnknown>(),
                 SPLIT_CID => ComWrapper::new(Sine::<COMPONENT>::new()).to_com_ptr::<FUnknown>(),
                 CONTROLLER_CID => {
                     ComWrapper::new(Sine::<CONTROLLER>::new()).to_com_ptr::<FUnknown>()

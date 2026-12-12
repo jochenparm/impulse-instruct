@@ -136,12 +136,13 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     // not a change the app has to hear about.
     backend.handler.take_restart();
     // SAFETY: the component is live and used on this thread.
-    let audio_inputs = unsafe {
-        backend
-            .component
-            .getBusCount(process::AUDIO, process::INPUT)
-    };
-    backend.desc.is_instrument = class.sub_categories.contains("Instrument") || audio_inputs <= 0;
+    let has_bus = |kind, direction| unsafe { backend.component.getBusCount(kind, direction) > 0 };
+    backend.desc.is_midi_effect = has_bus(process::EVENT, process::INPUT)
+        && has_bus(process::EVENT, process::OUTPUT)
+        && !has_bus(process::AUDIO, process::OUTPUT);
+    backend.desc.is_instrument = !backend.desc.is_midi_effect
+        && (class.sub_categories.contains("Instrument")
+            || !has_bus(process::AUDIO, process::INPUT));
     // Without a display there is nothing to embed into, and creating an
     // editor would only make the plugin's toolkit fail.
     backend.desc.has_editor =
