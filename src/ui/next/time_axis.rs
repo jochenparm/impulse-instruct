@@ -124,9 +124,9 @@ pub(super) fn ruler(
     });
     crate::ui::probe::identify(&response, id);
     let mut axis = axis;
-    if response.hovered()
+    if ui.rect_contains_pointer(r)
         && !ui.input(|i| i.pointer.any_down())
-        && let Some(p) = response.hover_pos()
+        && let Some(p) = ui.ctx().pointer_hover_pos()
     {
         let (pinch, scroll) = ui.ctx().input_mut(|i| {
             let mut scroll = i.smooth_scroll_delta;
@@ -163,6 +163,11 @@ pub(super) fn ruler(
             );
         }
     }
+    let label_y = if wheel == Wheel::Arrangement {
+        r.bottom() - SPACE_MD
+    } else {
+        r.center().y
+    };
     let mut previous = f32::NEG_INFINITY;
     for (b, x) in axis.divisions(bar) {
         paint.vline(
@@ -172,7 +177,7 @@ pub(super) fn ruler(
         );
         if x >= r.left() && x - previous >= ROW_HEIGHT {
             paint.text(
-                pos2(x + SPACE_XS, r.center().y),
+                pos2(x + SPACE_XS, label_y),
                 Align2::LEFT_CENTER,
                 (u64::from(b) + 1).to_string(),
                 FontId::monospace(CAPTION),
