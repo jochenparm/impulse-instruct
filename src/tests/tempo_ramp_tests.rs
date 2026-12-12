@@ -536,6 +536,29 @@ fn deleting_time_inside_a_ramp_keeps_the_tempo_running_on() {
 }
 
 #[test]
+fn deleting_time_before_a_ramp_starts_the_ramp_where_the_cut_was() {
+    // 120 BPM, 90 from 960, 120 again from 1920, rising to 160 by 5760: the
+    // cut from 500 to 1920 resumes at 120, where the ramp now starts.
+    let mut s = edit(
+        ramped(0, &[0], 5760, 160.0),
+        json!({"cmd":"set_tempo","bpm":120.0}),
+    );
+    for (tick, bpm) in [(960, 90.0), (1920, 120.0)] {
+        s = edit(
+            s,
+            json!({"cmd":"set_tempo_change","tick":tick,"bpm":bpm,"ramp":false}),
+        );
+    }
+    let s = edit(s, json!({"cmd":"delete_time","from":500,"len":1420}));
+    let after = &s.project.tempo_changes;
+    assert_eq!(
+        *after,
+        [change(500, 120.0, false), change(4340, 160.0, true)]
+    );
+    assert_eq!(tempo_at(after, 120.0, 250.0), 120.0, "not from the start");
+}
+
+#[test]
 fn a_midi_file_carries_a_ramp_as_a_step_a_quarter() {
     use midly::{MetaMessage, Smf, TrackEventKind};
     let s = edit(
