@@ -11,6 +11,16 @@ use crate::model::TrackId;
 
 const BAR: u32 = 3_840;
 
+/// Bars of 4/4 from tick 0.
+fn four() -> crate::model::Meter<'static> {
+    crate::model::Meter {
+        num: 4,
+        den: 4,
+        changes: &[],
+        start: 0,
+    }
+}
+
 fn note(start: u32, len: u32, pitch: u8, vel: u8) -> NoteSpec {
     NoteSpec {
         start,
@@ -76,7 +86,7 @@ fn recorded_ticks_match_the_instants_notes_were_played() {
     take.note_on(at(500), 64, 80);
     take.note_on(at(625), 67, 90);
     take.note_off(at(750), 64);
-    let (bars, notes) = take.finish(at(1_000), BAR).unwrap();
+    let (bars, notes) = take.finish(at(1_000), four()).unwrap();
     // The clip starts on the second bar; the held key ends at the stop.
     assert_eq!(bars, 1);
     assert_eq!(
@@ -97,7 +107,7 @@ fn a_take_rounds_to_ticks_restarts_a_repeated_key_and_counts_whole_bars() {
     take.note_off(4_000.4, 48);
     take.note_on(7_700.0, 50, 64);
     take.note_off(7_900.0, 50);
-    let (bars, notes) = take.finish(8_000.0, BAR).unwrap();
+    let (bars, notes) = take.finish(8_000.0, four()).unwrap();
     // The first key went down just before the second bar: the clip starts
     // on the first, and the next press of the same key ended it.
     assert_eq!(bars, 3);
@@ -110,7 +120,7 @@ fn a_take_rounds_to_ticks_restarts_a_repeated_key_and_counts_whole_bars() {
         ]
     );
     assert_eq!(
-        Take::new(TrackId(0)).finish(10.0, BAR),
+        Take::new(TrackId(0)).finish(10.0, four()),
         None,
         "no notes, no clip"
     );
@@ -121,6 +131,6 @@ fn a_take_rounds_to_ticks_restarts_a_repeated_key_and_counts_whole_bars() {
     long.note_on(f64::from(MAX_CLIP_TICKS) + 10.0, 62, 100);
     long.note_off(f64::from(MAX_CLIP_TICKS) + 20.0, 62);
     // The note past the longest clip is left out; the clip fits the rest.
-    let (bars, notes) = long.finish(0.0, BAR).unwrap();
+    let (bars, notes) = long.finish(0.0, four()).unwrap();
     assert_eq!((bars, notes), (1, vec![note(0, 10, 60, 100)]));
 }

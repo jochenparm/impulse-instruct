@@ -54,6 +54,7 @@ fn snap(bpm: f64, swing: f32, len: u32, notes: Vec<Note>) -> PlaybackSnapshot {
         }],
         switch_at: None,
         tempo_changes: Arc::default(),
+        meter_changes: Arc::default(),
     }
 }
 
