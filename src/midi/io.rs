@@ -4,7 +4,7 @@
 //! at once, whether or not the song plays.  Ports that come and go are
 //! followed by name.
 
-mod track_pedals;
+mod track_controls;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use super::device_monitor::PortProfile;
 use super::monitor::{Dir, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
-use super::rules::Held;
+use super::rules::{Held, HeldControl};
 use super::seq::{Addr, Client, Input, Message};
 use super::studio::Studio;
 use crate::clock::Timed;
@@ -1080,7 +1080,7 @@ pub(crate) fn spawn_with_ports(
             let mut routing = Routing::new(taps, handle.clone());
             let mut controllers = super::modulation::ControllerOutput::default();
             let mut pending = super::modulation::Pending::default();
-            let mut pedals = track_pedals::Pedals::default();
+            let mut controls = track_controls::TrackControls::default();
             let mut sounding = Sounding::new();
             let mut note_epoch = routing.epoch;
             let mut output = Output {
@@ -1108,7 +1108,7 @@ pub(crate) fn spawn_with_ports(
                             {
                                 log::warn!("MIDI: {e}");
                             }
-                            pedals.forget_port(client, port);
+                            controls.forget_port(client, port);
                             sounding.retain(|_, (addr, _)| {
                                 addr.client != client || port.is_some_and(|p| p != addr.port)
                             });
@@ -1178,10 +1178,10 @@ pub(crate) fn spawn_with_ports(
                     controllers.reset();
                 }
                 let mut sent = routing.drive_clock(&handle, &output);
-                pedals.retire(panic || previous_epoch != view.epoch(), |track| {
+                controls.retire(panic || previous_epoch != view.epoch(), |track| {
                     output.destination(&view.session.project, track)
                 });
-                sent |= pedals.flush(Instant::now(), |due, addr, msg| {
+                sent |= controls.flush(Instant::now(), |due, addr, msg| {
                     output.send_at(&mut routing, due, addr, msg)
                 });
                 while let Ok(ev) = events.pop() {
@@ -1207,11 +1207,15 @@ pub(crate) fn spawn_with_ports(
                     }
                     let dest = output.destination(&view.session.project, ev.track);
                     if let EventKind::Expression(expression) = ev.kind
-                        && let Some((_, cc, value)) = expression.message().pedal()
+                        && let Some(delivered) = controls.send(
+                            ev.track,
+                            expression.message(),
+                            dest,
+                            ev.due,
+                            |due, addr, msg| output.send_at(&mut routing, due, addr, msg),
+                        )
                     {
-                        sent |= pedals.send(ev.track, cc, value, dest, ev.due, |due, addr, msg| {
-                            output.send_at(&mut routing, due, addr, msg)
-                        });
+                        sent |= delivered;
                     } else if let Some((addr, message)) =
                         track_output(&mut sounding, ev.track, ev.kind, dest)
                     {
