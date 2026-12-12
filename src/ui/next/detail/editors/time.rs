@@ -1,37 +1,6 @@
-//! Musical time is shared by the three canvases and stays under the pointer while zooming.
-use crate::ui::next::state::ZOOM;
+//! Editor navigation and accessibility for painted notes, cells and points.
+use crate::ui::next::time_axis::{self, Axis, Scale};
 use egui::{Pos2, Rect, Response, Ui};
-
-#[derive(Clone, Copy)]
-pub(super) struct Axis {
-    pub first: f64,
-    pub span: f64,
-}
-impl Axis {
-    pub fn new(first: f64, zoom: f32, bar: u32, len: u32) -> Self {
-        let span = (f64::from(bar) / f64::from(zoom)).clamp(1.0, f64::from(len));
-        Self {
-            first: first.clamp(0.0, f64::from(len) - span),
-            span,
-        }
-    }
-
-    pub fn x(self, rect: Rect, tick: u32) -> f32 {
-        rect.left() + ((f64::from(tick) - self.first) / self.span) as f32 * rect.width()
-    }
-    pub fn tick(self, rect: Rect, x: f32, len: u32) -> u32 {
-        ((self.first + self.span * f64::from((x - rect.left()) / rect.width())) as u32).min(len - 1)
-    }
-    fn zoomed(self, anchor: f64, zoom: f32, bar: u32, len: u32) -> Self {
-        let next = Self::new(self.first, zoom, bar, len);
-        Self::new(
-            self.first + (self.span - next.span) * anchor,
-            zoom,
-            bar,
-            len,
-        )
-    }
-}
 
 pub(super) struct Viewport {
     pub first: f64,
@@ -47,6 +16,41 @@ impl Viewport {
         }
     }
 
+    pub fn ruler(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &super::ClipView<'_>,
+        zoom: &mut f32,
+        left: f32,
+        right: f32,
+    ) {
+        let (mut row, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), super::tokens::SPACE_XL),
+            egui::Sense::hover(),
+        );
+        row.min.x += left;
+        row.max.x -= right;
+        if row.is_positive() {
+            let scale = Scale::clip(ctx.bar, ctx.clip.len);
+            let axis = scale.axis(self.first, *zoom, row);
+            self.first = time_axis::ruler(
+                ui,
+                &ctx.id("view.ruler"),
+                axis,
+                scale,
+                zoom,
+                ctx.tempo,
+                if ctx.crowded {
+                    time_axis::Wheel::ScrollingEditor
+                } else {
+                    time_axis::Wheel::Editor
+                },
+            )
+            .0
+            .first;
+        }
+    }
+
     pub fn navigate(
         &mut self,
         canvas: &Response,
@@ -56,7 +60,8 @@ impl Viewport {
         pitch: bool,
     ) -> Axis {
         let len = ctx.clip.len;
-        let mut axis = Axis::new(self.first, *zoom, ctx.bar, len);
+        let scale = Scale::clip(ctx.bar, len);
+        let mut axis = scale.axis(self.first, *zoom, rect);
         if canvas.hovered()
             && let Some(p) = canvas.hover_pos()
         {
@@ -66,11 +71,6 @@ impl Viewport {
             if ctx.crowded {
                 delta.y = 0.0;
             }
-            if factor != 1.0 {
-                *zoom = (*zoom * factor).clamp(*ZOOM.start(), *ZOOM.end());
-                let anchor = f64::from(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
-                axis = axis.zoomed(anchor, *zoom, ctx.bar, len);
-            }
             if pitch {
                 self.pitch_scroll += delta.y / super::tokens::SPACE_LG;
                 let rows = self.pitch_scroll.trunc();
@@ -78,12 +78,7 @@ impl Viewport {
                 self.low = (i32::from(self.low) + rows as i32).clamp(0, 127) as u8;
             }
             let pan = if pitch { delta.x } else { delta.x + delta.y };
-            axis = Axis::new(
-                axis.first - f64::from(pan / rect.width()) * axis.span,
-                *zoom,
-                ctx.bar,
-                len,
-            );
+            axis = scale.navigate(axis, p.x, zoom, factor, pan);
         }
         self.first = axis.first;
         axis
@@ -202,10 +197,12 @@ mod tests {
     use super::*;
     #[test]
     fn zoom_anchors_the_pointer_and_stops_at_clip_bounds() {
-        let a = Axis::new(1920.0, 1.0, 3840, 15360);
-        let b = a.zoomed(0.25, 2.0, 3840, 15360);
+        let scale = Scale::clip(3840, 15360);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 30.0));
+        let a = scale.axis(1920.0, 1.0, rect);
+        let b = scale.zoom_at(a, 25.0, 2.0);
         assert_eq!(a.first + a.span * 0.25, b.first + b.span * 0.25);
-        assert_eq!(b.zoomed(1.0, 0.125, 3840, 15360).first, 0.0);
+        assert_eq!(scale.zoom_at(b, 100.0, 0.125).first, 0.0);
     }
     #[test]
     fn row_centres_round_trip_at_the_top_of_the_midi_range() {

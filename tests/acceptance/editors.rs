@@ -232,6 +232,26 @@ fn ci_next_clip_editors() {
         (p["len"] == 4 * 3840 && p["name"] == "Reply").then_some(())
     });
 
+    // The ruler and note canvas use the same tick origin, independently of the piano keys.
+    let anchor_id = key(&format!("note.{}.select", notes[1]["id"]));
+    let anchor = app.by_id(&anchor_id).bounds.unwrap();
+    let x = (anchor[0] + anchor[2]) / 2.0;
+    let width = anchor[2] - anchor[0];
+    let mut at = app.by_id(&key("view.ruler"));
+    let [_, y, _, bottom] = at.bounds.unwrap();
+    at.bounds = Some([x, y, x, bottom]);
+    app.scroll_up(&at);
+    app.until("the ruler zooms around the pointed note", 5.0, |app| {
+        let [a, _, b, _] = app.tree().by_id(&anchor_id)?.bounds?;
+        ((a + b - 2.0 * x).abs() < 4.0 && b - a > width + 2.0).then_some(())
+    });
+    let distance = width / 2.0;
+    app.drag(&app.by_id(&key("view.ruler")), -distance, 0.0);
+    app.until("dragging the clip ruler scrolls the notes", 5.0, |app| {
+        let [a, _, b, _] = app.tree().by_id(&anchor_id)?.bounds?;
+        ((a + b) / 2.0 < x - distance * 0.75).then_some(())
+    });
+    app.shot("clip-ruler");
     // At the smallest Detail height the panel scrolls to the selection's last field.
     let every = "notes.selection.condition.period";
     app.by_id(every);
