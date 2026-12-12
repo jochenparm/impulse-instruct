@@ -16,10 +16,19 @@ fn ci_00_screens() {
     let (cell, clip) = window::screens(&app, SINE);
     app.click(&app.by_id("view.scenes"));
     app.click(&app.by_id(&cell));
-    app.click(&app.by_id(&format!("clip.{clip}.roll")));
+    let roll = format!("clip.{clip}.roll");
+    app.click(&app.by_id(&roll));
     let steps = format!("clip.{clip}.steps");
+    // The compact roll adds Pitch tools before the tabs, moving Steps to the right.
+    let tab = app.until("Steps in the piano roll header", 5.0, |a| {
+        let tree = a.tree();
+        tree.by_id(&roll)?.toggled.filter(|&on| on)?;
+        tree.by_id(&steps)
+            .filter(|n| !n.disabled && n.bounds.is_some())
+            .cloned()
+    });
     // Ctrl is let go after a click with it held: the typing below needs that.
-    app.click_with(&app.by_id(&steps), "ctrl");
+    app.click_with(&tab, "ctrl");
     app.until("Steps to be the open tab", 5.0, |a| {
         a.tree().by_id(&steps)?.toggled.filter(|&on| on)
     });
