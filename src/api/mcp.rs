@@ -18,7 +18,7 @@ use crate::command::{
     catalog::{COMMAND_TOOLS, from_named},
 };
 use crate::conductor::Handle;
-use crate::projects::Handle as Projects;
+use crate::projects::{Handle as Projects, Named};
 
 use super::projects::{blocking, listing, scoped};
 
@@ -108,12 +108,6 @@ struct Batch {
     cmds: Vec<Map<String, Value>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Named {
-    name: String,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Since {
@@ -152,8 +146,7 @@ impl Server {
                 .await;
             }
             "open_project" | "checkpoint_project" | "duplicate_project" | "rename_project" => {
-                let Named { name: target } =
-                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                let target = Named::parse(&args)?;
                 let tool = name.to_owned();
                 return blocking(scoped(&self.1, &self.0), move |p| {
                     let rev = match tool.as_str() {

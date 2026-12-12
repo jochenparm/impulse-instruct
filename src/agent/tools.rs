@@ -19,6 +19,7 @@ use crate::engine::params::Parameters;
 use crate::engine::supervisor::{ListenPoint, Listened};
 use crate::llm::chat::{ToolCall, ToolDef, ToolResult};
 use crate::model::{BusId, InsertId, SceneId, Track, TrackId};
+use crate::projects::Named;
 
 use super::sounds::{self, Sound};
 use super::voice;
@@ -264,7 +265,7 @@ fn project(
             ));
         }
         "checkpoint_project" | "duplicate_project" => {
-            let target = text_arg(args, "name")?;
+            let target = Named::parse(args)?;
             crate::projects::file::valid_name(&target)?;
             match name {
                 "checkpoint_project" => Effect::CheckpointProject { name: target },
@@ -272,7 +273,7 @@ fn project(
             }
         }
         "open_project" => {
-            let name = text_arg(args, "name")?;
+            let name = Named::parse(args)?;
             if !projects.list()?.iter().any(|listed| listed.name == name) {
                 return Err(format!(
                     "there is no project named \"{name}\"; list_projects lists them"
@@ -280,6 +281,7 @@ fn project(
             }
             Effect::OpenProject { name }
         }
+        _ if !args.is_empty() => return Err(format!("{name} takes no arguments")),
         _ => Effect::NewProject,
     };
     stage.effects.push(effect);
@@ -734,6 +736,9 @@ fn read(
     let query = args.get("query").and_then(Value::as_str);
     Some(match name {
         "get_project" => Ok(summarize(project, perf, None)),
+        LIST_PROJECTS if stage.scope == Scope::Producer && !args.is_empty() => {
+            Err(format!("{name} takes no arguments"))
+        }
         LIST_PROJECTS if stage.scope == Scope::Producer => list_projects(world),
         "get_track" => track_arg(args).and_then(|id| match project.track(id) {
             Some(_) => Ok(summarize(project, perf, Some(id))),

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::command::Author;
 use crate::conductor;
@@ -63,6 +63,23 @@ pub struct Listed {
     pub name: String,
     pub modified: u64,
     pub error: Option<String>,
+}
+
+/// The arguments of every request that names a project or a checkpoint, over
+/// HTTP, MCP and from the Producer: the name exactly as given, nothing else.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Named {
+    pub name: String,
+}
+
+impl Named {
+    /// The name in `args`, or why they are not just a name.
+    pub fn parse(args: &serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+        serde_json::from_value::<Self>(args.clone().into())
+            .map(|named| named.name)
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone)]

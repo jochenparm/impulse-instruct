@@ -13,16 +13,9 @@ use serde_json::{Value, json};
 
 use crate::command::Author;
 use crate::conductor::Handle;
-use crate::projects::Handle as Projects;
+use crate::projects::{Handle as Projects, Named};
 
 type Shared = Extension<Option<Projects>>;
-
-/// The body of every route that names a project or a checkpoint.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Named {
-    name: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
