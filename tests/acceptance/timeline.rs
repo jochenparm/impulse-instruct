@@ -745,6 +745,23 @@ fn play_from_first_beat(app: &App) -> u64 {
     })
 }
 
+fn with_queued_replacement(app: &App, track: u64, clip: u64, len: u32, interact: impl FnOnce()) {
+    let http = app.http.clone();
+    let url = app.url("/api/cmd");
+    std::thread::scope(|scope| {
+        let request = scope.spawn(move || {
+            let tx = json!({"at":"next_bar","cmds":[
+                {"cmd":"remove_placement","track":track,"start":0},
+                {"cmd":"place_clip","clip":clip,"start":0,"len":len}
+            ]});
+            let reply = http.post(url).send_json(tx).expect("queue replacement");
+            assert_eq!(reply.status(), 200);
+        });
+        interact();
+        request.join().expect("next-bar command");
+    });
+}
+
 #[test]
 #[ignore = "clicks a Timeline slot before and after its queued replacement lands"]
 fn ci_next_timeline_same_slot_preview() {
@@ -772,17 +789,7 @@ fn ci_next_timeline_same_slot_preview() {
         );
     };
     let landing = format!("API · bar {} · in ", play_from_first_beat(&app) + 1);
-    let http = app.http.clone();
-    let url = app.url("/api/cmd");
-    std::thread::scope(|scope| {
-        let request = scope.spawn(move || {
-            let tx = json!({"at":"next_bar","cmds":[
-                {"cmd":"remove_placement","track":track,"start":0},
-                {"cmd":"place_clip","clip":b,"start":0,"len":len}
-            ]});
-            let reply = http.post(url).send_json(tx).expect("queue replacement");
-            assert_eq!(reply.status(), 200);
-        });
+    with_queued_replacement(&app, track, b, len, || {
         let tree = app.until("replacement queued for the next bar", 8.0, |app| {
             let tree = app.tree();
             tree.by_id("timeline.upcoming")?
@@ -821,7 +828,6 @@ fn ci_next_timeline_same_slot_preview() {
             tree.by_id(&detail_b).is_none(),
             "clicking the preview selected B"
         );
-        request.join().expect("next-bar command");
     });
     let landed = app.until("Replacement B takes over the live slot", 8.0, |app| {
         let tree = app.tree();
@@ -837,4 +843,63 @@ fn ci_next_timeline_same_slot_preview() {
     app.click(&landed);
     assert_eq!(app.by_id(&detail_b).value.as_deref(), Some("Replacement B"));
     app.click(&app.by_id("transport.stop"));
+}
+
+#[test]
+#[ignore = "holds a horizontal Timeline range while a preview above it lands"]
+fn ci_next_timeline_range_across_preview_landing() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    app.click(&app.by_id("view.timeline"));
+    let [top, middle, lower] = ["Top", "Middle", "Lower"].map(|name| {
+        command(&app, json!({"cmd":"add_track","name":name}))["created"][0]["track"]
+            .as_u64()
+            .unwrap()
+    });
+    let (_, a) = part(&app, top, 7, "Original", &[36]);
+    let (_, b) = part(&app, top, 7, "Replacement", &[72]);
+    let len = 4 * 3840;
+    command(
+        &app,
+        json!({"cmd":"place_clip","clip":a,"start":0,"len":len}),
+    );
+    let middle_lane = format!("timeline.track.{middle}.lane");
+    let lower_lane = format!("timeline.track.{lower}.lane");
+    let range = |track| format!("timeline.track.{track}.range");
+    let preview = format!("timeline.preview.{top}.0");
+    let live = format!("timeline.placement.{top}.0");
+    play_from_first_beat(&app);
+    with_queued_replacement(&app, top, b, len, || {
+        let lane = app.until("middle lane below the queued clip", 8.0, |app| {
+            let tree = app.tree();
+            tree.by_id(&preview)?;
+            tree.by_id(&middle_lane).cloned()
+        });
+        app.drag_then(&lane, 140.0, 0.0, || {
+            assert!(app.tree().by_id(&preview).is_some(), "drag began too late");
+            app.until("replacement lands during the drag", 8.0, |app| {
+                let tree = app.tree();
+                (tree.by_id(&preview).is_none() && tree.by_id(&live)?.name() == Some("Replacement"))
+                    .then_some(())
+            });
+        });
+    });
+    let tree = app.tree();
+    assert!(
+        tree.by_id(&range(lower)).is_none(),
+        "horizontal drag selected Lower"
+    );
+    assert!(
+        tree.by_id(&range(top)).is_none(),
+        "horizontal drag selected Top"
+    );
+    app.click(&app.by_id("transport.stop"));
+
+    let from = app.by_id(&middle_lane);
+    let dy = app.by_id(&lower_lane).center().unwrap().1 - from.center().unwrap().1;
+    app.drag(&from, 140.0, dy);
+    let tree = app.tree();
+    assert!(tree.by_id(&range(middle)).is_some());
+    assert!(tree.by_id(&range(lower)).is_some());
+    assert!(tree.by_id(&range(top)).is_none());
 }
