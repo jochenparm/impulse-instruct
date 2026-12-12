@@ -291,3 +291,92 @@ fn undoing_an_agent_card_cannot_take_back_a_later_edit() {
     );
     assert_eq!(handle.view().session.project.tempo.bpm, 105.0);
 }
+
+#[test]
+fn guarded_agent_card_undo_refuses_a_later_deferred_sound() {
+    use crate::command::{Command, Session};
+    use crate::conductor::spawn;
+    use crate::engine::supervisor::{SettledState, SlotKey};
+    use crate::model::TrackId;
+    use crate::projects::journal::{JournalEvent, LARGE_STATE_BYTES};
+    use std::{sync::Arc, time::Duration};
+
+    let wait = Duration::from_secs(3);
+    let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    let (journal, events) = crossbeam_channel::unbounded();
+    handle.attach_journal(journal);
+    handle.sound_engine(7);
+    let submit = |author, label, commands| {
+        handle
+            .submit(super::journal_tests::tx_by(author, label, commands))
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap()
+    };
+    submit(
+        Author::User,
+        "Add synth",
+        vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("synth".into()),
+            },
+        ],
+    );
+    let agent = submit(
+        Author::Agent("Producer".into()),
+        "Slow down",
+        vec![Command::SetTempo { bpm: 105.0 }],
+    );
+    let shown = handle.view();
+    assert_eq!(shown.undo.as_deref(), Some("Slow down"));
+
+    let bytes = vec![2; LARGE_STATE_BYTES + 1];
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    handle.settled_sound(SettledState {
+        engine_instance: 7,
+        epoch: shown.epoch(),
+        revision: agent.rev,
+        sequence: 1,
+        slot,
+        slot_instance: 1,
+        plugin: "synth".into(),
+        previous: Some(Arc::from([1u8])),
+        bytes: None,
+        deferred: Some(Arc::from(bytes.as_slice())),
+    });
+
+    let result = handle
+        .undo_when_at(Some(agent.rev))
+        .recv_timeout(wait)
+        .unwrap();
+    let view = handle
+        .prepare_boundary(Some(shown.epoch()))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.session.project.tempo.bpm, 105.0);
+    assert_eq!(
+        (
+            result.as_deref(),
+            view.undo.as_deref(),
+            view.redo.as_deref()
+        ),
+        (None, Some("Sound of Bass (1 change)"), None),
+        "the card must refuse an intervening sound change and keep it applied"
+    );
+    let saved = events
+        .try_iter()
+        .find_map(|e| match e {
+            JournalEvent::Landed {
+                step: Some(step), ..
+            } if step.id == view.current_step => step.sounds,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(saved.seeds(), vec![(slot, "synth".to_owned(), bytes)]);
+}
