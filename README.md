@@ -117,6 +117,7 @@ Kapellmeister is at 0.9. What it does not do:
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
 - Only one Kapellmeister can start with a given data folder at a time. Close it before starting another instance there.
+- Changes to a plugin sound larger than 1 MiB are kept as one history step per checkpoint, move through history, project switch or close.
 - A change inside a plugin that the plugin does not report to the host is written with the project's next checkpoint, switch to another project or exit, not on its own.
 - Plugin chains run on more than one core only with a udev rule that you install once (see Build and run).
 - Over network MIDI, `rtpmidid` drops Song Position Pointer.

@@ -61,13 +61,17 @@ fn redo_restores_an_instrument_but_a_reused_track_starts_and_reopens_with_its_ow
     );
     ready(&mut rig);
     let epoch = rig.handle.view().epoch();
+    let initial = rig.supervisor.state(TRACK).unwrap();
     let old = sine_state(0.25, 1.0);
     rig.supervisor.set_state(TRACK, old.clone()).unwrap();
     projects.checkpoint("Lead patch", Author::User).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), old);
 
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), initial);
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
     absent(&mut rig);
+    assert!(rig.handle.redo().recv_timeout(wait).unwrap().is_some());
     assert!(rig.handle.redo().recv_timeout(wait).unwrap().is_some());
     ready(&mut rig);
     assert_eq!(
@@ -76,6 +80,7 @@ fn redo_restores_an_instrument_but_a_reused_track_starts_and_reopens_with_its_ow
         "Redo lost Lead's sound"
     );
 
+    assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
     assert!(rig.handle.undo().recv_timeout(wait).unwrap().is_some());
     absent(&mut rig);
     assert_eq!(
