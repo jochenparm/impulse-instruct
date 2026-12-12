@@ -286,3 +286,48 @@ pub(super) fn segments(ui: &mut Ui, current: u32, length: u32) {
             .rect_filled(segment, tokens::RADIUS_MARKER, color);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{command::Session, ui::next::screen_tests::Screen};
+    use egui::{Panel, vec2};
+
+    #[test]
+    fn a_long_owes_list_leaves_extend_and_hold_on_screen_at_800_by_500() {
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let view = handle.view();
+        let (agent, _sent) = agent::Handle::detached();
+        agent.show(|s| {
+            s.jam = true;
+            s.sections = Some(jam::Sections {
+                can_adjust: true,
+                switch_bar: 8,
+                owed: (1..=40).map(|n| format!("Percussionist {n}")).collect(),
+                ..jam::Sections::default()
+            });
+        });
+        let mut band = Band::default();
+        let screen = Screen::new(vec2(800.0, 500.0));
+        // The window's header, then the band rail at its widest for 800 points.
+        let mut draw = || {
+            screen.frame(vec![], |root| {
+                Panel::top("header")
+                    .exact_size(tokens::TOP_HEIGHT + 2.0 * tokens::SPACE_XS)
+                    .show(root, |_| {});
+                Panel::right("band")
+                    .default_size(tokens::BAND_WIDTH)
+                    .size_range(*tokens::BAND_LIMITS.start()..=800.0 / 3.0)
+                    .frame(style::panel())
+                    .show(root, |ui| band.show(ui, &handle, &agent, &view));
+            })
+        };
+        // The Jam card's panel takes its measured height from the frame before.
+        draw();
+        let shown = draw();
+        for id in ["band.jam.extend", "band.jam.hold", "band.jam.owed"] {
+            let rect = shown[id].rect;
+            assert!(rect.bottom() <= 500.0, "{id} ends at {}", rect.bottom());
+        }
+    }
+}
