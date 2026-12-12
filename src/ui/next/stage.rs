@@ -10,7 +10,7 @@ use crate::{
     command::Author,
     conductor::View,
     engine::supervisor::{Level, ListenPoint},
-    model::{Clip, Project, Scene, Track},
+    model::{Clip, Project, Scene, SceneId, Track},
     ui::probe,
 };
 
@@ -202,7 +202,10 @@ fn scene_name<'a>(scene: Option<&'a Scene>, fallback: &'a str) -> &'a str {
 
 impl Stage<'_> {
     fn current_scene(&self) -> Option<&Scene> {
-        self.project.scene(self.band.sections.as_ref()?.current?)
+        let jam = self.band.sections.as_ref()?.current;
+        // What sounds, whoever launched it; the jam's own until a switch lands.
+        self.project
+            .scene(sounding(self.view, self.project, self.tick, jam).or(jam)?)
     }
 
     fn next_scene(&self) -> Option<&Scene> {
@@ -568,6 +571,25 @@ impl Stage<'_> {
     }
 }
 
+/// The scene that sounds at `tick`: each of its clips has landed and plays.
+/// Of several, the one launched last, then the jam's own, then the fullest.
+fn sounding(view: &View, project: &Project, tick: u64, jam: Option<SceneId>) -> Option<SceneId> {
+    project
+        .scenes
+        .iter()
+        .filter_map(|scene| {
+            let launches = scene.clips.iter().map(|(track, clip)| {
+                view.active_at(*track, tick)
+                    .filter(|a| a.clip == *clip && a.launch <= tick)
+                    .map(|a| a.launch)
+            });
+            let last = launches.collect::<Option<Vec<_>>>()?.into_iter().max()?;
+            Some((last, jam == Some(scene.id), scene.clips.len(), scene.id))
+        })
+        .max()
+        .map(|(.., id)| id)
+}
+
 fn last_change<'a>(view: &'a View, name: &str) -> Option<&'a str> {
     view.history[..view.history_cursor]
         .iter()
@@ -692,6 +714,74 @@ mod tests {
             devices: Default::default(),
             band: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_current_section_is_what_sounds_once_its_bar_line_passes() {
+        use crate::{
+            agent::jam::Sections,
+            command::{At, Session, Transaction},
+            ui::next::screen_tests::Screen,
+        };
+        use serde_json::json;
+        const BAR: f64 = 3840.0;
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Session::default(), Box::new(|_| true));
+        let submit = |at, cmds| {
+            let cmds = serde_json::from_value(cmds).unwrap();
+            let label = "test".into();
+            let tx = Transaction {
+                author: Author::User,
+                label,
+                at,
+                cmds,
+            };
+            handle.submit(tx).recv().unwrap().unwrap();
+        };
+        // Drums 0 plays clip 1 of scene A 4; B 5 and C 6 hold clips 2 and 3, D 7 nothing.
+        submit(
+            At::Now,
+            json!([
+                { "cmd": "add_track", "name": "Drums" },
+                { "cmd": "add_clip", "track": 0 },
+                { "cmd": "add_clip", "track": 0 },
+                { "cmd": "add_clip", "track": 0 },
+                { "cmd": "add_scene", "name": "A" },
+                { "cmd": "set_scene_clip", "scene": 4, "track": 0, "clip": 1 },
+                { "cmd": "add_scene", "name": "B" },
+                { "cmd": "set_scene_clip", "scene": 5, "track": 0, "clip": 2 },
+                { "cmd": "add_scene", "name": "C" },
+                { "cmd": "set_scene_clip", "scene": 6, "track": 0, "clip": 3 },
+                { "cmd": "add_scene", "name": "D" },
+                { "cmd": "launch_scene", "scene": 4 },
+                { "cmd": "play" },
+            ]),
+        );
+        // The jam switches to B on the bar line; the user launches C for the same one.
+        handle.shared().clock.set(true, BAR - 100.0);
+        submit(At::NextBar, json!([{ "cmd": "launch_scene", "scene": 5 }]));
+        submit(At::NextBar, json!([{ "cmd": "launch_scene", "scene": 6 }]));
+        let (agent, _sent) = agent::Handle::detached();
+        let workspace = workspace(&handle, agent);
+        let screen = Screen::new(vec2(1000.0, 700.0));
+        let stage = |tick, current, next| {
+            handle.shared().clock.set(true, tick);
+            workspace.agent.show(|s| {
+                s.jam = true;
+                s.sections = Some(Sections {
+                    current: Some(SceneId(current)),
+                    next: Some(SceneId(next)),
+                    switch_bar: 1,
+                    ..Sections::default()
+                });
+            });
+            let view = handle.view();
+            let shown = screen.frame(vec![], |ui| show(ui, &workspace, &view));
+            let name = |id: &str| shown[id].label.clone().unwrap();
+            (name("stage.current"), name("stage.next"))
+        };
+        assert_eq!(stage(BAR - 50.0, 4, 5), ("A".into(), "B".into()));
+        assert_eq!(stage(BAR + 10.0, 5, 7), ("C".into(), "D".into()));
     }
 
     #[test]

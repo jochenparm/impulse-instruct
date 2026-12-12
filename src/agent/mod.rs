@@ -302,6 +302,10 @@ impl Handle {
         let status = Arc::default();
         (Self { inputs, status }, sent)
     }
+
+    pub(crate) fn show(&self, change: impl FnOnce(&mut Status)) {
+        change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// What a Producer prompt turn carries over to the next.
