@@ -13,6 +13,8 @@ use egui::{
 #[derive(Default)]
 struct Handoff {
     owner: Option<(PointerButton, Handle, u64)>,
+    dragged_child: Option<(PointerButton, Id)>,
+    ignored_presses: [bool; egui::NUM_POINTER_BUTTONS],
     painted: Vec<(Id, Rect)>,
     painted_project: Option<(Handle, u64)>,
     pending: VecDeque<(Event, Option<Id>)>,
@@ -37,10 +39,20 @@ pub(super) fn painted(rail: &Response, handle: &Handle, epoch: u64) -> Rect {
 
 /// egui clears its native drag on any button release. Only the original,
 /// still-displayed control may reclaim it while the initiating button stays down.
+/// A slider combines the rail and number field responses. The stopped child
+/// owns the drag even when the combined response carries the other child's ID.
 pub(super) fn continue_drag(rail: &Response, owner: Option<PointerButton>) {
     if let Some(owner) = owner
+        && rail.dragged_by(owner)
+        && let Some(child) = rail.ctx.dragged_id()
+        && rail.ctx.viewport_id() == ViewportId::ROOT
+    {
+        rail.ctx.plugin_or_default::<Handoff>().lock().dragged_child = Some((owner, child));
+    }
+    if let Some(owner) = owner
         && rail.enabled()
-        && rail.ctx.drag_stopped_id() == Some(rail.id)
+        && rail.drag_stopped()
+        && let Some(child) = rail.ctx.drag_stopped_id()
         && rail.ctx.dragged_id().is_none()
         && rail.ctx.input(|i| {
             i.focused
@@ -50,7 +62,7 @@ pub(super) fn continue_drag(rail: &Response, owner: Option<PointerButton>) {
                 && !i.pointer.button_released(owner)
         })
     {
-        rail.ctx.set_dragged_id(rail.id);
+        rail.ctx.set_dragged_id(child);
     }
 }
 
@@ -109,7 +121,7 @@ impl Plugin for Handoff {
         "Studio slider handoff"
     }
 
-    fn input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
         if input.viewport_id != ViewportId::ROOT {
             return;
         }
@@ -130,6 +142,7 @@ impl Plugin for Handoff {
             });
             input.events.splice(..0, lifecycle);
             owner = None;
+            self.dragged_child = None;
         }
         let rail_press = |e: &Event| match e {
             Event::PointerButton {
@@ -155,6 +168,31 @@ impl Plugin for Handoff {
             self.next_gesture_step(input);
             if !self.pending.is_empty() {
                 self.owner = owner;
+            }
+        }
+        // DragValue resets its fractional movement on *any* button edge and a
+        // primary click enters text mode. Keep unrelated edges out of an
+        // active drag. A button can still carry motion, so deliver its position.
+        let drag = self.dragged_child.take().filter(|(button, child)| {
+            ctx.dragged_id() == Some(*child)
+                && ctx.input(|i| i.focused && i.pointer.button_down(*button))
+        });
+        for event in &mut input.events {
+            if let Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } = *event
+            {
+                let ignored = &mut self.ignored_presses[button as usize];
+                if pressed {
+                    *ignored = drag.is_some_and(|(owner, _)| owner != button);
+                }
+                if *ignored {
+                    *event = Event::PointerMoved(pos);
+                    *ignored = pressed;
+                }
             }
         }
         self.painted.clear();
