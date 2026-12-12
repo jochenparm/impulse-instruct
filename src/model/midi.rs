@@ -62,6 +62,15 @@ impl MidiLane {
         if self == Self::Program && point.shape != MidiShape::Step {
             return Err("a MIDI program change must be a step".into());
         }
+        if let Some(ramp) = point.ramp
+            && (point.shape != MidiShape::Linear
+                || !self.range().contains(&ramp.from)
+                || !self.range().contains(&ramp.to)
+                || ramp.offset >= ramp.len
+                || ramp.value(0) != point.value)
+        {
+            return Err(format!("invalid cut ramp for {self}"));
+        }
         Ok(())
     }
 
@@ -90,27 +99,68 @@ pub struct MidiPoint {
     /// Pitch bend uses -8192..=8191 with zero at centre. Other lanes use 0..=127.
     pub value: i16,
     /// How to reach the next point in this lane. Programs always step.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::modulation::null_as_default")]
     pub shape: MidiShape,
+    // Keep the source line when a cut falls between two integer MIDI values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    ramp: Option<Ramp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Ramp {
+    from: i16,
+    to: i16,
+    len: u32,
+    offset: u32,
+}
+
+impl Ramp {
+    fn value(self, elapsed: u32) -> i16 {
+        let t = i64::from(self.offset + elapsed);
+        let len = i64::from(self.len);
+        let value = i64::from(self.from) * (len - t) + i64::from(self.to) * t;
+        (value as f64 / len as f64).round() as i16
+    }
 }
 
 impl MidiPoint {
-    /// Chase an ordered lane without inventing a value before its first point.
-    pub(crate) fn at(points: &[Self], tick: u32) -> Option<Self> {
-        let next = points.partition_point(|p| p.tick <= tick);
-        let last = *points.get(next.checked_sub(1)?)?;
-        let value = match (last.shape, points.get(next)) {
-            (MidiShape::Linear, Some(to)) => {
-                let part = f64::from(tick - last.tick) / f64::from(to.tick - last.tick);
-                (f64::from(last.value) + part * f64::from(to.value - last.value)).round() as i16
-            }
-            _ => last.value,
-        };
-        Some(Self {
+    pub fn new(tick: u32, value: i16, shape: MidiShape) -> Self {
+        Self {
             tick,
             value,
-            ..last
-        })
+            shape,
+            ramp: None,
+        }
+    }
+
+    fn line(self, next: Self) -> Ramp {
+        let len = next.tick - self.tick;
+        self.ramp
+            .filter(|r| len <= r.len - r.offset && r.value(len) == next.value)
+            .unwrap_or(Ramp {
+                from: self.value,
+                to: next.value,
+                len,
+                offset: 0,
+            })
+    }
+
+    /// Chase an ordered lane without inventing a value before its first point.
+    pub fn at(points: &[Self], tick: u32) -> Option<Self> {
+        let next = points.partition_point(|p| p.tick <= tick);
+        let last = *points.get(next.checked_sub(1)?)?;
+        if let (MidiShape::Linear, Some(&to)) = (last.shape, points.get(next)) {
+            let mut line = last.line(to);
+            line.offset += tick - last.tick;
+            return Some(Self {
+                tick,
+                value: line.value(0),
+                ramp: Some(line),
+                ..last
+            });
+        }
+        Some(Self::new(tick, last.value, MidiShape::Step))
     }
 }
 
