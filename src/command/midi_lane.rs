@@ -67,6 +67,23 @@ pub(super) fn transpose_pressure(
     Ok(())
 }
 
+/// A split moves even the dormant tail of a shortened clip into the second half.
+pub(super) fn tail(clip: &Clip, at: u32) -> Vec<MidiEvent> {
+    let mut events = Vec::new();
+    for (lane, points) in clip.midi_lanes() {
+        let first = points.partition_point(|p| p.tick < at);
+        let chase = (points.get(first).is_none_or(|p| p.tick != at))
+            .then(|| MidiPoint::at(&points, at))
+            .flatten();
+        for mut point in chase.into_iter().chain(points[first..].iter().copied()) {
+            point.tick -= at;
+            events.push(MidiEvent { lane, point });
+        }
+    }
+    events.sort_unstable_by_key(MidiEvent::order);
+    events
+}
+
 /// Materialize a clip slice at its destination, including partial loop passes.
 pub(super) fn region(clip: &Clip, offset: u32, mut len: u32, mut dest: u32) -> Vec<MidiEvent> {
     if clip.midi.is_empty() {
@@ -82,12 +99,9 @@ pub(super) fn region(clip: &Clip, offset: u32, mut len: u32, mut dest: u32) -> V
             let first = points.partition_point(|p| p.tick < start);
             let after = points.partition_point(|p| p.tick < end);
             let at = events.len();
-            let event = |point: MidiPoint| MidiEvent {
-                lane,
-                point: MidiPoint {
-                    tick: dest + (point.tick - start),
-                    ..point
-                },
+            let event = |mut point: MidiPoint| {
+                point.tick = dest + (point.tick - start);
+                MidiEvent { lane, point }
             };
             if first > 0 && points.get(first).is_none_or(|p| p.tick != start) {
                 events.push(event(MidiPoint::at(points, start).unwrap()));
@@ -99,13 +113,12 @@ pub(super) fn region(clip: &Clip, offset: u32, mut len: u32, mut dest: u32) -> V
             // End a cut ramp here so it cannot interpolate into a gap or the next clip.
             if last.point.shape == MidiShape::Linear {
                 if after < points.len() && last.point.tick < dest + count - 1 {
-                    let point = MidiPoint::at(points, end - 1).unwrap();
-                    events.push(event(MidiPoint {
-                        shape: MidiShape::Step,
-                        ..point
-                    }));
+                    let tick = start + (last.point.tick - dest);
+                    *last = event(MidiPoint::at(points, tick).unwrap());
+                    let value = MidiPoint::at(points, end - 1).unwrap().value;
+                    events.push(event(MidiPoint::new(end - 1, value, MidiShape::Step)));
                 } else {
-                    last.point.shape = MidiShape::Step;
+                    last.point = MidiPoint::new(last.point.tick, last.point.value, MidiShape::Step);
                 }
             }
         }

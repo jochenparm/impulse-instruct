@@ -264,3 +264,80 @@ fn joining_respects_offsets_trims_repeats_and_the_gap_between_placements() {
     let end = joined.midi_lane(Control { controller: 2 }).nth(3).unwrap();
     assert_eq!(end.shape, crate::model::MidiShape::Step);
 }
+
+#[test]
+fn cut_ramps_keep_every_pedal_transition_and_signed_bend_through_join_and_reopen() {
+    use crate::model::{MidiLane::*, MidiPoint};
+    let s = edit(
+        keys(),
+        json!([
+            set(
+                json!({"kind":"cc","controller":64}),
+                json!([{"tick":0,"value":63,"shape":"linear"},{"tick":960,"value":64}])
+            ),
+            set(
+                json!({"kind":"pitch_bend"}),
+                json!([{"tick":0,"value":8191,"shape":"linear"},{"tick":960,"value":-8192}])
+            ),
+        ]),
+    );
+    let cut = edit(
+        s.clone(),
+        json!([
+            {"cmd":"split_clip","clip":1,"at":600},
+            {"cmd":"split_clip","clip":1,"at":360}
+        ]),
+    );
+    let joined = edit(
+        s.clone(),
+        json!([
+            {"cmd":"place_clip","clip":1,"start":0,"offset":360,"len":600},
+            {"cmd":"place_clip","clip":1,"start":720,"offset":0,"len":600},
+            {"cmd":"join_placements","track":0,"from":0,"to":720}
+        ]),
+    );
+    let content = Content::of(&joined.project, &joined.perf, vec![]);
+    let read = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(read, content);
+    for lane in [Control { controller: 64 }, PitchBend] {
+        let values = |s: &Session, clip, from, len| {
+            let points: Vec<_> = s
+                .project
+                .clip(ClipId(clip))
+                .unwrap()
+                .1
+                .midi_lane(lane)
+                .collect();
+            (from..from + len)
+                .map(|t| MidiPoint::at(&points, t).unwrap().value)
+                .collect::<Vec<_>>()
+        };
+        let original = values(&s, 1, 0, 960);
+        if lane == (Control { controller: 64 }) {
+            assert_eq!(original[479..481], [63, 64]);
+        }
+        assert_eq!(values(&cut, 1, 0, 360), original[..360]);
+        assert_eq!(values(&cut, 3, 0, 240), original[360..600]);
+        assert_eq!(values(&cut, 2, 0, 360), original[600..]);
+        assert_eq!(values(&joined, 2, 0, 600), original[360..]);
+        assert_eq!(values(&joined, 2, 720, 600), original[..600]);
+    }
+}
+
+#[test]
+fn a_program_beyond_the_shortened_loop_moves_to_the_right_half() {
+    use crate::model::{MidiLane::Program, MidiShape};
+    let s = edit(
+        keys(),
+        json!([
+            set(json!({"kind":"program"}), json!([{"tick":3200,"value":23,"shape":null}])),
+            {"cmd":"set_clip_length","clip":1,"len":1920},
+            {"cmd":"split_clip","clip":1,"at":960},
+            {"cmd":"set_clip_length","clip":2,"len":2880}
+        ]),
+    );
+    assert!(points(&s, 1, Program).is_empty());
+    assert_eq!(points(&s, 2, Program), [(2240, 23)]);
+    let p = s.project.clip(ClipId(2)).unwrap().1.midi[0].point;
+    assert_eq!(p.shape, MidiShape::Step);
+}

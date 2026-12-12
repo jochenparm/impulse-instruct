@@ -290,7 +290,7 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         notes: Arc::new(after.into_iter().map(moved).collect()),
         next_note: clip.next_note,
         automation: lanes.collect(),
-        midi: Arc::new(super::midi_lane::region(clip, at, clip.len - at, 0)),
+        midi: Arc::new(super::midi_lane::tail(clip, at)),
     };
     let first = Clip {
         len: at,
