@@ -584,13 +584,6 @@ impl App {
         })
     }
 
-    /// The control named `name` closest to the one named `anchor`.
-    pub fn near(&self, name: &str, anchor: &str) -> Node {
-        self.until(&format!("{name:?} near {anchor:?}"), 10.0, |a| {
-            a.tree().near(name, anchor).cloned()
-        })
-    }
-
     fn window(&self) -> u32 {
         if let Some(window) = self.window.get() {
             return window;

@@ -8,8 +8,8 @@ use serde_json::json;
 use crate::app::{App, Opts, PluginWindow, Signal};
 use crate::step01_surge::{a4_clip, heard};
 use crate::step02::{
-    GLOBAL_VOLUME, SURGE_SIZE, held, labels_since, live_and_assumed, newest, same, surge,
-    surge_drawn, track_with, until_running,
+    GLOBAL_VOLUME, SURGE_SIZE, add_track, held, labels_since, live_and_assumed, load_instrument,
+    newest, open_editor, same, surge, surge_drawn, until_running,
 };
 
 const VOLUME: &str = "Global Volume";
@@ -19,8 +19,8 @@ const DRAG: (i32, i32) = (-100, 0);
 
 /// Surge XT's own window for the first track, open and painted.
 fn editor(app: &App) -> PluginWindow {
-    app.click(&app.find("Open editor"));
-    app.find("Close editor");
+    app.click(&app.by_id("track.0.select"));
+    open_editor(app);
     let win = app.plugin_window("Track 1: Surge XT");
     assert_eq!(
         win.size, SURGE_SIZE,
@@ -84,11 +84,11 @@ fn restored(app: &App, (id, value): (u64, f64), level: f32, shot: &str) {
 /// and restarted.
 fn surge_state(bundle: &str, shot: &str) {
     let app = App::start(Opts {
-        ui: "classic",
         plugins: vec![surge(bundle)],
         ..Opts::default()
     });
-    track_with(&app, "Surge XT");
+    add_track(&app);
+    load_instrument(&app, "Surge XT");
     a4_clip(&app);
     let full = heard(&app, &format!("{shot}-full"));
     let win = editor(&app);

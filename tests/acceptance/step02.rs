@@ -34,18 +34,6 @@ pub fn labels_since(app: &App, rev: u64) -> Vec<String> {
         .collect()
 }
 
-/// "+ Track" in the window, with `instrument` chosen for it and running.
-pub fn track_with(app: &App, instrument: &str) {
-    app.click(&app.find("+ Track"));
-    app.until("the window's new track", 10.0, |a| {
-        let (_, view) = a.get("/api/project");
-        (view["project"]["tracks"].as_array()?.len() == 1).then_some(())
-    });
-    app.click(&app.near("None", "INSTRUMENT"));
-    app.click(&app.find(instrument));
-    until_running(app, instrument);
-}
-
 pub fn add_track(app: &App) {
     app.click(&app.by_id("track.add"));
     app.until("the window's new track", 10.0, |a| {
@@ -77,7 +65,7 @@ pub fn load_instrument(app: &App, instrument: &str) {
     until_running(app, instrument);
 }
 
-fn open_editor(app: &App) {
+pub fn open_editor(app: &App) {
     let open = app.by_id("device.0.editor");
     assert_eq!(open.name(), Some("Open editor"));
     app.click(&open);
