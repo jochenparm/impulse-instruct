@@ -21,23 +21,27 @@ XAUTHORITY=$(mktemp -t kapellmeister-xauth.XXXXXXXX)
 export XAUTHORITY
 server=
 wm=
-stop_server() {
+# SIGTERM process $1, then SIGKILL it if it still runs after $2 polls of 50 ms.
+terminate() {
   local poll
+  kill "$1" 2>/dev/null || return 0
+  for ((poll = 0; poll < $2; poll++)); do
+    kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  kill -KILL "$1" 2>/dev/null || true
+}
+stop_server() {
   if [[ -z "$server" ]]; then return 0; fi
-  if kill "$server" 2>/dev/null; then
-    # Give Xvfb time to remove its socket and lock before forcing a stuck start to end.
-    for ((poll = 0; poll < 20; poll++)); do
-      kill -0 "$server" 2>/dev/null || break
-      sleep 0.05
-    done
-    if (( poll == 20 )); then kill -KILL "$server" 2>/dev/null || true; fi
-  fi
+  # Give Xvfb time to remove its socket and lock before forcing a stuck start to end.
+  terminate "$server" 20
   server_status=0
   wait "$server" || server_status=$?
   server=
 }
 cleanup() {
-  if [[ -n "$wm" ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
+  # A window manager that ignores SIGTERM must not keep the command from ending.
+  if [[ -n "$wm" ]]; then terminate "$wm" 60; wait "$wm" 2>/dev/null || true; fi
   stop_server
   rm -f -- "$XAUTHORITY"
 }
@@ -75,7 +79,7 @@ xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
 openbox --sm-disable >&2 &
 wm=$!
 deadline=$((SECONDS + 10))
-until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'; do
+until timeout 2 xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'; do
   if ! kill -0 "$wm" 2>/dev/null || (( SECONDS >= deadline )); then
     echo "Openbox did not become ready on $DISPLAY" >&2
     exit 1
