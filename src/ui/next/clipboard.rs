@@ -200,10 +200,9 @@ impl Workspace {
         let p = view.project_at(self.handle.clock().1);
         match &self.clipboard.payload {
             None => false,
-            Some(Payload::Clips { .. }) => match self.selection.clip_paste_track() {
-                Some(t) => p.track(t).is_some() && writable(p, t, None).is_some(),
-                None => true,
-            },
+            Some(Payload::Clips { entries, .. }) => {
+                paste::writable_clip_origin(p, &self.selection, entries).is_some()
+            }
             Some(_) => editor_destination(p, &self.selection)
                 .is_some_and(|(t, c, _)| writable(p, t.id, Some(c.id)).is_some()),
         }
