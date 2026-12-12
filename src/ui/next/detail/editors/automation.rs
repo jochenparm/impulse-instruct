@@ -54,6 +54,7 @@ impl Automation {
         zoom: &mut f32,
         selection: &mut super::EditSelection,
     ) {
+        let opened = std::mem::take(&mut self.select_on_open);
         selection.retain_clip_items(ctx.clip);
         let previous = self.lane.target();
         let Some(controls) = self.lane.controls(ui, ctx.track, ctx.clip, ctx.handle) else {
@@ -75,7 +76,7 @@ impl Automation {
                 tick.into_iter().collect(),
             );
         };
-        if std::mem::take(&mut self.select_on_open) || controls.picked {
+        if opened || controls.picked {
             pick(selection);
         } else if previous != Some(target)
             && matches!(&selection.items, crate::ui::next::selection::Items::Points { clip, target: lane, .. } if *clip == ctx.clip.id && Some(*lane) == previous)
