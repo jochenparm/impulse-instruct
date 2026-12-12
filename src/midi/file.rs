@@ -256,6 +256,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             notes: Arc::new(notes),
             next_note,
             automation: Vec::new(),
+            midi: Default::default(),
         }));
         track.timeline.push(Placement {
             clip,

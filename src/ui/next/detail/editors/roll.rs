@@ -865,6 +865,7 @@ mod tests {
                 len: 1920,
                 next_note: 3,
                 automation: vec![],
+                midi: Default::default(),
                 notes: vec![
                     note,
                     Note {
@@ -901,6 +902,7 @@ mod tests {
             len: 1920,
             next_note: 4,
             automation: vec![],
+            midi: Default::default(),
             notes: vec![
                 note,
                 Note {

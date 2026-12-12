@@ -46,7 +46,7 @@ const USER_ONLY: [&str; 7] = [
 ];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
-const PLAYER_COMMANDS: [&str; 21] = [
+const PLAYER_COMMANDS: [&str; 22] = [
     "add_clip",
     "add_notes",
     "duplicate_clip",
@@ -61,6 +61,7 @@ const PLAYER_COMMANDS: [&str; 21] = [
     "set_automation",
     "set_clip_length",
     "set_drum_map",
+    "set_midi_lane",
     "set_mix",
     "set_param",
     "set_scene_clip",

@@ -205,6 +205,7 @@ pub(super) fn join(
         next_note: notes.len() as u32 + 1,
         notes: Arc::new(notes),
         automation: Vec::new(),
+        midi: Default::default(),
     };
     project.next_id += 1;
     let t = track_mut(project, track);

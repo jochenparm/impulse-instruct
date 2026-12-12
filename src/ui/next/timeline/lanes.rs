@@ -579,6 +579,7 @@ mod tests {
             notes: std::sync::Arc::new(vec![note(1, 0, 40), note(2, 1920, 50)]),
             next_note: 3,
             automation: Vec::new(),
+            midi: Default::default(),
         };
         // The second half of a placement split at 1920: its own notes only.
         let second = Placement {

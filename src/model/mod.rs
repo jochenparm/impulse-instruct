@@ -9,6 +9,8 @@
 pub(crate) mod track_color;
 pub use track_color::TRACK_COLORS;
 pub(crate) use track_color::TrackColors;
+pub mod midi;
+pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};
@@ -134,6 +136,9 @@ pub struct Clip {
     /// Plugin parameters the clip moves while it plays, one per target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    /// Channel messages in playback order, shared by copies of this clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi: Arc<Vec<MidiEvent>>,
 }
 
 impl Clip {

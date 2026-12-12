@@ -257,6 +257,16 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
             ));
         }
     }
+    // As with parameter automation, shortening a loop retains later points.
+    for event in clip.midi.iter() {
+        event.lane.check()?;
+        event.lane.check_point(event.point)?;
+    }
+    if !clip.midi.windows(2).all(|p| p[0].order() < p[1].order()) {
+        return Err(
+            "MIDI points must be in playback order with one value per lane and tick".into(),
+        );
+    }
     for lane in &clip.automation {
         // Removing an insert leaves its lane dormant. Its ID is never reused.
         if let Some(insert) = lane.target.insert
