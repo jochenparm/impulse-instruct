@@ -2,6 +2,42 @@ use super::*;
 use crate::{command::Author, model::LockTarget};
 use egui::{Align2, FontId, Role, Sense, Shape, Stroke, StrokeKind, WidgetInfo};
 
+#[cfg(test)]
+mod launch_tests;
+
+#[derive(Clone)]
+struct CellLaunch {
+    cell: Cell,
+    allocation: Arc<()>,
+}
+
+impl PartialEq for CellLaunch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cell == other.cell && Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
+impl CellLaunch {
+    fn submit(self, frame: &Frame<'_>) {
+        let tx = frame.launch_transaction(
+            "Launch clip",
+            Command::LaunchClip {
+                clip: self.cell.clip,
+            },
+        );
+        frame.handle.submit_checked(
+            frame.view.epoch(),
+            tx,
+            "The scene cell changed",
+            move |project| {
+                self.cell
+                    .clip_in(project)
+                    .is_some_and(|clip| Arc::ptr_eq(&self.allocation, &clip.allocation))
+            },
+        );
+    }
+}
+
 #[derive(Clone, Default)]
 struct Miniature {
     source: Weak<Clip>,
@@ -429,9 +465,21 @@ pub(super) fn draw(
     if let Some(c) = current {
         let play = Rect::from_min_max(rect.min, pos2(rect.left() + t::SPACE_XL, rect.bottom()));
         let launch_id = format!("{id}.launch");
-        let target = (frame.view.epoch(), c.id);
-        // Keep the cell's public ID, but retire egui's pressed widget on reassignment.
-        let widget = ui.make_persistent_id((&launch_id, target));
+        let target = CellLaunch {
+            cell: Cell {
+                scene: Some(scene.id),
+                track: track.id,
+                clip: c.id,
+            },
+            allocation: Arc::clone(&c.allocation),
+        };
+        // A fresh allocation gets its own pointer target even when Undo reused its clip ID.
+        let widget = ui.make_persistent_id((
+            &launch_id,
+            frame.view.epoch(),
+            c.id,
+            Arc::as_ptr(&target.allocation),
+        ));
         let r = name_action(
             ui.interact(play, widget, Sense::click_and_drag()),
             &launch_id,
@@ -440,8 +488,8 @@ pub(super) fn draw(
         );
         let glyph = play.with_max_y(rect.top() + t::SPACE_XL);
         triangle(&ui, glyph, ink, active.is_some());
-        if kit::clicked_on(&r, target) {
-            frame.launch("Launch clip", Command::LaunchClip { clip: c.id });
+        if kit::clicked_on(&r, target.clone()) {
+            target.submit(frame);
         }
         body.min.x = play.right();
     }

@@ -13,15 +13,21 @@ pub(super) struct Cell {
 
 impl Cell {
     pub fn is_live(self, project: &Project) -> bool {
+        self.clip_in(project).is_some()
+    }
+
+    pub(super) fn clip_in(self, project: &Project) -> Option<&Clip> {
+        if let Some(scene) = self.scene
+            && project.scene(scene)?.clips.get(&self.track) != Some(&self.clip)
+        {
+            return None;
+        }
         project
-            .track(self.track)
-            .is_some_and(|track| track.clips.iter().any(|clip| clip.id == self.clip))
-            && self.scene.is_none_or(|scene| {
-                project
-                    .scene(scene)
-                    .and_then(|row| row.clips.get(&self.track))
-                    == Some(&self.clip)
-            })
+            .track(self.track)?
+            .clips
+            .iter()
+            .find(|c| c.id == self.clip)
+            .map(AsRef::as_ref)
     }
 
     fn cursor(self) -> Option<Cursor> {

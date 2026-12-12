@@ -133,17 +133,20 @@ impl Frame<'_> {
             None => self.handle.user(label, cmd),
         }
     }
-    fn launch_at(&self, label: &str, cmd: Command, open: Option<&super::context::Open>) {
+    fn launch_transaction(&self, label: &str, cmd: Command) -> Transaction {
         let mut cmds = vec![cmd];
         if !self.playing && matches!(cmds[0], Command::LaunchClip { .. }) {
             cmds.push(Command::Play);
         }
-        let tx = Transaction {
+        Transaction {
             author: Author::User,
             label: label.into(),
             at: self.at,
             cmds,
-        };
+        }
+    }
+    fn launch_at(&self, label: &str, cmd: Command, open: Option<&super::context::Open>) {
+        let tx = self.launch_transaction(label, cmd);
         match open {
             Some(target) => drop(target.submit(self.handle, tx)),
             None => self.handle.send(tx),
