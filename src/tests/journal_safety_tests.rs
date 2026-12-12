@@ -765,6 +765,7 @@ fn a_folder_of_3000_files_and_a_large_early_file_reads_back() {
         entry,
         opened: Some(states.clone()),
         restored: false,
+        step: None,
     };
     journal.sender().send(opened).unwrap();
     journal.flush(Duration::from_secs(120)).unwrap();
@@ -905,6 +906,7 @@ fn a_failed_read_at_start_keeps_the_history_and_waits() {
                     entry,
                     opened,
                     restored: false,
+                    step: None,
                 })
                 .unwrap();
         }
