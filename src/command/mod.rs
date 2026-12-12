@@ -542,8 +542,10 @@ pub enum Command {
     /// Join the track's placements from the one starting at tick `from` to
     /// the one starting at tick `to` into one new clip holding their notes
     /// as they sound (gaps stay silent, a note ends where its placement
-    /// does, a condition is decided for its pass), placed once in their
-    /// stead.  Their clips stay; clip automation is not carried over.
+    /// does, condition and chance are decided for each pass, a cut ratchet's
+    /// repeats become notes), placed once in their stead.  Their clips
+    /// stay.  Refused for a clip with automation, and for a note one clip
+    /// cannot play alike: swung on another grid or cut between ticks.
     JoinPlacements {
         track: TrackId,
         from: u32,
