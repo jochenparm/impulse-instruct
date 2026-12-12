@@ -512,13 +512,13 @@ impl MixerRouting {
                         ui.push_id((generation, p.id), |ui| ui.add(slider)).inner,
                         &format!("mixer.insert.{}.param.{}", insert.0, p.id),
                     );
+                    let button = pressed_slider_button(&rail, handle, target.epoch);
                     if let Some(draft) = held {
                         if rail.changed() && target.preview(handle, p.id, value) {
                             *draft = value;
                         }
                     } else if self.drag.is_none() {
                         // Pressing the thumb can leave the value unchanged until the first motion.
-                        let button = pressed_slider_button(&rail, handle, target.epoch);
                         let nonpointer_edit =
                             rail.changed() && rail.interact_pointer_pos().is_none();
                         if button.is_some() || nonpointer_edit {
@@ -682,8 +682,13 @@ impl MixerRouting {
         if let Some(button) = button
             && ui.input(|i| i.pointer.button_down(button))
         {
-            if let Some(Drag::Send { epoch, .. }) = &self.drag {
-                slider_handoff::watch(ui, button, handle, *epoch);
+            let epoch = match &self.drag {
+                Some(Drag::Send { epoch, .. }) => Some(*epoch),
+                Some(Drag::Param { target, .. }) => Some(target.epoch),
+                _ => None,
+            };
+            if let Some(epoch) = epoch {
+                slider_handoff::watch(ui, button, handle, epoch);
             }
             return;
         }
