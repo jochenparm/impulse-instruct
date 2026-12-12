@@ -81,6 +81,22 @@ jobs:
             sudo setfacl -m "u:$(id -un):rw" /dev/snd/seq
             [[ -c /dev/snd/seq && -r /dev/snd/seq && -w /dev/snd/seq ]]
           fi
+      - &unit_fixtures
+        name: Mount temporary storage for unit tests
+        id: fixtures
+        run: |
+          # Only test executables use tmpfs. Mutation builds and window scenarios stay on disk.
+          cat > "$RUNNER_TEMP/run-unit" <<'SH'
+          set -eu
+          export TMPDIR="$RUNNER_TEMP/km-unit"
+          # Cargo runs test binaries serially here. Start clean even after a killed mutant.
+          mountpoint -q "$TMPDIR"
+          find "$TMPDIR" -xdev -mindepth 1 -delete
+          exec "$@"
+          SH
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=bash $RUNNER_TEMP/run-unit" >> "$GITHUB_ENV"
+          mkdir -m 700 "$RUNNER_TEMP/km-unit"
+          sudo mount -t tmpfs -o "size=512M,mode=0700,uid=$(id -u),nodev,nosuid,exec" tmpfs "$RUNNER_TEMP/km-unit"
       - name: Collect and export the branch counters
         run: scripts/with-xvfb.sh .github/ci/branch-coverage.sh "$RUNNER_TEMP/product-branches.json"
       - uses: actions/upload-artifact@v4
@@ -89,6 +105,10 @@ jobs:
           path: ${{ runner.temp }}/product-branches.json
           if-no-files-found: error
           retention-days: 90
+      - &release_fixtures
+        name: Release unit test storage
+        if: always() && steps.fixtures.outcome == 'success'
+        run: sudo umount "$RUNNER_TEMP/km-unit" && rmdir "$RUNNER_TEMP/km-unit"
 
   mutations:
     name: Mutations ${{ matrix.config }} ${{ matrix.shard }}
@@ -106,6 +126,7 @@ jobs:
         with:
           name: mutation-inputs
           path: ${{ runner.temp }}/mutation-inputs
+      - *unit_fixtures
       - name: Run the pristine suite and mutation shard
         env:
           MUTATION_CONFIG: ${{ matrix.config }}
@@ -115,6 +136,7 @@ jobs:
           export PATH="$RUNNER_TEMP/mutation-inputs:$PATH"
           scripts/with-xvfb.sh python3 .github/ci/mutation-baseline.py shard "$RUNNER_TEMP/result" \
             "$RUNNER_TEMP/mutation-inputs" "$MUTATION_CONFIG" "$MUTATION_SHARD"
+      - *release_fixtures
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
