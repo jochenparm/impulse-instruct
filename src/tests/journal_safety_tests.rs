@@ -10,8 +10,8 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use super::journal_tests::{
-    git_ok, git_out, have_git, known_none, landed, tempo_sessions, test_dir, tx_by, wait_until,
-    write_script,
+    WRITER_WAIT, git_ok, git_out, have_git, known_none, landed, tempo_sessions, test_dir, tx_by,
+    wait_until, write_script,
 };
 use crate::command::{Author, Command, Session, apply_tx};
 use crate::conductor;
@@ -245,7 +245,7 @@ fn recovery_leaves_unfinished_init_in_place_while_another_git_holds_its_lock() {
             ..Default::default()
         },
     );
-    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    assert!(journal.flush(WRITER_WAIT).is_err());
     assert!(dir.join(".git/objects").is_dir());
     assert!(dir.join(crate::projects::git::INIT_PENDING).is_file());
     journal.close(None, Duration::from_secs(5));
@@ -342,7 +342,7 @@ fn recovery_replays_first_write_before_the_manifest_was_installed() {
             ..Default::default()
         },
     );
-    journal.flush(Duration::from_secs(5)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
     let (mut session, states) = project_with_sound();
     session.project.brief = "Opening bars".into();
     // The redo log is durable, but installing its files cannot finish.
@@ -353,7 +353,7 @@ fn recovery_replays_first_write_before_the_manifest_was_installed() {
         *opened = Some(states.clone());
     }
     journal.sender().send(event).unwrap();
-    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    assert!(journal.flush(WRITER_WAIT).is_err());
     journal.close(None, Duration::from_secs(5));
     std::fs::remove_dir(blocked).unwrap();
     std::fs::write(dir.join("brief.md"), b"Opening bars").unwrap();
@@ -402,9 +402,7 @@ fn recovery_resuming_after_the_first_ref_move_creates_only_one_commit() {
                 ..Default::default()
             },
         );
-        wait_until("the first history ref", Duration::from_secs(5), || {
-            marker.exists()
-        });
+        wait_until("the first history ref", WRITER_WAIT, || marker.exists());
         let first = git_out(&dir, &["rev-parse", "main"]);
         journal.close(None, Duration::from_millis(100));
         let sound = dir.join("states/instrument-0.state");
@@ -605,7 +603,7 @@ fn a_journal_inside_another_repository_never_touches_it() {
     std::fs::create_dir_all(strange.join(".git/objects")).unwrap();
     std::fs::write(strange.join("keep.txt"), "mine\n").unwrap();
     let journal = Journal::start(strange.clone());
-    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    let why = journal.flush(WRITER_WAIT).unwrap_err();
     assert!(why.contains("did not make"), "{why}");
     journal.close(None, Duration::from_secs(5));
     assert!(!strange.join(".git/HEAD").exists());
@@ -639,7 +637,7 @@ fn a_foreign_folder_where_the_journal_would_be_is_left_alone() {
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    let why = journal.flush(WRITER_WAIT).unwrap_err();
     assert!(why.contains("did not make"), "{why}");
     assert_eq!(journal.status().stalled, Some(why));
     journal.close(None, Duration::from_secs(5));
@@ -652,7 +650,7 @@ fn a_foreign_folder_where_the_journal_would_be_is_left_alone() {
     std::fs::create_dir_all(&photos).unwrap();
     std::fs::write(photos.join("holiday.jpg"), "jpeg").unwrap();
     let journal = Journal::start(photos.clone());
-    assert!(journal.flush(Duration::from_secs(5)).is_err());
+    assert!(journal.flush(WRITER_WAIT).is_err());
     journal.close(None, Duration::from_secs(5));
     let names: Vec<_> = std::fs::read_dir(&photos)
         .unwrap()
@@ -786,7 +784,7 @@ fn a_git_that_never_answers_delays_neither_start_nor_close() {
         .sender()
         .send(landed(tempo_sessions(1).remove(0), 1, "One"))
         .unwrap();
-    let why = journal.flush(Duration::from_secs(5)).unwrap_err();
+    let why = journal.flush(WRITER_WAIT).unwrap_err();
     assert!(why.contains("gave no answer"), "{why}");
     assert_eq!(journal.status().stalled, Some(why));
     let closing = Instant::now();
@@ -1107,13 +1105,18 @@ fn the_open_worker_keeps_saving_when_git_disappears_and_resumes_the_whole_histor
     }
     let tx = journal.sender();
     tx.send(first).unwrap();
-    journal.flush(Duration::from_secs(8)).unwrap();
+    journal.flush(WRITER_WAIT).unwrap();
+    // A folder-only write can finish while the worker is still retrying its first Git probe.
+    wait_until("the first Git history step", WRITER_WAIT, || {
+        journal.status().history_enabled
+            && git_ok(&repo, &["rev-parse", "--verify", "refs/heads/main"])
+    });
     let parent = git_out(&repo, &["rev-parse", "main"]);
     std::fs::rename(&binary, root.join("away")).unwrap();
     for (rev, bpm) in [(2, 151.0), (3, 152.0)] {
         session.project.tempo.bpm = bpm;
         tx.send(landed(session.clone(), rev, "Offline")).unwrap();
-        journal.flush(Duration::from_secs(8)).unwrap();
+        journal.flush(WRITER_WAIT).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
                 &std::fs::read(repo.join("project.json")).unwrap()
@@ -1126,7 +1129,7 @@ fn the_open_worker_keeps_saving_when_git_disappears_and_resumes_the_whole_histor
     std::fs::rename(root.join("away"), &binary).unwrap();
     wait_until(
         "Git history to resume in the open project",
-        Duration::from_secs(8),
+        WRITER_WAIT,
         || journal.status().history_enabled,
     );
     journal.close(None, Duration::from_secs(8));
