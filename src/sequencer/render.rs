@@ -513,6 +513,38 @@ impl Events {
         &self.list
     }
 
+    fn make_room_for_releases(&mut self, releases: usize) {
+        let shortage = releases.saturating_sub(self.list.capacity() - self.list.len());
+        if shortage == 0 {
+            return;
+        }
+        let parameter = |event: &OutEvent| {
+            matches!(
+                event.kind,
+                EventKind::Param { .. } | EventKind::ModParam { .. } | EventKind::ModCc { .. }
+            )
+        };
+        // Keep the earliest parameter events that fit around notes and releases.
+        let mut keep = self
+            .list
+            .iter()
+            .filter(|e| parameter(e))
+            .count()
+            .saturating_sub(shortage);
+        let before = self.list.len();
+        self.list.retain(|event| {
+            if !parameter(event) {
+                return true;
+            }
+            if keep == 0 {
+                return false;
+            }
+            keep -= 1;
+            true
+        });
+        self.dropped += (before - self.list.len()) as u32;
+    }
+
     /// Deliver the departing project's releases before a replacement can play
     /// the same key on the same physical port.
     pub(crate) fn midi_events(
@@ -553,32 +585,28 @@ impl Events {
             });
         }
         self.set_mix_plan(plan);
-        // A late live release belongs to a plan older than the active snapshot.
-        // Its notes have already been filtered out above. Give the release
-        // precedence over parameter events that still fit either plan.
         self.late_live_releases.retain(|(owner, _)| *owner == plan);
+        self.retired.retain(|(owner, _)| *owner == plan);
         let late = self.late_live_releases.len();
-        let keep = self.list.capacity() - late;
-        if self.list.len() > keep {
-            self.dropped += (self.list.len() - keep) as u32;
-            self.list.truncate(keep);
-        }
+        self.make_room_for_releases(late + self.plan_offs.len() + self.retired.len());
+        // A late release's plan predates the active snapshot, so only parameter
+        // events from that snapshot can have survived the epoch filter above.
+        let room = self.list.capacity() - self.list.len();
+        self.dropped += late.saturating_sub(room) as u32;
         self.list
-            .extend(self.late_live_releases.drain(..).map(|(_, e)| e));
+            .extend(self.late_live_releases.drain(..).take(room).map(|(_, e)| e));
         let count = self.list.len();
         let take = self.plan_offs.len().min(self.list.capacity() - count);
         self.list.extend(self.plan_offs.drain(..take));
-        for (owner, release) in self.retired.drain(..) {
-            if owner == plan {
-                if self.list.len() < self.list.capacity() {
-                    self.list.push(release);
-                } else {
-                    debug_assert!(self.plan_offs.len() < MAX_SOUNDING);
-                    self.plan_offs.push(OutEvent {
-                        frame: 0,
-                        ..release
-                    });
-                }
+        for (_, release) in self.retired.drain(..) {
+            if self.list.len() < self.list.capacity() {
+                self.list.push(release);
+            } else {
+                debug_assert!(self.plan_offs.len() < MAX_SOUNDING);
+                self.plan_offs.push(OutEvent {
+                    frame: 0,
+                    ..release
+                });
             }
         }
         // A release or retrigger on this block has already removed its pending
