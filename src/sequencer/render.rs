@@ -206,6 +206,11 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub(crate) fn releases_notes(self) -> bool {
+        matches!(self, Self::NoteOff { .. })
+            || matches!(self, Self::Expression(e) if e.releases_notes())
+    }
+
     /// Channel messages a track can play. The transport follows its own MIDI route.
     pub fn from_midi(message: Msg) -> Option<Self> {
         match message {
@@ -401,9 +406,7 @@ impl Events {
         let mut may_tap = false;
         for (index, (owner, event)) in live.enumerate() {
             if owner != epoch {
-                let releases = matches!(event.kind, EventKind::NoteOff { .. })
-                    || matches!(event.kind, EventKind::Expression(e) if e.releases_notes());
-                if owner < epoch && releases {
+                if owner < epoch && event.kind.releases_notes() {
                     if self.late_live_releases.len() < self.late_live_releases.capacity() {
                         self.late_live_releases
                             .push((owner, OutEvent { frame: 0, ..event }));
@@ -518,6 +521,20 @@ impl Events {
             true
         });
         self.dropped += (before - self.list.len()) as u32;
+    }
+
+    /// Only count releases when the whole block might not fit on the MIDI wire.
+    pub(crate) fn midi_release_reserve(&self, slots: usize) -> usize {
+        let retiring = self.late_live_releases.len() + self.retired.len();
+        if slots >= retiring + self.output.len() {
+            return 0;
+        }
+        retiring
+            + self
+                .output
+                .iter()
+                .filter(|e| e.kind.releases_notes())
+                .count()
     }
 
     /// Deliver the departing project's releases before a replacement can play
