@@ -245,6 +245,37 @@ fn a_point_on_a_straight_ramp_keeps_the_note_on_it_where_it_was() {
     }
 }
 
+#[test]
+fn a_carried_release_still_comes_before_a_note_on_a_ramp_point_in_its_frame() {
+    // Bass sounds; the song moves to half a frame before a point on the
+    // ramp, where the next note starts in the same first frame.
+    let s = edit(
+        ramped(0, &[0, 1920], BAR, 122.0),
+        json!({"cmd":"set_tempo_change","tick":1920,"bpm":119.0,"ramp":true}),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let (mut state, mut out) = (RenderState::default(), Events::with_capacity(64));
+    state.play_from(0.0);
+    render_block(&snap, None, &mut state, 128, RATE, &mut out);
+    assert_eq!(state.sounding(), 1);
+    state.play_from(1920.0 - 0.02);
+    render_block(&snap, None, &mut state, 128, RATE, &mut out);
+    let kinds: Vec<(u32, EventKind)> = (out.as_slice().iter()).map(|e| (e.frame, e.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (0, EventKind::NoteOff { pitch: 40 }),
+            (
+                0,
+                EventKind::NoteOn {
+                    pitch: 41,
+                    vel: 100
+                }
+            )
+        ]
+    );
+}
+
 /// What the MIDI clock sends for `snap` over `seconds`: the callback renders
 /// blocks of `frames` and publishes an anchor for each, the MIDI thread
 /// schedules with the newest every millisecond. Each message with the
