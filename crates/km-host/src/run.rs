@@ -397,8 +397,12 @@ impl Helper {
                 if blob.is_empty() {
                     return plain(Reply::Ok);
                 }
-                plugin.set_state(blob)?;
-                after_load(plugin.as_mut())
+                let flushed = plugin.set_state(blob)?;
+                let reply = after_load(plugin.as_mut());
+                for edit in flushed {
+                    self.notify(edit);
+                }
+                reply
             }
             Request::OpenEditor { title, restored } => {
                 self.loaded()?;

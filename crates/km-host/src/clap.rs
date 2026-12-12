@@ -570,7 +570,7 @@ impl ClapBackend {
     fn replace_sound(
         &mut self,
         apply: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Notice>, String> {
         self.edits.collect();
         if self.instance.is_active() {
             self.flush_audio_edits()?;
@@ -593,8 +593,15 @@ impl ClapBackend {
                 .append(&mut h.pending.borrow_mut().notices)
         });
         apply(self)?;
+        // A gesture can arrive after the supervisor's initial flush. Only
+        // the supervisor knows which side of a history move it belongs to.
+        let flushed = self
+            .edits
+            .notices
+            .extract_if(.., |n| matches!(n, Notice::ParamEdit { .. }))
+            .collect();
         self.edits.retire_source();
-        Ok(())
+        Ok(flushed)
     }
 
     /// Silent buffers for every channel of every audio port on one side:
@@ -738,7 +745,7 @@ impl Backend for ClapBackend {
         Ok(bytes)
     }
 
-    fn set_state(&mut self, mut state: &[u8]) -> Result<(), String> {
+    fn set_state(&mut self, mut state: &[u8]) -> Result<Vec<Notice>, String> {
         let ext = self.state.ok_or("the plugin has no state")?;
         self.replace_sound(|host| {
             ext.load(&host.instance.plugin_handle(), &mut state)
@@ -775,6 +782,7 @@ impl Backend for ClapBackend {
                     why.unwrap_or_else(|| format!("the plugin did not load preset {id}"))
                 })
         })
+        .map(drop)
     }
 
     fn open_editor(&mut self, parent: u32) -> Result<(u32, u32), String> {

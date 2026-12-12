@@ -64,7 +64,8 @@ pub trait Backend {
 
     fn params(&mut self) -> Vec<ParamInfo>;
     fn state(&mut self) -> Result<Vec<u8>, String>;
-    fn set_state(&mut self, state: &[u8]) -> Result<(), String>;
+    /// Return any native gestures flushed by the load for delivery before its reply.
+    fn set_state(&mut self, state: &[u8]) -> Result<Vec<Notice>, String>;
 
     /// The presets the plugin exposes: its factory sounds, with ids that
     /// stay the same from run to run.
