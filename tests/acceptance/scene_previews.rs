@@ -31,6 +31,7 @@ fn ci_next_scene_proposal() {
         made,
         [json!({"track":0}), json!({"clip":1}), json!({"track":2})]
     );
+    app.mixer();
     assert_eq!(app.by_id("mixer.track.2.owner").name(), Some("Skye · idle"));
 
     app.click(&app.by_id("transport.play"));

@@ -280,6 +280,7 @@ impl Shell {
         }
 
         let tools = part(ui, second, back, |ui| {
+            let detail_available = self.detail_target(view).is_some();
             let view = self.window.view;
             for (id, name, icon, open, available) in [
                 (
@@ -294,7 +295,7 @@ impl Shell {
                     "Detail",
                     Icon::DetailPanel,
                     &mut self.window.detail,
-                    view.supports_detail(),
+                    view.supports_detail() && detail_available,
                 ),
                 (
                     "layout.panel.browser",
@@ -311,6 +312,9 @@ impl Shell {
                 {
                     *open = !*open;
                 }
+            }
+            if self.window.detail {
+                self.window.mixer = false;
             }
             log_button(ui);
             ui.add_space(t::SPACE_SM);

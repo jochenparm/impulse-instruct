@@ -1,10 +1,11 @@
 //! Clip launcher. The grid scrolls in two dimensions. Its row labels, track
-//! headers and channel strips follow just the axis they share with the cells.
+//! headers follow just the axis they share with the cells.
 mod cells;
 #[cfg(test)]
 mod selection_tests;
 mod song;
 mod strips;
+pub(super) use strips::mixer;
 mod track_menu;
 
 use super::{
@@ -35,7 +36,6 @@ struct State {
     immediate: bool,
     rename: Option<(SceneId, String)>,
     cache: cells::Cache,
-    edits: strips::Edits,
     band: Option<Band>,
 }
 
@@ -47,7 +47,6 @@ struct Frame<'a> {
     sections: Option<Sections>,
     queued_at: Option<Landing>,
     section_at: Option<Landing>,
-    owners: BTreeMap<String, String>,
     handle: &'a Handle,
     at: At,
     created: std::cell::RefCell<Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>>,
@@ -214,20 +213,7 @@ pub(super) fn show(
         }
     }
     state.cache.refresh(frame_view, project);
-    let (sections, owners) = workspace.agent.status(|s| {
-        let owners = project
-            .tracks
-            .iter()
-            .filter_map(|t| t.owner.as_ref())
-            .map(|name| {
-                (
-                    name.clone(),
-                    format!("{:?}", s.activity(name)).to_lowercase(),
-                )
-            })
-            .collect();
-        (s.sections.clone(), owners)
-    });
+    let sections = workspace.agent.status(|s| s.sections.clone());
     let tick = tick as u64;
     let pending = frame_view
         .upcoming
@@ -300,7 +286,6 @@ pub(super) fn show(
         sections,
         queued_at,
         section_at,
-        owners,
         handle,
         created: Default::default(),
         at: if state.immediate {
@@ -313,10 +298,7 @@ pub(super) fn show(
     let label_width = t::SCENE_LABEL_WIDTH.min(avail.width() * 0.38);
     let split = avail.left() + label_width;
     let top = (avail.top() + t::SPACE_XXL).min(avail.bottom());
-    // On small windows keep a row accessible. Strips scroll internally if needed.
-    let strip_height = t::SCENE_STRIP_HEIGHT
-        .min((avail.bottom() - top - t::CLIP_HEIGHT - t::SPACE_SM).max(t::ROW_HEIGHT));
-    let bottom = (avail.bottom() - strip_height).max(top);
+    let bottom = avail.bottom();
     let body = Rect::from_min_max(pos2(split, top), pos2(avail.right(), bottom));
     if !body.is_positive() {
         ui.data_mut(|d| d.insert_temp(id, state));
@@ -454,23 +436,6 @@ pub(super) fn show(
         egui::FontId::proportional(t::CAPTION),
         t::TEXT_MUTED,
     );
-    let footer = Rect::from_min_max(pos2(avail.left(), bottom), avail.max);
-    let levels = workspace
-        .engine
-        .supervisor
-        .as_ref()
-        .map(|s| s.levels())
-        .unwrap_or_default();
-    let master = Rect::from_min_max(footer.min, pos2(split - t::SPACE_XS, footer.bottom()));
-    strips::show(
-        &mut child(ui, "master", master, footer),
-        master,
-        None,
-        &frame,
-        &levels,
-        &workspace.engine,
-        &mut state.edits,
-    );
     let right = Rect::from_min_max(pos2(split, avail.top()), avail.max);
     let tile_x = origin.x + n as f32 * pitch;
     let tile_rect = Rect::from_min_max(
@@ -514,29 +479,6 @@ pub(super) fn show(
         super::receive_track_plugin(&chip, project, track.id, &workspace.engine, handle);
         if chip.clicked() {
             select = Some(Selection::Track(track.id));
-        }
-        let rect = Rect::from_min_max(
-            pos2(x, bottom),
-            pos2(x + pitch - t::SPACE_XS, avail.bottom()),
-        );
-        if strips::show(
-            &mut child(ui, ("strip", track.id), rect, right),
-            rect,
-            Some(track),
-            &frame,
-            &levels,
-            &workspace.engine,
-            &mut state.edits,
-        ) {
-            select = Some(Selection::Track(track.id));
-        }
-        if selected {
-            ui.painter_at(right).rect_stroke(
-                rect,
-                t::RADIUS_INNER,
-                egui::Stroke::new(t::HAIRLINE, t::TEXT_MUTED),
-                egui::StrokeKind::Inside,
-            );
         }
     }
     if let Some(selected) = select {

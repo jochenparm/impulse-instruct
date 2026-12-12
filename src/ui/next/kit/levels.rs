@@ -372,6 +372,8 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
 #[derive(Default)]
 pub struct KnobFace<'a> {
     pub hover_keys: bool,
+    /// A small dial and destination name for a mixer's send row.
+    pub compact: bool,
     pub readout: Option<&'a str>,
     pub modulation: Option<(f32, f32)>,
     pub upcoming: bool,
@@ -393,14 +395,24 @@ pub fn parameter_knob(
             FontId::proportional(tokens::CAPTION),
             tokens::TEXT,
         );
-        if face.readout.is_some() {
+        if face.readout.is_some() || face.compact {
             job.wrap.max_rows = 1;
             job.wrap.max_width = (tokens::DEVICE_CARD_WIDTH - tokens::SPACE_SM * 3.0) / 4.0;
         }
         let label = ui.painter().layout_job(job);
+        let diameter = if face.compact {
+            tokens::SPACE_XL
+        } else {
+            tokens::KNOB_SIZE
+        };
+        let readout_height = if face.compact {
+            0.0
+        } else {
+            tokens::CAPTION + tokens::SPACE_XS
+        };
         let size = vec2(
-            tokens::KNOB_SIZE.max(label.size().x),
-            tokens::KNOB_SIZE + label.size().y + tokens::CAPTION + tokens::SPACE_XS,
+            diameter.max(label.size().x),
+            diameter + label.size().y + readout_height,
         );
         let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         if response.enabled() {
@@ -462,9 +474,9 @@ pub fn parameter_knob(
 
         let center = pos2(
             rect.center().x,
-            rect.top() + label.size().y + tokens::KNOB_SIZE * 0.5,
+            rect.top() + label.size().y + diameter * 0.5,
         );
-        let radius = tokens::KNOB_SIZE * 0.5 - tokens::SPACE_XS;
+        let radius = diameter * 0.5 - tokens::SPACE_XS;
         let painter = ui.painter();
         let direction =
             |fraction: f32| Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * fraction));
@@ -518,15 +530,17 @@ pub fn parameter_knob(
             label,
             tokens::TEXT,
         );
-        painter.text(
-            rect.center_bottom(),
-            Align2::CENTER_BOTTOM,
-            face.readout
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{:.0}%", *value * 100.0)),
-            FontId::new(tokens::CAPTION, font::numeric_medium()),
-            tokens::TEXT_MUTED,
-        );
+        if !face.compact {
+            painter.text(
+                rect.center_bottom(),
+                Align2::CENTER_BOTTOM,
+                face.readout
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{:.0}%", *value * 100.0)),
+                FontId::new(tokens::CAPTION, font::numeric_medium()),
+                tokens::TEXT_MUTED,
+            );
+        }
         outline(ui, &response, tokens::RADIUS_SMALL);
         response.widget_info(|| WidgetInfo::slider(response.enabled(), f64::from(*value), name));
         ui.ctx().accesskit_node_builder(response.id, |node| {
