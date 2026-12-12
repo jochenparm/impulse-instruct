@@ -486,6 +486,25 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<Placement>,
     },
+    /// Split the placement that starts at tick `start` on the track in two
+    /// at timeline tick `at`; the second goes on where the first stopped,
+    /// so nothing sounds different but a note crossing `at`, which ends
+    /// there.
+    SplitPlacement {
+        track: TrackId,
+        start: u32,
+        at: u32,
+    },
+    /// Join the track's placements from the one starting at tick `from` to
+    /// the one starting at tick `to` into one new clip holding their notes
+    /// as they sound (gaps stay silent, a note ends where its placement
+    /// does, a condition is decided for its pass), placed once in their
+    /// stead.  Their clips stay; clip automation is not carried over.
+    JoinPlacements {
+        track: TrackId,
+        from: u32,
+        to: u32,
+    },
     SetLoopRegion {
         region: Option<LoopRegion>,
     },
@@ -1326,6 +1345,7 @@ pub fn apply(
                     clip: *clip,
                     start: *start,
                     len: *len,
+                    offset: 0,
                 },
             )?;
         }
@@ -1348,6 +1368,13 @@ pub fn apply(
                 t.timeline.retain(|p| p.start != *start);
                 Ok(t)
             })?;
+        }
+        Command::SplitPlacement { track, start, at } => {
+            timeline::split(&mut project, author, *track, *start, *at)?;
+        }
+        Command::JoinPlacements { track, from, to } => {
+            let clip = timeline::join(&mut project, author, *track, *from, *to)?;
+            created = Some(Created::Clip(clip));
         }
         Command::SetLoopRegion { region } => {
             if region.is_some_and(|r| r.start >= r.end) {

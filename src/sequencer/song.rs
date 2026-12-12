@@ -49,6 +49,7 @@ impl SongPlay {
                             notes: c.notes.clone(),
                             launch: length,
                             duration: None,
+                            offset: 0,
                             automation: Arc::new(c.automation.clone()),
                         });
                     }
@@ -85,6 +86,7 @@ impl SongPlay {
                         len: clip.len.max(1),
                         launch: u64::from(p.start),
                         duration: Some(p.len),
+                        offset: p.offset,
                         notes: clip.notes.clone(),
                         automation: Arc::new(clip.automation.clone()),
                     });

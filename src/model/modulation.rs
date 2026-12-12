@@ -131,7 +131,7 @@ fn sample_and_hold(cycle: i128, seed: u32) -> f64 {
     (bits >> 11) as f64 / (1_u64 << 53) as f64
 }
 
-fn is_default<T: PartialEq + Default>(value: &T) -> bool {
+pub(crate) fn is_default<T: PartialEq + Default>(value: &T) -> bool {
     *value == T::default()
 }
 

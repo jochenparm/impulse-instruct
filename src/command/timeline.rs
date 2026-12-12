@@ -1,5 +1,9 @@
-use super::{Author, Refusal, arrangeable, invalid, writable};
-use crate::model::{Performance, Placement, Project, SceneId, SongTransport};
+use super::{
+    Author, MAX_CLIP_TICKS, Refusal, arrangeable, invalid, sort_notes, writable, writable_track,
+};
+use crate::model::{
+    Clip, ClipId, Cond, Note, Performance, Placement, Project, SceneId, SongTransport, TrackId,
+};
 use std::sync::Arc;
 
 pub(super) fn use_if_arranged(project: &Project, perf: &mut Performance) {
@@ -69,7 +73,158 @@ pub(super) fn append(
     for clip in clips {
         let (track, _) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
         arrangeable(project, author, track, Some(clip))?;
-        insert(project, Placement { clip, start, len })?;
+        insert(
+            project,
+            Placement {
+                clip,
+                start,
+                len,
+                offset: 0,
+            },
+        )?;
     }
     Ok(())
+}
+
+/// The placement of `track` that starts at tick `start`, and its place in
+/// the track's timeline, after checking `author` may change it.
+fn placement_at(
+    project: &Project,
+    author: &Author,
+    track: TrackId,
+    start: u32,
+) -> Result<(usize, Placement), Refusal> {
+    let t = writable_track(project, author, track)?;
+    let Some(at) = t.timeline.iter().position(|p| p.start == start) else {
+        return invalid(format!("there is no placement at tick {start} on {track}"));
+    };
+    writable(project, author, t, Some(t.timeline[at].clip))?;
+    Ok((at, t.timeline[at]))
+}
+
+/// The track `id`, which exists, to change in place.
+fn track_mut(project: &mut Project, id: TrackId) -> &mut crate::model::Track {
+    let track = project.tracks.iter_mut().find(|t| t.id == id);
+    Arc::make_mut(track.expect("a track found before"))
+}
+
+/// `p` cut in two at tick `at` inside it: the second goes on where the
+/// first stops.
+fn halves(p: Placement, at: u32) -> Result<(Placement, Placement), Refusal> {
+    let played = at - p.start;
+    let Some(offset) = p.offset.checked_add(played) else {
+        return invalid("the placement reaches too far into its clip");
+    };
+    let second = Placement {
+        start: at,
+        len: p.end() - at,
+        offset,
+        ..p
+    };
+    Ok((Placement { len: played, ..p }, second))
+}
+
+/// Split the placement at `start` on `track` in two at tick `at`.
+pub(super) fn split(
+    project: &mut Project,
+    author: &Author,
+    track: TrackId,
+    start: u32,
+    at: u32,
+) -> Result<(), Refusal> {
+    let (i, p) = placement_at(project, author, track, start)?;
+    if at <= p.start || at >= p.end() {
+        return invalid(format!(
+            "tick {at} is not inside the placement from tick {} to {}",
+            p.start,
+            p.end()
+        ));
+    }
+    let (first, second) = halves(p, at)?;
+    track_mut(project, track)
+        .timeline
+        .splice(i..=i, [first, second]);
+    Ok(())
+}
+
+/// Join the placements of `track` from the one at tick `from` to the one at
+/// tick `to` into one new clip, placed in their stead; its id.
+pub(super) fn join(
+    project: &mut Project,
+    author: &Author,
+    track: TrackId,
+    from: u32,
+    to: u32,
+) -> Result<ClipId, Refusal> {
+    let (first, _) = placement_at(project, author, track, from)?;
+    let (last, _) = placement_at(project, author, track, to)?;
+    if last < first {
+        return invalid(format!(
+            "the placement at tick {to} comes before the one at tick {from}"
+        ));
+    }
+    let t = project.track(track).expect("a track found before");
+    let joined = &t.timeline[first..=last];
+    let len = joined[joined.len() - 1].end() - from;
+    if len > MAX_CLIP_TICKS {
+        return invalid(format!(
+            "a joined clip of {len} ticks is longer than {MAX_CLIP_TICKS}"
+        ));
+    }
+    let mut notes = Vec::new();
+    for p in joined {
+        writable(project, author, t, Some(p.clip))?;
+        let Some(clip) = t.clips.iter().find(|c| c.id == p.clip) else {
+            return Err(Refusal::NoClip(p.clip));
+        };
+        notes.extend(sounding(clip, *p, from));
+    }
+    sort_notes(&mut notes);
+    for (note, id) in notes.iter_mut().zip(1..) {
+        note.id = id;
+    }
+    let first_clip = t.clips.iter().find(|c| c.id == joined[0].clip);
+    let id = ClipId(project.next_id);
+    let clip = Clip {
+        id,
+        name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| c.name.clone()),
+        len,
+        next_note: notes.len() as u32 + 1,
+        notes: Arc::new(notes),
+        automation: Vec::new(),
+    };
+    project.next_id += 1;
+    let t = track_mut(project, track);
+    t.clips.push(Arc::new(clip));
+    let whole = Placement {
+        clip: id,
+        start: from,
+        len,
+        offset: 0,
+    };
+    t.timeline.splice(first..=last, [whole]);
+    Ok(id)
+}
+
+/// The notes of `clip` as placement `p` plays them, at ticks from `zero`
+/// on the timeline: each pass's notes that start inside the placement,
+/// ending where it does at the latest, those whose condition skips their
+/// pass left out.
+fn sounding(clip: &Clip, p: Placement, zero: u32) -> impl Iterator<Item = Note> + '_ {
+    let len = u64::from(clip.len.max(1));
+    let origin = i64::from(p.start) - i64::from(p.offset);
+    let (start, end) = (i64::from(p.start), i64::from(p.end()));
+    let passes = u64::from(p.offset) / len..(u64::from(p.offset) + u64::from(p.len)).div_ceil(len);
+    passes.flat_map(move |pass| {
+        let pass_start = origin + (pass * len) as i64;
+        clip.notes.iter().filter_map(move |n| {
+            let at = pass_start + i64::from(n.start);
+            (n.cond.plays(pass) && (start..end).contains(&at)).then(|| Note {
+                start: (at - i64::from(zero)) as u32,
+                len: n.len.min((end - at) as u32),
+                cond: Cond::ALWAYS,
+                ..*n
+            })
+        })
+    })
 }

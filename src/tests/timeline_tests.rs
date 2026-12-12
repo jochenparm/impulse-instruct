@@ -31,7 +31,7 @@ fn placed() -> Session {
     s
 }
 
-fn rendered(s: &Session, block: u32, total: u32) -> Vec<(u32, EventKind)> {
+pub(super) fn rendered(s: &Session, block: u32, total: u32) -> Vec<(u32, EventKind)> {
     let snap = compile_playback(&s.project, &s.perf, None);
     let mut state = RenderState::default();
     state.play_from(0.0);
@@ -189,7 +189,8 @@ fn append_aligns_to_the_next_bar_and_invalid_placements_leave_the_project_intact
         Placement {
             clip: ClipId(2),
             start: 3840,
-            len: 11520
+            len: 11520,
+            offset: 0
         }
     );
     let locked = edit(
