@@ -18,6 +18,20 @@ fn ci_edit_selected_notes() {
     let notes = || by_id(&clips_on(&app, track), 1)["notes"].clone();
     let before = notes();
     let click = |id: &str| app.click(&app.by_id(id));
+    let undo = |edit: &str| {
+        // The project can advance while the closing dialog still owns the keyboard.
+        let name = format!("Undo {edit}");
+        app.until(&name, 5.0, |a| {
+            let tree = a.tree();
+            let button = tree.by_id("history.undo")?;
+            (!button.disabled
+                && button.name() == Some(name.as_str())
+                && tree.by_id("quantize.apply").is_none()
+                && tree.by_id("context.edit.transpose").is_none())
+            .then_some(())
+        });
+        app.key("ctrl+z");
+    };
     click("scenes.cell.2.0.select");
     let note = |id| format!("clip.1.note.{id}.select");
     let selected = |ids: &[u32]| {
@@ -55,7 +69,7 @@ fn ci_edit_selected_notes() {
             .then_some(())
         },
     );
-    app.key("ctrl+z");
+    undo("Quantize notes");
     app.until("one undo restored both original notes", 5.0, |_| {
         (notes() == before).then_some(())
     });
@@ -70,7 +84,7 @@ fn ci_edit_selected_notes() {
             && by_id(&n, 3) == by_id(&before, 3))
         .then_some(())
     });
-    app.key("ctrl+z");
+    undo("Transpose notes");
     app.until("Undo restored the pitches", 5.0, |_| {
         (notes() == before).then_some(())
     });
@@ -125,7 +139,7 @@ fn ci_edit_selected_notes() {
             && by_id(&n, 2) == by_id(&before, 2))
         .then_some(())
     });
-    app.key("ctrl+z");
+    undo("Quantize notes");
     app.until("one undo restored the start", 5.0, |_| {
         (notes() == before).then_some(())
     });
