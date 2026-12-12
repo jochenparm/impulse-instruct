@@ -316,6 +316,7 @@ pub struct View {
     pub opened: Option<Arc<Opened>>,
     song: Option<Arc<SongPlay>>,
     before_bar: Option<(u64, Project)>,
+    last_tempo_landing: Option<TempoLanding>,
 }
 
 impl View {
@@ -332,6 +333,16 @@ impl View {
             Some((bar, project)) if tick < *bar as f64 => project,
             _ => &self.session.project,
         }
+    }
+
+    /// The last audio block can start before a bar the renderer has already crossed.
+    pub(crate) fn has_tempo_markers_at(&self, tick: f64) -> bool {
+        if let Some(landing) = self.last_tempo_landing
+            && tick < landing.tick as f64
+        {
+            return landing.had_markers;
+        }
+        !self.project_at(tick).tempo_changes.is_empty()
     }
 
     pub fn active_at(&self, track: TrackId, tick: u64) -> Option<crate::model::Active> {
@@ -1107,6 +1118,12 @@ struct BarSwitch {
     authors: Vec<Author>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TempoLanding {
+    tick: u64,
+    had_markers: bool,
+}
+
 struct Conductor {
     closing: bool,
     tempo_source: Option<(ClockSource, f64)>,
@@ -1114,6 +1131,7 @@ struct Conductor {
     song: Option<Arc<SongPlay>>,
     /// The still-audible state while a bar-line snapshot is in flight.
     before_bar: Option<BarSwitch>,
+    last_tempo_landing: Option<TempoLanding>,
     requests: Receiver<Request>,
     project_wakeup: Option<Box<dyn Fn() + Send>>,
     shared: Arc<Shared>,
@@ -1170,6 +1188,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         transport_source: None,
         song: None,
         before_bar: None,
+        last_tempo_landing: None,
         requests,
         project_wakeup: None,
         shared,
@@ -1691,6 +1710,7 @@ impl Conductor {
             }
         }
         self.before_bar = None;
+        self.last_tempo_landing = None;
         self.pending_bar = None;
         self.history = History::new(UNDO_DEPTH);
         self.transport_source = None;
@@ -1868,16 +1888,29 @@ impl Conductor {
         self.publish();
     }
 
+    fn retire_bar(&mut self, playing: bool, tick: f64) -> bool {
+        let Some(switch) = self
+            .before_bar
+            .take_if(|s| !playing || tick >= s.tick as f64)
+        else {
+            return false;
+        };
+        // The published render position is the end of the block. The tempo anchor is
+        // its start, so keep its source available to readers of the next View.
+        self.last_tempo_landing = playing.then(|| TempoLanding {
+            tick: switch.tick,
+            had_markers: !switch.before.project.tempo_changes.is_empty(),
+        });
+        true
+    }
+
     /// Apply bar-line transactions once their bar line is near.
     fn land_pending(&mut self) {
         if self.pending.is_empty() && self.before_bar.is_none() {
             return;
         }
         let (playing, tick) = self.shared.clock.get();
-        let crossed = self
-            .before_bar
-            .take_if(|s| !playing || tick >= s.tick as f64)
-            .is_some();
+        let crossed = self.retire_bar(playing, tick);
         if self.pending.is_empty() {
             if crossed {
                 self.publish();
@@ -2218,8 +2251,9 @@ impl Conductor {
                     playing: playing_now,
                 });
             }
+            self.retire_bar(playing, tick);
             self.before_bar
-                .take_if(|s| !playing || tick >= s.tick as f64 || bar.is_some_and(|b| b != s.tick));
+                .take_if(|s| bar.is_some_and(|b| b != s.tick));
             if let Some(bar) = bar {
                 let switch = self.before_bar.get_or_insert_with(|| BarSwitch {
                     tick: bar,
@@ -2252,11 +2286,15 @@ impl Conductor {
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {
                 (_, true) if !before.perf.playing || from_tick.is_some() => {
+                    self.last_tempo_landing = None;
                     self.unsent.push_back(ClockMsg::Play {
                         from_tick: from_tick.unwrap_or(0) as f64,
                     });
                 }
-                (true, false) => self.unsent.push_back(ClockMsg::Stop),
+                (true, false) => {
+                    self.last_tempo_landing = None;
+                    self.unsent.push_back(ClockMsg::Stop);
+                }
                 _ => {}
             }
             Done {
@@ -2333,13 +2371,13 @@ impl Conductor {
             opened: None,
             restored: true,
         });
+        let (playing, tick) = self.shared.clock.get();
+        self.retire_bar(playing, tick);
+        if !self.session.perf.playing {
+            self.last_tempo_landing = None;
+        }
         if let Some(switch) = &mut self.before_bar {
-            let (playing, tick) = self.shared.clock.get();
-            if !playing || tick >= switch.tick as f64 {
-                self.before_bar = None;
-            } else {
-                switch.before.project = self.session.project.clone();
-            }
+            switch.before.project = self.session.project.clone();
         }
         self.send_snapshot(None);
         self.publish();
@@ -2422,6 +2460,7 @@ impl Conductor {
                 .before_bar
                 .as_ref()
                 .map(|s| (s.tick, s.before.project.clone())),
+            last_tempo_landing: self.last_tempo_landing,
             undo: self.history.undo_label().map(str::to_owned),
             redo: self.history.redo_label().map(str::to_owned),
             history: self.history.steps(),
