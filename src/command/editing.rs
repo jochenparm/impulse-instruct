@@ -1,0 +1,204 @@
+//! Everyday clip edits: duplicate, quantize, transpose and humanize.  Each
+//! keeps note ids, so a selection survives the edit.
+
+use std::sync::Arc;
+
+use super::{
+    Author, Command, Created, MAX_CLIP_TICKS, Refusal, edit_clip, edit_track, invalid, sort_notes,
+    writable,
+};
+use crate::model::{Clip, ClipId, Note, Project, TrackId};
+
+pub(super) fn apply(
+    mut project: Project,
+    cmd: &Command,
+    author: &Author,
+) -> Result<(Project, Option<Created>), Refusal> {
+    let mut created = None;
+    match cmd {
+        Command::DuplicateClip { clip } => {
+            let (track, source) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
+            writable(&project, author, track, None)?;
+            let id = ClipId(project.next_id);
+            let copy = Clip {
+                id,
+                name: numbered(&source.name, &track.clips),
+                ..Clip::clone(source)
+            };
+            let track = track.id;
+            project.next_id += 1;
+            project = beside(project, track, *clip, copy)?;
+            created = Some(Created::Clip(id));
+        }
+        Command::Quantize {
+            clip,
+            notes,
+            grid,
+            strength,
+            ends,
+        } => {
+            if !(1..=MAX_CLIP_TICKS).contains(grid) {
+                return invalid(format!(
+                    "a grid of {grid} ticks is outside 1..={MAX_CLIP_TICKS}"
+                ));
+            }
+            if !(0.0..=1.0).contains(strength) {
+                return invalid(format!("strength {strength} is outside 0..=1"));
+            }
+            project = edit_clip(project, author, *clip, |c| {
+                each_note(c, notes.as_deref(), |n| {
+                    Ok(quantize(n, c.len, *grid, *strength, *ends))
+                })
+            })?;
+        }
+        Command::Transpose {
+            clip,
+            notes,
+            semitones,
+        } => {
+            project = edit_clip(project, author, *clip, |c| {
+                each_note(c, notes.as_deref(), |n| {
+                    let pitch = i64::from(n.pitch) + i64::from(*semitones);
+                    if !(0..=127).contains(&pitch) {
+                        return invalid(format!("note {} would leave the MIDI range", n.id));
+                    }
+                    Ok(Note {
+                        pitch: pitch as u8,
+                        ..n
+                    })
+                })
+            })?;
+        }
+        Command::Humanize {
+            clip,
+            notes,
+            timing,
+            velocity,
+            seed,
+        } => {
+            project = edit_clip(project, author, *clip, |c| {
+                each_note(c, notes.as_deref(), |n| {
+                    Ok(humanize(n, c.len, *timing, *velocity, *seed))
+                })
+            })?;
+        }
+        _ => unreachable!("not one of the clip edits: {cmd:?}"),
+    }
+    Ok((project, created))
+}
+
+/// `clip` with `f` applied to the notes `ids` names (every note when
+/// absent), sorted again; an id the clip lacks refuses the edit.
+fn each_note(
+    clip: &Clip,
+    ids: Option<&[u32]>,
+    mut f: impl FnMut(Note) -> Result<Note, Refusal>,
+) -> Result<Clip, Refusal> {
+    if let Some(missing) = ids
+        .into_iter()
+        .flatten()
+        .find(|id| !clip.notes.iter().any(|n| n.id == **id))
+    {
+        return invalid(format!("{} has no note {missing}", clip.id));
+    }
+    let mut notes = clip
+        .notes
+        .iter()
+        .map(|&n| match ids {
+            Some(ids) if !ids.contains(&n.id) => Ok(n),
+            _ => f(n),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    sort_notes(&mut notes);
+    Ok(Clip {
+        notes: Arc::new(notes),
+        ..clip.clone()
+    })
+}
+
+/// `note` moved by `strength` towards the nearest line of `grid`; a start
+/// whose line is the clip's end (`clip_len`) or past it goes to the line
+/// before.  With `ends`, the end moves the same way, at least one line after
+/// the start's line; without, the length stays.
+fn quantize(note: Note, clip_len: u32, grid: u32, strength: f32, ends: bool) -> Note {
+    let grid = u64::from(grid.max(1));
+    let line = |tick: u64| (tick + grid / 2) / grid * grid;
+    let toward = |from: u64, to: u64| {
+        (from as f64 + (to as f64 - from as f64) * f64::from(strength)).round()
+    };
+    let (start, end) = (
+        u64::from(note.start),
+        u64::from(note.start) + u64::from(note.len),
+    );
+    let mut target = line(start);
+    if target >= u64::from(clip_len) {
+        target -= grid;
+    }
+    let new_start = toward(start, target);
+    let len = if ends {
+        (toward(end, line(end).max(target + grid)) - new_start).max(1.0)
+    } else {
+        f64::from(note.len)
+    };
+    Note {
+        start: new_start as u32,
+        len: len as u32,
+        ..note
+    }
+}
+
+/// `note` with its start moved by up to `timing` ticks and its velocity by
+/// up to `velocity`, either way, as `seed` and the note's id decide; the
+/// start stays inside the clip and the velocity in 1..=127.
+fn humanize(note: Note, clip_len: u32, timing: u32, velocity: u8, seed: u32) -> Note {
+    let bits = mix(u64::from(seed) << 32 | u64::from(note.id));
+    let start = i64::from(note.start) + spread(bits as u32, timing);
+    let vel = i64::from(note.vel) + spread((bits >> 32) as u32, u32::from(velocity));
+    Note {
+        start: start.clamp(0, i64::from(clip_len.max(1)) - 1) as u32,
+        vel: vel.clamp(1, 127) as u8,
+        ..note
+    }
+}
+
+/// SplitMix64's finaliser: a repeatable hash of `x`.
+fn mix(x: u64) -> u64 {
+    let mut x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// A value in `-max..=max` from random `bits`.
+fn spread(bits: u32, max: u32) -> i64 {
+    (u64::from(bits) % (2 * u64::from(max) + 1)) as i64 - i64::from(max)
+}
+
+/// `name` with the next number that no clip in `clips` is called by:
+/// "Bass" gives "Bass 2", "Bass 2" gives "Bass 3".
+fn numbered(name: &str, clips: &[Arc<Clip>]) -> String {
+    let (base, from) = match name
+        .rsplit_once(' ')
+        .and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)))
+    {
+        Some((base, n)) => (base, n.saturating_add(1)),
+        None => (name, 2),
+    };
+    (from..=u32::MAX)
+        .map(|n| format!("{base} {n}"))
+        .find(|candidate| !clips.iter().any(|c| c.name == *candidate))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// `project` with `clip` on `track` right after clip `after`.
+fn beside(project: Project, track: TrackId, after: ClipId, clip: Clip) -> Result<Project, Refusal> {
+    edit_track(project, track, |mut t| {
+        let at = t
+            .clips
+            .iter()
+            .position(|c| c.id == after)
+            .map_or(t.clips.len(), |i| i + 1);
+        t.clips.insert(at, Arc::new(clip));
+        Ok(t)
+    })
+}

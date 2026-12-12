@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod check;
 pub mod digest;
+mod editing;
 mod mixer;
 mod routing;
 mod timeline;
@@ -366,6 +367,45 @@ pub enum Command {
         ratchet: Option<u8>,
         /// Plays on the a-th of every b passes.
         cond: Option<Cond>,
+    },
+    /// Copy a clip onto its track, right after it: the same length, notes
+    /// and automation, named with the next free number ("Bass" becomes
+    /// "Bass 2").
+    DuplicateClip {
+        clip: ClipId,
+    },
+    /// Move notes towards the nearest line of a grid of `grid` ticks (240 is
+    /// a sixteenth) by `strength` (1 puts them on it); a start whose line is
+    /// the clip's end goes to the line before.  `ends` moves where notes end
+    /// too, at least one line after their start.  The notes keep their ids.
+    Quantize {
+        clip: ClipId,
+        /// Ids of the notes to quantize; every note when absent.
+        notes: Option<Vec<u32>>,
+        #[schemars(range(min = 1))]
+        grid: u32,
+        #[schemars(range(min = 0.0, max = 1.0))]
+        strength: f32,
+        ends: bool,
+    },
+    /// Shift notes in pitch; refused whole if any would leave 0..=127.
+    Transpose {
+        clip: ClipId,
+        /// Ids of the notes to transpose; every note when absent.
+        notes: Option<Vec<u32>>,
+        semitones: i32,
+    },
+    /// Loosen notes: each start moves by up to `timing` ticks and each
+    /// velocity by up to `velocity`, either way, the same for the same
+    /// `seed` every time.  No note moves before the clip's start or past its
+    /// end, and velocities stay in 1..=127.
+    Humanize {
+        clip: ClipId,
+        /// Ids of the notes to humanize; every note when absent.
+        notes: Option<Vec<u32>>,
+        timing: u32,
+        velocity: u8,
+        seed: u32,
     },
     SetTempo {
         bpm: f64,
@@ -1390,6 +1430,12 @@ pub fn apply(
         | Command::Bind { .. }
         | Command::Unbind { .. } => {
             (project, created) = routing::apply(project, cmd, author)?;
+        }
+        Command::DuplicateClip { .. }
+        | Command::Quantize { .. }
+        | Command::Transpose { .. }
+        | Command::Humanize { .. } => {
+            (project, created) = editing::apply(project, cmd, author)?;
         }
     }
     Ok((Session { project, perf }, created))

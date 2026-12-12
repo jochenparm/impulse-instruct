@@ -131,7 +131,10 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         .map(|_| json!({ "pitch": 35 + rng.next(4), "name": "Hit" }))
         .collect();
     let (change_at, bpm) = (1 + rng.next(8) * 960, 60 + rng.next(8) * 20);
-    match rng.next(68) {
+    // Some notes of a clip by id, or every note.
+    let note_id = 1 + rng.next(4);
+    let some = maybe(rng, json!([note_id]));
+    match rng.next(72) {
         0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
@@ -233,6 +236,15 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         }
         66 => json!({ "cmd": "set_track_color", "track": track,
                       "color": rng.next(u32::from(crate::model::TRACK_COLORS) + 1) }),
+        67 => json!({ "cmd": "duplicate_clip", "clip": clip }),
+        // A grid of nothing and a strength past 1 now and then are refused.
+        68 => json!({ "cmd": "quantize", "clip": clip, "notes": some.clone(),
+                      "grid": rng.of(&[json!(0), json!(1), json!(240), json!(960), json!(7000)]),
+                      "strength": f64::from(rng.next(6)) / 4.0, "ends": on }),
+        69 => json!({ "cmd": "transpose", "clip": clip, "notes": some.clone(),
+                      "semitones": i64::from(rng.next(49)) - 24 }),
+        70 => json!({ "cmd": "humanize", "clip": clip, "notes": some.clone(),
+                      "timing": rng.next(2000), "velocity": rng.next(128), "seed": rng.next(1000) }),
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
     }

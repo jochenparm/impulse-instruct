@@ -36,11 +36,14 @@ const USER_ONLY: [&str; 7] = [
 ];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
-const PLAYER_COMMANDS: [&str; 14] = [
+const PLAYER_COMMANDS: [&str; 18] = [
     "add_clip",
     "add_notes",
+    "duplicate_clip",
     "edit_notes",
+    "humanize",
     "move_notes",
+    "quantize",
     "remove_clip",
     "remove_notes",
     "rename_clip",
@@ -50,6 +53,7 @@ const PLAYER_COMMANDS: [&str; 14] = [
     "set_mix",
     "set_param",
     "set_scene_clip",
+    "transpose",
     "write_notes",
 ];
 /// The tools only the Producer has, which change who plays rather than the
