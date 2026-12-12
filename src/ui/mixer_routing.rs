@@ -8,12 +8,11 @@
 
 use std::sync::Arc;
 
-use crossbeam_channel::Receiver;
 use egui::{ComboBox, Frame, Response, RichText, ScrollArea, Slider, TextEdit, Ui};
 
 use crate::api::EngineApi;
-use crate::command::{At, Author, Command, Refusal, Transaction};
-use crate::conductor::{Done, Handle, InsertParamTarget};
+use crate::command::{At, Author, Command, Transaction};
+use crate::conductor::{BusMixEdit, Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
 use crate::model::{Bus, Insert, InsertId, MAX_INSERTS, Project, Send, StripRef, Track, TrackId};
@@ -33,7 +32,7 @@ enum Drag {
     Bus {
         epoch: u64,
         target: Arc<Bus>,
-        edit: Option<BusLevel>,
+        edit: Option<BusMixEdit>,
     },
     MasterGain(f32),
     /// A parameter is heard while it moves: `before` is where it started.
@@ -44,47 +43,6 @@ enum Drag {
         before: f64,
         value: f64,
     },
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum BusLevel {
-    Gain(f32),
-    Pan(f32),
-}
-
-impl BusLevel {
-    pub(super) fn submit(
-        self,
-        handle: &Handle,
-        epoch: u64,
-        bus: Arc<Bus>,
-    ) -> Receiver<Result<Done, Refusal>> {
-        let (label, gain, pan) = match self {
-            Self::Gain(value) => ("Set bus gain", Some(value), None),
-            Self::Pan(value) => ("Set bus pan", None, Some(value)),
-        };
-        let tx = Transaction {
-            author: Author::User,
-            at: At::Now,
-            label: label.into(),
-            cmds: vec![Command::SetBusMix {
-                bus: bus.id,
-                gain,
-                pan,
-                mute: None,
-            }],
-        };
-        handle.submit_checked(
-            epoch,
-            tx,
-            "The bus owning this control changed",
-            move |project| {
-                project
-                    .bus(bus.id)
-                    .is_some_and(|live| Arc::ptr_eq(&live.allocation, &bus.allocation))
-            },
-        )
-    }
 }
 
 /// Keep a held send control bound to the connection it first displayed.
@@ -600,13 +558,7 @@ impl MixerRouting {
             ui.strong(&bus.name);
             let mute = bus.mix.mute;
             if control(ui.selectable_label(mute, "Mute"), "mute").clicked() {
-                let cmd = Command::SetBusMix {
-                    bus: id,
-                    gain: None,
-                    pan: None,
-                    mute: Some(!mute),
-                };
-                handle.user("Mute bus", cmd);
+                handle.submit_bus_mix(seen.epoch, bus.clone(), BusMixEdit::Mute(!mute));
             }
             if control(ui.small_button("Remove"), "remove").clicked() {
                 handle.user("Remove bus", Command::RemoveBus { bus: id });
@@ -624,9 +576,9 @@ impl MixerRouting {
             _ => None,
         };
         match held.flatten() {
-            Some(BusLevel::Gain(value)) => gain = value,
-            Some(BusLevel::Pan(value)) => pan = value,
-            None => {}
+            Some(BusMixEdit::Gain(value)) => gain = value,
+            Some(BusMixEdit::Pan(value)) => pan = value,
+            Some(BusMixEdit::Mute(_)) | None => {}
         }
         let gain_rail = control(
             kit::slider(
@@ -638,9 +590,9 @@ impl MixerRouting {
         );
         let pan_rail = control(bus_pan(ui, &mut pan), "pan");
         let edit = if gain_rail.changed() {
-            Some(BusLevel::Gain(gain))
+            Some(BusMixEdit::Gain(gain))
         } else if pan_rail.changed() {
-            Some(BusLevel::Pan(pan))
+            Some(BusMixEdit::Pan(pan))
         } else {
             None
         };
@@ -683,7 +635,7 @@ impl MixerRouting {
                 edit,
             } => {
                 if let Some(edit) = edit {
-                    edit.submit(handle, epoch, target);
+                    handle.submit_bus_mix(epoch, target, edit);
                 }
             }
             Drag::MasterGain(gain) => {
@@ -711,6 +663,99 @@ mod tests {
     use super::*;
     use crate::model::BusId;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, vec2};
+
+    #[test]
+    fn a_fresh_fader_reaches_both_snapshots_after_a_scheduled_allocation() {
+        let wait = std::time::Duration::from_secs(2);
+        let mut session = crate::command::Session::default();
+        session.perf.playing = true;
+        let (handle, _ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+        handle.shared().clock.set(true, 3648.0);
+        let add = |name: &str, at| {
+            handle
+                .submit(Transaction {
+                    author: Author::User,
+                    at,
+                    label: name.to_string(),
+                    cmds: vec![Command::AddBus { name: name.into() }],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+        };
+        add("Scheduled", At::NextBar);
+        add("Return", At::Now);
+        let view = handle.view();
+        let bus = |project: &Project, name: &str| {
+            project
+                .buses
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap()
+                .clone()
+        };
+        let audible = bus(view.project_at(3648.0), "Return");
+        let prepared = bus(view.project_at(3840.0), "Return");
+        let scheduled = bus(view.project_at(3840.0), "Scheduled");
+        assert_eq!(audible.id, prepared.id);
+        assert!(Arc::ptr_eq(&audible.allocation, &prepared.allocation));
+        assert_ne!(audible.id, scheduled.id);
+        assert!(
+            view.project_at(3648.0)
+                .buses
+                .iter()
+                .all(|b| b.id != scheduled.id)
+        );
+
+        let submit = |target, edit| {
+            handle
+                .submit_bus_mix(view.epoch(), target, edit)
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+        };
+        // The fader still holds Return's allocation, but its earlier ID now names Scheduled.
+        let mut held = audible.clone();
+        Arc::make_mut(&mut held).id = scheduled.id;
+        submit(scheduled, BusMixEdit::Pan(-0.3));
+        assert_eq!(bus(handle.view().project_at(3648.0), "Return").mix.pan, 0.0);
+        submit(held, BusMixEdit::Gain(1.3));
+        let moved = handle.view();
+        for tick in [3648.0, 3840.0] {
+            assert_eq!(bus(moved.project_at(tick), "Return").mix.gain, 1.3);
+        }
+        assert_eq!(bus(moved.project_at(3840.0), "Scheduled").mix.gain, 1.0);
+
+        submit(prepared, BusMixEdit::Gain(1.7));
+        submit(audible.clone(), BusMixEdit::Pan(0.65));
+        submit(audible, BusMixEdit::Mute(true));
+
+        let edited = handle.view();
+        for tick in [3648.0, 3840.0] {
+            let b = bus(edited.project_at(tick), "Return");
+            assert_eq!((b.mix.gain, b.mix.pan, b.mix.mute), (1.7, 0.65, true));
+        }
+        let other = bus(edited.project_at(3840.0), "Scheduled");
+        assert_eq!(
+            (other.mix.gain, other.mix.pan, other.mix.mute),
+            (1.0, -0.3, false)
+        );
+        assert_eq!(edited.history_cursor, view.history_cursor + 5);
+        assert_eq!(
+            handle.undo().recv_timeout(wait).unwrap().as_deref(),
+            Some("Mute bus")
+        );
+        let restored = bus(&handle.view().session.project, "Return");
+        assert_eq!(
+            (restored.mix.gain, restored.mix.pan, restored.mix.mute),
+            (1.7, 0.65, false)
+        );
+        assert_eq!(
+            handle.redo().recv_timeout(wait).unwrap().as_deref(),
+            Some("Mute bus")
+        );
+        assert!(bus(&handle.view().session.project, "Return").mix.mute);
+    }
 
     #[test]
     fn a_released_bus_fader_only_edits_the_bus_that_owned_the_gesture() {
@@ -741,10 +786,14 @@ mod tests {
             "even an identical bus is a new allocation"
         );
         let before = handle.view();
-        for level in [BusLevel::Gain(1.7), BusLevel::Pan(0.5)] {
+        for level in [
+            BusMixEdit::Gain(1.7),
+            BusMixEdit::Pan(0.5),
+            BusMixEdit::Mute(true),
+        ] {
             assert!(
-                level
-                    .submit(&handle, epoch, original.clone())
+                handle
+                    .submit_bus_mix(epoch, original.clone(), level)
                     .recv_timeout(wait)
                     .unwrap()
                     .is_err()
@@ -763,9 +812,13 @@ mod tests {
                 name: "FX".into(),
             },
         );
-        for level in [BusLevel::Gain(1.7), BusLevel::Pan(0.5)] {
-            level
-                .submit(&handle, epoch, replacement.clone())
+        for level in [
+            BusMixEdit::Gain(1.7),
+            BusMixEdit::Pan(0.5),
+            BusMixEdit::Mute(true),
+        ] {
+            handle
+                .submit_bus_mix(epoch, replacement.clone(), level)
                 .recv_timeout(wait)
                 .unwrap()
                 .unwrap();
