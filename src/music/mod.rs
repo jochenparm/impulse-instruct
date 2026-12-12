@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum Scale {
     // Natural minor (Aeolian), the default: acid, techno, jungle all live here.
     #[default]
+    #[serde(alias = "minor")] // as the styles name it
     NaturalMinor,
     Major,
     Dorian,          // minor with raised 6th: BoC, jazz-funk bass lines
