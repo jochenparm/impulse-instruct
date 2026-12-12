@@ -20,7 +20,7 @@ use egui::{Context, Ui};
 
 #[derive(Default)]
 pub(super) struct ShortcutSheet {
-    open: bool,
+    pub(super) open: bool,
     focus_filter: bool,
     query: String,
 }
@@ -247,6 +247,9 @@ impl Shell {
             for action in shortcuts::pressed(&ctx, |text| self.workspace.clipboard.owns_text(text))
             {
                 self.perform(&ctx, action, view, projects);
+                if self.sheet.open {
+                    break;
+                }
             }
         }
         egui::MenuBar::new().ui(ui, |ui| {
