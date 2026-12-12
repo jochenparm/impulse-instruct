@@ -117,6 +117,9 @@ pub const PAN_THUMB_SIZE: f32 = 14.0;
 pub const TOGGLE_WIDTH: f32 = 36.0;
 pub const TOGGLE_HEIGHT: f32 = 20.0;
 pub const TOGGLE_THUMB_SIZE: f32 = 16.0;
+/// The piano roll's keyboard; a black key covers this share of it.
+pub const KEYBOARD_WIDTH: f32 = 64.0;
+pub const BLACK_KEY_SHARE: f32 = 0.6;
 
 // The Stage expands its hero and cards on a performance display.
 pub const STAGE_HERO_MIN: f32 = 760.0;

@@ -2,6 +2,7 @@
 mod automation;
 mod ghosts;
 mod header;
+mod keyboard;
 mod roll;
 mod scale;
 mod steps;
@@ -105,7 +106,7 @@ impl ClipView<'_> {
         let painter = ui.painter_at(area);
         painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
         for (pitch, row) in keys.into_iter().flat_map(|rows| rows.iter()) {
-            let fill = scale::row_color(self, pitch, false);
+            let fill = scale::row_color(self, pitch);
             if fill != tokens::GROUND {
                 painter.rect_filled(row, egui::CornerRadius::ZERO, fill);
             }
@@ -189,11 +190,15 @@ pub(super) fn show(
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
+        // A clip opens at its first note; an empty one where the editors were.
+        if let Some(note) = clip.notes.first() {
+            state.roll_low = note.pitch.saturating_sub(3);
+        }
         *editors = Editors {
             active: Some((view.epoch(), clip_id)),
             mode: editors.mode,
             grid: editors.grid,
-            viewport: Viewport::new(clip.notes.first().map_or(48, |n| n.pitch.saturating_sub(3))),
+            viewport: Viewport::new(state.roll_low),
             ..Default::default()
         };
     }
@@ -279,10 +284,10 @@ pub(super) fn show(
                             probe::identify(&ui.label(label), &ctx.id("upcoming"));
                         }
                     }
-                    let (page, range) = if editors.mode == Mode::Steps {
-                        ("steps.page", "steps.range")
+                    let page = if editors.mode == Mode::Steps {
+                        "steps.page"
                     } else {
-                        ("view.bar", "view.range")
+                        "view.bar"
                     };
                     let mut bar = 1 + (viewport.first as u32) / ctx.bar;
                     if control(
@@ -298,14 +303,15 @@ pub(super) fn show(
                     {
                         viewport.first = f64::from((bar - 1) * ctx.bar);
                     }
-                    if editors.mode != Mode::Automation {
+                    // The piano roll scrolls its pitches on its keyboard.
+                    if editors.mode == Mode::Steps {
                         control(
                             ui.add(
                                 egui::DragValue::new(&mut viewport.low)
                                     .prefix("Lowest key ")
                                     .range(0..=127),
                             ),
-                            &ctx.id(range),
+                            &ctx.id("steps.range"),
                             "Lowest key",
                         );
                     }
@@ -362,6 +368,7 @@ pub(super) fn show(
                             .show(ui, &ctx, viewport, &mut state.roll_zoom)
                     }
                 }
+                state.roll_low = viewport.low;
             });
         editors.crowded = scroll.content_size.y > scroll.inner_rect.height().ceil();
     });
