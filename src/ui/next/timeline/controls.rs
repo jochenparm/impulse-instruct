@@ -1,3 +1,4 @@
+use super::super::state::ZOOM;
 use super::*;
 use egui::DragValue;
 

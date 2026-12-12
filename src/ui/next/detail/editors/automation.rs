@@ -104,6 +104,7 @@ impl Automation {
             );
             crate::ui::probe::identify(&removal, &ctx.id("automation.preview.remove"));
         }
+        view.ruler(ui, ctx, zoom, tokens::SPACE_XS, tokens::SPACE_XS);
         let size = ui.available_size();
         let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let area = outer.shrink(tokens::SPACE_XS);
@@ -120,7 +121,7 @@ impl Automation {
         let (min, max) = info.map_or_else(|| fallback_range(points, &preview), |p| (p.min, p.max));
         let position = |p: AutoPoint| {
             pos2(
-                axis.x(area, p.tick),
+                axis.x(p.tick),
                 area.bottom()
                     - ((p.value - min) / (max - min).max(f64::EPSILON)).clamp(0.0, 1.0) as f32
                         * area.height(),
@@ -130,14 +131,14 @@ impl Automation {
         let painter = ui.painter_at(area);
         let draw = |points: &[AutoPoint], ink| {
             if let Some(first) = points.first() {
-                let mut prev = pos2(axis.x(area, 0), position(*first).y);
+                let mut prev = pos2(axis.x(0), position(*first).y);
                 for p in points {
                     let pos = position(*p);
                     painter.line_segment([prev, pos], Stroke::new(tokens::STROKE_WIDTH, ink));
                     prev = pos;
                 }
                 painter.line_segment(
-                    [prev, pos2(axis.x(area, ctx.clip.len), prev.y)],
+                    [prev, pos2(axis.x(ctx.clip.len), prev.y)],
                     Stroke::new(tokens::STROKE_WIDTH, ink),
                 );
             }
@@ -192,7 +193,7 @@ impl Automation {
                     ctx.track.id,
                     ctx.clip.id,
                     target,
-                    axis.tick(area, at.x, ctx.clip.len),
+                    axis.tick(at.x, ctx.clip.len),
                     Default::default(),
                 );
                 let fraction = ((area.bottom() - at.y) / area.height()).clamp(0.0, 1.0);
@@ -202,7 +203,7 @@ impl Automation {
                 );
                 self.lane.place(
                     AutoPoint {
-                        tick: axis.tick(area, at.x, ctx.clip.len),
+                        tick: axis.tick(at.x, ctx.clip.len),
                         value,
                     },
                     false,
@@ -231,7 +232,7 @@ impl Automation {
                     ctx.track.id,
                     ctx.clip.id,
                     target,
-                    axis.tick(area, bounds.left(), ctx.clip.len),
+                    axis.tick(bounds.left(), ctx.clip.len),
                     selected,
                 );
                 self.band = None;
