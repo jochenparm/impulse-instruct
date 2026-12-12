@@ -205,16 +205,23 @@ impl MixPlan {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
             };
-            // A rebuild can replace the chain before its instrument's first block.
-            if let (Some(old), Some(new)) = (&before.chain, &strip.chain)
-                && !Arc::ptr_eq(&old.status, &new.status)
-                && old.status.reset_notes.load(Ordering::Relaxed)
-                && let (Some(a), Some(b)) = (old.stages.first(), new.stages.first())
-                && a.insert.is_none()
-                && b.insert.is_none()
-                && a.helper_instance == b.helper_instance
-            {
-                new.status.reset_notes.store(true, Ordering::Relaxed);
+            if let (Some(old), Some(new)) = (&before.chain, &strip.chain) {
+                // A release through a changed MIDI path may reach a different
+                // key. Also keep a pending reset through a plan rebuild.
+                let a = old.midi_path();
+                let b = new.midi_path();
+                let changed = (a.len() > 1 || b.len() > 1)
+                    && !a
+                        .iter()
+                        .map(|s| s.helper_instance)
+                        .eq(b.iter().map(|s| s.helper_instance));
+                let pending = old.status.reset_notes.load(Ordering::Relaxed)
+                    && a.last()
+                        .zip(b.last())
+                        .is_some_and(|(a, b)| a.helper_instance == b.helper_instance);
+                if changed || pending {
+                    new.status.reset_notes.store(true, Ordering::Relaxed);
+                }
             }
             if before.delay.same(&strip.delay) {
                 std::mem::swap(&mut strip.delay, &mut before.delay);
@@ -239,6 +246,14 @@ pub(super) struct Cycle<'a> {
 }
 
 impl ChainPlan {
+    /// The MIDI effects and the instrument. A bus or audio feed has neither.
+    fn midi_path(&self) -> &[Stage] {
+        self.stages
+            .iter()
+            .position(|s| s.insert.is_none())
+            .map_or(&[], |i| &self.stages[..=i])
+    }
+
     /// Run the chain for one block: `track`'s notes to its instrument, its
     /// automation and controls to each stage, `input` (if given) into the
     /// first stage.  The stereo buffer holding the output, or `None` when
@@ -277,14 +292,22 @@ impl ChainPlan {
             // Out of time because of other chains: skipped, not late.
             return false;
         }
+        let midi_len = self.midi_path().len();
+        let reset = midi_len != 0 && self.status.reset_notes.swap(false, Ordering::Relaxed);
         for (k, stage) in self.stages.iter().enumerate() {
             let words = &self.chain.stages[stage.slot];
+            // Only the first stage hears the scheduled notes. Each later
+            // stage gets its predecessor's output plus its own controls.
+            let accepts_notes = k == 0 && midi_len != 0;
+            words
+                .midi_effect
+                .store(u32::from(k + 1 < midi_len), Ordering::Relaxed);
             // The k-th stage reads buffer k % 2 and writes the other one.
             words.io.store((k % 2) as u32, Ordering::Relaxed);
             let next = self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32);
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
-            if stage.insert.is_none() && self.status.reset_notes.swap(false, Ordering::Relaxed) {
+            if reset && k < midi_len {
                 // All Notes Off comes first. Some instruments honour it only after pedal-up.
                 scratch.extend([123, 64, 66, 67, 69].map(|key| Event {
                     kind: EV_CC,
@@ -322,20 +345,20 @@ impl ChainPlan {
             }
             for e in incoming {
                 let event = match e.kind {
-                    EventKind::NoteOn { pitch, vel } if stage.insert.is_none() => Event {
+                    EventKind::NoteOn { pitch, vel } if accepts_notes => Event {
                         offset: e.frame,
                         kind: EV_NOTE_ON,
                         key: pitch,
                         value: f64::from(vel) / 127.0,
                         ..Event::default()
                     },
-                    EventKind::NoteOff { pitch } if stage.insert.is_none() => Event {
+                    EventKind::NoteOff { pitch } if accepts_notes => Event {
                         offset: e.frame,
                         kind: EV_NOTE_OFF,
                         key: pitch,
                         ..Event::default()
                     },
-                    EventKind::Expression(expression) if stage.insert.is_none() => {
+                    EventKind::Expression(expression) if accepts_notes => {
                         let seven = |value| f64::from(value) / 127.0;
                         let (kind, key, value) = match expression.message() {
                             Msg::Control {

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// How long one file's scan may take.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_FILE: &str = "plugins.json";
+const DESCRIPTOR_VERSION: u32 = 1;
 
 /// One plugin the registry knows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,6 +219,14 @@ pub struct Cache {
     pub blocked: Vec<Blocked>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredCache {
+    #[serde(default)]
+    descriptor_version: u32,
+    #[serde(flatten)]
+    cache: Cache,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scanned {
     pub file: Found,
@@ -346,8 +355,18 @@ pub fn cached(data_dir: &Path) -> Vec<Entry> {
 fn read_cache(data_dir: &Path) -> Cache {
     std::fs::read(data_dir.join(CACHE_FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| decode_cache(&bytes))
         .unwrap_or_default()
+}
+
+fn decode_cache(bytes: &[u8]) -> Option<Cache> {
+    let mut stored: StoredCache = serde_json::from_slice(bytes).ok()?;
+    // Older scans mistook MIDI effects for instruments. Refresh the
+    // descriptors once, keeping the blocklist across the upgrade.
+    if stored.descriptor_version != DESCRIPTOR_VERSION {
+        stored.cache.files.clear();
+    }
+    Some(stored.cache)
 }
 
 /// Scan what changed since the cache in `data_dir` was written, keep the
@@ -383,11 +402,54 @@ pub fn refresh(helper: &Path, data_dir: &Path) -> Result<Vec<Entry>, String> {
             }
         }
     }
+    let stored = StoredCache {
+        descriptor_version: DESCRIPTOR_VERSION,
+        cache,
+    };
     if std::fs::create_dir_all(data_dir).is_ok()
-        && let Ok(json) = serde_json::to_vec_pretty(&cache)
+        && let Ok(json) = serde_json::to_vec_pretty(&stored)
         && let Err(e) = std::fs::write(&path, json)
     {
         log::warn!("plugins: cannot write {}: {e}", path.display());
     }
-    Ok(entries(&cache))
+    Ok(entries(&stored.cache))
+}
+
+#[test]
+fn pre_midi_effect_descriptors_are_rescanned_without_retrying_blocked_plugins() {
+    let found = |path: &str| Found {
+        format: Format::Clap,
+        path: path.into(),
+        mtime: 1,
+    };
+    let octave = found("/plugins/octave.clap");
+    let blocked = found("/plugins/blocked.clap");
+    let cache = Cache {
+        files: vec![Scanned {
+            file: octave.clone(),
+            plugins: vec![PluginDesc {
+                is_midi_effect: true,
+                ..PluginDesc::default()
+            }],
+        }],
+        blocked: vec![Blocked {
+            file: blocked.clone(),
+            reason: "crash".into(),
+        }],
+    };
+    let mut legacy = serde_json::to_value(&cache).unwrap();
+    legacy["files"][0]["plugins"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("is_midi_effect");
+    let old = decode_cache(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let (keep, scan) = plan(&old, &[octave.clone(), blocked]);
+    assert_eq!(scan, [octave]);
+    assert_eq!(keep.blocked, cache.blocked);
+    let stored = StoredCache {
+        descriptor_version: DESCRIPTOR_VERSION,
+        cache,
+    };
+    let current = decode_cache(&serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(current, stored.cache);
 }

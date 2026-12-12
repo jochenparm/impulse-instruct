@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::api_cmd_tests::call;
-use super::engine_tests::{SINE, delay_entry, fixtures, sine_entry};
+use super::engine_tests::{OCTAVE, SINE, delay_entry, fixtures, octave_entry, sine_entry};
 use crate::api::EngineApi;
 use crate::api::guard::Guard;
 use crate::command::{At, Author, Command, Session, Transaction};
@@ -31,7 +31,10 @@ async fn serve(handle: Handle, engine: EngineApi) -> std::net::SocketAddr {
 async fn the_plugin_list_comes_from_the_registry() {
     let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
     let engine = EngineApi {
-        registry: Registry::with(vec![sine_entry("/p/sine.clap".into())]),
+        registry: Registry::with(vec![
+            octave_entry("/p/octave.clap".into()),
+            sine_entry("/p/sine.clap".into()),
+        ]),
         ..EngineApi::default()
     };
     let addr = serve(handle, engine).await;
@@ -40,6 +43,16 @@ async fn the_plugin_list_comes_from_the_registry() {
     assert_eq!(
         body,
         json!([{
+            "key": OCTAVE,
+            "name": "KM Test Octave",
+            "vendor": "",
+            "version": "",
+            "format": "clap",
+            "instrument": false,
+            "midi_effect": true,
+            "editor": false,
+            "path": "/p/octave.clap",
+        }, {
             "key": SINE,
             "name": "KM Test Sine",
             "vendor": "",

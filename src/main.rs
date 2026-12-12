@@ -338,12 +338,8 @@ fn run(args: Args) -> anyhow::Result<()> {
             })
             .expect("failed to spawn the plugin scan thread");
     }
-    let known: conductor::Known = {
-        let registry = registry.clone();
-        Box::new(move |key: &str| registry.get(key).is_some())
-    };
-
-    let (handle, clock_ports, _conductor) = conductor::spawn(Session::default(), known);
+    let (handle, clock_ports, _conductor) =
+        conductor::spawn_with_registry(Session::default(), registry.clone());
     let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone())
         .map_err(anyhow::Error::msg)?;
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);

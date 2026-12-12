@@ -286,18 +286,27 @@ fn chain_plan(
         parameters: s.parameters.clone(),
         insert: s.insert,
     };
+    let active = |i: &Insert| {
+        r.stages
+            .iter()
+            .find(|s| !i.bypass && s.insert == Some(i.id))
+    };
+    let (midi, audio) = inserts.split_at(inserts.partition_point(|i| i.midi_effect));
     let mut stages = Vec::new();
     let mut latency = 0;
-    if instrument {
-        let s = r.stages.iter().find(|s| s.insert.is_none())?;
+    let mut append = |s: &RunningStage| {
         stages.push(stage(s));
         latency += s.latency as usize;
-    }
-    for insert in inserts.iter().filter(|i| !i.bypass) {
-        if let Some(s) = r.stages.iter().find(|s| s.insert == Some(insert.id)) {
-            stages.push(stage(s));
-            latency += s.latency as usize;
+    };
+    if instrument {
+        let synth = r.stages.iter().find(|s| s.insert.is_none())?;
+        for effect in midi.iter().filter_map(active) {
+            append(effect);
         }
+        append(synth);
+    }
+    for effect in audio.iter().filter_map(active) {
+        append(effect);
     }
     if stages.is_empty() {
         return None;
@@ -1008,6 +1017,7 @@ impl StripChain {
 
 struct Slot {
     helper_instance: u64,
+    midi_effect: bool,
     strip: StripRef,
     instance: Option<InsertInstance>,
     plugin: String,
@@ -1053,6 +1063,7 @@ impl Slot {
     fn new(strip: StripRef, plugin: &str, name: &str, instance: Option<InsertInstance>) -> Slot {
         Slot {
             helper_instance: 0,
+            midi_effect: false,
             cursor: 0,
             cursor_edits: None,
             gesture_starts: BTreeMap::new(),
@@ -1621,7 +1632,18 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
             );
             inserts(&mut wanted, strip, &t.inserts);
         } else if fed.is_none_or(|fed| fed.contains_key(&t.id)) {
-            inserts(&mut wanted, StripRef::Track { track: t.id }, &t.inserts);
+            // Folder snapshots include dormant MIDI effects. An audio feed
+            // without an instrument only wakes the track's audio effects.
+            let first = if fed.is_some() {
+                t.inserts.partition_point(|i| i.midi_effect)
+            } else {
+                0
+            };
+            inserts(
+                &mut wanted,
+                StripRef::Track { track: t.id },
+                &t.inserts[first..],
+            );
         }
     }
     for b in &project.buses {
@@ -1791,7 +1813,7 @@ impl State {
         }
         for (key, (strip, plugin, instance)) in wanted {
             if !self.slots.contains_key(&key) {
-                self.start(key, strip, plugin, instance, view.cursor_revision);
+                self.start(key, strip, plugin, instance, view);
             }
         }
         self.reconciled_revision = Some(project.rev);
@@ -2063,12 +2085,19 @@ impl State {
         strip: StripRef,
         plugin: &str,
         instance: Option<InsertInstance>,
-        cursor: u64,
+        view: &View,
     ) {
         let entry = self.registry.get(plugin);
         let name = entry.as_ref().map_or(plugin, |e| e.desc.name.as_str());
         let mut slot = Slot::new(strip, plugin, name, instance);
-        slot.cursor = cursor;
+        slot.cursor = view.cursor_revision;
+        if let SlotKey::Insert { insert } = key {
+            slot.midi_effect = view
+                .session
+                .project
+                .insert(insert)
+                .is_some_and(|(_, _, i)| i.midi_effect);
+        }
         let shelved = self.shelf.iter().rposition(|((k, s, p, instance), _)| {
             *k == key && *s == strip && p == plugin && *instance == slot.instance
         });
@@ -2131,6 +2160,9 @@ impl State {
         };
         let (fd, core) = (self.chains[&strip].fd.as_fd(), self.chains[&strip].core);
         let result = match self.registry.get(&slot.plugin) {
+            Some(entry) if entry.desc.is_midi_effect != slot.midi_effect => {
+                Err(format!("{} cannot run in this plugin slot", slot.name))
+            }
             Some(entry) => {
                 start_helper(&self.config, &entry, slot.saved.as_deref(), stage, fd, core)
             }
@@ -3010,8 +3042,10 @@ fn plan_inputs(
     }
     let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
-    let inserts = |list: &[Insert]| -> Vec<(InsertId, bool)> {
-        list.iter().map(|i| (i.id, i.bypass)).collect()
+    let inserts = |list: &[Insert]| -> Vec<(InsertId, bool, bool)> {
+        list.iter()
+            .map(|i| (i.id, i.bypass, i.midi_effect))
+            .collect()
     };
     for t in &project.tracks {
         let sends: Vec<_> = t.sends.iter().map(|s| (s.bus, s.level.to_bits())).collect();
@@ -3079,6 +3113,11 @@ fn start_helper(
         plugin_id: entry.desc.id.clone(),
     };
     match helper.request(load, &[]) {
+        Ok((Reply::Loaded(desc), _)) if desc.is_midi_effect != entry.desc.is_midi_effect => {
+            return Err(format!(
+                "{name} changed its MIDI ports. Rescan the plugin folder"
+            ));
+        }
         Ok((Reply::Loaded(_), _)) => {}
         Ok((other, _)) => return Err(format!("unexpected reply to Load: {other:?}")),
         Err(e) => return Err(format!("{name} did not load: {e}")),
