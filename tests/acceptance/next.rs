@@ -1,6 +1,6 @@
 //! Transport and the ask line's text focus.
 use crate::app::{App, Opts};
-use crate::tree::Tree;
+use crate::tree::{Node, Tree};
 
 fn playing(app: &App) -> bool {
     app.get("/api/project").1["performance"]["playing"]
@@ -336,17 +336,6 @@ fn ci_window_menus_and_shortcuts() {
     }
     app.key("ctrl+a");
     app.key("BackSpace");
-    let full_sheet = |app: &App| {
-        let tree = app.tree();
-        (tree
-            .by_id("help.shortcuts.filter")?
-            .value
-            .as_deref()
-            .unwrap_or("")
-            .is_empty()
-            && tree.by_id("help.edit.undo").is_some())
-        .then_some(tree)
-    };
     let restored = app.until(
         "the full shortcut list returns after clearing the filter",
         5.0,
@@ -354,20 +343,8 @@ fn ci_window_menus_and_shortcuts() {
     );
     assert_shortcuts_fit(&restored);
     scroll_shortcuts_at_minimum_size(&app);
-    // Restoring the large window can move Close after the list returns.
-    let mut previous = None;
-    let close = app.until("Close to settle after resizing", 5.0, |app| {
-        let prior = previous.take();
-        let tree = full_sheet(app)?;
-        let close = tree.by_id("help.shortcuts.close")?;
-        let rect @ [left, top, right, bottom] = close.bounds?;
-        if close.disabled || right <= left || bottom <= top {
-            return None;
-        }
-        let geometry = (rect, tree.pixels_per_point);
-        previous = Some((tree.frame, geometry));
-        let (frame, prior_geometry) = prior?;
-        (frame < tree.frame && prior_geometry == geometry).then(|| close.clone())
+    let close = settled_shortcut(&app, "Close to settle after resizing", |tree| {
+        tree.by_id("help.shortcuts.close")
     });
     app.click(&close);
     // The File button remains in the tree underneath the modal. Wait until hit testing
@@ -423,26 +400,58 @@ fn assert_shortcuts_fit(tree: &crate::tree::Tree) {
     }
 }
 
+fn full_sheet(app: &App) -> Option<Tree> {
+    let tree = app.tree();
+    (tree
+        .by_id("help.shortcuts.filter")?
+        .value
+        .as_deref()
+        .unwrap_or("")
+        .is_empty()
+        && tree.by_id("help.edit.undo").is_some())
+    .then_some(tree)
+}
+
+// Resizing can move both the scrollbar and Close after the list first appears.
+fn settled_shortcut(app: &App, what: &str, find: impl Fn(&Tree) -> Option<&Node>) -> Node {
+    let mut previous = None;
+    app.until(what, 5.0, |app| {
+        let prior = previous.take();
+        let tree = full_sheet(app)?;
+        let node = find(&tree)?;
+        let rect @ [left, top, right, bottom] = node.bounds?;
+        if node.disabled
+            || right <= left
+            || bottom <= top
+            || !app.client_contains(rect, tree.pixels_per_point)
+        {
+            return None;
+        }
+        let geometry = (rect, tree.pixels_per_point);
+        previous = Some((tree.frame, geometry));
+        let (frame, last) = prior?;
+        (frame < tree.frame && geometry == last).then(|| node.clone())
+    })
+}
+
 fn scroll_shortcuts_at_minimum_size(app: &App) {
     app.resize(800, 500);
-    let mut bar = app.until("the scrollbar between the filter and Close", 5.0, |app| {
-        let tree = app.tree();
+    app.hover(&app.by_id("help.shortcuts.filter"));
+    let mut bar = settled_shortcut(app, "the shortcut scrollbar to settle", |tree| {
         let [left, _, right, top] = tree.by_id("help.shortcuts.filter")?.bounds?;
         let bottom = tree.by_id("help.shortcuts.close")?.bounds?[1];
-        tree.nodes
-            .iter()
-            .find(|n| {
-                n.role == "ScrollBar"
-                    && n.bounds.is_some_and(|[x, y, _, end]| {
-                        left <= x && x < right && top <= y && end <= bottom
-                    })
-            })
-            .cloned()
+        tree.nodes.iter().find(|n| {
+            n.role == "ScrollBar"
+                && n.bounds.is_some_and(|[x, y, edge, end]| {
+                    left <= x && edge <= right && top <= y && end <= bottom
+                })
+        })
     });
-    app.hover(&app.by_id("help.shortcuts.filter"));
     app.shot("keyboard-shortcuts-compact");
+    // Aim inside the track, away from the boundary with the Close row.
     let [left, _, right, bottom] = bar.bounds.unwrap();
-    bar.bounds = Some([left, bottom - 2.0, right, bottom]);
+    bar.bounds = Some([left, bottom - (right - left), right, bottom]);
+    app.hover(&bar);
     app.click(&bar);
     app.until("scrolling exposes the last View binding", 5.0, |app| {
         let tree = app.tree();
