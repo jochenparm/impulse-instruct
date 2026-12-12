@@ -11,6 +11,7 @@
 //! of their own until an editor has attached them to our run loop.
 
 mod host;
+mod midi;
 mod module;
 mod params;
 mod presets;

@@ -49,12 +49,15 @@ use clack_host::utils::BeatTime;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
     self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
-    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, TRANSPORT_PLAYING,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_STAGE_EVENTS, TRANSPORT_PLAYING,
 };
 use km_ipc::wire::{self, Edit, Notice, PluginDesc, Preset};
 
 use crate::backend::{Activated, Backend, EditFlush, Host, Processor, TimerRequest};
 use crate::clap_presets::{self, Found};
+use crate::midi_output::MidiOutput;
+
+mod midi;
 
 /// The only kind of editor the helper's window can hold.
 const EMBEDDED_X11: GuiConfiguration<'static> = GuiConfiguration {
@@ -653,7 +656,7 @@ impl Backend for ClapBackend {
             output_ports: AudioPorts::with_capacity(channels(&outputs), outputs.len()),
             inputs,
             outputs,
-            events: EventBuffer::with_capacity(MAX_EVENTS),
+            events: EventBuffer::with_capacity(MAX_STAGE_EVENTS),
             dialects,
             edits,
             edit_stream: self.edits.stream.clone(),
@@ -996,7 +999,7 @@ impl ClapProcessor {
     }
 
     /// Run the plugin for one block.  `None`: it failed, nothing was written.
-    fn render(&mut self, block: &mut Block<'_>) -> Option<()> {
+    fn render(&mut self, block: &mut Block<'_>, midi: &mut MidiOutput) -> Option<()> {
         let frames = block.output[0].len().min(self.max_frames);
         if frames == 0 {
             return Some(());
@@ -1067,20 +1070,36 @@ impl ClapProcessor {
                     port.iter_mut().map(|channel| &mut channel[..frames]),
                 ),
             }));
-        let mut edits = Edits::audio(&mut self.edits, &self.edit_stream);
+        // A note-only plugin still needs the block length. Clack otherwise
+        // infers zero frames when both lists of audio ports are empty.
+        let inputs = if inputs.frames_count().is_none() && outputs.frames_count().is_none() {
+            // SAFETY: the empty list contains no sample buffers to overrun.
+            unsafe { InputAudioBuffers::from_raw_buffers(&[], frames as u32) }
+        } else {
+            inputs
+        };
+        let mut out_events = midi::ProcessEvents {
+            edits: Edits::audio(&mut self.edits, &self.edit_stream),
+            midi,
+        };
         plugin
             .process(
                 &inputs,
                 &mut outputs,
                 &self.events.as_input(),
-                &mut OutputEvents::from_buffer(&mut edits),
+                &mut OutputEvents::from_buffer(&mut out_events),
                 None,
                 Some(&transport),
             )
             .ok()?;
 
         // The chain is stereo: a mono main output goes to both sides.
-        let main = self.outputs.first().filter(|port| !port.is_empty())?;
+        let Some(main) = self.outputs.first().filter(|port| !port.is_empty()) else {
+            for out in &mut block.output {
+                out.fill(0.);
+            }
+            return Some(());
+        };
         for (side, out) in block.output.iter_mut().enumerate() {
             let channel = &main[side.min(main.len() - 1)];
             out[..frames].copy_from_slice(&channel[..frames]);
@@ -1113,8 +1132,9 @@ impl Processor for ClapProcessor {
         }
     }
 
-    fn process(&mut self, block: &mut Block<'_>) {
-        if self.render(block).is_none() {
+    fn process(&mut self, block: &mut Block<'_>, midi: &mut MidiOutput) {
+        if self.render(block, midi).is_none() {
+            midi.begin(0);
             for out in &mut block.output {
                 out.fill(0.0);
             }

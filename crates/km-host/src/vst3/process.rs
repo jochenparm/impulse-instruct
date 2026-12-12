@@ -10,7 +10,8 @@ use std::rc::Rc;
 use km_ipc::handover::Block;
 use km_ipc::shm::{
     self, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
-    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, TRANSPORT_PLAYING, Transport,
+    EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, MAX_EVENTS, MAX_STAGE_EVENTS, TRANSPORT_PLAYING,
+    Transport,
 };
 use rtrb::{Consumer, Producer};
 use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
@@ -47,7 +48,7 @@ pub const SAMPLE32: i32 = kSample32 as i32;
 /// Parameter changes each ring between the threads can hold.
 pub const RING: usize = 4096;
 /// A block's events can touch at most this many parameters.
-const QUEUES: usize = MAX_EVENTS;
+const QUEUES: usize = MAX_STAGE_EVENTS;
 /// GUI edits or plugin output points one parameter keeps; later ones replace the last.
 const POINTS: usize = 16;
 /// MIDI controllers a plugin can map: 0..=127, aftertouch, pitch bend.
@@ -334,9 +335,10 @@ pub fn setup_buses(
         for index in 0..outputs {
             component.activateBus(AUDIO, OUTPUT, index, TBool::from(index == 0));
         }
-        // Notes arrive on the first event bus.
-        if component.getBusCount(kEvent as i32, INPUT) > 0 {
-            component.activateBus(kEvent as i32, INPUT, 0, 1);
+        for dir in [INPUT, OUTPUT] {
+            if component.getBusCount(kEvent as i32, dir) > 0 {
+                component.activateBus(kEvent as i32, dir, 0, 1);
+            }
         }
         let channels = |dir: i32, used: bool| {
             let mut info: BusInfo = std::mem::zeroed();
@@ -467,8 +469,8 @@ impl Vst3Processor {
             processor: setup.processor,
             events: EventList::new(),
             out_events: EventList::new(),
-            changes: ParamChanges::new(MAX_EVENTS),
-            pending: Vec::with_capacity(MAX_EVENTS),
+            changes: ParamChanges::new(MAX_STAGE_EVENTS),
+            pending: Vec::with_capacity(MAX_STAGE_EVENTS),
             out_changes: ParamChanges::new(0),
             from_main: setup.from_main,
             to_main: setup.to_main,
@@ -563,7 +565,7 @@ impl Vst3Processor {
         }
         let last = frames.saturating_sub(1) as u32;
         self.pending.clear();
-        for event in events.iter().take(MAX_EVENTS) {
+        for event in events.iter().take(MAX_STAGE_EVENTS) {
             let offset = event.offset.min(last) as i32;
             if matches!(event.kind, EV_NOTE_ON | EV_NOTE_OFF | EV_POLY_PRESSURE) {
                 self.events.push(note(event, offset));
@@ -597,9 +599,8 @@ impl Vst3Processor {
         }
     }
 
-    /// Point the main buses at this block's audio.  `false` if the plugin
-    /// has no audio output.
-    fn fill_buffers(&mut self, block: &mut Block<'_>) -> bool {
+    /// Point the main buses at this block's audio. A MIDI effect can have no audio buses.
+    fn fill_buffers(&mut self, block: &mut Block<'_>) {
         match self.in_bufs.as_mut_slice() {
             [] => {}
             [mono] => {
@@ -617,7 +618,11 @@ impl Vst3Processor {
             *pointer = buffer.as_mut_ptr();
         }
         match self.out_ptrs.as_mut_slice() {
-            [] => return false,
+            [] => {
+                for channel in &mut block.output {
+                    channel.fill(0.);
+                }
+            }
             [mono] => *mono = block.output[0].as_mut_ptr(),
             [left, right, extra @ ..] => {
                 *left = block.output[0].as_mut_ptr();
@@ -634,7 +639,6 @@ impl Vst3Processor {
             bus.silenceFlags = 0;
             bus.__field0.channelBuffers32 = self.out_ptrs.as_mut_ptr();
         }
-        true
     }
 
     /// `false` if the block has to be silence.
@@ -647,9 +651,7 @@ impl Vst3Processor {
         }
         self.fill_events(block.events, frames);
         self.fill_context(block.transport);
-        if !self.fill_buffers(block) {
-            return false;
-        }
+        self.fill_buffers(block);
         let mut data = ProcessData {
             processMode: REALTIME,
             symbolicSampleSize: SAMPLE32,
@@ -742,10 +744,14 @@ fn note(event: &shm::Event, offset: i32) -> Event {
 }
 
 impl Processor for Vst3Processor {
-    fn process(&mut self, block: &mut Block<'_>) {
-        if !self.render(block) {
+    fn process(&mut self, block: &mut Block<'_>, midi: &mut crate::midi_output::MidiOutput) {
+        if (self.out_ptrs.is_empty() && !midi.enabled()) || !self.render(block) {
             for channel in &mut block.output {
                 channel.fill(0.0);
+            }
+        } else if midi.enabled() {
+            for event in &self.out_events.events[..self.out_events.len.get()] {
+                super::midi::emit(midi, event.get());
             }
         }
     }
