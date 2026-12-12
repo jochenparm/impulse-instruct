@@ -140,8 +140,9 @@ impl Handle {
     }
 
     pub fn attach_engine(&self, supervisor: &Supervisor) {
-        let capture = supervisor.clone();
-        self.bind_capture(
+        let capture = Arc::new(supervisor.clone());
+        let editors = Arc::downgrade(&capture);
+        if self.bind_capture(
             supervisor.engine_instance(),
             Arc::new(move |epoch, rev, at, timeout| {
                 capture
@@ -149,7 +150,18 @@ impl Handle {
                     .recv_timeout(timeout)
                     .map_err(|e| format!("Plugin capture did not finish: {e}"))?
             }),
-        );
+        ) {
+            // The supervisor holds a conductor handle until its last owner leaves.
+            self.0
+                .conductor
+                .after_cursor(Box::new(move |epoch, cursor, done| {
+                    if let Some(supervisor) = editors.upgrade() {
+                        supervisor.after_cursor(epoch, cursor, done);
+                    } else {
+                        done(Err("the engine has stopped".into()));
+                    }
+                }));
+        }
         let conductor = self.0.conductor.clone();
         supervisor.on_sound_change(Arc::new(move |event, cursor| {
             if let Some(cursor) = cursor {
@@ -182,10 +194,12 @@ impl Handle {
         });
     }
 
-    pub(crate) fn bind_capture(&self, engine: u64, capture: sound::Capture) {
+    pub(crate) fn bind_capture(&self, engine: u64, capture: sound::Capture) -> bool {
         if self.0.capture.set(capture).is_ok() {
             self.0.conductor.sound_engine(engine);
+            return true;
         }
+        false
     }
 
     pub fn status(&self) -> Status {
