@@ -110,13 +110,36 @@ fn exercise(effects: &[Plugin], synth: Plugin) {
     );
     let stage = &s.chain.stages[0];
     assert_eq!(stage.n_in.load(Relaxed), 3);
-    // SAFETY: run_from waited for this cycle. No further cycle is started.
+    // SAFETY: run_from waited for this cycle. Copy the event before proceeding.
     let pressure = unsafe { (*stage.events_ptr())[1] };
     assert_eq!(
         (pressure.kind, pressure.key, pressure.chan, pressure.offset),
         (EV_POLY_PRESSURE, 69, 9, 17)
     );
     assert!((pressure.value - 31. / 127.).abs() < 1e-6);
+
+    // Keep an extra-channel note sounding at the last effect. The app can
+    // switch its upstream path without knowing the note or channel to stop.
+    let held = Event {
+        chan: 10,
+        ..event(1, EV_NOTE_ON, 57, 1.)
+    };
+    // SAFETY: run_from waited for the previous cycle.
+    unsafe { write_events(&s.chain, 1, &[held]) };
+    assert!(s.run_from(1, &[])[0].iter().any(|x| x.abs() > 0.1));
+    s.chain.stages[1].reset_notes.store(1, Relaxed);
+    // SAFETY: the previous cycle is complete.
+    unsafe { write_events(&s.chain, 1, &[]) };
+    assert!(s.run_from(1, &[])[0].iter().all(|x| *x == 0.0), "{synth:?}");
+    let stage = &s.chain.stages[0];
+    // SAFETY: the final cycle is complete and the app owns the inputs again.
+    let input = unsafe { &*stage.events_ptr() };
+    assert!(
+        input[..stage.n_in.load(Relaxed) as usize]
+            .iter()
+            .any(|e| { (e.offset, e.kind, e.chan, e.key) == (0, EV_NOTE_OFF, 10, 69) }),
+        "{effects:?} did not release the transposed key"
+    );
 }
 
 #[test]
