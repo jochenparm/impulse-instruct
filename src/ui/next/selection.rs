@@ -346,6 +346,10 @@ impl EditSelection {
         }
     }
 
+    pub fn has_notes(&self) -> bool {
+        matches!((&self.items, self.focus), (Items::Notes { clip, ids }, Selection::Clip(_, c)) if *clip == c && !ids.is_empty())
+    }
+
     pub fn note_ids(&self, clip: ClipId) -> BTreeSet<u32> {
         match &self.items {
             Items::Notes { clip: owner, ids } if *owner == clip => ids.clone(),
