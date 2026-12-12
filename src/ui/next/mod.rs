@@ -20,6 +20,7 @@ mod stage;
 pub mod state;
 mod studio;
 mod style;
+mod time_axis;
 mod timeline;
 pub mod tokens;
 mod top;

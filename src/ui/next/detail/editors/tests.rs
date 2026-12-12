@@ -115,6 +115,7 @@ fn clip_frame(
         bar: 3840,
         key: view.session.project.key,
         epoch: view.epoch(),
+        tempo: view.session.project.tempo,
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,

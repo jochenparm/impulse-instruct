@@ -1,17 +1,24 @@
 //! The arrangement overview, sections, ruler and tempo share one time axis.
 use super::*;
 
+pub(super) struct Source<'a> {
+    pub project: &'a Project,
+    pub handle: &'a Handle,
+    pub epoch: u64,
+}
+
 impl Timeline {
     pub(super) fn header(
         &mut self,
         ui: &mut Ui,
         axis: Axis,
-        project: &Project,
-        handle: &Handle,
+        source: Source<'_>,
         playhead: Option<u64>,
+        zoom: &mut f32,
         selection: &mut EditSelection,
-    ) {
-        let height = SPACE_XS * 2.0 + SPACE_XL + ROW_HEIGHT * 3.0;
+    ) -> Axis {
+        let project = source.project;
+        let height = SPACE_XS * 2.0 + SPACE_XL + ROW_HEIGHT * 3.0 + SPACE_XL + SPACE_MD;
         let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let paint = ui.painter_at(card);
         paint.rect_filled(card, RADIUS_MEDIUM, PANEL);
@@ -36,13 +43,44 @@ impl Timeline {
             lane
         };
         let overview = row("", SPACE_XL);
+        let sections = row("Sections", ROW_HEIGHT);
+        let markers = row("", SPACE_XL);
+        let brace = row("Loop", SPACE_MD);
+        let ruler = row("Bars", ROW_HEIGHT);
+        let tempo = row("Tempo", ROW_HEIGHT);
+        let axis = self.ruler(
+            ui,
+            Axis {
+                rect: ruler,
+                ..axis
+            },
+            project,
+            zoom,
+            selection,
+        );
         self.overview(
             ui,
             axis,
             project,
             overview.shrink2(egui::Vec2::Y * SPACE_XS),
         );
-        let sections = row("Sections", ROW_HEIGHT);
+        let add_rect = Rect::from_min_max(
+            pos2(card.left() + SPACE_XS, markers.top()),
+            pos2(markers.left() - SPACE_XS, markers.bottom()),
+        );
+        let add = ui.place(add_rect, egui::Button::new("+ Locator").small());
+        named(&add, "timeline.marker.add", "Add locator at cursor");
+        if add.clicked() {
+            self.command(
+                source.handle,
+                "Add locator",
+                vec![Command::AddMarker {
+                    tick: self.cursor,
+                    name: format!("Locator {}", project.markers.len() + 1),
+                }],
+            );
+        }
+        self.locators(ui, axis, markers, brace, &source);
         let bar = project.tempo.bar_ticks();
         let mut start = 0_u64;
         for (index, slot) in project.song.slots.iter().enumerate() {
@@ -70,11 +108,9 @@ impl Timeline {
             }
             start = end;
         }
-        let ruler = row("Bars", ROW_HEIGHT);
-        self.ruler(ui, axis, ruler, project, handle, selection);
         paint.hline(ruler.x_range(), ruler.bottom(), Stroke::new(HAIRLINE, LINE));
-        let tempo = row("Tempo", ROW_HEIGHT);
         tempo_changes(ui, axis, tempo, project);
+        axis
     }
 }
 

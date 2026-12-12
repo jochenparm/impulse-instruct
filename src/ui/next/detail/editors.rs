@@ -7,7 +7,7 @@ mod scale;
 mod steps;
 mod time;
 
-use super::super::selection::EditSelection;
+use super::super::{selection::EditSelection, time_axis::Axis};
 use super::{WindowState, Workspace};
 use crate::{
     command::{At, Author, Command, Transaction},
@@ -20,7 +20,7 @@ use crate::{
     },
 };
 use egui::{Color32, Rect, Stroke, Ui};
-use time::{Axis, Viewport};
+use time::Viewport;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Mode {
@@ -68,6 +68,7 @@ struct ClipView<'a> {
     bar: u32,
     key: Option<crate::model::Key>,
     epoch: u64,
+    tempo: crate::model::Tempo,
     color: Color32,
     playhead: Option<u32>,
     upcoming: Option<&'a Clip>,
@@ -123,7 +124,7 @@ impl ClipView<'_> {
                 tokens::LINE
             };
             painter.vline(
-                axis.x(area, tick),
+                axis.x(tick),
                 area.y_range(),
                 Stroke::new(tokens::HAIRLINE, ink),
             );
@@ -133,7 +134,7 @@ impl ClipView<'_> {
     fn playhead(&self, ui: &Ui, rect: Rect, axis: Axis) {
         if let Some(tick) = self.playhead {
             ui.painter_at(rect).vline(
-                axis.x(rect, tick),
+                axis.x(tick),
                 rect.y_range(),
                 Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
             );
@@ -190,11 +191,19 @@ pub(super) fn show(
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
+        let mut viewport =
+            Viewport::new(clip.notes.first().map_or(48, |n| n.pitch.saturating_sub(3)));
+        if editors
+            .active
+            .is_some_and(|(epoch, _)| epoch == view.epoch())
+        {
+            viewport.first = editors.viewport.first;
+        }
         *editors = Editors {
             active: Some((view.epoch(), clip_id)),
             mode: editors.mode,
             grid: editors.grid,
-            viewport: Viewport::new(clip.notes.first().map_or(48, |n| n.pitch.saturating_sub(3))),
+            viewport,
             ..Default::default()
         };
     }
@@ -214,6 +223,7 @@ pub(super) fn show(
         bar: project.tempo.bar_ticks(),
         key: project.key,
         epoch: view.epoch(),
+        tempo: project.tempo,
         handle: &workspace.handle,
         color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         playhead,
