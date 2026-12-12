@@ -20,7 +20,7 @@ use egui::{Context, Ui};
 
 #[derive(Default)]
 pub(super) struct ShortcutSheet {
-    open: bool,
+    pub(super) open: bool,
     focus_filter: bool,
     query: String,
 }
@@ -30,53 +30,85 @@ impl ShortcutSheet {
         if !self.open {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::unique("help.shortcuts")).show(ctx, |ui| {
-            ui.set_width(tokens::ASK_WIDTH.min(ctx.content_rect().width() - tokens::SPACE_XL));
-            ui.heading("Keyboard shortcuts");
-            let search =
-                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Filter shortcuts"));
-            if std::mem::take(&mut self.focus_filter) {
-                search.request_focus();
-            }
-            probe::identify(&search, "help.shortcuts.filter");
-            let query = self.query.to_lowercase();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height(ctx.content_rect().height() * 0.6)
-                .show(ui, |ui| {
-                    for group in shortcuts::GROUPS {
-                        let mut rows = shortcuts::entries()
-                            .filter(|e| {
-                                e.group == group
-                                    && e.key.is_some()
-                                    && e.tip(ctx).to_lowercase().contains(&query)
+        let id = egui::Id::unique("help.shortcuts");
+        let bounds = ctx.content_rect();
+        let top = bounds.height() * 0.06;
+        let area =
+            egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::Vec2::Y * top);
+        let modal = egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(tokens::SHORTCUT_SCRIM)
+            .frame(super::style::panel().inner_margin(tokens::SPACE_LG as i8))
+            .show(ctx, |ui| {
+                ui.set_width(
+                    tokens::SHORTCUT_SHEET_WIDTH.min(bounds.width() - tokens::SPACE_XXXL * 2.0),
+                );
+                ui.heading("Keyboard shortcuts");
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Filter shortcuts")
+                        .desired_width(ui.available_width()),
+                );
+                if std::mem::take(&mut self.focus_filter) {
+                    search.request_focus();
+                }
+                probe::identify(&search, "help.shortcuts.filter");
+                let query = self.query.to_lowercase();
+                let groups: Vec<_> = shortcuts::GROUPS
+                    .iter()
+                    .filter_map(|&group| {
+                        let rows: Vec<_> = shortcuts::bindings(group)
+                            .map(|binding| (binding, binding.keycap(ctx)))
+                            .filter(|(e, key)| {
+                                format!("{} {key} {}", e.label, e.key.logical_key.name())
+                                    .to_lowercase()
+                                    .contains(&query)
                             })
-                            .peekable();
-                        if rows.peek().is_none() {
-                            continue;
-                        }
-                        ui.strong(group);
-                        for entry in rows {
-                            ui.horizontal(|ui| {
-                                let response = ui.label(entry.label);
-                                probe::identify(&response, &format!("help.{}", entry.id));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        kit::keycap(ui, &ctx.format_shortcut(&entry.key.unwrap()));
-                                    },
-                                );
+                            .collect();
+                        (!rows.is_empty()).then_some((group, rows))
+                    })
+                    .collect();
+                let two_columns =
+                    groups.len() > 1 && ui.available_width() >= 2.0 * tokens::SHORTCUT_COLUMN_WIDTH;
+                let bottom = tokens::ROW_HEIGHT + tokens::SPACE_XXXL;
+                let room = (bounds.bottom() - ui.cursor().top() - bottom).max(tokens::ROW_HEIGHT);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        if groups.is_empty() {
+                            ui.weak("No matching shortcuts");
+                        } else {
+                            let count = if two_columns { 2 } else { 1 };
+                            ui.columns(count, |columns| {
+                                for (i, (name, rows)) in groups.iter().enumerate() {
+                                    Self::group(&mut columns[i % count], name, rows);
+                                }
                             });
                         }
-                    }
-                });
-            if kit::button(ui, "help.shortcuts.close", "Close").clicked() {
-                ui.close();
-            }
-        });
+                    });
+                if kit::button(ui, "help.shortcuts.close", "Close").clicked() {
+                    ui.close();
+                }
+            });
         if modal.should_close() {
             self.open = false;
         }
+    }
+    fn group(ui: &mut Ui, name: &str, rows: &[(shortcuts::Binding, String)]) {
+        super::style::inner_card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong(name);
+            for (entry, keys) in rows {
+                ui.horizontal(|ui| {
+                    let label = ui.label(entry.label);
+                    probe::identify(&label, &format!("help.{}", entry.id));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        kit::keycap(ui, keys);
+                    });
+                });
+            }
+        });
     }
 }
 
@@ -216,6 +248,9 @@ impl Shell {
             for action in shortcuts::pressed(&ctx, |text| self.workspace.clipboard.owns_text(text))
             {
                 self.perform(&ctx, action, view, projects);
+                if self.sheet.open {
+                    break;
+                }
             }
         }
         egui::MenuBar::new().ui(ui, |ui| {

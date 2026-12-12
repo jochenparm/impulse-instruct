@@ -77,6 +77,9 @@ pub const SCENE_LABEL_WIDTH: f32 = 164.0;
 pub const SCENE_TRACK_WIDTH: f32 = 176.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;
+pub const SHORTCUT_SHEET_WIDTH: f32 = 1000.0;
+pub const SHORTCUT_COLUMN_WIDTH: f32 = 345.0;
+pub const SHORTCUT_SCRIM: Color32 = Color32::from_black_alpha(170);
 pub const ASK_WIDTH: f32 = 540.0;
 /// The ask line's least width: hold-to-talk, a cancel and a field to type in.
 pub const ASK_MIN_WIDTH: f32 = 300.0;

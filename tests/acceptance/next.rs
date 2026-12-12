@@ -271,21 +271,79 @@ fn ci_window_menus_and_shortcuts() {
         (tree.nodes.get(tree.focused?)?.id.as_deref() == Some("help.shortcuts.filter"))
             .then_some(())
     });
+    let sheet = |app: &App| {
+        let tree = app.tree();
+        let top = tree.by_id("help.shortcuts.filter")?.bounds?[1];
+        let bottom = tree.by_id("help.shortcuts.close")?.bounds?[3];
+        Some((top, bottom))
+    };
+    let (top, bottom) = app.until("the full shortcut sheet", 5.0, sheet);
+    app.shot("keyboard-shortcuts");
     app.type_text("library");
     app.until("only matching shortcuts remain", 5.0, |app| {
         let tree = app.tree();
         (tree.by_id("help.view.library").is_some() && tree.by_id("help.edit.undo").is_none())
             .then_some(())
     });
+    app.until(
+        "the filtered sheet shrinks below its stationary search field",
+        5.0,
+        |app| {
+            let (filtered_top, filtered_bottom) = sheet(app)?;
+            ((filtered_top - top).abs() <= 2.0 && filtered_bottom < bottom - 30.0).then_some(())
+        },
+    );
     app.shot("filtered-shortcuts");
+    for (query, expected) in [
+        ("Ask", "help.view.ask"),
+        ("Ctrl+K", "help.view.ask"),
+        ("push-to-talk", "help.view.talk"),
+        ("F9", "help.view.talk"),
+        ("Search the library", "help.view.search"),
+        ("Slash", "help.view.search"),
+        ("/", "help.view.search"),
+    ] {
+        app.key("ctrl+a");
+        app.type_text(query);
+        app.until(&format!("{query} finds {expected}"), 5.0, |app| {
+            let tree = app.tree();
+            (tree.by_id("help.shortcuts.filter")?.value.as_deref() == Some(query)
+                && tree.by_id(expected).is_some()
+                && tree.by_id("help.edit.undo").is_none())
+            .then_some(())
+        });
+    }
     app.click(&app.by_id("help.shortcuts.close"));
-    app.click(&app.by_id("menu.file"));
+    // The File button remains in the tree underneath the modal. Wait until hit testing
+    // also uses a frame with the sheet closed before sending the one File click.
+    let mut dismissed = None;
+    let file = app.until(
+        "the File button after the shortcut sheet closes",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            if tree.by_id("help.shortcuts.filter").is_some() {
+                dismissed = None;
+                return None;
+            }
+            let file = tree.by_id("menu.file")?;
+            (tree.frame > *dismissed.get_or_insert(tree.frame)
+                && !file.disabled
+                && file.center().is_some())
+            .then(|| file.clone())
+        },
+    );
+    app.click(&file);
     app.click(&app.by_id("menu.file.audio"));
     app.by_id("bounce.start");
     app.click(&app.by_id("menu.file"));
     app.click(&app.by_id("menu.file.setup"));
     app.until("audio setup opens in Studio", 5.0, |app| {
-        (app.tree().by_id("view.studio")?.toggled == Some(true)).then_some(())
+        let tree = app.tree();
+        (tree.by_id("view.studio")?.toggled == Some(true)
+            && tree.by_id("studio.audio")?.toggled == Some(true)
+            && tree.by_id("studio.audio.output").is_some())
+        .then_some(())
     });
 }
 
