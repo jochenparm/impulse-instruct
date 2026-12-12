@@ -14,8 +14,7 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{
-    Align2, DragValue, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    Align2, DragValue, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use std::{cell::Cell, collections::BTreeSet};
 
@@ -378,22 +377,8 @@ impl Roll {
                     crate::ui::next::context::Target::Note(ctx.track.id, clip.id, n.id, n.start)
                 })
             },
-            |ui, open| open.remove(ui, ctx.handle),
+            |ui, open| open.notes(ui),
         );
-        if !selected_ids.is_empty()
-            && !self.tools.open
-            && !ui.ctx().text_edit_focused()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete))
-        {
-            ctx.handle.user(
-                "Remove selected notes",
-                Command::RemoveNotes {
-                    clip: clip.id,
-                    ids: selected_ids.iter().copied().collect(),
-                },
-            );
-        }
 
         for n in clip.notes.iter() {
             let Some(r) = note_rect(&rows, axis, n) else {

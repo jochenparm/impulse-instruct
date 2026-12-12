@@ -113,6 +113,23 @@ fn track_index(p: &Project, id: TrackId) -> Option<usize> {
     p.tracks.iter().position(|t| t.id == id)
 }
 
+/// Place a second copy directly after the selected span, leaving the clipboard alone.
+pub(super) fn duplicate_notes(p: &Project, selection: &EditSelection) -> Option<Vec<Command>> {
+    let Items::Notes { clip, ids } = &selection.items else {
+        return None;
+    };
+    let (_, source) = p.clip(*clip)?;
+    let end = source
+        .notes
+        .iter()
+        .filter(|n| ids.contains(&n.id))
+        .try_fold(0, |end, n| Some(end.max(n.start.checked_add(n.len)?)))?;
+    let Payload::Notes(copy) = Payload::copy(p, &selection.items)? else {
+        return None;
+    };
+    paste::insert_notes(source, copy, end)
+}
+
 /// A context menu can retain the copied material's destination requirements
 /// without copying the notes or automation points when it opens.
 #[derive(Clone)]

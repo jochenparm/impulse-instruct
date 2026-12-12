@@ -5,6 +5,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod note_actions;
+
 fn by_id(items: &Value, id: u64) -> &Value {
     items
         .as_array()

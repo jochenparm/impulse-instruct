@@ -14,6 +14,7 @@ pub(crate) enum Action {
     AudioSetup,
     Copy,
     Paste,
+    Notes(NoteAction),
     Undo,
     Redo,
     AddTrack,
@@ -25,6 +26,22 @@ pub(crate) enum Action {
     Mixer,
     Browser,
     Shortcuts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteAction {
+    Duplicate,
+    Quantize,
+    Transpose(Interval),
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interval {
+    Up = 1,
+    Down = -1,
+    OctaveUp = 12,
+    OctaveDown = -12,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +77,29 @@ impl Action {
             Self::AudioSetup => ("File", "file.setup", "Audio setup", None),
             Self::Copy => ("Edit", "edit.copy", "Copy", key(CMD, Key::C)),
             Self::Paste => ("Edit", "edit.paste", "Paste", key(CMD, Key::V)),
+            Self::Notes(action) => {
+                let (id, label, modifiers, key_code) = match action {
+                    NoteAction::Duplicate => ("edit.duplicate", "Duplicate", CMD, Key::D),
+                    NoteAction::Quantize => ("edit.quantize", "Quantize…", CMD, Key::U),
+                    NoteAction::Delete => ("edit.delete", "Delete", Modifiers::NONE, Key::Delete),
+                    NoteAction::Transpose(interval) => match interval {
+                        Interval::Up => ("edit.semitone_up", "Up a semitone", CMD, Key::ArrowUp),
+                        Interval::Down => {
+                            ("edit.semitone_down", "Down a semitone", CMD, Key::ArrowDown)
+                        }
+                        Interval::OctaveUp => {
+                            ("edit.octave_up", "Up an octave", SHIFT_CMD, Key::ArrowUp)
+                        }
+                        Interval::OctaveDown => (
+                            "edit.octave_down",
+                            "Down an octave",
+                            SHIFT_CMD,
+                            Key::ArrowDown,
+                        ),
+                    },
+                };
+                ("Edit", id, label, key(modifiers, key_code))
+            }
             Self::Undo => ("Edit", "edit.undo", "Undo", key(CMD, Key::Z)),
             Self::Redo => ("Edit", "edit.redo", "Redo", key(SHIFT_CMD, Key::Z)),
             Self::AddTrack => ("Create", "create.track", "Add track", key(CMD, Key::T)),
@@ -142,8 +182,52 @@ const ACTIONS: &[Action] = &[
     Action::Shortcuts,
 ];
 
+const TRANSPOSE: [Interval; 4] = [
+    Interval::Up,
+    Interval::Down,
+    Interval::OctaveUp,
+    Interval::OctaveDown,
+];
+
 pub(crate) fn entries() -> impl Iterator<Item = Entry> {
-    ACTIONS.iter().map(|a| a.entry())
+    let notes = [NoteAction::Duplicate, NoteAction::Quantize]
+        .into_iter()
+        .chain(TRANSPOSE.map(NoteAction::Transpose))
+        .chain([NoteAction::Delete]);
+    ACTIONS
+        .iter()
+        .copied()
+        .chain(notes.map(Action::Notes))
+        .map(Action::entry)
+}
+
+pub(crate) fn note_items(ui: &mut Ui, enabled: bool, scope: &str) -> Option<Action> {
+    let mut choice = None;
+    for action in [NoteAction::Duplicate, NoteAction::Quantize] {
+        let entry = Action::Notes(action).entry();
+        if entry.item_in(ui, enabled, scope) {
+            choice = Some(entry.action);
+        }
+    }
+    ui.add_enabled_ui(enabled, |ui| {
+        let menu = ui.menu_button("Transpose", |ui| {
+            for interval in TRANSPOSE {
+                let entry = Action::Notes(NoteAction::Transpose(interval)).entry();
+                if entry.item_in(ui, true, scope) {
+                    choice = Some(entry.action);
+                }
+            }
+        });
+        probe::identify(&menu.response, &format!("{scope}.edit.transpose"));
+    });
+    let mut delete = Action::Notes(NoteAction::Delete).entry();
+    if scope == "context" {
+        delete.id = "remove";
+    }
+    if delete.item_in(ui, enabled, scope) {
+        choice = Some(delete.action);
+    }
+    choice
 }
 
 /// A live key binding shown in Help. Some keys belong to a particular widget
@@ -197,7 +281,11 @@ pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
 }
 
 /// Remove repeats as well as the initial press so a held Space never reaches a focused button.
-pub(crate) fn pressed(ctx: &Context, clipboard_owns: impl Fn(&str) -> bool) -> Vec<Action> {
+pub(crate) fn pressed(
+    ctx: &Context,
+    notes: bool,
+    clipboard_owns: impl Fn(&str) -> bool,
+) -> Vec<Action> {
     ctx.input_mut(|input| {
         let mut actions = Vec::new();
         input.events.retain(|event| {
@@ -230,6 +318,9 @@ pub(crate) fn pressed(ctx: &Context, clipboard_owns: impl Fn(&str) -> bool) -> V
             }) else {
                 return true;
             };
+            if matches!(entry.action, Action::Notes(_)) && !notes {
+                return true;
+            }
             if !repeat {
                 actions.push(entry.action);
             }

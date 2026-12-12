@@ -11,6 +11,7 @@ mod history;
 pub mod kit;
 mod layout;
 mod menus;
+mod notes;
 mod persistence;
 mod preview;
 mod scenes;
@@ -87,6 +88,7 @@ pub struct Shell {
     transport: transport::Transport,
     ask: ask::Line,
     sheet: menus::ShortcutSheet,
+    notes: notes::Actions,
     api: Option<String>,
 }
 
@@ -127,6 +129,7 @@ impl Shell {
             transport: transport::Transport::default(),
             ask: ask::Line::default(),
             sheet: Default::default(),
+            notes: Default::default(),
             api,
         }
     }
@@ -195,6 +198,7 @@ impl eframe::App for Shell {
             self.workspace.selection.clear();
             self.last_detail_target = None;
             self.workspace.clipboard.reset_feedback();
+            self.notes = Default::default();
             self.workspace.editors = Default::default();
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
@@ -235,7 +239,7 @@ impl eframe::App for Shell {
             Panel::top("window.menu").show(root, |ui| self.menus(ui, &view, projects.as_ref()));
             // The modal owns this frame's input, including keys held across frames.
             // Raw shortcuts in the panels must not see it before the modal widgets do.
-            let modal_input = self.sheet.open.then(|| {
+            let modal_input = (self.sheet.open || self.notes.is_open()).then(|| {
                 root.input_mut(|input| {
                     (
                         std::mem::take(&mut input.events),
@@ -260,7 +264,7 @@ impl eframe::App for Shell {
                 &mut self.projects,
                 &view,
             );
-            context::finish(root.ctx(), &mut self.workspace, &view);
+            context::finish(root.ctx(), &mut self.workspace, &view, &mut self.notes);
             self.workspace.devices.finish(root, &self.workspace.handle);
             if let Some((events, held)) = modal_input {
                 root.input_mut(|input| {
@@ -270,6 +274,7 @@ impl eframe::App for Shell {
             }
         }
         self.sheet.show(root.ctx());
+        self.notes.show(root.ctx(), &mut self.workspace, &view);
         self.workspace.clipboard.finish(root.ctx());
         if let Some(projects) = projects {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);

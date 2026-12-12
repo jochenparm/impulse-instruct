@@ -122,22 +122,7 @@ impl Payload {
         match self {
             Self::Notes(notes) => {
                 let (_, clip, tick) = editor_destination(p, selection)?;
-                let mut notes = notes.clone();
-                let mut end = clip.len;
-                for n in &mut notes {
-                    n.start = tick.checked_add(n.start)?;
-                    end = end.max(n.start.checked_add(n.len)?);
-                }
-                if end != clip.len {
-                    cmds.push(Command::SetClipLength {
-                        clip: clip.id,
-                        len: end,
-                    });
-                }
-                cmds.push(Command::AddNotes {
-                    clip: clip.id,
-                    notes,
-                });
+                return insert_notes(clip, notes.clone(), tick);
             }
             Self::Points { device, id, points } => {
                 let (clip, tick, target) = point_destination(p, selection, device, *id)?;
@@ -317,6 +302,30 @@ impl Payload {
         }
         Some(cmds)
     }
+}
+
+pub(super) fn insert_notes(
+    clip: &Clip,
+    mut notes: Vec<NoteSpec>,
+    tick: u32,
+) -> Option<Vec<Command>> {
+    let mut cmds = Vec::new();
+    let mut end = clip.len;
+    for n in &mut notes {
+        n.start = tick.checked_add(n.start)?;
+        end = end.max(n.start.checked_add(n.len)?);
+    }
+    if end != clip.len {
+        cmds.push(Command::SetClipLength {
+            clip: clip.id,
+            len: end,
+        });
+    }
+    cmds.push(Command::AddNotes {
+        clip: clip.id,
+        notes,
+    });
+    Some(cmds)
 }
 
 fn editor_destination<'a>(p: &'a Project, s: &EditSelection) -> Option<(&'a Track, &'a Clip, u32)> {
