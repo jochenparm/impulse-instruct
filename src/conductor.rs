@@ -356,6 +356,12 @@ impl View {
             })
     }
 
+    /// The bars as the clock counts song ticks, with the meter of `project`
+    /// (this view's, or the one audible at a tick).
+    pub fn bars<'a>(&'a self, project: &'a Project) -> crate::model::Meter<'a> {
+        crate::sequencer::song::bars(project, self.song.as_deref())
+    }
+
     pub fn timeline_position(&self, tick: u64) -> Option<u64> {
         self.song.as_ref().filter(|s| s.timeline)?.position(tick)
     }
@@ -1818,7 +1824,7 @@ impl Conductor {
 
     /// The bar a new snapshot can still reach and whether it is time to send it.
     fn bar_target(&self, tick: f64) -> (u64, bool) {
-        let bars = (self.session.project).bars(&self.session.perf);
+        let bars = crate::sequencer::song::bars(&self.session.project, self.song.as_deref());
         let bar = bars.next_bar(tick);
         let rate = self
             .shared

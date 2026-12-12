@@ -186,7 +186,7 @@ impl Transport {
         });
 
         let (_, tick) = handle.clock();
-        let bars = view.session.project.bars(&view.session.perf);
+        let bars = view.bars(&view.session.project);
         let at = bars.position(tick.max(0.0) as u64);
         kit::stat(ui, "Position", |ui| {
             probe::identify(&ui.label(at), "transport.position");
