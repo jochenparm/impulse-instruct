@@ -41,6 +41,7 @@ enum Drag {
     /// A parameter is heard while it moves: `before` is where it started.
     Param {
         target: InsertParamTarget,
+        button: Option<egui::PointerButton>,
         id: u32,
         name: String,
         before: f64,
@@ -198,6 +199,9 @@ pub struct MixerRouting {
     drag: Option<Drag>,
     /// Keep the last painted connection addresses unique while egui hit-tests them.
     painted_send_track: Option<Arc<Track>>,
+    /// egui routes pointer presses using the previous frame's widget IDs.
+    /// A new insert or parameter bank starts a fresh set of IDs.
+    param_widgets: Option<(InsertParamTarget, u64)>,
 }
 
 fn section(ui: &mut Ui, card: Frame, name: &str, draw: impl FnOnce(&mut Ui)) {
@@ -473,25 +477,30 @@ impl MixerRouting {
             ui.label(RichText::new("No parameters.").color(ui.visuals().weak_text_color()));
             return;
         }
+        let generation = match &self.param_widgets {
+            Some((shown, pass)) if shown.same_instance(&target) => *pass,
+            _ => {
+                let pass = ui.ctx().cumulative_pass_nr();
+                self.param_widgets = Some((target.clone(), pass));
+                pass
+            }
+        };
         ScrollArea::vertical()
             .id_salt(("insert_params", insert))
             .max_height(160.0)
             .show(ui, |ui| {
                 for (i, p) in bank.info.iter().enumerate() {
-                    let held = match &self.drag {
+                    let held = match &mut self.drag {
                         Some(Drag::Param {
                             target: start,
                             id,
-                            before,
                             value,
                             ..
-                        }) if *id == p.id && start.same_instance(&target) => {
-                            Some((*before, *value))
-                        }
+                        }) if *id == p.id && start.same_instance(&target) => Some(value),
                         _ => None,
                     };
-                    let before = held.map_or_else(|| bank.value(i), |(before, _)| before);
-                    let mut value = held.map_or_else(|| bank.value(i), |(_, value)| value);
+                    let before = bank.value(i);
+                    let mut value = held.as_deref().copied().unwrap_or(before);
                     let mut slider = Slider::new(&mut value, p.min..=p.max).text(&p.name);
                     if p.steps > 0 {
                         slider = slider.step_by((p.max - p.min) / f64::from(p.steps));
@@ -500,22 +509,29 @@ impl MixerRouting {
                         slider = slider.suffix(format!(" {}", p.unit));
                     }
                     let rail = identified(
-                        ui.add(slider),
+                        ui.push_id((generation, p.id), |ui| ui.add(slider)).inner,
                         &format!("mixer.insert.{}.param.{}", insert.0, p.id),
                     );
-                    // Pressing the thumb can leave the value unchanged until the first motion.
-                    let pressed = self.drag.is_none() && rail.is_pointer_button_down_on();
-                    let previewed = rail.changed()
-                        && (self.drag.is_none() || held.is_some())
-                        && target.preview(handle, p.id, value);
-                    if pressed || previewed {
-                        self.drag = Some(Drag::Param {
-                            target: target.clone(),
-                            id: p.id,
-                            name: p.name.clone(),
-                            before,
-                            value: if previewed { value } else { before },
-                        });
+                    if let Some(draft) = held {
+                        if rail.changed() && target.preview(handle, p.id, value) {
+                            *draft = value;
+                        }
+                    } else if self.drag.is_none() {
+                        // Pressing the thumb can leave the value unchanged until the first motion.
+                        let button = pressed_slider_button(&rail, handle, target.epoch);
+                        let nonpointer_edit =
+                            rail.changed() && rail.interact_pointer_pos().is_none();
+                        if button.is_some() || nonpointer_edit {
+                            let previewed = rail.changed() && target.preview(handle, p.id, value);
+                            self.drag = Some(Drag::Param {
+                                target: target.clone(),
+                                button,
+                                id: p.id,
+                                name: p.name.clone(),
+                                before,
+                                value: if previewed { value } else { before },
+                            });
+                        }
                     }
                 }
             });
@@ -660,7 +676,7 @@ impl MixerRouting {
     /// Commit a slider once it is let go.
     fn finish_drag(&mut self, ui: &Ui, handle: &Handle) {
         let button = match &self.drag {
-            Some(Drag::Send { button, .. }) => *button,
+            Some(Drag::Send { button, .. } | Drag::Param { button, .. }) => *button,
             _ => Some(egui::PointerButton::Primary),
         };
         if let Some(button) = button
@@ -704,6 +720,7 @@ impl MixerRouting {
                 name,
                 before,
                 value,
+                ..
             } if before != value => {
                 handle.finish_insert_param(target, id, value, before, name);
             }
