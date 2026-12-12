@@ -1,5 +1,6 @@
 """Scrub every kind of identifying detail and refuse what must never be posted."""
 
+import os
 import runpy
 import subprocess
 import sys
@@ -24,6 +25,10 @@ Client  14 : "Midi Through" [Kernel Legacy]
   Port   0 : "Midi Through Port-0" (RWe-) [In/Out]
 Client  20 : "Digitakt" [Kernel]
   Port   0 : "Elektron Digitakt MIDI 1" (RWe-) [In/Out]
+Client  24 : "Quuxtone" [Kernel]
+  Port   0 : "QX1" (RWe-) [In/Out]
+  Port   2 : "Q" (RWe-) [In/Out]
+  Port   1 : "MIDI 2" (RWe-) [In/Out]
 Client 128 : "rtpmidi alice-laptop" [User Legacy]
   Port   0 : "Network" (RWe-) [In/Out]
 Client 129 : "Kapellmeister" [User Legacy]
@@ -39,6 +44,7 @@ ALICE = dict(
     hosts=["alice-laptop.example.org", "alice-laptop"],
     machine_ids=["0123456789abcdef0123456789abcdef"],
     names=["Liddell", "Pleasance"],
+    public="alicew/kapellmeister",
     repo="/srv/code/kapellmeister",
     worktrees=["/srv/code/kapellmeister.worktrees/fix-a"],
     devices=scrub["cards"](CARDS) + scrub["seq_clients"](CLIENTS),
@@ -56,11 +62,17 @@ SECRETS = {
     "base64": "blob QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5 end",
     "sha256": "digest " + "e3b0c442" * 8,
     "dollar": "this turn cost $0.03",
+    "Authorization Bearer": "Authorization: Bearer abcdefghijklmnopqrst",
+    "Authorization Basic": "authorization: Basic dXNlcjpzZWNyZXQ=",
+    "Authorization token": 'curl -H "Authorization: token abcdefghijklmnop" x',
+    "Authorization in JSON": '{"Authorization": "Bearer abcdefghijkl"}',
 }
 HARMLESS = [
     HASHES,
     "OPENAI_API_KEY=",
     "Authorization: Bearer $KAPELLMEISTER_API_TOKEN",
+    'curl -H "Authorization: Bearer ${KAPELLMEISTER_API_TOKEN}"',
+    "Authorization: Bearer <token>",
     "the Bearer token goes in a header",
     "three cents, 0.03",
     "docs/ui/design/notes/about/layout/and/colour/plans",
@@ -71,8 +83,9 @@ def run(text, ident=ALICE):
     return scrub["scrub"](text, ident)
 
 
-def cli(*args, stdin=""):
-    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], input=stdin, capture_output=True, text=True)
+def cli(*args, stdin="", cwd=None, env=None):
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], input=stdin, capture_output=True, text=True,
+                          cwd=cwd, env=env)
 
 
 class Replace(unittest.TestCase):
@@ -113,15 +126,42 @@ class Replace(unittest.TestCase):
         ])
 
     def test_real_names(self):
-        self.assertEqual(scrub["owner"]("git@github.com:alicew/kapellmeister.git"), "alicew")
-        self.assertEqual(scrub["owner"]("https://github.com/alicew/kapellmeister"), "alicew")
-        self.assertEqual(scrub["owner"](""), "")
+        self.assertEqual(scrub["repository"]("git@github.com:alice-w/kapellmeister.git"), "alice-w/kapellmeister")
+        self.assertEqual(scrub["repository"]("https://github.com/alicew/kapellmeister"), "alicew/kapellmeister")
+        self.assertEqual(scrub["repository"](""), "")
         full = ["Alice P. Liddell", "alicew", "1234+alicew", "Pleasance-Liddell"]
-        self.assertEqual(scrub["name_words"](full, "alicew"), ["1234", "Alice", "Liddell", "Pleasance"])
+        self.assertEqual(scrub["name_words"](full), ["1234", "Alice", "Liddell", "Pleasance", "alicew"])
         self.check([("by Pleasance LIDDELL for alicew/kapellmeister", "by <name> <name> for alicew/kapellmeister")])
-        for word in REAL["names"]:
+        here = str(SCRIPT.parent)
+        local = [subprocess.run(["git", "-C", here, "config", key], capture_output=True, text=True).stdout
+                 for key in ("user.name", "user.email")]
+        for word in REAL["names"] + scrub["name_words"]([local[0], local[1].split("@")[0]]):
             with self.subTest("a real name word"):
                 self.assertRegex(run(f"by {word}.", REAL), r"^by <[\w-]+>\.$")
+
+    def test_the_public_owner_stays_only_in_repository_references(self):
+        ident = dict(ALICE, users=["alice-w"], names=scrub["name_words"](["Alice Liddell", "alice-w"]),
+                     public="alice-w/kapellmeister")
+        refs = ("alice-w/kapellmeister#3 https://github.com/alice-w/kapellmeister/pull/3 alice-w/kapellmeister.git. "
+                "git@github.com:alice-w/kapellmeister api.github.com/repos/alice-w/kapellmeister")
+        self.check([
+            (refs, refs.replace("git@github.com", "<email>")),
+            ("output /srv/out/alice-w/kapellmeister/r.txt", "output /srv/out/<user>/kapellmeister/r.txt"),
+            ("alice-w/kapellmeister/r.txt and ~/alice-w/kapellmeister",
+             "<user>/kapellmeister/r.txt and ~/<user>/kapellmeister"),
+            ("https://metrics-github.com/alice-w/board", "https://metrics-github.com/<user>/board"),
+            ("/srv/cache/github.com/alice-w/kapellmeister/x", "/srv/cache/github.com/<user>/kapellmeister/x"),
+            ("https://mirror.example.org/github.com/alice-w/kapellmeister",
+             "https://mirror.example.org/github.com/<user>/kapellmeister"),
+            ("Author: alice-w", "Author: <user>"),
+            ("Author: Alice", "Author: <name>"),
+            ("alice-w pushed to alice-w/kapellmeister", "<user> pushed to alice-w/kapellmeister"),
+        ], ident)
+        self.assertEqual(scrub["refusals"](refs, ident), [])
+        self.assertTrue(scrub["refusals"]("signed alice", ident))
+        if REAL["public"]:
+            url = f"see https://github.com/{REAL['public']}/pull/1 and {REAL['public']}#2"
+            self.assertEqual(run(url, REAL), url)
 
     def test_private_locations(self):
         self.check([
@@ -135,8 +175,8 @@ class Replace(unittest.TestCase):
         ])
 
     def test_devices(self):
-        self.assertEqual(scrub["seq_clients"](CLIENTS),
-                         ["Digitakt", "Elektron Digitakt MIDI 1", "rtpmidi alice-laptop", "Network", "VMPK Output"])
+        self.assertEqual(scrub["seq_clients"](CLIENTS), ["Digitakt", "Elektron Digitakt MIDI 1", "Quuxtone", "QX1", "Q",
+                                                         "rtpmidi alice-laptop", "Network", "VMPK Output"])
         self.assertIn("Scarlett 2i2 USB", scrub["cards"](CARDS))
         self.check([
             ("hw:CARD=PCH,DEV=0", "hw:CARD=<device>,DEV=0"),
@@ -148,8 +188,22 @@ class Replace(unittest.TestCase):
             ("/dev/snd/by-id/usb-Focusrite_Scarlett_Y8ABC123-00 up", "/dev/snd/by-id/<device> up"),
             ("Serial: Y8ABC123", "Serial: <device>"),
             ("ID_SERIAL_SHORT=A50285BI", "ID_SERIAL_SHORT=<device>"),
+            ('{"serial": "Q7ZX0042", "port": 3}', '{"serial": "<device>", "port": 3}'),
+            ("{'SerialNumber':'QZ 0042'}", "{'SerialNumber':'<device>'}"),
+            ('{"serial": "fict\'ional 7", "port": 2}', '{"serial": "<device>", "port": 2}'),
+            ('{"port": 2, "serial": 1234567}', '{"port": 2, "serial": "<device>"}'),
+            ('{"serial": "", "port": 2}', '{"serial": "", "port": 2}'),
+            ("QX1, Q and MIDI 2", "<device>, <device> and MIDI 2"),
             ("snd-usb-audio, Midi Through Port-0, Kapellmeister", "snd-usb-audio, Midi Through Port-0, Kapellmeister"),
         ])
+        words = "the input is in the Output, not Port_3"
+        self.assertEqual(run(words, dict(ALICE, devices=["input", "in", "Output", "Port_3"])), words)
+        common = 'Client  40 : "Fixture synth" [Kernel]\n  Port   0 : "a" (RWe-)\n  Port   1 : "on" (RWe-)\n'
+        self.check([
+            ("A note is on a track.", "A note is on a track."),
+            ('Port   1 : "on" and   0 \'a               \', no port "on", Fixture synth:on',
+             'Port   1 : "<device>" and   0 \'<device>               \', no port "<device>", <device>:<device>'),
+        ], dict(ALICE, devices=scrub["seq_clients"](common)))
 
     def test_network(self):
         self.check([
@@ -180,6 +234,26 @@ class Replace(unittest.TestCase):
         self.assertEqual(run("2026-12-12T23:59:59Z a 2026-12-13T00:00:01.5Z b 2026-12-13T01:00:02+01:00"),
                          "+0.000s a +2.500s b +3.000s")
         self.assertEqual(run("10:00:00 a 2026-12-12T10:00:05+01:00 b"), "+0.000s a +5.000s b")
+
+    def test_minute_clock_times_become_offsets(self):
+        listing = ("-rw-r--r-- 1 u u 4096 Dec 12 10:42 a.log\n"
+                   "-rw-r--r-- 1 u u 4096 2026-12-12 10:44 b.log\n")
+        self.assertEqual(run(listing),
+                         "-rw-r--r-- 1 u u 4096 Dec 12 +0.000s a.log\n-rw-r--r-- 1 u u 4096 +120.000s b.log\n")
+        self.assertEqual(run("src/a.rs:12:34 took 00:01.25 at 9:05"), "src/a.rs:12:34 took 00:01.25 at 9:05")
+        code = "clip.js\n  12:34  error  no-console\nnotes[12:34] aplaymidi -p 20:10 duration 03:27\n"
+        self.assertEqual(run(code), code)
+        self.assertEqual(run(code + "-rw-r--r-- 1 u u 0 2026-12-11 11:58 a\n-rw-r--r-- 1 u u 0 2026-12-11 13:04 b\n"),
+                         code + "-rw-r--r-- 1 u u 0 +0.000s a\n-rw-r--r-- 1 u u 0 +3960.000s b\n")
+        words = "Track 1 03:27, channel 1 20:10, v1.2.3 10:42\n"
+        self.assertEqual(run(words + "2026-12-11 11:58 a\nmei 12 12:03 b\n"), words + "+0.000s a\nmei 12 +300.000s b\n")
+
+    def test_twelve_hour_clocks_follow_am_and_pm(self):
+        listing = "12/12/2026  11:58 AM  one\n12/12/2026  12:02 PM  two\n12/12/2026   1:04 PM  three\n"
+        self.assertEqual(run(listing),
+                         "12/12/2026  +0.000s  one\n12/12/2026  +240.000s  two\n12/12/2026   +3960.000s  three\n")
+        self.assertEqual(run("2026-12-11 12:30 AM a 2026-12-11 12:30 p.m. b 9:05 AM c"),
+                         "+0.000s a +43200.000s b +30900.000s c")
 
     def test_hashes_stay(self):
         self.assertEqual(run(HASHES), HASHES)
@@ -235,6 +309,38 @@ class CommandLine(unittest.TestCase):
         done = cli("--check", stdin="fine\n")
         self.assertEqual((done.returncode, done.stdout), (0, ""))
         self.assertEqual(cli("--check", stdin=SECRETS["ghp"]).returncode, 2)
+
+    def test_refuses_an_authorization_header(self):
+        for raw in (SECRETS["Authorization Basic"], SECRETS["Authorization token"]):
+            with self.subTest(raw):
+                self.assertEqual((cli(stdin=raw).returncode, cli(stdin=raw).stdout), (2, ""))
+                self.assertEqual(cli("--check", stdin=raw).returncode, 2)
+
+    def test_reads_the_global_the_current_and_its_own_repository_identity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "author.inc").write_text("[user]\n\tname = Velvet Orrin\n")
+            Path(folder, "global").write_text(f"[include]\n\tpath = {Path(folder, 'author.inc')}\n")
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=str(Path(folder, "global")), GIT_CONFIG_NOSYSTEM="1")
+            for repo, name, email in (("work", "Zebulon Quillfeather", "zquill"), ("tool", "Copperfin Wren", "cwren")):
+                for args in (["init", "-q", repo], ["-C", repo, "config", "user.name", name],
+                             ["-C", repo, "config", "user.email", email + "@example.org"]):
+                    subprocess.run(["git", *args], check=True, capture_output=True, cwd=folder, env=env)
+            tool = Path(folder, "tool", "scrub")
+            tool.write_bytes(SCRIPT.read_bytes())
+            authors = "Zebulon Quillfeather (zquill), Velvet Orrin, Copperfin Wren (cwren)\n"
+            done = subprocess.run([sys.executable, "-I", str(tool)], input=authors, capture_output=True, text=True,
+                                  cwd=Path(folder, "work"), env=env)
+        want = "<name> <name> (<name>), <name> <name>, <name> <name> (<name>)\n"
+        self.assertEqual((done.returncode, done.stdout), (0, want))
+
+    def test_read_errors_name_no_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            done = cli(str(Path(folder, "private-notes.log")))
+        self.assertEqual(done.stdout, "")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("scrub:", done.stderr)
+        self.assertNotIn(folder, done.stderr)
+        self.assertNotIn("private-notes", done.stderr)
 
     def test_trim_and_files(self):
         with tempfile.TemporaryDirectory() as folder:
