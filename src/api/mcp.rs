@@ -77,6 +77,16 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             named("A name no project has."),
         ),
         (
+            "get_history",
+            "Read the history as a tree: every retained step (id, parent, author, label, whether it is on the current line, its other branches, whether its state is kept), the current step, the checkpoints and the epoch.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "goto_step",
+            "Make a step of the history current, by its id from get_history or by a checkpoint's name; nothing is lost. Give the epoch get_history returned to have it refused once another project is open.",
+            json!({"type":"object","properties":{"step":{"type":"integer","minimum":0},"checkpoint":{"type":"string"},"epoch":{"type":"integer","minimum":0}},"additionalProperties":false}),
+        ),
+        (
             "get_log",
             "Read edits after a revision.",
             json!({"type":"object","properties":{"since":{"type":"integer","minimum":0}},"additionalProperties":false}),
@@ -165,6 +175,19 @@ impl Server {
                     Ok(json!({ "name": target, "rev": rev }))
                 })
                 .await;
+            }
+            "get_history" => {
+                if !args.is_empty() {
+                    return Err("get_history takes no arguments".into());
+                }
+                return Ok(super::history::tree(&self.0.view()));
+            }
+            "goto_step" => {
+                let body =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                return super::history::go_to(&self.0, body)
+                    .await
+                    .map_err(|(_, why)| why);
             }
             "get_log" => {
                 let since: Since =

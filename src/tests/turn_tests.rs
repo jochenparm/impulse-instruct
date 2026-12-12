@@ -306,6 +306,30 @@ fn an_agent_cannot_lock_even_by_naming_the_command() {
 }
 
 #[test]
+fn no_agent_moves_through_history_and_only_the_producer_checkpoints() {
+    use crate::agent::tools::{player_tools, project_tools};
+    let names = |tools: Vec<crate::llm::chat::ToolDef>| -> Vec<String> {
+        tools.into_iter().map(|t| t.name).collect()
+    };
+    let producer_names = names([producer_tools(), project_tools().to_vec()].concat());
+    let player_names = names(player_tools());
+    assert!(producer_names.iter().any(|n| n == "checkpoint_project"));
+    assert!(!player_names.iter().any(|n| n == "checkpoint_project"));
+    for moves in ["goto_step", "get_history", "undo", "redo"] {
+        assert!(!producer_names.iter().any(|n| n == moves), "{moves}");
+        assert!(!player_names.iter().any(|n| n == moves), "{moves}");
+    }
+    for mut stage in [
+        Stage::new(one_track(), producer()),
+        Stage::for_player(one_track(), "Drummer"),
+    ] {
+        let (ok, content) = run(&mut stage, "goto_step", json!({ "step": 0 }));
+        assert!(!ok, "{content}");
+        assert!(stage.cmds.is_empty() && stage.effects.is_empty());
+    }
+}
+
+#[test]
 fn an_agent_cannot_route_midi_or_bind_controllers_by_naming_the_commands() {
     let mut stage = Stage::new(one_track(), producer());
     let from = json!({ "kind": "port", "port": "MY SYNTH" });
