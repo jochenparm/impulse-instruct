@@ -265,7 +265,11 @@ impl Browser {
                                 .selected
                                 .as_ref()
                                 .is_some_and(|(g, key)| *g == item.group && *key == item.key);
-                            let subtitle = if item.group.plugin() {
+                            let midi;
+                            let subtitle = if item.midi_effect {
+                                midi = format!("MIDI · {}", self.usage.label(&item.key));
+                                midi.as_str()
+                            } else if item.group.plugin() {
                                 self.usage.label(&item.key)
                             } else {
                                 &item.description

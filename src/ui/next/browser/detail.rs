@@ -147,10 +147,10 @@ impl Details<'_> {
                 Group::Instruments | Group::Effects => {
                     let label = format!(
                         "{} on {}",
-                        if item.group == Group::Effects {
-                            "Insert"
-                        } else {
+                        if item.group == Group::Instruments {
                             "Load"
+                        } else {
+                            "Insert"
                         },
                         track.name
                     );
@@ -160,17 +160,19 @@ impl Details<'_> {
                         .clicked()
                     {
                         select_loaded_track(self.selection, track.id);
-                        let command = if item.group == Group::Effects {
-                            Command::AddInsert {
-                                strip: StripRef::Track { track: track.id },
-                                plugin: item.key.clone(),
-                                at: None,
-                            }
-                        } else {
+                        let command = if item.group == Group::Instruments {
                             Command::SetInstrument {
                                 track: track.id,
                                 plugin: Some(item.key.clone()),
                             }
+                        } else {
+                            crate::ui::next::devices::add_effect(
+                                StripRef::Track { track: track.id },
+                                &item.key,
+                                item.midi_effect,
+                                None,
+                            )
+                            .expect("a track accepts MIDI and audio effects")
                         };
                         self.command(browser, format!("{} on {}", item.name, track.name), command);
                     }

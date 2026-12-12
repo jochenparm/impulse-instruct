@@ -317,7 +317,7 @@ impl MixerRouting {
     fn chain(&mut self, ui: &mut Ui, seen: &Seen<'_>, strip: StripRef, inserts: &[Insert]) {
         for (at, insert) in inserts.iter().enumerate() {
             ui.push_id(("insert", insert.id), |ui| {
-                self.insert(ui, seen, strip, at, inserts.len(), insert);
+                self.insert(ui, seen, strip, at, inserts);
             });
         }
         if inserts.len() >= MAX_INSERTS {
@@ -333,18 +333,26 @@ impl MixerRouting {
             .selected_text("+ Effect")
             .show_ui(ui, |ui| {
                 for e in seen.plugins.iter().filter(|e| !e.desc.is_instrument) {
+                    if e.desc.is_midi_effect && !matches!(strip, StripRef::Track { .. }) {
+                        continue;
+                    }
+                    let name = if e.desc.is_midi_effect {
+                        format!("MIDI · {}", e.desc.name)
+                    } else {
+                        e.desc.name.clone()
+                    };
                     if identified(
-                        ui.selectable_label(false, &e.desc.name),
+                        ui.selectable_label(false, name),
                         &format!("{prefix}.effect.{}", e.key),
                     )
                     .clicked()
-                    {
-                        let plugin = e.key.clone();
-                        let add = Command::AddInsert {
+                        && let Some(add) = crate::ui::next::devices::add_effect(
                             strip,
-                            plugin,
-                            at: None,
-                        };
+                            &e.key,
+                            e.desc.is_midi_effect,
+                            None,
+                        )
+                    {
                         seen.handle.user("Add insert", add);
                     }
                 }
@@ -358,9 +366,9 @@ impl MixerRouting {
         seen: &Seen<'_>,
         strip: StripRef,
         at: usize,
-        len: usize,
-        insert: &Insert,
+        inserts: &[Insert],
     ) {
+        let insert = &inserts[at];
         let handle = seen.handle;
         let entry = seen.plugins.iter().find(|e| e.key == insert.plugin);
         let name = entry.map_or(insert.plugin.as_str(), |e| e.desc.name.as_str());
@@ -382,11 +390,17 @@ impl MixerRouting {
             if control(ui.selectable_label(open, name), "expand").clicked() {
                 self.open = (!open).then_some(id);
             }
-            if at > 0 && control(ui.small_button("Up"), "up").clicked() {
+            if at > 0
+                && inserts[at - 1].midi_effect == insert.midi_effect
+                && control(ui.small_button("Up"), "up").clicked()
+            {
                 let to = (at - 1) as u32;
                 handle.user("Move insert", Command::MoveInsert { insert: id, to });
             }
-            if at + 1 < len && control(ui.small_button("Down"), "down").clicked() {
+            if at + 1 < inserts.len()
+                && inserts[at + 1].midi_effect == insert.midi_effect
+                && control(ui.small_button("Down"), "down").clicked()
+            {
                 let to = (at + 1) as u32;
                 handle.user("Move insert", Command::MoveInsert { insert: id, to });
             }

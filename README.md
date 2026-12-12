@@ -36,7 +36,9 @@ In the same Clip editor, switch to **Steps** to paint sixteenth notes. On a drum
 
 For clip automation, select **Automation** in the Clip editor, then choose an instrument or insert parameter. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
-Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. Track sends feed buses after the fader. The mixer compensates for plugin latency across each path. Choose **Reload** on a crashed instrument’s Device chain card to restore its last sound.
+To transpose notes or add an arpeggiator, select a track and choose a plugin marked **MIDI** under **Effects** in the Browser. You can also drag it onto the track or its device chain. Each block passes through the MIDI effects, the instrument and then the audio effects. A MIDI effect waits for an instrument on that track. Bypassing or reordering MIDI effects releases held notes.
+
+Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. MIDI and audio effects share the seven slots on a track. Buses and the master take audio effects only. Track sends feed buses after the fader. The mixer compensates for plugin latency across each path. Choose **Reload** on a crashed instrument’s Device chain card to restore its last sound.
 
 The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. Use **Reset peaks** on the mixer’s master strip to clear the held marks on every strip. The **Engine** section in **Studio → Mixer routing** shows audio load, late blocks and limiter gain. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
 
@@ -193,7 +195,7 @@ POST /api/midi/panic        end every note; all sound off on every port in use
 POST /api/midi/learn        {"track", "target": {"insert", "id"}}: bind the next controller; {} stops
 POST /api/midi/import       append a Standard MIDI File from the binary request body
 GET  /api/midi/export       download the timeline as audio/midi
-GET  /api/plugins           the plugins on this machine, by key
+GET  /api/plugins           the plugins on this machine, by key. MIDI effects have midi_effect set to true
 POST /api/plugins/rescan    look for new or changed plugins
 GET  /api/engine            the audio device and every plugin: instruments and inserts
 POST /api/engine/editor     {"track": 0, "open": true} opens the plugin's window
@@ -234,6 +236,8 @@ curl -s localhost:8765/api/engine/editor -H 'Content-Type: application/json' -d 
 ```
 
 Positions are ticks, 960 to a quarter note.
+
+Use `add_midi_effect` with `track` and an installed MIDI effect’s `plugin` key. The optional zero-based `at` is an insert position. Omit it to append to the MIDI effects. Moving an insert keeps it on its side of the instrument. A chain connects the first MIDI input and output of each effect and forwards up to 1,024 events per block. The effect can replace or filter notes, so only its output reaches the next device.
 
 `set_mix` accepts a track and any of `gain` (0–2, with 1 at unity), `pan` (−1 to 1), `mute` and `solo`. For `set_param`, send the track, its current plugin key, the parameter ID and a value in the plugin's own units. The parameter list for a running instrument gives its IDs, ranges and steps.
 

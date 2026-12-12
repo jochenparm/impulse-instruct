@@ -12,9 +12,24 @@ use crate::{
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone)]
+struct Effect {
+    key: String,
+    midi: bool,
+}
+
+impl From<&crate::model::Insert> for Effect {
+    fn from(insert: &crate::model::Insert) -> Self {
+        Self {
+            key: insert.plugin.clone(),
+            midi: insert.midi_effect,
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Device {
     Instrument(Option<String>),
-    Insert(usize, String),
+    Insert(usize, Effect),
 }
 
 impl Device {
@@ -28,7 +43,7 @@ impl Device {
                 .iter()
                 .enumerate()
                 .find(|(_, i)| i.id == id)
-                .map(|(index, i)| Self::Insert(index, i.plugin.clone())),
+                .map(|(index, i)| Self::Insert(index, i.into())),
         }
     }
 
@@ -42,9 +57,13 @@ impl Device {
             {
                 None
             }
-            Self::Insert(index, key) => {
-                Some(track?.inserts.get(*index).filter(|i| i.plugin == *key)?.id)
-            }
+            Self::Insert(index, effect) => Some(
+                track?
+                    .inserts
+                    .get(*index)
+                    .filter(|i| i.plugin == effect.key && i.midi_effect == effect.midi)?
+                    .id,
+            ),
             _ => return None,
         };
         Some(ParamTarget { insert, id })
@@ -56,7 +75,7 @@ struct Material {
     track_name: String,
     role: crate::model::Role,
     instrument: Option<String>,
-    inserts: Vec<String>,
+    inserts: Vec<Effect>,
     clip: Arc<Clip>,
     devices: Vec<Device>, // Same order as the immutable clip's automation lanes.
 }
