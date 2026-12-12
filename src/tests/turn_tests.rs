@@ -27,12 +27,21 @@ fn plugins() -> Vec<PluginInfo> {
             name: "Surge XT".into(),
             vendor: "Surge Synth Team".into(),
             instrument: true,
+            midi_effect: false,
         },
         PluginInfo {
             key: "lv2:urn:example:reverb".into(),
             name: "Hall".into(),
             vendor: "Example".into(),
             instrument: false,
+            midi_effect: false,
+        },
+        PluginInfo {
+            key: "clap:octave".into(),
+            name: "Octave".into(),
+            vendor: "Example".into(),
+            instrument: false,
+            midi_effect: true,
         },
     ]
 }
@@ -260,6 +269,7 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
         "list_params",
         "write_notes",
         "set_instrument",
+        "add_midi_effect",
         "play",
     ] {
         assert!(names.contains(&expected), "{expected} missing");
@@ -347,6 +357,30 @@ fn an_agent_cannot_route_midi_or_bind_controllers_by_naming_the_commands() {
 }
 
 #[test]
+fn a_turn_places_midi_effects_only_in_the_midi_chain() {
+    let mut stage = Stage::new(one_track(), producer());
+    for (name, args) in [
+        ("set_instrument", json!({"track":0,"plugin":"clap:octave"})),
+        (
+            "add_midi_effect",
+            json!({"track":0,"plugin":"lv2:urn:example:reverb","at":null}),
+        ),
+    ] {
+        let (ok, reason) = run(&mut stage, name, args);
+        assert!(!ok && reason.contains("list_plugins"), "{reason}");
+    }
+    let (ok, result) = run(
+        &mut stage,
+        "add_midi_effect",
+        json!({"track":0,"plugin":"clap:octave","at":null}),
+    );
+    assert!(ok, "{result}");
+    assert!(
+        matches!(stage.cmds.as_slice(), [Command::AddMidiEffect { plugin, .. }] if plugin == "clap:octave")
+    );
+}
+
+#[test]
 fn only_installed_plugins_can_be_set_as_instruments() {
     let mut stage = Stage::new(one_track(), producer());
     let (ok, content) = run(
@@ -391,7 +425,16 @@ fn read_tools_show_the_staged_project_and_filter_lists() {
     assert!(ok && track.contains("gain"), "{track}");
     assert!(!run(&mut stage, "get_track", json!({ "track": 7 })).0);
     let (_, all) = run(&mut stage, "list_plugins", json!({ "query": null }));
-    assert_eq!(all.lines().count(), 2);
+    assert_eq!(all.lines().count(), 3);
+    let (_, midi) = run(
+        &mut stage,
+        "list_plugins",
+        json!({ "query": "MIDI effect" }),
+    );
+    assert!(
+        midi.starts_with("clap:octave") && midi.lines().count() == 1,
+        "{midi}"
+    );
     let (_, synths) = run(
         &mut stage,
         "list_plugins",

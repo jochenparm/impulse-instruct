@@ -141,6 +141,7 @@ fn a_sound_can_only_come_from_an_instrument_the_turn_saw_or_installed() {
         name: "Sine".into(),
         vendor: String::new(),
         instrument: true,
+        midi_effect: false,
     };
     for (already_there, overtaken) in [(true, false), (false, false), (false, true)] {
         let handle = conductor();

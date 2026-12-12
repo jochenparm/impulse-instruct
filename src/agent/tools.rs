@@ -186,6 +186,7 @@ pub struct PluginInfo {
     pub name: String,
     pub vendor: String,
     pub instrument: bool,
+    pub midi_effect: bool,
 }
 
 /// What a tool can see besides the staged project.
@@ -388,7 +389,7 @@ fn shared_tools() -> Vec<ToolDef> {
         ),
         read_tool(
             "list_plugins",
-            "Plugins installed on this machine. A row's key is what set_instrument takes.",
+            "Installed plugins. Use an instrument key with set_instrument, a MIDI effect with add_midi_effect before the instrument and an audio effect with add_insert.",
             json!({ "query": query }),
             &["query"],
         ),
@@ -558,7 +559,13 @@ fn read(
                 .plugins
                 .iter()
                 .map(|p| {
-                    let kind = if p.instrument { "instrument" } else { "effect" };
+                    let kind = if p.midi_effect {
+                        "MIDI effect"
+                    } else if p.instrument {
+                        "instrument"
+                    } else {
+                        "audio effect"
+                    };
                     format!("{}  {} ({}, {kind})", p.key, p.name, p.vendor)
                 })
                 .filter(|row| matches(row, query))
@@ -606,9 +613,18 @@ fn check_world(stage: &Stage, world: &World<'_>, cmd: &Command) -> Result<(), St
     match cmd {
         Command::SetInstrument {
             plugin: Some(key), ..
-        } => {
-            if !world.plugins.iter().any(|p| &p.key == key) {
-                return Err(format!("no plugin {key}; list_plugins shows the keys"));
+        }
+        | Command::AddMidiEffect { plugin: key, .. }
+        | Command::AddInsert { plugin: key, .. } => {
+            let midi = matches!(cmd, Command::AddMidiEffect { .. });
+            if !world
+                .plugins
+                .iter()
+                .any(|p| &p.key == key && p.midi_effect == midi)
+            {
+                return Err(format!(
+                    "no plugin {key} for this slot. list_plugins shows the keys and roles"
+                ));
             }
         }
         Command::SetParam {
