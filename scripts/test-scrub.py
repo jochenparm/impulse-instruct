@@ -209,6 +209,12 @@ class Replace(unittest.TestCase):
             ('output: on, no port "on", Fixture synth:on, the port on the left',
              'output: <device>, no port "<device>", <device>:<device>, the port on the left'),
         ], dict(ALICE, devices=scrub["seq_clients"](common)))
+        lint = "  12:34  error  Missing semicolon on my line  semi\n"
+        self.check([
+            (prose + lint, prose + lint),
+            ('no port "my:on", my:on\n 41:0    my                               on\n', 'no port "<device>:<device>", '
+             '<device>:<device>\n 41:0    <device>                               <device>\n'),
+        ], dict(ALICE, devices=scrub["seq_clients"]('Client  41 : "my" [Kernel]\n  Port   0 : "on" (RWe-)\n')))
 
     def test_network(self):
         self.check([

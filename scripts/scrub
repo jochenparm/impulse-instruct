@@ -204,16 +204,23 @@ def _serial(m):
     return f"{m['key']}{quote}<device>{m['end'] if m['q'] else quote}"
 
 
-def fields(text, words):
-    """The words where a device field holds them: after its label (with a colon or quotes), after its client, in the
-    rows of aconnect -l and aplaymidi -l."""
+def fields(text, common):
+    """Device names that are common words, where a device field holds them: after its label (with a colon or quotes),
+    in a client:port pair of device names, in the rows of aconnect -l and in the columns of aplaymidi -l."""
+    words = "|".join(map(re.escape, common))
+
     def labelled(m):
         return m[0] if not (m["q"] or re.search("[:=]", m["head"])) else f"{m['head']}{m['q']}<device>{m['tail']}"
 
+    def row(m):
+        client, port = ("<device>" if c in common else c for c in (m["client"], m["port"]))
+        return f"{m['lead']}{client}{m['gap']}{port}"
+
     text = re.sub(rf"{FIELD}(?P<q>['\"]?)(?:{words})(?P<tail>[ \t]*(?P=q))(?![\w-])", labelled, text)
-    text = re.sub(rf"(?<=<device>:)(?:{words})(?![\w-])", "<device>", text)
+    text = re.sub(rf"(?<![\w-])(?:<device>|{words}):(?:<device>|{words})(?![\w-])", "<device>:<device>", text)
     text = re.sub(rf"(?m)^([ \t]+\d+[ \t]+'[ \t]*)(?:{words})(?=[ \t]*')", r"\1<device>", text)
-    return re.sub(rf"(?m)^([ \t]*\d+:\d+[ \t]+\S.*[ \t]{{2}})(?:{words})(?=[ \t]*$)", r"\1<device>", text)
+    return re.sub(r"(?m)^(?P<lead>[ \t]*\d+:\d+[ \t]+)(?P<client>\S.*?)(?P<gap>[ \t]{2,})(?P<port>\S.*?)(?=[ \t]*$)",
+                  row, text)
 
 
 def devices(text, ident):
@@ -222,7 +229,7 @@ def devices(text, ident):
     found = [n for n in found if n not in common]
     text = _replace(text, found + [names(n, ident) for n in found], "<device>")
     if common:
-        text = fields(text, "|".join(map(re.escape, common)))
+        text = fields(text, common)
     text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
     text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
     return SERIAL.sub(_serial, text)
