@@ -1,22 +1,27 @@
 //! Music theory: scales, chords and runs.  Pure functions only.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Musical scale / mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Scale {
-    /// Natural minor / Aeolian — the default; acid, techno, jungle all live here.
+    // Natural minor (Aeolian), the default: acid, techno, jungle all live here.
     #[default]
     NaturalMinor,
     Major,
-    Dorian,     // minor with raised 6th — BoC, jazz-funk bass lines
-    Phrygian,   // minor with b2 — flamenco, dark techno
-    Lydian,     // major with raised 4th — dreamy, cinematic
-    Mixolydian, // major with b7 — blues, funk, classic rock
-    Locrian,    // diminished feel — rare, very dark
-    Pentatonic, // minor pentatonic — universal, hard to go wrong
-    Blues,      // pentatonic + tritone blue note
-    Chromatic,  // all 12 notes — no snapping
+    Dorian,          // minor with raised 6th: BoC, jazz-funk bass lines
+    Phrygian,        // minor with b2: flamenco, dark techno
+    Lydian,          // major with raised 4th: dreamy, cinematic
+    Mixolydian,      // major with b7: blues, funk, classic rock
+    Locrian,         // diminished feel: rare, very dark
+    HarmonicMinor,   // minor with raised 7th
+    MelodicMinor,    // minor with raised 6th and 7th, as it rises
+    MajorPentatonic, // major without 4th and 7th
+    MinorPentatonic, // universal, hard to go wrong
+    Blues,           // minor pentatonic + tritone blue note
+    Chromatic,       // all 12 notes: no snapping
 }
 
 impl Scale {
@@ -30,7 +35,10 @@ impl Scale {
             Scale::Lydian => &[0, 2, 4, 6, 7, 9, 11],
             Scale::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
             Scale::Locrian => &[0, 1, 3, 5, 6, 8, 10],
-            Scale::Pentatonic => &[0, 3, 5, 7, 10],
+            Scale::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            Scale::MelodicMinor => &[0, 2, 3, 5, 7, 9, 11],
+            Scale::MajorPentatonic => &[0, 2, 4, 7, 9],
+            Scale::MinorPentatonic => &[0, 3, 5, 7, 10],
             Scale::Blues => &[0, 3, 5, 6, 7, 10],
             Scale::Chromatic => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         }
@@ -38,16 +46,19 @@ impl Scale {
 
     pub fn name(self) -> &'static str {
         match self {
-            Scale::Major => "Major",
-            Scale::NaturalMinor => "Minor",
-            Scale::Dorian => "Dorian",
-            Scale::Phrygian => "Phrygian",
-            Scale::Lydian => "Lydian",
-            Scale::Mixolydian => "Mixolyd",
-            Scale::Locrian => "Locrian",
-            Scale::Pentatonic => "Penta",
-            Scale::Blues => "Blues",
-            Scale::Chromatic => "Chrom",
+            Scale::Major => "major",
+            Scale::NaturalMinor => "natural minor",
+            Scale::Dorian => "dorian",
+            Scale::Phrygian => "phrygian",
+            Scale::Lydian => "lydian",
+            Scale::Mixolydian => "mixolydian",
+            Scale::Locrian => "locrian",
+            Scale::HarmonicMinor => "harmonic minor",
+            Scale::MelodicMinor => "melodic minor",
+            Scale::MajorPentatonic => "major pentatonic",
+            Scale::MinorPentatonic => "minor pentatonic",
+            Scale::Blues => "blues",
+            Scale::Chromatic => "chromatic",
         }
     }
 
@@ -60,25 +71,34 @@ impl Scale {
             Scale::Lydian,
             Scale::Mixolydian,
             Scale::Locrian,
-            Scale::Pentatonic,
+            Scale::HarmonicMinor,
+            Scale::MelodicMinor,
+            Scale::MajorPentatonic,
+            Scale::MinorPentatonic,
             Scale::Blues,
             Scale::Chromatic,
         ]
     }
 
+    /// A scale by its name, in any case, with spaces or underscores.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "Major" => Some(Scale::Major),
-            "Minor" | "NaturalMinor" | "Natural Minor" | "Aeolian" => Some(Scale::NaturalMinor),
-            "Dorian" => Some(Scale::Dorian),
-            "Phrygian" => Some(Scale::Phrygian),
-            "Lydian" => Some(Scale::Lydian),
-            "Mixolydian" | "Mixolyd" => Some(Scale::Mixolydian),
-            "Locrian" => Some(Scale::Locrian),
-            "Pentatonic" | "Penta" | "PentatonicMinor" => Some(Scale::Pentatonic),
-            "Blues" => Some(Scale::Blues),
-            "Chromatic" | "Chrom" => Some(Scale::Chromatic),
+        match s.trim().to_lowercase().replace('_', " ").as_str() {
+            "major" | "ionian" => Some(Scale::Major),
+            "minor" | "natural minor" | "naturalminor" | "aeolian" => Some(Scale::NaturalMinor),
+            "dorian" => Some(Scale::Dorian),
+            "phrygian" => Some(Scale::Phrygian),
+            "lydian" => Some(Scale::Lydian),
+            "mixolydian" | "mixolyd" => Some(Scale::Mixolydian),
+            "locrian" => Some(Scale::Locrian),
+            "harmonic minor" => Some(Scale::HarmonicMinor),
+            "melodic minor" => Some(Scale::MelodicMinor),
+            "major pentatonic" => Some(Scale::MajorPentatonic),
+            "minor pentatonic" | "pentatonic" | "penta" | "pentatonicminor" => {
+                Some(Scale::MinorPentatonic)
+            }
+            "blues" => Some(Scale::Blues),
+            "chromatic" | "chrom" => Some(Scale::Chromatic),
             _ => None,
         }
     }
@@ -109,7 +129,7 @@ pub fn scale_notes(root: u8, scale: Scale) -> Vec<u8> {
 }
 
 /// Snap `note` to the nearest note in the given scale (smallest semitone distance).
-/// Preserves the note's general register; ties broken upward.
+/// Preserves the note's general register; a note halfway between two goes down.
 pub fn snap_to_scale(note: u8, root: u8, scale: Scale) -> u8 {
     if scale == Scale::Chromatic {
         return note;

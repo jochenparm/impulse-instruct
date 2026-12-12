@@ -70,6 +70,8 @@ struct ProjectDoc {
     modulators: Vec<Modulation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tempo_changes: Vec<TempoChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<crate::model::Key>,
     /// The tracks in the project's order (their folders are by id).
     tracks: Vec<TrackId>,
     next_id: u32,
@@ -238,6 +240,9 @@ fn format_project(project: &Project) -> Result<Vec<u8>, String> {
             "tempo_changes",
             &project.tempo_changes,
         )?;
+    }
+    if let Some(key) = &project.key {
+        push_field(&mut out, &mut first, "key", key)?;
     }
     let order: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
     push_field(&mut out, &mut first, "tracks", &order)?;
@@ -549,6 +554,7 @@ pub fn read(files: &Files) -> Result<Content, String> {
         bindings: project_doc.bindings,
         modulators: project_doc.modulators,
         tempo_changes: project_doc.tempo_changes,
+        key: project_doc.key,
         next_id: project_doc.next_id,
         rev: 0,
     };

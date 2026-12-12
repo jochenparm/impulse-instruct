@@ -72,6 +72,9 @@ pub fn check(project: &Project) -> Result<(), String> {
     if project.brief.chars().count() > BRIEF_MAX {
         return Err(format!("the brief is limited to {BRIEF_MAX} characters"));
     }
+    if let Some(key) = project.key {
+        key.check()?;
+    }
     if let Some((player, _)) = project
         .styles
         .iter()

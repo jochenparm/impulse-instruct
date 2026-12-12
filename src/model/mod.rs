@@ -406,6 +406,36 @@ pub fn bar_ticks(num: u8, den: u8) -> u32 {
     PPQ * 4 * u32::from(num.max(1)) / u32::from(den.max(1))
 }
 
+/// The key a piece is in: a root and a scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Key {
+    /// Pitch class of the root: 0 = C, 1 = C#, ... 11 = B.
+    #[schemars(range(max = 11))]
+    pub root: u8,
+    pub scale: crate::music::Scale,
+}
+
+impl Key {
+    /// Whether the root is a pitch class.
+    pub fn check(self) -> Result<(), String> {
+        if self.root > 11 {
+            return Err(format!(
+                "a key's root is a pitch class 0..=11 (0 = C), not {}",
+                self.root
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// "A natural minor".
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let root = crate::music::ROOT_NAMES[usize::from(self.root % 12)];
+        write!(f, "{root} {}", self.scale.name())
+    }
+}
+
 /// What only the user may change.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -442,6 +472,10 @@ pub struct Project {
     /// Every agent reads it at the start of a turn.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief: String,
+    /// The key the piece is in, once one was set: every agent is told it,
+    /// and fold_to_scale moves notes into its scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Key>,
     /// How each player plays, by its name: a sentence it reads on every
     /// turn.  The band itself is whoever owns tracks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -444,6 +444,12 @@ pub enum Command {
     SetBrief {
         text: String,
     },
+    /// Set the key the piece is in: a root pitch class and a scale. Every
+    /// agent is told it, and fold_to_scale moves notes into it. Null removes
+    /// it.
+    SetKey {
+        key: Option<crate::model::Key>,
+    },
     Lock {
         target: LockTarget,
     },
@@ -1260,6 +1266,12 @@ pub fn apply(
                 return invalid(format!("the brief is limited to {BRIEF_MAX} characters"));
             }
             project.brief = text.trim().to_string();
+        }
+        Command::SetKey { key } => {
+            if let Some(key) = key {
+                key.check().map_err(Refusal::Invalid)?;
+            }
+            project.key = *key;
         }
         Command::Lock { target } | Command::Unlock { target } => {
             if *author != Author::User {

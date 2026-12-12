@@ -63,7 +63,7 @@ mod scale_tests {
 
     #[test]
     fn scale_notes_pentatonic_count() {
-        let notes = scale_notes(0, Scale::Pentatonic);
+        let notes = scale_notes(0, Scale::MinorPentatonic);
         // 5 notes per octave
         assert!(notes.len() >= 50);
     }
@@ -101,26 +101,8 @@ mod scale_tests {
 
     #[test]
     fn scale_from_str_round_trip() {
-        for scale in &[
-            Scale::Major,
-            Scale::NaturalMinor,
-            Scale::Dorian,
-            Scale::Phrygian,
-            Scale::Lydian,
-            Scale::Mixolydian,
-            Scale::Locrian,
-            Scale::Pentatonic,
-            Scale::Blues,
-            Scale::Chromatic,
-        ] {
-            let name = scale.name();
-            let parsed = Scale::from_str(name);
-            assert!(
-                parsed.is_some(),
-                "failed to parse {:?} from name {:?}",
-                scale,
-                name
-            );
+        for scale in Scale::all() {
+            assert_eq!(Scale::from_str(scale.name()), Some(*scale));
         }
     }
 }

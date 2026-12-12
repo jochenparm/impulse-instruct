@@ -405,6 +405,8 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::SetSwing { swing } => format!("set the swing to {swing:.2}"),
         Command::SetBrief { text } if text.trim().is_empty() => "cleared the brief".into(),
         Command::SetBrief { .. } => "rewrote the brief".into(),
+        Command::SetKey { key: Some(key) } => format!("set the key to {key}"),
+        Command::SetKey { key: None } => "removed the key".into(),
         Command::Lock { target } => format!("locked {}", lock_name(*target)),
         Command::Unlock { target } => format!("unlocked {}", lock_name(*target)),
         Command::LaunchClip { clip } => format!("launched {}", clip_name(*clip)),
