@@ -187,6 +187,7 @@ impl Shell {
         let ctx = ui.ctx().clone();
         if !self.sheet.open
             && !self.projects.has_dialog()
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
             && !ctx.text_edit_focused()
             && !egui::Popup::is_any_open(&ctx)
         {

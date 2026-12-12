@@ -192,6 +192,21 @@ fn ci_piano_roll_key_and_chords() {
 
     app.resize(800, 500);
     app.click(&app.by_id(&id("pitch.tools")));
+    app.by_id(&id("pitch.done"));
+    let undo = app.by_id("history.undo");
+    app.key("ctrl+z");
+    app.key("Tab");
+    let dialog = app.until("Tab focuses a control in Pitch tools", 5.0, |a| {
+        let tree = a.tree();
+        let focused = tree.nodes.get(tree.focused?)?.id.as_deref()?;
+        (focused.starts_with(&id("scale."))
+            || focused == id("chord")
+            || focused == id("pitch.done"))
+        .then_some(tree)
+    });
+    assert_eq!(dialog.by_id("view.scenes").unwrap().toggled, Some(true));
+    assert_eq!(dialog.by_id("history.undo").unwrap().label, undo.label);
+    assert!(crate::producer::project(&app)["key"].is_null());
     app.click(&app.by_id(&id("chord")));
     app.click(&app.by_id(&id("chord.major")));
     app.shot("compact-pitch-tools");
