@@ -1756,3 +1756,84 @@ fn an_overlong_checkpoint_lock_cannot_strand_a_saved_project() {
     assert!(!receipt.exists());
     reopened.close(WAIT).unwrap();
 }
+
+#[test]
+fn undoing_track_removal_restores_its_last_confirmed_large_sound() {
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    use crate::projects::journal::LARGE_STATE_BYTES;
+
+    let home = test_dir("large-sound-before-removal");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    projects.checkpoint("Original sound", Author::User).unwrap();
+    let original = conductor.view().current_step;
+    let (slot, plugin, _) = patch(1).pop().unwrap();
+    let owner = plugin.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, at, _| {
+            if at == CaptureAt::CursorMove {
+                return Err("removed slot is no longer live".into());
+            }
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 1,
+                states: Vec::new(),
+                unavailable: vec![(slot, owner.clone())],
+                _hold: None,
+            })
+        }),
+    );
+    let view = conductor.view();
+    conductor.settled_sound(SettledState {
+        engine_instance: ENGINE,
+        sequence: 1,
+        epoch: view.epoch(),
+        revision: view.session.project.rev,
+        slot,
+        slot_instance: 17,
+        plugin,
+        previous: Some(Arc::from([1_u8])),
+        bytes: None,
+        deferred: Some(Arc::from(vec![9; LARGE_STATE_BYTES + 1])),
+    });
+    edit(&conductor, vec![Command::RemoveTrack { track: TrackId(0) }]);
+    assert!(conductor.view().session.project.track(TrackId(0)).is_none());
+    conductor.undo().recv_timeout(WAIT).unwrap().expect("Undo");
+    let undone = conductor.view();
+    assert!(undone.session.project.track(TrackId(0)).is_some());
+    let (_, _, bytes) = undone
+        .restored_sounds
+        .as_ref()
+        .unwrap()
+        .seeds_for(&undone.session.project)
+        .into_iter()
+        .find(|(key, _, _)| *key == slot)
+        .expect("restored instrument sound");
+    assert_eq!(
+        (bytes.len(), bytes.first().copied()),
+        (LARGE_STATE_BYTES + 1, Some(9)),
+        "Undo of track removal must restore the sound confirmed before removal"
+    );
+    conductor
+        .undo()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .expect("Undo sound");
+    let earlier = conductor.view();
+    assert_eq!(earlier.current_step, original);
+    assert_eq!(earlier.checkpoints["Original sound"], original);
+    assert_eq!(
+        earlier
+            .restored_sounds
+            .as_ref()
+            .unwrap()
+            .seeds_for(&earlier.session.project),
+        patch(1)
+    );
+    projects.close(WAIT).unwrap();
+}
