@@ -283,18 +283,19 @@ fn spread(bits: u32, max: u32) -> i64 {
 
 /// `name` with the next number that no clip in `clips` is called by:
 /// "Bass" gives "Bass 2", "Bass 2" gives "Bass 3".
-fn numbered(name: &str, clips: &[Arc<Clip>]) -> String {
+pub(super) fn numbered(name: &str, clips: &[Arc<Clip>]) -> String {
     let (base, from) = match name
         .rsplit_once(' ')
         .and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)))
     {
-        Some((base, n)) => (base, n.saturating_add(1)),
+        Some((base, n)) => (base, u64::from(n) + 1),
         None => (name, 2),
     };
-    (from..=u32::MAX)
+    // Of any `clips.len() + 1` names, one is free.
+    (from..=from + clips.len() as u64)
         .map(|n| format!("{base} {n}"))
         .find(|candidate| !clips.iter().any(|c| c.name == *candidate))
-        .unwrap_or_else(|| name.to_string())
+        .expect("more numbers than clips")
 }
 
 /// `project` with `clip` on `track` right after clip `after`.
