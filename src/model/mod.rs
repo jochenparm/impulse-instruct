@@ -349,6 +349,24 @@ pub struct Marker {
     /// Timeline position in ticks (960 per quarter note).
     pub tick: u32,
     pub name: String,
+    /// Runtime identity shared by retained snapshots. A fresh locator may reuse an undone ID.
+    #[serde(skip)]
+    pub(crate) allocation: Arc<()>,
+}
+
+impl Marker {
+    pub fn new(id: MarkerId, tick: u32, name: String) -> Self {
+        Self {
+            id,
+            tick,
+            name,
+            allocation: Arc::default(),
+        }
+    }
+
+    pub(crate) fn same_target(&self, before: &Self) -> bool {
+        Arc::ptr_eq(&self.allocation, &before.allocation) && self == before
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

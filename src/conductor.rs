@@ -2062,7 +2062,7 @@ impl Conductor {
                         target.allocation.clone_from(&source.allocation);
                     }
                 }
-                // An insert or bus created in both snapshots has one runtime identity.
+                // An object created in both snapshots has one runtime identity.
                 for (actual, earlier) in applied.created.iter().zip(&replay.created) {
                     if let (Created::Insert(id), Created::Insert(earlier)) = (actual, earlier)
                         && let Some((_, _, insert)) = self.session.project.insert(*id)
@@ -2079,6 +2079,18 @@ impl Conductor {
                             .find(|b| b.id == *earlier)
                     {
                         Arc::make_mut(before).allocation = bus.allocation.clone();
+                    } else if let (Created::Marker(id), Created::Marker(earlier)) =
+                        (actual, earlier)
+                        && let Some(marker) =
+                            self.session.project.markers.iter().find(|m| m.id == *id)
+                        && let Some(before) = replay
+                            .session
+                            .project
+                            .markers
+                            .iter_mut()
+                            .find(|m| m.id == *earlier)
+                    {
+                        before.allocation.clone_from(&marker.allocation);
                     }
                 }
                 for cmd in &tx.cmds {
