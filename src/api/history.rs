@@ -57,12 +57,18 @@ impl Move {
         let closed = self.result.has_changed().is_err();
         let result = self.result.borrow();
         match result.as_ref() {
-            Some(Ok(Some(reply))) => Some(Ok(match &self.target {
-                Target::Step { id, label } => {
-                    json!({"step":id, "label":label.as_ref().unwrap_or(reply)})
+            Some(Ok(Some(moved))) => {
+                let mut answer = match &self.target {
+                    Target::Step { id, label } => {
+                        json!({"step":id, "label":label.as_ref().unwrap_or(&moved.label)})
+                    }
+                    Target::Relative(_) => json!({"label":moved.label}),
+                };
+                if let Some(why) = &moved.warning {
+                    answer["warning"] = json!(why);
                 }
-                Target::Relative(_) => json!({"label":reply}),
-            })),
+                Some(Ok(answer))
+            }
             Some(Ok(None)) => Some(Err((
                 StatusCode::CONFLICT,
                 match self.target {
@@ -91,6 +97,9 @@ impl Move {
             Some(Ok(done)) => {
                 receipt["status"] = json!("completed");
                 receipt["label"] = done["label"].clone();
+                if let Some(why) = done.get("warning") {
+                    receipt["warning"] = why.clone();
+                }
             }
             Some(Err((code, why))) => {
                 receipt["status"] = if code == StatusCode::CONFLICT {
@@ -408,6 +417,51 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delayed_editor_failure_stays_on_its_completed_receipt() {
+        let (handle, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
+        tempo(&handle, 90.0);
+        let previous = handle.view().current_step;
+        tempo(&handle, 105.0);
+        let (entered, editor) = crossbeam_channel::unbounded();
+        handle.after_cursor(Box::new(move |_, _, done| entered.send(done).unwrap()));
+        let moves = Moves::default();
+        let pending = moves
+            .undo_redo(
+                &handle,
+                Direction::Undo,
+                Relative::default(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let id = pending["move_id"].as_u64().unwrap();
+        let wait = Duration::from_secs(2);
+        editor.recv_timeout(wait).unwrap()(Err("editor stopped".into()));
+        let retry = Relative {
+            epoch: None,
+            move_id: Some(id),
+        };
+        let completed = moves
+            .undo_redo(&handle, Direction::Undo, retry, wait)
+            .await
+            .unwrap();
+        assert!(
+            completed["warning"]
+                .as_str()
+                .unwrap()
+                .contains("editor stopped")
+        );
+        assert_eq!(handle.view().current_step, previous);
+        tempo(&handle, 127.0);
+        let saved = moves
+            .read(&handle, HistoryQuery { move_id: Some(id) })
+            .unwrap();
+        assert_eq!(saved["status"], "completed");
+        assert_eq!(saved["label"], completed["label"]);
+        assert_eq!(saved["warning"], completed["warning"]);
     }
 
     #[tokio::test]

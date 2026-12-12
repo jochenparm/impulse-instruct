@@ -164,6 +164,8 @@ Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Each
 
 Use `get_history` to read the tree of edits. Use `undo`, `redo` or `goto_step` to move through it. Supply the project's `epoch` to guard against a project switch.
 
+If a plugin editor fails to restore after a history move, the successful reply includes a `warning` alongside the label. The project has already moved. Repeating Undo or Redo without a move ID would move another step.
+
 History moves wait up to 60 seconds for completion. If a move is still running, the reply includes `"status": "pending"` and a `move_id` (HTTP 503). Read the outcome with `get_history` or `GET /api/history?move_id=N`. To retry Undo or Redo, pass the same `move_id` to the same operation. Even without the ID, the first matching call after a timeout still answers for the outstanding move. Once that call returns a final result, omit the ID to move again.
 
 ```
