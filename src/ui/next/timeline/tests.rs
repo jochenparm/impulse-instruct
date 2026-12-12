@@ -321,9 +321,9 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
     assert_eq!(landing, 3840);
     assert_eq!(view.session.project.tracks.len(), 2);
 
-    let mut detail = false;
+    let mut window = WindowState::default();
     for (tick, landed) in [(3839.9, false), (3840.0, true)] {
-        timeline.refresh_selection(&view, tick, &mut selection, &mut detail);
+        timeline.refresh_selection(&view, tick, &mut selection, &mut window);
         let project = view.project_at(tick);
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
@@ -415,7 +415,7 @@ fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_i
     let (_, clip) = before.session.project.clip(old.clip).unwrap();
     let mut timeline = Timeline::default();
     let mut selection = EditSelection::default();
-    let mut detail = true;
+    let mut window = WindowState::default();
     let moved = timeline.edit(
         &handle,
         before.epoch(),
@@ -430,13 +430,13 @@ fn a_move_stays_selected_until_its_revision_is_displayed_then_a_removal_clears_i
     let after = handle.view();
     assert!(after.session.project.tracks[0].timeline.contains(&moved));
     for frame in [&before, &after] {
-        timeline.refresh_selection(frame, 0.0, &mut selection, &mut detail);
+        timeline.refresh_selection(frame, 0.0, &mut selection, &mut window);
         assert!(selection.has_placement(track.id, moved));
     }
     external_edit(
         &handle,
         json!([{"cmd":"remove_placement","track":0,"start":2880}]),
     );
-    timeline.refresh_selection(&handle.view(), 0.0, &mut selection, &mut detail);
+    timeline.refresh_selection(&handle.view(), 0.0, &mut selection, &mut window);
     assert!(!selection.has_placement(track.id, moved));
 }

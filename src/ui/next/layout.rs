@@ -8,7 +8,7 @@ use egui::{CentralPanel, Panel, Ui};
 use super::{
     Workspace, browser, detail, kit, scenes, stage,
     state::{BAND_WIDTH, BROWSER_WIDTH, DETAIL_HEIGHT, View, WindowState},
-    studio, style, timeline,
+    studio, style, timeline, tokens,
 };
 use crate::ui::probe;
 
@@ -21,6 +21,8 @@ pub(super) fn show(
 ) {
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
+    let folded_frame = style::panel().inner_margin(tokens::SPACE_XS as i8);
+    let folded_width = tokens::BUTTON_HEIGHT + folded_frame.total_margin().sum().x;
     workspace.browser.poll(&workspace.engine);
     let active = state.view;
     let full_stage = active == View::Stage;
@@ -35,9 +37,33 @@ pub(super) fn show(
             });
         state.browser_width = response.response.rect.width();
         identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");
+    } else if !full_stage {
+        Panel::left("browser.folded")
+            .exact_size(folded_width)
+            .frame(folded_frame)
+            .show(root, |ui| {
+                state.browser |= workspace.browser.folded(ui);
+            });
     }
 
-    if state.band && !full_stage {
+    let region = root.available_rect_before_wrap();
+    let hover_width = if workspace.band.hovering {
+        state.band_width.min(side_limit)
+    } else {
+        folded_width
+    };
+    let hover_area = region.with_min_x(region.right() - hover_width);
+    let hovering = !full_stage
+        && root
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| hover_area.contains(p));
+    // Keep ownership while a temporary rail's splitter is being dragged or its menu is open.
+    workspace.band.hovering = hovering
+        || (!full_stage
+            && workspace.band.hovering
+            && (egui::Popup::is_any_open(root.ctx()) || root.input(|i| i.pointer.primary_down())));
+    if !full_stage && (state.band || workspace.band.hovering || workspace.agent.status(|s| s.jam)) {
         let response = Panel::right("band")
             .default_size(state.band_width)
             .size_range(fitted(BAND_WIDTH, side_limit))
@@ -50,19 +76,43 @@ pub(super) fn show(
             });
         state.band_width = response.response.rect.width();
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
+    } else if !full_stage {
+        Panel::right("band.folded")
+            .exact_size(folded_width)
+            .frame(folded_frame)
+            .show(root, |ui| {
+                state.band |= super::band::Band::folded(ui, &workspace.agent, frame_view);
+            });
     }
 
-    if state.detail && active.supports_detail() {
+    if state.mixer && active.supports_detail() {
+        let response = Panel::bottom("mixer")
+            .resizable(true)
+            .default_size(
+                state
+                    .mixer_height
+                    .unwrap_or_else(|| root.ctx().content_rect().height() * 0.35),
+            )
+            .size_range(fitted(DETAIL_HEIGHT, root.available_height() * 0.6))
+            .frame(style::panel())
+            .show(root, |ui| scenes::mixer(ui, workspace, frame_view));
+        state.mixer_height = Some(response.response.rect.height());
+        identify_splitter(root, "mixer", "Resize mixer", "panel.mixer.resize");
+    } else if state.detail && active.supports_detail() {
         let response = Panel::bottom("detail")
             .resizable(true)
-            .default_size(state.detail_height)
+            .default_size(
+                state
+                    .detail_height
+                    .unwrap_or_else(|| root.ctx().content_rect().height() * 0.45),
+            )
             .size_range(fitted(DETAIL_HEIGHT, root.available_height() * 0.6))
             .frame(style::panel())
             .show(root, |ui| {
                 ui.set_min_height(ui.available_height());
                 detail::show(ui, state, workspace, frame_view);
             });
-        state.detail_height = response.response.rect.height();
+        state.detail_height = Some(response.response.rect.height());
         identify_splitter(root, "detail", "Resize detail area", "panel.detail.resize");
     }
 

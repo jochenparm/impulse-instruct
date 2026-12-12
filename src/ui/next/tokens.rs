@@ -75,7 +75,6 @@ pub const BAND_LIMITS: RangeInclusive<f32> = 256.0..=560.0;
 pub const DETAIL_LIMITS: RangeInclusive<f32> = 100.0..=840.0;
 pub const SCENE_LABEL_WIDTH: f32 = 164.0;
 pub const SCENE_TRACK_WIDTH: f32 = 176.0;
-pub const SCENE_STRIP_HEIGHT: f32 = 252.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;
 pub const ASK_WIDTH: f32 = 540.0;

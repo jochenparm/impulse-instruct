@@ -251,6 +251,10 @@ pub(super) fn show(
     let viewport = &mut editors.viewport;
     let grid = &mut editors.grid;
     ui.push_id(("clip.detail", view.epoch(), clip_id), |ui| {
+        // A shallow Detail needs the pitch-toolbar row for its keys even if the
+        // folded side rails leave plenty of horizontal room for the controls.
+        let compact_pitch = ui.available_height() < tokens::DETAIL_HEIGHT
+            || ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
         // A short panel scrolls, so the canvas keeps its minimum and the inspector stays reachable.
         let scroll = egui::ScrollArea::vertical()
             .id_salt("clip.scroll")
@@ -260,9 +264,6 @@ pub(super) fn show(
                 ..Default::default()
             })
             .show(ui, |ui| {
-                // Three pickers plus Fold need roughly four combo widths.
-                let compact_pitch =
-                    ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
                 toolbar(ui, "clip.header", |ui| {
                     if compact_pitch && editors.mode == Mode::Roll {
                         editors.roll.tools.launcher(ui, &ctx);

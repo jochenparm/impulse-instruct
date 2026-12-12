@@ -45,6 +45,14 @@ pub(super) struct Timeline {
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
     committed: Vec<Done>,
+    added_track: Option<TrackAddition>,
+}
+
+/// Only the latest Add Track may move focus when its row becomes visible.
+struct TrackAddition {
+    panels: (bool, bool),
+    reply: crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>,
+    committed: Option<Done>,
 }
 
 impl Default for Timeline {
@@ -69,6 +77,7 @@ impl Default for Timeline {
             message: String::new(),
             changes: Vec::new(),
             committed: Vec::new(),
+            added_track: None,
         }
     }
 }
@@ -411,8 +420,9 @@ impl Timeline {
         view: &View,
         tick: f64,
         selection: &mut EditSelection,
-        detail: &mut bool,
+        window: &mut WindowState,
     ) {
+        self.follow_added_track(view, selection, window);
         self.changes.retain(|reply| match reply.try_recv() {
             Ok(Ok(done)) => {
                 self.committed.push(done);
@@ -427,16 +437,8 @@ impl Timeline {
         });
         // A reply may arrive after the shell captured this frame. Keep the edit
         // pending for selection purposes until a frame includes its revision.
-        self.committed.retain(|done| {
-            if view.session.project.rev < done.rev {
-                return true;
-            }
-            if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                selection.reconcile(|s| s.track(*track));
-                *detail = true;
-            }
-            false
-        });
+        self.committed
+            .retain(|done| view.session.project.rev < done.rev);
         let old_cursor = selection.cursor;
         selection.retain_live_items(
             view.project_at(tick),

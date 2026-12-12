@@ -3,6 +3,7 @@ use crate::app::{App, Opts, SINE};
 use crate::{sound, step02};
 
 fn search(app: &App, words: &str) {
+    app.expand_rail("browser");
     app.click(&app.by_id("browser.search"));
     app.key("ctrl+a");
     if words.is_empty() {

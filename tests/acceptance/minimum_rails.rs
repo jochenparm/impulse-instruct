@@ -25,6 +25,8 @@ fn ci_next_minimum_rails() {
     const PLAYER: &str = "Counterpoint Synthesizer";
     const TRACK: &str = "Kick · Evolving counterpoint melody";
     let app = App::start(Opts::default());
+    app.expand_rail("browser");
+    app.expand_rail("band");
     app.resize(960, 720);
     let width = 960.0 / app.tree().pixels_per_point;
     let tracks = [

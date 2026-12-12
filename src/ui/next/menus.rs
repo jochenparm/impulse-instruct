@@ -92,7 +92,10 @@ impl Shell {
             Action::Paste => self.workspace.can_paste_selection(view),
             Action::Undo => view.undo.is_some(),
             Action::Redo => view.redo.is_some(),
-            Action::Detail => self.window.view.supports_detail(),
+            Action::Detail => {
+                self.window.view.supports_detail() && self.detail_target(view).is_some()
+            }
+            Action::Mixer => self.window.view.supports_detail(),
             Action::Browser => self.window.view != View::Stage,
             Action::New | Action::Open | Action::DuplicateProject | Action::Checkpoint => projects
                 .is_some_and(|p| {
@@ -163,7 +166,18 @@ impl Shell {
                     View::Scenes
                 }
             }
-            Action::Detail => self.window.detail = !self.window.detail,
+            Action::Detail => {
+                self.window.detail = !self.window.detail;
+                if self.window.detail {
+                    self.window.mixer = false;
+                }
+            }
+            Action::Mixer => {
+                self.window.mixer = !self.window.mixer;
+                if self.window.mixer {
+                    self.window.detail = false;
+                }
+            }
             Action::Browser => self.window.browser = !self.window.browser,
             Action::Export | Action::Midi => {
                 self.window.browser = true;

@@ -28,10 +28,10 @@ fn ci_next_studio_full_height() {
     click(&format!("track.{bass}.select"));
     let divider = app.by_id("panel.detail.resize");
     let (_, original) = divider.center().unwrap();
-    app.drag(&divider, 0.0, -160.0);
+    app.drag(&divider, 0.0, 130.0);
     let saved = app.until("expanded Detail divider", 5.0, |a| {
         let (_, y) = a.tree().by_id("panel.detail.resize")?.center()?;
-        (y < original - 100.0).then_some(y)
+        (y > original + 100.0).then_some(y)
     });
     click("view.studio");
     app.until("Studio occupies the space reserved for Detail", 5.0, |a| {
@@ -41,8 +41,8 @@ fn ci_next_studio_full_height() {
             && toggle.disabled
             && toggle.toggled == Some(true)
             && tree.by_id("panel.detail.resize").is_none()
-            && tree.by_id("panel.browser.resize").is_some()
-            && tree.by_id("panel.band.resize").is_some())
+            && tree.by_id("browser.folded.instruments").is_some()
+            && tree.by_id("band.folded.Producer").is_some())
         .then_some(())
     });
     click("studio.mixer");

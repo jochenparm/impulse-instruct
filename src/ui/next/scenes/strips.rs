@@ -1,351 +1,616 @@
+//! Bottom mixer shared by Scenes and Timeline. A strip edits the object it showed on press.
 use super::kit::icon::Icon;
 use super::*;
 use crate::{
-    api::EngineApi,
     engine::supervisor::{Level, ListenPoint},
+    model::{Bus, Send},
+    ui::mixer_routing::{BusLevel, pan_rail, submit_send_level},
 };
-use egui::RichText;
+use egui::{PointerButton, RichText, Sense};
+
+#[derive(Clone)]
+enum Owner {
+    Master,
+    Allocation(Arc<()>),
+    Track(Arc<Track>),
+    FreeSend(Arc<Track>, Arc<()>),
+}
+
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Master, Self::Master) => true,
+            (Self::Allocation(a), Self::Allocation(b)) => Arc::ptr_eq(a, b),
+            (Self::Track(a), Self::Track(b)) => Arc::ptr_eq(a, b),
+            (Self::FreeSend(a, b), Self::FreeSend(c, d)) => Arc::ptr_eq(a, c) && Arc::ptr_eq(b, d),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Drag {
-    control: String,
-    widget: egui::Id,
+    widget: Id,
+    owner: Owner,
     value: f32,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Edits {
+struct Edits {
     drag: Option<Drag>,
+    frame: u64,
 }
 
 impl Edits {
-    /// A drag is a single undo step. Keyboard/accessibility changes commit
-    /// immediately because those controls never enter a pointer drag.
     fn adjust(
         &mut self,
         ui: &mut Ui,
-        id: &str,
         current: f32,
+        owner: Owner,
         draw: impl FnOnce(&mut Ui, &mut f32) -> Response,
     ) -> Option<f32> {
-        // A view change or a removed track may hide the widget on release.
-        // Keep its draft only while egui owns the gesture or reports its end.
-        let ctx = ui.ctx();
-        if self.drag.as_ref().is_some_and(|d| {
-            !ctx.is_being_dragged(d.widget) && ctx.drag_stopped_id() != Some(d.widget)
-        }) {
-            self.drag = None;
+        // Each control has its own persistent scope; the kit returns the real gesture widget.
+        let key = ui.scope_id();
+        let held = self.drag.as_ref().filter(|d| d.widget == key);
+        let mut value = current;
+        if let Some(held) = held {
+            if held.owner != owner {
+                // A replacement may have the old widget's ID, but must show its own live value.
+                ui.add_enabled_ui(false, |ui| draw(ui, &mut value));
+                return None;
+            }
+            value = held.value;
         }
-        let mut v = self
-            .drag
-            .as_ref()
-            .filter(|d| d.control == id)
-            .map_or(current, |d| d.value);
-        let r = draw(ui, &mut v);
-        if r.dragged() {
+        let response = draw(ui, &mut value);
+        let (pressed, down, released) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(PointerButton::Primary),
+                i.pointer.primary_down(),
+                i.pointer.button_released(PointerButton::Primary),
+            )
+        });
+        if pressed && response.is_pointer_button_down_on() {
             self.drag = Some(Drag {
-                control: id.to_owned(),
-                widget: r.id,
-                value: v,
+                widget: key,
+                owner,
+                value,
             });
             return None;
         }
-        if r.drag_stopped() {
-            self.drag = None;
-            return (v != current).then_some(v);
+        if let Some(held) = self.drag.as_mut().filter(|d| d.widget == key) {
+            held.value = value;
+            if released && (response.drag_stopped() || response.clicked() || response.changed()) {
+                return (value != current).then_some(value);
+            }
+            return None;
         }
-        r.changed().then_some(v)
+        // A complete click may arrive between frames, with no draft to finish.
+        // An unmatched release by itself must never apply an abandoned gesture.
+        (!down && (!released || pressed) && response.changed() && value != current).then_some(value)
     }
 }
-fn owner_card(
-    ui: &mut Ui,
-    owner: Rect,
-    id: &str,
-    track: Option<&Track>,
-    f: &Frame,
-    accent: Color32,
-) {
-    ui.painter().rect_filled(owner, t::RADIUS_INNER, t::PANEL);
-    let owner_inner = owner.shrink2(egui::Vec2::X * t::SPACE_XS);
-    let mut card = child(ui, "owner card", owner_inner, owner);
-    card.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = t::SPACE_SM;
-        let who = track.map_or("Master", |tr| tr.owner.as_deref().unwrap_or("You"));
-        let agent = track.is_some_and(|tr| tr.owner.is_some());
-        kit::avatar(
-            ui,
-            &format!("{id}.avatar"),
-            who,
-            if agent { t::AGENT } else { accent },
-        );
-        let activity = if agent {
-            f.owners.get(who).map_or("idle", String::as_str)
-        } else if track.is_none() {
-            "as heard"
-        } else {
-            "Manual"
-        };
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            let title =
-                ui.add(egui::Label::new(RichText::new(who).size(t::BODY).strong()).truncate());
-            let label = format!("{who} · {activity}");
-            let r = named(title.accessible_name(&label), &format!("{id}.owner"));
-            r.ctx.accesskit_node_builder(r.id, |n| n.set_label(label));
-            let active = agent && activity != "idle";
-            let mut ink = if active { t::AGENT_TEXT } else { t::TEXT_MUTED };
-            if active && ui.style().animation_time > 0.0 {
-                let time = ui.input(|i| i.time) as f32;
-                let pulse = (time / t::PULSE_SECONDS * std::f32::consts::TAU).cos() * 0.5 + 0.5;
-                ink =
-                    ink.gamma_multiply(t::PULSE_MIN_OPACITY + pulse * (1.0 - t::PULSE_MIN_OPACITY));
-                ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
-            }
-            ui.label(RichText::new(activity).size(t::CAPTION).color(ink));
-        });
-    });
+
+#[derive(Clone, Copy)]
+enum Channel<'a> {
+    Track(&'a Arc<Track>),
+    Bus(&'a Arc<Bus>),
+    Master,
 }
 
-pub(super) fn show(
-    ui: &mut Ui,
-    rect: Rect,
-    track: Option<&Track>,
-    f: &Frame,
-    levels: &[Level],
-    engine: &EngineApi,
-    edits: &mut Edits,
-) -> bool {
-    let (id, name, accent, gain, point) = track.map_or_else(
-        || {
-            (
-                "mixer.master".into(),
-                "Master",
-                t::TEXT_MUTED,
-                f.project.master.gain,
-                ListenPoint::Master,
-            )
-        },
-        |tr| {
-            (
+struct Mixer<'a> {
+    project: &'a Project,
+    view: &'a View,
+    levels: Vec<Level>,
+    workspace: &'a Workspace,
+    edits: Edits,
+}
+
+pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view: &Arc<View>) {
+    let epoch = frame_view.epoch();
+    let key = ui.make_persistent_id(("channel-gestures", epoch));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut edits = ui
+        .data_mut(|d| d.remove_temp::<Edits>(key))
+        .unwrap_or_default();
+    if frame.saturating_sub(edits.frame) > 1 {
+        edits.drag = None;
+    }
+    edits.frame = frame;
+    let project = frame_view.project_at(workspace.handle.clock().1);
+    let channels = project.tracks.len() + project.buses.len();
+    let mut mixer = Mixer {
+        project,
+        view: frame_view,
+        levels: workspace
+            .engine
+            .supervisor
+            .as_ref()
+            .map(|s| s.levels())
+            .unwrap_or_default(),
+        workspace,
+        edits,
+    };
+    let area = ui.available_rect_before_wrap();
+    let gap = t::SPACE_XS;
+    let min_width = t::BUTTON_HEIGHT * 3.0 + gap * 4.0;
+    let width = ((area.width() - gap * channels as f32) / (channels + 1) as f32)
+        .clamp(min_width, t::SCENE_TRACK_WIDTH)
+        .min(area.width());
+    let pitch = width + gap;
+    let master_x = (area.left() + channels as f32 * pitch).min(area.right() - width);
+    let body = area.with_max_x(master_x - gap);
+    let extent = (pitch * channels as f32 - gap).max(0.0);
+    let scrollbar = if extent > body.width() && channels > 0 {
+        ui.spacing().scroll.allocated_width()
+    } else {
+        0.0
+    };
+    let strip_size = vec2(width, area.height() - scrollbar).max(egui::Vec2::ZERO);
+    let master = Rect::from_min_size(pos2(master_x, area.top()), strip_size);
+    let mut selected = None;
+    if body.is_positive() {
+        let mut row = child(ui, "channels", body, body);
+        let scrolled = ScrollArea::horizontal()
+            .id_salt(("mix", epoch))
+            .auto_shrink([false, false])
+            .show_viewport(&mut row, |ui, viewport| {
+                let origin = ui.max_rect().min;
+                ui.set_min_size(vec2(extent, strip_size.y));
+                for index in visible(viewport.left(), viewport.width(), pitch, channels) {
+                    let channel = project
+                        .tracks
+                        .get(index)
+                        .map(Channel::Track)
+                        .unwrap_or_else(|| {
+                            Channel::Bus(&project.buses[index - project.tracks.len()])
+                        });
+                    let rect = Rect::from_min_size(
+                        origin + egui::Vec2::X * pitch * index as f32,
+                        strip_size,
+                    );
+                    if let Some(track) = mixer.strip(ui, rect, channel) {
+                        selected = Some(track);
+                    }
+                }
+            });
+        probe::mark(
+            &row,
+            "mixer-scroll",
+            format_args!("Mixer channels"),
+            scrolled.inner_rect,
+        );
+    }
+    mixer.strip(ui, master, Channel::Master);
+    if !ui.input(|i| i.pointer.primary_down()) {
+        mixer.edits.drag = None;
+    }
+    ui.data_mut(|d| d.insert_temp(key, mixer.edits));
+    if let Some(id) = selected {
+        workspace.selection.track(id);
+    }
+    ui.advance_cursor_after_rect(area);
+}
+
+impl Mixer<'_> {
+    fn strip(&mut self, ui: &mut Ui, rect: Rect, channel: Channel<'_>) -> Option<TrackId> {
+        let (base, name, accent, gain, source, owner) = match channel {
+            Channel::Track(tr) => (
                 format!("mixer.track.{}", tr.id.0),
                 tr.name.as_str(),
                 color(tr),
                 tr.mix.gain,
                 ListenPoint::Track(tr.id),
-            )
-        },
-    );
-    let level = levels.iter().find(|l| l.point == point);
-    let mut selected = false;
-    let surface = super::super::style::inner_card().shadow(t::CONTROL_SHADOW);
-    ui.painter()
-        .add(surface.paint(rect - surface.total_margin()));
-    let inner = rect.shrink(t::SPACE_XS);
-    let mut panel = child(ui, "controls", inner, inner);
-    let output = ScrollArea::vertical()
-        .id_salt("mixer-controls")
-        .auto_shrink([false, false])
-        .show(&mut panel, |ui| {
-            let gap = t::SPACE_XS;
-            // Compact title and pan rows sit inside the strip's scroll viewport.
-            ui.spacing_mut().interact_size.y = t::SPACE_XL;
-            ui.spacing_mut().button_padding.y = t::STROKE_WIDTH;
-            // Keep each control in the same row for every channel. At very small
-            // heights the column can scroll without collapsing a control.
-            let rows = t::SPACE_XXXL + t::SPACE_XL * 2.0 + t::BUTTON_HEIGHT + gap * 4.0;
-            let height = inner
-                .height()
-                .max(rows + t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
-            let (area, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
-            let owner = Rect::from_min_size(area.min, vec2(area.width(), t::SPACE_XXXL));
-            owner_card(ui, owner, &id, track, f, accent);
-            let title = area.with_min_y(area.bottom() - t::SPACE_XL);
-            let buttons = title
-                .translate(-egui::Vec2::Y * (t::BUTTON_HEIGHT + gap))
-                .with_max_y(title.top() - gap);
-            let pan = buttons
-                .translate(-egui::Vec2::Y * (t::SPACE_XL + gap))
-                .with_max_y(buttons.top() - gap);
-            let level_rect = area
-                .with_min_y(owner.bottom() + gap)
-                .with_max_y(pan.top() - gap);
-            let mut controls = child(ui, "level controls", level_rect, level_rect);
-            let gain_id = format!("{id}.gain");
-            let g = controls
-                .with_layout(Layout::top_down(Align::Center), |ui| {
-                    edits.adjust(ui, &gain_id, gain * 0.5, |ui, value| {
-                        kit::channel_level(
-                            ui,
-                            &id,
-                            name,
-                            value,
-                            accent,
-                            level.map(|l| (l.level, l.held)),
-                        )
-                    })
-                })
-                .inner;
-            if level.is_some_and(|l| l.level.iter().any(|&v| v > 0.0)) {
-                ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
-            }
-            if let Some(g) = g {
-                f.handle.user(
-                    "Adjust gain",
-                    track.map_or(Command::SetMasterGain { gain: g * 2.0 }, |tr| {
-                        Command::SetMix {
-                            track: tr.id,
-                            gain: Some(g * 2.0),
-                            pan: None,
-                            mute: None,
-                            solo: None,
+                Owner::Track((*tr).clone()),
+            ),
+            Channel::Bus(b) => (
+                format!("mixer.bus.{}", b.id.0),
+                b.name.as_str(),
+                t::TEXT_MUTED,
+                b.mix.gain,
+                ListenPoint::Bus(b.id),
+                Owner::Allocation(b.allocation.clone()),
+            ),
+            Channel::Master => (
+                "mixer.master".into(),
+                "Master",
+                t::TEXT,
+                self.project.master.gain,
+                ListenPoint::Master,
+                Owner::Master,
+            ),
+        };
+        let level = self
+            .levels
+            .iter()
+            .find(|l| l.point == source)
+            .map(|l| (l.level, l.held));
+        let surface = super::super::style::inner_card().shadow(t::CONTROL_SHADOW);
+        ui.painter()
+            .add(surface.paint(rect - surface.total_margin()));
+        let inner = rect.shrink(t::SPACE_XS);
+        let mut panel = child(ui, &base, inner, rect);
+        let title = inner.with_min_y((inner.bottom() - t::BUTTON_HEIGHT).max(inner.top()));
+        let controls = inner.with_max_y(title.top() - t::SPACE_XS);
+        let mut controls_ui = child(&mut panel, "strip-scroll", controls, inner);
+        ScrollArea::vertical()
+            .id_salt("mixer-controls")
+            .auto_shrink([false, false])
+            .show(&mut controls_ui, |ui| {
+                ui.spacing_mut().item_spacing.y = t::SPACE_XS;
+                // Each section has the same height on all strips, including ones with no sends.
+                let has_buses = !self.project.buses.is_empty();
+                let top = if has_buses {
+                    t::SPACE_XL + t::CAPTION + t::SPACE_SM
+                } else {
+                    t::SPACE_XL
+                };
+                let fixed = top + t::BUTTON_HEIGHT + t::SPACE_XL + t::SPACE_XS * 3.0;
+                let fader = (controls.height() - fixed)
+                    .max(t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
+                let section = |ui: &mut Ui, height: f32| {
+                    ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover())
+                        .0
+                };
+                let top_rect = section(ui, top);
+                let mut first = child(ui, "sends", top_rect, top_rect);
+                match channel {
+                    Channel::Track(tr) if has_buses => self.sends(&mut first, tr, accent),
+                    Channel::Bus(b) => {
+                        if let Some(insert) = b.inserts.first() {
+                            let plugins = self.workspace.engine.registry.list();
+                            let name = plugins
+                                .iter()
+                                .find(|p| p.key == insert.plugin)
+                                .map_or(insert.plugin.as_str(), |p| p.desc.name.as_str());
+                            first.label(name);
                         }
-                    }),
-                );
-            }
-            if let Some(tr) = track {
-                let mut row = child(ui, "pan", pan, pan);
-                row.spacing_mut().interact_size.y = t::PAN_THUMB_SIZE;
-                row.spacing_mut().slider_rail_height = t::SPACE_XS;
-                row.visuals_mut().widgets.inactive.bg_fill = t::GROUND;
-                let control = format!("{id}.pan");
-                let p = row
-                    .with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let prefix =
-                            ui.label(RichText::new("Pan").size(t::CAPTION).color(t::TEXT_MUTED));
-                        ui.spacing_mut().slider_width =
-                            (pan.right() - prefix.rect.right() - t::SPACE_XXXL - gap * 2.0)
-                                .max(t::SPACE_XL);
-                        let mut signed = tr.mix.pan;
-                        let change = edits.adjust(ui, &control, signed, |ui, v| {
-                            let r = ui.add(
-                                egui::Slider::new(v, -1.0..=1.0)
-                                    .show_value(false)
-                                    .trailing_fill(false)
-                                    .handle_shape(egui::style::HandleShape::Circle),
-                            );
-                            signed = *v;
-                            named(r.accessible_name("Pan"), &control)
-                        });
-                        let value = if signed.abs() < 0.005 {
-                            "C".to_owned()
-                        } else {
-                            format!(
-                                "{}{:.0}",
-                                if signed < 0.0 { "L" } else { "R" },
-                                signed.abs() * 100.0
-                            )
-                        };
-                        ui.label(RichText::new(value).monospace().size(t::CAPTION));
-                        change
+                    }
+                    Channel::Master => {
+                        if let Some(stats) = &self.workspace.engine.stats {
+                            first.label(format!("Limiter {:.1} dB", stats.line().limiter_db));
+                        }
+                    }
+                    _ => {}
+                }
+                let level_rect = section(ui, fader);
+                let mut gain_ui = child(ui, "gain", level_rect, level_rect);
+                let gain = gain_ui
+                    .with_layout(Layout::top_down(Align::Center), |ui| {
+                        self.edits.adjust(ui, gain * 0.5, owner.clone(), |ui, v| {
+                            kit::channel_level(ui, &base, name, v, accent, level)
+                        })
                     })
                     .inner;
-                if let Some(p) = p {
-                    f.handle.user(
-                        "Adjust pan",
-                        Command::SetMix {
-                            track: tr.id,
-                            gain: None,
-                            pan: Some(p),
-                            mute: None,
-                            solo: None,
-                        },
-                    );
+                if let Some(gain) = gain {
+                    let gain = gain * 2.0;
+                    match channel {
+                        Channel::Track(tr) => {
+                            self.track_mix(tr, "Adjust gain", Some(gain), None, None, None)
+                        }
+                        Channel::Bus(b) => {
+                            BusLevel::Gain(gain).submit(
+                                &self.workspace.handle,
+                                self.view.epoch(),
+                                (*b).clone(),
+                            );
+                        }
+                        Channel::Master => self
+                            .workspace
+                            .handle
+                            .user("Adjust gain", Command::SetMasterGain { gain }),
+                    }
                 }
-                let mut controls = child(ui, "channel switches", buttons, buttons);
-                controls.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if kit::icon_button(
-                        ui,
-                        &format!("{id}.mute"),
-                        &format!("Mute {name}"),
-                        Icon::Mute,
-                        tr.mix.mute,
-                    )
-                    .clicked()
-                    {
-                        f.handle.user(
-                            "Mute track",
-                            Command::SetMix {
-                                track: tr.id,
-                                gain: None,
-                                pan: None,
-                                mute: Some(!tr.mix.mute),
-                                solo: None,
-                            },
-                        );
+                if level.is_some_and(|(v, _)| v.iter().any(|&v| v > 0.0)) {
+                    ui.ctx().request_repaint_after(crate::ui::PLAYING_FRAME);
+                }
+                let pan_rect = section(ui, t::SPACE_XL);
+                let mut pan_ui = child(ui, "pan", pan_rect, pan_rect);
+                let pan = match channel {
+                    Channel::Track(tr) => Some(tr.mix.pan),
+                    Channel::Bus(b) => Some(b.mix.pan),
+                    Channel::Master => None,
+                };
+                if let Some(pan) = pan
+                    && let Some(pan) =
+                        self.edits.adjust(&mut pan_ui, pan, owner.clone(), |ui, v| {
+                            pan_slider(ui, v, &base)
+                        })
+                {
+                    match channel {
+                        Channel::Track(tr) => {
+                            self.track_mix(tr, "Adjust pan", None, Some(pan), None, None)
+                        }
+                        Channel::Bus(b) => {
+                            BusLevel::Pan(pan).submit(
+                                &self.workspace.handle,
+                                self.view.epoch(),
+                                (*b).clone(),
+                            );
+                        }
+                        Channel::Master => {}
                     }
-                    if kit::icon_button(
-                        ui,
-                        &format!("{id}.solo"),
-                        &format!("Solo {name}"),
-                        Icon::Solo,
-                        tr.mix.solo,
-                    )
-                    .clicked()
-                    {
-                        f.handle.user(
-                            "Solo track",
-                            Command::SetMix {
-                                track: tr.id,
-                                gain: None,
-                                pan: None,
-                                mute: None,
-                                solo: Some(!tr.mix.solo),
-                            },
-                        );
-                    }
-                    let armed = f.view.session.perf.record == Some(tr.id);
-                    if kit::icon_button(
-                        ui,
-                        &format!("{id}.arm"),
-                        &format!("Arm {name}"),
-                        Icon::Arm,
-                        armed,
-                    )
-                    .clicked()
-                    {
-                        f.handle.user(
-                            "Arm recording",
-                            Command::Record {
-                                track: (!armed).then_some(tr.id),
-                            },
-                        );
+                }
+                let buttons = section(ui, t::BUTTON_HEIGHT);
+                let mut switches = child(ui, "switches", buttons, buttons);
+                switches.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = t::SPACE_XS;
+                    let toggle = |ui: &mut Ui, id: &str, name: &str, icon: Icon, state: bool| {
+                        let response = kit::icon_button(ui, id, name, icon, state);
+                        kit::clicked_on(&response, (self.view.epoch(), owner.clone(), state))
+                    };
+                    match channel {
+                        Channel::Track(tr) => {
+                            if toggle(
+                                ui,
+                                &format!("{base}.mute"),
+                                &format!("Mute {name}"),
+                                Icon::Mute,
+                                tr.mix.mute,
+                            ) {
+                                self.track_mix(
+                                    tr,
+                                    "Mute track",
+                                    None,
+                                    None,
+                                    Some(!tr.mix.mute),
+                                    None,
+                                );
+                            }
+                            if toggle(
+                                ui,
+                                &format!("{base}.solo"),
+                                &format!("Solo {name}"),
+                                Icon::Solo,
+                                tr.mix.solo,
+                            ) {
+                                self.track_mix(
+                                    tr,
+                                    "Solo track",
+                                    None,
+                                    None,
+                                    None,
+                                    Some(!tr.mix.solo),
+                                );
+                            }
+                            let armed = self.view.session.perf.record == Some(tr.id);
+                            if toggle(
+                                ui,
+                                &format!("{base}.arm"),
+                                &format!("Arm {name}"),
+                                Icon::Arm,
+                                armed,
+                            ) {
+                                self.track_cmd(
+                                    tr,
+                                    "Arm recording",
+                                    Command::Record {
+                                        track: (!armed).then_some(tr.id),
+                                    },
+                                );
+                            }
+                        }
+                        Channel::Bus(b) => {
+                            if toggle(
+                                ui,
+                                &format!("{base}.mute"),
+                                &format!("Mute {name}"),
+                                Icon::Mute,
+                                b.mix.mute,
+                            ) {
+                                let bus = (*b).clone();
+                                let cmd = Command::SetBusMix {
+                                    bus: b.id,
+                                    gain: None,
+                                    pan: None,
+                                    mute: Some(!b.mix.mute),
+                                };
+                                self.workspace.handle.submit_checked(
+                                    self.view.epoch(),
+                                    user_tx("Mute bus", cmd),
+                                    "The bus owning this control changed",
+                                    move |p| {
+                                        p.bus(bus.id).is_some_and(|b| {
+                                            Arc::ptr_eq(&b.allocation, &bus.allocation)
+                                        })
+                                    },
+                                );
+                            }
+                        }
+                        Channel::Master => {
+                            if let Some(s) = &self.workspace.engine.supervisor
+                                && kit::clicked_on(
+                                    &kit::button(ui, "mixer.peaks.reset", "Reset peaks"),
+                                    self.view.epoch(),
+                                )
+                            {
+                                s.reset_levels();
+                            }
+                        }
                     }
                 });
-                let select = ui.put(
-                    title,
-                    egui::Button::new(RichText::new(name).color(t::GROUND).strong())
-                        .corner_radius(t::RADIUS_PILL)
-                        .fill(accent),
-                );
-                selected = named(select, &format!("{id}.select")).clicked();
-            } else {
-                if let Some(stats) = &engine.stats {
-                    ui.put(
-                        pan,
-                        egui::Label::new(format!("Limiter {:.1} dB", stats.line().limiter_db)),
-                    );
+            });
+        probe::mark(
+            &panel,
+            "viewport",
+            format_args!("{name} mixer viewport"),
+            inner,
+        );
+        let mut tag = child(&mut panel, "title", title, title);
+        tag.horizontal_centered(|ui| {
+            if let Channel::Track(tr) = channel {
+                if let Some(who) = &tr.owner {
+                    let activity = self
+                        .workspace
+                        .agent
+                        .status(|s| format!("{:?}", s.activity(who)).to_lowercase());
+                    let label = format!("{who} · {activity}");
+                    let avatar = kit::avatar(ui, &format!("{base}.avatar"), who, t::AGENT);
+                    let owner = ui.interact(avatar.rect, avatar.id.with("owner"), Sense::hover());
+                    owner
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+                    named(owner.accessible_name(&label), &format!("{base}.owner"))
+                        .on_hover_text(label);
                 }
-                if let Some(s) = &engine.supervisor
-                    && named(
-                        ui.put(
-                            title,
-                            egui::Button::new("Reset peaks").corner_radius(t::RADIUS_PILL),
-                        ),
-                        "mixer.peaks.reset",
-                    )
-                    .clicked()
-                {
-                    s.reset_levels();
-                }
+                let face = egui::Button::new(RichText::new(name).color(t::GROUND).strong())
+                    .corner_radius(t::RADIUS_PILL)
+                    .fill(accent);
+                let response =
+                    ui.add_sized(vec2(ui.available_width(), ui.available_height()), face);
+                let response = named(response, &format!("{base}.select"));
+                return kit::clicked_on(&response, (self.view.epoch(), owner.clone()))
+                    .then_some(tr.id);
             }
-        });
-    probe::mark(
-        &panel,
-        "viewport",
-        format_args!("{name} mixer viewport"),
-        output.inner_rect,
-    );
-    selected
+            let (fill, ink) = match channel {
+                Channel::Master => (t::TEXT, t::GROUND),
+                _ => (t::CONTROL, t::TEXT),
+            };
+            ui.painter().rect_filled(title, t::RADIUS_PILL, fill);
+            let label = ui.put(
+                title,
+                egui::Label::new(RichText::new(name).color(ink).strong())
+                    .halign(Align::Center)
+                    .truncate(),
+            );
+            named(label, &format!("{base}.name"));
+            None
+        })
+        .inner
+    }
+
+    fn track_cmd(&self, tr: &Arc<Track>, label: &str, cmd: Command) {
+        let tr = tr.clone();
+        self.workspace.handle.submit_checked(
+            self.view.epoch(),
+            user_tx(label, cmd),
+            "The track owning this control changed",
+            move |p| p.track(tr.id).is_some_and(|live| Arc::ptr_eq(live, &tr)),
+        );
+    }
+
+    fn track_mix(
+        &self,
+        tr: &Arc<Track>,
+        label: &str,
+        gain: Option<f32>,
+        pan: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+    ) {
+        self.track_cmd(
+            tr,
+            label,
+            Command::SetMix {
+                track: tr.id,
+                gain,
+                pan,
+                mute,
+                solo,
+            },
+        );
+    }
+
+    fn sends(&mut self, ui: &mut Ui, tr: &Arc<Track>, accent: Color32) {
+        ScrollArea::horizontal()
+            .id_salt("send-knobs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for bus in &self.project.buses {
+                        let send = tr.sends.iter().find(|s| s.bus == bus.id);
+                        let current = send.map_or(0.0, |s| s.level) * 0.5;
+                        let owner = send.map_or_else(
+                            || Owner::FreeSend(tr.clone(), bus.allocation.clone()),
+                            |s| Owner::Allocation(s.allocation.clone()),
+                        );
+                        let id = format!("mixer.track.{}.send.{}.level", tr.id.0, bus.id.0);
+                        if let Some(value) = ui
+                            .push_id(&id, |ui| {
+                                self.edits.adjust(ui, current, owner, |ui, v| {
+                                    kit::parameter_knob(
+                                        ui,
+                                        &id,
+                                        &bus.name,
+                                        v,
+                                        accent,
+                                        kit::KnobFace {
+                                            compact: true,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} to {}: {:.0}%",
+                                        tr.name,
+                                        bus.name,
+                                        *v * 200.0
+                                    ))
+                                })
+                            })
+                            .inner
+                        {
+                            self.send_level(tr, bus, send, value * 2.0);
+                        }
+                    }
+                })
+            });
+    }
+
+    fn send_level(&self, tr: &Arc<Track>, bus: &Arc<Bus>, send: Option<&Send>, level: f32) {
+        if let Some(target) = send {
+            submit_send_level(
+                &self.workspace.handle,
+                self.view.epoch(),
+                tr.id,
+                target.clone(),
+                level,
+            );
+        } else {
+            let (tr, bus) = (tr.clone(), bus.clone());
+            let cmd = Command::SetSend {
+                track: tr.id,
+                bus: bus.id,
+                level: Some(level),
+            };
+            self.workspace.handle.submit_checked(
+                self.view.epoch(),
+                user_tx("Add send", cmd),
+                "The send destination changed",
+                move |p| {
+                    p.track(tr.id).is_some_and(|live| Arc::ptr_eq(live, &tr))
+                        && p.bus(bus.id)
+                            .is_some_and(|live| Arc::ptr_eq(&live.allocation, &bus.allocation))
+                        && p.send(tr.id, bus.id).is_none()
+                },
+            );
+        }
+    }
 }
+
+fn user_tx(label: &str, cmd: Command) -> Transaction {
+    Transaction {
+        label: label.into(),
+        author: Author::User,
+        at: At::Now,
+        cmds: vec![cmd],
+    }
+}
+
+fn pan_slider(ui: &mut Ui, pan: &mut f32, base: &str) -> Response {
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - t::SPACE_XXXL).max(t::SPACE_XL);
+        let r = pan_rail(ui, pan);
+        let readout = if pan.abs() < 0.005 {
+            "C".to_string()
+        } else {
+            format!(
+                "{}{:.0}",
+                if *pan < 0.0 { "L" } else { "R" },
+                pan.abs() * 100.0
+            )
+        };
+        ui.weak(readout);
+        named(r.accessible_name("Pan"), &format!("{base}.pan"))
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests;
