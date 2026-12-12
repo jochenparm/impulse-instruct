@@ -10,7 +10,7 @@ use crate::command::{
     Applied, At, Author, Command, NoteSpec, Refusal, Session, Transaction, apply_tx,
 };
 use crate::model::{ClipId, Key, LockTarget, Project, TrackId};
-use crate::music::Scale;
+use crate::music::{ChordQuality, Scale};
 
 fn run(session: Session, author: Author, cmds: Vec<Command>) -> Result<Applied, Refusal> {
     let tx = Transaction {
@@ -237,4 +237,126 @@ fn a_player_folds_only_its_own_clips_and_no_locked_one() {
         refused.unwrap_err(),
         Refusal::Locked(LockTarget::Clip(ClipId(1)))
     );
+}
+
+fn stamp(at: u32, root: u8, quality: ChordQuality) -> Command {
+    Command::StampChord {
+        clip: ClipId(1),
+        at,
+        len: 480,
+        root,
+        quality,
+        velocity: 90,
+    }
+}
+
+/// Clip 1's notes as (id, start, len, pitch, velocity), by id.
+fn notes(session: &Session) -> Vec<(u32, u32, u32, u8, u8)> {
+    let (_, clip) = session.project.clip(ClipId(1)).unwrap();
+    let mut notes: Vec<_> = clip
+        .notes
+        .iter()
+        .map(|n| (n.id, n.start, n.len, n.pitch, n.vel))
+        .collect();
+    notes.sort_unstable();
+    notes
+}
+
+#[test]
+fn a_chord_lands_as_its_notes_beside_the_others() {
+    let s = clip_in(None, &[48]);
+    let cmd = stamp(960, 60, ChordQuality::Maj7);
+    assert_eq!(
+        describe(&cmd, &s.project),
+        "stamped a C4 maj7 chord at tick 960 into clip 1 \"A\""
+    );
+    let done = run(s, Author::User, vec![cmd]).unwrap();
+    assert!(done.edited);
+    assert_eq!(
+        notes(&done.session),
+        [
+            (1, 0, 240, 48, 100),
+            (2, 960, 480, 60, 90),
+            (3, 960, 480, 64, 90),
+            (4, 960, 480, 67, 90),
+            (5, 960, 480, 71, 90),
+        ]
+    );
+}
+
+#[test]
+fn a_chord_that_does_not_fit_is_refused_whole() {
+    let s = clip_in(None, &[]);
+    let high = run(
+        s.clone(),
+        Author::User,
+        vec![stamp(0, 125, ChordQuality::Major)],
+    );
+    assert_eq!(
+        high.unwrap_err(),
+        Refusal::Invalid("pitch 129 is above 127".into())
+    );
+    // One bar of 4/4 is 3840 ticks.
+    let late = run(
+        s.clone(),
+        Author::User,
+        vec![stamp(3840, 60, ChordQuality::Minor)],
+    );
+    assert!(matches!(late, Err(Refusal::Invalid(why)) if why.contains("past the clip")));
+    for bad in [
+        Command::StampChord {
+            clip: ClipId(1),
+            at: 0,
+            len: 0,
+            root: 60,
+            quality: ChordQuality::Sus4,
+            velocity: 90,
+        },
+        Command::StampChord {
+            clip: ClipId(1),
+            at: 0,
+            len: 240,
+            root: 60,
+            quality: ChordQuality::Sus4,
+            velocity: 0,
+        },
+    ] {
+        assert!(
+            run(s.clone(), Author::User, vec![bad.clone()]).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn a_player_stamps_chords_only_into_its_own_clips() {
+    let s = owned(clip_in(None, &[]));
+    let cmd = stamp(0, 57, ChordQuality::Minor);
+    let refused = run(s.clone(), Author::Agent("Bass".into()), vec![cmd.clone()]);
+    assert!(matches!(refused, Err(Refusal::NotYours { .. })));
+    let done = run(s, Author::Agent("Keys".into()), vec![cmd]).unwrap();
+    assert_eq!(notes(&done.session).len(), 3);
+}
+
+#[test]
+fn a_stamped_chord_is_one_undo_step_through_the_conductor() {
+    let wait = std::time::Duration::from_secs(2);
+    let (handle, _clock, _) = crate::conductor::spawn(clip_in(None, &[]), Box::new(|_| true));
+    let tx = Transaction {
+        author: Author::Mcp,
+        label: "Stamp".into(),
+        at: At::Now,
+        cmds: vec![stamp(0, 62, ChordQuality::Dom7)],
+    };
+    handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+    let stamped = handle.view();
+    assert_eq!(notes(&stamped.session).len(), 4);
+    assert_eq!(stamped.undo.as_deref(), Some("Stamp"));
+    assert_eq!(
+        handle.undo().recv_timeout(wait).unwrap().as_deref(),
+        Some("Stamp")
+    );
+    let undone = handle.view();
+    assert!(notes(&undone.session).is_empty());
+    assert_eq!(undone.undo, None, "the chord was one step");
 }

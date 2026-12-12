@@ -143,8 +143,9 @@ pub fn snap_to_scale(note: u8, root: u8, scale: Scale) -> u8 {
 
 // ─── Chords ──────────────────────────────────────────────────────────────────
 
-/// Chord quality — interval structure from the root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Chord quality: the intervals of its notes above the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum ChordQuality {
     Major, // 0, 4, 7
     Minor, // 0, 3, 7
