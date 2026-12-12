@@ -572,7 +572,7 @@ impl Stage<'_> {
 }
 
 /// The scene that sounds at `tick`: each of its clips has landed and plays.
-/// Of several, the one launched last, then the jam's own, then the fullest.
+/// Of several, the one launched last, then the fullest, then the jam's own.
 fn sounding(view: &View, project: &Project, tick: u64, jam: Option<SceneId>) -> Option<SceneId> {
     project
         .scenes
@@ -584,7 +584,7 @@ fn sounding(view: &View, project: &Project, tick: u64, jam: Option<SceneId>) -> 
                     .map(|a| a.launch)
             });
             let last = launches.collect::<Option<Vec<_>>>()?.into_iter().max()?;
-            Some((last, jam == Some(scene.id), scene.clips.len(), scene.id))
+            Some((last, scene.clips.len(), jam == Some(scene.id), scene.id))
         })
         .max()
         .map(|(.., id)| id)
@@ -739,6 +739,7 @@ mod tests {
             handle.submit(tx).recv().unwrap().unwrap();
         };
         // Drums 0 plays clip 1 of scene A 4; B 5 and C 6 hold clips 2 and 3, D 7 nothing.
+        // Full 10 holds C's clip and clip 9 of Bass 8.
         submit(
             At::Now,
             json!([
@@ -753,6 +754,11 @@ mod tests {
                 { "cmd": "add_scene", "name": "C" },
                 { "cmd": "set_scene_clip", "scene": 6, "track": 0, "clip": 3 },
                 { "cmd": "add_scene", "name": "D" },
+                { "cmd": "add_track", "name": "Bass" },
+                { "cmd": "add_clip", "track": 8 },
+                { "cmd": "add_scene", "name": "Full" },
+                { "cmd": "set_scene_clip", "scene": 10, "track": 0, "clip": 3 },
+                { "cmd": "set_scene_clip", "scene": 10, "track": 8, "clip": 9 },
                 { "cmd": "launch_scene", "scene": 4 },
                 { "cmd": "play" },
             ]),
@@ -782,6 +788,10 @@ mod tests {
         };
         assert_eq!(stage(BAR - 50.0, 4, 5), ("A".into(), "B".into()));
         assert_eq!(stage(BAR + 10.0, 5, 7), ("C".into(), "D".into()));
+        // The user's scene holds the jam's section and more: the fuller one sounds.
+        handle.shared().clock.set(true, 2.0 * BAR - 100.0);
+        submit(At::NextBar, json!([{ "cmd": "launch_scene", "scene": 10 }]));
+        assert_eq!(stage(2.0 * BAR + 10.0, 6, 7), ("Full".into(), "D".into()));
     }
 
     #[test]
