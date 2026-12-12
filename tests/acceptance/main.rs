@@ -30,6 +30,7 @@ mod minimum_rails;
 mod next;
 mod next_ask;
 mod next_devices;
+mod next_history;
 mod next_top;
 mod project_menu;
 mod scene_previews;
