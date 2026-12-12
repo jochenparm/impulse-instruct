@@ -291,3 +291,49 @@ fn expressive_flood_leaves_room_for_note_and_pedal_releases() {
     assert_eq!(pedal, [127, 0]);
     assert!(released);
 }
+
+#[test]
+fn a_late_control_release_reaches_only_the_mix_plan_that_held_it() {
+    use crate::sequencer::render::{
+        Events, OutEvent, RenderState, compile_playback, render_with_live,
+    };
+    let mut snapshot = compile_playback(&Default::default(), &Default::default(), None);
+    snapshot.epoch = 8;
+    let cc = |controller, value| Msg::Control {
+        channel: 0,
+        controller,
+        value,
+    };
+    for plan in [7, 8] {
+        let mut out = Events::with_capacity(2);
+        out.set_mix_plan(plan);
+        let old = [cc(64, 127), cc(64, 0), cc(123, 0)];
+        let live = old.into_iter().map(|message| {
+            (
+                7,
+                OutEvent {
+                    frame: 0,
+                    track: TrackId(0),
+                    kind: EventKind::from_midi(message).unwrap(),
+                },
+            )
+        });
+        render_with_live(
+            &snapshot,
+            None,
+            &mut RenderState::default(),
+            64,
+            48_000.,
+            &mut out,
+            live,
+        );
+        assert!(out.as_slice().is_empty(), "old messages leaked to MIDI out");
+        let events = out.for_mix_plan(plan, snapshot.epoch, None);
+        if plan == 7 {
+            let expected = [cc(64, 0), cc(123, 0)].map(|m| EventKind::from_midi(m).unwrap());
+            assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), expected);
+        } else {
+            assert!(events.is_empty(), "late release cut the replacement");
+        }
+    }
+}
