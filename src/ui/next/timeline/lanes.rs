@@ -68,7 +68,7 @@ impl Timeline {
             |_, _| {},
         );
         if let Some(band) = Band::start(&lane_response, frame.origin) {
-            self.band = Some(band);
+            self.band = Some((track.id, band));
         }
         if lane_response.clicked()
             && let Some(pos) = lane_response.interact_pointer_pos()
@@ -257,13 +257,19 @@ impl Timeline {
         frame: &LaneFrame<'_>,
         selection: &mut EditSelection,
     ) {
-        let Some(band) = self.band else { return };
+        let Some((pressed_track, band)) = self.band else {
+            return;
+        };
+        // A queued preview can move the pressed lane out from under the anchor.
+        let anchor = band.anchor(frame.origin);
+        let anchored = rows
+            .iter()
+            .any(|(track, lane)| track.id == pressed_track && lane.contains(anchor));
         let clip = rows
             .iter()
             .fold(Rect::NOTHING, |bounds, (_, lane)| bounds.union(*lane))
             .intersect(ui.clip_rect());
-        let Some((area, released)) = clip
-            .is_positive()
+        let Some((area, released)) = (anchored && clip.is_positive())
             .then(|| band.bounds(ui, frame.origin, clip))
             .flatten()
         else {

@@ -36,8 +36,12 @@ impl Band {
             return None;
         }
         let pointer = ui.ctx().pointer_latest_pos()?;
-        let area = Rect::from_two_pos(origin + self.anchor, clip.clamp(pointer)).intersect(clip);
+        let area = Rect::from_two_pos(self.anchor(origin), clip.clamp(pointer)).intersect(clip);
         Some((area, released))
+    }
+
+    pub(in super::super) fn anchor(self, content_origin: Pos2) -> Pos2 {
+        content_origin + self.anchor
     }
 
     pub(in super::super) fn paint(ui: &Ui, area: Rect) {
