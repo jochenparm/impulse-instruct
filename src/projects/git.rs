@@ -492,20 +492,24 @@ impl Git {
             return super::transaction::oid(out).map(Some).map_err(Into::into);
         }
         // git passes over a branch it cannot read: one that is there is not new.
-        let packed = super::recovery::optional_bytes(&self.dir.join(".git/packed-refs"))?
-            .unwrap_or_default();
-        let packed = std::str::from_utf8(&packed).map_err(|e| e.to_string())?;
         if super::recovery::file_type(&self.dir.join(".git").join(reference))?.is_some()
-            || packed.lines().any(|line| {
-                line.split_once(' ')
-                    .is_some_and(|(_, name)| name == reference)
-            })
+            || self.is_packed(reference)?
         {
             return Err(Fail::Error(format!(
                 "{reference} is there but cannot be read"
             )));
         }
         Ok(None)
+    }
+
+    pub(super) fn is_packed(&self, reference: &str) -> Result<bool, Fail> {
+        let packed = super::recovery::optional_bytes(&self.dir.join(".git/packed-refs"))?
+            .unwrap_or_default();
+        let packed = std::str::from_utf8(&packed).map_err(|e| e.to_string())?;
+        Ok(packed.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(_, name)| name == reference)
+        }))
     }
 
     /// Move `refs/heads/main` to `new` only from `old` (`None`: only while
@@ -782,14 +786,6 @@ impl Git {
             true,
             || Ok(()),
         )
-    }
-
-    pub(super) fn forget_line(&self, id: u64, expected: &str) -> Result<(), Fail> {
-        let reference = format!("refs/kapellmeister/lines/{id}");
-        if self.reference(&reference)?.is_some() {
-            self.run(&["update-ref", "--no-deref", "-d", &reference, expected])?;
-        }
-        Ok(())
     }
 
     pub(super) fn checkpoint(&self, name: &str, head: &str) -> Result<(), Fail> {
