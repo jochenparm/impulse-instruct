@@ -366,12 +366,17 @@ impl Table {
     ) {
         let mut retired = Vec::new();
         for (key, live) in &self.live {
-            let same_ends = next
-                .live
-                .get(key)
-                .is_some_and(|n| n.from == live.from && n.to == live.to);
             let project_note = matches!(key, Key::Project(_)) || matches!(live.to, End::Track(_));
-            if same_ends && !(project_changed && project_note) {
+            if let Some(new) = next.live.get(key)
+                && live.from == new.from
+                && live.to == new.to
+                && !(project_changed && project_note)
+            {
+                if live.rules != new.rules
+                    && let Some(state) = held.get_mut(key)
+                {
+                    retired.push((live, state.retire_rule_pedals()));
+                }
                 continue;
             }
             if let Some(notes) = held.remove(key) {
