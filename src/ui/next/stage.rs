@@ -171,7 +171,7 @@ impl Stage<'_> {
     }
 
     fn bar(&self) -> u64 {
-        self.project.bars(&self.view.session.perf).bar_of(self.tick)
+        self.view.bars(self.project).bar_of(self.tick)
     }
 
     fn countdown(&self) -> String {
@@ -227,7 +227,7 @@ impl Stage<'_> {
     }
 
     fn segments(&self, ui: &mut Ui, current: u32, length: u32) {
-        let bars = self.project.bars(&self.view.session.perf);
+        let bars = self.view.bars(self.project);
         let bar = bars.bar_of(self.tick);
         let within = (self.tick - bars.tick_of_bar(bar)) as f32 / bars.ticks_per_bar(bar) as f32;
         let progress = (current.saturating_sub(1) as f32 + within) / length as f32;
@@ -278,7 +278,7 @@ impl Stage<'_> {
     }
 
     fn clock(&self, ui: &mut Ui, numeral: f32) {
-        let bars = self.project.bars(&self.view.session.perf);
+        let bars = self.view.bars(self.project);
         let bar = bars.bar_of(self.tick);
         let (num, den) = bars.signature_at(self.tick);
         let beats = u64::from(num);

@@ -551,6 +551,12 @@ impl View {
         crate::sequencer::render::samples_between(&snap, from, to, 1.0)
     }
 
+    /// The bars as the clock counts song ticks, with the meter of `project`
+    /// (this view's, or the one audible at a tick).
+    pub fn bars<'a>(&'a self, project: &'a Project) -> crate::model::Meter<'a> {
+        crate::sequencer::song::bars(project, self.song.as_deref())
+    }
+
     pub fn timeline_position(&self, tick: u64) -> Option<u64> {
         self.song.as_ref().filter(|s| s.timeline)?.position(tick)
     }
@@ -1518,6 +1524,8 @@ struct TargetGuard {
 struct BarSwitch {
     tick: u64,
     before: Session,
+    /// The song `before` plays, as compiled for the clock.
+    song: Option<Arc<SongPlay>>,
     authors: Vec<Author>,
 }
 
@@ -2708,12 +2716,7 @@ impl Conductor {
 
     /// The bar a new snapshot can still reach and whether it is time to send it.
     fn bar_target(&self, tick: f64) -> (u64, bool) {
-        // The bars still sounding choose the line: an edit prepared for a
-        // bar line ahead (a meter change among them) has not landed yet.
-        let sounding = (self.before_bar.as_ref())
-            .filter(|s| tick < s.tick as f64)
-            .map_or(&self.session, |s| &s.before);
-        let bars = (sounding.project).bars(&sounding.perf);
+        let bars = self.sounding_bars(tick);
         let bar = bars.next_bar(tick);
         let rate = self
             .shared
@@ -2727,6 +2730,15 @@ impl Conductor {
             (bars.next_bar(bar as f64), false)
         } else {
             (bar, ahead <= LEAD)
+        }
+    }
+
+    /// The bars sounding at `tick`: an edit prepared for a bar line ahead (a
+    /// meter change or another loop among them) counts only once it lands.
+    fn sounding_bars(&self, tick: f64) -> crate::model::Meter<'_> {
+        match self.before_bar.as_ref().filter(|s| tick < s.tick as f64) {
+            Some(s) => crate::sequencer::song::bars(&s.before.project, s.song.as_deref()),
+            None => crate::sequencer::song::bars(&self.session.project, self.song.as_deref()),
         }
     }
 
@@ -3207,9 +3219,11 @@ impl Conductor {
             self.before_bar
                 .take_if(|s| bar.is_some_and(|b| b != s.tick));
             if let Some(bar) = bar {
+                let sounding = self.song.clone();
                 let switch = self.before_bar.get_or_insert_with(|| BarSwitch {
                     tick: bar,
                     before: before.clone(),
+                    song: sounding,
                     authors: Vec::new(),
                 });
                 switch.authors.push(tx.author.clone());

@@ -44,6 +44,7 @@ impl Viewport {
                     den: ctx.tempo.den,
                     changes: &[],
                     start: 0,
+                    cycle: None,
                 },
                 if ctx.crowded {
                     time_axis::Wheel::ScrollingEditor
