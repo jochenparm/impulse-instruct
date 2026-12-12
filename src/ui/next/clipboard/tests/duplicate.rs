@@ -139,3 +139,59 @@ fn duplicate_scene_cells_keep_relative_rows_and_repeated_material() {
     assert!(cell(3).is_live(p));
     assert_eq!(view.history_cursor, before.history_cursor + 1);
 }
+
+#[test]
+fn the_copy_is_selected_after_an_unrelated_edit_but_not_after_recreation() {
+    for replace in [false, true] {
+        let (h, _ports, _worker) = conductor::spawn(source(), Box::new(|_| true));
+        let before = h.view();
+        let p = &before.session.project;
+        let mut selected = EditSelection::default();
+        selected.placement(TRACK, p.track(TRACK).unwrap().timeline[1], false);
+        let source = selected.clone();
+        let mut clipboard = Clipboard::default();
+        clipboard.duplicate_at(&h, before.epoch(), p, &selected);
+        let after = settle(&h);
+        assert!(!clipboard.finish_duplicate(p, &mut selected));
+        if replace {
+            assert!(
+                h.undo()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .is_some()
+            );
+            let mut other = Clipboard::default();
+            let view = h.view();
+            other.duplicate_at(&h, view.epoch(), &view.session.project, &selected);
+        } else {
+            h.submit(Transaction {
+                author: Author::Api,
+                at: At::Now,
+                label: "Add track".into(),
+                cmds: vec![Command::AddTrack {
+                    name: "Another".into(),
+                    role: None,
+                }],
+            })
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        }
+        let current = settle(&h);
+        let track = current.session.project.track(TRACK).unwrap();
+        assert_eq!(
+            track.timeline,
+            after.session.project.track(TRACK).unwrap().timeline
+        );
+        assert_eq!(
+            clipboard.finish_duplicate(&current.session.project, &mut selected),
+            !replace
+        );
+        if replace {
+            assert_eq!(selected, source);
+        } else {
+            let copy = *track.timeline.last().unwrap();
+            assert_eq!(selected.items, Items::Placements(vec![(TRACK, copy)]));
+        }
+    }
+}
