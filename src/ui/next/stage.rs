@@ -547,8 +547,10 @@ impl Stage<'_> {
                         "Next part"
                     } else if owed {
                         "Waiting for part"
-                    } else {
+                    } else if self.playing {
                         "Playing clips"
+                    } else {
+                        "Current clips"
                     });
                     if let Some(s) = &self.band.sections
                         && (owed || prepared)
@@ -669,6 +671,73 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_and_resuming_keeps_the_clip_preview_and_changes_its_caption() {
+        use crate::command::{At, Command, Session, Transaction};
+        use crate::model::SceneId;
+
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Session::default(), Box::new(|_| true));
+        let submit = |cmds| {
+            handle
+                .submit(Transaction {
+                    author: Author::User,
+                    label: "Stage transport".into(),
+                    at: At::Now,
+                    cmds,
+                })
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+        };
+        submit(
+            serde_json::from_value(serde_json::json!([
+                {"cmd":"add_track","name":"Bass"},
+                {"cmd":"set_owner","track":0,"owner":"Bassist"},
+                {"cmd":"add_clip","track":0,"bars":1,"name":"Pulse 24"},
+                {"cmd":"add_scene","name":"Verse"},
+                {"cmd":"set_scene_clip","scene":2,"track":0,"clip":1}
+            ]))
+            .unwrap(),
+        );
+
+        let (agent, _inputs) = agent::Handle::detached();
+        agent.show(|s| s.players = vec!["Bassist".into()]);
+        let workspace = workspace(&handle, agent);
+        for (command, playing) in [
+            (Command::LaunchScene { scene: SceneId(2) }, true),
+            (Command::Stop, false),
+            (Command::Play, true),
+        ] {
+            submit(vec![command]);
+            let view = handle.view();
+            assert_eq!(view.session.perf.playing, playing);
+            handle.shared().clock.set(view.session.perf.playing, 0.0);
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            kit::font::install(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| show(ui, &workspace, &view));
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let shows = |text| {
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+            };
+            assert!(shows("Pulse 24"));
+            assert_eq!(shows("Playing clips"), playing);
+            assert_eq!(shows("Current clips"), !playing);
+        }
+    }
+
     #[test]
     fn zero_heat_is_neutral_and_a_stopped_jam_does_not_pulse() {
         assert_eq!(warmth(0.0, true, 9.0), 0.0);
