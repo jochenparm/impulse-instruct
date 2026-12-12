@@ -73,6 +73,7 @@ impl Timeline {
                     clip: id,
                     start,
                     len: clip.len,
+                    offset: None,
                 }],
             );
             *selection = Selection::Clip(track.id, id);

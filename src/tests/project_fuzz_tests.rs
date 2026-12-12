@@ -163,8 +163,11 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
                             "clip": maybe(rng, json!(clip)) }),
         32 => json!({ "cmd": "set_song", "looped": rng.next(2) == 0,
                       "slots": [{ "scene": scene, "bars": 1 + rng.next(4) }] }),
-        33 | 34 => json!({ "cmd": "place_clip", "clip": clip, "start": rng.next(8) * 3840,
-                            "len": len }),
+        33 | 34 => {
+            let offset = rng.next(4) * 480;
+            json!({ "cmd": "place_clip", "clip": clip, "start": rng.next(8) * 3840, "len": len,
+                    "offset": maybe(rng, json!(offset)) })
+        }
         35 => json!({ "cmd": "remove_placement", "track": track, "start": rng.next(8) * 3840 }),
         36 => json!({ "cmd": "append_section", "scene": scene, "bars": 1 + rng.next(4) }),
         37 => json!({ "cmd": "set_loop_region",

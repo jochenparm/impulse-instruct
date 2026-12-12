@@ -427,7 +427,9 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         ),
         Command::LaunchScene { scene } => format!("launched scene {}", scene.0),
         Command::PlaySong => "played the song chain".into(),
-        Command::PlaceClip { clip, start, len } => {
+        Command::PlaceClip {
+            clip, start, len, ..
+        } => {
             format!("placed {} at {start} for {len} ticks", clip_name(*clip))
         }
         Command::RemovePlacement { track, start, .. } => {

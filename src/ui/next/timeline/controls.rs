@@ -238,6 +238,7 @@ impl Timeline {
                     clip,
                     start: self.cursor,
                     len: self.len,
+                    offset: None,
                 }],
             );
             ui.close();
@@ -255,6 +256,7 @@ impl Timeline {
                                 clip: clip.id,
                                 start: self.cursor,
                                 len: clip.len,
+                                offset: None,
                             }],
                         );
                         ui.close();

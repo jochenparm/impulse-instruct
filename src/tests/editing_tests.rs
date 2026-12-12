@@ -505,6 +505,41 @@ fn a_split_placement_exports_and_saves_as_it_plays() {
 }
 
 #[test]
+fn place_clip_may_start_inside_the_clip_and_old_calls_start_at_its_beginning() {
+    let s = edit(
+        arranged(),
+        json!([
+            { "cmd": "remove_placement", "track": 0, "start": 0 },
+            { "cmd": "place_clip", "clip": 1, "start": 0, "len": 960, "offset": 1920 },
+            { "cmd": "place_clip", "clip": 1, "start": 3840, "len": 960 },
+        ]),
+    );
+    let offsets: Vec<u32> = s.project.tracks[0]
+        .timeline
+        .iter()
+        .map(|p| p.offset)
+        .collect();
+    assert_eq!(offsets, [1920, 0]);
+    assert_eq!(
+        heard(&s, 4800)[..2],
+        [
+            (
+                0,
+                EventKind::NoteOn {
+                    pitch: 50,
+                    vel: 100
+                }
+            ),
+            (240, EventKind::NoteOff { pitch: 50 })
+        ]
+    );
+    let old: Command =
+        serde_json::from_value(json!({ "cmd": "place_clip", "clip": 1, "start": 0, "len": 960 }))
+            .unwrap();
+    assert!(!serde_json::to_string(&old).unwrap().contains("offset"));
+}
+
+#[test]
 fn split_placement_refuses_a_tick_outside_it_and_a_placement_that_is_not_there() {
     let s = arranged();
     let at = |start: u32, at: u32| json!([{ "cmd": "split_placement", "track": 0, "start": start, "at": at }]);

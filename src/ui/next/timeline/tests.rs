@@ -253,3 +253,55 @@ fn arrange_offers_the_audible_tracks_and_edit_actions_until_landing() {
         assert_eq!(timeline.selected.is_some(), !landed);
     }
 }
+
+#[test]
+fn an_edit_keeps_the_material_where_it_sounds() {
+    use crate::{command::Session, conductor};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let cmds = json!([
+        {"cmd":"add_track","name":"Bass"},
+        {"cmd":"add_clip","track":0,"name":"Loop"},
+        {"cmd":"place_clip","clip":1,"start":0,"len":7680},
+        {"cmd":"split_placement","track":0,"start":0,"at":1920},
+        {"cmd":"remove_placement","track":0,"start":0}
+    ]);
+    let setup = Transaction {
+        author: Author::User,
+        label: "Setup".into(),
+        at: At::Now,
+        cmds: serde_json::from_value(cmds).unwrap(),
+    };
+    handle.submit(setup).recv_timeout(wait).unwrap().unwrap();
+    let track = TrackId(0);
+    let mut timeline = Timeline::default();
+    let mut edit = |change: &dyn Fn(Placement) -> Placement| {
+        let old = handle.view().session.project.tracks[0].timeline[0];
+        timeline.edit(&handle, track, old, change(old));
+        let landed = timeline.changes.pop().unwrap().recv_timeout(wait).unwrap();
+        landed.unwrap();
+        let now = handle.view().session.project.tracks[0].timeline[0];
+        (now.start, now.len, now.offset)
+    };
+    // A move keeps the offset; so does the right edge.
+    assert_eq!(
+        edit(&|p| Placement { start: 2880, ..p }),
+        (2880, 5760, 1920)
+    );
+    assert_eq!(edit(&|p| Placement { len: 3840, ..p }), (2880, 3840, 1920));
+    // The left edge moves the offset with the start: the notes stay put.
+    let left = |by: i64| {
+        move |p: Placement| Placement {
+            start: (i64::from(p.start) + by) as u32,
+            len: (i64::from(p.len) - by) as u32,
+            ..p
+        }
+    };
+    assert_eq!(edit(&left(480)), (3360, 3360, 2400));
+    assert_eq!(edit(&left(-960)), (2400, 4320, 1440));
+    // Never before the clip's own start.
+    assert_eq!(edit(&left(-2000)), (400, 6320, 0));
+}
