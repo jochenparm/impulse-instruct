@@ -60,14 +60,14 @@ pub(crate) fn send_midi(
     epoch: u64,
     change: Option<(u32, u64)>,
 ) {
-    for e in events.as_slice() {
+    for (owner, e) in events.midi_events(epoch, change) {
         if matches!(e.kind, EventKind::Param { .. } | EventKind::ModParam { .. })
             || !has_midi_room(ring, e.kind)
         {
             continue;
         }
         let _ = ring.push(Timed {
-            epoch: crate::sequencer::render::epoch_at(e.frame, epoch, change),
+            epoch: owner,
             due: due(heard, u64::from(e.frame), rate),
             track: e.track,
             kind: e.kind,
