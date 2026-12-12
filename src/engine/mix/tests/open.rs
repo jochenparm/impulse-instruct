@@ -78,6 +78,42 @@ fn a_retained_instrument_starts_the_held_key_after_a_snapshot_first_open() {
 }
 
 #[test]
+fn rebuilding_before_the_first_block_preserves_one_pending_instrument_reset() {
+    use std::os::fd::AsFd;
+
+    let Some((mut helper, session, mut instrument)) = loaded_keys() else {
+        return;
+    };
+    let plan = |running: &Running, epoch| {
+        let mut plan = mix_plan(
+            &session.project,
+            std::slice::from_ref(running),
+            &Default::default(),
+            &Default::default(),
+        );
+        plan.epoch = epoch;
+        plan
+    };
+    let mut before = plan(&instrument, 1);
+    let mut opened = plan(&instrument, 2);
+    opened.adopt(&mut before);
+
+    for expected in [true, false] {
+        let (chain, fd) = Chain::create().unwrap();
+        helper.activate(48_000, 128, 0, None, fd.as_fd()).unwrap();
+        instrument.chain = Arc::new(chain);
+        instrument.status = Default::default();
+        let mut rebuilt = plan(&instrument, 2);
+        rebuilt.adopt(&mut opened);
+        assert_eq!(
+            instrument.status.reset_notes.swap(false, Ordering::Relaxed),
+            expected
+        );
+        opened = rebuilt;
+    }
+}
+
+#[test]
 fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
     use km_ipc::shm::MAX_EVENTS;
     use km_ipc::wire::ParamInfo;
