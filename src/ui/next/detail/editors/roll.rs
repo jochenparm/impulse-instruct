@@ -32,6 +32,7 @@ pub(super) struct Roll {
     motion: Option<Motion>,
     pending: Option<(Field, f64)>,
     drawn: Option<Receiver<Result<Done, Refusal>>>,
+    draw_error: Option<String>,
 }
 
 fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
@@ -184,12 +185,21 @@ impl Roll {
         if let Some(reply) = &self.drawn
             && let Ok(result) = reply.try_recv()
         {
-            if let Ok(done) = result
-                && let Some(id) = done.added_note
-            {
-                self.selected = BTreeSet::from([id]);
+            match result {
+                Ok(done) => {
+                    if let Some(id) = done.added_note {
+                        self.selected = BTreeSet::from([id]);
+                    }
+                }
+                Err(reason) => self.draw_error = Some(reason.to_string()),
             }
             self.drawn = None;
+        }
+        if let Some(reason) = &self.draw_error {
+            crate::ui::probe::identify(
+                &ui.colored_label(tokens::METER_HOT, reason),
+                &ctx.id("draw.error"),
+            );
         }
         // The inspector's card sits below; the canvas takes every other point.
         let inspector = tokens::ROW_HEIGHT
@@ -514,7 +524,10 @@ impl Roll {
                             }
                             _ => {}
                         }
-                        if let Some((start, len, pitch)) = preview {
+                        if let Some((start, len, pitch)) = preview
+                            && !matches!(&cmd, Command::StampChord { quality, .. }
+                                if music::chord(pitch, *quality).iter().any(|&p| p > 127))
+                        {
                             let intervals: &[i8] = match &cmd {
                                 Command::StampChord { quality, .. } => quality.intervals(),
                                 _ => &[0],
@@ -550,6 +563,7 @@ impl Roll {
                                     .into(),
                                     cmds: vec![cmd],
                                 });
+                                self.draw_error = None;
                                 self.drawn = Some(reply);
                             } else if !matches!(
                                 cmd,
