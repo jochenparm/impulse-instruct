@@ -326,7 +326,7 @@ impl Table {
                         }
                     }
                 }
-                if let Some((channel, controller, value)) = rules::pedal(m) {
+                if let Some((channel, controller, value)) = m.pedal() {
                     held.get_mut(key)
                         .unwrap()
                         .observe_pedal(channel, controller, value);
@@ -396,7 +396,7 @@ impl Table {
             let mut ends = Vec::new();
             notes.release_all(&mut ends);
             for msg in ends {
-                if let Some((channel, controller, _)) = rules::pedal(msg) {
+                if let Some((channel, controller, _)) = msg.pedal() {
                     let output_channel = old.to.pedal_channel(channel);
                     if next.pedal_held(held, &old.to, channel, controller)
                         || !released_pedals.insert((old.to.clone(), output_channel, controller))

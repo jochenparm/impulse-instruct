@@ -1209,11 +1209,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     }
                     let dest = output.destination(&view.session.project, ev.track);
                     if let EventKind::Expression(expression) = ev.kind
-                        && let Msg::Control {
-                            controller: cc @ (64 | 66 | 69),
-                            value,
-                            ..
-                        } = expression.message()
+                        && let Some((_, cc, value)) = expression.message().pedal()
                     {
                         sent |= pedals.send(ev.track, cc, value, dest, ev.due, |due, addr, msg| {
                             output.send_at(&mut routing, due, addr, msg)

@@ -1,0 +1,166 @@
+//! A cut owes a lift only for pedals the clip actually put down.
+
+use super::{ClipId, EventKind, Events, Msg, OutEvent, PlaybackSnapshot, TrackId};
+use crate::model::MidiLane;
+
+pub(super) const MAX_PEDALS: usize = super::MAX_SOUNDING;
+
+struct Pedal {
+    track: TrackId,
+    clip: ClipId,
+    launch: u64,
+    cc: u8,
+    // Number of deferred controls that must fit for this change to sound.
+    // Zero is already sent. A lift that misses admission is retried next block.
+    down: usize,
+    up: Option<usize>,
+}
+
+impl Pedal {
+    fn lift(&self, frame: u32) -> OutEvent {
+        OutEvent {
+            frame,
+            track: self.track,
+            kind: EventKind::from_midi(Msg::Control {
+                channel: 0,
+                controller: self.cc,
+                value: 0,
+            })
+            .unwrap(),
+        }
+    }
+
+    fn release(&mut self, event: OutEvent, out: &mut Events) {
+        // A down and up in the same block must be admitted in that order.
+        let defer = self.down != 0;
+        let before = out.list.len();
+        let queued = out.controls.len();
+        out.admit(event, defer);
+        self.up = Some(if out.list.len() > before {
+            0
+        } else if out.controls.len() > queued {
+            queued + 1
+        } else {
+            usize::MAX
+        });
+    }
+
+    fn active(&self, snap: &PlaybackSnapshot, tick: u64) -> bool {
+        let playing = snap
+            .song
+            .as_ref()
+            .and_then(|song| song.active(song.lanes.get(&self.track)?, tick))
+            .or_else(|| {
+                let t = snap.tracks.iter().find(|t| t.track == self.track)?;
+                Some((t, t.launch))
+            });
+        playing.is_some_and(|(t, launch)| {
+            t.clip == self.clip
+                && launch == self.launch
+                && t.midi.contains_key(&MidiLane::Control {
+                    controller: self.cc,
+                })
+        })
+    }
+}
+
+pub(super) struct Pedals(Vec<Pedal>);
+
+impl Default for Pedals {
+    fn default() -> Self {
+        Self(Vec::with_capacity(MAX_PEDALS))
+    }
+}
+
+impl Pedals {
+    pub(super) fn send(
+        &mut self,
+        event: OutEvent,
+        clip: ClipId,
+        launch: u64,
+        cc: u8,
+        value: u8,
+        out: &mut Events,
+    ) {
+        if let Some(held) = self
+            .0
+            .iter_mut()
+            .find(|p| p.track == event.track && p.cc == cc && p.up.is_none())
+        {
+            if value < 64 {
+                held.release(event, out);
+            } else {
+                out.add(event);
+            }
+        } else if value < 64 {
+            out.add(event);
+        } else if self.0.len() < MAX_PEDALS {
+            let down = out.controls.len() + 1;
+            out.add(event);
+            if out.controls.len() == down {
+                self.0.push(Pedal {
+                    track: event.track,
+                    clip,
+                    launch,
+                    cc,
+                    down,
+                    up: None,
+                });
+            }
+        } else {
+            out.dropped += 1;
+        }
+    }
+
+    pub(super) fn finish(&mut self, admitted: usize) {
+        self.0.retain_mut(|p| {
+            let held = p.down <= admitted && p.up.is_none_or(|up| up > admitted);
+            p.down = 0;
+            held
+        });
+    }
+
+    pub(super) fn locate(&mut self) {
+        for p in &mut self.0 {
+            p.up = Some(usize::MAX);
+        }
+    }
+
+    pub(super) fn begin(&mut self, playing: bool, out: &mut Events) {
+        for p in &mut self.0 {
+            if !playing || p.up.is_some() {
+                p.release(p.lift(0), out);
+            }
+        }
+    }
+
+    pub(super) fn stop(&mut self, frame: u32, out: &mut Events) {
+        for p in &mut self.0 {
+            if p.up.is_none() {
+                p.release(p.lift(frame), out);
+            }
+        }
+    }
+
+    pub(super) fn changed(
+        &mut self,
+        snap: &PlaybackSnapshot,
+        tick: u64,
+        frame: u32,
+        out: &mut Events,
+    ) {
+        for p in &mut self.0 {
+            if p.up.is_none() && (snap.muted.contains(&p.track) || !p.active(snap, tick)) {
+                p.release(p.lift(frame), out);
+            }
+        }
+    }
+
+    pub(super) fn retire(&mut self, epoch: u64, frame: u32, out: &mut Events) {
+        for p in self.0.drain(..) {
+            if p.up.is_none() || p.up == Some(usize::MAX) {
+                out.retired.push((epoch, p.lift(frame)));
+            }
+        }
+    }
+}

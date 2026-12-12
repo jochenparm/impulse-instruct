@@ -70,6 +70,18 @@ pub enum Kind {
 }
 
 impl Msg {
+    /// Sustain, sostenuto, soft and Hold 2 switch at 64; keep the exact live value.
+    pub(crate) fn pedal(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Msg::Control {
+                channel,
+                controller: controller @ (64 | 66 | 67 | 69),
+                value,
+            } => Some((channel, controller, value)),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Msg::NoteOn { .. } | Msg::NoteOff { .. } => Kind::Note,

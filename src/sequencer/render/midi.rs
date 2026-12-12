@@ -1,7 +1,8 @@
 //! Sample only the part of a lane that falls inside this block.
 use std::ops::Range;
 
-use super::{EventKind, Events, Msg, OutEvent, Span, TrackPlay};
+use super::pedals::Pedals;
+use super::{EventKind, Events, MAX_SOUNDING, Msg, OutEvent, Queued, Span, TrackId, TrackPlay};
 use crate::model::{MidiLane, MidiPoint, MidiShape};
 
 const RAMP_TICKS: u32 = 30;
@@ -31,26 +32,140 @@ fn message(lane: MidiLane, value: i16) -> Msg {
     }
 }
 
-pub(super) fn render(
-    track: &TrackPlay,
-    origin: f64,
-    window: Range<f64>,
-    chase: bool,
-    span: &Span,
-    out: &mut Events,
-) {
-    for (&lane, points) in track.midi.iter() {
-        sample(points, &window, chase, |tick, value| {
-            out.add(OutEvent {
-                frame: span.frame_of(origin + tick),
-                track: track.track,
-                kind: EventKind::from_midi(message(lane, value)).unwrap(),
-            });
-        });
+type Bank = [Option<u8>; 2];
+
+#[derive(Default)]
+struct Patch {
+    bank: Bank,
+    selected: Option<(Bank, u8)>,
+}
+
+pub(super) struct State {
+    pub(super) pedals: Pedals,
+    patches: Vec<(TrackId, Patch)>,
+    first_frame: u32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            pedals: Pedals::default(),
+            patches: Vec::with_capacity(MAX_SOUNDING),
+            first_frame: 0,
+        }
     }
 }
 
-fn sample(points: &[MidiPoint], window: &Range<f64>, chase: bool, mut send: impl FnMut(f64, i16)) {
+impl State {
+    pub(super) fn new_project(&mut self, previous: u64, frame: u32, out: &mut Events) {
+        self.pedals.retire(previous, frame, out);
+        self.first_frame = frame;
+        self.locate();
+    }
+
+    pub(super) fn locate(&mut self) {
+        self.pedals.locate();
+        self.patches.clear();
+    }
+
+    // Bank selects and programs may have come from different lanes or live
+    // input. Only remember changes that survived admission, in wire order.
+    fn keep(&mut self, entry: &Queued) -> bool {
+        let EventKind::Expression(e) = entry.event.kind else {
+            return true;
+        };
+        if entry.event.frame < self.first_frame
+            || !matches!(
+                e.message,
+                Msg::Control {
+                    controller: 0 | 32,
+                    ..
+                } | Msg::Program { .. }
+            )
+        {
+            return true;
+        }
+        let track = entry.event.track;
+        let i = match self.patches.binary_search_by_key(&track, |p| p.0) {
+            Ok(i) => i,
+            Err(i) if self.patches.len() < self.patches.capacity() => {
+                self.patches.insert(i, (track, Patch::default()));
+                i
+            }
+            Err(_) => return true,
+        };
+        let patch = &mut self.patches[i].1;
+        match e.message {
+            Msg::Control {
+                controller, value, ..
+            } => {
+                patch.bank[usize::from(controller == 32)] = Some(value);
+            }
+            Msg::Program { program, .. } => {
+                let selection = (patch.bank, program);
+                let prior = patch.selected.replace(selection);
+                return entry.is_live() || prior != Some(selection);
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+
+    pub(super) fn finish(&mut self, out: &mut Events) {
+        self.pedals.finish(out.order());
+        out.list.retain(|entry| self.keep(entry));
+        self.first_frame = 0;
+        out.publish();
+    }
+
+    pub(super) fn render(
+        &mut self,
+        (track, launch): (&TrackPlay, u64),
+        origin: f64,
+        window: Range<f64>,
+        chase: bool,
+        span: &Span,
+        out: &mut Events,
+    ) {
+        let repeated = origin > launch as f64 - f64::from(track.offset);
+        for (&lane, points) in track.midi.iter() {
+            let program = lane == MidiLane::Program;
+            let mut emit = |tick, value| {
+                let msg = message(lane, value);
+                let event = OutEvent {
+                    frame: span.frame_of(origin + tick),
+                    track: track.track,
+                    kind: EventKind::from_midi(msg).unwrap(),
+                };
+                if let Some((_, cc, value)) = msg.pedal() {
+                    self.pedals.send(event, track.clip, launch, cc, value, out);
+                } else {
+                    out.add(event);
+                }
+            };
+            if chase
+                && repeated
+                && points
+                    .first()
+                    .is_some_and(|p| f64::from(p.tick) > window.start)
+            {
+                let end = f64::from(track.len);
+                sample(points, &(end - 1.0..end), true, program, |_, value| {
+                    emit(window.start, value);
+                });
+            }
+            sample(points, &window, chase, program, emit);
+        }
+    }
+}
+
+fn sample(
+    points: &[MidiPoint],
+    window: &Range<f64>,
+    chase: bool,
+    program: bool,
+    mut send: impl FnMut(f64, i16),
+) {
     // At a seek an event exactly on the cursor belongs to the chase.
     let begin = if chase {
         (window.start.floor() as u32).saturating_add(1)
@@ -81,7 +196,7 @@ fn sample(points: &[MidiPoint], window: &Range<f64>, chase: bool, mut send: impl
         }
         while tick < limit {
             let value = line.map_or(point.value, |line| line.value(tick - point.tick));
-            if previous != Some(value) && (tick >= begin || chase) {
+            if (program || previous != Some(value)) && (tick >= begin || chase) {
                 send(f64::from(tick).max(window.start), value);
             }
             previous = Some(value);

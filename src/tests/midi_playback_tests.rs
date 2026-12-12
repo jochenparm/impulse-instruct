@@ -229,6 +229,248 @@ fn timeline_offsets_and_nonzero_loop_starts_chase_each_lane_on_the_landing_sampl
     }
 }
 
+fn first_frame(s: &Session, start: u32) -> Vec<EventKind> {
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(16);
+    state.play_from(f64::from(start));
+    render_block(&snap, None, &mut state, 8, 1920., &mut out);
+    out.as_slice()
+        .iter()
+        .filter(|e| e.frame == 0)
+        .map(|e| e.kind)
+        .collect()
+}
+
+#[test]
+fn a_seek_or_timeline_wrap_before_the_first_point_chases_the_previous_pass() {
+    let s = edit(
+        keys(),
+        json!([lane(
+            json!({"kind":"cc","controller":11}),
+            json!([{"tick":120,"value":65},{"tick":240,"value":97}])
+        )]),
+    );
+    assert!(matches!(
+        first_frame(&s, 0).as_slice(),
+        [EventKind::NoteOn { pitch: 60, .. }]
+    ));
+    assert_eq!(
+        messages(&s, 73, 3850),
+        [(120, cc(11, 65)), (240, cc(11, 97))]
+    );
+    assert_eq!(expression(first_frame(&s, 3840 + 120)[0]), Some(cc(11, 65)));
+    assert!(
+        matches!(first_frame(&s,3840).as_slice(),[c,EventKind::NoteOn{pitch:60,..}] if expression(*c)==Some(cc(11,97)))
+    );
+    let s = edit(
+        s,
+        json!([
+            {"cmd":"place_clip","clip":1,"start":0,"len":7680},
+            {"cmd":"set_loop_region","region":{"start":3840,"end":4020}},
+            {"cmd":"play_timeline"}
+        ]),
+    );
+    for block in [1, 137, 512] {
+        assert_eq!(
+            messages(&s, block, 4060),
+            [
+                (120, cc(11, 65)),
+                (240, cc(11, 97)),
+                (3960, cc(11, 65)),
+                (4020, cc(11, 97))
+            ]
+        );
+    }
+}
+
+fn program(program: u8) -> Msg {
+    Msg::Program {
+        channel: 0,
+        program,
+    }
+}
+
+#[test]
+fn the_same_program_is_quiet_across_loops_but_chased_on_every_locate() {
+    let s = edit(
+        keys(),
+        json!([lane(
+            json!({"kind":"program"}),
+            json!([{"tick":30,"value":7}])
+        )]),
+    );
+    for block in [1, 113, 512] {
+        assert_eq!(messages(&s, block, 7800), [(30, program(7))]);
+    }
+    let s = edit(
+        s,
+        json!([
+            {"cmd":"place_clip","clip":1,"start":0,"len":7680},
+            {"cmd":"set_loop_region","region":{"start":3840,"end":4020}},
+            {"cmd":"play_timeline"}
+        ]),
+    );
+    assert_eq!(messages(&s, 137, 4300), [(30, program(7))]);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(16);
+    for start in [0., 3840., 3840.] {
+        state.play_from(start);
+        render_block(&snap, None, &mut state, 128, 1920., &mut out);
+        let sent: Vec<_> = out
+            .as_slice()
+            .iter()
+            .filter_map(|e| Some((e.frame, expression(e.kind)?)))
+            .collect();
+        assert_eq!(sent, [(if start == 0. { 30 } else { 0 }, program(7))]);
+    }
+}
+
+#[test]
+fn the_same_program_in_a_new_bank_reaches_the_track() {
+    let s = edit(
+        keys(),
+        json!([
+            lane(
+                json!({"kind":"cc","controller":0}),
+                json!([{"tick":0,"value":1},{"tick":120,"value":2}])
+            ),
+            lane(
+                json!({"kind":"cc","controller":32}),
+                json!([{"tick":0,"value":23},{"tick":240,"value":24}])
+            ),
+            lane(
+                json!({"kind":"program"}),
+                json!([{"tick":0,"value":7},{"tick":120,"value":7},{"tick":240,"value":7},{"tick":360,"value":7},{"tick":480,"value":8}])
+            )
+        ]),
+    );
+    for block in [1, 37, 512] {
+        assert_eq!(
+            messages(&s, block, 512),
+            [
+                (0, cc(0, 1)),
+                (0, cc(32, 23)),
+                (0, program(7)),
+                (120, cc(0, 2)),
+                (120, program(7)),
+                (240, cc(32, 24)),
+                (240, program(7)),
+                (480, program(8))
+            ]
+        );
+    }
+}
+
+fn pedalled(controller: u8) -> Session {
+    edit(
+        keys(),
+        json!([lane(
+            json!({"kind":"cc","controller":controller}),
+            json!([{"tick":8,"value":127},{"tick":24,"value":0}])
+        )]),
+    )
+}
+
+#[test]
+fn stop_mute_and_cut_lift_only_a_pedal_the_clip_held() {
+    for pedal in [64, 66, 67, 69] {
+        let s = pedalled(pedal);
+        let snap = compile_playback(&s.project, &s.perf, None);
+        for at in [4, 16, 30] {
+            for change in [
+                None,
+                Some(json!({"cmd":"stop_clip","track":0})),
+                Some(json!({"cmd":"set_mix","track":0,"mute":true})),
+            ] {
+                let mut out = Events::with_capacity(16);
+                let mut state = RenderState::default();
+                state.play_from(0.);
+                render_block(&snap, None, &mut state, at, 1920., &mut out);
+                let dest = change.map(|cmd| {
+                    let changed = edit(s.clone(), json!([cmd]));
+                    compile_playback(&changed.project, &changed.perf, None)
+                });
+                if dest.is_none() {
+                    state.stop();
+                }
+                render_block(&snap, dest.as_ref(), &mut state, 32, 1920., &mut out);
+                let sent: Vec<_> = out
+                    .as_slice()
+                    .iter()
+                    .filter_map(|e| Some((e.frame, e.track, expression(e.kind)?)))
+                    .collect();
+                let want = (at == 16).then_some((0, TrackId(0), cc(pedal, 0)));
+                assert!(sent.iter().copied().eq(want), "CC{pedal} at {at}: {sent:?}");
+                render_block(
+                    dest.as_ref().unwrap_or(&snap),
+                    None,
+                    &mut state,
+                    32,
+                    1920.,
+                    &mut out,
+                );
+                assert!(out.as_slice().iter().all(|e| expression(e.kind).is_none()));
+            }
+        }
+        let s = edit(
+            s,
+            json!([{"cmd":"place_clip","clip":1,"start":0,"len":18},{"cmd":"play_timeline"}]),
+        );
+        assert_eq!(
+            messages(&s, 64, 64),
+            [(8, cc(pedal, 127)), (18, cc(pedal, 0))]
+        );
+    }
+}
+
+#[test]
+fn a_clip_pedal_release_defers_instead_of_displacing_a_live_key_up() {
+    use crate::sequencer::render::{OutEvent, render_with_live};
+    let s = pedalled(64);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    for direct in [true, false] {
+        let mut state = RenderState::default();
+        state.play_from(0.);
+        let mut out = Events::with_capacity(1);
+        let mut pedal = vec![];
+        let mut live = 0;
+        for start in (0..72).step_by(6) {
+            let competing = (!direct && start == 24).then_some((
+                snap.epoch,
+                OutEvent {
+                    frame: 0,
+                    track: TrackId(0),
+                    kind: EventKind::NoteOff { pitch: 62 },
+                },
+            ));
+            render_with_live(
+                &snap,
+                None,
+                &mut state,
+                6,
+                1920.,
+                &mut out,
+                competing.into_iter(),
+            );
+            for e in out.as_slice() {
+                if let Some(msg) = expression(e.kind) {
+                    pedal.push((start + e.frame, msg));
+                }
+                if matches!(e.kind, EventKind::NoteOff { pitch: 62 }) {
+                    live += 1;
+                }
+            }
+        }
+        assert_eq!(live, usize::from(!direct));
+        assert_eq!(
+            pedal,
+            [(8, cc(64, 127)), (if direct { 24 } else { 30 }, cc(64, 0))]
+        );
+    }
+}
+
 #[test]
 fn the_second_half_keeps_the_ramp_grid_when_the_cut_is_between_samples() {
     let source = edit(

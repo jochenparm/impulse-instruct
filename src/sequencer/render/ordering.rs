@@ -23,6 +23,10 @@ impl From<OutEvent> for Queued {
 }
 
 impl Queued {
+    pub(super) fn is_live(&self) -> bool {
+        self.order != 0
+    }
+
     pub(super) fn live(event: OutEvent, index: usize) -> Self {
         Self {
             order: index + 1,
@@ -149,7 +153,7 @@ fn saturated_release_queues_count_the_loss_without_growing() {
 
 #[test]
 fn a_full_release_backlog_never_grows_on_the_audio_thread() {
-    use super::{Events, MAX_SOUNDING, TrackId};
+    use super::{Events, MAX_RELEASES, TrackId};
     let up = OutEvent {
         frame: 0,
         track: TrackId(0),
@@ -157,14 +161,14 @@ fn a_full_release_backlog_never_grows_on_the_audio_thread() {
     };
     let mut out = Events::with_capacity(1);
     out.set_mix_plan(1);
-    out.plan_offs.resize(MAX_SOUNDING, up);
+    out.plan_offs.resize(MAX_RELEASES, up);
     out.retired.push((1, up));
     out.add(up);
     out.sort();
     assert_eq!(out.for_mix_plan(1, 1, None), &[up]);
     assert_eq!(out.dropped, 1);
-    assert_eq!(out.plan_offs.capacity(), MAX_SOUNDING);
+    assert_eq!(out.plan_offs.capacity(), MAX_RELEASES);
     out.clear();
     assert_eq!(out.for_mix_plan(1, 1, None), &[up]);
-    assert_eq!(out.plan_offs.len(), MAX_SOUNDING - 1);
+    assert_eq!(out.plan_offs.len(), MAX_RELEASES - 1);
 }
