@@ -15,14 +15,18 @@ const INDEX_RECEIPT: &str = "local/git-index-publication";
 
 fn paths(dir: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> {
     let tag = rel
-        .strip_prefix("refs/tags/checkpoints/")
+        .strip_prefix("refs/tags/checkpoint/")
+        .or_else(|| rel.strip_prefix("refs/tags/checkpoints/"))
         .is_some_and(|name| {
             !name.is_empty()
                 && name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'%'))
         });
-    if !matches!(rel, "index" | "refs/heads/main") && !tag {
+    let line = rel
+        .strip_prefix("refs/kapellmeister/lines/")
+        .is_some_and(|id| id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit()));
+    if !matches!(rel, "index" | "refs/heads/main") && !tag && !line {
         return Err("Invalid pending Git publication".into());
     }
     let repo = dir.join(".git");
@@ -130,10 +134,24 @@ pub(super) fn publish(
             .into());
     }
     let parent = dest.parent().expect("Git file parent");
-    if file_type(parent)?.is_none() {
-        fs::create_dir(parent)
-            .and_then(|()| sync_dir(parent.parent().expect("ref parent")))
-            .map_err(io_fail)?;
+    let repo = git.dir.join(".git");
+    let mut directory = repo.clone();
+    for component in parent
+        .strip_prefix(&repo)
+        .expect("Git ref is inside the repository")
+        .components()
+    {
+        directory.push(component);
+        if file_type(&directory)?.is_none() {
+            match fs::create_dir(&directory) {
+                Ok(()) => sync_dir(directory.parent().expect("Git ref parent")).map_err(io_fail)?,
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(why) => return Err(io_fail(why)),
+            }
+        }
+        if !file_type(&directory)?.is_some_and(|kind| kind.is_dir()) {
+            return Err(format!("Invalid Git ref directory {}", directory.display()).into());
+        }
     }
     if file_type(&dest)?.is_some_and(|t| !t.is_file()) {
         return Err(format!("Invalid Git file {rel}").into());
