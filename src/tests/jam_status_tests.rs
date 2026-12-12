@@ -104,7 +104,6 @@ fn holding_a_section_keeps_its_parts_pending_until_release() {
     let clock = JamClock {
         bar: 17,
         bpm: 120.0,
-        beats_per_bar: 4,
     };
     let guards = Guards {
         affordable: true,

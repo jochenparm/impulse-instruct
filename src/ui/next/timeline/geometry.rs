@@ -52,6 +52,14 @@ pub(super) enum Snap<'a> {
     Beats(Meter<'a>),
 }
 
+/// The beats of bar `bar` of `meter`, from its line: the beats of its time
+/// signature, evenly across it. Beat snapping and the ruler both use them.
+pub(super) fn beats(meter: Meter<'_>, bar: u64) -> impl Iterator<Item = u64> {
+    let (from, len) = (meter.tick_of_bar(bar), meter.ticks_per_bar(bar));
+    let count = u64::from(meter.signature_at(from).0.max(1));
+    (0..count).map(move |beat| from + beat * (len / count).max(1))
+}
+
 /// The nearest point of `grid` to `tick` (the later one halfway).
 pub(super) fn snap(tick: f64, grid: Snap<'_>) -> u32 {
     let nearest = |from: u64, step: u64, to: u64| {
@@ -66,9 +74,14 @@ pub(super) fn snap(tick: f64, grid: Snap<'_>) -> u32 {
             nearest(from, to - from, to)
         }
         Snap::Beats(meter) => {
-            let (from, to) = (meter.bar_start(at), meter.next_bar(at as f64));
-            let beats = u64::from(meter.signature_at(at).0.max(1));
-            nearest(from, ((to - from) / beats).max(1), to)
+            let bar = meter.bar_of(at);
+            let distance = |line: u64| (line as f64 - tick).abs();
+            (beats(meter, bar).chain([meter.tick_of_bar(bar + 1)])).fold(0, |best, line| {
+                match distance(line) <= distance(best) {
+                    true => line,
+                    false => best,
+                }
+            })
         }
     };
     snapped.min(u64::from(u32::MAX)) as u32
