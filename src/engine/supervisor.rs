@@ -1304,7 +1304,7 @@ impl Slot {
                 let mut last_values = BTreeMap::new();
                 for notice in notices.iter().skip(scanned.len()) {
                     let before = match *notice {
-                        Notice::ParamEdit { id, edit } => {
+                        Notice::ParamEdit { id, edit, .. } => {
                             let before = last_values.get(&id).copied().or_else(|| {
                                 self.parameters
                                     .current(id)
@@ -1350,7 +1350,7 @@ impl Slot {
                     refresh = true;
                     self.dirty_since = Some(now);
                 }
-                Notice::ParamEdit { id, edit } => {
+                Notice::ParamEdit { id, edit, .. } => {
                     let retired = self.gestures.continues_source(id, edit);
                     if retired {
                         restore.insert(id);
@@ -1450,6 +1450,7 @@ impl Slot {
                 if let Notice::ParamEdit {
                     id,
                     edit: Edit::Begin | Edit::Value(_),
+                    ..
                 } = notice
                 {
                     starts.entry(*id).or_insert(*before);
@@ -1644,7 +1645,7 @@ impl Slot {
 
 fn parameter_edit(notice: &Notice) -> Option<(u32, Edit)> {
     match notice {
-        Notice::ParamEdit { id, edit } => Some((*id, *edit)),
+        Notice::ParamEdit { id, edit, .. } => Some((*id, *edit)),
         _ => None,
     }
 }
@@ -3435,6 +3436,7 @@ mod settled_tests {
         let value = |value| Notice::ParamEdit {
             id: 1,
             edit: Edit::Value(value),
+            at_ns: None,
         };
         let mut notices = VecDeque::from([value(0.25), Notice::EditorClosed, Notice::StateDirty]);
         let source = notices.len();
@@ -3578,13 +3580,12 @@ mod settled_tests {
         sine_editor_button(&title, 64, true);
         let wait_edit = |slot: &mut Slot, edit| {
             let deadline = Instant::now() + wait;
-            let notice = Notice::ParamEdit { id: 1, edit };
-            while !slot.helper().unwrap().notices.contains(&notice) {
+            while !slot.helper().unwrap().notices.iter().any(|n| {
+                matches!(n,
+                Notice::ParamEdit { id: 1, edit: actual, at_ns: Some(_) } if *actual == edit)
+            }) {
                 slot.request(Request::FlushEditorEdits, &[]).unwrap();
-                assert!(
-                    Instant::now() < deadline,
-                    "plugin did not report {notice:?}"
-                );
+                assert!(Instant::now() < deadline, "plugin did not report {edit:?}");
             }
         };
         let undo_tempo = || {
@@ -3781,7 +3782,11 @@ mod settled_tests {
         // the final value reported by this new gesture.
         let notices = &mut slot.helper.as_mut().unwrap().notices;
         for edit in [Edit::Begin, Edit::Value(0.75), Edit::End] {
-            notices.push_back(Notice::ParamEdit { id: 1, edit });
+            notices.push_back(Notice::ParamEdit {
+                id: 1,
+                edit,
+                at_ns: Some(now_ns()),
+            });
         }
         slot.refresh_parameters();
         assert_eq!(slot.parameters.current(1), Some(0.75));
@@ -3851,12 +3856,17 @@ mod settled_tests {
                 Edit::Begin,
                 Edit::Value(0.75),
             ] {
-                notices.push_back(Notice::ParamEdit { id: 1, edit });
+                notices.push_back(Notice::ParamEdit {
+                    id: 1,
+                    edit,
+                    at_ns: Some(now_ns()),
+                });
             }
             if second_ends {
                 notices.push_back(Notice::ParamEdit {
                     id: 1,
                     edit: Edit::End,
+                    at_ns: Some(now_ns()),
                 });
             }
             slot.refresh_parameters();
@@ -3903,6 +3913,7 @@ mod settled_tests {
             let old = Notice::ParamEdit {
                 id: 1,
                 edit: Edit::Value(0.125),
+                at_ns: None,
             };
             let now = Instant::now();
             slot.gestures.edit(1, Edit::Value(0.25), Some(0.5), now);
@@ -3932,6 +3943,7 @@ mod settled_tests {
                 Notice::ParamEdit {
                     id: 1,
                     edit: Edit::Value(0.25),
+                    at_ns: None,
                 },
                 Notice::StateDirty,
                 Notice::EditorClosed,

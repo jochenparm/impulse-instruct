@@ -189,7 +189,11 @@ impl Main {
         // with every block.
         if edited && *slot != value {
             let edit = Edit::Value(value);
-            self.notices.push(Notice::ParamEdit { id, edit });
+            self.notices.push(Notice::ParamEdit {
+                id,
+                edit,
+                at_ns: Some(km_ipc::handover::now_ns()),
+            });
         }
         *slot = value;
         if let Some(assumed) = self.assumed.get_mut(id as usize) {
@@ -255,7 +259,11 @@ impl Main {
     fn touch(&mut self, port: u32, grabbed: bool) {
         if let Some(id) = self.param_of(port) {
             let edit = if grabbed { Edit::Begin } else { Edit::End };
-            self.notices.push(Notice::ParamEdit { id, edit });
+            self.notices.push(Notice::ParamEdit {
+                id,
+                edit,
+                at_ns: Some(km_ipc::handover::now_ns()),
+            });
         }
     }
 }
@@ -1064,11 +1072,14 @@ mod tests {
         main.set(1, 0.87, true);
         assert_eq!(main.assumed, [false, false]);
         assert_eq!(main.values, [0.5, 0.87]);
-        let edit = Notice::ParamEdit {
-            id: 1,
-            edit: Edit::Value(0.87),
-        };
-        assert_eq!(main.notices, [edit]);
+        assert!(matches!(
+            main.notices.as_slice(),
+            [Notice::ParamEdit {
+                id: 1,
+                edit: Edit::Value(0.87),
+                at_ns: Some(_)
+            }]
+        ));
     }
 
     #[test]
