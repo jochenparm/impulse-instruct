@@ -128,6 +128,10 @@ impl Cache {
 
 fn action(ui: &Ui, rect: Rect, id: &str, label: &str, selected: bool) -> Response {
     let r = ui.interact(rect, ui.make_persistent_id(id), Sense::click_and_drag());
+    name_action(r, id, label, selected)
+}
+
+fn name_action(r: Response, id: &str, label: &str, selected: bool) -> Response {
     r.widget_info(|| WidgetInfo::selected(Role::Button, r.enabled(), selected, label));
     named(r, id)
 }
@@ -419,16 +423,19 @@ pub(super) fn draw(
     let name = display.map_or("Empty", |c| c.name.as_str());
     if let Some(c) = current {
         let play = Rect::from_min_max(rect.min, pos2(rect.left() + t::SPACE_XL, rect.bottom()));
-        let r = action(
-            &ui,
-            play,
-            &format!("{id}.launch"),
+        let launch_id = format!("{id}.launch");
+        let target = (frame.view.epoch(), c.id);
+        // Keep the cell's public ID, but retire egui's pressed widget on reassignment.
+        let widget = ui.make_persistent_id((&launch_id, target));
+        let r = name_action(
+            ui.interact(play, widget, Sense::click_and_drag()),
+            &launch_id,
             &format!("Launch {}", c.name),
             active.is_some(),
         );
         let glyph = play.with_max_y(rect.top() + t::SPACE_XL);
         triangle(&ui, glyph, ink, active.is_some());
-        if kit::clicked_on(&r, (frame.view.epoch(), c.id)) {
+        if kit::clicked_on(&r, target) {
             frame.launch("Launch clip", Command::LaunchClip { clip: c.id });
         }
         body.min.x = play.right();
