@@ -432,7 +432,7 @@ impl Events {
         }
         let waiting = self.plan_epoch.is_some_and(|plan| plan < epoch);
         let first_live = self.list.len();
-        let mut saw_press = false;
+        let mut saw_press_or_pedal = false;
         for (index, (owner, event)) in live.enumerate() {
             if owner != epoch {
                 if owner < epoch && event.kind.is_release() {
@@ -456,18 +456,21 @@ impl Events {
                     self.dropped += 1;
                 }
             } else if let EventKind::Expression(expression) = event.kind {
+                saw_press_or_pedal |= expression.message.pedal().is_some();
                 let entry = Queued::live(event, index);
                 if expression.is_release() {
                     self.push(entry);
                 } else {
                     self.control(entry);
                 }
-            } else if press || (saw_press && matches!(event.kind, EventKind::NoteOff { .. })) {
+            } else if press
+                || (saw_press_or_pedal && matches!(event.kind, EventKind::NoteOff { .. }))
+            {
                 self.push(Queued::live(event, index));
             } else {
                 self.add(event);
             }
-            saw_press |= press;
+            saw_press_or_pedal |= press;
         }
         while self.list.len() < self.list.capacity()
             && let Some(release) = pending_offs.pop()
@@ -495,8 +498,8 @@ impl Events {
         }
     }
 
-    /// At each frame, prior notes end before parameter changes. Live taps
-    /// keep the key-up after the press that sounded at that same frame.
+    /// Prior notes normally end first. A live key-up follows a press of that
+    /// key or a pedal change that came before it at the same frame.
     pub fn sort(&mut self) {
         self.order();
         self.publish();

@@ -269,18 +269,23 @@ fn live_taps_reach_midi_and_the_instrument_in_order_even_with_one_frame() {
     });
     let up = key(EventKind::NoteOff { pitch: 60 });
     let high = key(EventKind::NoteOn { pitch: 72, vel: 80 });
-    let cut = |controller| {
+    let cc = |controller, value| {
         key(EventKind::from_midi(Msg::Control {
             channel: 0,
             controller,
-            value: 0,
+            value,
         })
         .unwrap())
     };
+    let cut = |controller| cc(controller, 0);
+    let hold = cc(64, 127);
 
     for input in [
         &[down, up][..],
         &[up, down],
+        &[up, hold],
+        &[hold, up],
+        &[hold, up, cut(64), down],
         &[down, up, loud],
         &[down, up, loud, up],
         &[down, cut(120)],
@@ -517,6 +522,57 @@ fn a_tap_cannot_consume_the_wire_slot_needed_to_release_it_or_a_held_key() {
             }
             assert!(sounding.is_empty(), "held={held}, slots={slots}");
             assert_eq!(played.contains(&press(63)), slots >= 2 + usize::from(held));
+        }
+    }
+}
+
+#[test]
+fn a_held_key_keeps_its_pedal_order_before_a_clip_retrigger() {
+    use crate::model::routing::Msg;
+    let mut snapshot = snap(120., 0., 128, vec![n(0, 1, 16, 60)]);
+    lanes(&mut snapshot, Shape::Envelope);
+    let key = |kind| {
+        (
+            snapshot.epoch,
+            OutEvent {
+                frame: 0,
+                track: TrackId(0),
+                kind,
+            },
+        )
+    };
+    let hit = EventKind::NoteOn {
+        pitch: 60,
+        vel: 100,
+    };
+    let up = EventKind::NoteOff { pitch: 60 };
+    for controller in [64, 66, 67, 69] {
+        let hold = EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller,
+            value: 127,
+        })
+        .unwrap();
+        for pair in [[hold, up], [up, hold]] {
+            let mut state = RenderState::default();
+            state.play_from(0.);
+            let mut out = Events::with_capacity(32);
+            // One tick per block. The clip retriggers the held key in block two.
+            for block in [&[hit][..], &pair] {
+                let live = block.iter().copied().map(key);
+                render_with_live(&snapshot, None, &mut state, 1, 1920., &mut out, live);
+            }
+            let heard: Vec<_> = out
+                .as_slice()
+                .iter()
+                .filter_map(|e| match e.kind {
+                    EventKind::NoteOn { .. }
+                    | EventKind::NoteOff { .. }
+                    | EventKind::Expression(_) => Some(e.kind),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(heard, [pair[0], pair[1], hit]);
         }
     }
 }
