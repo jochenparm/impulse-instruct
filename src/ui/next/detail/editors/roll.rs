@@ -32,10 +32,8 @@ pub(super) struct Roll {
 
 fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
     let mut r = rows.rect(note.pitch)?;
-    r.min.x = axis.x(rows.area, note.start).max(r.left());
-    r.max.x = axis
-        .x(rows.area, note.start.saturating_add(note.len))
-        .min(r.right());
+    r.min.x = axis.x(note.start).max(r.left());
+    r.max.x = axis.x(note.start.saturating_add(note.len)).min(r.right());
     r.is_positive().then_some(r)
 }
 
@@ -159,13 +157,14 @@ impl Roll {
         let mut selected_ids = original.clone();
         let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
+        let keys = tokens::SPACE_XXXL.min(ui.available_width() / 4.0);
+        view.ruler(ui, ctx, zoom, keys, 0.0);
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
             + ui.spacing().item_spacing.y;
         let height = (ui.available_height() - inspector).max(tokens::ROW_HEIGHT);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
-        let keys = tokens::SPACE_XXXL.min(outer.width() / 4.0);
         let velocity_height = tokens::SPACE_XL.min(outer.height() / 4.0);
         let rect = Rect::from_min_max(
             pos2(outer.left() + keys, outer.top()),
@@ -205,7 +204,7 @@ impl Roll {
                     .map(|r| (*n, r))
             })
         };
-        let cell = |pos: Pos2| (axis.tick(rect, pos.x, clip.len), rows.pitch(pos));
+        let cell = |pos: Pos2| (axis.tick(pos.x, clip.len), rows.pitch(pos));
         let (released, mods) = ui.input(|i| {
             (
                 i.pointer.button_released(PointerButton::Primary),
@@ -454,8 +453,8 @@ impl Roll {
                             && let Some(row) = rows.rect(pitch)
                         {
                             let r = Rect::from_min_max(
-                                pos2(axis.x(rect, start), row.top()),
-                                pos2(axis.x(rect, start + len), row.bottom()),
+                                pos2(axis.x(start), row.top()),
+                                pos2(axis.x(start + len), row.bottom()),
                             )
                             .intersect(rect);
                             painter.rect_stroke(
@@ -636,8 +635,8 @@ mod tests {
         let area = Rect::from_min_max(pos2(40.0, 20.0), pos2(200.0, 260.0));
         let rows = Rows::sized(area, 48, 10.0);
         let len = 7680;
-        let axis = Axis::new(3840.0, 1.0, 3840, len);
-        let cell = |p: Pos2| (axis.tick(area, p.x, len), rows.pitch(p));
+        let axis = crate::ui::next::time_axis::Scale::clip(3840, len).axis(3840.0, 1.0, area);
+        let cell = |p: Pos2| (axis.tick(p.x, len), rows.pitch(p));
         assert_eq!(cell(area.left_top()), (3840, 71));
         assert_eq!(cell(pos2(120.0, 259.9)), (5760, 48));
         assert_eq!(cell(area.right_bottom()), (len - 1, 48));
@@ -664,7 +663,7 @@ mod tests {
             )
         };
         let visible = draw(note.start, note.pitch).unwrap();
-        assert_eq!(visible.left(), axis.x(area, note.start));
+        assert_eq!(visible.left(), axis.x(note.start));
         assert_eq!(cell(visible.center()), (5040, 60));
         for pitch in [47, 72] {
             assert_eq!(draw(note.start, pitch), None);
@@ -711,7 +710,7 @@ mod tests {
             .into(),
         };
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(192.0, 64.0));
-        let axis = Axis::new(0.0, 1.0, 1920, 1920);
+        let axis = crate::ui::next::time_axis::Scale::clip(1920, 1920).axis(0.0, 1.0, rect);
         let rows = Rows::new(rect, 60);
         let selected = box_notes(
             &clip,

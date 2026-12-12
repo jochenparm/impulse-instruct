@@ -37,8 +37,9 @@ impl Steps {
     ) {
         let clip = ctx.clip;
         selection.retain_clip_items(clip);
+        let label_width = tokens::METER_LENGTH.min(ui.available_width() / 4.0);
+        view.ruler(ui, ctx, zoom, label_width, 0.0);
         let outer = ui.available_rect_before_wrap();
-        let label_width = tokens::METER_LENGTH.min(outer.width() / 4.0);
         let area = Rect::from_min_max(pos2(outer.left() + label_width, outer.top()), outer.max);
         if !area.is_positive() {
             return;
@@ -60,12 +61,7 @@ impl Steps {
                 .map(|n| (n.start / SIXTEENTH, n.pitch))
                 .collect::<BTreeSet<_>>()
         });
-        let cell = |pos: egui::Pos2| {
-            (
-                axis.tick(area, pos.x, clip.len) / SIXTEENTH,
-                rows.pitch(pos),
-            )
-        };
+        let cell = |pos: egui::Pos2| (axis.tick(pos.x, clip.len) / SIXTEENTH, rows.pitch(pos));
         let (released, current) = ui.input(|i| {
             (
                 i.pointer.button_released(PointerButton::Primary),
@@ -145,8 +141,8 @@ impl Steps {
                 ctx.handle,
             );
             for step in first..end {
-                let left = axis.x(area, step * SIXTEENTH).max(area.left());
-                let right = axis.x(area, (step + 1) * SIXTEENTH).min(area.right());
+                let left = axis.x(step * SIXTEENTH).max(area.left());
+                let right = axis.x((step + 1) * SIXTEENTH).min(area.right());
                 let cell = Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()));
                 if !cell.is_positive() {
                     continue;

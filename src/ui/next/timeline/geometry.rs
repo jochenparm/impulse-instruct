@@ -1,46 +1,5 @@
 //! Musical time is measured in ticks; the viewport is independent of panel width.
 use crate::model::Placement;
-use egui::Rect;
-
-#[derive(Clone, Copy)]
-pub(super) struct Axis {
-    pub first: f64,
-    pub span: f64,
-    pub rect: Rect,
-}
-
-impl Axis {
-    pub fn new(first: f64, zoom: f32, bar: u32, rect: Rect) -> Self {
-        let span = f64::from(bar) * 8.0 / f64::from(zoom);
-        Self {
-            first: first.clamp(0.0, f64::from(u32::MAX) - span),
-            span,
-            rect,
-        }
-    }
-
-    pub fn x(self, tick: f64) -> f32 {
-        self.rect.left() + ((tick - self.first) / self.span) as f32 * self.rect.width()
-    }
-
-    pub fn at(self, x: f32) -> f64 {
-        self.first + self.delta(x - self.rect.left())
-    }
-
-    pub fn containing_bar(self, x: f32, bar: u32) -> u32 {
-        self.at(x) as u32 / bar * bar
-    }
-
-    pub fn delta(self, points: f32) -> f64 {
-        f64::from(points / self.rect.width().max(1.0)) * self.span
-    }
-
-    pub fn zoom_at(self, x: f32, new_span: f64) -> f64 {
-        let fraction = ((x - self.rect.left()) / self.rect.width().max(1.0)).clamp(0.0, 1.0);
-        (self.at(x) - f64::from(fraction) * new_span).clamp(0.0, f64::from(u32::MAX) - new_span)
-    }
-}
-
 pub(super) fn snap(tick: f64, grid: u32) -> u32 {
     ((tick / f64::from(grid)).round() * f64::from(grid)) as u32
 }
@@ -72,7 +31,8 @@ impl Edit {
 mod tests {
     use super::*;
     use crate::model::ClipId;
-    use egui::{pos2, vec2};
+    use crate::ui::next::time_axis::Scale;
+    use egui::{Rect, pos2, vec2};
 
     #[test]
     fn musical_time_and_bar_edges_round_trip_after_scrolling_and_zooming() {
@@ -80,7 +40,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(40.0, 0.0), vec2(256.0, 30.0));
         for (start_bar, zoom) in [(0, 8.0), (12, 4.0), (2112, 1.0)] {
             let first = start_bar * BAR;
-            let axis = Axis::new(f64::from(first), zoom, BAR, rect);
+            let axis = Scale::timeline(BAR).axis(f64::from(first), zoom, rect);
             for fraction in [0.0, 0.25, 0.5, 1.0] {
                 let tick = f64::from(first) + axis.span * fraction;
                 assert_eq!(axis.at(axis.x(tick)), tick);
@@ -94,11 +54,10 @@ mod tests {
     #[test]
     fn zoom_preserves_the_time_under_an_off_centre_pointer() {
         let rect = Rect::from_min_size(pos2(190.0, 0.0), vec2(613.0, 50.0));
-        let axis = Axis::new(7680.0, 1.0, 3840, rect);
+        let axis = Scale::timeline(3840).axis(7680.0, 1.0, rect);
         let x = 444.0;
         for zoom in [0.75, 2.75, 16.0] {
-            let span = Axis::new(0.0, zoom, 3840, rect).span;
-            let next = Axis::new(axis.zoom_at(x, span), zoom, 3840, rect);
+            let next = Scale::timeline(3840).zoom_at(axis, x, zoom);
             assert!((axis.at(x) - next.at(x)).abs() < 0.01);
             assert!((next.x(next.at(x)) - x).abs() < 0.001);
         }

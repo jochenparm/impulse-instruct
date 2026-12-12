@@ -40,7 +40,7 @@ impl Timeline {
             ..
         } = *frame;
         let painter = ui.painter_at(lane);
-        for (_, x) in grid_lines(axis, bar) {
+        for (_, x) in axis.divisions(bar) {
             painter.vline(x, lane.y_range(), Stroke::new(HAIRLINE, LINE));
         }
         let lane_response = ui.interact(
