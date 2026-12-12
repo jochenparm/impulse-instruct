@@ -511,28 +511,34 @@ fn agents_read_a_ramp_and_an_edit_of_its_tempo_keeps_it() {
 }
 
 #[test]
-fn deleting_time_inside_a_ramp_keeps_the_tempo_running_on() {
-    let ramp = |s: Session| edit(s, json!({"cmd":"set_tempo","bpm":100.0}));
-    let s = ramp(ramped(0, &[0], BAR, 140.0));
+fn deleting_time_inside_a_ramp_keeps_the_music_before_the_cut() {
+    // 100 to 140 BPM over a bar; its second quarter is cut away.
+    let s = edit(
+        ramped(0, &[0], BAR, 140.0),
+        json!({"cmd":"set_tempo","bpm":100.0}),
+    );
     let before = s.project.tempo_changes.clone();
     let s = edit(s, json!({"cmd":"delete_time","from":960,"len":960}));
     let after = &s.project.tempo_changes;
+    // Up to the cut nothing changes: tick 480 still plays at 105 BPM.
+    assert_eq!(tempo_at(after, 100.0, 480.0), 105.0);
+    for x in [0.0, 333.0, 959.0, 959.99] {
+        assert_eq!(
+            tempo_at(after, 100.0, x),
+            tempo_at(&before, 100.0, x),
+            "{x}"
+        );
+    }
+    // Then it jumps to the tempo where the cut ended (120 BPM), a tick
+    // later, and ramps on from there to 140.
     assert_eq!(
         *after,
-        [change(960, 120.0, true), change(BAR - 960, 140.0, true)]
+        [
+            change(960, 110.0, true),
+            change(961, 120.0, false),
+            change(BAR - 960, 140.0, true)
+        ]
     );
-    // Up to the cut it ramps on to where the song resumes, at its slope after.
-    assert_eq!(
-        tempo_at(after, 100.0, 960.0),
-        tempo_at(&before, 100.0, 1920.0)
-    );
-    for x in [0.0, 333.0, 1919.0, 5000.0] {
-        let (now, was) = (
-            tempo_at(after, 100.0, 960.0 + x),
-            tempo_at(&before, 100.0, 1920.0 + x),
-        );
-        assert!((now - was).abs() < 1e-9, "{x}: {now} {was}");
-    }
 }
 
 #[test]

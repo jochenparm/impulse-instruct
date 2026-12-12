@@ -567,8 +567,9 @@ pub enum Command {
     },
     /// Cut `len` ticks out of the timeline from tick `from`: what lies inside
     /// goes (markers too; a placement across an edge is cut there) and what
-    /// follows moves earlier.  The tempo that played where the cut ends plays on from
-    /// `from` (at the song's start, as the project's tempo).
+    /// follows moves earlier.  The tempo before the cut stays as it was, a
+    /// ramp into it included; the tempo that played where the cut ends plays
+    /// on from `from` (at the song's start, as the project's tempo).
     DeleteTime {
         from: u32,
         #[schemars(range(min = 1))]
