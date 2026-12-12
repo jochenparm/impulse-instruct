@@ -59,8 +59,14 @@ def seq_clients(text):
 
 
 GENERIC = re.compile(r"(?i)(?:(?:in|out|input|output|midi|port)(?![^\W\d_])|[\W\d_])*")  # "out", "MIDI 2": no device
-COMMON = set("a an and are as at be but by do for from if is it its no not of off on one or so the to two up we with"
-             .split())  # a label that is also one of these is a device only in a field, not in prose
+COMMON = set("""a about after all also am an and any are as at be been but by can could did do does down each few
+for from had has have he her here him his how i if into is it its just me more most my no nor not now of off on once
+one only or other our over own same she should so some such than that the their them then there these they this those
+through to too two under until up very was we were what when where which while who why will with would yes you your"""
+             .split())
+# A label that is also a common word is a device only where a device field holds it, never in prose:
+FIELD = (r"(?P<head>(?i:\b(?:port|client|output|input|device|destination|source|sink))['\"]?"
+         r"(?:[ \t]+\d+)?[ \t]*[:=]?[ \t]*)")
 
 
 def repository(url):
@@ -198,15 +204,25 @@ def _serial(m):
     return f"{m['key']}{quote}<device>{m['end'] if m['q'] else quote}"
 
 
+def fields(text, words):
+    """The words where a device field holds them: after its label (with a colon or quotes), after its client, in the
+    rows of aconnect -l and aplaymidi -l."""
+    def labelled(m):
+        return m[0] if not (m["q"] or re.search("[:=]", m["head"])) else f"{m['head']}{m['q']}<device>{m['tail']}"
+
+    text = re.sub(rf"{FIELD}(?P<q>['\"]?)(?:{words})(?P<tail>[ \t]*(?P=q))(?![\w-])", labelled, text)
+    text = re.sub(rf"(?<=<device>:)(?:{words})(?![\w-])", "<device>", text)
+    text = re.sub(rf"(?m)^([ \t]+\d+[ \t]+'[ \t]*)(?:{words})(?=[ \t]*')", r"\1<device>", text)
+    return re.sub(rf"(?m)^([ \t]*\d+:\d+[ \t]+\S.*[ \t]{{2}})(?:{words})(?=[ \t]*$)", r"\1<device>", text)
+
+
 def devices(text, ident):
     found = [n for n in ident["devices"] if not GENERIC.fullmatch(n)]  # "the input" stays
     common = [n for n in found if n.lower() in COMMON]
     found = [n for n in found if n not in common]
     text = _replace(text, found + [names(n, ident) for n in found], "<device>")
-    if common:  # quoted, as listings and logs show a port, or after its client
-        words = "|".join(map(re.escape, common))
-        text = re.sub(rf"(['\"])([ \t]*)(?:{words})([ \t]*)\1", r"\1\2<device>\3\1", text)
-        text = re.sub(rf"(?<=<device>:)(?:{words})(?![\w-])", "<device>", text)
+    if common:
+        text = fields(text, "|".join(map(re.escape, common)))
     text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
     text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
     return SERIAL.sub(_serial, text)
@@ -247,7 +263,10 @@ def processes(text):
 # A clock to the minute only after a date or before AM or PM: alone, 12:34 is a line and column, a slice or a length.
 TWELVE = r"\d{1,2}:\d{2}(?::\d{2})?(?=[ \t]?[AaPp]\.?[Mm]\.?(?!\w))"
 CLOCK = rf"\d{{2}}:\d{{2}}(?::\d{{2}})?|{TWELVE}"
-MONTH = r"(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mrt|mei|okt|mär|mai|dez)[a-z]{0,6}\.?"  # also nl, de
+MONTHS = """jan feb mar apr may jun jul aug sep sept oct nov dec january february march april june july august
+september october november december januar februar märz mai juni juli oktober dezember jän jänner mär okt dez
+januari februari maart mei augustus mrt"""  # English, German, Austrian and Dutch, as ls writes them
+MONTH = r"(?i:%s)(?![^\W\d_])\.?" % "|".join(sorted(set(MONTHS.split()), key=len, reverse=True))
 DATED = (rf"\b{MONTH}[ \t]+\d{{1,2}}|\b\d{{1,2}}\.?[ \t]+{MONTH}"
          r"|\b\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{4}")
 TIME = re.compile(
