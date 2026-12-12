@@ -122,16 +122,34 @@ fn movement(
     clip: &Clip,
     selected: &BTreeSet<u32>,
     mut ticks: i64,
-    mut semitones: i32,
+    semitones: i32,
+    scale_anchor: Option<(u8, crate::model::Key)>,
 ) -> (i64, i32) {
+    let mut lowest_move = -127;
+    let mut highest_move = 127;
     for n in clip.notes.iter().filter(|n| selected.contains(&n.id)) {
         ticks = ticks.clamp(
             -i64::from(n.start),
             i64::from(clip.len - 1) - i64::from(n.start),
         );
-        semitones = semitones.clamp(-i32::from(n.pitch), 127 - i32::from(n.pitch));
+        lowest_move = lowest_move.max(-i32::from(n.pitch));
+        highest_move = highest_move.min(127 - i32::from(n.pitch));
     }
-    (ticks, semitones)
+    let mut movement = semitones.clamp(lowest_move, highest_move);
+    if movement != 0
+        && let Some((anchor, key)) = scale_anchor
+    {
+        // Keep the grabbed note on a scale row while the entire selection fits in MIDI.
+        // Ascending candidates give the lower pitch precedence for a tie.
+        movement = (lowest_move..=highest_move)
+            .filter(|offset| {
+                u8::try_from(i32::from(anchor) + offset)
+                    .is_ok_and(|pitch| music::note_in_scale(pitch, key.root, key.scale))
+            })
+            .min_by_key(|offset| offset.abs_diff(movement))
+            .unwrap_or(0);
+    }
+    (ticks, movement)
 }
 
 impl Roll {
@@ -452,17 +470,12 @@ impl Roll {
                                 ..
                             } => {
                                 *ids = self.selected.iter().copied().collect();
-                                if *semitones != 0
-                                    && let (Some(key), Gesture::Move(note)) =
-                                        (ctx.key, drag.gesture)
-                                {
-                                    let target = (i32::from(note.pitch) + *semitones) as u8;
-                                    *semitones = i32::from(music::snap_to_scale(
-                                        target, key.root, key.scale,
-                                    )) - i32::from(note.pitch);
-                                }
+                                let anchor = match drag.gesture {
+                                    Gesture::Move(note) => ctx.key.map(|key| (note.pitch, key)),
+                                    _ => None,
+                                };
                                 (*ticks, *semitones) =
-                                    movement(clip, &self.selected, *ticks, *semitones);
+                                    movement(clip, &self.selected, *ticks, *semitones, anchor);
                                 for n in clip.notes.iter().filter(|n| self.selected.contains(&n.id))
                                 {
                                     let moved = Note {
@@ -729,6 +742,47 @@ mod tests {
     }
 
     #[test]
+    fn scale_snap_respects_the_other_selected_notes_at_the_midi_limits() {
+        let c_major = crate::model::Key {
+            root: 0,
+            scale: music::Scale::Major,
+        };
+        let selected = BTreeSet::from([1, 2]);
+        for (anchor, other, requested, expected) in [(119, 125, 3, 1), (12, 2, -3, -1)] {
+            let note = Note {
+                id: 1,
+                start: 0,
+                len: 240,
+                pitch: anchor,
+                vel: 100,
+                prob: 1.0,
+                ratchet: 1,
+                cond: Cond::ALWAYS,
+            };
+            let clip = Clip {
+                id: ClipId(1),
+                name: "Pair".into(),
+                len: 1920,
+                next_note: 3,
+                automation: vec![],
+                notes: vec![
+                    note,
+                    Note {
+                        id: 2,
+                        pitch: other,
+                        ..note
+                    },
+                ]
+                .into(),
+            };
+            assert_eq!(
+                movement(&clip, &selected, 0, requested, Some((anchor, c_major))).1,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn box_selects_partial_intersections_and_the_group_stays_in_range() {
         let note = Note {
             id: 1,
@@ -773,6 +827,6 @@ mod tests {
             Rect::from_two_pos(pos2(48.0, 42.0), pos2(132.0, 9.0)),
         );
         assert_eq!(selected, BTreeSet::from([1, 2]));
-        assert_eq!(movement(&clip, &selected, -9000, 900), (-240, 64));
+        assert_eq!(movement(&clip, &selected, -9000, 900, None), (-240, 64));
     }
 }
