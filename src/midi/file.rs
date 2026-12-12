@@ -10,7 +10,7 @@ use midly::{
 
 use crate::model::{
     Clip, ClipId, Cond, MidiFile, Note, PPQ, Placement, Project, Role, Tempo, Track, TrackColors,
-    TrackId,
+    TrackId, tempo::seconds_between,
 };
 use crate::sequencer::{prob_hit, render::swing_tick};
 
@@ -676,15 +676,29 @@ pub fn export(project: &Project) -> Result<Vec<u8>, String> {
             TrackEventKind::Meta(MetaMessage::Tempo(micros.into())),
         ));
     }
-    // Where the timeline changes tempo.
-    for change in &project.tempo_changes {
-        let micros = (60_000_000.0 / change.bpm).round().clamp(1.0, 16_777_215.0) as u32;
-        let at = INTERNAL.map(scale, u64::from(change.tick))?;
-        master.push((
-            at,
-            0,
-            TrackEventKind::Meta(MetaMessage::Tempo(micros.into())),
-        ));
+    // Where the timeline changes tempo. A file has no ramps: one goes out as
+    // a step a quarter, each as long as its part of the ramp.
+    let (changes, base) = (&project.tempo_changes, project.tempo.bpm);
+    let mut before = 0;
+    for change in changes {
+        let steps = (before..change.tick)
+            .step_by(PPQ as usize)
+            .filter(|_| change.ramp)
+            .map(|at| {
+                let to = at.saturating_add(PPQ).min(change.tick);
+                let seconds = seconds_between(changes, base, f64::from(at), f64::from(to));
+                (at, f64::from(to - at) * 60.0 / f64::from(PPQ) / seconds)
+            });
+        for (tick, bpm) in steps.chain([(change.tick, change.bpm)]) {
+            let micros = (60_000_000.0 / bpm).round().clamp(1.0, 16_777_215.0) as u32;
+            let at = INTERNAL.map(scale, u64::from(tick))?;
+            master.push((
+                at,
+                0,
+                TrackEventKind::Meta(MetaMessage::Tempo(micros.into())),
+            ));
+        }
+        before = change.tick;
     }
     if edits.meter {
         master.push((
