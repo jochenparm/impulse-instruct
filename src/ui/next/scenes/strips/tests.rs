@@ -19,6 +19,8 @@ enum Input {
     Move,
     Up,
     MovedUp,
+    OtherDown,
+    OtherUp,
 }
 use Input::*;
 
@@ -62,14 +64,19 @@ fn gestures(
                 Move => {
                     input.events.push(Event::PointerMoved(pos));
                 }
-                Down | Up | MovedUp => {
+                Down | Up | MovedUp | OtherDown | OtherUp => {
                     if matches!(edge, Down) {
                         input.events.push(Event::PointerMoved(pos));
                     }
+                    let button = match edge {
+                        OtherDown | OtherUp if button == Primary => Secondary,
+                        OtherDown | OtherUp => Primary,
+                        _ => button,
+                    };
                     input.events.push(Event::PointerButton {
                         pos,
                         button,
-                        pressed: matches!(edge, Down),
+                        pressed: matches!(edge, Down | OtherDown),
                         modifiers: Default::default(),
                     });
                 }
@@ -171,6 +178,28 @@ fn drag_commits_once_to_the_pressed_strip_even_in_one_frame() {
                     expected,
                     "{control:?} {button:?}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn tapping_the_other_button_keeps_the_original_strip_drag() {
+    let plain: &[&[Input]] = &[&[Down], &[Move], &[Move], &[Up]];
+    let tap_first: &[&[Input]] = &[&[Down, OtherDown, OtherUp], &[Move], &[MovedUp]];
+    let tap_midway: &[&[Input]] = &[&[Down], &[Move], &[OtherDown], &[OtherUp], &[MovedUp]];
+    let together: &[&[Input]] = &[&[Down, Move, OtherDown, OtherUp, MovedUp]];
+    for control in [Gain, Pan, Send] {
+        for button in [Primary, Secondary] {
+            let expected = gestures(control, button, plain, same);
+            assert_eq!(expected.len(), 1);
+            for frames in [tap_first, tap_midway, together] {
+                assert_eq!(
+                    gestures(control, button, frames, same),
+                    expected,
+                    "{control:?} {button:?}"
+                );
+                assert!(gestures(control, button, frames, |f| (1, usize::from(f > 1))).is_empty());
             }
         }
     }
