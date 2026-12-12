@@ -367,12 +367,12 @@ fn point_destination<'a>(
     Some((clip, tick, target))
 }
 
-fn writable(p: &Project, t: TrackId, c: Option<ClipId>) -> Option<()> {
+pub(super) fn writable(p: &Project, t: TrackId, c: Option<ClipId>) -> Option<()> {
     (!p.locks.contains(&LockTarget::Track(t))
         && !c.is_some_and(|id| p.locks.contains(&LockTarget::Clip(id))))
     .then_some(())
 }
-fn writable_param(p: &Project, track: TrackId, target: ParamTarget) -> Option<()> {
+pub(super) fn writable_param(p: &Project, track: TrackId, target: ParamTarget) -> Option<()> {
     (!p.locks.contains(&LockTarget::Param {
         track,
         id: target.id,

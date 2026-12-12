@@ -106,12 +106,26 @@ enum Payload {
     },
 }
 
+#[derive(Clone, Copy)]
+struct Edit {
+    label: &'static str,
+    reason_id: &'static str,
+    changed: &'static str,
+}
+
+const PASTE: Edit = Edit {
+    label: "Paste",
+    reason_id: "edit.paste.reason",
+    changed: "The paste destination changed",
+};
+
 #[derive(Default)]
 pub(super) struct Clipboard {
     payload: Option<Arc<Payload>>,
     pending:
         Vec<crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>>>,
-    notice: Option<String>,
+    duplicate: Option<duplicate::Pending>,
+    notice: Option<(Edit, String)>,
     system_text: Option<String>,
     copy_pending: bool,
 }
@@ -193,7 +207,7 @@ impl Clipboard {
             return false;
         };
         if menu_project.is_some_and(|pressed| !payload.same_destinations(pressed, p, selection)) {
-            self.notice = Some("The paste destination changed".into());
+            self.notice = Some((PASTE, PASTE.changed.into()));
             return false;
         }
         let Some(cmds) = self
@@ -202,12 +216,14 @@ impl Clipboard {
             .then(|| payload.plan(p, selection))
             .flatten()
         else {
-            self.notice =
-                Some("Choose an unlocked destination compatible with the copied selection.".into());
+            self.notice = Some((
+                PASTE,
+                "Choose an unlocked destination compatible with the copied selection.".into(),
+            ));
             return false;
         };
         self.notice = None;
-        let reply = submit_paste(handle, epoch, p, cmds);
+        let reply = submit_edit(handle, epoch, p, cmds, PASTE);
         self.pending.push(reply);
         true
     }
@@ -218,6 +234,7 @@ impl Clipboard {
 
     pub fn reset_feedback(&mut self) {
         self.pending.clear();
+        self.duplicate = None;
         self.notice = None;
     }
     pub fn owns_text(&self, text: &str) -> bool {
@@ -231,20 +248,20 @@ impl Clipboard {
         }
         self.pending.retain(|reply| match reply.try_recv() {
             Ok(Err(why)) => {
-                self.notice = Some(why.to_string());
+                self.notice = Some((PASTE, why.to_string()));
                 false
             }
             Err(crossbeam_channel::TryRecvError::Empty) => true,
             _ => false,
         });
-        if let Some(why) = self.notice.as_deref() {
+        if let Some((edit, why)) = &self.notice {
             let mut open = true;
-            egui::Window::new("Paste")
+            egui::Window::new(edit.label)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    crate::ui::probe::identify(&ui.label(why), "edit.paste.reason");
+                    crate::ui::probe::identify(&ui.label(why), edit.reason_id);
                 });
             if !open {
                 self.notice = None;
@@ -304,11 +321,12 @@ impl Workspace {
 
 /// The snapshot may have been replaced between painting a destination and applying
 /// the keystroke. Restored object numbers alone cannot identify its allocations.
-fn submit_paste(
+fn submit_edit(
     handle: &crate::conductor::Handle,
     epoch: u64,
     p: &Project,
     cmds: Vec<Command>,
+    edit: Edit,
 ) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
     let revision = p.rev;
     let next_id = p.next_id;
@@ -319,10 +337,10 @@ fn submit_paste(
         Transaction {
             at: At::Now,
             author: Author::User,
-            label: "Paste".into(),
+            label: edit.label.into(),
             cmds,
         },
-        "The paste destination changed",
+        edit.changed,
         move |now| {
             now.rev == revision
                 && now.next_id == next_id
@@ -341,6 +359,7 @@ fn submit_paste(
 }
 
 mod capture;
+mod duplicate;
 mod paste;
 #[cfg(test)]
 mod tests;

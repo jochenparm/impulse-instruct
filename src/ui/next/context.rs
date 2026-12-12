@@ -286,6 +286,15 @@ pub(super) fn show(
                 ctx.data_mut(|d| d.insert_temp(action_id(), (open.clone(), Some(action))));
             }
         }
+        if !matches!(open.selection.items, Items::None) {
+            let enabled = open.selection.has_notes()
+                || clipboard::Clipboard::can_duplicate(&open.project, &open.selection);
+            if Action::Duplicate.entry().item_in(ui, enabled, "context") {
+                ctx.data_mut(|d| {
+                    d.insert_temp(action_id(), (open.clone(), Some(Action::Duplicate)))
+                });
+            }
+        }
         domain(ui, &open);
     });
 }
@@ -326,7 +335,13 @@ pub(super) fn finish(
                 Some(&open.project),
             );
         }
-        Some(Action::Notes(action)) => notes.run(
+        Some(Action::Duplicate) if !open.selection.has_notes() => workspace.clipboard.duplicate_at(
+            &workspace.handle,
+            open.epoch,
+            &open.project,
+            &open.selection,
+        ),
+        Some(action @ (Action::Notes(_) | Action::Duplicate)) => notes.run(
             action,
             &workspace.handle,
             open.epoch,

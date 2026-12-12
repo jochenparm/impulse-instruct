@@ -179,3 +179,5 @@ fn ci_edit_clipboard_timeline_cursor() {
     app.click(&app.by_id(&format!("timeline.marker.{marker_id}")));
     paste_at(marker_tick);
 }
+
+mod duplicate;
