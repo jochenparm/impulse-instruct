@@ -3,9 +3,7 @@
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::text::{CCursor, CCursorRange};
 use egui::widgets::text_edit::TextEditState;
-use egui::{
-    Align, Frame, Key, Layout, Margin, Modifiers, Popup, Rect, RichText, Stroke, Ui, Vec2, vec2,
-};
+use egui::{Align, Frame, Key, Layout, Margin, Popup, Rect, RichText, Stroke, Ui, Vec2, vec2};
 use serde_json::{Map, Value};
 
 use crate::agent::{Answer, Asked, Who};
@@ -21,8 +19,6 @@ use super::{Selection, Workspace, kit, kit::icon::Icon, state::View, tokens as t
 
 /// Rows the popup lists before its last one, "Ask the Producer".
 const SUGGESTIONS: usize = 8;
-/// The shortcut that focuses the line.
-const KEYS: &str = "Ctrl K";
 
 /// What the window does itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +233,7 @@ impl Line {
     /// hold-to-talk pill.
     pub(super) fn show(&mut self, ui: &mut Ui, space: &Workspace) -> Option<Action> {
         let id = egui::Id::unique("ask.input");
-        if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        if ui.is_enabled() && ui.input_mut(|i| i.consume_shortcut(&kit::shortcuts::ASK.key)) {
             ui.memory_mut(|m| m.request_focus(id));
         }
         if let Some(Ok(result)) = self.sent.as_ref().map(Receiver::try_recv) {
@@ -264,6 +260,7 @@ impl Line {
                 self.error = outcome(&answer);
             }
         }
+        let keys = ui.ctx().format_shortcut(&kit::shortcuts::ASK.key);
         let focused = ui.memory(|m| m.has_focus(id));
         // Shift as the Return itself came: it may be let go in the same frame.
         let enter = ui.input(|i| {
@@ -282,7 +279,7 @@ impl Line {
         let mut action = None;
         // The key cap is a hint: it shows only once the line has its minimum without it.
         let cap = ui.available_width() - t::ASK_MIN_WIDTH
-            >= kit::keycap_width(ui, KEYS) + ui.spacing().item_spacing.x;
+            >= kit::keycap_width(ui, &keys) + ui.spacing().item_spacing.x;
         let well = Frame::new()
             .fill(t::GROUND)
             .corner_radius(t::RADIUS_PILL)
@@ -304,7 +301,7 @@ impl Line {
                         self.hand_over(heard);
                     }
                     if cap {
-                        kit::keycap(ui, KEYS);
+                        kit::keycap(ui, &keys);
                     }
                     if let Some(asked) = &self.asked
                         && kit::icon_button(
@@ -510,6 +507,7 @@ impl Line {
 mod tests {
     use super::*;
     use crate::model::{ClipId, TrackId};
+    use egui::Modifiers;
 
     fn ask(text: &str) -> Result<Ask, String> {
         parse(text, Selection::None)

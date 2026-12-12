@@ -138,6 +138,56 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
     ACTIONS.iter().map(|a| a.entry())
 }
 
+/// A live key binding shown in Help. Some keys belong to a particular widget
+/// (or are held rather than pressed) and are handled there, not by the menus.
+#[derive(Clone, Copy)]
+pub(crate) struct Binding {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub key: KeyboardShortcut,
+}
+
+impl Binding {
+    pub fn keycap(self, ctx: &Context) -> String {
+        if self.key.modifiers.is_none() {
+            self.key.logical_key.symbol_or_name().into()
+        } else {
+            ctx.format_shortcut(&self.key)
+        }
+    }
+}
+
+pub(crate) const ASK: Binding = Binding {
+    id: "view.ask",
+    label: "Focus Ask",
+    key: KeyboardShortcut::new(CMD, Key::K),
+};
+pub(crate) const TALK: Binding = Binding {
+    id: "view.talk",
+    label: "Push-to-talk (hold)",
+    key: KeyboardShortcut::new(Modifiers::NONE, Key::F9),
+};
+pub(crate) const SEARCH: Binding = Binding {
+    id: "view.search",
+    label: "Search the library (while open)",
+    key: KeyboardShortcut::new(Modifiers::NONE, Key::Slash),
+};
+
+pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
+    let menu = entries().filter(move |e| e.group == group).filter_map(|e| {
+        Some(Binding {
+            id: e.id,
+            label: e.label,
+            key: e.key?,
+        })
+    });
+    menu.chain(
+        [ASK, TALK, SEARCH]
+            .into_iter()
+            .filter(move |_| group == "View"),
+    )
+}
+
 /// Remove repeats as well as the initial press so a held Space never reaches a focused button.
 pub(crate) fn pressed(ctx: &Context, clipboard_owns: impl Fn(&str) -> bool) -> Vec<Action> {
     ctx.input_mut(|input| {
