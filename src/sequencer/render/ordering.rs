@@ -53,9 +53,9 @@ impl Queued {
                     }
                     _ => {}
                 }
-                // Each cut separates two independent bank/program/controller
-                // groups. Keep a leading cut before the sequencer's attacks.
-                let cut = entry.event.kind.ends_all_notes();
+                // A pedal or bank change after a tap must stay after its lift.
+                let cut = entry.event.kind.ends_all_notes()
+                    || matches!(entry.event.kind, EventKind::NoteOff { .. });
                 if cut {
                     segment += 1;
                     floor = if pressed { 8 } else { 6 };
@@ -63,6 +63,14 @@ impl Queued {
                 entry.segment = segment;
                 entry.floor = floor;
                 segment += usize::from(cut);
+            }
+            // Only a live tap or cut can kill a simultaneous clip attack.
+            if floor == 8 {
+                for entry in group.iter_mut().take_while(|e| e.order == 0) {
+                    if matches!(entry.event.kind, EventKind::NoteOn { .. }) {
+                        entry.floor = 9;
+                    }
+                }
             }
         }
     }
@@ -110,6 +118,33 @@ impl Queued {
             )
         });
     }
+}
+
+#[test]
+fn saturated_release_queues_count_the_loss_without_growing() {
+    use super::{ClipId, Events, RenderState, Sounding, TrackId, note_off};
+
+    let held = Sounding {
+        track: TrackId(0),
+        clip: ClipId(1),
+        launch: 0,
+        pitch: 60,
+        end: 1.0,
+    };
+    let mut state = RenderState {
+        pending_offs: Vec::new(),
+        ..Default::default()
+    };
+    let mut out = Events::with_capacity(0);
+    state.sounding.push(held);
+    note_off(&mut state, 0, 0, &mut out);
+    assert_eq!(state.pending_offs.capacity(), 0);
+    assert_eq!(out.dropped, 1);
+    state.sounding.push(held);
+    out.retired = Vec::new();
+    state.enter_project(1, 0, &mut out);
+    assert_eq!(out.retired.capacity(), 0);
+    assert_eq!(out.dropped, 2);
 }
 
 #[test]
