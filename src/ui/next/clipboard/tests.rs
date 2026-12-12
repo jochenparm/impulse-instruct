@@ -294,15 +294,26 @@ fn copying_a_time_range_refuses_an_unrepresentable_trimmed_offset() {
     assert!(Payload::copy(&source.project, &selection.items).is_none());
 }
 
+fn clipboard_window(source: Session, ctx: egui::Context, name: &str) -> crate::ui::next::Shell {
+    use crate::{agent, api::EngineApi, conductor, ui::next::Shell};
+
+    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
+    let engine = EngineApi {
+        data_dir: std::env::temp_dir().join(format!("km-clipboard-{name}-{}", std::process::id())),
+        ..Default::default()
+    };
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
+    );
+    Shell::new(ctx, None, handle, engine, agent)
+}
+
 #[test]
 fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
-    use crate::{
-        agent,
-        api::EngineApi,
-        conductor,
-        model::SceneId,
-        ui::next::{Shell, selection::Cell},
-    };
+    use crate::{model::SceneId, ui::next::selection::Cell};
     use serde_json::json;
 
     let source = apply(
@@ -324,24 +335,8 @@ fn copying_after_a_scene_slot_changes_uses_only_the_surviving_selection() {
         clip: ClipId(clip),
     };
     let (old, survivor) = (cell(3, 1), cell(4, 2));
-    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
-    let engine = EngineApi {
-        data_dir: std::env::temp_dir().join(format!("km-clipboard-scenes-{}", std::process::id())),
-        ..Default::default()
-    };
-    let agent = agent::spawn_with(
-        handle.clone(),
-        engine.registry.clone(),
-        agent::scripted_models(vec![], vec![]),
-        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
-    );
-    let mut shell = Shell::new(
-        egui::Context::default(),
-        None,
-        handle.clone(),
-        engine,
-        agent,
-    );
+    let mut shell = clipboard_window(source, egui::Context::default(), "scenes");
+    let handle = shell.workspace.handle.clone();
     let work = &mut shell.workspace;
     work.selection.cell(old, false);
     assert!(work.copy_selection(&handle.view()));
@@ -458,4 +453,80 @@ fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
         let missing = apply(empty, vec![Command::RemoveTrack { track: bass.track }]);
         assert!(copied.plan(&missing.project, &current).is_none());
     }
+}
+
+#[test]
+fn studio_copy_reconciles_placements_against_the_displayed_project() {
+    use crate::ui::next::{Shell, state::View as Tab};
+
+    let session = source();
+    let placements = session.project.tracks[0].timeline.to_vec();
+    let ctx = egui::Context::default();
+    let mut shell = clipboard_window(session, ctx.clone(), "placements");
+    let handle = shell.workspace.handle.clone();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |shell: &mut Shell, events| {
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 960.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame))
+            .textures_delta
+            .clear();
+    };
+    let remove = |p: Placement| {
+        handle
+            .submit(Transaction {
+                cmds: vec![Command::RemovePlacement {
+                    track: TRACK,
+                    start: p.start,
+                    expected: Some(p),
+                }],
+                author: Author::Api,
+                at: At::Now,
+                label: "Remove placement".into(),
+            })
+            .recv()
+            .unwrap()
+            .unwrap();
+    };
+
+    shell.window.view = Tab::Studio;
+    shell
+        .workspace
+        .selection
+        .notes(TRACK, CLIP, 0, BTreeSet::from([1]));
+    assert!(shell.workspace.copy_selection(&handle.view()));
+    shell
+        .workspace
+        .selection
+        .placements(placements.iter().map(|&p| (TRACK, p)).collect(), false);
+    remove(placements[1]);
+    draw(&mut shell, vec![egui::Event::Copy]);
+    let Payload::Clips { entries, .. } = shell.workspace.clipboard.payload.as_ref().unwrap() else {
+        panic!("Copy left the previous notes on the clipboard");
+    };
+    let [entry] = entries.as_slice() else {
+        panic!("Copy must keep one placement");
+    };
+    let Location::Timeline { start, len, offset } = entry.location else {
+        panic!("expected Timeline placement");
+    };
+    assert_eq!(
+        (start, len, offset),
+        (0, placements[0].len, placements[0].offset)
+    );
+    assert_eq!(
+        shell.workspace.selection.items,
+        Items::Placements(vec![(TRACK, placements[0])])
+    );
+
+    remove(placements[0]);
+    draw(&mut shell, vec![]);
+    assert_eq!(shell.workspace.selection.items, Items::None);
+    assert!(!shell.workspace.can_copy_selection(&handle.view()));
 }
