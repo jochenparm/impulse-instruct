@@ -182,12 +182,7 @@ pub(super) fn show(
                     .join(", ");
                 let landing = upcoming.landing_bar;
                 let bars = view.bars(project);
-                let (num, den) = bars.signature_at(tick as u64);
-                let remaining = super::preview::countdown(
-                    landing - tick as u64,
-                    crate::model::bar_ticks(num, den),
-                    num,
-                );
+                let remaining = super::preview::countdown_between(bars, tick as u64, landing);
                 let label = format!("{who} · bar {} · in {remaining}", bars.bar_of(landing) + 1);
                 if agent_preview {
                     kit::agent_badge(ui, "timeline.upcoming", &label);

@@ -14,7 +14,7 @@ use crate::{
     conductor::{Handle, View},
     model::{Clip, ClipId, SIXTEENTH, Track, TrackId},
     ui::{
-        next::{kit, tokens},
+        next::{clip_meter::ClipMeter, kit, tokens},
         piano_roll::GRIDS,
         probe,
     },
@@ -65,7 +65,7 @@ struct ClipView<'a> {
     clip: &'a Clip,
     track: &'a Track,
     handle: &'a Handle,
-    bar: u32,
+    meter: ClipMeter<'a>,
     key: Option<crate::model::Key>,
     epoch: u64,
     color: Color32,
@@ -101,31 +101,42 @@ impl ClipView<'_> {
         }
     }
 
-    /// The edit grid over the canvas; with `keys`, white-key rows are lighter.
-    fn grid_lines(&self, ui: &Ui, area: Rect, axis: Axis, grid: u32, keys: Option<&time::Rows>) {
+    /// The roll adds pitch rows and its note snap grid to the musical beat lines.
+    fn grid_lines(&self, ui: &Ui, area: Rect, axis: Axis, roll: Option<(&time::Rows, u32)>) {
         let painter = ui.painter_at(area);
         painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
-        for (pitch, row) in keys.into_iter().flat_map(|rows| rows.iter()) {
-            let fill = scale::row_color(self, pitch);
-            if fill != tokens::GROUND {
-                painter.rect_filled(row, egui::CornerRadius::ZERO, fill);
-            }
-        }
-        let divisions = axis.span * f64::from(tokens::SPACE_SM / area.width());
-        let hop = (divisions / f64::from(grid)).ceil().max(1.0) as u32 * grid;
         let end = (axis.first + axis.span).ceil() as u32;
-        for tick in ((axis.first as u32).div_ceil(hop) * hop..end).step_by(hop as usize) {
-            let ink = if tick.is_multiple_of(self.bar) {
-                tokens::TEXT_MUTED
-            } else if tick.is_multiple_of(crate::model::PPQ) {
-                tokens::LINE_STRONG
-            } else {
-                tokens::LINE
-            };
+        let first = axis.first.ceil() as u32;
+        let line = |tick, ink| {
             painter.vline(
                 axis.x(area, tick),
                 area.y_range(),
                 Stroke::new(tokens::HAIRLINE, ink),
+            );
+        };
+        if let Some((rows, grid)) = roll {
+            for (pitch, row) in rows.iter() {
+                let fill = scale::row_color(self, pitch);
+                if fill != tokens::GROUND {
+                    painter.rect_filled(row, egui::CornerRadius::ZERO, fill);
+                }
+            }
+            let divisions = axis.span * f64::from(tokens::SPACE_SM / area.width());
+            let hop = (divisions / f64::from(grid)).ceil().max(1.0) as u32 * grid;
+            let start = u64::from(first).div_ceil(u64::from(hop)) * u64::from(hop);
+            for tick in (start..u64::from(end)).step_by(hop as usize) {
+                line(tick as u32, tokens::LINE);
+            }
+        }
+        // Meter lines can fall between snap lines, including inside the first partial bar.
+        for (tick, bar) in meter_lines(self.meter, first, end) {
+            line(
+                tick,
+                if bar {
+                    tokens::TEXT_MUTED
+                } else {
+                    tokens::LINE_STRONG
+                },
             );
         }
     }
@@ -139,6 +150,17 @@ impl ClipView<'_> {
             );
         }
     }
+}
+
+/// Beat lines in the visible range, with the downbeats marked.
+fn meter_lines(meter: ClipMeter<'_>, first: u32, end: u32) -> impl Iterator<Item = (u32, bool)> {
+    let first = match first.checked_sub(1) {
+        Some(prev) => meter.next_beat(u64::from(prev)),
+        None => 0,
+    };
+    std::iter::successors(Some(first), move |&tick| Some(meter.next_beat(tick)))
+        .take_while(move |&tick| tick < u64::from(end))
+        .map(move |tick| (tick as u32, tick == meter.tick_of_bar(meter.bar_of(tick))))
 }
 
 fn control(response: egui::Response, id: &str, name: &str) -> egui::Response {
@@ -183,10 +205,8 @@ pub(super) fn show(
     let Some((track, clip)) = project.clip(clip_id).filter(|(t, _)| t.id == track_id) else {
         return;
     };
-    let playhead = view
-        .active_at(track_id, tick.max(0.0) as u64)
-        .filter(|a| playing && a.clip == clip.id && tick >= a.launch as f64)
-        .map(|a| ((tick as u64 - a.launch) % u64::from(clip.len)) as u32);
+    let (meter, playhead) =
+        workspace.clip_meter(state, view, project, track, clip, (playing, tick as u64));
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
@@ -215,7 +235,7 @@ pub(super) fn show(
     let ctx = ClipView {
         clip,
         track,
-        bar: project.tempo.bar_ticks(),
+        meter,
         key: project.key,
         epoch: view.epoch(),
         handle: &workspace.handle,
@@ -271,11 +291,12 @@ pub(super) fn show(
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let bar = 1 + u.landing_bar / u64::from(ctx.bar);
-                        let remaining = crate::ui::next::preview::countdown(
-                            u.landing_bar.saturating_sub(tick as u64),
-                            ctx.bar,
-                            project.tempo.num,
+                        let transport = view.bars(project);
+                        let bar = transport.bar_of(u.landing_bar) + 1;
+                        let remaining = crate::ui::next::preview::countdown_between(
+                            transport,
+                            tick as u64,
+                            u.landing_bar,
                         );
                         let label = format!("{authors} · bar {bar} · in {remaining}");
                         if ctx.agent_preview {
@@ -289,19 +310,19 @@ pub(super) fn show(
                     } else {
                         "view.bar"
                     };
-                    let mut bar = 1 + (viewport.first as u32) / ctx.bar;
+                    let mut bar = 1 + meter.bar_of(viewport.first as u64);
                     if control(
                         ui.add(
                             egui::DragValue::new(&mut bar)
                                 .prefix("Bar ")
-                                .range(1..=clip.len.div_ceil(ctx.bar)),
+                                .range(1..=1 + meter.bar_of(u64::from(clip.len - 1))),
                         ),
                         &ctx.id(page),
                         "First bar",
                     )
                     .changed()
                     {
-                        viewport.first = f64::from((bar - 1) * ctx.bar);
+                        viewport.first = meter.tick_of_bar(bar - 1) as f64;
                     }
                     // The piano roll scrolls its pitches on its keyboard.
                     if editors.mode == Mode::Steps {

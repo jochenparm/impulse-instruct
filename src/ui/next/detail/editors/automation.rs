@@ -1,6 +1,6 @@
 use super::{ClipView, Viewport, control, time::marked, tokens};
 use crate::{
-    model::{AutoPoint, Clip, PPQ, ParamTarget},
+    model::{AutoPoint, Clip, ParamTarget},
     ui::{automation::Lane, instrument::plain_value},
 };
 use egui::{Pos2, Rect, Sense, Stroke, Ui, pos2};
@@ -83,7 +83,7 @@ impl Automation {
                         * area.height(),
             )
         };
-        ctx.grid_lines(ui, area, axis, PPQ, None);
+        ctx.grid_lines(ui, area, axis, None);
         let painter = ui.painter_at(area);
         let draw = |points: &[AutoPoint], ink| {
             if let Some(first) = points.first() {

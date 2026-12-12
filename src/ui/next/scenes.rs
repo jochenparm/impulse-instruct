@@ -24,10 +24,16 @@ use std::{
     sync::{Arc, Weak},
 };
 
+#[derive(Clone)]
+struct ClipCreation {
+    reply: crossbeam_channel::Receiver<Result<Done, Refusal>>,
+    scene: Option<SceneId>,
+}
+
 #[derive(Clone, Default)]
 struct State {
     epoch: u64,
-    pending: Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>,
+    pending: Option<ClipCreation>,
     error: Option<String>,
     immediate: bool,
     rename: Option<(SceneId, String)>,
@@ -40,13 +46,14 @@ struct Frame<'a> {
     project: &'a Project,
     tick: u64,
     playing: bool,
+    slot: Option<(usize, u64)>,
     sections: Option<Sections>,
     queued_at: Option<Landing>,
     section_at: Option<Landing>,
     owners: BTreeMap<String, String>,
     handle: &'a Handle,
     at: At,
-    created: std::cell::RefCell<Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>>,
+    created: std::cell::RefCell<Option<ClipCreation>>,
 }
 
 /// The same time is shown in the header, row and cells for a proposal.
@@ -57,12 +64,10 @@ struct Landing {
 
 impl Landing {
     fn new(at: u64, now: u64, bars: crate::model::Meter<'_>) -> Self {
-        let (num, den) = bars.signature_at(now);
-        let bar = crate::model::bar_ticks(num, den);
         Self {
             bar: bars.bar_of(at) + 1,
             remaining: if at > now {
-                format!("in {}", super::preview::countdown(at - now, bar, num))
+                format!("in {}", super::preview::countdown_between(bars, now, at))
             } else {
                 "now".into()
             },
@@ -104,7 +109,10 @@ impl Frame<'_> {
             vec![Created::Clip(clip)],
             self.view.epoch(),
         );
-        self.created.replace(Some(result));
+        self.created.replace(Some(ClipCreation {
+            reply: result,
+            scene: scene.map(|s| s.id),
+        }));
     }
     fn launch(&self, label: &str, cmd: Command) {
         let mut cmds = vec![cmd];
@@ -117,18 +125,6 @@ impl Frame<'_> {
             at: self.at,
             cmds,
         });
-    }
-    /// A bar of the project's time signature, as clips count them.
-    fn bar(&self) -> u64 {
-        u64::from(self.project.tempo.bar_ticks())
-    }
-    fn current_slot(&self) -> Option<usize> {
-        let song = self.view.session.perf.song.as_ref()?;
-        (self.playing && !song.timeline && self.tick >= song.start)
-            .then(|| {
-                (self.project.song).slot_at(self.project.meter().bar_of(self.tick - song.start))
-            })
-            .flatten()
     }
 }
 
@@ -181,7 +177,11 @@ pub(super) fn show(
             epoch: frame_view.epoch(),
             ..State::default()
         };
-    } else if let Some(result) = state.pending.as_ref().and_then(|r| r.try_recv().ok()) {
+    } else if let Some((scene, result)) = state
+        .pending
+        .as_ref()
+        .and_then(|p| Some((p.scene, p.reply.try_recv().ok()?)))
+    {
         state.pending = None;
         match result {
             Ok(done) => {
@@ -192,6 +192,14 @@ pub(super) fn show(
                     && let Some((track, _)) = current.session.project.clip(*id)
                 {
                     workspace.selection = Selection::Clip(track.id, *id);
+                    workspace.scene_for_detail = scene.filter(|s| {
+                        current
+                            .session
+                            .project
+                            .scene(*s)
+                            .and_then(|s| s.clips.get(&track.id))
+                            == Some(id)
+                    });
                     window.detail = true;
                 }
             }
@@ -283,6 +291,7 @@ pub(super) fn show(
         project,
         playing,
         tick,
+        slot: super::clip_meter::current_slot(frame_view, project, playing, tick),
         sections,
         queued_at,
         section_at,
@@ -323,6 +332,7 @@ pub(super) fn show(
     let row = t::CLIP_HEIGHT + t::SPACE_XS;
     let mut content = child(ui, "cells", body, body);
     let mut select = None;
+    let mut cell_scene = None;
     let scrolled = ScrollArea::both()
         .id_salt(("clips", frame_view.epoch()))
         .auto_shrink([false, false])
@@ -351,6 +361,7 @@ pub(super) fn show(
                         )
                     {
                         select = Some(s);
+                        cell_scene = Some(scene.id);
                     }
                 }
             }
@@ -484,6 +495,7 @@ pub(super) fn show(
     }
     if let Some(selected) = select {
         workspace.selection = selected;
+        workspace.scene_for_detail = cell_scene;
         window.detail = true;
     }
     if let Some(pending) = frame.created.take() {
@@ -591,6 +603,15 @@ mod tests {
     }
     #[test]
     fn click_from_a_captured_frame_cannot_assign_a_clip_in_a_replacement_project() {
+        create_clip_from_scene(true);
+    }
+
+    #[test]
+    fn creating_a_clip_in_a_scene_opens_the_editor_at_that_scene() {
+        create_clip_from_scene(false);
+    }
+
+    fn create_clip_from_scene(replace: bool) {
         use crate::{
             agent,
             api::EngineApi,
@@ -615,7 +636,24 @@ mod tests {
                         role: None,
                     },
                     Command::AddScene {
+                        name: "Verse".into(),
+                    },
+                    Command::AddScene {
                         name: "Intro".into(),
+                    },
+                    Command::SetSong {
+                        slots: [2, 1]
+                            .map(|id| crate::model::SongSlot {
+                                scene: SceneId(id),
+                                bars: 1,
+                            })
+                            .to_vec(),
+                        looped: false,
+                    },
+                    Command::SetMeterChange {
+                        bar: 2,
+                        num: Some(7),
+                        den: Some(8),
                     },
                 ],
             },
@@ -625,7 +663,8 @@ mod tests {
         .session;
         let (handle, _clock, _thread) = conductor::spawn(session.clone(), Box::new(|_| true));
         let captured = handle.view();
-        let data = std::env::temp_dir().join(format!("km-scene-frame-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("km-scene-frame-{}-{replace}", std::process::id()));
         let engine = EngineApi::default();
         let agent = agent::spawn_with(
             handle.clone(),
@@ -638,6 +677,7 @@ mod tests {
             engine,
             agent,
             selection: Selection::None,
+            scene_for_detail: None,
             gallery: Default::default(),
             studio: Default::default(),
             timeline: Default::default(),
@@ -646,7 +686,10 @@ mod tests {
             devices: Default::default(),
             band: Default::default(),
         };
-        let mut window = WindowState::default();
+        let mut window = WindowState {
+            view: super::super::state::View::Scenes,
+            ..Default::default()
+        };
         let ctx = egui::Context::default();
         kit::font::install(&ctx);
         ctx.enable_accesskit();
@@ -679,11 +722,44 @@ mod tests {
                 .0
         };
         let tree = draw(None);
+        let row = control(&tree, "scene.1.menu");
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .find(|(id, _)| *id == row)
+                .unwrap()
+                .1
+                .value(),
+            Some("1 bar")
+        );
         let cell = control(&tree, "scenes.cell.1.0.select");
         draw(Some(cell));
         // Popups measure their first frame before exposing their contents.
         let tree = draw(None);
         let add = control(&tree, "scene.1.track.0.clip.add");
+        if !replace {
+            draw(Some(add));
+            // The stop follows the create on the conductor before the next UI frame.
+            handle
+                .submit(Transaction {
+                    at: At::Now,
+                    author: Author::User,
+                    label: "Wait for clip".into(),
+                    cmds: vec![Command::Stop],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+            draw(None);
+            assert_eq!(workspace.selection, Selection::Clip(TrackId(0), ClipId(3)));
+            assert_eq!(workspace.scene_for_detail, Some(SceneId(1)));
+            let view = handle.view();
+            let project = &view.session.project;
+            let (track, clip) = project.clip(ClipId(3)).unwrap();
+            let (meter, _) = workspace.clip_meter(&window, &view, project, track, clip, (false, 0));
+            assert_eq!(meter.tick_of_bar(1), 3360);
+            return;
+        }
         // Shell has captured the old view. The open completes before the menu
         // handles its click; track, scene and the next free clip ID are reused.
         let replacement = handle
@@ -695,7 +771,7 @@ mod tests {
         let state: State = ctx
             .data_mut(|d| d.get_temp(Id::unique("scenes.view.state")))
             .unwrap();
-        let reply = state.pending.unwrap().recv_timeout(wait).unwrap();
+        let reply = state.pending.unwrap().reply.recv_timeout(wait).unwrap();
         assert!(matches!(reply,Err(Refusal::Invalid(reason)) if reason==conductor::REPLACED));
         assert!(handle.view().session.project.tracks[0].clips.is_empty());
         assert!(handle.view().session.project.scenes[0].clips.is_empty());

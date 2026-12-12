@@ -1,5 +1,5 @@
 //! Musical time is shared by the three canvases and stays under the pointer while zooming.
-use crate::ui::next::state::ZOOM;
+use crate::ui::next::{clip_meter::ClipMeter, state::ZOOM};
 use egui::{Pos2, Rect, Response, Ui};
 
 #[derive(Clone, Copy)]
@@ -8,11 +8,19 @@ pub(super) struct Axis {
     pub span: f64,
 }
 impl Axis {
-    pub fn new(first: f64, zoom: f32, bar: u32, len: u32) -> Self {
-        let span = (f64::from(bar) / f64::from(zoom)).clamp(1.0, f64::from(len));
+    pub fn new(first: f64, zoom: f32, meter: ClipMeter<'_>, len: u32) -> Self {
+        let bars = 1.0 / f64::from(zoom);
+        let last = meter.bars_at_tick(f64::from(len));
+        let latest = meter
+            .tick_at_bars((last - bars).max(0.0))
+            .min(f64::from(len - 1));
+        let first = first.clamp(0.0, latest);
+        let end = meter
+            .tick_at_bars(meter.bars_at_tick(first) + bars)
+            .min(f64::from(len));
         Self {
-            first: first.clamp(0.0, f64::from(len) - span),
-            span,
+            first,
+            span: (end - first).max(1.0),
         }
     }
 
@@ -22,14 +30,30 @@ impl Axis {
     pub fn tick(self, rect: Rect, x: f32, len: u32) -> u32 {
         ((self.first + self.span * f64::from((x - rect.left()) / rect.width())) as u32).min(len - 1)
     }
-    fn zoomed(self, anchor: f64, zoom: f32, bar: u32, len: u32) -> Self {
-        let next = Self::new(self.first, zoom, bar, len);
-        Self::new(
-            self.first + (self.span - next.span) * anchor,
-            zoom,
-            bar,
-            len,
-        )
+    fn zoomed(self, anchor: f64, zoom: f32, meter: ClipMeter<'_>, len: u32) -> Self {
+        let axis = |first| Self::new(first, zoom, meter, len);
+        let under_pointer = |a: Self| a.first + anchor * a.span;
+        let target = under_pointer(self);
+        let mut next = axis(self.first + anchor * (self.span - axis(self.first).span));
+        // Crossing a change makes the new span depend on where the viewport starts.
+        // The tick under the pointer increases monotonically with the viewport origin.
+        let (mut lo, mut hi) = (0.0, axis(f64::from(len)).first);
+        for _ in 0..40 {
+            let at = under_pointer(next);
+            if (at - target).abs() < 1e-6
+                || (at < target && next.first == hi)
+                || (at > target && next.first == lo)
+            {
+                break;
+            }
+            if at < target {
+                lo = next.first;
+            } else {
+                hi = next.first;
+            }
+            next = axis((lo + hi) / 2.0);
+        }
+        next
     }
 }
 
@@ -57,7 +81,7 @@ impl Viewport {
         folded: Option<&[u8]>,
     ) -> Axis {
         let len = ctx.clip.len;
-        let mut axis = Axis::new(self.first, *zoom, ctx.bar, len);
+        let mut axis = Axis::new(self.first, *zoom, ctx.meter, len);
         if canvas.hovered()
             && let Some(p) = canvas.hover_pos()
         {
@@ -70,7 +94,7 @@ impl Viewport {
             if factor != 1.0 {
                 *zoom = (*zoom * factor).clamp(*ZOOM.start(), *ZOOM.end());
                 let anchor = f64::from(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
-                axis = axis.zoomed(anchor, *zoom, ctx.bar, len);
+                axis = axis.zoomed(anchor, *zoom, ctx.meter, len);
             }
             if pitch {
                 self.scroll_pitch(delta.y / super::tokens::SPACE_LG, folded);
@@ -79,7 +103,7 @@ impl Viewport {
             axis = Axis::new(
                 axis.first - f64::from(pan / rect.width()) * axis.span,
                 *zoom,
-                ctx.bar,
+                ctx.meter,
                 len,
             );
         }
@@ -241,10 +265,15 @@ mod tests {
     use super::*;
     #[test]
     fn zoom_anchors_the_pointer_and_stops_at_clip_bounds() {
-        let a = Axis::new(1920.0, 1.0, 3840, 15360);
-        let b = a.zoomed(0.25, 2.0, 3840, 15360);
-        assert_eq!(a.first + a.span * 0.25, b.first + b.span * 0.25);
-        assert_eq!(b.zoomed(1.0, 0.125, 3840, 15360).first, 0.0);
+        let meter = super::super::tests::changing_meter(0);
+        let a = Axis::new(1920.0, 1.0, meter, 15360);
+        let b = a.zoomed(0.25, 2.0, meter, 15360);
+        assert_eq!(a.span, 2640.0); // half of the 4/4 bar and half of the 3/8 bar
+        assert!((a.first + a.span * 0.25 - b.first - b.span * 0.25).abs() < 1e-5);
+        assert_eq!(Axis::new(3840.0, 1.0, meter, 15360).span, 1440.0);
+        assert_eq!(b.zoomed(1.0, 0.125, meter, 15360).first, 0.0);
+        let last_tick = super::super::tests::changing_meter(3839);
+        assert_eq!(Axis::new(0.0, 16.0, last_tick, 15360).span, 1.0);
     }
     #[test]
     fn folded_rows_round_trip_every_scale_at_both_ends_of_the_keyboard() {

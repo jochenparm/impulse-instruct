@@ -1,5 +1,5 @@
 //! The clip's name and length in the editor's header.
-use super::{ClipView, control, tokens};
+use super::{ClipMeter, ClipView, control, tokens};
 use crate::{
     command::{Command, MAX_CLIP_TICKS},
     model::SIXTEENTH,
@@ -14,9 +14,13 @@ pub(super) struct Header {
     length: Option<f64>,
 }
 
-/// A length in bars as clip ticks, on the sixteenth grid and at least one sixteenth.
-fn ticks(bars: f64, bar: u32) -> u32 {
-    let sixteenths = (bars * f64::from(bar) / f64::from(SIXTEENTH)).round();
+/// Whole bars end on the song's bar line, including for trimmed placements.
+fn length_ticks(meter: ClipMeter<'_>, bars: f64) -> u32 {
+    let ticks = meter.tick_at_bars(bars);
+    if bars.fract() == 0.0 {
+        return (ticks as u32).clamp(1, MAX_CLIP_TICKS);
+    }
+    let sixteenths = (ticks / f64::from(SIXTEENTH)).round();
     sixteenths.clamp(1.0, f64::from(MAX_CLIP_TICKS / SIXTEENTH)) as u32 * SIXTEENTH
 }
 
@@ -57,15 +61,14 @@ impl Header {
     /// The loop length in bars; a drag is sent once, when it ends.
     pub fn length(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
         let clip = ctx.clip;
-        let bar = f64::from(ctx.bar);
+        let bars_at = |tick| ctx.meter.bars_at_tick(f64::from(tick));
         // DragValue selects the displayed text on click and parses it on blur.
         // Give it the same compact value in both modes; the clip keeps its exact ticks
         // until the user actually changes that value.
         let mut bars = self
             .length
-            .unwrap_or_else(|| egui::emath::round_to_decimals(f64::from(clip.len) / bar, 2));
-        let range =
-            bars.min(f64::from(SIXTEENTH) / bar)..=bars.max(f64::from(MAX_CLIP_TICKS) / bar);
+            .unwrap_or_else(|| egui::emath::round_to_decimals(bars_at(clip.len), 2));
+        let range = bars.min(bars_at(SIXTEENTH)).min(1.0)..=bars.max(bars_at(MAX_CLIP_TICKS));
         let unit = if bars == 1.0 { " bar" } else { " bars" };
         let length = control(
             ui.add(
@@ -86,7 +89,7 @@ impl Header {
         if !length.dragged()
             && let Some(bars) = self.length.take()
         {
-            let len = ticks(bars, ctx.bar);
+            let len = length_ticks(ctx.meter, bars);
             if len != clip.len {
                 ctx.handle.user(
                     "Set clip length",
@@ -102,10 +105,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lengths_land_on_sixteenths_within_the_clip_limit() {
-        assert_eq!(ticks(1.5, 3840), 5760);
-        assert_eq!(ticks(0.01, 3840), SIXTEENTH);
-        assert_eq!(ticks(1.03, 3840), 3840);
-        assert_eq!(ticks(1e9, 3840), MAX_CLIP_TICKS);
+    fn length_uses_the_changed_meter_and_keeps_trimmed_bar_ends_exact() {
+        let meter = super::super::tests::changing_meter(0);
+        assert_eq!(length_ticks(meter, 2.0), 5280);
+        assert_eq!(length_ticks(meter, 1.5), 4560);
+        assert_eq!(length_ticks(meter, 0.01), SIXTEENTH);
+        assert_eq!(length_ticks(meter, 1.03), 3840);
+        assert_eq!(length_ticks(meter, 1e9), MAX_CLIP_TICKS);
+        let trimmed = super::super::tests::changing_meter(3830);
+        assert_eq!(length_ticks(trimmed, 1.0), 10);
+        assert_eq!(length_ticks(trimmed, 2.0), 1450);
     }
 }

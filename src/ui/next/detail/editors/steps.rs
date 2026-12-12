@@ -79,6 +79,19 @@ impl Steps {
             }
             self.previous = Some(at);
         }
+        let ground: Vec<_> = (first..end)
+            .map(|step| {
+                if ctx
+                    .meter
+                    .beat_in_bar(u64::from(step * SIXTEENTH))
+                    .is_multiple_of(2)
+                {
+                    tokens::CONTROL
+                } else {
+                    tokens::RAISED
+                }
+            })
+            .collect();
         let painter = ui.painter_at(area);
         for pitch in rows.low..=rows.low + rows.count - 1 {
             let row = rows.rect(pitch).unwrap();
@@ -98,7 +111,7 @@ impl Steps {
                 [label.width(), label.height()],
                 ctx.handle,
             );
-            for step in first..end {
+            for (step, &ground) in (first..end).zip(&ground) {
                 let left = axis.x(area, step * SIXTEENTH).max(area.left());
                 let right = axis.x(area, (step + 1) * SIXTEENTH).min(area.right());
                 let cell = Rect::from_min_max(pos2(left, row.top()), pos2(right, row.bottom()));
@@ -112,11 +125,6 @@ impl Steps {
                     .get(&(step, pitch))
                     .copied()
                     .unwrap_or(note.is_some());
-                let ground = if (step / 4).is_multiple_of(2) {
-                    tokens::CONTROL
-                } else {
-                    tokens::RAISED
-                };
                 painter.rect_filled(shape, tokens::RADIUS_MARKER, ground);
                 if active {
                     // Velocity is brightness; the chance to play fills the step from below.
