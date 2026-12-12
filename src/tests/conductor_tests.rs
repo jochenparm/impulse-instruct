@@ -108,6 +108,48 @@ fn a_native_edit_reaches_both_sides_of_a_bar_only_for_the_same_installation() {
 }
 
 #[test]
+fn an_immediate_owner_assignment_is_shared_only_when_both_sides_hired_the_player() {
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let set_owner = |owner: Option<&str>| Command::SetOwner {
+        track,
+        owner: owner.map(str::to_owned),
+    };
+    let submit = |at, cmd| {
+        h.submit(tx(Author::User, at, vec![cmd]))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    let assignments = || {
+        let view = h.view();
+        [3648.0, 3840.0].map(|tick| {
+            let t = view.project_at(tick).track(track).unwrap();
+            assert_eq!(t.owner.as_deref(), Some("Drummer"));
+            t.assignment.clone()
+        })
+    };
+
+    submit(At::Now, Command::Play);
+    h.shared().clock.set(true, 3648.0);
+    assert_eq!(
+        submit(At::NextBar, Command::SetTempo { bpm: 115.0 }).landing_bar,
+        Some(3840)
+    );
+    submit(At::Now, set_owner(Some("Drummer")));
+    let [playing, prepared] = assignments();
+    assert!(std::sync::Arc::ptr_eq(&playing, &prepared));
+
+    // Only the prepared side releases the player. The next immediate hire
+    // leaves the still-playing side's original assignment intact.
+    assert_eq!(submit(At::NextBar, set_owner(None)).landing_bar, Some(3840));
+    submit(At::Now, set_owner(Some("Drummer")));
+    let [still_playing, rehired] = assignments();
+    assert!(std::sync::Arc::ptr_eq(&still_playing, &playing));
+    assert!(!std::sync::Arc::ptr_eq(&still_playing, &rehired));
+}
+
+#[test]
 fn native_gestures_cannot_cross_a_history_move() {
     let (h, _ports) = started();
     let old = h.view();

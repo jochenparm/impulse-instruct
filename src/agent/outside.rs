@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::engine::supervisor::{ListenPoint, Listened, Preset, Supervisor};
-use crate::model::TrackId;
+use crate::model::{TrackId, mixer::InsertInstance};
 
 use super::voice::{self, Hears, Speech, Synth};
 
@@ -15,6 +15,10 @@ pub type Ears = Arc<dyn Fn(ListenPoint, f32) -> Result<Listened, String> + Send 
 
 /// What the engine answers about the instrument on a track.
 pub type Asks<T> = Arc<dyn Fn(TrackId, &str) -> Result<T, String> + Send + Sync>;
+/// Read the state of an instrument, optionally bound to its project and allocation.
+pub type ReadState = Arc<
+    dyn Fn(TrackId, &str, Option<(u64, &InsertInstance)>) -> Result<Vec<u8>, String> + Send + Sync,
+>;
 /// What the engine is given for the instrument on a track, for the project
 /// of an epoch if one is named.
 pub type PluginWrite<T> =
@@ -30,7 +34,7 @@ const NO_ENGINE: &str = "the app runs without an audio device";
 pub struct Outside {
     pub ears: Ears,
     /// An instrument's complete sound, as its plugin saves it.
-    pub state: Asks<Vec<u8>>,
+    pub state: ReadState,
     /// Put such a sound into the instrument on a track.
     pub set_state: PluginWrite<Vec<u8>>,
     /// The presets the instrument on a track ships with.
@@ -58,8 +62,8 @@ impl Outside {
         let speaks = supervisor.clone();
         Outside {
             ears: ears(supervisor),
-            state: Arc::new(move |track, plugin| match &reads {
-                Some(supervisor) => supervisor.state_for(track, plugin),
+            state: Arc::new(move |track, plugin, owner| match &reads {
+                Some(supervisor) => supervisor.instrument_state(track, plugin, owner),
                 None => Err(format!("{NO_ENGINE}, so no plugin runs")),
             }),
             set_state: Arc::new(move |track, plugin, state, epoch| match &writes {

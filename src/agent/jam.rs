@@ -430,24 +430,110 @@ pub fn launch(scene: SceneId, scene_name: &str, bars: u32) -> Transaction {
     }
 }
 
+/// The tracks and style a dismissal was staged against. A name can return to
+/// the same tracks after a release and hire, with fresh assignments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dismissal {
+    name: String,
+    tracks: Vec<(TrackId, Option<Arc<()>>)>,
+    style: Option<String>,
+}
+
+impl Dismissal {
+    pub(super) fn new(project: &Project, player: &str) -> Self {
+        Self {
+            name: player.to_owned(),
+            tracks: project
+                .tracks
+                .iter()
+                .filter(|t| t.owner.as_deref() == Some(player))
+                .map(|t| (t.id, Some(t.assignment.clone())))
+                .collect(),
+            style: project.styles.get(player).cloned(),
+        }
+    }
+
+    /// Assignments made in this turn get their live identity in its commit.
+    pub(super) fn staged_assignments(&mut self, original: &[Arc<Track>], final_project: &Project) {
+        for (id, assignment) in &mut self.tracks {
+            if let Some(staged) = assignment
+                && final_project
+                    .track(*id)
+                    .is_some_and(|t| Arc::ptr_eq(staged, &t.assignment))
+                && !original
+                    .iter()
+                    .any(|t| t.id == *id && Arc::ptr_eq(staged, &t.assignment))
+            {
+                *assignment = None;
+            }
+        }
+    }
+
+    pub(super) fn remap(&mut self, ids: &BTreeMap<u64, u64>) {
+        for (id, _) in &mut self.tracks {
+            if let Some(&new) = ids.get(&u64::from(id.0)) {
+                id.0 = new as u32;
+            }
+        }
+    }
+
+    pub(super) fn bind_assignments(&mut self, committed: &[Arc<Track>]) {
+        for (id, assignment) in &mut self.tracks {
+            if assignment.is_none()
+                && let Some(t) = committed
+                    .iter()
+                    .find(|t| t.id == *id && t.owner.as_deref() == Some(&self.name))
+            {
+                *assignment = Some(t.assignment.clone());
+            }
+        }
+    }
+
+    pub(super) fn matches(&self, project: &Project) -> bool {
+        project.styles.get(&self.name) == self.style.as_ref()
+            && project
+                .tracks
+                .iter()
+                .filter(|t| t.owner.as_deref() == Some(&self.name))
+                .count()
+                == self.tracks.len()
+            && self.tracks.iter().all(|(id, assignment)| {
+                project.track(*id).is_some_and(|t| {
+                    t.owner.as_deref() == Some(&self.name)
+                        && assignment
+                            .as_ref()
+                            .is_some_and(|owner| Arc::ptr_eq(owner, &t.assignment))
+                })
+            })
+    }
+
+    pub(super) fn transaction(&self) -> Option<Transaction> {
+        let mut cmds: Vec<Command> = self
+            .tracks
+            .iter()
+            .map(|(track, _)| Command::SetOwner {
+                track: *track,
+                owner: None,
+            })
+            .collect();
+        if self.style.is_some() {
+            cmds.push(Command::SetStyle {
+                player: self.name.clone(),
+                style: None,
+            });
+        }
+        (!cmds.is_empty()).then(|| Transaction {
+            author: Author::Agent(self.name.clone()),
+            label: format!("{} leaves the band", self.name),
+            at: At::Now,
+            cmds,
+        })
+    }
+}
+
 /// A dismissed player gives its tracks back: only an owner can.
 pub fn release(project: &Project, player: &str) -> Option<Transaction> {
-    let mut cmds: Vec<Command> = tracks_of(project, player)
-        .into_iter()
-        .map(|track| Command::SetOwner { track, owner: None })
-        .collect();
-    if project.styles.contains_key(player) {
-        cmds.push(Command::SetStyle {
-            player: player.into(),
-            style: None,
-        });
-    }
-    (!cmds.is_empty()).then(|| Transaction {
-        author: Author::Agent(player.into()),
-        label: format!("{player} leaves the band"),
-        at: At::Now,
-        cmds,
-    })
+    Dismissal::new(project, player).transaction()
 }
 
 #[cfg(test)]
