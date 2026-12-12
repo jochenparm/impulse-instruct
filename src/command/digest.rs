@@ -145,6 +145,9 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(at) => format!("added {plugin} to {} at {at}", strip_name(*strip)),
             None => format!("added {plugin} to {}", strip_name(*strip)),
         },
+        Command::AddMidiEffect { track, plugin, .. } => {
+            format!("added MIDI effect {plugin} to {}", track_name(*track))
+        }
         Command::RemoveInsert { insert } => format!("removed {}", insert_name(*insert)),
         Command::MoveInsert { insert, to } => {
             format!("moved {} to place {to}", insert_name(*insert))

@@ -81,6 +81,48 @@ fn check_gain(gain: f32) -> Result<(), Refusal> {
     }
 }
 
+/// Keep one ordered chain. The instrument sits between its two groups.
+fn insert_position(inserts: &[Insert], midi: bool, at: Option<u32>) -> usize {
+    let split = inserts.partition_point(|i| i.midi_effect);
+    let requested = at.map_or(inserts.len(), |at| at as usize);
+    if midi {
+        requested.min(split)
+    } else {
+        requested.clamp(split, inserts.len())
+    }
+}
+
+fn add_effect(
+    mut project: Project,
+    author: &Author,
+    strip: StripRef,
+    plugin: &str,
+    at: Option<u32>,
+    midi_effect: bool,
+) -> Result<(Project, Option<Created>), Refusal> {
+    writable_strip(&project, author, strip)?;
+    let inserts = project.inserts(strip).unwrap_or_default();
+    if inserts.len() >= MAX_INSERTS {
+        return invalid(format!("a chain holds at most {MAX_INSERTS} inserts"));
+    }
+    let at = insert_position(inserts, midi_effect, at);
+    let id = InsertId(project.next_id);
+    project.next_id += 1;
+    let insert = Insert {
+        allocation: Default::default(),
+        id,
+        midi_effect,
+        plugin: plugin.to_owned(),
+        params: Default::default(),
+        bypass: false,
+    };
+    let project = edit_inserts(project, strip, |inserts| {
+        inserts.insert(at, insert);
+        Ok(())
+    })?;
+    Ok((project, Some(Created::Insert(id))))
+}
+
 /// Apply one of the mixer's commands.
 pub(super) fn apply(
     mut project: Project,
@@ -90,26 +132,17 @@ pub(super) fn apply(
     let mut created = None;
     match cmd {
         Command::AddInsert { strip, plugin, at } => {
-            writable_strip(&project, author, *strip)?;
-            let inserts = project.inserts(*strip).unwrap_or_default();
-            if inserts.len() >= MAX_INSERTS {
-                return invalid(format!("a chain holds at most {MAX_INSERTS} inserts"));
-            }
-            let at = at.map_or(inserts.len(), |at| (at as usize).min(inserts.len()));
-            let id = InsertId(project.next_id);
-            project.next_id += 1;
-            let insert = Insert {
-                allocation: Default::default(),
-                id,
-                plugin: plugin.clone(),
-                params: Default::default(),
-                bypass: false,
-            };
-            project = edit_inserts(project, *strip, |inserts| {
-                inserts.insert(at, insert);
-                Ok(())
-            })?;
-            created = Some(Created::Insert(id));
+            return add_effect(project, author, *strip, plugin, *at, false);
+        }
+        Command::AddMidiEffect { track, plugin, at } => {
+            return add_effect(
+                project,
+                author,
+                StripRef::Track { track: *track },
+                plugin,
+                *at,
+                true,
+            );
         }
         Command::RemoveInsert { insert } => {
             let (strip, at) = writable_insert(&project, author, *insert)?;
@@ -125,7 +158,8 @@ pub(super) fn apply(
             let (strip, at) = writable_insert(&project, author, *insert)?;
             project = edit_inserts(project, strip, |inserts| {
                 let moved = inserts.remove(at);
-                inserts.insert((*to as usize).min(inserts.len()), moved);
+                let at = insert_position(inserts, moved.midi_effect, Some(*to));
+                inserts.insert(at, moved);
                 Ok(())
             })?;
         }

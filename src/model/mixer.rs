@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{StripMix, TrackId};
 
-/// Inserts one chain holds at most, after its instrument if it has one.
+/// A track's MIDI and audio effects share this budget.
 pub const MAX_INSERTS: usize = 7;
 
 #[derive(
@@ -40,6 +40,9 @@ impl std::fmt::Display for BusId {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Insert {
     pub id: InsertId,
+    /// MIDI effects precede the instrument. Older projects have only audio effects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub midi_effect: bool,
     /// Clones, including Undo snapshots, share the allocation. Its unit value
     /// keeps structural equality independent of the runtime plugin instance.
     #[serde(skip)]

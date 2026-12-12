@@ -51,6 +51,14 @@ fn add_insert(strip: StripRef, plugin: &str, at: Option<u32>) -> Command {
     }
 }
 
+fn midi(plugin: &str, at: Option<u32>) -> Command {
+    Command::AddMidiEffect {
+        track: TRACK,
+        plugin: plugin.into(),
+        at,
+    }
+}
+
 fn plugins(session: &Session, strip: StripRef) -> Vec<String> {
     let inserts = session.project.inserts(strip).unwrap();
     inserts.iter().map(|i| i.plugin.clone()).collect()
@@ -89,6 +97,84 @@ fn inserts_go_where_asked_and_a_chain_holds_seven() {
         matches!(&refused, Err(Refusal::Invalid(m)) if m.contains("at most 7")),
         "{refused:?}"
     );
+}
+
+#[test]
+fn midi_effects_stay_before_audio_effects_and_share_the_strip_budget() {
+    let track = StripRef::Track { track: TRACK };
+    let from_json: Command =
+        serde_json::from_str(r#"{"cmd":"add_midi_effect","track":0,"plugin":"arp"}"#).unwrap();
+    let mut s = user(
+        session(),
+        vec![
+            add_insert(track, "eq", None),
+            from_json,
+            midi("chord", Some(0)),
+            add_insert(track, "amp", Some(0)),
+        ],
+    )
+    .session;
+    assert_eq!(plugins(&s, track), ["chord", "arp", "amp", "eq"]);
+    s = user(
+        s,
+        vec![
+            Command::MoveInsert {
+                insert: InsertId(4),
+                to: 99,
+            },
+            Command::MoveInsert {
+                insert: InsertId(2),
+                to: 0,
+            },
+            Command::BypassInsert {
+                insert: InsertId(3),
+                bypass: true,
+            },
+        ],
+    )
+    .session;
+    assert_eq!(plugins(&s, track), ["arp", "chord", "eq", "amp"]);
+    let chain = s.project.inserts(track).unwrap();
+    assert!(chain[0].bypass && chain[0].midi_effect && chain[1].midi_effect);
+    assert!(!chain[2].midi_effect && !chain[3].midi_effect);
+    let saved = serde_json::to_value(chain).unwrap();
+    assert_eq!(saved[1]["midi_effect"], true);
+    assert!(saved[2].get("midi_effect").is_none());
+    let reopened: Vec<crate::model::Insert> = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened, chain);
+    let full = user(s, (0..3).map(|_| midi("more", None)).collect());
+    let refused = run(full.session, Author::User, vec![midi("eighth", None)]);
+    assert!(matches!(refused, Err(Refusal::Invalid(m)) if m.contains("at most 7")));
+}
+
+#[test]
+fn a_saved_chain_cannot_run_midi_after_audio_or_on_an_audio_bus() {
+    let mut p = user(
+        session(),
+        vec![
+            midi("chord", None),
+            add_insert(StripRef::Track { track: TRACK }, "amp", None),
+            Command::AddBus {
+                name: "echo".into(),
+            },
+        ],
+    )
+    .session
+    .project;
+    let check = crate::command::check::check;
+    check(&p).unwrap();
+    std::sync::Arc::make_mut(&mut p.tracks[0])
+        .inserts
+        .swap(0, 1);
+    assert!(check(&p).unwrap_err().contains("precede"));
+    let effect = std::sync::Arc::make_mut(&mut p.tracks[0])
+        .inserts
+        .pop()
+        .unwrap();
+    p.master.inserts.push(effect);
+    assert!(check(&p).unwrap_err().contains("only a track"));
+    std::sync::Arc::make_mut(&mut p.buses[0]).inserts = std::mem::take(&mut p.master.inserts);
+    assert!(check(&p).unwrap_err().contains("only a track"));
 }
 
 #[test]
@@ -142,6 +228,10 @@ fn a_locked_track_refuses_its_inserts_but_the_master_is_everyones() {
     )
     .session;
     let agent = || Author::Agent("Producer".into());
+    assert_eq!(
+        run(s.clone(), agent(), vec![midi("arp", None)]).unwrap_err(),
+        Refusal::Locked(LockTarget::Track(TRACK))
+    );
     let on_track = add_insert(StripRef::Track { track: TRACK }, "eq", None);
     assert_eq!(
         run(s.clone(), agent(), vec![on_track]).unwrap_err(),

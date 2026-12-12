@@ -189,17 +189,24 @@ pub enum Command {
         mute: Option<bool>,
         solo: Option<bool>,
     },
-    /// Add an effect plugin (a key from the plugin list) to a strip's chain
-    /// at position `at` (default: the end); a chain holds at most 7.
+    /// Add an audio effect after the instrument. A strip holds at most seven
+    /// effects. Positions count all effects, starting with the MIDI effects.
     AddInsert {
         strip: StripRef,
+        plugin: String,
+        at: Option<u32>,
+    },
+    /// Add a MIDI effect before the instrument. By default it follows the
+    /// track's other MIDI effects. The plugin key comes from the plugin list.
+    AddMidiEffect {
+        track: TrackId,
         plugin: String,
         at: Option<u32>,
     },
     RemoveInsert {
         insert: InsertId,
     },
-    /// Move an insert to position `to` in its chain.
+    /// Move an insert to position `to` on its own side of the instrument.
     MoveInsert {
         insert: InsertId,
         to: u32,
@@ -1614,6 +1621,7 @@ pub fn apply(
             perf.record = *track;
         }
         Command::AddInsert { .. }
+        | Command::AddMidiEffect { .. }
         | Command::RemoveInsert { .. }
         | Command::MoveInsert { .. }
         | Command::BypassInsert { .. }
