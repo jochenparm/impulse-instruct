@@ -62,6 +62,25 @@ struct Press {
     pos: Pos2,
 }
 
+impl Press {
+    fn open(mut self, widget: Id, project: &Project, target: Target) -> Open {
+        // A pending Timeline receipt can keep placements selected after their tracks disappear.
+        // Use the visible items for commands and keep the pending selection for the workspace.
+        let mut selection = self.selection.clone();
+        selection.retain_live_items(project, true);
+        target.select(&mut selection);
+        target.select(&mut self.selection);
+        Open {
+            widget,
+            epoch: self.epoch,
+            clipboard: self.clipboard,
+            project: Arc::new(project.clone()),
+            selection,
+            workspace_selection: self.selection,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Open {
     widget: Id,
@@ -69,6 +88,7 @@ pub(super) struct Open {
     clipboard: clipboard::Kind,
     project: Arc<Project>,
     selection: EditSelection,
+    workspace_selection: EditSelection,
 }
 
 impl Open {
@@ -205,22 +225,11 @@ pub(super) fn show(
 ) {
     let ctx = &response.ctx;
     if (response.is_pointer_button_down_on() || response.secondary_clicked())
-        && let Some(mut press) = ctx.data(|d| d.get_temp::<Press>(source_id()))
+        && let Some(press) = ctx.data(|d| d.get_temp::<Press>(source_id()))
         && let Some(target) = target(press.pos)
     {
-        target.select(&mut press.selection);
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                open_id(),
-                Open {
-                    widget: response.id,
-                    epoch: press.epoch,
-                    clipboard: press.clipboard,
-                    project: Arc::new(project.clone()),
-                    selection: press.selection,
-                },
-            )
-        });
+        let open = press.open(response.id, project, target);
+        ctx.data_mut(|d| d.insert_temp(open_id(), open));
     }
     egui::Popup::context_menu(response).show(|ui| {
         let Some(open) = ctx
@@ -267,9 +276,13 @@ pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
     if open.epoch != view.epoch() || !open.matches(current) {
         return;
     }
-    workspace.timeline.follow_empty_lane_cursor(&open.selection);
-    workspace.selection = open.selection.clone();
     match action {
+        None => {
+            workspace
+                .timeline
+                .follow_empty_lane_cursor(&open.workspace_selection);
+            workspace.selection = open.workspace_selection;
+        }
         Some(Action::Copy) => {
             workspace.clipboard.copy_at(&open.project, &open.selection);
         }
@@ -285,3 +298,6 @@ pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;
