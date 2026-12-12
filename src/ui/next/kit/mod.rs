@@ -12,6 +12,7 @@ mod tests;
 
 use super::tokens;
 use crate::ui::probe;
+pub(super) use click_input::press_serial;
 use egui::{
     Button, Color32, Id, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     WidgetInfo, vec2,

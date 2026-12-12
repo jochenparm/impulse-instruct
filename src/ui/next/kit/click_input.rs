@@ -11,6 +11,13 @@ struct ClickInput {
     painted: Vec<(Rect, Id, u64)>,
     pending: VecDeque<(Event, Option<Origin>)>,
     held: bool,
+    press_serial: u64,
+}
+
+/// Consecutive presses differ by one even when two clicks arrive in one frame.
+/// A cancellation leaves a gap so a double-click cannot span a focus change.
+pub(in crate::ui::next) fn press_serial(ctx: &Context) -> u64 {
+    ctx.plugin_or_default::<ClickInput>().lock().press_serial
 }
 
 /// The native layer, widgets and semantic targets under a deferred press.
@@ -296,6 +303,24 @@ impl Plugin for ClickInput {
             .any(|e| cancels(e) || primary(e) == Some(false))
         {
             self.held = false;
+        }
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut Ui) {
+        if ui.ctx().viewport_id() == ViewportId::ROOT {
+            // Count the events actually delivered after the input hooks split a batch,
+            // including presses on widgets that don't use a double-click action.
+            ui.input(|i| {
+                if !i.focused && !self.focus_loss_queued() {
+                    self.press_serial += 1;
+                }
+                for event in &i.events {
+                    if cancels(event) || matches!(event, Event::PointerButton { pressed: true, .. })
+                    {
+                        self.press_serial += 1;
+                    }
+                }
+            });
         }
     }
 
