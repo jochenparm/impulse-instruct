@@ -2678,16 +2678,16 @@ impl Conductor {
             .into_iter()
             .partition::<VecDeque<_>, _>(is_stopped);
         self.pending = waiting;
+        if self.pending.is_empty() {
+            self.pending_bar = None;
+        }
+        self.publish();
         for Queued { tx, reply, .. } in stopped {
             log::warn!("{} refused ({}): {STOPPED}", tx.author, tx.label);
             if let Some(reply) = reply {
                 let _ = reply.send(Err(Refusal::Invalid(STOPPED.into())));
             }
         }
-        if self.pending.is_empty() {
-            self.pending_bar = None;
-        }
-        self.publish();
     }
 
     fn retire_bar(&mut self, playing: bool, tick: f64) -> bool {
