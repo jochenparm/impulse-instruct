@@ -171,6 +171,57 @@ fn pasting_an_intersection_keeps_relative_silence_offsets_and_shared_material() 
 }
 
 #[test]
+fn pasting_a_shortened_clip_keeps_later_device_automation() {
+    let src = apply(
+        source(),
+        vec![Command::SetClipLength {
+            clip: CLIP,
+            len: 480,
+        }],
+    );
+    let mut selection = EditSelection::default();
+    selection.time(vec![TRACK], 480, 960);
+    let copied = Payload::copy(&src.project, &selection.items).unwrap();
+    selection.timeline_cursor(TRACK, 3840);
+    let pasted = apply(src.clone(), copied.plan(&src.project, &selection).unwrap());
+    let clip = pasted.project.tracks[0].clips.last().unwrap();
+    assert_ne!(clip.id, CLIP);
+    assert_eq!(clip.len, 480);
+    assert_eq!(
+        clip.automation,
+        src.project.clip(CLIP).unwrap().1.automation
+    );
+}
+
+#[test]
+fn pasting_points_keeps_the_hidden_tail_without_extending_to_it() {
+    let src = apply(
+        source(),
+        vec![Command::SetClipLength {
+            clip: CLIP,
+            len: 360,
+        }],
+    );
+    let target = src.project.clip(CLIP).unwrap().1.automation[0].target;
+    for (tick, len) in [(240, 360), (400, 401)] {
+        let mut selection = EditSelection::default();
+        selection.points(TRACK, CLIP, target, tick, BTreeSet::from([120]));
+        let points = Payload::copy(&src.project, &selection.items).unwrap();
+        let pasted = apply(src.clone(), points.plan(&src.project, &selection).unwrap());
+        let clip = pasted.project.clip(CLIP).unwrap().1;
+        assert_eq!(clip.len, len);
+        assert_eq!(
+            clip.automation[0]
+                .points
+                .iter()
+                .map(|p| (p.tick, p.value))
+                .collect::<Vec<_>>(),
+            [(120, 0.25), (tick, 0.25), (480, 0.75)]
+        );
+    }
+}
+
+#[test]
 fn note_and_point_pastes_shift_material_preserve_neighbours_and_respect_locks() {
     let s = source();
     let mut selected = EditSelection::default();
