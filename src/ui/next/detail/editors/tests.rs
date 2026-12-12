@@ -100,6 +100,7 @@ fn clip_frame(
         clip,
         track,
         bar: 3840,
+        key: view.session.project.key,
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,

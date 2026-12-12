@@ -54,6 +54,7 @@ impl Viewport {
         ctx: &super::ClipView<'_>,
         zoom: &mut f32,
         pitch: bool,
+        folded: Option<&[u8]>,
     ) -> Axis {
         let len = ctx.clip.len;
         let mut axis = Axis::new(self.first, *zoom, ctx.bar, len);
@@ -75,7 +76,14 @@ impl Viewport {
                 self.pitch_scroll += delta.y / super::tokens::SPACE_LG;
                 let rows = self.pitch_scroll.trunc();
                 self.pitch_scroll -= rows;
-                self.low = (i32::from(self.low) + rows as i32).clamp(0, 127) as u8;
+                if rows != 0.0 {
+                    self.low = if let Some(pitches) = folded {
+                        let index = pitches.partition_point(|p| *p < self.low) as i32;
+                        pitches[(index + rows as i32).clamp(0, pitches.len() as i32 - 1) as usize]
+                    } else {
+                        (i32::from(self.low) + rows as i32).clamp(0, 127) as u8
+                    };
+                }
             }
             let pan = if pitch { delta.x } else { delta.x + delta.y };
             axis = Axis::new(
@@ -156,44 +164,61 @@ pub(super) fn primary_press(response: &Response) -> Option<Pos2> {
     })
 }
 
-pub(super) struct Rows {
+pub(super) struct Rows<'a> {
+    folded: Option<&'a [u8]>,
     pub area: Rect,
     pub count: u8,
     pub low: u8,
 }
-impl Rows {
+impl<'a> Rows<'a> {
     pub fn new(area: Rect, low: u8) -> Self {
         Self::sized(area, low, super::tokens::SPACE_LG)
     }
     /// As many rows of about `row` points as fill the area.
     pub fn sized(area: Rect, low: u8, row: f32) -> Self {
-        let count = (area.height() / row).round().clamp(1.0, 128.0) as u8;
+        Self::for_pitches(area, low, row, None)
+    }
+    pub fn for_pitches(area: Rect, low: u8, row: f32, pitches: Option<&'a [u8]>) -> Self {
+        let total = pitches.map_or(128, <[u8]>::len);
+        let count = (area.height() / row).round().clamp(1.0, total as f32) as u8;
+        let first = pitches
+            .map_or(usize::from(low), |all| all.partition_point(|p| *p < low))
+            .min(total - usize::from(count));
+        let folded = pitches.map(|all| &all[first..first + usize::from(count)]);
         Self {
             area,
+            low: folded.map_or(first as u8, |rows| rows[0]),
             count,
-            low: low.min(128 - count),
+            folded,
         }
     }
+    fn pitch_at(&self, row: u8) -> u8 {
+        self.folded
+            .map_or_else(|| self.low + row, |all| all[usize::from(row)])
+    }
     pub fn pitch(&self, point: Pos2) -> u8 {
-        self.low
-            + (((self.area.bottom() - point.y) / self.area.height() * f32::from(self.count)) as u8)
-                .min(self.count - 1)
+        let row =
+            ((self.area.bottom() - point.y) / self.area.height() * f32::from(self.count)) as u8;
+        self.pitch_at(row.min(self.count - 1))
     }
     /// Each visible pitch with its row, lowest first.
     pub fn iter(&self) -> impl Iterator<Item = (u8, Rect)> + '_ {
-        (self.low..=self.low + self.count - 1).filter_map(|p| Some((p, self.rect(p)?)))
+        (0..self.count).map(|row| (self.pitch_at(row), self.row_rect(row)))
     }
     pub fn rect(&self, pitch: u8) -> Option<Rect> {
-        let row = pitch.checked_sub(self.low)?;
-        if row >= self.count {
-            return None;
-        }
+        let row = match self.folded {
+            Some(pitches) => pitches.binary_search(&pitch).ok()? as u8,
+            None => pitch.checked_sub(self.low)?,
+        };
+        (row < self.count).then(|| self.row_rect(row))
+    }
+    fn row_rect(&self, row: u8) -> Rect {
         let height = self.area.height() / f32::from(self.count);
         let bottom = self.area.bottom() - f32::from(row) * height;
-        Some(Rect::from_min_max(
+        Rect::from_min_max(
             egui::pos2(self.area.left(), bottom - height),
             egui::pos2(self.area.right(), bottom),
-        ))
+        )
     }
 }
 
@@ -207,6 +232,31 @@ mod tests {
         assert_eq!(a.first + a.span * 0.25, b.first + b.span * 0.25);
         assert_eq!(b.zoomed(1.0, 0.125, 3840, 15360).first, 0.0);
     }
+    #[test]
+    fn folded_rows_round_trip_every_scale_at_both_ends_of_the_keyboard() {
+        let area = Rect::from_min_max(egui::pos2(24.0, 30.0), egui::pos2(400.0, 174.0));
+        for &scale in crate::music::Scale::all() {
+            for root in 0..12 {
+                let pitches = crate::music::scale_notes(root, scale);
+                for low in [0, 49, 126] {
+                    let rows = Rows::for_pitches(area, low, 12.0, Some(&pitches));
+                    let shown: Vec<_> = rows
+                        .iter()
+                        .map(|(pitch, rect)| {
+                            assert_eq!(rows.pitch(rect.center()), pitch);
+                            assert_eq!(rows.rect(pitch), Some(rect));
+                            pitch
+                        })
+                        .collect();
+                    assert!(pitches.windows(shown.len()).any(|window| window == shown));
+                    for pitch in 0..128 {
+                        assert_eq!(rows.rect(pitch).is_some(), shown.contains(&pitch));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn row_centres_round_trip_at_the_top_of_the_midi_range() {
         let area = Rect::from_min_max(egui::pos2(24.0, 30.0), egui::pos2(400.0, 174.0));

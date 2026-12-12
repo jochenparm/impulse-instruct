@@ -67,7 +67,7 @@ impl Automation {
         if !area.is_positive() {
             return;
         }
-        let axis = view.navigate(&response, area, ctx, zoom, false);
+        let axis = view.navigate(&response, area, ctx, zoom, false, None);
         control(
             response.clone(),
             &ctx.id("automation.graph"),
