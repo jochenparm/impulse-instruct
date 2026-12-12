@@ -1,7 +1,7 @@
 //! Push-to-talk capture and session spend for the window.
 
 use crossbeam_channel::Receiver;
-use egui::Ui;
+use egui::{PointerButton, Response, Ui};
 
 use super::next::kit::shortcuts::TALK;
 
@@ -13,6 +13,7 @@ pub(super) struct Talk {
     take: Option<Capture>,
     held: bool,
     key_held: bool,
+    pointer_button: Option<PointerButton>,
     pub(super) error: String,
 }
 
@@ -51,6 +52,38 @@ fn talk_key_held(input: &egui::InputState, was_held: bool, key_allowed: bool) ->
             .unwrap_or(was_held)
 }
 
+/// A different button's release can end egui's drag while the original press is still down.
+fn talk_pointer_button(talk: &Response, owner: Option<PointerButton>) -> Option<PointerButton> {
+    if !talk.enabled() {
+        return None;
+    }
+    if let Some(owner) = owner {
+        return talk
+            .ctx
+            .input(|i| i.pointer.button_down(owner))
+            .then_some(owner);
+    }
+    if !talk.is_pointer_button_down_on() {
+        return None;
+    }
+    let rect = talk
+        .ctx
+        .layer_transform_to_global(talk.layer_id)
+        .unwrap_or_default()
+        * talk.interact_rect;
+    talk.ctx.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                ..
+            } if rect.contains(*pos) && i.pointer.button_down(*button) => Some(*button),
+            _ => None,
+        })
+    })
+}
+
 impl Talk {
     /// Capture while held and give the clip back on release.
     pub(super) fn press(
@@ -65,7 +98,8 @@ impl Talk {
         let key_allowed = ui.memory(|m| m.is_above_modal_layer(talk.layer_id));
         self.key_held =
             ui.is_enabled() && ui.input(|i| talk_key_held(i, self.key_held, key_allowed));
-        let held = ui.is_enabled() && (talk.is_pointer_button_down_on() || self.key_held);
+        self.pointer_button = talk_pointer_button(&talk, self.pointer_button);
+        let held = self.pointer_button.is_some() || self.key_held;
         match (held, self.take.take()) {
             // Pressed: open the microphone, once.
             (true, None) if !self.held => match capture::start(None) {
