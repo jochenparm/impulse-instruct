@@ -110,6 +110,33 @@ function returns.
 
 ---
 
+## Edits that outlive what they were aimed at
+
+Most defects found in review are one of four kinds. Check each change that sends
+an edit from the window, an agent or the API against them before handing it over.
+
+1. **A press must stay with what was pressed.** Capture the target when the
+   pointer goes down (the displayed item, its identity and the project's epoch),
+   not on the first change or at release. If the target is replaced while the
+   button is held, cancel the gesture; do not apply it to what is shown at
+   release. This covers buttons, sliders, knobs, drags, Extend, Stop and Jam.
+2. **An edit checks its target where it lands.** The window's view can be older
+   than the conductor's project. Bind the edit to the epoch it was prepared in
+   (`Handle::in_epoch`, `submit_in`) and let the conductor check the fields it
+   depends on at application (`submit_checked`, `submit_device_edit`,
+   `submit_expecting`), also for changes queued to a bar line.
+3. **Identity is not a number.** Track, clip, insert and send ids can be reused
+   after an undo. Where a replacement must not inherit state or edits of the
+   original, compare allocation identity (the `allocation` handles in
+   `src/model/`, `is_new_since`), not ids.
+4. **Only the newest answer may show.** A reply, refusal or completion that
+   arrives after a newer request was made must not replace that request's
+   outcome; drop or retire what the earlier request was waiting for when a new
+   one starts.
+
+Write the test in the order that breaks it: press, replace or reopen, then
+release or deliver; a test in the ordinary order passes either way.
+
 ## Every pure function gets a test
 
 Pure functions need no mocks or fixtures:
