@@ -11,7 +11,8 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::*;
-use crate::command::{Session, apply_tx};
+use crate::agent::schedule::{Directive, JamClock, JamState, Work};
+use crate::command::{At, Session, Transaction, apply_tx};
 use crate::conductor::spawn;
 use crate::model::SceneId;
 
