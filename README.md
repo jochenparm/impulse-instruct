@@ -113,7 +113,6 @@ Kapellmeister is at 0.9. What it does not do:
 - Plugins that only process MIDI are not hosted, and sends are after the fader only.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
 - Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.
-- After loading a plugin state or preset, Undo on the first knob movement in the plugin's own window can return to an inferred value if the project had no earlier value for that knob.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
 - Only one Kapellmeister can start with a given data folder at a time. Close it before starting another instance there.

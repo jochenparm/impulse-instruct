@@ -1088,8 +1088,10 @@ impl Slot {
     fn request(&mut self, request: Request, blob: &[u8]) -> Result<(Reply, Vec<u8>), String> {
         let replaces = matches!(request, Request::LoadPreset { .. })
             || matches!(request, Request::SetState) && !blob.is_empty();
-        let result = self.helper()?.request(request, blob);
-        let reply = result.map_err(|e| {
+        let result = self
+            .helper()?
+            .request_with_params_after_load(request, blob, replaces);
+        let (reply, blob) = result.map_err(|e| {
             if e.kind() == std::io::ErrorKind::Other {
                 // `Reply::Err` from the plugin: the helper is fine.
                 e.to_string()
@@ -1098,11 +1100,25 @@ impl Slot {
                 format!("{} stopped answering: {e}", self.name)
             }
         })?;
-        if replaces {
+        let reply = if replaces {
             let received = self.helper()?.notices.len();
-            self.discard_native_edits(received);
+            self.accept_replacement(reply, received)
+        } else {
+            reply
+        };
+        Ok((reply, blob))
+    }
+
+    fn accept_replacement(&mut self, reply: Reply, received: usize) -> Reply {
+        self.discard_native_edits(received);
+        if let Reply::Params { params } = reply {
+            // This bank was read before the helper serviced another editor event.
+            self.parameters = Arc::new(Parameters::new(self.plugin.clone(), params));
+            self.scanned_edits = Some(Vec::new());
+            Reply::Ok
+        } else {
+            reply
         }
-        Ok(reply)
     }
 
     fn open_editor(&mut self, title: String, restored: bool) -> Result<(), String> {
@@ -1419,7 +1435,9 @@ impl Slot {
         self.saved = Some(state.to_vec());
         self.loaded_at = Some(Instant::now());
         self.applied.clear();
-        self.refresh_parameters();
+        if self.scanned_edits.is_none() {
+            self.refresh_parameters();
+        }
         Ok(())
     }
 
@@ -2429,7 +2447,11 @@ impl State {
         // A plugin can normalize a supplied patch; an empty SetState is a helper no-op.
         slot.dirty_since = Some(Instant::now());
         let (_, state) = slot.request(Request::GetState, &[])?;
-        slot.refresh_parameters();
+        // GetState can flush editor edits made just after the load. A rescan
+        // pairs each queued edit with its start in the load-time bank.
+        if slot.scanned_edits.is_none() || !slot.helper()?.notices.is_empty() {
+            slot.refresh_parameters();
+        }
         if !same_snapshot(view, &self.conductor.view()) {
             // The helper has changed, but these bytes cannot be attached to a
             // different snapshot. Re-read if this helper survives the next sync.
@@ -3243,8 +3265,17 @@ mod settled_tests {
         assert_eq!(slot.parameters.current(1), Some(0.375));
     }
 
+    // Older helpers acknowledge a replacement without reporting parameter values.
+    fn load_without_parameter_values(slot: &mut Slot, state: &[u8]) {
+        let helper = slot.helper().unwrap();
+        let (reply, _) = helper.request(Request::SetState, state).unwrap();
+        let received = helper.notices.len();
+        assert_eq!(reply, Reply::Ok);
+        assert_eq!(slot.accept_replacement(reply, received), Reply::Ok);
+    }
+
     #[test]
-    fn a_native_gesture_seen_by_the_replacement_parameter_scan_reaches_the_project() {
+    fn a_native_gesture_seen_by_the_legacy_replacement_scan_keeps_the_project_override() {
         use crate::command::{At, Author, Session, Transaction, apply_tx};
         let Some(mut slot) = sine_slot() else {
             return;
@@ -3278,9 +3309,9 @@ mod settled_tests {
         slot.refresh_parameters();
         assert!(slot.parameters.preview(1, 0.75));
         let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
-        slot.request(Request::SetState, &state).unwrap();
-        // The helper has replied to the replacement. Its next parameter read
-        // already reflects the final value reported by this new gesture.
+        load_without_parameter_values(&mut slot, &state);
+        // The first parameter read after the acknowledgement already reflects
+        // the final value reported by this new gesture.
         let notices = &mut slot.helper.as_mut().unwrap().notices;
         for edit in [Edit::Begin, Edit::Value(0.75), Edit::End] {
             notices.push_back(Notice::ParamEdit { id: 1, edit });
@@ -3344,7 +3375,7 @@ mod settled_tests {
         for second_ends in [true, false] {
             slot.start_cursor(source.cursor_revision).unwrap();
             let state = [0.75f64.to_le_bytes(), 0.0f64.to_le_bytes()].concat();
-            slot.request(Request::SetState, &state).unwrap();
+            load_without_parameter_values(&mut slot, &state);
             let notices = &mut slot.helper.as_mut().unwrap().notices;
             for edit in [
                 Edit::Begin,
@@ -3482,5 +3513,9 @@ mod settled_tests {
         assert_eq!(empty.bytes.as_deref(), Some([].as_slice()));
         assert!(empty.deferred.is_none());
         assert_eq!(large.sequence + 1, empty.sequence);
+    }
+
+    mod native_preset_baseline {
+        include!("../tests/native_preset_baseline.rs");
     }
 }

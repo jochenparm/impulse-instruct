@@ -243,11 +243,16 @@ impl Helper {
             // The app went away mid-frame.
             Err(_) => return Ok(false),
         };
-        let Message::Request { seq, body } = message else {
+        let Message::Request {
+            seq,
+            body,
+            params_after_load,
+        } = message
+        else {
             return Ok(true);
         };
         let quit = body == Request::Quit;
-        let (body, blob) = match self.answer(body, &blob) {
+        let (body, blob) = match self.answer(body, &blob, params_after_load) {
             Ok(answer) => answer,
             Err(message) => (Reply::Err { message }, Vec::new()),
         };
@@ -262,8 +267,22 @@ impl Helper {
             .ok_or_else(|| "no plugin loaded".to_string())
     }
 
-    fn answer(&mut self, request: Request, blob: &[u8]) -> Result<(Reply, Vec<u8>), String> {
+    fn answer(
+        &mut self,
+        request: Request,
+        blob: &[u8],
+        params_after_load: bool,
+    ) -> Result<(Reply, Vec<u8>), String> {
         let plain = |reply| Ok((reply, Vec::new()));
+        let after_load = |plugin: &mut dyn Backend| {
+            plain(if params_after_load {
+                Reply::Params {
+                    params: plugin.params(),
+                }
+            } else {
+                Reply::Ok
+            })
+        };
         match request {
             Request::Hello { protocol, layout } => {
                 if (protocol, layout) != (PROTOCOL, LAYOUT) {
@@ -336,10 +355,11 @@ impl Helper {
             Request::SetState => {
                 // An empty state is a plugin's that keeps none: nothing to load.
                 let plugin = self.loaded()?;
-                if !blob.is_empty() {
-                    plugin.set_state(blob)?;
+                if blob.is_empty() {
+                    return plain(Reply::Ok);
                 }
-                plain(Reply::Ok)
+                plugin.set_state(blob)?;
+                after_load(plugin.as_mut())
             }
             Request::OpenEditor { title, restored } => {
                 self.loaded()?;
@@ -360,8 +380,9 @@ impl Helper {
                 plain(Reply::Presets { presets })
             }
             Request::LoadPreset { id } => {
-                self.loaded()?.load_preset(&id)?;
-                plain(Reply::Ok)
+                let plugin = self.loaded()?;
+                plugin.load_preset(&id)?;
+                after_load(plugin.as_mut())
             }
             Request::Ping => plain(Reply::Pong),
             Request::Quit => plain(Reply::Ok),

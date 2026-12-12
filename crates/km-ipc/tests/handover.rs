@@ -41,6 +41,7 @@ fn spawn_stage(chain: Arc<Chain>, stage: usize, add: f32, quit: Arc<AtomicBool>)
 fn frames_round_trip_with_blob() {
     let message = Message::Request {
         seq: 7,
+        params_after_load: false,
         body: Request::Activate {
             sample_rate: 48_000,
             max_frames: 256,
@@ -81,6 +82,7 @@ fn frames_round_trip_with_blob() {
 fn open_editor_frames_default_missing_restored_to_false() {
     let request = |restored| Message::Request {
         seq: 7,
+        params_after_load: false,
         body: Request::OpenEditor {
             title: "Synth".into(),
             restored,
@@ -99,6 +101,24 @@ fn open_editor_frames_default_missing_restored_to_false() {
         write_frame(&mut frame, &message, &[]).unwrap();
         assert_eq!(read_frame(&mut frame.as_slice()).unwrap().0, message);
     }
+}
+
+#[test]
+fn legacy_load_frames_omit_the_parameter_snapshot_flag() {
+    let legacy = serde_json::json!({"kind":"request","seq":7,"body":{"req":"set_state"}});
+    let request = |params_after_load| Message::Request {
+        seq: 7,
+        body: Request::SetState,
+        params_after_load,
+    };
+    assert_eq!(
+        serde_json::from_value::<Message>(legacy.clone()).unwrap(),
+        request(false)
+    );
+    assert_eq!(serde_json::to_value(request(false)).unwrap(), legacy);
+    let mut opted_in = legacy;
+    opted_in["params_after_load"] = true.into();
+    assert_eq!(serde_json::to_value(request(true)).unwrap(), opted_in);
 }
 
 #[test]

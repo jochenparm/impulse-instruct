@@ -456,7 +456,12 @@ fn a_busy_helper_reloads_and_quits_cleanly() {
     let mut ask = |body: Request| {
         seq += 1;
         let with_chain = matches!(body, Request::Activate { .. });
-        write_frame(&mut ours, &Message::Request { seq, body }, &[]).unwrap();
+        let msg = Message::Request {
+            seq,
+            body,
+            params_after_load: false,
+        };
+        write_frame(&mut ours, &msg, &[]).unwrap();
         if with_chain {
             send_fd(ours.as_fd(), chain_fd.as_fd()).unwrap();
         }

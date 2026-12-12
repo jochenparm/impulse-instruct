@@ -327,7 +327,10 @@ fn state_round_trips_into_a_second_helper() {
             second.request(Request::SetState, b"not a state").is_err(),
             "{plugin:?} took a state that is not one"
         );
-        second.request(Request::SetState, &saved).unwrap();
+        assert_eq!(
+            second.request(Request::SetState, &saved).unwrap().0,
+            Reply::Ok
+        );
         let values: Vec<f64> = params(&mut second).iter().map(|p| p.value).collect();
         assert_eq!(values, [0.75, -1.0], "{plugin:?}");
     }
@@ -360,7 +363,7 @@ fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
         let load = Request::LoadPreset {
             id: quiet.id.clone(),
         };
-        s.helper.request(load, &[]).unwrap();
+        assert_eq!(s.helper.request(load, &[]).unwrap().0, Reply::Ok);
         let values: Vec<f64> = params(&mut s.helper).iter().map(|p| p.value).collect();
         assert_eq!(values, [0.25, 0.0], "{plugin:?}");
         let [left, _] = s.run(&[event(0, EV_NOTE_ON, 69, 1.0)]);
@@ -369,6 +372,52 @@ fn the_quiet_preset_loads_by_its_id_in_a_helper_that_never_listed_it() {
             id: "no such preset".into(),
         };
         assert!(s.helper.request(unknown, &[]).is_err(), "{plugin:?}");
+    }
+}
+
+#[test]
+fn a_replacement_can_return_its_parameters_in_the_load_reply() {
+    for &plugin in ALL {
+        let (mut helper, _) = plugin.load();
+        let initial = params(&mut helper);
+        let state = helper.request(Request::GetState, &[]).unwrap().1;
+        let quiet = presets(&mut helper)
+            .into_iter()
+            .find(|p| p.name == "Quiet")
+            .unwrap();
+        let load = Request::LoadPreset { id: quiet.id };
+        let (reply, _) = helper
+            .request_with_params_after_load(load, &[], true)
+            .unwrap();
+        let Reply::Params { params: loaded } = reply else {
+            panic!("{plugin:?}: preset returned {reply:?}");
+        };
+        assert_eq!(loaded[0].value, 0.25, "{plugin:?}");
+        assert_eq!(loaded, params(&mut helper), "{plugin:?}");
+        assert_ne!(loaded, initial, "{plugin:?}");
+
+        assert_eq!(
+            helper
+                .request_with_params_after_load(Request::SetState, &state, true)
+                .unwrap()
+                .0,
+            Reply::Params { params: initial },
+            "{plugin:?}"
+        );
+        assert_eq!(
+            helper
+                .request_with_params_after_load(Request::SetState, &[], true)
+                .unwrap()
+                .0,
+            Reply::Ok,
+            "{plugin:?}: empty state leaves the current sound in place"
+        );
+        assert!(
+            helper
+                .request_with_params_after_load(Request::SetState, b"invalid", true)
+                .is_err(),
+            "{plugin:?}"
+        );
     }
 }
 

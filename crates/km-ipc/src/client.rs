@@ -89,9 +89,24 @@ impl HelperClient {
 
     /// Send a request and wait for its reply.  `Reply::Err` becomes an error.
     pub fn request(&mut self, body: Request, blob: &[u8]) -> io::Result<(Reply, Vec<u8>)> {
+        self.request_with_params_after_load(body, blob, false)
+    }
+
+    /// Ask for the post-load parameters in a successful replacement's reply.
+    pub fn request_with_params_after_load(
+        &mut self,
+        body: Request,
+        blob: &[u8],
+        params_after_load: bool,
+    ) -> io::Result<(Reply, Vec<u8>)> {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        write_frame(&mut self.socket, &Message::Request { seq, body }, blob)?;
+        let msg = Message::Request {
+            seq,
+            body,
+            params_after_load,
+        };
+        write_frame(&mut self.socket, &msg, blob)?;
         self.reply(seq)
     }
 
@@ -112,7 +127,12 @@ impl HelperClient {
             stage,
             cpu,
         };
-        write_frame(&mut self.socket, &Message::Request { seq, body }, &[])?;
+        let msg = Message::Request {
+            seq,
+            body,
+            params_after_load: false,
+        };
+        write_frame(&mut self.socket, &msg, &[])?;
         send_fd(self.socket.as_fd(), chain_fd)?;
         Ok(self.reply(seq)?.0)
     }

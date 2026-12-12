@@ -579,7 +579,12 @@ fn quitting_while_active_with_the_editor_open_is_a_clean_exit() {
     let mut seq = 0;
     let mut send = |body: Request| {
         seq += 1;
-        write_frame(&mut &ours, &Message::Request { seq, body }, &[]).unwrap();
+        let msg = Message::Request {
+            seq,
+            body,
+            params_after_load: false,
+        };
+        write_frame(&mut &ours, &msg, &[]).unwrap();
     };
     let reply = || loop {
         if let (Message::Reply { body, .. }, _) = read_frame(&mut &ours).unwrap() {
