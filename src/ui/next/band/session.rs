@@ -29,7 +29,8 @@ pub(super) fn show(
             );
             let action = if running { "Stop jam" } else { "Start jam" };
             super::wrap_action(ui, action);
-            if kit::pill(ui, "band.jam", action, running).clicked()
+            let jam = kit::pill(ui, "band.jam", action, running);
+            if kit::clicked_on(&jam, (view.epoch(), running))
                 && handle.view().epoch() == view.epoch()
             {
                 agent.jam_in(view.epoch(), !running);
@@ -119,13 +120,15 @@ pub(super) fn show(
         });
         let section = sections.filter(|s| running && s.can_adjust);
         let held = sections.is_some_and(|s| s.held);
+        // Extend and Hold act on the section shown when pressed, or not at all.
+        let shown = section.map(|s| (view.epoch(), s.start_bar, s.current, held));
         ui.horizontal_wrapped(|ui| {
             let extend = ui
                 .add_enabled_ui(section.is_some() && !held, |ui| {
                     kit::button(ui, "band.jam.extend", "Extend 4 bars")
                 })
                 .inner;
-            if extend.clicked()
+            if kit::clicked_on(&extend, shown)
                 && let Some(s) = section
             {
                 agent.adjust_section(view.epoch(), s.start_bar, Adjustment::Extend);
@@ -137,11 +140,73 @@ pub(super) fn show(
                     kit::pill(ui, "band.jam.hold", action, held)
                 })
                 .inner;
-            if hold.clicked()
+            if kit::clicked_on(&hold, shown)
                 && let Some(s) = section
             {
                 agent.adjust_section(view.epoch(), s.start_bar, Adjustment::Hold(!held));
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::Input,
+        command::Session,
+        model::SceneId,
+        ui::next::screen_tests::{Screen, press, release},
+    };
+
+    fn section(start_bar: u32, scene: u32) -> Sections {
+        Sections {
+            current: Some(SceneId(scene)),
+            start_bar,
+            can_adjust: true,
+            switch_bar: start_bar + 8,
+            ..Sections::default()
+        }
+    }
+
+    #[test]
+    fn extend_and_stop_act_only_on_what_was_shown_when_pressed() {
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let view = handle.view();
+        let (agent, sent) = agent::Handle::detached();
+        let screen = Screen::new(egui::vec2(400.0, 500.0));
+        let draw = |events, running, sections: Option<&Sections>| {
+            screen.frame(events, |ui| {
+                show(ui, &handle, &agent, &view, running, 0.5, sections)
+            })
+        };
+        let (first, next) = (section(0, 1), section(8, 2));
+        let at = draw(vec![], true, Some(&first))["band.jam.extend"]
+            .rect
+            .center();
+        draw(press(at), true, Some(&first));
+        draw(release(at), true, Some(&next));
+        assert!(
+            sent.try_recv().is_err(),
+            "extended a section it was not pressed on"
+        );
+        draw(press(at), true, Some(&next));
+        draw(release(at), true, Some(&next));
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Input::Section {
+                start: 8,
+                action: Adjustment::Extend,
+                ..
+            })
+        ));
+
+        let at = draw(vec![], true, Some(&next))["band.jam"].rect.center();
+        draw(press(at), true, Some(&next));
+        draw(release(at), false, None);
+        assert!(sent.try_recv().is_err(), "a Stop press started the jam");
+        draw(press(at), false, None);
+        draw(release(at), false, None);
+        assert!(matches!(sent.try_recv(), Ok(Input::Jam(true, Some(_)))));
+    }
 }
