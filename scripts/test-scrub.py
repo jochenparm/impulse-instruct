@@ -150,6 +150,9 @@ class Replace(unittest.TestCase):
             ("alice-w/kapellmeister/r.txt and ~/alice-w/kapellmeister",
              "<user>/kapellmeister/r.txt and ~/<user>/kapellmeister"),
             ("https://metrics-github.com/alice-w/board", "https://metrics-github.com/<user>/board"),
+            ("/srv/cache/github.com/alice-w/kapellmeister/x", "/srv/cache/github.com/<user>/kapellmeister/x"),
+            ("https://mirror.example.org/github.com/alice-w/kapellmeister",
+             "https://mirror.example.org/github.com/<user>/kapellmeister"),
             ("Author: alice-w", "Author: <user>"),
             ("Author: Alice", "Author: <name>"),
             ("alice-w pushed to alice-w/kapellmeister", "<user> pushed to alice-w/kapellmeister"),
@@ -195,6 +198,12 @@ class Replace(unittest.TestCase):
         ])
         words = "the input is in the Output, not Port_3"
         self.assertEqual(run(words, dict(ALICE, devices=["input", "in", "Output", "Port_3"])), words)
+        common = 'Client  40 : "Fixture synth" [Kernel]\n  Port   0 : "a" (RWe-)\n  Port   1 : "on" (RWe-)\n'
+        self.check([
+            ("A note is on a track.", "A note is on a track."),
+            ('Port   1 : "on" and   0 \'a               \', no port "on", Fixture synth:on',
+             'Port   1 : "<device>" and   0 \'<device>               \', no port "<device>", <device>:<device>'),
+        ], dict(ALICE, devices=scrub["seq_clients"](common)))
 
     def test_network(self):
         self.check([
@@ -236,6 +245,8 @@ class Replace(unittest.TestCase):
         self.assertEqual(run(code), code)
         self.assertEqual(run(code + "-rw-r--r-- 1 u u 0 2026-12-11 11:58 a\n-rw-r--r-- 1 u u 0 2026-12-11 13:04 b\n"),
                          code + "-rw-r--r-- 1 u u 0 +0.000s a\n-rw-r--r-- 1 u u 0 +3960.000s b\n")
+        words = "Track 1 03:27, channel 1 20:10, v1.2.3 10:42\n"
+        self.assertEqual(run(words + "2026-12-11 11:58 a\nmei 12 12:03 b\n"), words + "+0.000s a\nmei 12 +300.000s b\n")
 
     def test_twelve_hour_clocks_follow_am_and_pm(self):
         listing = "12/12/2026  11:58 AM  one\n12/12/2026  12:02 PM  two\n12/12/2026   1:04 PM  three\n"

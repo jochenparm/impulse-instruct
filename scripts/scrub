@@ -59,6 +59,8 @@ def seq_clients(text):
 
 
 GENERIC = re.compile(r"(?i)(?:(?:in|out|input|output|midi|port)(?![^\W\d_])|[\W\d_])*")  # "out", "MIDI 2": no device
+COMMON = set("a an and are as at be but by do for from if is it its no not of off on one or so the to two up we with"
+             .split())  # a label that is also one of these is a device only in a field, not in prose
 
 
 def repository(url):
@@ -151,7 +153,7 @@ def references(ident):
         return None
     owner, repo, end = re.escape(owner), re.escape(repo), r"(?![\w-]|\.\w)"  # a full stop may end the sentence
     return re.compile(rf"(?i)(?<![\w.~/@:+-]){owner}(?=/{repo}(?:\.git)?(?!/){end})"  # not inside a path
-                      rf"|(?<![\w-])(?:[\w-]+\.)*github\.com[/:](?:repos/)?{owner}{end}")
+                      rf"|(?:(?<=//)|(?<=@)|(?<![^\s(<\"'\[]))(?:[\w-]+\.)*github\.com[/:](?:repos/)?{owner}{end}")
 
 
 def outside(pattern, text, change):
@@ -198,7 +200,13 @@ def _serial(m):
 
 def devices(text, ident):
     found = [n for n in ident["devices"] if not GENERIC.fullmatch(n)]  # "the input" stays
+    common = [n for n in found if n.lower() in COMMON]
+    found = [n for n in found if n not in common]
     text = _replace(text, found + [names(n, ident) for n in found], "<device>")
+    if common:  # quoted, as listings and logs show a port, or after its client
+        words = "|".join(map(re.escape, common))
+        text = re.sub(rf"(['\"])([ \t]*)(?:{words})([ \t]*)\1", r"\1\2<device>\3\1", text)
+        text = re.sub(rf"(?<=<device>:)(?:{words})(?![\w-])", "<device>", text)
     text = re.sub(r"(/dev/serial/by-id/)[^\s'\"`]+", r"\1<device>", text)
     text = re.sub(r"(?<![\w-])usb-[\w.:+-]*[\d_][\w.:+-]*", "<device>", text)
     return SERIAL.sub(_serial, text)
@@ -239,7 +247,9 @@ def processes(text):
 # A clock to the minute only after a date or before AM or PM: alone, 12:34 is a line and column, a slice or a length.
 TWELVE = r"\d{1,2}:\d{2}(?::\d{2})?(?=[ \t]?[AaPp]\.?[Mm]\.?(?!\w))"
 CLOCK = rf"\d{{2}}:\d{{2}}(?::\d{{2}})?|{TWELVE}"
-DATED = r"\b[^\W\d_]{3,9}\.?[ \t]+\d{1,2}|\b\d{1,2}\.?[ \t]+[^\W\d_]{3,5}\.?|\b\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}"
+MONTH = r"(?i:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mrt|mei|okt|mär|mai|dez)[a-z]{0,6}\.?"  # also nl, de
+DATED = (rf"\b{MONTH}[ \t]+\d{{1,2}}|\b\d{{1,2}}\.?[ \t]+{MONTH}"
+         r"|\b\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{4}")
 TIME = re.compile(
     rf"(?<![\d:.])(?:(?P<date>\d{{4}}-\d{{2}}-\d{{2}})[T ](?P<time>{CLOCK})"
     rf"|(?P<bdate>\d{{8}})[T-](?P<btime>\d{{6}})(?!\d)"
