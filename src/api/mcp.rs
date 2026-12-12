@@ -22,7 +22,7 @@ use crate::projects::Handle as Projects;
 
 use super::projects::{blocking, listing, scoped};
 
-struct Server(Handle, Option<Projects>);
+struct Server(Handle, Option<Projects>, super::history::Moves);
 
 /// A tool's schema that takes one name.
 fn named(what: &str) -> Value {
@@ -78,8 +78,8 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         (
             "get_history",
-            "Read the history as a tree: every retained step (id, parent, author, label, whether it is on the current line, its other branches, whether its state is kept), the current step, the checkpoints and the epoch.",
-            json!({"type":"object","properties":{},"additionalProperties":false}),
+            "Read the history as a tree: every retained step (id, parent, author, label, whether it is on the current line, its other branches, whether its state is kept), the current step, the checkpoints and the epoch. Pass move_id to read the outcome of a pending goto_step.",
+            json!({"type":"object","properties":{"move_id":{"type":"integer","minimum":1}},"additionalProperties":false}),
         ),
         (
             "goto_step",
@@ -177,15 +177,14 @@ impl Server {
                 .await;
             }
             "get_history" => {
-                if !args.is_empty() {
-                    return Err("get_history takes no arguments".into());
-                }
-                return Ok(super::history::tree(&self.0.view()));
+                let query =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                return self.2.read(&self.0, query).map_err(|(_, why)| why);
             }
             "goto_step" => {
                 let body =
                     serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return super::history::go_to(&self.0, body)
+                return super::history::go_to(&self.0, &self.2, body, super::history::WAIT)
                     .await
                     .map_err(|(_, why)| why);
             }
@@ -270,14 +269,18 @@ impl ServerHandler for Server {
     }
 }
 
-pub(super) fn routes(handle: Handle, projects: Option<Projects>) -> Router<Handle> {
+pub(super) fn routes(
+    handle: Handle,
+    projects: Option<Projects>,
+    moves: super::history::Moves,
+) -> Router<Handle> {
     // The outer HTTP guard checks the actual bind address, Host, Origin and token for every method.
     let config = StreamableHttpServerConfig::default()
         .disable_allowed_hosts()
         .with_legacy_session_mode(false)
         .with_json_response(true);
     let svc = StreamableHttpService::new(
-        move || Ok(Server(handle.clone(), projects.clone())),
+        move || Ok(Server(handle.clone(), projects.clone(), moves.clone())),
         LocalSessionManager::default().into(),
         config,
     );

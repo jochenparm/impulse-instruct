@@ -177,8 +177,10 @@ POST /api/projects/open          {"name"}; /new {}; /checkpoint {"name"}; /dupli
 POST /api/undo, /api/redo
 GET  /api/history               {"epoch", "current", "checkpoints": {name: step}, "steps": [{"id", "parent", "author", "label",
                                  "rev", "on_line", "branches", "last_child", "has_snapshot"}]}: every retained step, root first
-POST /api/history/goto           {"step": id} or {"checkpoint": "name"}, "epoch"?: {"step", "label"} of the step now current;
-                                 409 with the conductor's reason (unknown or current step, state not in memory, another project open). Agents cannot move
+GET  /api/history?move_id=N      status and outcome of a pending move (also get_history with move_id)
+POST /api/history/goto           {"step": id} or {"checkpoint": "name"}, optional epoch. Returns the current step and label.
+                                 A move still running at 60 s returns 503 with status "pending" and its move_id.
+                                 A refusal returns 409 with its reason. Agents cannot move through history.
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports
 GET  /api/midi/studio            studio routes, clock ports and port profiles; PUT updates the supplied settings
