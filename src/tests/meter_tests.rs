@@ -6,10 +6,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::command::{At, Author, Command, Session, Transaction, apply, apply_tx, digest};
+use crate::conductor::ClockMsg;
 use crate::model::tempo::seconds_between;
 use crate::model::{Meter, MeterChange, Project, SongTransport, TrackId};
 use crate::sequencer::render::{
-    EventKind, Events, FRAME_EPSILON, RenderState, compile_playback, render_block,
+    EventKind, Events, FRAME_EPSILON, PlaybackSnapshot, RenderState, compile_playback, render_block,
 };
 
 const BAR: u64 = 3840;
@@ -596,4 +597,59 @@ fn a_bar_cut_short_by_a_loop_keeps_its_beats() {
     assert_eq!(four.beat_at(960), 2);
     assert_eq!(four.beat_at(1920 + 960), 2, "the next pass");
     assert_eq!(meter(0).beat_at(7680 + 480), 2, "eighths in 7/8");
+}
+
+/// What the clock holds: the snapshot playing and the one waiting for its
+/// line.
+#[derive(Default)]
+struct Held(Option<Box<PlaybackSnapshot>>, Option<Box<PlaybackSnapshot>>);
+
+impl Held {
+    /// Take what the conductor sent, as the clock does.
+    fn receive(&mut self, ports: &mut crate::conductor::ClockPorts) {
+        while let Ok(msg) = ports.from_conductor.pop() {
+            match msg {
+                ClockMsg::Snapshot(snap) if self.0.is_none() => self.0 = Some(snap),
+                ClockMsg::Snapshot(snap) => self.1 = Some(snap),
+                ClockMsg::BeforeBar { now, on_bar } => *self = Held(Some(now), Some(on_bar)),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_heard_at_once_while_a_line_is_prepared_shows_as_it_sounds() {
+    // At 8740 in a loop from 0 to 5000, Swing waits for 8840; meanwhile the
+    // loop shortens to 0 to 1000, or the meter turns to 1/4, at once.
+    for now in [
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":1000}}),
+        json!({"cmd":"set_meter","num":1,"den":4}),
+    ] {
+        let session = edits([
+            json!({"cmd":"set_loop_region","region":{"start":0,"end":5000}}),
+            json!({"cmd":"play"}),
+        ]);
+        let (handle, mut ports) = held_at(session, 8740.0);
+        let swing = json!({"cmd":"set_swing","swing":0.5});
+        assert_eq!(landed(&handle, At::NextBar, swing), Some(8840));
+        landed(&handle, At::Now, now.clone());
+        let mut clock = Held::default();
+        clock.receive(&mut ports);
+        let (heard, view) = (clock.0.unwrap(), handle.view());
+        for tick in [8740, 8800, 8839] {
+            let song = heard.song.as_deref();
+            assert_eq!(
+                (
+                    view.timeline_position(tick),
+                    view.bars(tick as f64).position(tick)
+                ),
+                (
+                    song.and_then(|s| s.position(tick)),
+                    heard.bars().position(tick)
+                ),
+                "{now} at {tick}"
+            );
+        }
+    }
 }
