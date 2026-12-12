@@ -16,6 +16,7 @@ use crate::{
 
 struct Band {
     jam: bool,
+    jam_generation: u64,
     heat: f32,
     sections: Option<Sections>,
     agents: Vec<(String, Activity)>,
@@ -36,6 +37,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
     let project = view.project_at(tick);
     let band = workspace.agent.status(|s| Band {
         jam: s.jam,
+        jam_generation: s.jam_generation,
         heat: s.heat,
         sections: s.sections.clone(),
         agents: std::iter::once(PRODUCER.to_owned())
@@ -172,8 +174,11 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     });
                     stage.ribbon(ui);
                     let jam = kit::pill(ui, "stage.jam", "Jam", stage.band.jam);
-                    if kit::clicked_on(&jam, (view.epoch(), stage.band.jam)) {
-                        workspace.agent.jam_in(view.epoch(), !stage.band.jam);
+                    let generation = stage.band.jam_generation;
+                    if kit::clicked_on(&jam, (view.epoch(), generation, stage.band.jam)) {
+                        workspace
+                            .agent
+                            .jam_when(view.epoch(), generation, !stage.band.jam);
                     }
                     stage.performer(ui);
                 });
@@ -795,6 +800,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_pressed_before_a_jam_restart_does_not_stop_the_replacement() {
+        use crate::{
+            agent::Input,
+            command::Session,
+            ui::next::screen_tests::{Screen, press, release},
+        };
+        let (handle, _ports, _thread) =
+            crate::conductor::spawn(Session::default(), Box::new(|_| true));
+        let view = handle.view();
+        let (agent, sent) = agent::Handle::detached();
+        agent.show(|s| {
+            s.jam = true;
+            s.jam_generation = 1;
+        });
+        let workspace = workspace(&handle, agent);
+        let screen = Screen::new(vec2(1000.0, 700.0));
+        let draw = |events| screen.frame(events, |ui| show(ui, &workspace, &view));
+        let at = draw(vec![])["stage.jam"].rect.center();
+        draw(press(at));
+        workspace.agent.show(|s| s.jam_generation = 3);
+        draw(release(at));
+        assert!(sent.try_recv().is_err(), "stopped the replacement jam");
+
+        draw(press(at));
+        draw(release(at));
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Input::Jam(false, Some((epoch, 3)))) if epoch == view.epoch()
+        ));
+    }
+
+    #[test]
     fn a_jam_press_released_after_another_project_opened_does_nothing() {
         use crate::{
             agent::Input,
@@ -824,7 +861,7 @@ mod tests {
         draw(release(at), &opened);
         assert!(matches!(
             sent.try_recv(),
-            Ok(Input::Jam(true, Some(epoch))) if epoch == opened.epoch()
+            Ok(Input::Jam(true, Some((epoch, 0)))) if epoch == opened.epoch()
         ));
     }
 }

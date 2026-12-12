@@ -31,7 +31,7 @@ impl Band {
         let project = &view.session.project;
         let players = jam::band(project);
         // Release the status lock before drawing or calling any agent controls.
-        let (members, running, heat, sections) = agent.status(|s| {
+        let (members, jam) = agent.status(|s| {
             let members: Vec<_> = std::iter::once(PRODUCER)
                 .chain(players.iter().map(String::as_str))
                 .map(|name| {
@@ -42,13 +42,19 @@ impl Band {
                     )
                 })
                 .collect();
-            (members, s.jam, s.heat, s.sections.clone())
+            let jam = session::JamCard {
+                running: s.jam,
+                generation: s.jam_generation,
+                heat: s.heat,
+                sections: s.sections.clone(),
+            };
+            (members, jam)
         });
         egui::Panel::bottom("band.session")
             .frame(Frame::NONE)
             .show_separator_line(false)
             .show(ui, |ui| {
-                session::show(ui, handle, agent, view, running, heat, sections.as_ref());
+                session::show(ui, handle, agent, view, &jam);
             });
         ScrollArea::vertical()
             .id_salt("band.rail")
@@ -120,9 +126,10 @@ impl Band {
                                 );
                             } else {
                                 tracks(ui, project, name, &prefix);
-                                if let Some((section, scene)) = sections
+                                if let Some((section, scene)) = jam
+                                    .sections
                                     .as_ref()
-                                    .filter(|_| running)
+                                    .filter(|_| jam.running)
                                     .and_then(|s| Some((s, project.scene(s.next?)?)))
                                 {
                                     let part = if section.owed.iter().any(|owed| owed == name) {
@@ -292,6 +299,65 @@ mod tests {
     use super::*;
     use crate::{command::Session, ui::next::screen_tests::Screen};
     use egui::{Panel, vec2};
+
+    #[test]
+    fn held_controls_leave_a_restarted_jam_and_its_identical_section_alone() {
+        use crate::{
+            agent::{Input, jam::Adjustment},
+            ui::next::screen_tests::{press, release},
+        };
+        let (handle, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let view = handle.view();
+        let (agent, sent) = agent::Handle::detached();
+        agent.show(|s| {
+            s.jam = true;
+            s.jam_generation = 1;
+            s.sections = Some(jam::Sections {
+                current: Some(crate::model::SceneId(1)),
+                start_bar: 4,
+                switch_bar: 12,
+                can_adjust: true,
+                ..jam::Sections::default()
+            });
+        });
+        let mut band = Band::default();
+        let screen = Screen::new(vec2(400.0, 700.0));
+        let mut draw = |events| screen.frame(events, |ui| band.show(ui, &handle, &agent, &view));
+        draw(vec![]);
+        for (id, adjustment) in [
+            ("band.jam", None),
+            ("band.jam.extend", Some(Adjustment::Extend)),
+            ("band.jam.hold", Some(Adjustment::Hold(true))),
+        ] {
+            let at = draw(vec![])[id].rect.center();
+            draw(press(at));
+            // Stop and Start both land between frames. The replacement shows the same section.
+            agent.show(|s| s.jam_generation += 2);
+            draw(release(at));
+            assert!(
+                sent.try_recv().is_err(),
+                "{id} acted on the replacement jam"
+            );
+
+            draw(press(at));
+            draw(release(at));
+            let (epoch, generation) = match (sent.try_recv().expect(id), adjustment) {
+                (Input::Jam(false, Some(stamp)), None) => stamp,
+                (
+                    Input::Section {
+                        epoch,
+                        generation,
+                        start: 4,
+                        action,
+                    },
+                    Some(expected),
+                ) if action == expected => (epoch, generation),
+                _ => panic!("{id} sent the wrong command"),
+            };
+            assert_eq!(epoch, view.epoch());
+            assert_eq!(generation, agent.status(|s| s.jam_generation));
+        }
+    }
 
     #[test]
     fn a_long_owes_list_leaves_extend_and_hold_on_screen_at_800_by_500() {

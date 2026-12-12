@@ -5,7 +5,7 @@
 //! works; this module says what it is asked and judges the result.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, OnceLock};
 
 use crate::command::digest::{LogEntry, summarize};
@@ -58,6 +58,8 @@ pub(super) struct Launch {
 pub struct Jam {
     /// The project it runs in ([`crate::conductor::View::epoch`]).
     pub(super) epoch: u64,
+    /// Shared by this run's workers and their queued conductor transactions.
+    pub(super) stopped: Arc<AtomicBool>,
     pub state: JamState,
     pub(super) current_scene: Option<SceneId>,
     pub(super) launching: Option<Launch>,

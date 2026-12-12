@@ -125,6 +125,8 @@ pub struct Status {
     /// The model the Producer's last turn ran on.
     pub model: String,
     pub jam: bool,
+    /// Changes on each start and stop, even within the same project and bar.
+    pub jam_generation: u64,
     /// 0..=1: how often and how far a jam changes the music.
     pub heat: f32,
     pub players: Vec<String>,
@@ -203,10 +205,11 @@ pub(crate) struct Queued {
 
 pub(crate) enum Input {
     Prompt(Queued),
-    Jam(bool, Option<u64>),
+    Jam(bool, Option<(u64, u64)>),
     Heat(f32),
     Section {
         epoch: u64,
+        generation: u64,
         start: u32,
         action: jam::Adjustment,
     },
@@ -254,8 +257,8 @@ impl Handle {
         let _ = self.inputs.send(Input::Jam(on, None));
     }
 
-    pub(crate) fn jam_in(&self, epoch: u64, on: bool) {
-        let _ = self.inputs.send(Input::Jam(on, Some(epoch)));
+    pub(crate) fn jam_when(&self, epoch: u64, generation: u64, on: bool) {
+        let _ = self.inputs.send(Input::Jam(on, Some((epoch, generation))));
     }
 
     pub fn set_heat(&self, heat: f32) {
@@ -263,8 +266,19 @@ impl Handle {
     }
 
     pub fn adjust_section(&self, epoch: u64, start: u32, action: jam::Adjustment) {
+        self.adjust_section_when(epoch, self.status(|s| s.jam_generation), start, action);
+    }
+
+    pub(crate) fn adjust_section_when(
+        &self,
+        epoch: u64,
+        generation: u64,
+        start: u32,
+        action: jam::Adjustment,
+    ) {
         let _ = self.inputs.send(Input::Section {
             epoch,
+            generation,
             start,
             action,
         });
@@ -936,9 +950,9 @@ type SoundJob = Box<dyn FnOnce() -> Line + Send>;
 /// A turn that finished on its own thread.
 enum Finished {
     Prompt(Outcome, Memory, Option<Sender<Answer>>),
-    Plan(Outcome),
-    Compose(String, Outcome),
-    Touch(String, Outcome),
+    Plan(u64, Outcome),
+    Compose(u64, String, Outcome),
+    Touch(u64, String, Outcome),
     /// This instance returned no presets or failed. Other instances may still have a catalog.
     PresetsUnavailable(String, Option<Line>),
     /// Work beside the turns that only has something to say.
@@ -1032,6 +1046,7 @@ struct Leader {
     sound_jobs: BTreeMap<TrackId, VecDeque<SoundJob>>,
     heat: f32,
     jam: Option<Jam>,
+    jam_generation: u64,
     last_failure: Option<Instant>,
     /// Turns running right now.
     turns: usize,
@@ -1067,6 +1082,7 @@ impl Leader {
             sound_jobs: BTreeMap::new(),
             heat: 0.5,
             jam: None,
+            jam_generation: 0,
             last_failure: None,
             turns: 0,
             voice: None,
@@ -1079,18 +1095,18 @@ impl Leader {
             select! {
                 recv(inbox) -> input => match input {
                     Ok(Input::Prompt(queued)) => self.prompts.push_back(queued),
-                    Ok(Input::Jam(on, epoch)) => self.set_jam(on, epoch),
+                    Ok(Input::Jam(on, expected)) => self.set_jam(on, expected),
                     Ok(Input::Heat(heat)) => self.heat = heat,
-                    Ok(Input::Section { epoch, start, action }) => {
+                    Ok(Input::Section { epoch, generation, start, action }) => {
                         let view = self.conductor.view();
-                        if epoch == self.epoch && epoch == view.epoch() && let Some(jam) = &mut self.jam {
+                        if generation == self.jam_generation && epoch == self.epoch && epoch == view.epoch() && let Some(jam) = &mut self.jam {
                             let bar = (self.conductor.clock().1 / f64::from(view.session.project.tempo.bar_ticks())) as u32;
                             jam.adjust(start, bar, action);
                         }
                     }
                     Ok(Input::Voice(voice)) => self.voice = voice,
                     Ok(Input::Heard(epoch, clip, heard)) => self.heard(epoch, clip, heard),
-                    Err(_) => return,
+                    Err(_) => { self.stop_jam(); return; }
                 },
                 recv(finished) -> turn => if let Ok(turn) = turn {
                     self.turns -= 1;
@@ -1128,7 +1144,7 @@ impl Leader {
         if !spoken.is_empty() {
             self.say(vec![note(BEFORE)]);
         }
-        if self.jam.take().is_some() {
+        if self.stop_jam() {
             self.say(vec![note("The jam stopped: another project is open.")]);
         }
         // A job under way finds the project changed and leaves it alone.
@@ -1177,6 +1193,7 @@ impl Leader {
         });
         self.update(|s| {
             s.jam = self.jam.is_some();
+            s.jam_generation = self.jam_generation;
             s.voice = self.voice.clone();
             s.heat = self.heat;
             s.players = players;
@@ -1401,13 +1418,25 @@ impl Leader {
         });
     }
 
-    fn set_jam(&mut self, on: bool, expected: Option<u64>) {
+    fn stop_jam(&mut self) -> bool {
+        let Some(jam) = self.jam.take() else {
+            return false;
+        };
+        jam.stopped.store(true, Ordering::Release);
+        self.jam_generation += 1;
+        self.update(|status| status.turns.retain(|turn| turn.kind == Activity::Answering));
+        true
+    }
+
+    fn set_jam(&mut self, on: bool, expected: Option<(u64, u64)>) {
         let view = self.conductor.view();
-        if expected.is_some_and(|epoch| epoch != self.epoch || epoch != view.epoch()) {
+        if expected.is_some_and(|(epoch, generation)| {
+            epoch != self.epoch || epoch != view.epoch() || generation != self.jam_generation
+        }) {
             return;
         }
         if !on {
-            if self.jam.take().is_some() {
+            if self.stop_jam() {
                 self.say(vec![note("The jam stopped.")]);
             }
             return;
@@ -1423,13 +1452,19 @@ impl Leader {
         }
         let tempo = view.session.project.tempo;
         let (playing, tick) = self.conductor.clock();
+        let stopped = Arc::new(AtomicBool::new(false));
         if !playing {
-            self.conductor.in_epoch(view.epoch()).send(Transaction {
-                author: Author::Agent(PRODUCER.into()),
-                label: format!("{PRODUCER}: start the jam"),
-                at: At::Now,
-                cmds: vec![Command::Play],
-            });
+            self.conductor.submit_stoppable(
+                Transaction {
+                    author: Author::Agent(PRODUCER.into()),
+                    label: format!("{PRODUCER}: start the jam"),
+                    at: At::Now,
+                    cmds: vec![Command::Play],
+                },
+                Vec::new(),
+                view.epoch(),
+                stopped.clone(),
+            );
         }
         let bar = if playing {
             (tick / f64::from(tempo.bar_ticks())) as u32
@@ -1441,8 +1476,10 @@ impl Leader {
             section_bars: section_bars(self.heat, tempo.bpm, tempo.num),
             ..JamState::default()
         };
+        self.jam_generation += 1;
         self.jam = Some(Jam {
             epoch: view.epoch(),
+            stopped,
             current_scene: jam::starting_scene(&view, tick),
             due: Arc::new(AtomicU32::new(state.switch_bar())),
             state,
@@ -1509,7 +1546,12 @@ impl Leader {
     }
 
     fn carry_out(&mut self, directive: Directive, clock: &JamClock, view: &conductor::View) {
-        let (session, epoch) = (&view.session, Some(view.epoch()));
+        let Some(jam) = self.jam.as_ref() else { return };
+        // A directive belongs to the project and run that scheduled it.
+        if jam.epoch != view.epoch() {
+            return;
+        }
+        let epoch = jam.epoch;
         let is_turn = matches!(
             directive,
             Directive::Plan | Directive::Compose { .. } | Directive::Touch { .. }
@@ -1518,9 +1560,10 @@ impl Leader {
             return;
         }
         let conductor = self.conductor.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = self.jam_generation;
+        let cancel = jam.stopped.clone();
         let (plugins, outside) = (plugins(&self.registry), self.outside.clone());
-        let session = session.clone();
+        let session = view.session.clone();
         match directive {
             Directive::Plan => {
                 let mut model = (self.models)(Role::Producer, PRODUCER);
@@ -1541,17 +1584,19 @@ impl Leader {
                         label: format!("{PRODUCER}: plan the next section"),
                         scene: None,
                         say: false,
-                        epoch,
+                        epoch: Some(epoch),
                         due: None,
                     };
                     let backend = model.backend.as_mut();
-                    Finished::Plan(take_turn(
-                        backend, &conductor, &plugins, &outside, &job, opening, &cancel,
-                    ))
+                    Finished::Plan(
+                        generation,
+                        take_turn(
+                            backend, &conductor, &plugins, &outside, &job, opening, &cancel,
+                        ),
+                    )
                 });
             }
             Directive::Compose { player } => {
-                let Some(jam) = self.jam.as_ref() else { return };
                 let (Some(scene), Some(brief)) = (jam.next_scene, jam.briefs.get(&player)) else {
                     return;
                 };
@@ -1587,18 +1632,17 @@ impl Leader {
                         label: format!("{player}: a part for the next section"),
                         scene: Some(scene),
                         say: false,
-                        epoch,
+                        epoch: Some(epoch),
                         due: Some(due),
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
                         backend, &conductor, &plugins, &outside, &job, opening, &cancel,
                     );
-                    Finished::Compose(player, outcome)
+                    Finished::Compose(generation, player, outcome)
                 });
             }
             Directive::Touch { player } => {
-                let Some(jam) = self.jam.as_ref() else { return };
                 let due = Due {
                     switch: jam.due.clone(),
                     before: schedule::TOUCH_CLEARANCE,
@@ -1629,36 +1673,30 @@ impl Leader {
                         label: format!("{player}: a touch"),
                         scene: None,
                         say: false,
-                        epoch,
+                        epoch: Some(epoch),
                         due: Some(due),
                     };
                     let backend = model.backend.as_mut();
                     let outcome = take_turn(
                         backend, &conductor, &plugins, &outside, &job, opening, &cancel,
                     );
-                    Finished::Touch(player, outcome)
+                    Finished::Touch(generation, player, outcome)
                 });
             }
             Directive::Launch { at_bar } => {
-                // Decided on another project's view: its scene ids mean other things.
-                let Some(epoch) = self.jam.as_ref().map(|jam| jam.epoch) else {
-                    return;
-                };
-                if view.epoch() != epoch {
-                    return;
-                }
                 let bars = section_bars(self.heat, clock.bpm, clock.beats_per_bar);
-                let scene = self
-                    .jam
-                    .as_ref()
-                    .and_then(|jam| jam.next_scene)
+                let scene = jam
+                    .next_scene
                     .and_then(|id| session.project.scene(id))
                     .filter(|scene| !scene.clips.is_empty());
                 // Planned, but nobody wrote anything: the section just goes on.
                 if let Some(scene) = scene {
-                    let landed = self
-                        .conductor
-                        .submit_in(epoch, jam::launch(scene.id, &scene.name, bars));
+                    let landed = self.conductor.submit_stoppable(
+                        jam::launch(scene.id, &scene.name, bars),
+                        Vec::new(),
+                        epoch,
+                        cancel.clone(),
+                    );
                     let landing = Arc::new(std::sync::OnceLock::new());
                     if let Some(jam) = self.jam.as_mut() {
                         jam.launching = Some(jam::Launch {
@@ -1682,7 +1720,9 @@ impl Leader {
                                 .ok()
                                 .map(|done| done.landing_bar.unwrap_or(0)),
                         );
-                        if let Err(why) = result {
+                        if let Err(why) = result
+                            && !cancel.load(Ordering::Acquire)
+                        {
                             let line = note(format!("The next section did not start: {why}."));
                             status
                                 .lock()
@@ -1700,7 +1740,7 @@ impl Leader {
             }
             Directive::Extend { bars } => self.event(Event::Extended { bars }),
             Directive::Stop => {
-                self.jam = None;
+                self.stop_jam();
                 self.say(vec![note(
                     "The jam stopped: the session's spending limit is reached.",
                 )]);
@@ -1851,13 +1891,13 @@ impl Leader {
                 }
                 self.say(outcome.lines);
             }
-            Finished::Plan(outcome) if outcome.epoch != self.epoch => self.say(outcome.lines),
-            Finished::Compose(_, outcome) | Finished::Touch(_, outcome)
-                if outcome.epoch != self.epoch =>
-            {
-                self.say(outcome.lines);
-            }
-            Finished::Plan(outcome) => {
+            Finished::Plan(generation, outcome)
+            | Finished::Compose(generation, _, outcome)
+            | Finished::Touch(generation, _, outcome)
+                if self.jam.is_none()
+                    || generation != self.jam_generation
+                    || outcome.epoch != self.conductor.view().epoch() => {}
+            Finished::Plan(_, outcome) => {
                 self.band_changes(&outcome.effects, outcome.epoch);
                 let plan = outcome.effects.iter().find_map(|e| match e {
                     Effect::Plan { scene, briefs } => Some((*scene, briefs.clone())),
@@ -1880,7 +1920,7 @@ impl Leader {
                 }
                 self.say(outcome.lines);
             }
-            Finished::Compose(player, outcome) => {
+            Finished::Compose(_, player, outcome) => {
                 self.band_changes(&outcome.effects, outcome.epoch);
                 let view = self.conductor.view();
                 let scene = self.jam.as_ref().and_then(|jam| jam.next_scene);
@@ -1893,7 +1933,7 @@ impl Leader {
                 }
                 self.say(outcome.lines);
             }
-            Finished::Touch(player, outcome) => {
+            Finished::Touch(_, player, outcome) => {
                 self.band_changes(&outcome.effects, outcome.epoch);
                 self.event(Event::Touched { player });
                 self.say(outcome.lines);
