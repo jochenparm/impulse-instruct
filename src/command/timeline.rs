@@ -176,6 +176,7 @@ pub(super) fn join(
         ));
     }
     let mut notes = Vec::new();
+    let mut midi = Vec::new();
     for p in joined {
         writable(project, author, t, Some(p.clip))?;
         let Some(clip) = t.clips.iter().find(|c| c.id == p.clip) else {
@@ -190,6 +191,12 @@ pub(super) fn join(
             (track, project.tempo.swing),
             (from, from + len),
         )?);
+        midi.extend(super::midi_lane::region(
+            clip,
+            p.offset,
+            p.len,
+            p.start - from,
+        ));
     }
     sort_notes(&mut notes);
     for (note, id) in notes.iter_mut().zip(1..) {
@@ -205,7 +212,7 @@ pub(super) fn join(
         next_note: notes.len() as u32 + 1,
         notes: Arc::new(notes),
         automation: Vec::new(),
-        midi: Default::default(),
+        midi: Arc::new(midi),
     };
     project.next_id += 1;
     let t = track_mut(project, track);

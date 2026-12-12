@@ -86,7 +86,7 @@ pub(super) fn apply(
             semitones,
         } => {
             project = edit_clip(project, author, *clip, |c| {
-                each_note(c, ids.as_deref(), |n| {
+                let mut next = each_note(c, ids.as_deref(), |n| {
                     let pitch = i64::from(n.pitch) + i64::from(*semitones);
                     if !(0..=127).contains(&pitch) {
                         return invalid(format!("note {} would leave the MIDI range", n.id));
@@ -95,7 +95,9 @@ pub(super) fn apply(
                         pitch: pitch as u8,
                         ..n
                     })
-                })
+                })?;
+                super::midi_lane::transpose_pressure(c, &mut next, ids.as_deref(), *semitones)?;
+                Ok(next)
             })?;
         }
         Command::Humanize {
@@ -288,11 +290,12 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         notes: Arc::new(after.into_iter().map(moved).collect()),
         next_note: clip.next_note,
         automation: lanes.collect(),
-        midi: Default::default(),
+        midi: Arc::new(super::midi_lane::region(clip, at, clip.len - at, 0)),
     };
     let first = Clip {
         len: at,
         notes: Arc::new(before.into_iter().map(cut).collect()),
+        midi: Arc::new(super::midi_lane::region(clip, 0, at, 0)),
         ..clip.clone()
     };
     (first, second)

@@ -129,3 +129,138 @@ fn points_are_checked_before_replacement_and_obey_locks_and_owners() {
         Err(crate::command::Refusal::NotYours { .. })
     ));
 }
+
+fn points(session: &Session, clip: u32, lane: crate::model::MidiLane) -> Vec<(u32, i16)> {
+    session
+        .project
+        .clip(ClipId(clip))
+        .unwrap()
+        .1
+        .midi_lane(lane)
+        .map(|p| (p.tick, p.value))
+        .collect()
+}
+
+fn expressive() -> Session {
+    edit(
+        keys(),
+        json!([
+            set(
+                json!({"kind":"cc","controller":2}),
+                json!([{"tick":100,"value":10,"shape":"linear"},{"tick":1100,"value":110}])
+            ),
+            set(
+                json!({"kind":"poly_pressure","key":60}),
+                json!([{"tick":120,"value":34}])
+            ),
+            set(json!({"kind":"program"}), json!([{"tick":960,"value":12}]))
+        ]),
+    )
+}
+
+#[test]
+fn duplicate_quantize_and_transpose_keep_controllers_with_their_notes() {
+    use crate::model::MidiLane::PolyPressure;
+    let s = expressive();
+    let edited = edit(
+        s.clone(),
+        json!([
+            {"cmd":"duplicate_clip","clip":1},
+            {"cmd":"quantize","clip":2,"grid":240,"strength":1.0,"ends":false},
+            {"cmd":"transpose","clip":2,"semitones":12}
+        ]),
+    );
+    assert_eq!(midi(&edited), midi(&s));
+    assert_eq!(points(&edited, 2, PolyPressure { key: 72 }), [(120, 34)]);
+    assert!(points(&edited, 2, PolyPressure { key: 60 }).is_empty());
+    assert_eq!(
+        points(
+            &edited,
+            2,
+            crate::model::MidiLane::Control { controller: 2 }
+        ),
+        [(100, 10), (1100, 110)]
+    );
+    let limits = edit(
+        s,
+        json!([set(
+            json!({"kind":"poly_pressure","key":125}),
+            json!([{"tick":0,"value":1}])
+        )]),
+    );
+    assert!(
+        refusal(
+            &limits,
+            Author::User,
+            json!([{"cmd":"transpose","clip":1,"semitones":5}])
+        )
+        .contains("pressure")
+    );
+}
+
+#[test]
+fn selected_notes_share_pressure_without_overwriting_another_key() {
+    use crate::model::MidiLane::PolyPressure;
+    let s = edit(
+        expressive(),
+        json!([{"cmd":"add_notes","clip":1,"notes":[{"start":600,"len":200,"pitch":60}]}]),
+    );
+    let move_one = json!([{"cmd":"transpose","clip":1,"ids":[1],"semitones":12}]);
+    let both = edit(s.clone(), move_one.clone());
+    for key in [60, 72] {
+        assert_eq!(points(&both, 1, PolyPressure { key }), [(120, 34)]);
+    }
+    let occupied = edit(
+        s,
+        json!([set(
+            json!({"kind":"poly_pressure","key":72}),
+            json!([{"tick":5,"value":65}])
+        )]),
+    );
+    assert!(refusal(&occupied, Author::User, move_one).contains("merge"));
+    let all = edit(
+        occupied,
+        json!([{"cmd":"transpose","clip":1,"semitones":12}]),
+    );
+    assert_eq!(points(&all, 1, PolyPressure { key: 72 }), [(120, 34)]);
+    assert_eq!(points(&all, 1, PolyPressure { key: 84 }), [(5, 65)]);
+}
+
+#[test]
+fn splitting_chases_a_ramp_but_never_invents_a_program_before_its_first_point() {
+    use crate::model::MidiLane::*;
+    let s = edit(
+        expressive(),
+        json!([{"cmd":"split_clip","clip":1,"at":600}]),
+    );
+    assert!(points(&s, 1, Program).is_empty());
+    assert_eq!(points(&s, 2, Program), [(360, 12)]);
+    assert_eq!(
+        points(&s, 2, Control { controller: 2 }),
+        [(0, 60), (500, 110)]
+    );
+    assert_eq!(points(&s, 2, PolyPressure { key: 60 }), [(0, 34)]);
+    let left = points(&s, 1, Control { controller: 2 });
+    assert_eq!(left[0], (100, 10));
+    assert_eq!(left.last().unwrap().1, 60);
+}
+
+#[test]
+fn joining_respects_offsets_trims_repeats_and_the_gap_between_placements() {
+    use crate::model::MidiLane::*;
+    let s = edit(
+        expressive(),
+        json!([
+            {"cmd":"place_clip","clip":1,"start":240,"offset":600,"len":4200},
+            {"cmd":"place_clip","clip":1,"start":4800,"offset":1200,"len":240},
+            {"cmd":"join_placements","track":0,"from":240,"to":4800}
+        ]),
+    );
+    assert_eq!(points(&s, 2, Program), [(360, 12), (4560, 12)]);
+    let cc = points(&s, 2, Control { controller: 2 });
+    assert_eq!(&cc[..3], &[(0, 60), (500, 110), (3340, 10)]);
+    assert_eq!(&cc[3..], &[(4199, 96), (4560, 110)]);
+    let joined = s.project.clip(ClipId(2)).unwrap().1;
+    let end = joined.midi_lane(Control { controller: 2 }).nth(3).unwrap();
+    assert_eq!(end.shape, crate::model::MidiShape::Step);
+}

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod check;
 pub mod digest;
 mod editing;
+mod midi_lane;
 mod mixer;
 mod routing;
 mod timeline;
@@ -395,7 +396,8 @@ pub enum Command {
         strength: f32,
         ends: bool,
     },
-    /// Shift notes in pitch; refused whole if any would leave 0..=127.
+    /// Shift notes and their polyphonic pressure. Refused if a key would
+    /// leave 0..=127 or two pressure lanes would collide.
     Transpose {
         clip: ClipId,
         /// Ids of the notes to transpose; every note when absent.
