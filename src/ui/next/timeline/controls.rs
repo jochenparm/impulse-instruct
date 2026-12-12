@@ -3,6 +3,69 @@ use super::*;
 use egui::DragValue;
 
 impl Timeline {
+    fn add_track(&mut self, handle: &Handle, project: &Project, window: &WindowState) {
+        self.cancel_track_focus();
+        self.message.clear();
+        let reply = handle.submit(Transaction {
+            author: Author::User,
+            at: At::Now,
+            label: "Add track".into(),
+            cmds: vec![Command::AddTrack {
+                name: format!("Track {}", project.tracks.len() + 1),
+                role: None,
+            }],
+        });
+        self.added_track = Some(TrackAddition {
+            panels: (window.detail, window.mixer),
+            reply,
+            committed: None,
+        });
+    }
+
+    fn cancel_track_focus(&mut self) {
+        if let Some(add) = self.added_track.take()
+            && add.committed.is_none()
+        {
+            // Still report a refused command, even when it no longer owns focus.
+            self.changes.push(add.reply);
+        }
+    }
+
+    pub(super) fn follow_added_track(
+        &mut self,
+        view: &View,
+        selection: &mut EditSelection,
+        window: &mut WindowState,
+    ) {
+        let Some(add) = &mut self.added_track else {
+            return;
+        };
+        if window.view != super::super::state::View::Timeline
+            || add.panels != (window.detail, window.mixer)
+        {
+            self.cancel_track_focus();
+            return;
+        }
+        if add.committed.is_none() {
+            match add.reply.try_recv() {
+                Ok(Ok(done)) => add.committed = Some(done),
+                Ok(Err(err)) => self.message = err.to_string(),
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(done) = &add.committed {
+            if view.session.project.rev < done.rev {
+                return;
+            }
+            if let Some(crate::command::Created::Track(track)) = done.created.first() {
+                selection.reconcile(|s| s.track(*track));
+                window.detail = true;
+            }
+        }
+        self.added_track = None;
+    }
+
     pub(super) fn toolbar(
         &mut self,
         ui: &mut Ui,
@@ -57,14 +120,7 @@ impl Timeline {
                 }
             }
             if kit::button(ui, "track.add", "+ Track").clicked() {
-                self.command(
-                    handle,
-                    "Add track",
-                    vec![Command::AddTrack {
-                        name: format!("Track {}", project.tracks.len() + 1),
-                        role: None,
-                    }],
-                );
+                self.add_track(handle, project, state);
             }
             let menu = ui.menu_button("Arrange", |ui| {
                 ui.set_min_width(TIMELINE_LABEL_WIDTH);

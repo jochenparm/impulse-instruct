@@ -456,6 +456,14 @@ fn a_ruler_insertion_keeps_its_track_and_tick_when_scene_slots_change() {
 }
 
 fn draw_frame(ctx: &egui::Context, shell: &mut crate::ui::next::Shell, events: Vec<egui::Event>) {
+    let _ = frame_controls(ctx, shell, events);
+}
+
+fn frame_controls(
+    ctx: &egui::Context,
+    shell: &mut crate::ui::next::Shell,
+    events: Vec<egui::Event>,
+) -> Option<egui::accesskit::TreeUpdate> {
     let mut frame = eframe::Frame::_new_kittest();
     let input = egui::RawInput {
         events,
@@ -465,9 +473,9 @@ fn draw_frame(ctx: &egui::Context, shell: &mut crate::ui::next::Shell, events: V
         )),
         ..Default::default()
     };
-    ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame))
-        .textures_delta
-        .clear();
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(shell, ui, &mut frame));
+    out.textures_delta.clear();
+    out.platform_output.accesskit_update
 }
 
 #[test]
@@ -683,4 +691,104 @@ fn studio_copy_keeps_surviving_notes_and_automation_points() {
         matches!(&shell.workspace.clipboard.payload, Some(Payload::Clips { entries, .. })
         if entries.len() == 1 && matches!(entries[0].location, Location::Timeline { start: 0, len: 960, offset: 120 }))
     );
+}
+
+#[test]
+fn a_delayed_timeline_track_add_respects_later_panel_choices() {
+    use crate::ui::next::{Selection, state::View};
+    use egui::{
+        Event, Key, Modifiers,
+        accesskit::{Action, ActionRequest, TreeId},
+    };
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Choice {
+        Add,
+        Mixer,
+        CloseDetail,
+    }
+    for choice in [Choice::Add, Choice::Mixer, Choice::CloseDetail] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut shell = clipboard_window(source(), ctx.clone(), "timeline-add-panel");
+        shell.window.view = View::Timeline;
+        shell.window.mixer = choice == Choice::Add;
+        shell.window.detail = !shell.window.mixer;
+        shell.workspace.selection.track(TRACK);
+        let tree = frame_controls(&ctx, &mut shell, vec![]).unwrap();
+        let click = |id: &str| {
+            let (target_node, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(id))
+                .unwrap();
+            Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *target_node,
+                data: None,
+            })
+        };
+        assert_eq!(shell.window.detail, choice != Choice::Add);
+        let handle = shell.workspace.handle.clone();
+        let before = handle.view().session.project.tracks.len();
+        let wait = Duration::from_secs(5);
+        let fence = || Transaction {
+            cmds: vec![],
+            at: At::Now,
+            author: Author::Api,
+            label: "Read order".into(),
+        };
+        let (release, blocked) = crossbeam_channel::bounded(1);
+        let _hold =
+            handle.submit_checked(handle.view().epoch(), fence(), "Read order", move |_| {
+                blocked.recv_timeout(wait).unwrap();
+                false
+            });
+        draw_frame(&ctx, &mut shell, vec![click("track.add")]);
+        let complete =
+            handle.submit_checked(handle.view().epoch(), fence(), "Read order", |_| false);
+        match choice {
+            Choice::Mixer => {
+                draw_frame(&ctx, &mut shell, vec![click("view.scenes")]);
+                assert_eq!(shell.window.view, View::Scenes);
+                draw_frame(
+                    &ctx,
+                    &mut shell,
+                    vec![Event::Key {
+                        key: Key::M,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers {
+                            ctrl: true,
+                            command: true,
+                            alt: true,
+                            ..Default::default()
+                        },
+                    }],
+                );
+                assert!(shell.window.mixer && !shell.window.detail);
+            }
+            Choice::CloseDetail => {
+                draw_frame(&ctx, &mut shell, vec![click("layout.panel.detail")]);
+                assert!(!shell.window.detail);
+            }
+            Choice::Add => {}
+        }
+        release.send(()).unwrap();
+        assert!(complete.recv_timeout(wait).unwrap().is_err());
+        let view = handle.view();
+        assert_eq!(view.session.project.tracks.len(), before + 1);
+        let added = view.session.project.tracks.last().unwrap().id;
+        assert_ne!(added, TRACK);
+        draw_frame(&ctx, &mut shell, vec![]);
+        draw_frame(&ctx, &mut shell, vec![]);
+        assert_eq!(shell.window.mixer, choice == Choice::Mixer);
+        assert_eq!(shell.window.detail, choice == Choice::Add);
+        if choice == Choice::Add {
+            assert_eq!(shell.workspace.selection.focus, Selection::Track(added));
+        }
+    }
 }
