@@ -7,10 +7,13 @@
 //! cargo test -p km-host --features lv2 --test formats
 //! ```
 
+mod support;
+
 use std::f64::consts::TAU;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use support::{bundles, library};
+
 use std::time::{Duration, Instant};
 
 use km_ipc::client::HelperClient;
@@ -42,36 +45,6 @@ const ALL: &[Plugin] = &[
     #[cfg(feature = "lv2")]
     Plugin::Lv2,
 ];
-
-/// The library cargo built for this run: a dev-dependency, so it lies
-/// beside the test executable.
-fn library() -> PathBuf {
-    let exe = std::env::current_exe().expect("test executable path");
-    let library = exe.with_file_name("libkm_test_plugin.so");
-    assert!(library.exists(), "{} is missing", library.display());
-    library
-}
-
-/// The VST3 and LV2 bundles: folders around a copy of the library, made
-/// once per run.
-fn bundles() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("km-test-plugin");
-        let _ = std::fs::remove_dir_all(&dir);
-        let vst3 = dir.join("KM Test Sine.vst3/Contents/x86_64-linux");
-        std::fs::create_dir_all(&vst3).unwrap();
-        std::fs::copy(library(), vst3.join("KM Test Sine.so")).unwrap();
-        let lv2 = dir.join("km-test-sine.lv2");
-        std::fs::create_dir_all(&lv2).unwrap();
-        std::fs::copy(library(), lv2.join("libkm_test_plugin.so")).unwrap();
-        let ttl = Path::new(env!("CARGO_MANIFEST_DIR")).join("../km-test-plugin/lv2");
-        for file in ["manifest.ttl", "km-test-sine.ttl"] {
-            std::fs::copy(ttl.join(file), lv2.join(file)).unwrap();
-        }
-        dir
-    })
-}
 
 impl Plugin {
     fn format(self) -> Format {

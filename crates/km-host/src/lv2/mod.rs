@@ -782,6 +782,18 @@ impl Lv2Backend {
 }
 
 impl Backend for Lv2Backend {
+    fn editor_input_pending(&self) -> bool {
+        lock(&self.main)
+            .link
+            .as_ref()
+            .is_some_and(|link| link.to_audio.slots() != link.to_audio.buffer().capacity())
+    }
+
+    #[cfg(test)]
+    fn queue_test_gain(&self, gain: f32) {
+        lock(&self.main).ui_wrote(3, 0, &gain.to_ne_bytes());
+    }
+
     fn desc(&self) -> PluginDesc {
         self.desc.clone()
     }
