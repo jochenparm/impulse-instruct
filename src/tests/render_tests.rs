@@ -884,6 +884,78 @@ fn a_full_outgoing_plugin_plan_keeps_its_release_within_block_capacity() {
     }
 }
 
+#[test]
+fn an_outgoing_plan_releases_live_and_sequenced_notes_before_automation() {
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    let mut before = snap(120.0, 0.0, BAR, vec![n(0, 0, 48, 41)]);
+    before.epoch = 7;
+    let mut after = automated(120.0, &[(0, 0.0), (1, 0.5), (3, 1.0)]);
+    after.epoch = 8;
+    after.tracks[0].launch = 8;
+    let key = |kind| OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind,
+    };
+    let press = key(EventKind::NoteOn { pitch: 67, vel: 90 });
+    let live_up = key(EventKind::NoteOff { pitch: 67 });
+    let clip_down = key(EventKind::NoteOn {
+        pitch: 41,
+        vel: 100,
+    });
+    let clip_up = key(EventKind::NoteOff { pitch: 41 });
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    let mut out = Events::with_capacity(3);
+    out.set_mix_plan(before.epoch);
+    render_with_live(
+        &before,
+        None,
+        &mut state,
+        8,
+        1920.0,
+        &mut out,
+        [(before.epoch, press)].into_iter(),
+    );
+    assert_eq!(
+        out.for_mix_plan(before.epoch, before.epoch, None),
+        &[clip_down, press]
+    );
+
+    // At one tick per frame the new clip fills all three slots with automation.
+    // The old instrument still owns the live key and the retiring clip note.
+    let switched = render_with_live(
+        &before,
+        Some(&after),
+        &mut state,
+        8,
+        1920.0,
+        &mut out,
+        [(before.epoch, live_up)].into_iter(),
+    );
+    assert_eq!(switched, Some(0));
+    let change = switched.map(|at| (at, after.epoch));
+    let params = out.as_slice().to_vec();
+    assert_eq!(params.len(), 3);
+    assert!(
+        params
+            .iter()
+            .all(|e| matches!(e.kind, EventKind::Param { .. }))
+    );
+    assert_eq!(out.dropped, 0);
+    let delivered = out.for_mix_plan(before.epoch, before.epoch, change);
+    assert_eq!(delivered, &[clip_up, live_up, params[0]]);
+    assert_eq!(out.dropped, 2);
+
+    render_block(&after, None, &mut state, 8, 1920.0, &mut out);
+    assert!(
+        out.for_mix_plan(before.epoch, after.epoch, None)
+            .iter()
+            .all(|e| matches!(e.kind, EventKind::Param { .. }))
+    );
+}
+
 mod held_live_keys {
     use super::*;
     use crate::model::routing::Msg;

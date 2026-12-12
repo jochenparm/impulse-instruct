@@ -58,7 +58,7 @@ mod presets;
 
 /// The helper and the test plugin as cargo built them, or `None` when the
 /// helper is missing.
-pub(super) fn fixtures() -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn fixtures() -> Option<(PathBuf, PathBuf)> {
     let helper = crate::paths::km_host();
     if !helper.exists() {
         assert!(

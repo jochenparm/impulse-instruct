@@ -466,6 +466,124 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_instrument_receives_its_old_live_key_up_after_open() {
+        use std::os::fd::AsFd;
+
+        use crate::command::{Author, Session};
+        use crate::engine::supervisor::{Running, RunningStage, mix_plan};
+        use crate::engine::{Engine, plan_rings};
+        use crate::midi::io::queue_live;
+        use crate::model::{Instrument, Role, StripRef, Track};
+        use km_ipc::client::HelperClient;
+        use km_ipc::wire::{Format, Request};
+
+        let Some((exe, path)) = crate::tests::engine_tests::fixtures() else {
+            return;
+        };
+        let plugin = "kapellmeister.test.sine";
+        let mut helper = HelperClient::spawn(&exe).unwrap();
+        helper
+            .request(
+                Request::Load {
+                    format: Format::Clap,
+                    path,
+                    plugin_id: plugin.into(),
+                },
+                &[],
+            )
+            .unwrap();
+        let (chain, fd) = Chain::create().unwrap();
+        helper.activate(48_000, 128, 0, None, fd.as_fd()).unwrap();
+
+        let track = TrackId(0);
+        let mut keys = Track::new(track, "Keys".into(), Role::Lead);
+        keys.instrument = Some(Instrument::new(format!("clap:{plugin}")));
+        let mut source = Session::default();
+        source.project.tracks.push(Arc::new(keys));
+        let instrument = Running {
+            strip: StripRef::Track { track },
+            chain: Arc::new(chain),
+            status: Default::default(),
+            stages: vec![RunningStage {
+                insert: None,
+                slot: 0,
+                latency: 0,
+                parameters: Arc::new(Parameters::new(String::new(), vec![])),
+            }],
+        };
+        let mut plan = mix_plan(
+            &source.project,
+            &[instrument],
+            &Default::default(),
+            &Default::default(),
+        );
+        let (handle, clock, _) = crate::conductor::spawn(source, Box::new(|_| true));
+        let old = handle.view().epoch();
+        plan.epoch = old;
+        let mut live = handle.shared().take_live_in().unwrap();
+        let (mut supervisor, plans) = plan_rings();
+        assert!(supervisor.plans.push(Box::new(plan)).is_ok());
+        let (midi, _output) = rtrb::RingBuffer::new(16);
+        let timeout = Duration::from_secs(5);
+        let mut engine =
+            Engine::new(48_000., clock, handle.shared().clone(), plans, midi).with_timeout(timeout);
+        let render = |engine: &mut Engine| {
+            let mut out = [0.0; 128];
+            engine.process(&mut out, 1, Duration::ZERO);
+            assert_eq!(engine.missed, 0, "the instrument must finish every block");
+            let delay = engine.delays().0;
+            out[delay..].iter().map(|s| s.abs()).fold(0.0, f32::max)
+        };
+        let attack = EventKind::NoteOn {
+            pitch: 69,
+            vel: 100,
+        };
+        assert!(queue_live(&mut live, old, track, attack));
+        assert!(render(&mut engine) > 0.1);
+
+        let new = handle
+            .open(
+                Session::default(),
+                Vec::new(),
+                Author::Api,
+                "Open replacement",
+            )
+            .recv_timeout(timeout)
+            .unwrap();
+        // The snapshot lands before the route's key-up or the supervisor's new plan.
+        assert!(
+            render(&mut engine) > 0.1,
+            "the old instrument is still playing"
+        );
+        assert_eq!(engine.cur.as_ref().unwrap().epoch, new);
+        assert_eq!(engine.plan.epoch, old);
+
+        assert!(queue_live(
+            &mut live,
+            old,
+            track,
+            EventKind::NoteOff { pitch: 69 }
+        ));
+        assert_eq!(
+            render(&mut engine),
+            0.0,
+            "the old instrument must hear its key-up"
+        );
+        assert_eq!(engine.plan.epoch, old);
+        assert!(
+            supervisor
+                .plans
+                .push(Box::new(MixPlan {
+                    epoch: new,
+                    ..Default::default()
+                }))
+                .is_ok()
+        );
+        assert_eq!(render(&mut engine), 0.0);
+        assert_eq!(engine.plan.epoch, new);
+    }
+
+    #[test]
     #[ignore = "needs the ALSA sequencer"]
     fn opening_a_project_releases_the_live_route_only_on_its_own_mix_plan() {
         use crate::command::{Author, Session};
