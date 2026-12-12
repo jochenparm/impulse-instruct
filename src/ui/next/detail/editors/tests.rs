@@ -115,6 +115,7 @@ fn clip_frame(
         bar: 3840,
         key: view.session.project.key,
         epoch: view.epoch(),
+        tempo: view.session.project.tempo,
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,
@@ -891,4 +892,99 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
     assert_eq!(selection.clip_paste_track(), Some(track));
     assert!(selection.point_ticks(clip, target).is_empty());
     assert_eq!(selection.cursor, expected);
+}
+
+#[test]
+fn the_drawn_playhead_follows_clip_time_across_splits_and_wraps() {
+    use crate::{
+        agent,
+        ui::next::{EngineApi, Selection, Shell},
+    };
+    let (handle, _ports) = setup();
+    let track = TrackId(0);
+    let clip = ClipId(1);
+    let len = 7680;
+    transact(
+        &handle,
+        vec![
+            Command::PlaceClip {
+                clip,
+                start: 0,
+                len: len * 2,
+                offset: None,
+            },
+            Command::SplitPlacement {
+                track,
+                start: 0,
+                at: 1920,
+            },
+            Command::SetLoopRegion {
+                region: Some(crate::model::LoopRegion {
+                    start: 960,
+                    end: 9000,
+                }),
+            },
+            Command::PlayTimeline,
+        ],
+    );
+    let view = handle.view();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let data = std::env::temp_dir().join(format!("km-detail-playhead-{}", std::process::id()));
+    let engine = EngineApi {
+        data_dir: data.clone(),
+        ..Default::default()
+    };
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, data).without_provider(),
+    );
+    let mut shell = Shell::new(ctx.clone(), None, handle.clone(), engine, agent);
+    shell.workspace.selection.focus = Selection::Clip(track, clip);
+    shell.window.roll_zoom = 0.5;
+    for (transport, phase) in [
+        (1800, 1800),
+        (1920, 1920),
+        (2300, 2300),
+        (7680, 0),
+        (8040, 360),
+        (9000, 960),
+        (9960, 1920),
+    ] {
+        handle.shared().clock.set(true, f64::from(transport));
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            show(
+                ui,
+                &mut shell.window,
+                &mut shell.workspace,
+                track,
+                clip,
+                &view,
+            )
+        });
+        output.textures_delta.clear();
+        let tree = probe::snapshot(0, 1.0, &output.platform_output.accesskit_update.unwrap());
+        let node = |id| {
+            tree.nodes
+                .iter()
+                .find(|n| n.id.as_deref() == Some(id))
+                .unwrap()
+        };
+        let line = node("clip.1.playhead");
+        assert_eq!(
+            line.label,
+            Some(format!("Clip tick {phase}")),
+            "transport tick {transport}"
+        );
+        let [left, _, right, _] = node("clip.1.view.ruler").bounds.unwrap();
+        let expected = left + (right - left) * f64::from(phase) / f64::from(len);
+        let [a, _, b, _] = line.bounds.unwrap();
+        assert!(((a + b) / 2.0 - expected).abs() <= f64::from(tokens::STROKE_WIDTH));
+    }
 }

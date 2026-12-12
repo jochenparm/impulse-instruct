@@ -197,10 +197,6 @@ fn a_replayed_turn_renames_the_marker_it_added_under_its_new_id() {
     let (stage, _) = replay(stage, &world, &cmds, &created).unwrap();
     assert_eq!(
         stage.session.project.markers,
-        [Marker {
-            id: MarkerId(first.0 + 1),
-            tick: 0,
-            name: "Start".into()
-        }]
+        [Marker::new(MarkerId(first.0 + 1), 0, "Start".into())]
     );
 }

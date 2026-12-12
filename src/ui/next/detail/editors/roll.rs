@@ -33,6 +33,7 @@ struct PitchEdit {
 pub(super) struct Roll {
     pub tools: scale::Tools,
     last_key: Option<(Option<crate::model::Key>, bool)>,
+    previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
     show_inspector: bool,
     pending: Option<(Field, f64)>,
@@ -42,10 +43,8 @@ pub(super) struct Roll {
 
 fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
     let mut r = rows.rect(note.pitch)?;
-    r.min.x = axis.x(rows.area, note.start).max(r.left());
-    r.max.x = axis
-        .x(rows.area, note.start.saturating_add(note.len))
-        .min(r.right());
+    r.min.x = axis.x(note.start).max(r.left());
+    r.max.x = axis.x(note.start.saturating_add(note.len)).min(r.right());
     r.is_positive().then_some(r)
 }
 
@@ -176,6 +175,7 @@ impl Roll {
         let layout_key = (ctx.key, self.tools.folded);
         if self.last_key.replace(layout_key) != Some(layout_key) {
             self.cancel_gesture();
+            self.previous_pitch_rows = None;
         }
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
@@ -216,6 +216,8 @@ impl Roll {
         let mut selected_ids = original.clone();
         let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
+        let keys = tokens::SPACE_XXXL.min(ui.available_width() / 4.0);
+        view.ruler(ui, ctx, zoom, keys, 0.0);
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
             + ui.spacing().item_spacing.y;
@@ -236,7 +238,6 @@ impl Roll {
         .max(tokens::ROW_HEIGHT);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
-        let keys = tokens::SPACE_XXXL.min(outer.width() / 4.0);
         let velocity_height = tokens::SPACE_XL.min(outer.height() / 4.0);
         let rect = Rect::from_min_max(
             pos2(outer.left() + keys, outer.top()),
@@ -250,7 +251,37 @@ impl Roll {
             .filter(|_| self.tools.folded)
             .map(|key| music::scale_notes(key.root, key.scale));
         let axis = view.navigate(&response, rect, ctx, zoom, true, folded.as_deref());
-        let rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
+        let mut rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
+        // A shorter grid keeps the highest formerly visible selected pitch in view.
+        // Old and new bounds are MIDI pitches, even when the display skips scale degrees.
+        let high = rows.pitch(rect.left_top());
+        if let Some((old_low, old_high)) = self.previous_pitch_rows
+            && rows.low == old_low
+            && high < old_high
+            && let Some(pitch) = clip
+                .notes
+                .iter()
+                .filter(|n| selected_ids.contains(&n.id))
+                .map(|n| n.pitch)
+                .filter(|&p| p > high && p <= old_high)
+                .filter(|p| {
+                    folded
+                        .as_ref()
+                        .is_none_or(|all| all.binary_search(p).is_ok())
+                })
+                .max()
+        {
+            let below = rows.count - 1;
+            let low = folded.as_ref().map_or_else(
+                || pitch - below,
+                |all| {
+                    let index = all.partition_point(|&p| p < pitch);
+                    all[index - usize::from(below)]
+                },
+            );
+            rows = Rows::for_pitches(rect, low, tokens::SPACE_MD, folded.as_deref());
+        }
+        self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
@@ -280,7 +311,7 @@ impl Roll {
                     .map(|r| (*n, r))
             })
         };
-        let cell = |pos: Pos2| (axis.tick(rect, pos.x, clip.len), rows.pitch(pos));
+        let cell = |pos: Pos2| (axis.tick(pos.x, clip.len), rows.pitch(pos));
         let (released, mods) = ui.input(|i| {
             (
                 i.pointer.button_released(PointerButton::Primary),
@@ -562,8 +593,8 @@ impl Roll {
                                 rows.rect(pitch.saturating_add_signed(offset))
                             }) {
                                 let r = Rect::from_min_max(
-                                    pos2(axis.x(rect, start), row.top()),
-                                    pos2(axis.x(rect, start + len), row.bottom()),
+                                    pos2(axis.x(start), row.top()),
+                                    pos2(axis.x(start + len), row.bottom()),
                                 )
                                 .intersect(rect);
                                 painter.rect_stroke(
@@ -766,8 +797,8 @@ mod tests {
         let area = Rect::from_min_max(pos2(40.0, 20.0), pos2(200.0, 260.0));
         let rows = Rows::sized(area, 48, 10.0);
         let len = 7680;
-        let axis = Axis::new(3840.0, 1.0, 3840, len);
-        let cell = |p: Pos2| (axis.tick(area, p.x, len), rows.pitch(p));
+        let axis = crate::ui::next::time_axis::Scale::clip(3840, len).axis(3840.0, 1.0, area);
+        let cell = |p: Pos2| (axis.tick(p.x, len), rows.pitch(p));
         assert_eq!(cell(area.left_top()), (3840, 71));
         assert_eq!(cell(pos2(120.0, 259.9)), (5760, 48));
         assert_eq!(cell(area.right_bottom()), (len - 1, 48));
@@ -794,7 +825,7 @@ mod tests {
             )
         };
         let visible = draw(note.start, note.pitch).unwrap();
-        assert_eq!(visible.left(), axis.x(area, note.start));
+        assert_eq!(visible.left(), axis.x(note.start));
         assert_eq!(cell(visible.center()), (5040, 60));
         for pitch in [47, 72] {
             assert_eq!(draw(note.start, pitch), None);
@@ -882,7 +913,7 @@ mod tests {
             .into(),
         };
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(192.0, 64.0));
-        let axis = Axis::new(0.0, 1.0, 1920, 1920);
+        let axis = crate::ui::next::time_axis::Scale::clip(1920, 1920).axis(0.0, 1.0, rect);
         let rows = Rows::new(rect, 60);
         let selected = box_notes(
             &clip,

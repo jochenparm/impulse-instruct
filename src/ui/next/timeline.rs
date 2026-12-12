@@ -3,13 +3,15 @@ mod controls;
 mod geometry;
 mod header;
 mod lanes;
+mod locators;
 #[cfg(test)]
 mod tests;
 
+use super::time_axis::{self, Axis, Scale};
 use super::{
     Selection, Workspace, kit,
     selection::{Cursor, EditSelection, Items, band::Band},
-    state::{DragPayload, WindowState, ZOOM},
+    state::{DragPayload, WindowState},
     tokens::*,
 };
 use crate::{
@@ -22,7 +24,7 @@ use egui::{
     Align2, FontId, Painter, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
     vec2,
 };
-use geometry::{Axis, Edit};
+use geometry::Edit;
 use lanes::LaneFrame;
 use std::sync::Arc;
 
@@ -33,7 +35,9 @@ pub(super) struct Timeline {
     len: u32,
     band: Option<Band>,
     drag: Option<Drag>,
-    loop_anchor: Option<u32>,
+    ruler_drag: Option<locators::Drag>,
+    locator_menu: Option<locators::Menu>,
+    marker_press: Option<crate::model::Marker>,
     loop_region: LoopRegion,
     section_bars: u16,
     tempo_bar: u32,
@@ -52,7 +56,9 @@ impl Default for Timeline {
             len: crate::model::PPQ * 4,
             band: None,
             drag: None,
-            loop_anchor: None,
+            ruler_drag: None,
+            locator_menu: None,
+            marker_press: None,
             loop_region: LoopRegion {
                 start: 0,
                 end: crate::model::PPQ * 4,
@@ -136,7 +142,8 @@ pub(super) fn show(
                 pos2(available.left() + labels, available.top()),
                 available.max,
             );
-            let mut axis = Axis::new(timeline.first, state.timeline_zoom, bar, lanes);
+            let scale = Scale::timeline(bar);
+            let mut axis = scale.axis(timeline.first, state.timeline_zoom, lanes);
             if let Some(pos) = ui
                 .ctx()
                 .pointer_hover_pos()
@@ -144,18 +151,10 @@ pub(super) fn show(
                 && !ui.input(|i| i.pointer.any_down())
             {
                 let (zoom, pan) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.x));
-                if zoom != 1.0 {
-                    state.timeline_zoom =
-                        (state.timeline_zoom * zoom).clamp(*ZOOM.start(), *ZOOM.end());
-                    let span = Axis::new(0.0, state.timeline_zoom, bar, lanes).span;
-                    timeline.first = axis.zoom_at(pos.x, span);
-                } else if pan != 0.0 {
-                    timeline.first = axis.first - axis.delta(pan);
-                }
-                axis = Axis::new(timeline.first, state.timeline_zoom, bar, lanes);
+                axis = scale.navigate(axis, pos.x, &mut state.timeline_zoom, zoom, pan);
             }
             timeline.first = axis.first;
-            timeline.header(ui, axis, project, handle, playhead, selection);
+            axis = timeline.header(ui, axis, header::Source { project, handle, epoch: view.epoch() }, playhead, &mut state.timeline_zoom, selection);
             let upcoming = view
                 .upcoming
                 .as_ref()
@@ -319,12 +318,6 @@ fn interval(axis: Axis, row: Rect, start: f64, end: f64) -> Option<Rect> {
     rect.is_positive().then_some(rect)
 }
 
-fn grid_lines(axis: Axis, bar: u32) -> impl Iterator<Item = (u32, f32)> {
-    let first = (axis.first / f64::from(bar)).floor() as u32;
-    let last = ((axis.first + axis.span) / f64::from(bar)).ceil() as u32;
-    (first..=last).map(move |b| (b, axis.x(f64::from(b) * f64::from(bar))))
-}
-
 impl Timeline {
     fn overview(&mut self, ui: &mut Ui, axis: Axis, project: &Project, r: Rect) {
         let response = ui.interact(
@@ -336,6 +329,9 @@ impl Timeline {
         let bar = project.tempo.bar_ticks();
         let end = f64::from(project.timeline_end())
             .max((project.song.bars() * u64::from(bar)) as f64)
+            .max(f64::from(
+                project.markers.iter().map(|m| m.tick).max().unwrap_or(0),
+            ))
             .max(project.loop_region.map_or(0.0, |r| f64::from(r.end)))
             .max(
                 project
@@ -382,87 +378,30 @@ impl Timeline {
 
     fn ruler(
         &mut self,
-        ui: &mut Ui,
+        ui: &Ui,
         axis: Axis,
-        r: Rect,
         project: &Project,
-        handle: &Handle,
+        zoom: &mut f32,
         selection: &mut EditSelection,
-    ) {
-        let response = ui.interact(
-            r,
-            ui.scope_id().with("timeline.ruler"),
-            Sense::click_and_drag(),
-        );
-        named(&response, "timeline.ruler", "Bars · drag to loop");
+    ) -> Axis {
         let bar = project.tempo.bar_ticks();
-        let grid = self.grid.ticks(bar, project.tempo.num);
-        let pointer = response.interact_pointer_pos().map(|pos| pos.x);
-        if response.drag_started() {
-            self.loop_anchor = ui
-                .input(|i| i.pointer.press_origin())
-                .map(|p| geometry::snap(axis.at(p.x), grid));
-        }
-        let proposed = self.loop_anchor.zip(pointer).map(|(a, x)| {
-            let b = geometry::snap(axis.at(x), grid);
-            LoopRegion {
-                start: a.min(b),
-                end: a.max(b),
-            }
-        });
-        let painter = ui.painter_at(r);
-        if let Some(region) = proposed.or(project.loop_region)
-            && let Some(rect) = interval(axis, r, f64::from(region.start), f64::from(region.end))
+        let (axis, response) = time_axis::ruler(
+            ui,
+            "timeline.ruler",
+            axis,
+            Scale::timeline(bar),
+            zoom,
+            project.tempo,
+            time_axis::Wheel::Arrangement,
+        );
+        self.first = axis.first;
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
         {
-            let end = rect.right();
-            let strip = Rect::from_min_max(rect.min, pos2(end, rect.top() + SPACE_XS));
-            painter.rect_filled(strip, RADIUS_MARKER, TEXT_MUTED);
-        }
-        let beat = bar / u32::from(project.tempo.num);
-        let beat_width = axis.x(f64::from(beat)) - axis.x(0.0);
-        if beat_width >= SPACE_SM {
-            for (_, x) in grid_lines(axis, beat) {
-                painter.vline(
-                    x,
-                    (r.bottom() - SPACE_XS)..=r.bottom(),
-                    Stroke::new(HAIRLINE, LINE_STRONG),
-                );
-            }
-        }
-        let mut last_label = f32::NEG_INFINITY;
-        for (b, x) in grid_lines(axis, bar) {
-            painter.vline(
-                x,
-                (r.bottom() - SPACE_SM)..=r.bottom(),
-                Stroke::new(HAIRLINE, TEXT_MUTED),
-            );
-            if x >= r.left() && x - last_label >= ROW_HEIGHT {
-                number(
-                    &painter,
-                    Rect::from_min_max(pos2(x, r.top()), r.max),
-                    &(u64::from(b) + 1).to_string(),
-                    TEXT,
-                );
-                last_label = x;
-            }
-        }
-        if response.drag_stopped() {
-            self.loop_anchor = None;
-            if let Some(region) = proposed.filter(|r| r.start < r.end) {
-                self.loop_region = region;
-                handle.user(
-                    "Set loop",
-                    Command::SetLoopRegion {
-                        region: Some(region),
-                    },
-                );
-            }
-        } else if response.clicked()
-            && let Some(x) = pointer
-        {
-            self.cursor = axis.containing_bar(x, bar);
+            self.cursor = axis.containing_bar(pos.x, bar);
             selection.choose_insertion(project, self.cursor);
         }
+        axis
     }
 
     // A prepared edit can already be in the conductor's session while the window

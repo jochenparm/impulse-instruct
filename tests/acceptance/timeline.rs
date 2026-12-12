@@ -139,8 +139,18 @@ fn ci_next_timeline_drag() {
     extent(bar, bar * 2);
     app.key("ctrl+shift+z");
     extent(bar, bar * 3);
-    app.drag(&app.by_id("timeline.ruler"), -bar_width * 2.0, 0.0);
+    app.drag(&app.by_id("timeline.loop.brace"), -bar_width * 2.0, 0.0);
     app.until("loop spans bars three and four", 10.0, |app| {
+        (app.get("/api/project").1["project"]["loop_region"] == json!({"start":bar*2, "end":bar*4}))
+            .then_some(())
+    });
+    app.drag(&app.by_id("timeline.loop.end"), bar_width, 0.0);
+    app.until("the right loop handle changes just the end", 5.0, |app| {
+        (app.get("/api/project").1["project"]["loop_region"] == json!({"start":bar*2, "end":bar*5}))
+            .then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("one undo restores the entire brace gesture", 5.0, |app| {
         (app.get("/api/project").1["project"]["loop_region"] == json!({"start":bar*2, "end":bar*4}))
             .then_some(())
     });
@@ -174,6 +184,85 @@ fn ci_next_timeline_drag() {
     );
     app.shot("timeline-placements-loop");
     queued_placement(&app, t, c, bar);
+    ruler_and_locator(&app, u64::from(bar));
+}
+
+fn ruler_and_locator(app: &App, bar: u64) {
+    app.click(&app.by_id("timeline.ruler"));
+    app.click(&app.by_id("timeline.marker.add"));
+    let (marker, tick) = app.until("one locator under the middle of the ruler", 5.0, |app| {
+        let project = app.get("/api/project").1;
+        let markers = project["project"]["markers"].as_array()?;
+        let [m] = markers.as_slice() else { return None };
+        Some((m["id"].as_u64()?, m["tick"].as_u64()?))
+    });
+    let id = format!("timeline.marker.{marker}");
+    app.right_click(&app.by_id(&id));
+    app.click(&app.by_id("timeline.marker.name"));
+    app.key("ctrl+a");
+    app.type_text("Verse");
+    app.click(&app.by_id("timeline.marker.rename"));
+    app.until("the same flag shows its new name", 5.0, |app| {
+        (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
+    });
+    let measure = || app.by_id(&id).bounds.unwrap()[0];
+    let x = measure();
+    let [left, _, right, _] = app.by_id("timeline.ruler").bounds.unwrap();
+    let bar_width = (x - left) * bar as f64 / tick as f64;
+    assert!(bar_width > 0.0);
+    app.drag(&app.by_id(&id), bar_width, 0.0);
+    app.until("the locator moves by one bar", 5.0, |app| {
+        (app.get("/api/project").1["project"]["markers"][0]["tick"] == tick + bar).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("one undo restores the locator", 5.0, |app| {
+        (app.get("/api/project").1["project"]["markers"][0]["tick"] == tick).then_some(())
+    });
+    // Position the wheel over the flag's tick. A second flag a bar away measures scale.
+    let other = command(
+        app,
+        json!({"cmd":"add_marker","name":"Drop","tick":tick + bar}),
+    )["created"][0]["marker"]
+        .as_u64()
+        .unwrap();
+    let next = format!("timeline.marker.{other}");
+    let mut at = app.by_id("timeline.ruler");
+    let [_, y, _, bottom] = at.bounds.unwrap();
+    at.bounds = Some([x, y, x, bottom]);
+    let prev_span = app.by_id(&next).bounds.unwrap()[0] - x;
+    app.scroll_up(&at);
+    app.until(
+        "wheel zoom keeps its tick and separates its neighbour",
+        5.0,
+        |app| {
+            let tree = app.tree();
+            let now = tree.by_id(&id)?.bounds?[0];
+            let span = tree.by_id(&next)?.bounds?[0] - now;
+            ((now - x).abs() < 2.0 && span > prev_span + 3.0).then_some(())
+        },
+    );
+    let distance = (right - left) / 8.0;
+    app.drag(&app.by_id("timeline.ruler"), -distance, 0.0);
+    app.until(
+        "dragging the ruler scrolls the grid and its locators",
+        5.0,
+        |app| (app.tree().by_id(&id)?.bounds?[0] < x - distance * 0.75).then_some(()),
+    );
+    assert_eq!(
+        app.get("/api/project").1["project"]["markers"][0]["tick"],
+        tick
+    );
+    app.shot("timeline-ruler-locators");
+    app.right_click(&app.by_id(&id));
+    app.click(&app.by_id("timeline.marker.remove"));
+    app.until("removing Verse leaves Drop in place", 5.0, |app| {
+        let tree = app.tree();
+        (tree.by_id(&id).is_none() && tree.by_id(&next)?.name() == Some("Drop")).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("undo restores the renamed locator", 5.0, |app| {
+        (app.tree().by_id(&id)?.name() == Some("Verse")).then_some(())
+    });
 }
 
 #[test]
