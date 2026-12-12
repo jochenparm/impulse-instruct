@@ -277,7 +277,7 @@ pub struct Events {
     // Live keys already sent to MIDI while their instrument plan is still loading.
     waiting_epoch: u64,
     waiting_keys: Vec<(TrackId, u8, u8)>,
-    controls: Vec<OutEvent>,
+    controls: Vec<Queued>,
     attacks: Vec<Attack>,
     pub dropped: u32,
 }
@@ -331,16 +331,20 @@ impl Events {
         }
     }
 
-    /// Live controls borrow only the slots left after all notes and releases.
+    /// Controls borrow only the slots left after all notes and releases.
+    fn control(&mut self, event: impl Into<Queued>) {
+        if self.controls.len() < self.controls.capacity() {
+            self.controls.push(event.into());
+        } else {
+            self.dropped += 1;
+        }
+    }
+
     pub fn add(&mut self, mut event: OutEvent) {
         if let EventKind::Expression(expression) = &mut event.kind {
             expression.order = self.controls.len() + self.list.len();
             if !expression.releases_notes() {
-                if self.controls.len() < self.controls.capacity() {
-                    self.controls.push(event);
-                } else {
-                    self.dropped += 1;
-                }
+                self.control(event);
                 return;
             }
         }
@@ -402,7 +406,6 @@ impl Events {
         let waiting = self.plan_epoch.is_some_and(|plan| plan < epoch);
         let first_live = self.list.len();
         let mut saw_press = false;
-        let mut may_tap = false;
         for (index, (owner, event)) in live.enumerate() {
             if owner != epoch {
                 if owner < epoch && event.kind.releases_notes() {
@@ -419,21 +422,25 @@ impl Events {
             if waiting || (!press && !self.waiting_keys.is_empty()) {
                 self.update_waiting_key(event, waiting);
             }
-            let later_up = saw_press
-                && (matches!(event.kind, EventKind::NoteOff { .. }) || event.kind.ends_all_notes());
-            saw_press |= press;
-            may_tap |= later_up;
             if press && !pending_offs.is_empty() {
                 if self.live_attacks.len() < self.list.capacity() {
                     self.live_attacks.push(Queued::live(event, index));
                 } else {
                     self.dropped += 1;
                 }
-            } else if press || later_up {
+            } else if let EventKind::Expression(expression) = event.kind {
+                let entry = Queued::live(event, index);
+                if expression.releases_notes() {
+                    self.push(entry);
+                } else {
+                    self.control(entry);
+                }
+            } else if press || (saw_press && matches!(event.kind, EventKind::NoteOff { .. })) {
                 self.push(Queued::live(event, index));
             } else {
                 self.add(event);
             }
+            saw_press |= press;
         }
         while self.list.len() < self.list.capacity()
             && let Some(release) = pending_offs.pop()
@@ -459,9 +466,6 @@ impl Events {
                 }
             }
         }
-        if may_tap {
-            Queued::order_live(&mut self.list[first_live..]);
-        }
     }
 
     /// At each frame, prior notes end before parameter changes. Live taps
@@ -473,8 +477,7 @@ impl Events {
             .controls
             .len()
             .min(self.list.capacity() - self.list.len());
-        self.list
-            .extend(self.controls[..take].iter().copied().map(Queued::from));
+        self.list.extend_from_slice(&self.controls[..take]);
         self.dropped += (self.controls.len() - take) as u32;
         self.controls.clear();
         Queued::sort(&mut self.list);

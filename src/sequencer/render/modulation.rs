@@ -260,10 +260,8 @@ fn emit(lane: &Modulation, value: Option<f64>, frame: u32, out: &mut Events) {
     };
     if value.is_none() {
         out.push(event);
-    } else if out.controls.len() < out.controls.capacity() {
-        out.controls.push(event);
     } else {
-        out.dropped += 1;
+        out.control(event);
     }
 }
 
