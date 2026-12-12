@@ -62,8 +62,8 @@ impl Timeline {
             project,
             overview.shrink2(egui::Vec2::Y * SPACE_XS),
         );
-        self.locator_context(&response, axis, &source);
-        self.locators(ui, axis, &source);
+        self.locator_context(&response, axis, &source, selection);
+        self.locators(ui, axis, &source, selection);
         let bar = project.tempo.bar_ticks();
         let mut start = 0_u64;
         for (index, slot) in project.song.slots.iter().enumerate() {

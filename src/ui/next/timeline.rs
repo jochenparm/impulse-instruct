@@ -408,6 +408,11 @@ impl Timeline {
         }
     }
 
+    fn set_insertion(&mut self, tick: u32, project: &Project, selection: &mut EditSelection) {
+        self.cursor = tick;
+        selection.choose_insertion(project, tick);
+    }
+
     fn ruler(
         &mut self,
         ui: &Ui,
@@ -430,8 +435,7 @@ impl Timeline {
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.cursor = axis.containing_bar(pos.x, bar);
-            selection.choose_insertion(project, self.cursor);
+            self.set_insertion(axis.containing_bar(pos.x, bar), project, selection);
         }
         (axis, response)
     }

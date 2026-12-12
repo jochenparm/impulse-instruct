@@ -84,7 +84,7 @@ fn ci_edit_clipboard_cross_project() {
 }
 
 #[test]
-#[ignore = "pastes a placement at two explicit Timeline insertion points on a private display"]
+#[ignore = "pastes at the insertion tick chosen in the Timeline or its locator controls"]
 fn ci_edit_clipboard_timeline_cursor() {
     let app = App::start(Opts::default());
     app.fullscreen();
@@ -109,7 +109,7 @@ fn ci_edit_clipboard_timeline_cursor() {
         let x = left + (f64::from(n) + 0.3) * width;
         let y = (top + bottom) / 2.0;
         node.bounds = Some([x, y, x, y]);
-        app.click(&node);
+        node
     };
     let paste_at = |tick| {
         app.key("ctrl+v");
@@ -121,14 +121,17 @@ fn ci_edit_clipboard_timeline_cursor() {
                 .then_some(())
         });
     };
-    at_bar("timeline.track.0.lane", 2);
-    at_bar("timeline.ruler", 4);
+    app.click(&at_bar("timeline.track.0.lane", 2));
+    app.click(&at_bar("timeline.ruler", 4));
     paste_at(4 * bar);
 
-    app.key("ctrl+z");
-    app.until("Undo removes the ruler paste", 5.0, |app| {
-        (project(app)["tracks"][0]["timeline"].as_array()?.len() == 1).then_some(())
-    });
+    let undo_paste = || {
+        app.key("ctrl+z");
+        app.until("Undo removes the paste", 5.0, |app| {
+            (project(app)["tracks"][0]["timeline"].as_array()?.len() == 1).then_some(())
+        });
+    };
+    undo_paste();
     app.click(&app.by_id("timeline.arrange"));
     app.click(&app.by_id("timeline.placement"));
     let start = app.by_id("timeline.placement.start");
@@ -147,4 +150,20 @@ fn ci_edit_clipboard_timeline_cursor() {
     app.key("Escape");
     app.key("Escape");
     paste_at(edited);
+    undo_paste();
+
+    app.right_click(&at_bar("timeline.ruler", 5));
+    app.click(&app.by_id("timeline.marker.add"));
+    let (marker_id, marker_tick) = app.until("the locator at the clicked bar", 5.0, |app| {
+        let project = project(app);
+        let marker = project["markers"].as_array()?.first()?;
+        Some((marker["id"].as_u64()?, marker["tick"].as_u64()? as u32))
+    });
+    assert!(marker_tick >= 5 * bar);
+    paste_at(marker_tick);
+    undo_paste();
+
+    app.click(&at_bar("timeline.track.0.lane", 2));
+    app.click(&app.by_id(&format!("timeline.marker.{marker_id}")));
+    paste_at(marker_tick);
 }
