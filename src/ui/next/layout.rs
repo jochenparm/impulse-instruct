@@ -21,6 +21,8 @@ pub(super) fn show(
 ) {
     // Leave room for the center even when both side panels are pulled wide.
     let side_limit = root.available_width() / 3.0;
+    let folded_frame = style::panel().inner_margin(tokens::SPACE_XS as i8);
+    let folded_width = tokens::BUTTON_HEIGHT + folded_frame.total_margin().sum().x;
     workspace.browser.poll(&workspace.engine);
     let active = state.view;
     let full_stage = active == View::Stage;
@@ -37,8 +39,8 @@ pub(super) fn show(
         identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");
     } else if !full_stage {
         Panel::left("browser.folded")
-            .exact_size(tokens::FOLDED_RAIL_WIDTH)
-            .frame(style::panel().inner_margin(tokens::SPACE_XS as i8))
+            .exact_size(folded_width)
+            .frame(folded_frame)
             .show(root, |ui| {
                 state.browser |= workspace.browser.folded(ui);
             });
@@ -48,7 +50,7 @@ pub(super) fn show(
     let hover_width = if workspace.band.hovering {
         state.band_width.min(side_limit)
     } else {
-        tokens::FOLDED_RAIL_WIDTH
+        folded_width
     };
     let hover_area = region.with_min_x(region.right() - hover_width);
     let hovering = !full_stage
@@ -76,8 +78,8 @@ pub(super) fn show(
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
     } else if !full_stage {
         Panel::right("band.folded")
-            .exact_size(tokens::FOLDED_RAIL_WIDTH)
-            .frame(style::panel().inner_margin(tokens::SPACE_XS as i8))
+            .exact_size(folded_width)
+            .frame(folded_frame)
             .show(root, |ui| {
                 state.band |= super::band::Band::folded(ui, &workspace.agent, frame_view);
             });
