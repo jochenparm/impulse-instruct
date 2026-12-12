@@ -173,17 +173,17 @@ POST /api/cmd                    {"label": "...", "at": "next_bar", "epoch": 0, 
 POST /api/cmd/{name}             one command by its name, its fields as the body (?label=..., ?at=next_bar)
 GET  /api/log?since=<rev>        log entries after a revision
 POST /mcp                        streamable HTTP MCP: every command as a tool, get_project, get_log, apply_transaction, the project tools,
-                                 get_history and goto_step (as the two history routes)
+                                 get_history, goto_step, undo and redo
 GET  /api/projects               {"current": {"name", "busy", "history_enabled", "history_off_reason", "checkpoints", "error"},
                                  "projects": [{"name", "modified", "error"}]}
 POST /api/projects/open          {"name"}; /new {}; /checkpoint {"name"}; /duplicate {"name"} (opens the copy);
                                  /rename {"name"}: 409 with the reason
-POST /api/undo, /api/redo
+POST /api/undo, /api/redo       optional epoch. Returns the edit label. Retry with {"move_id": N} to follow the same request.
 GET  /api/history               {"epoch", "current", "checkpoints": {name: step}, "steps": [{"id", "parent", "author", "label",
                                  "rev", "on_line", "branches", "last_child", "has_snapshot"}]}: every retained step, root first
 GET  /api/history?move_id=N      status and outcome of a pending move (also get_history with move_id)
 POST /api/history/goto           {"step": id} or {"checkpoint": "name"}, optional epoch. Returns the current step and label.
-                                 A move still running at 60 s returns 503 with status "pending" and its move_id.
+                                 Go To, Undo and Redo return 503 with status "pending" and move_id if still running after 60 s.
                                  A refusal returns 409 with its reason. Agents cannot move through history.
 GET  /api/midi/ports             ALSA sequencer ports a track can send to
 GET  /api/midi/routes            every route (studio's and project's): live, off, missing ports; ports

@@ -155,36 +155,6 @@ async fn get_log(State(handle): State<Handle>, Query(q): Query<Since>) -> Respon
     Json(entries).into_response()
 }
 
-async fn undo_redo(handle: Handle, redo: bool) -> Response {
-    use crate::conductor::CursorAction;
-    let outcome = handle.move_history(if redo {
-        CursorAction::Redo
-    } else {
-        CursorAction::Undo
-    });
-    let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
-    match waited {
-        Ok(Ok(Ok(Some(label)))) => Json(json!({ "label": label })).into_response(),
-        Ok(Ok(Err(why))) => refused(StatusCode::CONFLICT, why),
-        _ => refused(
-            StatusCode::CONFLICT,
-            if redo {
-                "nothing to redo"
-            } else {
-                "nothing to undo"
-            },
-        ),
-    }
-}
-
-async fn post_undo(State(handle): State<Handle>) -> Response {
-    undo_redo(handle, false).await
-}
-
-async fn post_redo(State(handle): State<Handle>) -> Response {
-    undo_redo(handle, true).await
-}
-
 async fn get_midi_ports() -> Response {
     match tokio::task::spawn_blocking(|| crate::midi::io::scan(None)).await {
         Ok(Ok(ports)) => {
@@ -223,8 +193,6 @@ pub fn routes() -> Router<Handle> {
         .route("/api/cmd/{name}", post(post_named))
         .route("/api/project", get(get_project))
         .route("/api/log", get(get_log))
-        .route("/api/undo", post(post_undo))
-        .route("/api/redo", post(post_redo))
         .route("/api/midi/ports", get(get_midi_ports))
         .route("/api/midi/import", post(import_midi))
         .route("/api/midi/export", get(export_midi))

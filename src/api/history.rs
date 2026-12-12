@@ -1,6 +1,6 @@
-//! History over HTTP and MCP: the tree of steps, and going to a step by id
-//! or by checkpoint name.  A move is bound to the project it was asked for
-//! and refused with the reason; agents have no route here.
+//! HTTP and MCP history moves share a receipt until the conductor finishes.
+//! A relative move must be reserved before dispatch, since a second Undo or
+//! Redo can otherwise advance the cursor while the first is still pending.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -19,27 +19,58 @@ use crate::conductor::{CursorAction, Handle, HistoryOutcome, REPLACED, View};
 pub(super) const WAIT: Duration = Duration::from_secs(60);
 type Answer = Result<Value, (StatusCode, String)>;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Direction {
+    Undo,
+    Redo,
+}
+
+impl Direction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Target {
+    Step { id: u64, label: Option<String> },
+    Relative(Direction),
+}
+
+#[derive(Clone)]
 struct Move {
     epoch: u64,
-    step: u64,
-    label: Option<String>,
+    target: Target,
     result: tokio::sync::watch::Receiver<Option<HistoryOutcome>>,
 }
 
 impl Move {
+    async fn wait(&mut self, wait: Duration) -> Option<Answer> {
+        let _ = tokio::time::timeout(wait, self.result.changed()).await;
+        self.answer()
+    }
+
     fn answer(&self) -> Option<Answer> {
         let closed = self.result.has_changed().is_err();
         let result = self.result.borrow();
         match result.as_ref() {
-            Some(Ok(Some(reply))) => Some(Ok(json!({
-                "step": self.step, "label": self.label.as_ref().unwrap_or(reply)
-            }))),
+            Some(Ok(Some(reply))) => Some(Ok(match &self.target {
+                Target::Step { id, label } => {
+                    json!({"step":id, "label":label.as_ref().unwrap_or(reply)})
+                }
+                Target::Relative(_) => json!({"label":reply}),
+            })),
             Some(Ok(None)) => Some(Err((
                 StatusCode::CONFLICT,
-                format!(
-                    "step {} is not in this project's history or is already current",
-                    self.step
-                ),
+                match self.target {
+                    Target::Step { id, .. } => {
+                        format!("step {id} is not in this project's history or is already current")
+                    }
+                    Target::Relative(direction) => format!("nothing to {}", direction.name()),
+                },
             ))),
             Some(Err(why)) => Some(Err((StatusCode::CONFLICT, why.clone()))),
             None if closed => Some(Err((
@@ -50,8 +81,31 @@ impl Move {
         }
     }
 
-    fn pending(&self, id: u64) -> Value {
-        json!({"status":"pending","move_id":id,"epoch":self.epoch,"step":self.step})
+    fn receipt(&self, id: u64, answer: Option<Answer>) -> Value {
+        let mut receipt = json!({"move_id":id,"epoch":self.epoch});
+        match self.target {
+            Target::Step { id, .. } => receipt["step"] = json!(id),
+            Target::Relative(direction) => receipt["action"] = json!(direction.name()),
+        }
+        match answer {
+            Some(Ok(done)) => {
+                receipt["status"] = json!("completed");
+                receipt["label"] = done["label"].clone();
+            }
+            Some(Err((code, why))) => {
+                receipt["status"] = if code == StatusCode::CONFLICT {
+                    json!("refused")
+                } else {
+                    json!("unavailable")
+                };
+                receipt["error"] = json!(why);
+            }
+            None => {
+                receipt["status"] = json!("pending");
+                receipt["message"] = json!("history move still running");
+            }
+        }
+        receipt
     }
 }
 
@@ -59,6 +113,73 @@ impl Move {
 struct Receipts {
     last: u64,
     moves: BTreeMap<u64, Move>,
+    // Also covers a dropped HTTP connection. Only a terminal reply to a
+    // matching POST or tool call releases the reservation for the next move.
+    active: BTreeMap<Direction, u64>,
+}
+
+impl Receipts {
+    fn remember(&mut self, request: Move) -> u64 {
+        self.last += 1;
+        let id = self.last;
+        let cutoff = id.saturating_sub(256);
+        self.moves.retain(|number, m| {
+            *number > cutoff || self.active.values().any(|id| id == number) || m.answer().is_none()
+        });
+        self.moves.insert(id, request);
+        id
+    }
+
+    fn get(&self, id: u64) -> Result<&Move, (StatusCode, String)> {
+        self.moves.get(&id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no history move receipt {id}"),
+            )
+        })
+    }
+
+    fn relative(
+        &mut self,
+        handle: &Handle,
+        direction: Direction,
+        body: Relative,
+    ) -> Result<(u64, Move), (StatusCode, String)> {
+        let epoch = handle.view().epoch();
+        if body.epoch.is_some_and(|e| e != epoch) {
+            return Err((StatusCode::CONFLICT, REPLACED.into()));
+        }
+        if let Some(id) = body.move_id {
+            let request = self.get(id)?;
+            if request.epoch != epoch {
+                return Err((StatusCode::CONFLICT, REPLACED.into()));
+            }
+            if !matches!(request.target, Target::Relative(d) if d == direction) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("history move {id} does not match {}", direction.name()),
+                ));
+            }
+            return Ok((id, request.clone()));
+        }
+        if let Some(&id) = self.active.get(&direction)
+            && self.moves[&id].epoch == epoch
+        {
+            return Ok((id, self.moves[&id].clone()));
+        }
+        let action = match direction {
+            Direction::Undo => CursorAction::Undo,
+            Direction::Redo => CursorAction::Redo,
+        };
+        let request = Move {
+            epoch,
+            target: Target::Relative(direction),
+            result: handle.in_epoch(epoch).watch_history(action),
+        };
+        let id = self.remember(request.clone());
+        self.active.insert(direction, id);
+        Ok((id, request))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -70,46 +191,58 @@ pub(super) struct HistoryQuery {
     move_id: Option<u64>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(try_from = "BTreeMap<String, u64>")]
+pub(super) struct Relative {
+    epoch: Option<u64>,
+    move_id: Option<u64>,
+}
+
+// Omitted fields are optional, but a malformed retry (including a null id)
+// must never become a request to move another step.
+impl TryFrom<BTreeMap<String, u64>> for Relative {
+    type Error = String;
+
+    fn try_from(mut fields: BTreeMap<String, u64>) -> Result<Self, String> {
+        let epoch = fields.remove("epoch");
+        let move_id = fields.remove("move_id");
+        if let Some(name) = fields.keys().next() {
+            return Err(format!("unknown history argument {name}"));
+        }
+        Ok(Self { epoch, move_id })
+    }
+}
+
 impl Moves {
-    fn remember(&self, request: Move) -> Value {
-        let mut receipts = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        receipts.last += 1;
-        let id = receipts.last;
-        // Keep every outstanding request and the most recent 256 receipts.
-        let cutoff = id.saturating_sub(256);
-        receipts
-            .moves
-            .retain(|number, m| *number > cutoff || m.answer().is_none());
-        let pending = request.pending(id);
-        receipts.moves.insert(id, request);
-        pending
+    fn lock(&self) -> std::sync::MutexGuard<'_, Receipts> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn read(&self, handle: &Handle, query: HistoryQuery) -> Answer {
         let Some(id) = query.move_id else {
             return Ok(tree(&handle.view()));
         };
-        let receipts = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let m = receipts.moves.get(&id).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("no history move receipt {id}"),
-            )
-        })?;
-        match m.answer() {
-            Some(Ok(done)) => Ok(
-                json!({"status":"completed","move_id":id,"epoch":m.epoch,"step":m.step,"label":done["label"]}),
-            ),
-            Some(Err((code, why))) => {
-                let status = if code == StatusCode::CONFLICT {
-                    "refused"
-                } else {
-                    "unavailable"
-                };
-                Ok(json!({"status":status,"move_id":id,"epoch":m.epoch,"step":m.step,"error":why}))
-            }
-            None => Ok(m.pending(id)),
+        let receipts = self.lock();
+        let m = receipts.get(id)?;
+        Ok(m.receipt(id, m.answer()))
+    }
+
+    pub(super) async fn undo_redo(
+        &self,
+        handle: &Handle,
+        direction: Direction,
+        body: Relative,
+        wait: Duration,
+    ) -> Answer {
+        let (id, mut request) = self.lock().relative(handle, direction, body)?;
+        let Some(answer) = request.wait(wait).await else {
+            return Ok(request.receipt(id, None));
+        };
+        let mut receipts = self.lock();
+        if receipts.active.get(&direction) == Some(&id) {
+            receipts.active.remove(&direction);
         }
+        answer
     }
 }
 
@@ -164,21 +297,24 @@ pub(super) async fn go_to(handle: &Handle, moves: &Moves, body: GoTo, wait: Dura
     };
     let mut request = Move {
         epoch,
-        step,
-        label: view
-            .history_tree
-            .iter()
-            .find(|s| s.id == step)
-            .map(|s| s.label.clone()),
+        target: Target::Step {
+            id: step,
+            label: view
+                .history_tree
+                .iter()
+                .find(|s| s.id == step)
+                .map(|s| s.label.clone()),
+        },
         result: handle
             .in_epoch(epoch)
             .watch_history(CursorAction::GoTo(step)),
     };
     drop(view);
-    let _ = tokio::time::timeout(wait, request.result.changed()).await;
-    request
-        .answer()
-        .unwrap_or_else(|| Ok(moves.remember(request)))
+    if let Some(answer) = request.wait(wait).await {
+        return answer;
+    }
+    let id = moves.lock().remember(request.clone());
+    Ok(request.receipt(id, None))
 }
 
 async fn get_history(
@@ -201,6 +337,35 @@ async fn post_goto(
     response(outcome, StatusCode::SERVICE_UNAVAILABLE)
 }
 
+async fn post_relative(
+    State(handle): State<Handle>,
+    Extension(moves): Extension<Moves>,
+    Extension(direction): Extension<Direction>,
+    Query(query): Query<HistoryQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    // Existing callers send an empty body, null or {}.
+    let parsed = if body.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::from_slice::<Option<Relative>>(&body)
+    };
+    let outcome = match parsed {
+        Ok(body) => {
+            let mut body = body.unwrap_or_default();
+            if let Some(id) = query.move_id
+                && body.move_id.replace(id).is_some()
+            {
+                Err((StatusCode::BAD_REQUEST, "supply move_id only once".into()))
+            } else {
+                moves.undo_redo(&handle, direction, body, WAIT).await
+            }
+        }
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    };
+    response(outcome, StatusCode::SERVICE_UNAVAILABLE)
+}
+
 fn response(outcome: Answer, pending: StatusCode) -> Response {
     match outcome {
         Ok(done) if done["status"] == "pending" => (pending, Json(done)).into_response(),
@@ -212,6 +377,14 @@ fn response(outcome: Answer, pending: StatusCode) -> Response {
 /// The history routes, for the guarded router.
 pub(super) fn routes(moves: Moves) -> Router<Handle> {
     Router::new()
+        .route(
+            "/api/undo",
+            post(post_relative).layer(Extension(Direction::Undo)),
+        )
+        .route(
+            "/api/redo",
+            post(post_relative).layer(Extension(Direction::Redo)),
+        )
         .route("/api/history", get(get_history))
         .route("/api/history/goto", post(post_goto))
         .layer(Extension(moves))
@@ -224,6 +397,123 @@ mod tests {
     use crate::conductor::{UNDO_DEPTH, history::Snapshot, spawn};
     use crate::projects::journal::JournalEvent;
 
+    fn tempo(handle: &Handle, bpm: f64) {
+        handle
+            .submit(Transaction {
+                author: Author::User,
+                label: format!("Tempo {bpm}"),
+                at: At::Now,
+                cmds: vec![Command::SetTempo { bpm }],
+            })
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retrying_a_delayed_undo_or_redo_only_moves_once() {
+        let (handle, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
+        let (writer, events) = crossbeam_channel::unbounded();
+        handle.attach_journal(writer);
+        let moves = Moves::default();
+        let wait = Duration::from_secs(5);
+        let edit = |bpm| tempo(&handle, bpm);
+        let root = handle.view().current_step;
+        edit(91.0);
+        let cold = handle.view();
+        let snapshot = Snapshot::new(cold.session.project.clone(), vec![]);
+        edit(99.0);
+        let second = handle.view().current_step;
+        // Only the first edit must load from the writer. Reach it from both sides.
+        for n in 1..UNDO_DEPTH {
+            edit(100.0 + (n % 40) as f64);
+        }
+        for (direction, from, label) in [
+            (Direction::Undo, second, "Tempo 99"),
+            (Direction::Redo, root, "Tempo 91"),
+        ] {
+            handle.go_to(from).recv_timeout(wait).unwrap();
+            let start = handle.view().session.project.rev;
+            let submit = |move_id| {
+                moves.undo_redo(
+                    &handle,
+                    direction,
+                    Relative {
+                        epoch: None,
+                        move_id,
+                    },
+                    Duration::from_millis(5),
+                )
+            };
+            let (first, retry) = tokio::join!(submit(None), submit(None));
+            let pending = first.unwrap();
+            assert_eq!(pending["status"], "pending");
+            assert_eq!(pending, retry.unwrap());
+            let id = pending["move_id"].as_u64().unwrap();
+            assert_eq!(submit(Some(id)).await.unwrap(), pending);
+            let wrong = if direction == Direction::Undo {
+                Direction::Redo
+            } else {
+                Direction::Undo
+            };
+            let retry = Relative {
+                epoch: None,
+                move_id: Some(id),
+            };
+            assert_eq!(
+                moves
+                    .undo_redo(&handle, wrong, retry, wait)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::CONFLICT
+            );
+            let read = || {
+                moves
+                    .read(&handle, HistoryQuery { move_id: Some(id) })
+                    .unwrap()
+            };
+            assert_eq!(read(), pending);
+            let complete = loop {
+                if let JournalEvent::LoadStep(step, done) = events.recv_timeout(wait).unwrap() {
+                    assert_eq!(step, cold.current_step);
+                    break done;
+                }
+            };
+            complete(Ok(snapshot.clone()));
+            for _ in 0..2 {
+                handle.set_closing(false).recv_timeout(wait).unwrap();
+            }
+            assert_eq!(read()["status"], "completed");
+            assert_eq!(read()["label"], label);
+            assert_eq!(submit(None).await.unwrap()["label"], label);
+            assert_eq!(submit(Some(id)).await.unwrap()["label"], label);
+            assert_eq!(handle.view().current_step, cold.current_step);
+            assert_eq!(handle.view().session.project.rev, start + 1);
+            assert!(
+                !events
+                    .try_iter()
+                    .any(|e| matches!(e, JournalEvent::LoadStep(..)))
+            );
+            // A new call is now free to take one more step.
+            moves
+                .undo_redo(&handle, direction, Relative::default(), wait)
+                .await
+                .unwrap();
+            assert_eq!(handle.view().session.project.rev, start + 2);
+            assert_eq!(submit(Some(id)).await.unwrap()["label"], label);
+            assert_eq!(handle.view().session.project.rev, start + 2);
+            if direction == Direction::Redo {
+                handle
+                    .open(Session::default(), vec![], Author::User, "replacement")
+                    .recv_timeout(wait)
+                    .unwrap();
+                assert_eq!(submit(Some(id)).await.unwrap_err().1, REPLACED);
+                assert_eq!(read()["label"], label);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_delayed_move_has_a_receipt_until_its_actual_result() {
         let (handle, _ports, _thread) = spawn(Session::default(), Box::new(|_| true));
@@ -231,18 +521,7 @@ mod tests {
         handle.attach_journal(writer);
         let moves = Moves::default();
         let wait = Duration::from_secs(5);
-        let edit = |bpm| {
-            handle
-                .submit(Transaction {
-                    author: Author::User,
-                    label: format!("Tempo {bpm}"),
-                    at: At::Now,
-                    cmds: vec![Command::SetTempo { bpm }],
-                })
-                .recv_timeout(wait)
-                .unwrap()
-                .unwrap();
-        };
+        let edit = |bpm| tempo(&handle, bpm);
         edit(91.0);
         let cold = handle.view();
         let snapshot = Snapshot::new(cold.session.project.clone(), vec![]);

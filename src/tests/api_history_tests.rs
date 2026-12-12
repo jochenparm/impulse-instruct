@@ -238,19 +238,63 @@ async fn the_guard_refuses_a_foreign_origin_on_both_routes() {
     assert_eq!(handle.view().current_step, before.current_step);
 }
 
+async fn mcp(app: &Router, name: &str, args: Value) -> Value {
+    let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}});
+    send(app, "/mcp", request, None).await.1["result"].clone()
+}
+
+#[tokio::test]
+async fn undo_and_redo_respect_the_project_and_never_treat_a_receipt_as_a_new_move() {
+    let (app, handle) = app();
+    let epoch = handle.view().epoch();
+    let empty = send(&app, "/api/undo", json!({}), None).await;
+    assert_eq!(
+        empty,
+        (StatusCode::CONFLICT, json!({"error":"nothing to undo"}))
+    );
+    tempo(&handle, 91.0);
+    tempo(&handle, 99.0);
+    let unknown = send(&app, "/api/undo", json!({"move_id":33}), None).await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{unknown:?}");
+    let stale = mcp(&app, "undo", json!({"epoch":epoch+1})).await;
+    assert_eq!(stale["structuredContent"]["error"], REPLACED, "{stale}");
+    for malformed in [
+        json!({"move":33}),
+        json!({"move_id":null}),
+        json!({"epoch":null}),
+        json!([]),
+    ] {
+        let reply = send(&app, "/api/undo", malformed.clone(), None).await;
+        assert_eq!(reply.0, StatusCode::BAD_REQUEST, "{malformed}: {reply:?}");
+    }
+    let unknown = send(&app, "/api/undo?move_id=33", json!({}), None).await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{unknown:?}");
+    assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
+
+    let undone = mcp(&app, "undo", json!({"epoch":epoch})).await;
+    assert_eq!(undone["structuredContent"]["label"], "tempo 99", "{undone}");
+    assert_eq!(handle.view().session.project.tempo.bpm, 91.0);
+    let redone = mcp(&app, "redo", json!({})).await;
+    assert_eq!(redone["structuredContent"]["label"], "tempo 99", "{redone}");
+    assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
+    let empty = mcp(&app, "redo", json!({})).await;
+    assert_eq!(empty["isError"], true, "{empty}");
+    assert_eq!(empty["structuredContent"]["error"], "nothing to redo");
+
+    handle.set_closing(true).recv_timeout(WAIT).unwrap();
+    let (status, refused) = send(&app, "/api/undo", json!({}), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"], "The project is closing");
+    assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
+}
+
 #[tokio::test]
 async fn mcp_reads_the_tree_and_goes_to_a_step_or_a_checkpoint() {
     let (app, handle) = app();
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}});
     assert_eq!(send(&app, "/mcp", init, None).await.0, StatusCode::OK);
     branch(&handle);
-    let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}});
-    let mcp = |name: &'static str, args: Value| {
-        let app = app.clone();
-        let request = call(name, args);
-        async move { send(&app, "/mcp", request, None).await.1["result"].clone() }
-    };
-    let history = mcp("get_history", json!({})).await["structuredContent"].clone();
+    let history = mcp(&app, "get_history", json!({})).await["structuredContent"].clone();
     assert_eq!(
         history,
         send(&app, "/api/history", Value::Null, None).await.1
@@ -260,7 +304,7 @@ async fn mcp_reads_the_tree_and_goes_to_a_step_or_a_checkpoint() {
         id(&history, "tempo 100"),
     );
 
-    let moved = mcp("goto_step", json!({ "step": other, "epoch": epoch })).await;
+    let moved = mcp(&app, "goto_step", json!({ "step": other, "epoch": epoch })).await;
     assert_eq!(
         moved["structuredContent"],
         json!({ "step": other, "label": "tempo 100" })
@@ -268,13 +312,14 @@ async fn mcp_reads_the_tree_and_goes_to_a_step_or_a_checkpoint() {
     assert_eq!(handle.view().session.project.tempo.bpm, 100.0);
 
     let stale = mcp(
+        &app,
         "goto_step",
         json!({ "step": id(&history, "tempo 130"), "epoch": epoch + 1 }),
     )
     .await;
     assert_eq!(stale["isError"], true);
     assert_eq!(stale["structuredContent"]["error"], REPLACED);
-    let unknown = mcp("goto_step", json!({ "checkpoint": "Nope" })).await;
+    let unknown = mcp(&app, "goto_step", json!({ "checkpoint": "Nope" })).await;
     assert_eq!(
         unknown["structuredContent"]["error"],
         "there is no checkpoint named \"Nope\""
@@ -284,7 +329,7 @@ async fn mcp_reads_the_tree_and_goes_to_a_step_or_a_checkpoint() {
         .checkpoint_named(epoch, id(&history, "tempo 130"), "Fast".into())
         .recv_timeout(WAIT)
         .unwrap();
-    let moved = mcp("goto_step", json!({ "checkpoint": "Fast" })).await;
+    let moved = mcp(&app, "goto_step", json!({ "checkpoint": "Fast" })).await;
     assert_eq!(moved["structuredContent"]["label"], "tempo 130", "{moved}");
     assert_eq!(handle.view().session.project.tempo.bpm, 130.0);
 }
