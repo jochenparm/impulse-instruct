@@ -89,7 +89,11 @@ impl Timeline {
             };
             let rect = rect.shrink2(egui::Vec2::Y * SPACE_XS);
             let id = format!("timeline.placement.{}.{}", track.id.0, p.start);
-            let body = ui.interact(rect, ui.scope_id().with(&id), Sense::click_and_drag());
+            // egui remembers this ID from pointer-down, before a move crosses the drag threshold.
+            let widget = ui
+                .scope_id()
+                .with((&id, view.epoch(), p.clip, p.len, p.offset));
+            let body = ui.interact(rect, widget, Sense::click_and_drag());
             named(&body, &id, &clip.name);
             let end = axis.x(f64::from(p.end()));
             let visible = rect.intersect(ui.clip_rect());
