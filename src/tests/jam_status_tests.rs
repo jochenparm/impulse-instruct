@@ -17,7 +17,7 @@ fn a_partial_launch_stays_next_until_its_confirmed_bar() {
         }),
         ..Jam::default()
     };
-    let requested = jam.sections(&project, project.meter(), true, (7 * bar) as f64);
+    let requested = jam.sections(&project, |_| project.meter(), true, (7 * bar) as f64);
     assert_eq!(requested.current, Some(a));
     assert_eq!(requested.next, Some(b));
     assert_eq!(requested.owed, ["Bassist"]);
@@ -25,12 +25,12 @@ fn a_partial_launch_stays_next_until_its_confirmed_bar() {
 
     // The conductor received the launch too late for bar 8.
     landing.set(Some(9 * bar)).unwrap();
-    let accepted = jam.sections(&project, project.meter(), true, (8 * bar) as f64);
+    let accepted = jam.sections(&project, |_| project.meter(), true, (8 * bar) as f64);
     assert_eq!(accepted.switch_bar, 9);
     assert_eq!(accepted.current, Some(a));
     assert_eq!(accepted.next, Some(b));
     assert_eq!(accepted.owed, ["Bassist"]);
-    let playing = jam.sections(&project, project.meter(), true, (9 * bar) as f64);
+    let playing = jam.sections(&project, |_| project.meter(), true, (9 * bar) as f64);
     assert_eq!(playing.current, Some(b));
     assert_eq!(playing.next, None);
     assert!(playing.owed.is_empty());
@@ -59,7 +59,7 @@ fn a_refused_launch_keeps_the_current_section_and_reveals_the_new_plan() {
         },
         ..Jam::default()
     };
-    let sections = jam.sections(&project, project.meter(), true, 0.0);
+    let sections = jam.sections(&project, |_| project.meter(), true, 0.0);
     assert_eq!(sections.current, Some(SceneId(1)));
     assert_eq!(sections.next, Some(SceneId(3)));
     assert_eq!(sections.switch_bar, 24);
@@ -142,6 +142,6 @@ fn a_launch_that_lands_after_a_meter_change_names_its_bar() {
         }),
         ..Jam::default()
     };
-    let sections = jam.sections(&project, project.meter(), true, 7680.0);
+    let sections = jam.sections(&project, |_| project.meter(), true, 7680.0);
     assert_eq!(sections.switch_bar, 4);
 }
