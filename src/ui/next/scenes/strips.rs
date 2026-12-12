@@ -16,8 +16,8 @@ enum Owner {
     FreeSend(Arc<Track>, Arc<()>),
 }
 
-impl Owner {
-    fn same(&self, other: &Self) -> bool {
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Master, Self::Master) => true,
             (Self::Allocation(a), Self::Allocation(b)) => Arc::ptr_eq(a, b),
@@ -54,7 +54,7 @@ impl Edits {
         let held = self.drag.as_ref().filter(|d| d.widget == key);
         let mut value = current;
         if let Some(held) = held {
-            if !held.owner.same(&owner) {
+            if held.owner != owner {
                 // A replacement may have the old widget's ID, but must show its own live value.
                 ui.add_enabled_ui(false, |ui| draw(ui, &mut value));
                 return None;
@@ -79,13 +79,14 @@ impl Edits {
         }
         if let Some(held) = self.drag.as_mut().filter(|d| d.widget == key) {
             held.value = value;
-            if released && (response.drag_stopped() || response.clicked()) {
+            if released && (response.drag_stopped() || response.clicked() || response.changed()) {
                 return (value != current).then_some(value);
             }
             return None;
         }
-        // Value actions and keyboard steps have no pointer press.
-        (!down && !released && response.changed()).then_some(value)
+        // A complete click may arrive between frames, with no draft to finish.
+        // An unmatched release by itself must never apply an abandoned gesture.
+        (!down && (!released || pressed) && response.changed() && value != current).then_some(value)
     }
 }
 
@@ -310,9 +311,10 @@ impl Mixer<'_> {
                     Channel::Master => None,
                 };
                 if let Some(pan) = pan
-                    && let Some(pan) = self
-                        .edits
-                        .adjust(&mut pan_ui, pan, owner, |ui, v| pan_slider(ui, v, &base))
+                    && let Some(pan) =
+                        self.edits.adjust(&mut pan_ui, pan, owner.clone(), |ui, v| {
+                            pan_slider(ui, v, &base)
+                        })
                 {
                     match channel {
                         Channel::Track(tr) => {
@@ -332,17 +334,19 @@ impl Mixer<'_> {
                 let mut switches = child(ui, "switches", buttons, buttons);
                 switches.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = t::SPACE_XS;
+                    let toggle = |ui: &mut Ui, id: &str, name: &str, icon: Icon, state: bool| {
+                        let response = kit::icon_button(ui, id, name, icon, state);
+                        kit::clicked_on(&response, (self.view.epoch(), owner.clone(), state))
+                    };
                     match channel {
                         Channel::Track(tr) => {
-                            if kit::icon_button(
+                            if toggle(
                                 ui,
                                 &format!("{base}.mute"),
                                 &format!("Mute {name}"),
                                 Icon::Mute,
                                 tr.mix.mute,
-                            )
-                            .clicked()
-                            {
+                            ) {
                                 self.track_mix(
                                     tr,
                                     "Mute track",
@@ -352,15 +356,13 @@ impl Mixer<'_> {
                                     None,
                                 );
                             }
-                            if kit::icon_button(
+                            if toggle(
                                 ui,
                                 &format!("{base}.solo"),
                                 &format!("Solo {name}"),
                                 Icon::Solo,
                                 tr.mix.solo,
-                            )
-                            .clicked()
-                            {
+                            ) {
                                 self.track_mix(
                                     tr,
                                     "Solo track",
@@ -371,15 +373,13 @@ impl Mixer<'_> {
                                 );
                             }
                             let armed = self.view.session.perf.record == Some(tr.id);
-                            if kit::icon_button(
+                            if toggle(
                                 ui,
                                 &format!("{base}.arm"),
                                 &format!("Arm {name}"),
                                 Icon::Arm,
                                 armed,
-                            )
-                            .clicked()
-                            {
+                            ) {
                                 self.track_cmd(
                                     tr,
                                     "Arm recording",
@@ -390,15 +390,13 @@ impl Mixer<'_> {
                             }
                         }
                         Channel::Bus(b) => {
-                            if kit::icon_button(
+                            if toggle(
                                 ui,
                                 &format!("{base}.mute"),
                                 &format!("Mute {name}"),
                                 Icon::Mute,
                                 b.mix.mute,
-                            )
-                            .clicked()
-                            {
+                            ) {
                                 let bus = (*b).clone();
                                 let cmd = Command::SetBusMix {
                                     bus: b.id,
@@ -420,7 +418,10 @@ impl Mixer<'_> {
                         }
                         Channel::Master => {
                             if let Some(s) = &self.workspace.engine.supervisor
-                                && kit::button(ui, "mixer.peaks.reset", "Reset peaks").clicked()
+                                && kit::clicked_on(
+                                    &kit::button(ui, "mixer.peaks.reset", "Reset peaks"),
+                                    self.view.epoch(),
+                                )
                             {
                                 s.reset_levels();
                             }
@@ -455,8 +456,8 @@ impl Mixer<'_> {
                     .fill(accent);
                 let response =
                     ui.add_sized(vec2(ui.available_width(), ui.available_height()), face);
-                return named(response, &format!("{base}.select"))
-                    .clicked()
+                let response = named(response, &format!("{base}.select"));
+                return kit::clicked_on(&response, (self.view.epoch(), owner.clone()))
                     .then_some(tr.id);
             }
             let (fill, ink) = match channel {
@@ -610,3 +611,6 @@ fn pan_slider(ui: &mut Ui, pan: &mut f32, base: &str) -> Response {
     })
     .inner
 }
+
+#[cfg(test)]
+mod tests;
