@@ -23,10 +23,38 @@ const CHORDS: &[(ChordQuality, &str, &str)] = &[
 #[derive(Default)]
 pub(super) struct Tools {
     pub folded: bool,
+    pub open: bool,
     pub chord: Option<ChordQuality>,
 }
 
 impl Tools {
+    pub fn launcher(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
+        let label = ctx
+            .key
+            .map_or_else(|| "Pitch tools".into(), |key| key.to_string());
+        if kit::button(ui, &ctx.id("pitch.tools"), &label)
+            .accessible_name("Pitch tools")
+            .clicked()
+        {
+            self.open = true;
+        }
+    }
+
+    pub fn dialog(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
+        if !self.open {
+            return;
+        }
+        let dialog =
+            egui::Modal::new(ui.make_persistent_id("clip.pitch.dialog")).show(ui.ctx(), |ui| {
+                ui.heading("Pitch tools");
+                self.show(ui, ctx);
+                kit::button(ui, &ctx.id("pitch.done"), "Done").clicked()
+            });
+        if dialog.inner || dialog.should_close() {
+            self.open = false;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
         let mut key = ctx.key;
         let root = key.map(|k| k.root);
