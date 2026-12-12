@@ -259,6 +259,17 @@ impl Vst3Backend {
 }
 
 impl Backend for Vst3Backend {
+    fn editor_input_pending(&self) -> bool {
+        self.handler.editor_input_pending()
+    }
+
+    #[cfg(test)]
+    fn queue_test_gain(&self, gain: f32) {
+        use vst3::Steinberg::Vst::IComponentHandlerTrait;
+        // SAFETY: the handler belongs to this live instance on the main thread.
+        unsafe { self.handler.performEdit(1, f64::from(gain)) };
+    }
+
     fn desc(&self) -> PluginDesc {
         self.desc.clone()
     }

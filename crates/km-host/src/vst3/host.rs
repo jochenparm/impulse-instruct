@@ -88,6 +88,14 @@ struct Pending {
     to_audio: Option<Producer<Change>>,
 }
 
+impl Pending {
+    fn audio_pending(&self) -> bool {
+        self.to_audio
+            .as_ref()
+            .is_some_and(|ring| ring.slots() != ring.buffer().capacity())
+    }
+}
+
 /// `IComponentHandler`: what the controller tells its host.  Requests are
 /// only recorded here; `Backend::idle` acts on them.
 #[derive(Default)]
@@ -119,16 +127,23 @@ impl Handler {
         ring.is_some_and(|ring| ring.push((id, value)).is_ok())
     }
 
+    pub fn editor_input_pending(&self) -> bool {
+        let pending = lock(&self.pending);
+        // The processor can already have taken this turn's edit but still be
+        // applying it. Wait for a block boundary in that case too.
+        pending.audio_pending()
+            || pending
+                .edits
+                .iter()
+                .any(|(_, edit, _)| matches!(edit, Gesture::Value(_)))
+    }
+
     /// Wait until the audio thread has taken every value passed to it, at
     /// most `timeout`; whether it did.
     pub fn wait_taken(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
         loop {
-            let taken = lock(&self.pending)
-                .to_audio
-                .as_ref()
-                .is_none_or(|ring| ring.slots() == ring.buffer().capacity());
-            if taken {
+            if !lock(&self.pending).audio_pending() {
                 return true;
             }
             if Instant::now() >= until {
@@ -329,13 +344,17 @@ mod tests {
             assert_eq!(h.restartComponent(8), kResultOk);
             assert_eq!(h.restartComponent(1), kNotImplemented);
         }
+        assert!(handler.editor_input_pending());
+        assert_eq!(rx.pop(), Ok((7, 0.25)));
+        assert!(handler.editor_input_pending());
         assert!(matches!(handler.take_edits().as_slice(),
             [(7, Gesture::Begin, first), (7, Gesture::Value(0.25), value), (7, Gesture::End, last)]
                 if *first > 0 && first <= value && value <= last));
-        assert_eq!(rx.pop(), Ok((7, 0.25)));
+        assert!(!handler.editor_input_pending());
         assert!(rx.pop().is_err());
         assert!(handler.wait_taken(Duration::ZERO));
         assert!(handler.to_audio(9, 1.0));
+        assert!(handler.editor_input_pending());
         assert!(!handler.wait_taken(Duration::from_millis(5)));
         let taker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));

@@ -53,6 +53,11 @@ pub struct Host {
 pub trait Backend {
     fn desc(&self) -> PluginDesc;
 
+    #[cfg(test)]
+    fn queue_test_gain(&self, _gain: f32) {
+        unreachable!("only the VST3 and LV2 test editors use this callback")
+    }
+
     fn activate(
         &mut self,
         sample_rate: f64,
@@ -64,6 +69,11 @@ pub trait Backend {
 
     fn params(&mut self) -> Vec<ParamInfo>;
     fn state(&mut self) -> Result<Vec<u8>, String>;
+    /// Editor writes waiting for a processing block on the current sound.
+    fn editor_input_pending(&self) -> bool {
+        false
+    }
+
     /// Return any native gestures flushed by the load for delivery before its reply.
     fn set_state(&mut self, state: &[u8]) -> Result<Vec<Notice>, String>;
 

@@ -19,6 +19,12 @@ use crate::audio_thread::AudioThread;
 use crate::backend::{self, Backend, EditFlush, Host};
 use crate::window::{EditorWindow, WindowEvent};
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+#[cfg(test)]
+mod tests;
+
 /// Longest the loop sleeps while a plugin is loaded, so callbacks the
 /// plugin requested from another thread are served promptly.
 const IDLE_TICK: Duration = Duration::from_millis(16);
@@ -274,6 +280,19 @@ impl Helper {
         blob: &[u8],
         params_after_load: bool,
     ) -> Result<(Reply, Vec<u8>), String> {
+        if matches!(request, Request::LoadPreset { .. })
+            || request == Request::SetState && !blob.is_empty()
+        {
+            // A timer or window callback can run after this turn's idle poll.
+            // Finish its writes on the old sound and notify the app before the
+            // reply. The app discards that prefix only if the load succeeds.
+            if self.loaded()?.editor_input_pending()
+                && let Some(audio) = &mut self.audio
+            {
+                audio.apply_parameters(&[])?;
+            }
+            self.serve_plugin();
+        }
         let plain = |reply| Ok((reply, Vec::new()));
         let after_load = |plugin: &mut dyn Backend| {
             plain(if params_after_load {
