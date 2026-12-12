@@ -133,6 +133,8 @@ fn a_request_shows_how_its_own_turn_ended() {
 struct Held {
     line: Line,
     space: Workspace,
+    /// The project the window shows, which the conductor may have replaced.
+    epoch: u64,
     ctx: egui::Context,
     _clock: crate::conductor::ClockPorts,
 }
@@ -164,10 +166,30 @@ impl Held {
         };
         Self {
             line: Line::default(),
+            epoch: space.handle.view().epoch(),
             space,
             ctx: egui::Context::default(),
             _clock: clock,
         }
+    }
+
+    /// The window follows the project the conductor has open, as `Shell` does.
+    fn reopen(&mut self) {
+        self.line = self.line.reopened();
+        self.epoch = self.space.handle.view().epoch();
+    }
+
+    /// Another project is opened in the conductor; the window shows it
+    /// from its next frame on.
+    fn open(&self) {
+        let open = self.space.handle.open(
+            crate::command::Session::default(),
+            vec![],
+            Author::Api,
+            "Open another",
+        );
+        open.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
     }
 
     fn submit(&mut self, text: &str) -> Option<Action> {
@@ -215,7 +237,11 @@ impl Held {
     /// them let go again by the end of that frame.
     fn press_return(&mut self, modifiers: Modifiers) {
         let Self {
-            line, space, ctx, ..
+            line,
+            space,
+            ctx,
+            epoch,
+            ..
         } = self;
         let mut draw = |events| {
             let raw = egui::RawInput {
@@ -223,7 +249,7 @@ impl Held {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                line.show(ui, space, space.handle.view().epoch());
+                line.show(ui, space, *epoch);
             });
             out.textures_delta.clear();
         };
@@ -247,11 +273,15 @@ impl Held {
     /// The same, with the id it shows as.
     fn shown_as(&mut self) -> Option<(String, String)> {
         let Self {
-            line, space, ctx, ..
+            line,
+            space,
+            ctx,
+            epoch,
+            ..
         } = self;
         ctx.enable_accesskit();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            line.show(ui, space, space.handle.view().epoch());
+            line.show(ui, space, *epoch);
         });
         out.textures_delta.clear();
         let tree = probe::snapshot(0, 1.0, &out.platform_output.accesskit_update.unwrap());
@@ -337,13 +367,13 @@ fn the_project_opened_next_shows_only_why_what_was_said_before_was_not_taken() {
     let mut held = Held::new();
     // Said in the project before; another one opened while it was heard.
     let late = held.clip();
-    held.line = held.line.reopened();
+    held.reopen();
     late.send(Err(BEFORE.into())).unwrap();
     assert_eq!(held.shown_as(), Some(("ask.error".into(), BEFORE.into())));
 
     // Heard as a request just before: nothing of it shows but its refusal.
     let hear = held.clip();
-    held.line = held.line.reopened();
+    held.reopen();
     let (reply, answer) = crossbeam_channel::bounded(1);
     let asked = Asked {
         answer,
@@ -357,13 +387,46 @@ fn the_project_opened_next_shows_only_why_what_was_said_before_was_not_taken() {
     // A spoken request that landed there, or a typed one, shows nothing.
     let reply = held.spoken();
     assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
-    held.line = held.line.reopened();
+    held.reopen();
     assert_eq!(held.shown(), None);
     reply.send(said("Brighter it is.")).unwrap();
     assert_eq!(held.shown(), None);
     let answer = held.request("make it darker");
-    held.line = held.line.reopened();
+    held.reopen();
     let _ = answer.send(refused("Not applied: another project is open."));
+    assert_eq!(held.shown(), None);
+}
+
+#[test]
+fn a_refusal_taken_by_the_last_frame_of_the_project_before_shows_in_the_next() {
+    // A clip refused because another project opened, its refusal taken by
+    // the frame that still shows the project it was said in.
+    let mut held = Held::new();
+    let hear = held.clip();
+    held.open();
+    hear.send(Err(BEFORE.into())).unwrap();
+    let _ = held.shown();
+    held.reopen();
+    assert_eq!(held.shown_as(), Some(("ask.error".into(), BEFORE.into())));
+    // A spoken request ended the same way.
+    let reply = held.spoken();
+    assert_eq!(held.shown().as_deref(), Some("The Producer is working"));
+    held.open();
+    reply.send(refused(BEFORE)).unwrap();
+    let _ = held.shown();
+    held.reopen();
+    assert_eq!(held.shown_as(), Some(("ask.error".into(), BEFORE.into())));
+    // Unless a newer submission replaced it before the window followed.
+    let hear = held.clip();
+    held.open();
+    hear.send(Err(BEFORE.into())).unwrap();
+    let _ = held.shown();
+    let refusal = held.command("/remove_track track=999");
+    refusal
+        .send(Err(Refusal::NoTrack(crate::model::TrackId(999))))
+        .unwrap();
+    let _ = held.shown();
+    held.reopen();
     assert_eq!(held.shown(), None);
 }
 
