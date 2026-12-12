@@ -143,6 +143,7 @@ impl DefaultPluginFactory for Sine {
             host,
             editor: RefCell::new(None),
             timer: Cell::new(None),
+            omit_gain_once: Cell::new(false),
             edits: RefCell::new(edits),
             reported: RefCell::new(Some(reported)),
         })
@@ -154,6 +155,7 @@ pub struct MainThread<'a> {
     host: HostMainThreadHandle<'a>,
     editor: RefCell<Option<Editor>>,
     timer: Cell<Option<TimerId>>,
+    omit_gain_once: Cell<bool>,
     edits: RefCell<rtrb::Producer<Edit>>,
     /// The other end of `edits` while the instrument is not active; the
     /// audio processor holds it while it is.
@@ -293,6 +295,9 @@ impl PluginMainThreadParams for MainThread<'_> {
 
     fn get_value(&self, param_id: ClapId) -> Option<f64> {
         let index = param_id.get().wrapping_sub(1) as usize;
+        if index == GAIN && self.omit_gain_once.replace(false) {
+            return None;
+        }
         (index < PARAMS.len()).then(|| self.shared.params.get(index))
     }
 
@@ -330,6 +335,11 @@ impl PluginStateImpl for MainThread<'_> {
     fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
+        if bytes == b"km-test: omit gain from the next parameter read" {
+            self.shared.params.set(GAIN, 0.375);
+            self.omit_gain_once.set(true);
+            return Ok(());
+        }
         // An explicit fault fixture for project handoffs after an incomplete native gesture.
         if bytes == b"km-test: flood native gain edits on the next block" {
             self.shared
