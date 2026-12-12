@@ -24,8 +24,8 @@ use crate::command::{Author, Session};
 use crate::conductor::history::Sounds;
 use crate::engine::supervisor::{Seed, SettledState};
 
-/// Plugin states larger than 1 MiB commit only at checkpoints (a save, an
-/// open), before an undo or redo, and at close.
+/// Larger sound edits are grouped at checkpoints, history moves, switches and close.
+/// Removing or replacing a plugin also finishes that allocation’s pending sound.
 pub const LARGE_STATE_BYTES: usize = 1024 * 1024;
 /// Default number of loose objects past which Git packs objects while stopped.
 pub const DEFAULT_GC_THRESHOLD: u64 = 2000;
