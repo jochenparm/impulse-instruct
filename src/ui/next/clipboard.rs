@@ -180,10 +180,11 @@ impl Workspace {
         }
     }
     pub fn copy_selection(&mut self, view: &View) -> bool {
-        if let Some(payload) = Payload::copy(
-            view.project_at(self.handle.clock().1),
-            &self.selection.items,
-        ) {
+        let project = view.project_at(self.handle.clock().1);
+        // Copy what is visible even if a pending edit still owns the live gesture selection.
+        let mut selection = self.selection.clone();
+        selection.retain_live_items(project, true);
+        if let Some(payload) = Payload::copy(project, &selection.items) {
             self.clipboard.payload = Some(payload);
             self.clipboard.system_text = Some(format!(
                 "Kapellmeister selection in window {}",
