@@ -4,6 +4,8 @@
 //! at once, whether or not the song plays.  Ports that come and go are
 //! followed by name.
 
+mod track_pedals;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -195,6 +197,25 @@ struct Output {
 type Sounding = HashMap<(TrackId, u8), (Addr, u8)>;
 
 impl Output {
+    fn destination(&mut self, project: &Project, track: TrackId) -> Option<(Addr, u8)> {
+        let midi = project.track(track)?.midi_out.as_ref()?;
+        Some((self.resolve(&midi.port)?, midi.channel))
+    }
+
+    fn send_at(&self, routing: &mut Routing, due: Instant, addr: Addr, msg: Msg) -> bool {
+        let at = queue_time(self.origin, due);
+        match self.out.send_at(addr, at, msg) {
+            Ok(()) => {
+                routing.tap(due, Dir::Out, addr, msg);
+                true
+            }
+            Err(e) => {
+                log::warn!("MIDI: {e}");
+                false
+            }
+        }
+    }
+
     fn resolve(&mut self, name: &str) -> Option<Addr> {
         if let Some(addr) = find_port(&self.ports, name) {
             return Some(addr);
@@ -1031,6 +1052,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
             let mut routing = Routing::new(taps, handle.clone());
             let mut controllers = super::modulation::ControllerOutput::default();
             let mut pending = super::modulation::Pending::default();
+            let mut pedals = track_pedals::Pedals::default();
             let mut output = Output {
                 out,
                 origin,
@@ -1053,6 +1075,15 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                             // A replacement may already have the same ALSA address by
                             // the next scan. Retire the old notes and subscriptions first.
                             controllers.forget_port(client, port);
+                            if let Some(port) = port
+                                && let Err(e) = output.out.cancel_output(Addr { client, port })
+                            {
+                                log::warn!("MIDI: {e}");
+                            }
+                            pedals.forget_port(client, port);
+                            output.sounding.retain(|_, (addr, _)| {
+                                addr.client != client || port.is_some_and(|p| p != addr.port)
+                            });
                             let before = routing.ports.len();
                             routing.ports.retain(|p| {
                                 p.client != client || port.is_some_and(|removed| removed != p.port)
@@ -1109,14 +1140,22 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     output.scanned = None;
                 }
                 routing.update(&output, &handle, &view, rescan);
+                let mut panic = false;
                 while let Some(request) = inbox.as_ref().and_then(|i| i.try_recv().ok()) {
                     view = routing.current_project(&output, &handle);
+                    panic |= matches!(request, MidiRequest::Panic);
                     routing.request(&output.out, &handle, request, &mut output.sounding);
                 }
                 if previous_epoch != routing.epoch {
                     controllers.reset();
                 }
                 let mut sent = routing.drive_clock(&handle, &output);
+                pedals.retire(panic || previous_epoch != view.epoch(), |track| {
+                    output.destination(&view.session.project, track)
+                });
+                sent |= pedals.flush(Instant::now(), |due, addr, msg| {
+                    output.send_at(&mut routing, due, addr, msg)
+                });
                 while let Ok(ev) = events.pop() {
                     if matches!(ev.kind, EventKind::ModCc { .. }) {
                         pending.push(ev);
@@ -1125,21 +1164,21 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     if matches!(ev.kind, EventKind::Expression(_)) && ev.epoch != view.epoch() {
                         continue;
                     }
-                    let dest = view
-                        .session
-                        .project
-                        .track(ev.track)
-                        .and_then(|t| t.midi_out.as_ref())
-                        .and_then(|m| Some((output.resolve(&m.port)?, m.channel)));
-                    if let Some((addr, message)) =
+                    let dest = output.destination(&view.session.project, ev.track);
+                    if let EventKind::Expression(expression) = ev.kind
+                        && let Msg::Control {
+                            controller: cc @ (64 | 66 | 69),
+                            value,
+                            ..
+                        } = expression.message()
+                    {
+                        sent |= pedals.send(ev.track, cc, value, dest, ev.due, |due, addr, msg| {
+                            output.send_at(&mut routing, due, addr, msg)
+                        });
+                    } else if let Some((addr, message)) =
                         track_output(&mut output.sounding, ev.track, ev.kind, dest)
                     {
-                        let at = queue_time(output.origin, ev.due);
-                        if let Err(e) = output.out.send_at(addr, at, message) {
-                            log::warn!("MIDI: {e}");
-                        }
-                        routing.tap(ev.due, Dir::Out, addr, message);
-                        sent = true;
+                        sent |= output.send_at(&mut routing, ev.due, addr, message);
                     }
                 }
                 let view = handle.view();
@@ -1150,10 +1189,7 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                     let audible = shared.clock.anchor().map_or(&view.session.project, |a| {
                         view.project_at(a.tick_at(ev.due))
                     });
-                    let dest = audible
-                        .track(ev.track)
-                        .and_then(|t| t.midi_out.as_ref())
-                        .and_then(|m| Some((output.resolve(&m.port)?, m.channel)));
+                    let dest = output.destination(audible, ev.track);
                     controllers.update(
                         ev.track,
                         controller,

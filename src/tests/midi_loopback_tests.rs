@@ -243,3 +243,126 @@ fn midi_loopback_a_long_sysex_is_read_as_far_as_the_monitor_shows_it() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs the ALSA sequencer"]
+fn midi_loopback_track_pedals_retire_on_the_original_output() {
+    use crate::clock::Timed;
+    use crate::midi::seq::{Client, Input};
+    use crate::model::routing::Msg;
+    use crate::sequencer::render::EventKind;
+
+    let peer = Client::open("km track pedals").unwrap();
+    let a = peer.input_port();
+    let b = peer.create_port("B").unwrap();
+    let track = TrackId(0);
+    let (handle, _clock, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let (mut tx, rx) = rtrb::RingBuffer::new(32);
+    let edit = |cmds| {
+        handle
+            .submit(Transaction {
+                author: Author::User,
+                label: "outputs".into(),
+                at: At::Now,
+                cmds,
+            })
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+    };
+    let output = |port, channel| Command::SetMidiOut {
+        track,
+        channel: Some(channel),
+        port: Some(format!("{}:{port}", peer.client())),
+    };
+    edit(vec![
+        Command::AddTrack {
+            name: "keys".into(),
+            role: None,
+        },
+        output(a, 2),
+    ]);
+    crate::midi::io::spawn(rx, handle.clone());
+    let cc = |channel, controller, value| Msg::Control {
+        channel,
+        controller,
+        value,
+    };
+    let on = |channel, key| Msg::NoteOn {
+        channel,
+        key,
+        velocity: 90,
+    };
+    let off = |channel, key| Msg::NoteOff {
+        channel,
+        key,
+        velocity: 0,
+    };
+    let mut play = |due, msg| {
+        tx.push(Timed {
+            epoch: 0,
+            track,
+            due,
+            kind: EventKind::from_midi(msg).unwrap(),
+        })
+        .unwrap();
+    };
+    let hear = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "no track MIDI arrived");
+            if let Some(Input::Midi { at, msg, .. }) = peer.read() {
+                return (at, msg);
+            }
+            peer.wait(Duration::from_millis(1));
+        }
+    };
+
+    play(Instant::now(), on(0, 60));
+    play(Instant::now(), on(0, 61));
+    play(Instant::now(), cc(0, 64, 105));
+    play(Instant::now(), cc(0, 66, 127));
+    assert_eq!(hear(), (a, on(2, 60)));
+    assert_eq!(hear(), (a, on(2, 61)));
+    assert_eq!(hear(), (a, cc(2, 64, 105)));
+    assert_eq!(hear(), (a, cc(2, 66, 127)));
+
+    edit(vec![output(b, 5)]);
+    assert_eq!(hear(), (a, cc(2, 64, 0)));
+    assert_eq!(hear(), (a, cc(2, 66, 0)));
+    play(Instant::now(), cc(0, 64, 12));
+    play(Instant::now(), cc(0, 66, 0));
+    play(Instant::now(), off(0, 60));
+    assert_eq!(hear(), (a, off(2, 60)));
+
+    // Both an up already queued to B and releases still to come must miss its replacement.
+    play(Instant::now(), on(0, 62));
+    play(Instant::now(), cc(0, 64, 100));
+    play(Instant::now(), cc(0, 66, 127));
+    let queued = Instant::now() + Duration::from_millis(500);
+    play(queued, cc(0, 64, 0));
+    play(queued, off(0, 61));
+    play(Instant::now(), cc(0, 1, 23));
+    assert_eq!(hear(), (b, on(5, 62)));
+    assert_eq!(hear(), (b, cc(5, 64, 100)));
+    assert_eq!(hear(), (b, cc(5, 66, 127)));
+    assert_eq!(hear(), (b, cc(5, 1, 23)));
+    peer.delete_port(b).unwrap();
+    assert_eq!(peer.create_port("replacement").unwrap(), b);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle
+        .shared()
+        .routing()
+        .ports
+        .iter()
+        .any(|p| p.name == "km track pedals:replacement")
+    {
+        assert!(Instant::now() < deadline, "replacement port undiscovered");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    play(Instant::now(), off(0, 62));
+    play(Instant::now(), cc(0, 66, 0));
+    play(queued + Duration::from_millis(10), cc(0, 1, 24));
+    assert_eq!(hear(), (a, off(2, 61)));
+    assert_eq!(hear(), (b, cc(5, 1, 24)));
+}
