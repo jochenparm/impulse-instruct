@@ -105,6 +105,7 @@ fn one_note_per_line_and_renames_touch_only_their_own_file() {
         label: "auto".into(),
         at: At::Now,
         cmds: vec![Command::SetAutomation {
+            allow_tail: false,
             clip: crate::model::ClipId(1),
             target: ParamTarget {
                 insert: None,
