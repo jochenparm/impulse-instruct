@@ -38,6 +38,7 @@ pub(super) struct Timeline {
     drag: Option<Drag>,
     ruler_drag: Option<locators::Drag>,
     locator_menu: Option<locators::Menu>,
+    marker_press: Option<crate::model::Marker>,
     loop_region: LoopRegion,
     section_bars: u16,
     tempo_bar: u32,
@@ -58,6 +59,7 @@ impl Default for Timeline {
             drag: None,
             ruler_drag: None,
             locator_menu: None,
+            marker_press: None,
             loop_region: LoopRegion {
                 start: 0,
                 end: crate::model::PPQ * 4,
