@@ -13,10 +13,12 @@ use crate::sound;
 fn script() -> Value {
     json!({
         "producer": [
+            { "calls": [["set_tempo", { "bpm": 83 }]] },
+            { "text": "The tempo is 83." },
             { "calls": [["set_tempo", { "bpm": 97 }], ["say", { "text": "Ninety-seven it is." }]] },
             { "text": "The tempo is 97." },
         ],
-        "heard": ["set the tempo to ninety seven"],
+        "heard": ["set the tempo to eighty three", "set the tempo to ninety seven"],
     })
 }
 
@@ -69,6 +71,11 @@ fn ci_09_voice() {
     });
     assert_eq!(tempo(&app), Some(120.0));
 
+    say(&app, &sound::sine(220.0, 1.0));
+    app.until("the command spoken through F9", 20.0, |a| {
+        (tempo(a) == Some(83.0)).then_some(())
+    });
+
     reset_meters(&app);
     let recording = app.start_recording();
     app.resize(800, 500);
@@ -78,12 +85,14 @@ fn ci_09_voice() {
             (a.tree().by_id("ask.listening")?.name()? == "Listening").then_some(())
         });
         app.speak(&sound::sine(330.0, 1.0));
+        app.right_click(&talk);
         assert!(
             app.tree().by_id("ask.listening").is_some(),
-            "recording ended while the Talk button was still down"
+            "releasing the secondary button stopped the primary Talk hold"
         );
+        assert_eq!(tempo(&app), Some(83.0), "submitted before primary release");
     });
-    app.until("the spoken tempo", 20.0, |a| {
+    app.until("the command spoken through the Talk button", 20.0, |a| {
         (tempo(a) == Some(97.0)).then_some(())
     });
     assert_stand_in(&app);
