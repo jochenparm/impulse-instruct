@@ -311,6 +311,14 @@ impl Events {
         }
     }
 
+    fn retire(&mut self, epoch: u64, release: OutEvent) {
+        if self.retired.len() < self.retired.capacity() {
+            self.retired.push((epoch, release));
+        } else {
+            self.dropped += 1;
+        }
+    }
+
     /// One attack per pitch and sample. For coincident attacks the latest
     /// start supplies the velocity and gate, with clip order breaking ties.
     fn queue_attack(&mut self, attack: Attack) {
@@ -742,8 +750,9 @@ impl RenderState {
             .pending_offs
             .drain(..)
             .chain(self.sounding.drain(..).map(|note| note.release(0)));
-        out.retired
-            .extend(releases.map(|e| (previous, OutEvent { frame, ..e })));
+        for event in releases {
+            out.retire(previous, OutEvent { frame, ..event });
+        }
     }
 
     /// Start playing from song tick `tick`.
@@ -885,10 +894,8 @@ impl Span {
 fn note_off(state: &mut RenderState, at: usize, frame: u32, out: &mut Events) {
     let s = state.sounding.swap_remove(at);
     let release = s.release(frame);
-    if !out.push(release) {
-        // Only emitted attacks enter sounding, and a full block admits no
-        // new ones. At most MAX_SOUNDING releases can await the next block.
-        debug_assert!(state.pending_offs.len() < MAX_SOUNDING);
+    // push already counted the missed slot. Never grow the backlog on the audio thread.
+    if !out.push(release) && state.pending_offs.len() < state.pending_offs.capacity() {
         state.pending_offs.push(OutEvent {
             frame: 0,
             ..release
@@ -1221,9 +1228,13 @@ pub fn render_with_live(
     let epoch = state.epoch_at_block_start(cur, next);
     state.enter_project(epoch, 0, out);
     if !state.playing || std::mem::take(&mut state.release_on_seek) {
-        state
-            .pending_offs
-            .extend(state.sounding.drain(..).map(|s| s.release(0)));
+        for note in state.sounding.drain(..) {
+            if state.pending_offs.len() < state.pending_offs.capacity() {
+                state.pending_offs.push(note.release(0));
+            } else {
+                out.dropped += 1;
+            }
+        }
     }
     out.add_live(live, epoch, &mut state.pending_offs);
     let mut first = 0;

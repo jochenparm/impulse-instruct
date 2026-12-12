@@ -355,7 +355,7 @@ fn a_pedal_after_all_notes_off_cannot_sustain_the_released_keys() {
         assert_eq!(got, expected, "{input:?}");
         assert_eq!(out.dropped as usize, input.len() - expected.len());
     };
-    for stop in [cc(120, 0), cc(123, 0)] {
+    for stop in [cc(120, 0), cc(123, 0), EventKind::NoteOff { pitch: 60 }] {
         for pedal in [64, 66, 67, 69] {
             let hold = cc(pedal, 127);
             for input in [[down, stop, hold], [hold, down, stop]] {
@@ -363,6 +363,8 @@ fn a_pedal_after_all_notes_off_cannot_sustain_the_released_keys() {
                 check(&input, &[down, stop]);
             }
         }
+    }
+    for stop in [cc(120, 0), cc(123, 0)] {
         let program = EventKind::from_midi(Msg::Program {
             channel: 0,
             program: 2,
@@ -374,6 +376,41 @@ fn a_pedal_after_all_notes_off_cannot_sustain_the_released_keys() {
             &[msb, lsb, program, stop, msb, lsb, program, down],
         );
     }
+}
+
+#[test]
+fn a_live_cut_precedes_the_clip_attack_on_that_sample() {
+    use crate::model::routing::Msg;
+    let snapshot = snap(120., 0., 128, vec![n(0, 0, 64, 64)]);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(3);
+    state.play_from(0.);
+    let event = |kind| OutEvent {
+        frame: 0,
+        track: TrackId(0),
+        kind,
+    };
+    let press = event(EventKind::NoteOn {
+        pitch: 72,
+        vel: 100,
+    });
+    let cut = event(
+        EventKind::from_midi(Msg::Control {
+            channel: 0,
+            controller: 123,
+            value: 0,
+        })
+        .unwrap(),
+    );
+    let clip = event(EventKind::NoteOn {
+        pitch: 64,
+        vel: 100,
+    });
+    let live = [press, cut].into_iter().map(|e| (snapshot.epoch, e));
+    render_with_live(&snapshot, None, &mut state, 1, 48_000., &mut out, live);
+    assert_eq!(out.as_slice(), [press, cut, clip]);
+    assert_eq!(out.for_mix_plan(0, 0, None), [press, cut, clip]);
+    assert_eq!(out.dropped, 0);
 }
 
 #[test]
