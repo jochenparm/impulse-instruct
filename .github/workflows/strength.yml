@@ -82,7 +82,7 @@ jobs:
             [[ -c /dev/snd/seq && -r /dev/snd/seq && -w /dev/snd/seq ]]
           fi
       - name: Collect and export the branch counters
-        run: .github/ci/branch-coverage.sh "$RUNNER_TEMP/product-branches.json"
+        run: scripts/with-xvfb.sh .github/ci/branch-coverage.sh "$RUNNER_TEMP/product-branches.json"
       - uses: actions/upload-artifact@v4
         with:
           name: product-branches
@@ -113,7 +113,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/mutation-inputs/cargo-mutants"
           export PATH="$RUNNER_TEMP/mutation-inputs:$PATH"
-          python3 .github/ci/mutation-baseline.py shard "$RUNNER_TEMP/result" \
+          scripts/with-xvfb.sh python3 .github/ci/mutation-baseline.py shard "$RUNNER_TEMP/result" \
             "$RUNNER_TEMP/mutation-inputs" "$MUTATION_CONFIG" "$MUTATION_SHARD"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
