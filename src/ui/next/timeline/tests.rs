@@ -390,3 +390,33 @@ fn an_edit_keeps_the_material_where_it_sounds() {
     // Never before the clip's own start.
     assert_eq!(edit(&left(-2000)), (400, 6320, 0));
 }
+
+#[test]
+fn beat_snap_lands_only_on_beats_the_ruler_draws() {
+    // 4/4, then 7/8 from bar 3 (tick 7680): its beats are eighths.
+    let changes = [crate::model::MeterChange {
+        bar: 3,
+        num: 7,
+        den: 8,
+    }];
+    let meter = Meter {
+        num: 4,
+        den: 4,
+        changes: &changes,
+        start: 0,
+    };
+    let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(3200.0, 34.0));
+    let axis = Axis::new(0.0, 1.0, 3840, r);
+    let drawn: Vec<f32> = (beat_lines(axis, meter))
+        .chain(bar_lines(axis, meter).map(|(_, x)| x))
+        .collect();
+    for tick in (0..14_000).step_by(37) {
+        let snapped = geometry::snap(f64::from(tick), Snap::Beats(meter));
+        let x = axis.x(f64::from(snapped));
+        assert!(
+            drawn.iter().any(|d| (d - x).abs() < 0.01),
+            "{tick} snaps to {snapped}, which the ruler does not draw"
+        );
+    }
+    assert_eq!(geometry::snap(8200.0, Snap::Beats(meter)), 8160);
+}

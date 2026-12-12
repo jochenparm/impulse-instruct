@@ -351,3 +351,70 @@ fn a_song_chain_in_two_meters_renders_exactly_through_a_ramp() {
         assert_eq!(ons, expected, "block {block}");
     }
 }
+
+#[test]
+fn a_second_bar_line_edit_keeps_the_landing_the_first_was_promised() {
+    // 4/4 at 300 BPM, in bar 2: a change to 7/8 from bar 2 lands on 7680,
+    // the line of the 4/4 still sounding, and so does the edit after it.
+    let mut session = edits([json!({"cmd":"set_tempo","bpm":300.0})]);
+    session.perf.playing = true;
+    session.perf.song = Some(SongTransport {
+        timeline: true,
+        ..SongTransport::default()
+    });
+    let (handle, _ports, _thread) = crate::conductor::spawn(session, Box::new(|_| true));
+    handle.shared().clock.set(true, 7000.0);
+    let landing = |cmd: Value| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "Edit".into(),
+            at: At::NextBar,
+            cmds: vec![serde_json::from_value(cmd).unwrap()],
+        };
+        let done = handle.submit(tx).recv_timeout(Duration::from_secs(3));
+        done.unwrap().unwrap().landing_bar
+    };
+    let meter = landing(json!({"cmd":"set_meter_change","bar":2,"num":7,"den":8}));
+    let swing = landing(json!({"cmd":"set_swing","swing":0.5}));
+    assert_eq!((meter, swing), (Some(7680), Some(7680)));
+    // Too near that line for another: it waits, and the line keeps its edits.
+    handle.shared().clock.set(true, 7675.0);
+    let _waiting = handle.submit(Transaction {
+        author: Author::User,
+        label: "Later".into(),
+        at: At::NextBar,
+        cmds: vec![Command::SetSwing { swing: 0.25 }],
+    });
+    let now = Transaction {
+        author: Author::User,
+        label: "Brief".into(),
+        at: At::Now,
+        cmds: vec![Command::SetBrief { text: "x".into() }],
+    };
+    handle
+        .submit(now)
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    let upcoming = handle.view().upcoming.as_ref().map(|u| u.landing_bar);
+    assert_eq!(upcoming, Some(7680));
+}
+
+#[test]
+fn a_take_keeps_a_pickup_played_before_the_song_started() {
+    let mut take = crate::midi::record::Take::new(TrackId(0));
+    take.note_on(-120.0, 60, 100);
+    take.note_off(-60.0, 60);
+    take.note_on(0.0, 62, 100);
+    take.note_off(60.0, 62);
+    let (_, notes) = take.finish(60.0, meter(0)).unwrap();
+    let kept: Vec<(u32, u32)> = notes.iter().map(|n| (n.start, n.len)).collect();
+    assert_eq!(kept, [(3720, 60), (3840, 60)]);
+}
+
+#[test]
+fn inserting_time_refuses_to_push_a_meter_change_past_the_last_bar() {
+    let s = edits([json!({"cmd":"set_meter_change","bar":u32::MAX,"num":7,"den":8})]);
+    let insert = serde_json::from_value(json!({"cmd":"insert_time","at":0,"len":3840})).unwrap();
+    assert!(apply(s, &insert, &Author::User, 0).is_err());
+}

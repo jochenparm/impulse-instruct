@@ -53,7 +53,13 @@ impl Take {
         self.notes
             .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         let bar = bar_ticks(bars.num, bars.den);
-        let origin = bars.bar_start(self.notes.first()?.0.max(0.0) as u64) as f64;
+        // A pickup before the song's start counts bars of the project's
+        // time signature back from tick 0.
+        let first = self.notes.first()?.0;
+        let origin = match first < 0.0 {
+            true => (first / f64::from(bar)).floor() * f64::from(bar),
+            false => bars.bar_start(first as u64) as f64,
+        };
         let longest = MAX_CLIP_TICKS / bar * bar;
         let notes: Vec<NoteSpec> = self
             .notes
