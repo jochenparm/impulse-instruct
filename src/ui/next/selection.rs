@@ -1,5 +1,6 @@
 //! The window's focused object, edit selection and paste position.
 pub(super) mod band;
+pub(super) mod create;
 use super::Selection;
 use crate::model::{Clip, ClipId, ParamTarget, Placement, Project, SceneId, TrackId};
 use std::collections::BTreeSet;

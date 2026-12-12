@@ -172,3 +172,104 @@ fn grid_cells_and_arrangement_ranges_follow_pointer_hits_in_both_directions() {
     );
     assert_eq!(handle.view().history_cursor, initial_history);
 }
+
+#[test]
+fn a_new_slot_follows_its_own_clip_unless_the_user_moved_on() {
+    use crate::ui::next::screen_tests::{Screen, press, release, test_window};
+    use std::time::Duration;
+
+    enum Later {
+        Unrelated,
+        NewSelection,
+        Recreated,
+    }
+    let wait = Duration::from_secs(2);
+    for later in [Later::Unrelated, Later::NewSelection, Later::Recreated] {
+        let session = apply_tx(
+            Session::default(),
+            &Transaction {
+                label: "Set up".into(),
+                author: Author::Api,
+                at: At::Now,
+                cmds: serde_json::from_value(json!([
+                    {"cmd":"add_track","name":"Bass"},
+                    {"cmd":"add_scene","name":"Intro"},
+                    {"cmd":"add_track","name":"Keys"}
+                ]))
+                .unwrap(),
+            },
+            0,
+        )
+        .unwrap()
+        .session;
+        let mut shell = test_window(session, egui::Context::default(), "new-scene-clip");
+        let h = shell.workspace.handle.clone();
+        let screen = Screen::new(vec2(1200., 800.));
+        let paint = |shell: &mut Shell, events| {
+            let v = h.view();
+            screen.frame(events, |ui| {
+                show(ui, &mut shell.window, &mut shell.workspace, &v)
+            })
+        };
+        paint(&mut shell, vec![]);
+        let at = paint(&mut shell, vec![])["scenes.cell.1.0.select"]
+            .rect
+            .center();
+        for _ in 0..2 {
+            paint(&mut shell, press(at));
+            paint(&mut shell, release(at));
+        }
+        // Drain the edit without letting the next frame see the reply yet.
+        assert!(
+            h.undo_when_at(Some(u64::MAX))
+                .recv_timeout(wait)
+                .unwrap()
+                .is_none()
+        );
+        let created = h.view();
+        assert_eq!(created.session.project.tracks[0].clips.len(), 1);
+        let id = created.session.project.tracks[0].clips[0].id;
+        match later {
+            Later::NewSelection => shell.workspace.selection.track(TrackId(2)),
+            Later::Unrelated => {
+                h.submit(Transaction {
+                    label: "Add track".into(),
+                    author: Author::Api,
+                    at: At::Now,
+                    cmds: vec![Command::AddTrack {
+                        name: "Brass".into(),
+                        role: None,
+                    }],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+            }
+            Later::Recreated => {
+                assert!(h.undo().recv_timeout(wait).unwrap().is_some());
+                let v = h.view();
+                create::submit(
+                    &h,
+                    v.epoch(),
+                    &v.session.project,
+                    TrackId(0),
+                    create::Destination::Slot(SceneId(1)),
+                )
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+                assert_eq!(h.view().session.project.tracks[0].clips[0].id, id);
+            }
+        }
+        let choice = shell.workspace.selection.clone();
+        paint(&mut shell, vec![]);
+        if matches!(later, Later::Unrelated) {
+            assert_eq!(
+                shell.workspace.selection.focus,
+                Selection::Clip(TrackId(0), id)
+            );
+        } else {
+            assert_eq!(shell.workspace.selection, choice);
+        }
+    }
+}
