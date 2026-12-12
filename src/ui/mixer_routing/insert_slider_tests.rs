@@ -426,7 +426,14 @@ fn check_handoff(transfer: Transfer, a: PointerButton, b: PointerButton) {
 fn tapping_the_other_button_preserves_the_parameter_number_drag() {
     use PointerButton::{Primary, Secondary};
 
-    let drag = |owner, tap: Option<PointerButton>| {
+    #[derive(Clone, Copy, Debug)]
+    enum FirstMotionTap {
+        Before,
+        SameFrame,
+        After,
+    }
+
+    let drag = |owner, timing, tap: Option<PointerButton>| {
         let (handle, _ports, _events) = conductor::spawn(Default::default(), Box::new(|_| true));
         let target = install_with_steps(&handle, 0);
         let before = handle.view().history_cursor;
@@ -457,21 +464,36 @@ fn tapping_the_other_button_preserves_the_parameter_number_drag() {
             &target,
             vec![Event::PointerMoved(start), edge(start, owner, true)],
         );
-        frame(&target, vec![Event::PointerMoved(mid)]);
-        let first = target.bank.value(0);
-        assert!(first > 0.5, "{owner:?} must preview the initial movement");
-
-        for pressed in [true, false] {
-            let events = tap
-                .map(|other| edge(mid, other, pressed))
+        let peer = |pos, pressed| {
+            tap.map(|other| edge(pos, other, pressed))
                 .into_iter()
-                .collect();
+                .collect::<Vec<_>>()
+        };
+        let mut motion = vec![Event::PointerMoved(mid)];
+        let frames = match timing {
+            FirstMotionTap::Before => vec![peer(start, true), peer(start, false), motion],
+            FirstMotionTap::SameFrame => {
+                motion.extend(peer(mid, true));
+                vec![motion, peer(mid, false)]
+            }
+            FirstMotionTap::After => vec![motion, peer(mid, true), peer(mid, false)],
+        };
+        let mut previews = Vec::new();
+        for events in frames {
             frame(&target, events);
-            assert_eq!(target.bank.value(0), first);
+            previews.push(target.bank.value(0));
         }
+        let first = target.bank.value(0);
+        assert!(
+            first > 0.5,
+            "{owner:?} must preview the initial movement ({timing:?}, {tap:?})"
+        );
         frame(&target, vec![Event::PointerMoved(end)]);
         let last = target.bank.value(0);
-        assert!(last > first, "{owner:?} must keep previewing after {tap:?}");
+        assert!(
+            last > first,
+            "{owner:?} must keep previewing ({timing:?}, {tap:?})"
+        );
         submit(&handle, vec![]);
         assert_eq!((saved(), handle.view().history_cursor), (None, before));
 
@@ -485,12 +507,23 @@ fn tapping_the_other_button_preserves_the_parameter_number_drag() {
         let undone = handle.undo().recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(undone.as_deref(), Some("Set Gain 1"));
         assert_eq!((saved(), handle.view().history_cursor), (Some(0.5), before));
-        [first, last]
+        previews.push(last);
+        previews
     };
 
     for (owner, other) in [(Primary, Secondary), (Secondary, Primary)] {
-        let uninterrupted = drag(owner, None);
-        assert_eq!(drag(owner, Some(other)), uninterrupted, "{owner:?} drag");
+        for timing in [
+            FirstMotionTap::Before,
+            FirstMotionTap::SameFrame,
+            FirstMotionTap::After,
+        ] {
+            let uninterrupted = drag(owner, timing, None);
+            assert_eq!(
+                drag(owner, timing, Some(other)),
+                uninterrupted,
+                "{owner:?} drag with tap {timing:?}"
+            );
+        }
     }
 }
 

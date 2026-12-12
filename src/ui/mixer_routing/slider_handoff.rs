@@ -13,7 +13,7 @@ use egui::{
 #[derive(Default)]
 struct Handoff {
     owner: Option<(PointerButton, Handle, u64)>,
-    dragged_child: Option<(PointerButton, Id)>,
+    held_button: Option<PointerButton>,
     ignored_presses: [bool; egui::NUM_POINTER_BUTTONS],
     painted: Vec<(Id, Rect)>,
     painted_project: Option<(Handle, u64)>,
@@ -43,13 +43,6 @@ pub(super) fn painted(rail: &Response, handle: &Handle, epoch: u64) -> Rect {
 /// owns the drag even when the combined response carries the other child's ID.
 pub(super) fn continue_drag(rail: &Response, owner: Option<PointerButton>) {
     if let Some(owner) = owner
-        && rail.dragged_by(owner)
-        && let Some(child) = rail.ctx.dragged_id()
-        && rail.ctx.viewport_id() == ViewportId::ROOT
-    {
-        rail.ctx.plugin_or_default::<Handoff>().lock().dragged_child = Some((owner, child));
-    }
-    if let Some(owner) = owner
         && rail.enabled()
         && rail.drag_stopped()
         && let Some(child) = rail.ctx.drag_stopped_id()
@@ -70,6 +63,9 @@ pub(super) fn watch(ui: &Ui, button: PointerButton, handle: &Handle, epoch: u64)
     if ui.ctx().viewport_id() == ViewportId::ROOT {
         let plugin = ui.ctx().plugin_or_default::<Handoff>();
         let mut handoff = plugin.lock();
+        // The numeric field waits for motion to distinguish a drag from a click.
+        // Protect the button as soon as the displayed slider accepts its press.
+        handoff.held_button = Some(button);
         if handoff.pending.is_empty() {
             handoff.owner = Some((button, handle.clone(), epoch));
         }
@@ -142,7 +138,7 @@ impl Plugin for Handoff {
             });
             input.events.splice(..0, lifecycle);
             owner = None;
-            self.dragged_child = None;
+            self.held_button = None;
         }
         let rail_press = |e: &Event| match e {
             Event::PointerButton {
@@ -173,10 +169,10 @@ impl Plugin for Handoff {
         // DragValue resets its fractional movement on *any* button edge and a
         // primary click enters text mode. Keep unrelated edges out of an
         // active drag. A button can still carry motion, so deliver its position.
-        let drag = self.dragged_child.take().filter(|(button, child)| {
-            ctx.dragged_id() == Some(*child)
-                && ctx.input(|i| i.focused && i.pointer.button_down(*button))
-        });
+        let held = self
+            .held_button
+            .take()
+            .filter(|button| ctx.input(|i| i.focused && i.pointer.button_down(*button)));
         for event in &mut input.events {
             if let Event::PointerButton {
                 pos,
@@ -187,7 +183,7 @@ impl Plugin for Handoff {
             {
                 let ignored = &mut self.ignored_presses[button as usize];
                 if pressed {
-                    *ignored = drag.is_some_and(|(owner, _)| owner != button);
+                    *ignored = held.is_some_and(|owner| owner != button);
                 }
                 if *ignored {
                     *event = Event::PointerMoved(pos);
