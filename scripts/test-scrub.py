@@ -19,17 +19,26 @@ CARDS = """\
 """
 CLIENTS = """\
 Client   0 : "System" [Kernel Legacy]
+  Port   0 : "Timer" (Rwe-) [In/Out]
 Client  14 : "Midi Through" [Kernel Legacy]
+  Port   0 : "Midi Through Port-0" (RWe-) [In/Out]
 Client  20 : "Digitakt" [Kernel]
+  Port   0 : "Elektron Digitakt MIDI 1" (RWe-) [In/Out]
 Client 128 : "rtpmidi alice-laptop" [User Legacy]
+  Port   0 : "Network" (RWe-) [In/Out]
 Client 129 : "Kapellmeister" [User Legacy]
+  Port   0 : "out" (R-e-) [In]
 Client 130 : "km_test" [User]
+  Port   0 : "km_test port" (R-e-) [In]
+Client 131 : "VMPK Output" [User]
+  Port   0 : "out" (R-e-) [In]
 """
 ALICE = dict(
     homes=["/home/alice"],
     users=["alice"],
     hosts=["alice-laptop.example.org", "alice-laptop"],
     machine_ids=["0123456789abcdef0123456789abcdef"],
+    names=["Liddell", "Pleasance"],
     repo="/srv/code/kapellmeister",
     worktrees=["/srv/code/kapellmeister.worktrees/fix-a"],
     devices=scrub["cards"](CARDS) + scrub["seq_clients"](CLIENTS),
@@ -103,6 +112,17 @@ class Replace(unittest.TestCase):
             ("machine 0123456789abcdef0123456789abcdef", "machine <machine-id>"),
         ])
 
+    def test_real_names(self):
+        self.assertEqual(scrub["owner"]("git@github.com:alicew/kapellmeister.git"), "alicew")
+        self.assertEqual(scrub["owner"]("https://github.com/alicew/kapellmeister"), "alicew")
+        self.assertEqual(scrub["owner"](""), "")
+        full = ["Alice P. Liddell", "alicew", "1234+alicew", "Pleasance-Liddell"]
+        self.assertEqual(scrub["name_words"](full, "alicew"), ["1234", "Alice", "Liddell", "Pleasance"])
+        self.check([("by Pleasance LIDDELL for alicew/kapellmeister", "by <name> <name> for alicew/kapellmeister")])
+        for word in REAL["names"]:
+            with self.subTest("a real name word"):
+                self.assertRegex(run(f"by {word}.", REAL), r"^by <[\w-]+>\.$")
+
     def test_private_locations(self):
         self.check([
             ("/srv/code/kapellmeister/.git/hazy-launching-bird/claude-files/pr.md", "<private>/pr.md"),
@@ -115,12 +135,15 @@ class Replace(unittest.TestCase):
         ])
 
     def test_devices(self):
-        self.assertEqual(scrub["seq_clients"](CLIENTS), ["Digitakt", "rtpmidi alice-laptop"])
+        self.assertEqual(scrub["seq_clients"](CLIENTS),
+                         ["Digitakt", "Elektron Digitakt MIDI 1", "rtpmidi alice-laptop", "Network", "VMPK Output"])
         self.assertIn("Scarlett 2i2 USB", scrub["cards"](CARDS))
         self.check([
             ("hw:CARD=PCH,DEV=0", "hw:CARD=<device>,DEV=0"),
             ("output: Scarlett 2i2 USB", "output: <device>"),
             ("Digitakt MIDI 1 from rtpmidi alice-laptop", "<device> MIDI 1 from <device>"),
+            ("to Elektron Digitakt MIDI 1 and Network", "to <device> and <device>"),
+            ("Timer, timed out", "Timer, timed out"),
             ("/dev/serial/by-id/usb-FTDI_FT232R_A50285BI-if00-port0", "/dev/serial/by-id/<device>"),
             ("/dev/snd/by-id/usb-Focusrite_Scarlett_Y8ABC123-00 up", "/dev/snd/by-id/<device> up"),
             ("Serial: Y8ABC123", "Serial: <device>"),
@@ -185,7 +208,7 @@ class Refuse(unittest.TestCase):
 
     def test_identity_left_behind_is_refused(self):
         cases = [("/home/alice/x", "the home directory"), ("hi alice", "the user name"),
-                 ("on ALICE-LAPTOP", "the host name")]
+                 ("on ALICE-LAPTOP", "the host name"), ("signed liddell", "a real name")]
         cases += [(home + "/x", "the home directory") for home in REAL["homes"]]
         for raw, why in cases:
             with self.subTest(raw):

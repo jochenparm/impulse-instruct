@@ -13,6 +13,7 @@ import argparse
 import getpass
 import ipaddress
 import os
+import pwd
 import re
 import socket
 import subprocess
@@ -20,7 +21,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-PLACEHOLDERS = {"user", "host", "machine-id", "device", "ip", "mac", "email", "pid", "private", "worktree", "n"}
+PLACEHOLDERS = {"user", "host", "name", "machine-id", "device", "ip", "mac", "email", "pid", "private", "worktree", "n"}
 PART = r"[^/\s'\"`:;,()<>\[\]]"  # one character of a path component
 
 
@@ -44,9 +45,36 @@ def cards(text):
 
 
 def seq_clients(text):
-    """ALSA sequencer client names from /proc/asound/seq/clients, but the kernel's and ours."""
-    names = re.findall(r'^Client\s+\d+\s*:\s*"(.*)"', text, re.M)
-    return [n for n in names if n not in ("System", "Midi Through") and not n.startswith(("km_", "Kapellmeister"))]
+    """ALSA sequencer clients and their ports from /proc/asound/seq/clients, but the kernel's and ours."""
+    names, keep = [], False
+    for line in text.splitlines():
+        client = re.match(r'Client\s+\d+\s*:\s*"(.*)"', line)
+        port = re.match(r'\s+Port\s+\d+\s*:\s*"(.*)"', line)
+        if client:
+            keep = client[1] not in ("System", "Midi Through") and not client[1].startswith(("km_", "Kapellmeister"))
+            names += [client[1]] if keep else []
+        elif port and keep and len(port[1]) > 3:  # "in" or "out" names no device
+            names.append(port[1])
+    return names
+
+
+def owner(url):
+    """The account name in a remote URL such as git@github.com:owner/repo.git."""
+    found = re.search(r"[:/]([^/:]+)/[^/:]+/?$", url)
+    return found[1] if found else ""
+
+
+def name_words(full_names, public):
+    """Words of real names, but initials and the words of the public account name."""
+    keep = {w.lower() for w in re.findall(r"[^\W_]+", public)}
+    return sorted({w for n in full_names for w in re.findall(r"[^\W_]+", n) if len(w) > 1 and w.lower() not in keep})
+
+
+def _git(*args):
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
 
 
 def identity():
@@ -57,13 +85,15 @@ def identity():
         users.add(getpass.getuser())
     except (OSError, KeyError):
         pass
+    full = [_git("config", "--global", "user.name"), _git("config", "--global", "user.email").split("@")[0]]
+    for user in users:
+        try:
+            full.append(pwd.getpwnam(user).pw_gecos.split(",")[0])
+        except KeyError:
+            pass
     host = socket.gethostname()
     here = Path(__file__).resolve().parent
-    try:
-        listing = subprocess.run(["git", "-C", str(here), "worktree", "list", "--porcelain"],
-                                 capture_output=True, text=True).stdout
-    except OSError:
-        listing = ""
+    listing = _git("-C", str(here), "worktree", "list", "--porcelain")
     trees = re.findall(r"^worktree (.+)$", listing, re.M) or [str(here.parent)]
     keep = lambda values: sorted(v for v in values if v and v != "localhost")
     return dict(
@@ -71,6 +101,7 @@ def identity():
         users=keep(users),
         hosts=keep({host, host.split(".")[0]}),
         machine_ids=keep({_read("/etc/machine-id").strip()}),
+        names=name_words(full, owner(_git("-C", str(here), "remote", "get-url", "origin"))),
         repo=trees[0],
         worktrees=trees[1:],
         devices=cards(_read("/proc/asound/cards")) + seq_clients(_read("/proc/asound/seq/clients")),
@@ -112,6 +143,7 @@ def paths(text, ident):
 def names(text, ident):
     text = _replace(text, ident["hosts"], "<host>", re.I)
     text = _replace(text, ident["users"], "<user>", re.I)
+    text = _replace(text, ident["names"], "<name>", re.I)
     return _replace(text, ident["machine_ids"], "<machine-id>", re.I)
 
 
@@ -236,7 +268,8 @@ def refusals(text, ident):
     checks = [(why, p.search) for why, p in SECRETS] + [("a long base64 run (a secret?)", _base64)]
     if ident["homes"]:
         checks.append(("the home directory", re.compile("|".join(map(re.escape, ident["homes"]))).search))
-    for why, values in (("the user name", ident["users"]), ("the host name", ident["hosts"])):
+    for why, values in (("the user name", ident["users"]), ("the host name", ident["hosts"]),
+                        ("a real name", ident["names"])):
         pattern = _words(values, re.I)
         if pattern:
             checks.append((why, pattern.search))
