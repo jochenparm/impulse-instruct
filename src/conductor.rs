@@ -35,6 +35,7 @@ use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
 use crate::model::routing::{Endpoint, Match};
+use crate::model::tempo::{Course, KNOTS, Knot, Pace};
 use crate::model::{
     Clip, Insert, InsertId, LockTarget, ModTarget, PPQ, Project, StripRef, Track, TrackId,
 };
@@ -404,10 +405,9 @@ pub struct Anchor {
     pub tick: f64,
     /// Ticks per second; 0 while stopped.
     pub rate: f64,
-    /// Where the block ends, if it plays on: when that is heard, the tick
-    /// and the rate then. Between the two the song moves however its tempo
-    /// does (through a ramp or a change), and the end is where it arrives.
-    pub end: Option<(Instant, f64, f64)>,
+    /// How the song moves through the block to its end, if it plays on:
+    /// through each ramp and change of tempo inside it, steady after it.
+    pub end: Option<Course>,
 }
 
 /// Seconds from `from` to `to`, negative before it.
@@ -428,31 +428,28 @@ fn after(at: Instant, s: f64) -> Instant {
 }
 
 impl Anchor {
-    /// The end, when it is later than the anchor and plays on.
-    fn ends(&self) -> Option<(Instant, f64, f64)> {
-        self.end
-            .filter(|&(at, tick, rate)| at > self.at && tick >= self.tick && rate > 0.0)
+    /// The course, when its block ends later than it starts and plays on.
+    fn ends(&self) -> Option<Course> {
+        self.end.filter(|course| {
+            course
+                .end()
+                .is_some_and(|end| end.secs > 0.0 && end.tick >= self.tick && end.pace.rate > 0.0)
+        })
     }
 
     /// The song tick heard at `t`.
     pub fn tick_at(&self, t: Instant) -> f64 {
+        let secs = seconds(self.at, t);
         match self.ends() {
-            Some((at, tick, rate)) if t >= at => tick + seconds(at, t) * rate,
-            Some((at, tick, _)) if t > self.at => {
-                self.tick + (tick - self.tick) * seconds(self.at, t) / seconds(self.at, at)
-            }
-            _ => self.tick + seconds(self.at, t) * self.rate,
+            Some(course) if secs > 0.0 => course.tick_at(secs),
+            _ => self.tick + secs * self.rate,
         }
     }
 
     /// When song tick `tick` is heard (the inverse of [`tick_at`](Self::tick_at)).
     pub fn heard_at(&self, tick: f64) -> Instant {
         match self.ends() {
-            Some((at, end, rate)) if tick >= end => after(at, (tick - end) / rate),
-            Some((at, end, _)) if tick > self.tick => after(
-                self.at,
-                seconds(self.at, at) * (tick - self.tick) / (end - self.tick),
-            ),
+            Some(course) if tick > self.tick => after(self.at, course.secs_at(tick)),
             _ => after(self.at, (tick - self.tick) / self.rate),
         }
     }
@@ -470,9 +467,9 @@ pub struct ClockStatus {
     anchor_at: AtomicU64,
     anchor_tick: AtomicU64,
     anchor_rate: AtomicU64,
-    /// The end's instant (nanoseconds from `epoch`, plus 1; 0 for none),
-    /// tick and rate.
-    anchor_end: [AtomicU64; 3],
+    /// The course's length (plus 1; 0 for none), then each knot's seconds,
+    /// tick, rate and growth.
+    anchor_end: [AtomicU64; 1 + 4 * KNOTS],
 }
 
 impl Default for ClockStatus {
@@ -486,7 +483,7 @@ impl Default for ClockStatus {
             anchor_at: AtomicU64::new(0),
             anchor_tick: AtomicU64::new(0),
             anchor_rate: AtomicU64::new(0),
-            anchor_end: Default::default(),
+            anchor_end: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -504,14 +501,18 @@ impl ClockStatus {
             .store(anchor.tick.to_bits(), Ordering::Relaxed);
         self.anchor_rate
             .store(anchor.rate.to_bits(), Ordering::Relaxed);
-        let (end_at, end_tick, end_rate) = anchor.end.map_or((0, 0.0, 0.0), |(at, tick, rate)| {
-            let at = at.saturating_duration_since(self.epoch).as_nanos() as u64;
-            (at + 1, tick, rate)
-        });
-        let [at_slot, tick_slot, rate_slot] = &self.anchor_end;
-        at_slot.store(end_at, Ordering::Relaxed);
-        tick_slot.store(end_tick.to_bits(), Ordering::Relaxed);
-        rate_slot.store(end_rate.to_bits(), Ordering::Relaxed);
+        let [len, slots @ ..] = &self.anchor_end;
+        let course = anchor.end.unwrap_or_default();
+        len.store(
+            anchor.end.map_or(0, |c| c.len as u64 + 1),
+            Ordering::Relaxed,
+        );
+        for (slot, knot) in slots.chunks(4).zip(course.knots.iter().take(course.len)) {
+            let words = [knot.secs, knot.tick, knot.pace.rate, knot.pace.growth];
+            for (slot, word) in slot.iter().zip(words) {
+                slot.store(word.to_bits(), Ordering::Relaxed);
+            }
+        }
         self.anchor_seq.store(seq + 2, Ordering::Release);
     }
 
@@ -529,13 +530,22 @@ impl ClockStatus {
             let at = self.anchor_at.load(Ordering::Relaxed);
             let tick = f64::from_bits(self.anchor_tick.load(Ordering::Relaxed));
             let rate = f64::from_bits(self.anchor_rate.load(Ordering::Relaxed));
-            let [at_slot, tick_slot, rate_slot] = &self.anchor_end;
-            let end = at_slot.load(Ordering::Relaxed).checked_sub(1).map(|at| {
-                (
-                    self.epoch + Duration::from_nanos(at),
-                    f64::from_bits(tick_slot.load(Ordering::Relaxed)),
-                    f64::from_bits(rate_slot.load(Ordering::Relaxed)),
-                )
+            let [len, slots @ ..] = &self.anchor_end;
+            let end = len.load(Ordering::Relaxed).checked_sub(1).map(|len| {
+                let mut course = Course {
+                    len: (len as usize).min(KNOTS),
+                    ..Course::default()
+                };
+                for (knot, slot) in course.knots.iter_mut().zip(slots.chunks(4)) {
+                    let [secs, tick, rate, growth] =
+                        std::array::from_fn(|i| f64::from_bits(slot[i].load(Ordering::Relaxed)));
+                    *knot = Knot {
+                        secs,
+                        tick,
+                        pace: Pace { rate, growth },
+                    };
+                }
+                course
             });
             std::sync::atomic::fence(Ordering::Acquire);
             if self.anchor_seq.load(Ordering::Relaxed) == before {

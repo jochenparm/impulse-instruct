@@ -1,6 +1,7 @@
 //! MIDI clock positions are sixteenths for Song Position Pointer and 24
 //! pulses per quarter for timing clock. All positions here are song ticks.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::conductor::Anchor;
@@ -9,6 +10,8 @@ use crate::model::{PPQ, SIXTEENTH, routing::Msg};
 const PULSE: u64 = PPQ as u64 / 24;
 const SILENCE: Duration = Duration::from_millis(500);
 const LOOKAHEAD: Duration = Duration::from_millis(2);
+/// The most blocks waiting to be heard that the sender keeps.
+const QUEUED: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Change {
@@ -130,7 +133,11 @@ impl Follower {
 
 #[derive(Default)]
 pub struct Sender {
-    previous: Option<Anchor>,
+    /// The blocks seen and not yet heard to their end, the one heard now
+    /// first. With output latency the newest is heard later, and its tempo
+    /// says nothing of the blocks before it, so each instant and pulse is
+    /// timed by its own block.
+    blocks: VecDeque<Anchor>,
     next_pulse: u64,
     starting: bool,
     last_due: Option<Instant>,
@@ -144,24 +151,43 @@ impl Sender {
         *self = Self::default();
     }
 
+    /// The song tick heard at `t`, by the last block heard by then (the
+    /// first, while none is).
+    fn tick_at(&self, t: Instant) -> f64 {
+        let heard = self.blocks.partition_point(|a| a.at <= t);
+        self.blocks[heard.saturating_sub(1)].tick_at(t)
+    }
+
+    /// When song tick `tick` is heard, by the block it falls in.
+    fn heard_at(&self, tick: f64) -> Instant {
+        let block = self.blocks.partition_point(|a| a.tick <= tick);
+        self.blocks[block.saturating_sub(1)].heard_at(tick)
+    }
+
     pub fn schedule(&mut self, now: Instant, anchor: Anchor, mut send: impl FnMut(Instant, Msg)) {
         if anchor.rate <= 0.0 {
             self.stop(now.max(anchor.at), send);
             return;
         }
 
-        let tick_now = anchor.tick_at(now);
         // Follow a locate/loop, and recover from a suspended MIDI thread
         // without sending a burst of stale pulses.
-        let jumped = self
-            .previous
+        let fresh = self.blocks.is_empty();
+        let jumped = (self.blocks.back())
             .is_some_and(|old| (anchor.tick - old.tick_at(anchor.at)).abs() >= PULSE as f64);
-        if self.previous.is_none()
-            || jumped
-            || (self.next_pulse as f64 + 2.0) * (PULSE as f64) < tick_now
-        {
+        if self.blocks.back() != Some(&anchor) {
+            if self.blocks.len() == QUEUED {
+                self.blocks.pop_front();
+            }
+            self.blocks.push_back(anchor);
+        }
+        while self.blocks.get(1).is_some_and(|a| a.at <= now) {
+            self.blocks.pop_front();
+        }
+        if fresh || jumped || (self.next_pulse as f64 + 2.0) * (PULSE as f64) < self.tick_at(now) {
             self.stop(now, &mut send);
-            let tick = anchor.tick.max(tick_now).max(0.0);
+            self.blocks.push_back(anchor);
+            let tick = anchor.tick.max(anchor.tick_at(now)).max(0.0);
             // The first anchor can arrive just after the boundary. Keep
             // that position if its pulse is still the current pulse.
             let boundary = (tick / f64::from(SIXTEENTH)).floor() as u64;
@@ -170,11 +196,10 @@ impl Sender {
             self.next_pulse = sixteenths.saturating_mul(6);
             self.starting = true;
         }
-        self.previous = Some(anchor);
         let horizon = now + LOOKAHEAD;
-        while (self.next_pulse as f64) * (PULSE as f64) <= anchor.tick_at(horizon) {
-            // Where the song reaches the pulse, through the block's tempo.
-            let due = anchor
+        while (self.next_pulse as f64) * (PULSE as f64) <= self.tick_at(horizon) {
+            // Where the song reaches the pulse, through its block's tempo.
+            let due = self
                 .heard_at(self.next_pulse as f64 * PULSE as f64)
                 .max(now);
             if self.starting {

@@ -661,7 +661,9 @@ impl Routing {
             // The block's end moves with it: a wrap inside it shows as a jump.
             let shift = song_tick as f64 + anchor.tick.fract() - anchor.tick;
             anchor.tick += shift;
-            anchor.end = anchor.end.map(|(at, tick, rate)| (at, tick + shift, rate));
+            if let Some(course) = &mut anchor.end {
+                course.shift(shift);
+            }
         }
         let mut sender = std::mem::take(&mut self.clock_sender);
         let mut queued = false;

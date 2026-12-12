@@ -14,7 +14,7 @@ mod modulation;
 use std::sync::Arc;
 
 use crate::model::routing::Msg;
-use crate::model::tempo::{Pace, stretch_at};
+use crate::model::tempo::{KNOTS, Knot, Pace, stretch_at};
 use crate::model::{
     Automation, ClipId, InsertId, ModTarget, Modulation, Note, PPQ, Performance, Project,
     SIXTEENTH, Tempo, TrackId,
@@ -696,6 +696,9 @@ pub struct RenderState {
     anchor_tick: f64,
     /// How fast ticks pass from the anchor on.
     pace: Pace,
+    /// Where the last block's song took each course, in samples: its start
+    /// and each change of tempo after it.
+    turns: Vec<Knot>,
     /// Where the song ends, if anywhere but its own end.
     end: Option<f64>,
     epoch: u64,
@@ -717,6 +720,7 @@ impl Default for RenderState {
             anchor_at: 0.0,
             anchor_tick: 0.0,
             pace: Pace::default(),
+            turns: Vec::with_capacity(KNOTS - 1),
             end: None,
             epoch: 0,
             sounding: Vec::with_capacity(MAX_SOUNDING),
@@ -799,6 +803,23 @@ impl RenderState {
         self.anchor_at = at;
         self.anchor_tick = tick;
         self.pace = pace;
+    }
+
+    /// Where the last block's song took each course: frames into the block
+    /// (fractional), the tick there and ticks a sample from there; the
+    /// block's start first.
+    pub fn turns(&self) -> &[Knot] {
+        &self.turns
+    }
+
+    fn turn(&mut self, frame: f64, tick: f64, pace: Pace) {
+        if self.turns.len() < self.turns.capacity() {
+            self.turns.push(Knot {
+                secs: frame,
+                tick,
+                pace,
+            });
+        }
     }
 
     /// Notes sounding now.
@@ -1205,6 +1226,7 @@ pub fn render_with_live(
     live: impl Iterator<Item = (u64, OutEvent)>,
 ) -> Option<u32> {
     out.clear();
+    state.turns.clear();
     let epoch = state.epoch_at_block_start(cur, next);
     state.enter_project(epoch, 0, out);
     if !state.playing || std::mem::take(&mut state.release_on_seek) {
@@ -1253,6 +1275,7 @@ pub fn render_with_live(
     // Where the next span starts: its frame, the tick there and the
     // (fractional) frame that tick sounds on, past a tempo change.
     let (mut frame, mut from, mut origin) = (0, state.tick_at(block_start), 0.0);
+    state.turn(0.0, from, state.pace_at(from));
     while frame < frames {
         let end = state.tick_at(block_end);
         let pace = state.pace_at(from);
@@ -1327,17 +1350,16 @@ pub fn render_with_live(
             // The next snapshot takes over on its frame, at its tick.
             let pace = pace_at(n, at, sample_rate);
             state.anchor((block_start + u64::from(frame)) as f64, at, pace);
+            state.turn(f64::from(frame), at, pace);
             (from, origin) = (at, f64::from(frame));
         } else if let Some(at) = change {
             // The tempo changes course on the exact sample it is reached;
             // what follows sounds from the frame that sample falls in, as
             // without the change, even the block's last.
             let exact = span.at(at);
-            state.anchor(
-                block_start as f64 + exact,
-                at,
-                pace_at(snap, at, sample_rate),
-            );
+            let pace = pace_at(snap, at, sample_rate);
+            state.anchor(block_start as f64 + exact, at, pace);
+            state.turn(exact, at, pace);
             (from, origin) = (at, exact);
             frame = ((exact + FRAME_EPSILON) as u32).min(frames - 1);
         }
