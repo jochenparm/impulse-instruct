@@ -1,9 +1,10 @@
 use super::{
-    Author, MAX_CLIP_TICKS, Refusal, arrangeable, invalid, sort_notes, writable, writable_track,
+    Author, Command, Created, MAX_CLIP_TICKS, Refusal, arrangeable, invalid, sort_notes, writable,
+    writable_track,
 };
 use crate::model::{
-    Clip, ClipId, Cond, LoopRegion, Note, Performance, Placement, Project, SceneId, SongTransport,
-    TempoChange, TrackId, tempo_at,
+    Clip, ClipId, Cond, LoopRegion, Marker, MarkerId, Note, Performance, Placement, Project,
+    SceneId, SongTransport, TempoChange, TrackId, tempo_at,
 };
 use std::sync::Arc;
 
@@ -299,6 +300,11 @@ pub(super) fn insert_time(
             region.end = later(region.end)?;
         }
     }
+    for marker in &mut project.markers {
+        if marker.tick >= at {
+            marker.tick = later(marker.tick)?;
+        }
+    }
     Ok(())
 }
 
@@ -364,5 +370,48 @@ pub(super) fn delete_time(
             end: pull(r.end),
         })
         .filter(|r| r.start < r.end);
+    project.markers.retain(|m| m.tick < from || m.tick >= end);
+    for marker in &mut project.markers {
+        marker.tick = pull(marker.tick);
+    }
     Ok(())
+}
+
+/// The marker commands.  Markers are the arrangement's, so every author may
+/// set them; they are kept in order of their ticks.
+pub(super) fn marker(project: &mut Project, cmd: &Command) -> Result<Option<Created>, Refusal> {
+    let named = |name: &str| match name.trim() {
+        "" => invalid("a marker needs a name"),
+        name => Ok(name.to_string()),
+    };
+    let mut created = None;
+    match cmd {
+        Command::AddMarker { tick, name } => {
+            let id = MarkerId(project.next_id);
+            let name = named(name)?;
+            project.next_id += 1;
+            project.markers.push(Marker {
+                id,
+                tick: *tick,
+                name,
+            });
+            created = Some(Created::Marker(id));
+        }
+        Command::MoveMarker { marker, tick } => marker_mut(project, *marker)?.tick = *tick,
+        Command::RenameMarker { marker, name } => {
+            marker_mut(project, *marker)?.name = named(name)?;
+        }
+        Command::RemoveMarker { marker } => {
+            marker_mut(project, *marker)?;
+            project.markers.retain(|m| m.id != *marker);
+        }
+        _ => unreachable!("not one of the marker commands: {cmd:?}"),
+    }
+    project.markers.sort_by_key(|m| (m.tick, m.id));
+    Ok(created)
+}
+
+fn marker_mut(project: &mut Project, id: MarkerId) -> Result<&mut Marker, Refusal> {
+    let marker = project.markers.iter_mut().find(|m| m.id == id);
+    marker.ok_or_else(|| Refusal::Invalid(format!("there is no {id}")))
 }

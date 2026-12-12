@@ -44,6 +44,18 @@ pub struct TrackId(pub u32);
 #[serde(transparent)]
 pub struct ClipId(pub u32);
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct MarkerId(pub u32);
+
+impl std::fmt::Display for MarkerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "marker {}", self.0)
+    }
+}
+
 impl std::fmt::Display for TrackId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "track {}", self.0)
@@ -330,6 +342,15 @@ impl Placement {
     }
 }
 
+/// A named point of the timeline (a locator), such as "Chorus".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Marker {
+    pub id: MarkerId,
+    /// Timeline position in ticks (960 per quarter note).
+    pub tick: u32,
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoopRegion {
     pub start: u32,
@@ -408,6 +429,9 @@ pub struct Project {
     pub song: Arc<Song>,
     #[serde(default)]
     pub loop_region: Option<LoopRegion>,
+    /// Named points of the timeline, in order of their ticks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_files: Vec<Arc<MidiFile>>,
     #[serde(default)]
@@ -435,7 +459,7 @@ pub struct Project {
     /// order of their ticks; before the first, `tempo` holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_changes: Vec<TempoChange>,
-    /// The id the next track, clip, scene, insert, bus or route gets.
+    /// The id the next track, clip, scene, insert, bus, route or marker gets.
     pub next_id: u32,
     /// Bumped once by every change.
     pub rev: u64,

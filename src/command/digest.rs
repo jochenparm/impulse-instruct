@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Author, Command, Transaction};
-use crate::model::{BusId, InsertId, LockTarget, PPQ, Performance, Project, StripRef, TrackId};
+use crate::model::{
+    BusId, InsertId, LockTarget, MarkerId, PPQ, Performance, Project, StripRef, TrackId,
+};
 
 /// One applied transaction, as the log keeps it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         project
             .bus(id)
             .map(|b| format!("{id} \"{}\"", b.name))
+            .unwrap_or_else(|| id.to_string())
+    };
+    let marker_name = |id: MarkerId| {
+        project
+            .markers
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| format!("{id} \"{}\"", m.name))
             .unwrap_or_else(|| id.to_string())
     };
     let strip_name = |strip: StripRef| match strip {
@@ -437,6 +447,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::DeleteTime { from, len } => {
             format!("deleted {len} ticks of time from tick {from} of the timeline")
         }
+        Command::AddMarker { tick, name } => format!("added marker \"{name}\" at tick {tick}"),
+        Command::MoveMarker { marker, tick } => {
+            format!("moved {} to tick {tick}", marker_name(*marker))
+        }
+        Command::RenameMarker { marker, name } => {
+            format!("renamed {} to \"{name}\"", marker_name(*marker))
+        }
+        Command::RemoveMarker { marker } => format!("removed {}", marker_name(*marker)),
         Command::SetLoopRegion { region } => match region {
             Some(r) => format!("looped timeline ticks {} to {}", r.start, r.end),
             None => "turned off the timeline loop".into(),

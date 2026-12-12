@@ -113,6 +113,7 @@ fn ids(project: &Project) -> Result<(), String> {
     );
     all.extend(project.routes.iter().map(|r| (r.id.0, r.id.to_string())));
     all.extend(project.bindings.iter().map(|b| (b.id.0, b.id.to_string())));
+    all.extend(project.markers.iter().map(|m| (m.id.0, m.id.to_string())));
     let mut seen = BTreeSet::new();
     for (id, what) in all {
         if id >= project.next_id {

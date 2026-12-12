@@ -867,9 +867,9 @@ fn stage_all(
 }
 
 /// Fields of a command that hold the id of a track, clip, scene, insert,
-/// bus or route.  All of them come from one counter, so an id names one
-/// thing only.
-const ID_FIELDS: [&str; 6] = ["bus", "clip", "insert", "route", "scene", "track"];
+/// bus, route or marker.  All of them come from one counter, so an id names
+/// one thing only.
+const ID_FIELDS: [&str; 7] = ["bus", "clip", "insert", "marker", "route", "scene", "track"];
 
 fn id_of(created: &Created) -> Option<u64> {
     let value = serde_json::to_value(created).ok()?;

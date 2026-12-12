@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::routing::{BindingId, Endpoint, Match, RouteId, Rule};
 use crate::model::{
     Active, AutoPoint, BusId, Clip, ClipId, Cond, DrumName, InsertId, Instrument, LockTarget,
-    LoopRegion, MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene, SceneId,
-    Song, SongSlot, SongTransport, StripRef, Tempo, Track, TrackColors, TrackId,
+    LoopRegion, MarkerId, MidiOut, Note, ParamTarget, Performance, Placement, Project, Role, Scene,
+    SceneId, Song, SongSlot, SongTransport, StripRef, Tempo, Track, TrackColors, TrackId,
 };
 
 /// Longest clip: 64 bars of 4/4.
@@ -515,21 +515,37 @@ pub enum Command {
         to: u32,
     },
     /// Make room on the timeline: from tick `at` on, placements, tempo
-    /// changes and the loop region move `len` ticks later, and a placement
-    /// across `at` is split there.
+    /// changes, markers and the loop region move `len` ticks later, and a
+    /// placement across `at` is split there.
     InsertTime {
         at: u32,
         #[schemars(range(min = 1))]
         len: u32,
     },
     /// Cut `len` ticks out of the timeline from tick `from`: what lies inside
-    /// goes (a placement across an edge is cut there) and what follows moves
-    /// earlier.  The tempo that played where the cut ends plays on from
+    /// goes (markers too; a placement across an edge is cut there) and what
+    /// follows moves earlier.  The tempo that played where the cut ends plays on from
     /// `from` (at the song's start, as the project's tempo).
     DeleteTime {
         from: u32,
         #[schemars(range(min = 1))]
         len: u32,
+    },
+    /// Name a point of the timeline (a locator), such as "Chorus" at a bar.
+    AddMarker {
+        tick: u32,
+        name: String,
+    },
+    MoveMarker {
+        marker: MarkerId,
+        tick: u32,
+    },
+    RenameMarker {
+        marker: MarkerId,
+        name: String,
+    },
+    RemoveMarker {
+        marker: MarkerId,
     },
     SetLoopRegion {
         region: Option<LoopRegion>,
@@ -603,6 +619,7 @@ pub enum Created {
     Bus(BusId),
     Route(RouteId),
     Binding(BindingId),
+    Marker(MarkerId),
 }
 
 /// Why a command was not applied.  Readable: agents get it back as text.
@@ -1406,6 +1423,10 @@ pub fn apply(
         Command::DeleteTime { from, len } => {
             timeline::delete_time(&mut project, author, *from, *len)?;
         }
+        Command::AddMarker { .. }
+        | Command::MoveMarker { .. }
+        | Command::RenameMarker { .. }
+        | Command::RemoveMarker { .. } => created = timeline::marker(&mut project, cmd)?,
         Command::SetLoopRegion { region } => {
             if region.is_some_and(|r| r.start >= r.end) {
                 return invalid("the loop end must follow the start");
