@@ -518,20 +518,22 @@ impl MixerRouting {
                     if !p.unit.is_empty() {
                         slider = slider.suffix(format!(" {}", p.unit));
                     }
-                    if identified(
+                    let rail = identified(
                         ui.add(slider),
                         &format!("mixer.insert.{}.param.{}", insert.0, p.id),
-                    )
-                    .changed()
+                    );
+                    // Pressing the thumb can leave the value unchanged until the first motion.
+                    let pressed = self.drag.is_none() && rail.is_pointer_button_down_on();
+                    let previewed = rail.changed()
                         && (self.drag.is_none() || held.is_some())
-                        && target.preview(handle, p.id, value)
-                    {
+                        && target.preview(handle, p.id, value);
+                    if pressed || previewed {
                         self.drag = Some(Drag::Param {
                             target: target.clone(),
                             id: p.id,
                             name: p.name.clone(),
                             before,
-                            value,
+                            value: if previewed { value } else { before },
                         });
                     }
                 }
@@ -711,6 +713,9 @@ impl MixerRouting {
         }
     }
 }
+
+#[cfg(test)]
+mod insert_slider_tests;
 
 #[cfg(test)]
 mod tests {
