@@ -3,7 +3,7 @@
 use super::{kit, kit::icon::Icon, tokens};
 use egui::{ComboBox, DragValue, Response, Ui};
 
-use crate::command::{Command, digest::position};
+use crate::command::Command;
 use crate::conductor::{ClockSource, Handle, View};
 use crate::model::PPQ;
 use crate::ui::probe;
@@ -186,7 +186,8 @@ impl Transport {
         });
 
         let (_, tick) = handle.clock();
-        let at = position(tick.max(0.0) as u64, tempo.bar_ticks());
+        let bars = view.session.project.bars(&view.session.perf);
+        let at = bars.position(tick.max(0.0) as u64);
         kit::stat(ui, "Position", |ui| {
             probe::identify(&ui.label(at), "transport.position");
         });
