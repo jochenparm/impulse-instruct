@@ -50,7 +50,11 @@ fn fader_at(
     accent: Color32,
 ) -> Response {
     let rail = travel(rect);
-    let mut r = ui.interact(rect, egui::Id::unique(("next.fader", id)), Sense::drag());
+    let mut r = ui.interact(
+        rect,
+        egui::Id::unique(("next.fader", id)),
+        Sense::click_and_drag(),
+    );
     let before = *value;
     if r.enabled() {
         if let Some(pos) = r.interact_pointer_pos() {
