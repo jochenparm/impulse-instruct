@@ -190,6 +190,84 @@ fn note_and_point_pastes_shift_material_preserve_neighbours_and_respect_locks() 
 }
 
 #[test]
+fn menu_paste_rechecks_relative_destinations_and_allocates_from_the_current_project() {
+    use crate::{conductor, model::SceneId, ui::next::selection::Cell};
+
+    let pressed = apply(
+        Session::default(),
+        serde_json::from_value(serde_json::json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_clip","track":2,"name":"Root"},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"add_scene","name":"Chorus"},
+            {"cmd":"set_scene_clip","track":0,"scene":4,"clip":1},
+            {"cmd":"set_scene_clip","track":2,"scene":5,"clip":3}
+        ]))
+        .unwrap(),
+    );
+    let first = Cell {
+        track: TRACK,
+        scene: Some(SceneId(4)),
+        clip: CLIP,
+    };
+    let second = Cell {
+        track: TrackId(2),
+        scene: Some(SceneId(5)),
+        clip: ClipId(3),
+    };
+    let mut selection = EditSelection::default();
+    selection.cells(vec![first, second], false);
+    let mut clipboard = Clipboard::default();
+    assert!(clipboard.copy_at(&pressed.project, &selection));
+    selection.cell(first, false);
+
+    // Recreating the other destination with the same IDs and contents cannot retarget the menu.
+    let payload = clipboard.payload.as_ref().unwrap();
+    let mut replaced_track = pressed.project.clone();
+    replaced_track.tracks[1] = Arc::new((*replaced_track.tracks[1]).clone());
+    assert!(!payload.same_destinations(&pressed.project, &replaced_track, &selection));
+    let mut replaced_scene = pressed.project.clone();
+    replaced_scene.scenes[1] = Arc::new((*replaced_scene.scenes[1]).clone());
+    assert!(!payload.same_destinations(&pressed.project, &replaced_scene, &selection));
+
+    let current = apply(
+        pressed.clone(),
+        vec![Command::AddTrack {
+            name: "Unrelated".into(),
+            role: None,
+        }],
+    );
+    let first_new = current.project.next_id;
+    let (handle, _clock, _) = conductor::spawn(current, Box::new(|_| true));
+    let view = handle.view();
+    assert!(clipboard.paste_at(
+        &handle,
+        view.epoch(),
+        &view.session.project,
+        &selection,
+        Some(&pressed.project)
+    ));
+    clipboard
+        .pending
+        .pop()
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    let pasted = handle.view();
+    assert_eq!(
+        pasted.session.project.scenes[0].clips[&first.track],
+        ClipId(first_new)
+    );
+    assert_eq!(
+        pasted.session.project.scenes[1].clips[&second.track],
+        ClipId(first_new + 1)
+    );
+}
+
+#[test]
 fn paste_refuses_a_later_lock_and_another_project_even_with_reused_ids() {
     let source = source();
     let (handle, _ports, _worker) = crate::conductor::spawn(source.clone(), Box::new(|_| true));

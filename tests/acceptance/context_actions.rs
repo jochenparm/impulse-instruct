@@ -105,3 +105,98 @@ fn ci_edit_context_actions() {
     click("context.edit.copy");
     assert_eq!(project(&app), before);
 }
+
+#[test]
+#[ignore = "opens a private window: scripts/acceptance.sh"]
+fn ci_context_menu_keeps_the_timeline_caret_at_the_paste_destination() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"place_clip","clip":1,"start":0,"len":3840}
+        ]),
+    );
+    app.click(&app.by_id("view.timeline"));
+    let source = app.by_id("timeline.placement.0.0");
+    let [left, _, right, _] = source.bounds.unwrap();
+    let bar_width = right - left;
+    app.click(&source);
+    app.key("ctrl+c");
+    let lane_at = |bar: f64| {
+        let mut lane = app.by_id("timeline.track.0.lane");
+        let [_, top, _, bottom] = lane.bounds.unwrap();
+        let x = left + (bar + 0.12) * bar_width;
+        let y = (top + bottom) * 0.5;
+        lane.bounds = Some([x, y, x, y]);
+        lane
+    };
+    app.click(&lane_at(2.0));
+    app.right_click(&lane_at(5.0));
+    app.by_id("context.edit.paste");
+    app.key("Escape");
+    app.click(&app.by_id("timeline.arrange"));
+    app.click(&app.by_id("timeline.placement"));
+    let displayed: u64 = app
+        .by_id("timeline.placement.start")
+        .value
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        displayed,
+        5 * 3840,
+        "Start tick follows the empty-lane menu target"
+    );
+    app.key("Escape");
+    app.key("Escape");
+    app.key("ctrl+v");
+    let pasted = app.until("the copied clip appeared on the timeline", 5.0, |app| {
+        let p = project(app);
+        p["tracks"][0]["timeline"]
+            .as_array()?
+            .iter()
+            .find(|p| p["clip"] != 1)?["start"]
+            .as_u64()
+    });
+    assert_eq!(pasted, displayed, "Paste uses the tick shown in Arrange");
+}
+
+#[test]
+#[ignore = "opens a private window: scripts/acceptance.sh"]
+fn ci_context_menu_pastes_after_an_unrelated_track_is_renamed() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Pulse"},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","track":0,"scene":2,"clip":1},
+            {"cmd":"add_track","name":"Bass"}
+        ]),
+    );
+    app.right_click(&app.by_id("scenes.cell.2.0.select"));
+    app.click(&app.by_id("context.edit.copy"));
+    app.right_click(&app.by_id("track.0.select"));
+    app.by_id("context.edit.paste");
+    submit(
+        &app,
+        json!([{"cmd":"rename_track","track":3,"name":"Other"}]),
+    );
+    let paste = app.by_id("context.edit.paste");
+    assert!(!paste.disabled);
+    app.click(&paste);
+    app.until(
+        "the menu pasted into Keys after Bass was renamed",
+        5.0,
+        |app| {
+            let p = project(app);
+            (p["tracks"][0]["clips"].as_array()?.len() == 2 && p["tracks"][1]["name"] == "Other")
+                .then_some(())
+        },
+    );
+}
