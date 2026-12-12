@@ -10,6 +10,8 @@ const LIVE_NOTE: u8 = 9;
 #[derive(Clone, Copy)]
 pub(super) struct Queued {
     pub(super) event: OutEvent,
+    /// State from strictly before the cursor, delivered on the first frame.
+    pub(super) restored: bool,
     /// Bank bytes selected between this chased program and the seek point.
     pub(super) bank_after: [Option<u8>; 2],
     order: usize,
@@ -21,6 +23,7 @@ impl From<OutEvent> for Queued {
     fn from(event: OutEvent) -> Self {
         Self {
             event,
+            restored: false,
             bank_after: [None; 2],
             order: 0,
             segment: 0,
@@ -124,8 +127,15 @@ impl Queued {
                 EventKind::ModCc { value: Some(_), .. } => (EXPRESSION, 0),
                 EventKind::NoteOn { pitch, .. } => (CLIP_ATTACK, usize::from(pitch)),
             };
+            // End old notes, restore the previous sound, then play this frame.
+            let phase = match rank {
+                0 => 0,
+                _ if entry.restored => 1,
+                _ => 2,
+            };
             (
                 e.frame,
+                phase,
                 rank.max(entry.floor),
                 e.track,
                 entry.segment,

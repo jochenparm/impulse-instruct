@@ -1,6 +1,6 @@
 //! A cut owes a lift only for pedals the clip actually put down.
 
-use super::{ClipId, EventKind, Events, Msg, OutEvent, PlaybackSnapshot, TrackId};
+use super::{ClipId, EventKind, Events, Msg, OutEvent, PlaybackSnapshot, Queued, TrackId};
 use crate::model::MidiLane;
 
 pub(super) const MAX_PEDALS: usize = super::MAX_SOUNDING;
@@ -17,8 +17,8 @@ struct Pedal {
 }
 
 impl Pedal {
-    fn lift(&self, frame: u32) -> OutEvent {
-        OutEvent {
+    fn lift(&self, frame: u32) -> Queued {
+        let mut entry = Queued::from(OutEvent {
             frame,
             track: self.track,
             kind: EventKind::from_midi(Msg::Control {
@@ -27,10 +27,13 @@ impl Pedal {
                 value: 0,
             })
             .unwrap(),
-        }
+        });
+        // Lift the previous clip before restoring the new one on the same frame.
+        entry.restored = self.down == 0;
+        entry
     }
 
-    fn release(&mut self, event: OutEvent, out: &mut Events) {
+    fn release(&mut self, event: Queued, out: &mut Events) {
         // A down and up in the same block must be admitted in that order.
         let defer = self.down != 0;
         let before = out.list.len();
@@ -122,31 +125,32 @@ impl Pedals {
 
     pub(super) fn send(
         &mut self,
-        event: OutEvent,
+        entry: Queued,
         clip: ClipId,
         launch: u64,
         cc: u8,
         value: u8,
         out: &mut Events,
     ) {
+        let track = entry.event.track;
         if let Some(held) = self
             .tracked
             .iter_mut()
-            .find(|p| p.track == event.track && p.cc == cc && p.up.is_none())
+            .find(|p| p.track == track && p.cc == cc && p.up.is_none())
         {
             if value < 64 {
-                held.release(event, out);
+                held.release(entry, out);
             } else {
-                out.add(event);
+                out.admit(entry, false);
             }
         } else if value < 64 {
-            out.add(event);
+            out.admit(entry, false);
         } else if self.tracked.len() < MAX_PEDALS {
             let down = out.controls.len() + 1;
-            out.add(event);
+            out.admit(entry, false);
             if out.controls.len() == down {
                 self.tracked.push(Pedal {
-                    track: event.track,
+                    track,
                     clip,
                     launch,
                     cc,
@@ -208,7 +212,7 @@ impl Pedals {
         self.clips.clear();
         for p in self.tracked.drain(..) {
             if p.up.is_none() || p.up == Some(usize::MAX) {
-                out.retire(epoch, p.lift(frame));
+                out.retire(epoch, p.lift(frame).event);
             }
         }
     }

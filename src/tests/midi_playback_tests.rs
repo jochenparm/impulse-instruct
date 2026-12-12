@@ -512,6 +512,76 @@ fn a_pending_bank_follows_the_track_across_placements_and_live_input() {
 }
 
 #[test]
+fn a_seek_restores_the_old_patch_before_the_first_live_byte() {
+    let s = adjacent_programs();
+    for block in [1, 37, 512] {
+        for (msg, next) in [(cc(0, 3), cc(32, 24)), (cc(32, 25), cc(0, 2))] {
+            assert_eq!(
+                with_input(&s, 180, 90, block, Some((0, msg))),
+                [
+                    (0, cc(0, 1)),
+                    (0, cc(32, 23)),
+                    (0, program(7)),
+                    (0, msg),
+                    (60, next),
+                    (60, program(7)),
+                ]
+            );
+        }
+        assert_eq!(
+            with_input(&s, 180, 90, block, Some((0, program(9)))),
+            [
+                (0, cc(0, 1)),
+                (0, cc(32, 23)),
+                (0, program(7)),
+                (0, cc(0, 2)),
+                (0, cc(32, 24)),
+                (0, program(9)),
+                (60, program(7)),
+            ]
+        );
+        // A program authored on the cursor still follows same-frame bank selects.
+        assert_eq!(
+            with_input(&s, 240, 16, block, Some((0, cc(0, 3)))),
+            [(0, cc(0, 3)), (0, program(7))]
+        );
+    }
+}
+
+#[test]
+fn an_earlier_lane_value_cannot_overwrite_input_on_the_seek_frame() {
+    let bend = |value| Msg::PitchBend { channel: 0, value };
+    let pressure = |value| Msg::ChannelPressure { channel: 0, value };
+    let key = |value| Msg::PolyPressure {
+        channel: 0,
+        key: 60,
+        value,
+    };
+    for (kind, old, fresh) in [
+        (json!({"kind":"cc","controller":11}), cc(11, 72), cc(11, 99)),
+        (json!({"kind":"cc","controller":64}), cc(64, 72), cc(64, 99)),
+        (json!({"kind":"pitch_bend"}), bend(72), bend(-1234)),
+        (
+            json!({"kind":"channel_pressure"}),
+            pressure(72),
+            pressure(99),
+        ),
+        (json!({"kind":"poly_pressure","key":60}), key(72), key(99)),
+    ] {
+        let s = edit(
+            keys(),
+            json!([lane(kind, json!([{"tick":120,"value":72}]))]),
+        );
+        for start in [180, 3840] {
+            assert_eq!(
+                with_input(&s, start, 32, 32, Some((0, fresh))),
+                [(0, old), (0, fresh)]
+            );
+        }
+    }
+}
+
+#[test]
 fn a_full_buffer_drops_the_program_without_losing_its_pending_bank() {
     use crate::sequencer::render::{OutEvent, render_with_live};
 
@@ -584,6 +654,28 @@ fn pedalled(controller: u8) -> Session {
             json!([{"tick":8,"value":127},{"tick":24,"value":0}])
         )]),
     )
+}
+
+#[test]
+fn seeking_into_a_held_pedal_lifts_the_old_press_before_restoring_it() {
+    let s = pedalled(64);
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut out = Events::with_capacity(16);
+    let mut state = RenderState::default();
+    state.play_from(0.);
+    render_block(&snap, None, &mut state, 16, 1920., &mut out);
+    state.play_from(12.);
+    render_block(&snap, None, &mut state, 1, 1920., &mut out);
+    let sent = |out: &Events| {
+        out.as_slice()
+            .iter()
+            .filter_map(|e| expression(e.kind))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&out), [cc(64, 0), cc(64, 127)]);
+    state.stop();
+    render_block(&snap, None, &mut state, 1, 1920., &mut out);
+    assert_eq!(sent(&out), [cc(64, 0)]);
 }
 
 #[test]
