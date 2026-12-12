@@ -351,17 +351,18 @@ impl Events {
         }
     }
 
-    fn admit(&mut self, mut event: OutEvent, defer: bool) {
-        if let EventKind::Expression(expression) = &mut event.kind {
+    fn admit(&mut self, entry: impl Into<Queued>, defer: bool) {
+        let mut entry = entry.into();
+        if let EventKind::Expression(expression) = &mut entry.event.kind {
             expression.order = self.controls.len() + self.list.len();
             if defer || !expression.releases_notes() {
-                self.control(event);
+                self.control(entry);
                 return;
             }
         }
         // Public callers may inspect an admitted event before sorting.
-        if self.push(event) {
-            self.output.push(event);
+        if self.push(entry) {
+            self.output.push(entry.event);
         }
     }
 

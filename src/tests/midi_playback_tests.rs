@@ -364,6 +364,18 @@ fn the_same_program_in_a_new_bank_reaches_the_track() {
 }
 
 fn from_tick(s: &Session, start: u32, length: u32, block: u32) -> Vec<(u32, Msg)> {
+    with_input(s, start, length, block, None)
+}
+
+fn with_input(
+    s: &Session,
+    start: u32,
+    length: u32,
+    block: u32,
+    input: Option<(u32, Msg)>,
+) -> Vec<(u32, Msg)> {
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
     let snap = compile_playback(&s.project, &s.perf, None);
     let mut state = RenderState::default();
     let mut out = Events::with_capacity(32);
@@ -372,7 +384,27 @@ fn from_tick(s: &Session, start: u32, length: u32, block: u32) -> Vec<(u32, Msg)
     let mut offset = 0;
     while offset < length {
         let n = block.min(length - offset);
-        render_block(&snap, None, &mut state, n, 1920., &mut out);
+        let live = input
+            .filter(|(at, _)| (offset..offset + n).contains(at))
+            .map(|(at, msg)| {
+                (
+                    snap.epoch,
+                    OutEvent {
+                        track: TrackId(0),
+                        frame: at - offset,
+                        kind: EventKind::from_midi(msg).unwrap(),
+                    },
+                )
+            });
+        render_with_live(
+            &snap,
+            None,
+            &mut state,
+            n,
+            1920.,
+            &mut out,
+            live.into_iter(),
+        );
         events.extend(
             out.as_slice()
                 .iter()
@@ -421,6 +453,99 @@ fn seeking_chases_the_selected_bank_and_keeps_each_later_byte_for_the_next_progr
             );
         }
     }
+}
+
+fn adjacent_programs() -> Session {
+    edit(
+        keys(),
+        json!([
+            lane(json!({"kind":"cc","controller":0}), json!([{"tick":0,"value":1},{"tick":120,"value":2}])),
+            lane(json!({"kind":"cc","controller":32}), json!([{"tick":0,"value":23},{"tick":120,"value":24}])),
+            lane(json!({"kind":"program"}), json!([{"tick":0,"value":7}])),
+            {"cmd":"add_clip","track":0,"bars":1},
+            {"cmd":"set_midi_lane","clip":2,"lane":{"kind":"program"},"points":[{"tick":0,"value":7}]},
+            {"cmd":"place_clip","clip":1,"start":0,"len":240},
+            {"cmd":"place_clip","clip":2,"start":240,"len":240},
+            {"cmd":"play_timeline"}
+        ]),
+    )
+}
+
+#[test]
+fn a_pending_bank_follows_the_track_across_placements_and_live_input() {
+    let s = adjacent_programs();
+    for block in [1, 37, 512] {
+        let after_chase = |msg: Option<Msg>| {
+            let events = with_input(&s, 180, 90, block, msg.map(|msg| (30, msg)));
+            assert_eq!(
+                events[..3],
+                [(0, cc(0, 1)), (0, cc(32, 23)), (0, program(7))]
+            );
+            events[3..].to_vec()
+        };
+        assert_eq!(
+            after_chase(None),
+            [(60, cc(0, 2)), (60, cc(32, 24)), (60, program(7))]
+        );
+        assert_eq!(
+            after_chase(Some(cc(0, 3))),
+            [(30, cc(0, 3)), (60, cc(32, 24)), (60, program(7))]
+        );
+        assert_eq!(
+            after_chase(Some(cc(32, 25))),
+            [(30, cc(32, 25)), (60, cc(0, 2)), (60, program(7))]
+        );
+        assert_eq!(
+            with_input(&s, 180, 90, block, Some((60, cc(32, 25))))[3..],
+            [(60, cc(0, 2)), (60, cc(32, 25)), (60, program(7))]
+        );
+        assert_eq!(
+            after_chase(Some(program(9))),
+            [
+                (30, cc(0, 2)),
+                (30, cc(32, 24)),
+                (30, program(9)),
+                (60, program(7))
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_full_buffer_drops_the_program_without_losing_its_pending_bank() {
+    use crate::sequencer::render::{OutEvent, render_with_live};
+
+    let s = adjacent_programs();
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let mut state = RenderState::default();
+    let mut out = Events::with_capacity(3);
+    state.play_from(180.);
+    render_block(&snap, None, &mut state, 60, 1920., &mut out);
+    let mut full = Events::with_capacity(2);
+    render_block(&snap, None, &mut state, 1, 1920., &mut full);
+    assert!(full.as_slice().is_empty());
+    assert_eq!(full.dropped, 1);
+    let next = OutEvent {
+        track: TrackId(0),
+        frame: 0,
+        kind: EventKind::from_midi(program(9)).unwrap(),
+    };
+    render_with_live(
+        &snap,
+        None,
+        &mut state,
+        1,
+        1920.,
+        &mut out,
+        std::iter::once((snap.epoch, next)),
+    );
+    assert_eq!(
+        out.as_slice()
+            .iter()
+            .filter_map(|e| expression(e.kind))
+            .collect::<Vec<_>>(),
+        [cc(0, 2), cc(32, 24), program(9)]
+    );
 }
 
 #[test]

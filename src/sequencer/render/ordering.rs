@@ -10,6 +10,8 @@ const LIVE_NOTE: u8 = 9;
 #[derive(Clone, Copy)]
 pub(super) struct Queued {
     pub(super) event: OutEvent,
+    /// Bank bytes selected between this chased program and the seek point.
+    pub(super) bank_after: [Option<u8>; 2],
     order: usize,
     segment: usize,
     floor: u8,
@@ -19,6 +21,7 @@ impl From<OutEvent> for Queued {
     fn from(event: OutEvent) -> Self {
         Self {
             event,
+            bank_after: [None; 2],
             order: 0,
             segment: 0,
             floor: 0,
@@ -93,6 +96,10 @@ impl Queued {
         }) {
             Self::order_live(list);
         }
+        Self::sort_wire(list);
+    }
+
+    pub(super) fn sort_wire(list: &mut [Self]) {
         list.sort_unstable_by_key(|entry| {
             let e = entry.event;
             let (rank, order) = match e.kind {
