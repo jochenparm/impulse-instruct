@@ -14,7 +14,7 @@ Kapellmeister grew out of Lukas Steiger's MIT-licensed Impulse Instruct. The ori
 
 ## Projects
 
-A project is a folder under its name in `~/.kapellmeister/projects/`, with every plugin's sound inside, and it is always saved: each change is written there as it lands, and the project open last opens again at the next start, also after a crash. There is no Save and nothing to discard.
+Kapellmeister saves each change in the background to a project folder under `~/.kapellmeister/projects/`, alongside the plugins’ sounds. At startup it reopens the last project at the most recent state written to disk.
 
 In the **Project** menu, **New** (Ctrl+N) starts a project and **Open** (Ctrl+O) opens one by name. **Checkpoint** (Ctrl+S) names the current state in the project’s history. **Duplicate as** (Ctrl+Shift+S) opens a copy under a new name with its history. **Rename** changes the current folder’s name. When editing text, use the menu for these commands. **Export** writes a single-file copy anywhere and **Import** opens one from anywhere as a new project, through the desktop's file chooser (on Linux the desktop portal, or Zenity without one).
 
@@ -116,6 +116,7 @@ Kapellmeister is at 0.9. What it does not do:
 - After loading a plugin state or preset, Undo on the first knob movement in the plugin's own window can return to an inferred value if the project had no earlier value for that knob.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
 - Tempo changes are one list of song positions for the whole project, not a tempo per song slot, and they rest while MIDI clock or Link peers lead the tempo.
+- A crash or forced kill (SIGKILL) can lose the most recent edits still waiting to be written. On Ctrl+C (SIGINT) or SIGTERM, Kapellmeister gives the journal up to three seconds to finish saving before it exits.
 - Only one Kapellmeister can start with a given data folder at a time. Close it before starting another instance there.
 - Changes to a plugin sound larger than 1 MiB are kept as one history step per checkpoint, move through history, project switch or close.
 - A change inside a plugin that the plugin does not report to the host is written with the project's next checkpoint, switch to another project or exit, not on its own.
