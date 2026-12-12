@@ -93,11 +93,10 @@ pub(super) fn show(
             } else {
                 "Preparing the next section".into()
             };
-            line(
-                ui,
-                "band.jam.owed",
-                RichText::new(owed).color(tokens::AGENT_TEXT),
-            );
+            // One line, so a long band cannot push Extend and Hold out of the rail.
+            let text = RichText::new(&owed).color(tokens::AGENT_TEXT);
+            let label = ui.add(egui::Label::new(text).truncate());
+            probe::identify(&label.on_hover_text(owed), "band.jam.owed");
         }
         let mut percent = (heat * 100.0).round();
         ui.horizontal_wrapped(|ui| {
