@@ -12,6 +12,8 @@ mod menus;
 mod persistence;
 mod preview;
 mod scenes;
+#[cfg(test)]
+mod screen_tests;
 mod stage;
 pub mod state;
 mod studio;

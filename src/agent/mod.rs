@@ -195,13 +195,13 @@ pub struct Asked {
 }
 
 /// A prompt waiting for the Producer, with its stop and where to answer.
-struct Queued {
+pub(crate) struct Queued {
     prompt: String,
     reply: Option<Sender<Answer>>,
     cancel: Cancel,
 }
 
-enum Input {
+pub(crate) enum Input {
     Prompt(Queued),
     Jam(bool, Option<u64>),
     Heat(f32),
@@ -290,6 +290,17 @@ impl Handle {
 
     pub fn status<R>(&self, read: impl FnOnce(&Status) -> R) -> R {
         read(&self.status.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(test)]
+impl Handle {
+    /// A handle without a band leader: the test sets what it shows and reads
+    /// what it was sent.
+    pub(crate) fn detached() -> (Self, Receiver<Input>) {
+        let (inputs, sent) = unbounded();
+        let status = Arc::default();
+        (Self { inputs, status }, sent)
     }
 }
 
