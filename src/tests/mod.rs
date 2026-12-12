@@ -53,6 +53,7 @@ mod projects_tests;
 mod recording_tests;
 mod render_tests;
 mod rhythm_tests;
+mod scale_tests;
 mod scene_tests;
 mod schedule_tests;
 mod script_tests;

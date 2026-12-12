@@ -288,7 +288,7 @@ fn scale_run_down_is_up_reversed() {
 
 #[test]
 fn scale_run_up_down_does_not_repeat_the_peak() {
-    let run = crate::music::scale_run(60, Scale::Pentatonic, RunDirection::UpDown, 0);
+    let run = crate::music::scale_run(60, Scale::MinorPentatonic, RunDirection::UpDown, 0);
     assert_eq!(run, [60, 63, 65, 67, 70, 67, 65, 63, 60]);
 }
 
