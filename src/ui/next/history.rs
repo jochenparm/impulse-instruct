@@ -118,6 +118,9 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
             drop(if go { handle.undo() } else { handle.redo() });
         }
     }
+    if let Some(why) = &view.history_notice {
+        ui.colored_label(t::METER_HOT, why);
+    }
     let (steps, cursor) = (&view.history, view.history_cursor);
     let shown = recent(steps.len(), cursor, RECENT);
     if steps.len() > shown.len() {

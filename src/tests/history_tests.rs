@@ -185,6 +185,45 @@ fn a_step_on_another_line_is_reachable_until_its_snapshot_is_evicted() {
 }
 
 #[test]
+fn an_attached_journal_keeps_a_cold_step_and_explains_why_it_cannot_move() {
+    use crate::command::{Command, Session};
+    use crate::conductor::{CursorAction, spawn};
+    use std::time::Duration;
+
+    let wait = Duration::from_secs(3);
+    let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    let (journal, _events) = crossbeam_channel::unbounded();
+    handle.attach_journal(journal);
+    for n in 0..202 {
+        let tx = super::journal_tests::tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo {
+                bpm: 60.0 + f64::from(n),
+            }],
+        );
+        handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+    }
+    let before = handle.view();
+    let cold = before
+        .history_tree
+        .iter()
+        .find(|step| !step.has_snapshot)
+        .unwrap()
+        .id;
+    let reason = handle
+        .move_history(CursorAction::GoTo(cold))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap_err();
+    assert!(reason.contains(&format!("step {cold}")), "{reason}");
+    let after = handle.view();
+    assert_eq!(after.history_notice.as_deref(), Some(reason.as_str()));
+    assert_eq!(after.current_step, before.current_step);
+    assert_eq!(after.session.project.rev, before.session.project.rev);
+}
+
+#[test]
 fn replacing_redo_after_undo_to_the_depth_limit_keeps_the_parent() {
     let mut h = History::new(2);
     h.push_by(Author::Api, "first", 0);

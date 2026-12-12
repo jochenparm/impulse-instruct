@@ -238,6 +238,7 @@ pub enum Request {
     /// Undo or redo until the retained step with this id is the current one.
     /// Reply: its label, if anything moved; a step no longer retained moves nothing.
     GoTo(u64, Sender<Option<String>>, Option<u64>),
+    MoveHistory(CursorAction, u64, Sender<Result<Option<String>, String>>),
     /// Replace the whole session: the project with what is launched in it,
     /// every plugin's state, who asked and what for.  Reply: the revision
     /// the project got.
@@ -325,6 +326,7 @@ pub struct View {
     pub history_tree: Arc<Vec<StepInfo>>,
     /// Stable step id at the cursor. The project epoch scopes this id.
     pub current_step: u64,
+    pub history_notice: Option<String>,
     /// Names of durable checkpoints and the steps they identify.
     pub checkpoints: Arc<BTreeMap<String, u64>>,
     pub(crate) restored_sounds: Option<Arc<Snapshot>>,
@@ -1001,6 +1003,16 @@ impl Handle {
         outcome
     }
 
+    /// Move on the displayed project and distinguish an unavailable snapshot from the end of a line.
+    pub fn move_history(&self, action: CursorAction) -> Receiver<Result<Option<String>, String>> {
+        let (reply, rx) = bounded(1);
+        let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
+        let _ = self
+            .requests
+            .send(Request::MoveHistory(action, epoch, reply));
+        rx
+    }
+
     /// Replace the window wakeup called after each newly opened project is
     /// published. It runs on the conductor thread and should return promptly.
     pub fn on_project_opened(&self, wake: impl Fn() + Send + 'static) {
@@ -1182,6 +1194,24 @@ struct BarSwitch {
     authors: Vec<Author>,
 }
 
+enum CursorReply {
+    Label(Sender<Option<String>>),
+    Detailed(Sender<Result<Option<String>, String>>),
+}
+
+impl CursorReply {
+    fn send(self, result: Result<Option<String>, String>) {
+        match self {
+            Self::Label(reply) => {
+                let _ = reply.send(result.ok().flatten());
+            }
+            Self::Detailed(reply) => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
 struct Conductor {
     closing: bool,
     tempo_source: Option<(ClockSource, f64)>,
@@ -1195,6 +1225,7 @@ struct Conductor {
     session: Session,
     opened: Option<Arc<Opened>>,
     history: ProjectHistory,
+    history_notice: Option<String>,
     checkpoints: Arc<BTreeMap<String, u64>>,
     restored_sounds: Option<Arc<Snapshot>>,
     log: Vec<LogEntry>,
@@ -1252,6 +1283,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         shared,
         last_rev: session.project.rev,
         cursor_revision: 0,
+        history_notice: None,
         history: ProjectHistory::new(&session.project, Vec::new(), "New project", false),
         session,
         opened: None,
@@ -1573,15 +1605,30 @@ impl Conductor {
                     self.schedule((tx, Some(reply), Some(expect), Some(stopped)), None, None);
                 }
             }
-            Request::Undo(reply, epoch, revision) => {
-                self.request_cursor(CursorAction::Undo, epoch, revision, reply)
-            }
-            Request::Redo(reply, epoch) => {
-                self.request_cursor(CursorAction::Redo, epoch, None, reply)
-            }
-            Request::GoTo(step, reply, epoch) => {
-                self.request_cursor(CursorAction::GoTo(step), epoch, None, Some(reply))
-            }
+            Request::Undo(reply, epoch, revision) => self.request_cursor(
+                CursorAction::Undo,
+                epoch,
+                revision,
+                reply.map(CursorReply::Label),
+            ),
+            Request::Redo(reply, epoch) => self.request_cursor(
+                CursorAction::Redo,
+                epoch,
+                None,
+                reply.map(CursorReply::Label),
+            ),
+            Request::GoTo(step, reply, epoch) => self.request_cursor(
+                CursorAction::GoTo(step),
+                epoch,
+                None,
+                Some(CursorReply::Label(reply)),
+            ),
+            Request::MoveHistory(action, epoch, reply) => self.request_cursor(
+                action,
+                Some(epoch),
+                None,
+                Some(CursorReply::Detailed(reply)),
+            ),
             Request::CheckpointNamed {
                 epoch,
                 step,
@@ -1689,6 +1736,7 @@ impl Conductor {
             }
             Request::AttachJournal(tx) => {
                 self.journal = Some(tx);
+                self.history.attach_journal();
             }
         }
     }
@@ -1718,18 +1766,34 @@ impl Conductor {
         action: CursorAction,
         epoch: Option<u64>,
         revision: Option<u64>,
-        reply: Option<Sender<Option<String>>>,
+        reply: Option<CursorReply>,
     ) {
-        let moved = if self.closing
-            || epoch.is_some_and(|e| e != self.epoch())
+        let result = if self.closing {
+            Err(CLOSING.to_owned())
+        } else if epoch.is_some_and(|e| e != self.epoch())
             || revision.is_some_and(|r| r != self.session.project.rev)
         {
-            None
+            Err(REPLACED.to_owned())
         } else {
-            self.move_cursor(action)
+            self.finish_deferred_sounds();
+            match self.history.move_cursor(action) {
+                Ok((snapshot, label, result)) => {
+                    self.history_notice = None;
+                    self.restore(snapshot, label);
+                    Ok(Some(result))
+                }
+                Err(crate::history_tree::Refusal::Evicted(id)) => Err(format!(
+                    "History step {id} needs its saved snapshot from the project folder."
+                )),
+                Err(_) => Ok(None),
+            }
         };
+        if let Err(why) = &result {
+            self.history_notice = Some(why.clone());
+            self.publish();
+        }
         if let Some(reply) = reply {
-            let _ = reply.send(moved);
+            reply.send(result);
         }
     }
 
@@ -1768,13 +1832,6 @@ impl Conductor {
             parent: self.history.info(id).and_then(|step| step.parent),
             sounds: sounds.then(|| self.history.sounds.clone()),
         })
-    }
-
-    fn move_cursor(&mut self, action: CursorAction) -> Option<String> {
-        self.finish_deferred_sounds();
-        let (snapshot, label, reply) = self.history.move_cursor(action).ok()?;
-        self.restore(snapshot, label);
-        Some(reply)
     }
 
     fn emit_journal(&mut self, event: JournalEvent) {
@@ -1834,6 +1891,7 @@ impl Conductor {
         self.before_bar = None;
         self.pending_bar = None;
         self.checkpoints = Arc::default();
+        self.history_notice = None;
         self.restored_sounds = None;
         self.transport_source = None;
         // Revisions go on counting: nothing may take the new project for
@@ -1858,7 +1916,12 @@ impl Conductor {
         self.log.push(entry.clone());
         log::info!("rev {}: {label}", self.last_rev);
         self.session = session;
-        self.history = ProjectHistory::new(&self.session.project, states.clone(), &label, false);
+        self.history = ProjectHistory::new(
+            &self.session.project,
+            states.clone(),
+            &label,
+            self.journal.is_some(),
+        );
         self.opened = Some(Arc::new(Opened {
             rev: self.last_rev,
             states: states.clone(),
@@ -2620,6 +2683,7 @@ impl Conductor {
             history_cursor: self.history.position,
             history_tree: Arc::clone(&self.history.steps),
             current_step: self.history.cursor(),
+            history_notice: self.history_notice.clone(),
             checkpoints: Arc::clone(&self.checkpoints),
             restored_sounds: self.restored_sounds.clone(),
             cursor_revision: self.cursor_revision,
