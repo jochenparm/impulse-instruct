@@ -6,6 +6,7 @@
 pub mod cmd;
 pub mod engine;
 pub mod guard;
+mod history;
 mod mcp;
 pub mod midi;
 pub mod projects;
@@ -56,6 +57,7 @@ pub fn build_router(
         .route("/api/status", get(get_status))
         .merge(ui_tree)
         .merge(cmd::routes())
+        .merge(history::routes())
         .merge(mcp::routes(handle.clone(), engine.projects.clone()))
         .merge(projects::routes(engine.projects.clone()))
         .merge(engine::routes(engine))
