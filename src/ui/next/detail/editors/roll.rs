@@ -1,7 +1,7 @@
 use super::{
     Axis, ClipView, Viewport, control,
     ghosts::Change,
-    kit,
+    kit, scale,
     time::{Rows, described, marked, primary_press},
     tokens,
 };
@@ -9,6 +9,7 @@ use crate::{
     command::{At, Author, Command, Refusal, Transaction, digest::note_name},
     conductor::Done,
     model::{Clip, Note},
+    music,
     ui::piano_roll::{Drag, Field, Gesture, note_edit},
 };
 use crossbeam_channel::Receiver;
@@ -25,6 +26,8 @@ enum Motion {
 
 #[derive(Default)]
 pub(super) struct Roll {
+    pub tools: scale::Tools,
+    last_key: Option<(Option<crate::model::Key>, bool)>,
     selected: BTreeSet<u32>,
     motion: Option<Motion>,
     pending: Option<(Field, f64)>,
@@ -50,25 +53,34 @@ pub(super) fn shade(color: egui::Color32, vel: u8) -> egui::Color32 {
 }
 
 /// Piano keys beside the rows, with the Cs and Fs named.
-fn keyboard(painter: &egui::Painter, rows: &Rows, x: std::ops::RangeInclusive<f32>) {
+fn keyboard(ui: &Ui, ctx: &ClipView<'_>, rows: &Rows, x: std::ops::RangeInclusive<f32>) {
+    let painter = ui.painter();
     let right = *x.end() - tokens::SPACE_XS;
     for (pitch, row) in rows.iter() {
         let key = Rect::from_x_y_ranges(*x.start()..=right, row.y_range());
-        let fill = if black(pitch) {
-            tokens::GROUND
-        } else {
-            tokens::CONTROL
-        };
+        described(
+            ui,
+            ("pitch", pitch),
+            format_args!("clip.{}.roll.pitch.{pitch}", ctx.clip.id.0),
+            || scale::row_name(ctx.key, pitch),
+            key,
+            |node| node.set_role(egui::accesskit::Role::Label),
+        );
+        let fill = scale::row_color(ctx, pitch, true);
         painter.rect_filled(key, egui::CornerRadius::ZERO, fill);
         painter.hline(
             key.x_range(),
             key.bottom(),
             Stroke::new(tokens::HAIRLINE, tokens::PANEL),
         );
-        let ink = match pitch % 12 {
-            0 => tokens::TEXT,
-            5 => tokens::TEXT_MUTED,
-            _ => continue,
+        let ink = if ctx.key.is_some_and(|k| pitch % 12 == k.root) {
+            tokens::GROUND
+        } else {
+            match pitch % 12 {
+                0 => tokens::TEXT,
+                5 => tokens::TEXT_MUTED,
+                _ => continue,
+            }
         };
         painter.text(
             pos2(right - tokens::SPACE_XS, key.center().y),
@@ -135,6 +147,10 @@ impl Roll {
         snap: u32,
     ) {
         let clip = ctx.clip;
+        let layout_key = (ctx.key, self.tools.folded);
+        if self.last_key.replace(layout_key) != Some(layout_key) {
+            self.cancel_gesture();
+        }
         if matches!(self.motion.as_ref(), Some(Motion::Notes(drag)) if !still_editable(drag, clip))
         {
             self.motion = None;
@@ -173,15 +189,19 @@ impl Roll {
         if !rect.is_positive() {
             return;
         }
-        let axis = view.navigate(&response, rect, ctx, zoom, true);
-        let rows = Rows::sized(rect, view.low, tokens::SPACE_MD);
+        let folded = ctx
+            .key
+            .filter(|_| self.tools.folded)
+            .map(|key| music::scale_notes(key.root, key.scale));
+        let axis = view.navigate(&response, rect, ctx, zoom, true, folded.as_deref());
+        let rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
         view.low = rows.low;
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click deletes."
         );
         let painter = ui.painter_at(outer);
         ctx.grid_lines(ui, rect, axis, snap, Some(&rows));
-        keyboard(&painter, &rows, outer.left()..=rect.left());
+        keyboard(ui, ctx, &rows, outer.left()..=rect.left());
         let velocity = Rect::from_min_max(pos2(rect.left(), rect.bottom()), outer.max);
         painter.rect_filled(velocity, tokens::RADIUS_MARKER, tokens::PANEL);
         painter.hline(
@@ -240,8 +260,12 @@ impl Roll {
                 }
             } else {
                 self.selected.clear();
+                let (tick, pitch) = cell(p);
+                let pitch = ctx
+                    .key
+                    .map_or(pitch, |k| music::snap_to_scale(pitch, k.root, k.scale));
                 Some(Motion::Notes(Drag {
-                    from: cell(p),
+                    from: (tick, pitch),
                     gesture: Gesture::Draw,
                     grid: snap,
                 }))
@@ -417,6 +441,15 @@ impl Roll {
                                 ..
                             } => {
                                 *ids = self.selected.iter().copied().collect();
+                                if *semitones != 0
+                                    && let (Some(key), Gesture::Move(note)) =
+                                        (ctx.key, drag.gesture)
+                                {
+                                    let target = (i32::from(note.pitch) + *semitones) as u8;
+                                    *semitones = i32::from(music::snap_to_scale(
+                                        target, key.root, key.scale,
+                                    )) - i32::from(note.pitch);
+                                }
                                 (*ticks, *semitones) =
                                     movement(clip, &self.selected, *ticks, *semitones);
                                 for n in clip.notes.iter().filter(|n| self.selected.contains(&n.id))
@@ -442,33 +475,55 @@ impl Roll {
                                 }
                             }
                             Command::AddNotes { notes, .. } => {
-                                preview = Some((notes[0].start, notes[0].len, notes[0].pitch))
+                                let note = &notes[0];
+                                preview = Some((note.start, note.len, note.pitch));
+                                if let Some(quality) = self.tools.chord {
+                                    cmd = Command::StampChord {
+                                        clip: clip.id,
+                                        at: note.start,
+                                        len: note.len,
+                                        root: note.pitch,
+                                        quality,
+                                        velocity: note.vel.unwrap_or(100),
+                                    };
+                                }
                             }
                             _ => {}
                         }
-                        if let Some((start, len, pitch)) = preview
-                            && let Some(row) = rows.rect(pitch)
-                        {
-                            let r = Rect::from_min_max(
-                                pos2(axis.x(rect, start), row.top()),
-                                pos2(axis.x(rect, start + len), row.bottom()),
-                            )
-                            .intersect(rect);
-                            painter.rect_stroke(
-                                r,
-                                tokens::RADIUS_MARKER,
-                                Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
-                                StrokeKind::Inside,
-                            );
+                        if let Some((start, len, pitch)) = preview {
+                            let intervals: &[i8] = match &cmd {
+                                Command::StampChord { quality, .. } => quality.intervals(),
+                                _ => &[0],
+                            };
+                            for row in intervals.iter().filter_map(|&offset| {
+                                rows.rect(pitch.saturating_add_signed(offset))
+                            }) {
+                                let r = Rect::from_min_max(
+                                    pos2(axis.x(rect, start), row.top()),
+                                    pos2(axis.x(rect, start + len), row.bottom()),
+                                )
+                                .intersect(rect);
+                                painter.rect_stroke(
+                                    r,
+                                    tokens::RADIUS_MARKER,
+                                    Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+                                    StrokeKind::Inside,
+                                );
+                            }
                         }
                         if released
                             && (matches!(drag.gesture, Gesture::Draw) || response.drag_stopped())
                         {
-                            if matches!(cmd, Command::AddNotes { .. }) {
+                            if matches!(drag.gesture, Gesture::Draw) {
                                 let reply = ctx.handle.submit(Transaction {
                                     author: Author::User,
                                     at: At::Now,
-                                    label: "Draw note".into(),
+                                    label: if matches!(cmd, Command::StampChord { .. }) {
+                                        "Stamp chord"
+                                    } else {
+                                        "Draw note"
+                                    }
+                                    .into(),
                                     cmds: vec![cmd],
                                 });
                                 self.drawn = Some(reply);

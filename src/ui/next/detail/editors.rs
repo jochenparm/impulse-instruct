@@ -3,6 +3,7 @@ mod automation;
 mod ghosts;
 mod header;
 mod roll;
+mod scale;
 mod steps;
 mod time;
 
@@ -64,6 +65,7 @@ struct ClipView<'a> {
     track: &'a Track,
     handle: &'a Handle,
     bar: u32,
+    key: Option<crate::model::Key>,
     color: Color32,
     playhead: Option<u32>,
     upcoming: Option<&'a Clip>,
@@ -102,8 +104,9 @@ impl ClipView<'_> {
         let painter = ui.painter_at(area);
         painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
         for (pitch, row) in keys.into_iter().flat_map(|rows| rows.iter()) {
-            if !roll::black(pitch) {
-                painter.rect_filled(row, egui::CornerRadius::ZERO, tokens::PANEL);
+            let fill = scale::row_color(self, pitch, false);
+            if fill != tokens::GROUND {
+                painter.rect_filled(row, egui::CornerRadius::ZERO, fill);
             }
         }
         let divisions = axis.span * f64::from(tokens::SPACE_SM / area.width());
@@ -184,6 +187,7 @@ pub(super) fn show(
         clip,
         track,
         bar: project.tempo.bar_ticks(),
+        key: project.key,
         handle: &workspace.handle,
         color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         playhead,
@@ -288,6 +292,7 @@ pub(super) fn show(
                                 }
                             });
                         control(combo.response, &ctx.id("view.grid"), "Snap grid");
+                        editors.roll.tools.show(ui, &ctx);
                     }
                     let zoom = &mut state.roll_zoom;
                     control(

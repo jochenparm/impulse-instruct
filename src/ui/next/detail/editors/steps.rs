@@ -38,7 +38,7 @@ impl Steps {
             ui.make_persistent_id("steps.grid"),
             Sense::click_and_drag(),
         );
-        let axis = view.navigate(&response, area, ctx, zoom, true);
+        let axis = view.navigate(&response, area, ctx, zoom, true, None);
         let rows = Rows::new(area, view.low);
         view.low = rows.low;
         let first = axis.first as u32 / SIXTEENTH;
