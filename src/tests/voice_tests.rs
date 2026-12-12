@@ -545,6 +545,40 @@ fn a_clip_sent_before_open_and_dequeued_afterwards_cannot_change_the_new_project
 }
 
 #[test]
+fn a_clip_of_a_project_no_longer_open_is_refused_before_it_is_transcribed() {
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    let transcribed = Arc::new(Mutex::new(0));
+    let count = transcribed.clone();
+    let outside = Outside {
+        hear: Arc::new(move |_| {
+            *count.lock().unwrap() += 1;
+            Ok("set the tempo to 97".into())
+        }),
+        ..Outside::new(None, "/nonexistent".into()).without_provider()
+    };
+    let said_in = conductor.view().epoch();
+    let agents = agent::spawn_with(
+        conductor.clone(),
+        Registry::default(),
+        scripted(speaks),
+        outside,
+    );
+    let opened = conductor.open(Session::default(), vec![], Author::Api, "Open");
+    opened.recv_timeout(Duration::from_secs(2)).unwrap();
+    let heard = agents.hear(said_in, clip(1.0));
+    let why = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        why.unwrap_err(),
+        "What you said was for the project before; say it again."
+    );
+    assert_eq!(
+        *transcribed.lock().unwrap(),
+        0,
+        "it was sent to be transcribed"
+    );
+}
+
+#[test]
 fn a_spoken_request_still_waiting_when_another_project_opens_says_why_it_ends() {
     let conductor = spawn(Session::default(), Box::new(|_| true)).0;
     // The typed request before it keeps the Producer busy for a while.

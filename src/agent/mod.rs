@@ -1285,6 +1285,13 @@ impl Leader {
         if !voice::meant(&clip) {
             return;
         }
+        // Transcription is billed: a clip of a project no longer open is
+        // refused first. A switch during it is caught when it is done.
+        if epoch != self.conductor.view().epoch() {
+            self.say(vec![note(BEFORE)]);
+            let _ = heard.send(Err(BEFORE.into()));
+            return;
+        }
         let hear = self.outside.hear.clone();
         self.update(|s| s.hearing = true);
         self.start(move || Finished::Heard(epoch, hear(&clip), heard));
