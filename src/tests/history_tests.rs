@@ -122,7 +122,7 @@ fn chip_request(view: &crate::conductor::View, index: usize) -> u64 {
 }
 
 #[test]
-fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
+fn a_step_on_another_line_is_reachable_until_its_snapshot_is_evicted() {
     use crate::command::{At, Command, Session, Transaction};
     use std::time::Duration;
     let wait = Duration::from_secs(2);
@@ -147,12 +147,29 @@ fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
     handle.undo().recv_timeout(wait).unwrap();
     handle.undo().recv_timeout(wait).unwrap();
     let before = handle.view();
-    assert_eq!(handle.go_to(held).recv_timeout(wait).unwrap(), None);
     assert_eq!(
-        handle.view().session.project.rev,
-        before.session.project.rev
+        handle.go_to(held).recv_timeout(wait).unwrap().as_deref(),
+        Some("go to tempo 110")
     );
-    assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
+    let moved = handle.view();
+    assert_eq!(moved.session.project.rev, before.session.project.rev + 1);
+    assert_eq!(moved.session.project.tempo.bpm, 110.0);
+    assert_eq!(moved.current_step, held);
+    assert!(
+        moved
+            .history_tree
+            .iter()
+            .any(|step| !step.on_line && step.label == "tempo 130")
+    );
+    assert_eq!(
+        moved
+            .history_tree
+            .iter()
+            .find(|step| step.label == "tempo 100")
+            .unwrap()
+            .branches,
+        1
+    );
 
     // Steps past the retention cap push the held first one out.
     let held = chip_request(&handle.view(), 0);
@@ -165,6 +182,45 @@ fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
         handle.view().session.project.rev,
         before.session.project.rev
     );
+}
+
+#[test]
+fn an_attached_journal_keeps_a_cold_step_and_explains_why_it_cannot_move() {
+    use crate::command::{Command, Session};
+    use crate::conductor::{CursorAction, spawn};
+    use std::time::Duration;
+
+    let wait = Duration::from_secs(3);
+    let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    let (journal, _events) = crossbeam_channel::unbounded();
+    handle.attach_journal(journal);
+    for n in 0..202 {
+        let tx = super::journal_tests::tx_by(
+            Author::User,
+            "Tempo",
+            vec![Command::SetTempo {
+                bpm: 60.0 + f64::from(n),
+            }],
+        );
+        handle.submit(tx).recv_timeout(wait).unwrap().unwrap();
+    }
+    let before = handle.view();
+    let cold = before
+        .history_tree
+        .iter()
+        .find(|step| !step.has_snapshot)
+        .unwrap()
+        .id;
+    let reason = handle
+        .move_history(CursorAction::GoTo(cold))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap_err();
+    assert!(reason.contains(&format!("step {cold}")), "{reason}");
+    let after = handle.view();
+    assert_eq!(after.history_notice.as_deref(), Some(reason.as_str()));
+    assert_eq!(after.current_step, before.current_step);
+    assert_eq!(after.session.project.rev, before.session.project.rev);
 }
 
 #[test]
@@ -234,4 +290,93 @@ fn undoing_an_agent_card_cannot_take_back_a_later_edit() {
         Some("Speed up")
     );
     assert_eq!(handle.view().session.project.tempo.bpm, 105.0);
+}
+
+#[test]
+fn guarded_agent_card_undo_refuses_a_later_deferred_sound() {
+    use crate::command::{Command, Session};
+    use crate::conductor::spawn;
+    use crate::engine::supervisor::{SettledState, SlotKey};
+    use crate::model::TrackId;
+    use crate::projects::journal::{JournalEvent, LARGE_STATE_BYTES};
+    use std::{sync::Arc, time::Duration};
+
+    let wait = Duration::from_secs(3);
+    let (handle, _ports, _) = spawn(Session::default(), Box::new(|_| true));
+    let (journal, events) = crossbeam_channel::unbounded();
+    handle.attach_journal(journal);
+    handle.sound_engine(7);
+    let submit = |author, label, commands| {
+        handle
+            .submit(super::journal_tests::tx_by(author, label, commands))
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap()
+    };
+    submit(
+        Author::User,
+        "Add synth",
+        vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            Command::SetInstrument {
+                track: TrackId(0),
+                plugin: Some("synth".into()),
+            },
+        ],
+    );
+    let agent = submit(
+        Author::Agent("Producer".into()),
+        "Slow down",
+        vec![Command::SetTempo { bpm: 105.0 }],
+    );
+    let shown = handle.view();
+    assert_eq!(shown.undo.as_deref(), Some("Slow down"));
+
+    let bytes = vec![2; LARGE_STATE_BYTES + 1];
+    let slot = SlotKey::Instrument { track: TrackId(0) };
+    handle.settled_sound(SettledState {
+        engine_instance: 7,
+        epoch: shown.epoch(),
+        revision: agent.rev,
+        sequence: 1,
+        slot,
+        slot_instance: 1,
+        plugin: "synth".into(),
+        previous: Some(Arc::from([1u8])),
+        bytes: None,
+        deferred: Some(Arc::from(bytes.as_slice())),
+    });
+
+    let result = handle
+        .undo_when_at(Some(agent.rev))
+        .recv_timeout(wait)
+        .unwrap();
+    let view = handle
+        .prepare_boundary(Some(shown.epoch()))
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.session.project.tempo.bpm, 105.0);
+    assert_eq!(
+        (
+            result.as_deref(),
+            view.undo.as_deref(),
+            view.redo.as_deref()
+        ),
+        (None, Some("Sound of Bass (1 change)"), None),
+        "the card must refuse an intervening sound change and keep it applied"
+    );
+    let saved = events
+        .try_iter()
+        .find_map(|e| match e {
+            JournalEvent::Landed {
+                step: Some(step), ..
+            } if step.id == view.current_step => step.sounds,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(saved.seeds(), vec![(slot, "synth".to_owned(), bytes)]);
 }

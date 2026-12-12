@@ -156,10 +156,16 @@ async fn get_log(State(handle): State<Handle>, Query(q): Query<Since>) -> Respon
 }
 
 async fn undo_redo(handle: Handle, redo: bool) -> Response {
-    let outcome = if redo { handle.redo() } else { handle.undo() };
+    use crate::conductor::CursorAction;
+    let outcome = handle.move_history(if redo {
+        CursorAction::Redo
+    } else {
+        CursorAction::Undo
+    });
     let waited = tokio::task::spawn_blocking(move || outcome.recv_timeout(WAIT)).await;
     match waited {
-        Ok(Ok(Some(label))) => Json(json!({ "label": label })).into_response(),
+        Ok(Ok(Ok(Some(label)))) => Json(json!({ "label": label })).into_response(),
+        Ok(Ok(Err(why))) => refused(StatusCode::CONFLICT, why),
         _ => refused(
             StatusCode::CONFLICT,
             if redo {

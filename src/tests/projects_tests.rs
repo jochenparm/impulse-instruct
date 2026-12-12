@@ -883,6 +883,7 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
     let view = conductor.view();
     let (slot, plugin, bytes) = patch(8).pop().unwrap();
     conductor.settled_sound(SettledState {
+        previous: None,
         engine_instance: ENGINE,
         sequence: 2,
         epoch: view.epoch(),
@@ -951,6 +952,7 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
         let view = conductor.view();
         let send = |sequence, bytes, deferred| {
             conductor.settled_sound(SettledState {
+                previous: None,
                 engine_instance: ENGINE,
                 sequence,
                 epoch: view.epoch(),
@@ -994,7 +996,10 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
                     .unwrap(),
                 length
             );
-            assert_eq!(std::fs::read(&sound).unwrap(), vec![7; length]);
+            assert!(
+                std::fs::read(&sound).unwrap() == [1],
+                "Undo restores the sound preceding the grouped change"
+            );
         }
     }
 }
@@ -1037,6 +1042,7 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
         current.1[0].2.clone_from(&bytes);
         let view = conductor.view();
         conductor.settled_sound(SettledState {
+            previous: None,
             engine_instance: ENGINE,
             sequence: current.0,
             epoch: view.epoch(),
@@ -1144,6 +1150,7 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
             let (slot, plugin, bytes) = patch(9).pop().unwrap();
             if at == CaptureAt::Checkpoint {
                 editor.settled_sound(SettledState {
+                    previous: None,
                     engine_instance: ENGINE,
                     sequence: 2,
                     epoch,
@@ -1178,7 +1185,11 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
             .unwrap_err()
             .contains("changed")
     );
-    assert_eq!(conductor.view().session.project.rev, revision);
+    assert_eq!(conductor.view().session.project.rev, revision + 1);
+    assert_eq!(
+        conductor.view().undo.as_deref(),
+        Some("Update plugin sounds")
+    );
     assert!(projects.status().checkpoints.is_empty());
     projects.close(WAIT).unwrap();
     assert_eq!(
@@ -1226,6 +1237,7 @@ fn an_unavailable_replacement_cannot_inherit_the_previous_instruments_sound() {
         ],
     );
     conductor.settled_sound(SettledState {
+        previous: None,
         engine_instance: ENGINE,
         sequence: 1,
         epoch,
@@ -1278,6 +1290,7 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
     let publish = |sequence, revision, slot_instance, bytes| {
         let (slot, plugin, _) = patch(1).pop().unwrap();
         conductor.settled_sound(SettledState {
+            previous: None,
             engine_instance: ENGINE,
             sequence,
             epoch,
@@ -1291,7 +1304,19 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
     };
     let flush = |sequence| {
         conductor
-            .persist_sounds(rev, Some((ENGINE, sequence)), None, None)
+            .persist_sounds(
+                conductor
+                    .prepare_boundary(Some(epoch))
+                    .recv_timeout(WAIT)
+                    .unwrap()
+                    .unwrap()
+                    .session
+                    .project
+                    .rev,
+                Some((ENGINE, sequence)),
+                None,
+                None,
+            )
             .recv_timeout(WAIT)
             .unwrap()
             .unwrap()
@@ -1453,7 +1478,7 @@ fn close_spends_its_budget_waiting_for_an_existing_operation() {
 fn an_unavailable_helper_preserves_the_checkpoint_sound_in_export_and_close() {
     use crate::engine::supervisor::CapturedStates;
     let home = test_dir("folder-down-helper");
-    let (_, projects) = start(&home);
+    let (conductor, projects) = start(&home);
     let input = home.join("Pad.kmproj");
     std::fs::write(&input, encode(&full_content(1), None, false).unwrap()).unwrap();
     projects.import(&input).unwrap();
@@ -1481,6 +1506,9 @@ fn an_unavailable_helper_preserves_the_checkpoint_sound_in_export_and_close() {
     );
     projects.checkpoint("Live sound", Author::User).unwrap();
     down.store(true, Ordering::Release);
+    projects.checkpoint("Helper offline", Author::User).unwrap();
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
     let exported = home.join("Portable.kmproj");
     projects.export(&exported, false).unwrap();
     assert_eq!(
@@ -1542,6 +1570,63 @@ fn loading_another_plugin_applies_only_the_small_slot_updates() {
     assert_eq!(
         std::fs::read(folder.join("instrument-0.state")).unwrap(),
         [3]
+    );
+}
+
+#[test]
+fn undo_uses_the_first_known_fallback_after_an_unavailable_empty_capture() {
+    use crate::engine::supervisor::CapturedStates;
+    let home = test_dir("folder-first-known-fallback");
+    let (conductor, projects) = start(&home);
+    let mut pad = full_content(1);
+    pad.states.clear();
+    let input = home.join("Pad.kmproj");
+    std::fs::write(&input, encode(&pad, None, false).unwrap()).unwrap();
+    projects.import(&input).unwrap();
+    let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let helper = known.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, _, _| {
+            let mut states = patch(47);
+            if !helper.load(Ordering::Acquire) {
+                states[0].2.clear();
+            }
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 0,
+                unavailable: vec![(states[0].0, states[0].1.clone())],
+                states,
+                _hold: None,
+            })
+        }),
+    );
+    projects
+        .checkpoint("Helper unavailable", Author::User)
+        .unwrap();
+    known.store(true, Ordering::Release);
+    projects
+        .checkpoint("Fallback available", Author::User)
+        .unwrap();
+    edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    let view = conductor.view();
+    let restored = view
+        .restored_sounds
+        .as_ref()
+        .unwrap()
+        .seeds_for(&view.session.project);
+    let expected = patch(47).pop().unwrap();
+    assert_eq!(
+        restored.iter().find(|seed| seed.0 == expected.0),
+        Some(&expected)
+    );
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        std::fs::read(home.join("projects/Pad/states/instrument-0.state")).unwrap(),
+        [47]
     );
 }
 
@@ -1727,4 +1812,85 @@ fn an_overlong_checkpoint_lock_cannot_strand_a_saved_project() {
     reopened.checkpoint("Take", Author::User).unwrap();
     assert!(!receipt.exists());
     reopened.close(WAIT).unwrap();
+}
+
+#[test]
+fn undoing_track_removal_restores_its_last_confirmed_large_sound() {
+    use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
+    use crate::projects::journal::LARGE_STATE_BYTES;
+
+    let home = test_dir("large-sound-before-removal");
+    let (conductor, projects) = start(&home);
+    let file = home.join("Pad.kmproj");
+    std::fs::write(&file, encode(&full_content(1), None, false).unwrap()).unwrap();
+    projects.import(&file).unwrap();
+    projects.checkpoint("Original sound", Author::User).unwrap();
+    let original = conductor.view().current_step;
+    let (slot, plugin, _) = patch(1).pop().unwrap();
+    let owner = plugin.clone();
+    projects.bind_capture(
+        ENGINE,
+        Arc::new(move |epoch, revision, at, _| {
+            if at == CaptureAt::CursorMove {
+                return Err("removed slot is no longer live".into());
+            }
+            Ok(CapturedStates {
+                epoch,
+                revision,
+                engine_instance: ENGINE,
+                sequence: 1,
+                states: Vec::new(),
+                unavailable: vec![(slot, owner.clone())],
+                _hold: None,
+            })
+        }),
+    );
+    let view = conductor.view();
+    conductor.settled_sound(SettledState {
+        engine_instance: ENGINE,
+        sequence: 1,
+        epoch: view.epoch(),
+        revision: view.session.project.rev,
+        slot,
+        slot_instance: 17,
+        plugin,
+        previous: Some(Arc::from([1_u8])),
+        bytes: None,
+        deferred: Some(Arc::from(vec![9; LARGE_STATE_BYTES + 1])),
+    });
+    edit(&conductor, vec![Command::RemoveTrack { track: TrackId(0) }]);
+    assert!(conductor.view().session.project.track(TrackId(0)).is_none());
+    conductor.undo().recv_timeout(WAIT).unwrap().expect("Undo");
+    let undone = conductor.view();
+    assert!(undone.session.project.track(TrackId(0)).is_some());
+    let (_, _, bytes) = undone
+        .restored_sounds
+        .as_ref()
+        .unwrap()
+        .seeds_for(&undone.session.project)
+        .into_iter()
+        .find(|(key, _, _)| *key == slot)
+        .expect("restored instrument sound");
+    assert_eq!(
+        (bytes.len(), bytes.first().copied()),
+        (LARGE_STATE_BYTES + 1, Some(9)),
+        "Undo of track removal must restore the sound confirmed before removal"
+    );
+    conductor
+        .undo()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .expect("Undo sound");
+    let earlier = conductor.view();
+    assert_eq!(earlier.current_step, original);
+    assert_eq!(earlier.checkpoints["Original sound"], original);
+    assert_eq!(
+        earlier
+            .restored_sounds
+            .as_ref()
+            .unwrap()
+            .seeds_for(&earlier.session.project),
+        patch(1)
+    );
+    projects.close(WAIT).unwrap();
 }

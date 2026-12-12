@@ -930,6 +930,199 @@ fn a_history_step_gives_only_the_plugins_whose_state_differs_and_is_no_change() 
 }
 
 #[test]
+fn a_history_move_restores_a_dormant_insert_when_it_next_wakes() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let (writer, _events) = crossbeam_channel::unbounded();
+    rig.handle.attach_journal(writer);
+    rig.handle.sound_engine(rig.supervisor.engine_instance());
+    let conductor = rig.handle.clone();
+    rig.supervisor
+        .on_settled(Arc::new(move |event| conductor.settled_sound(event)));
+
+    let insert = rig.insert_delay(StripRef::Track { track: TRACK });
+    let slot = SlotKey::Insert { insert };
+    let quiet = 0.25f64.to_le_bytes().to_vec();
+    let loud = 0.75f64.to_le_bytes().to_vec();
+    let instrument = |plugin| Command::SetInstrument {
+        track: TRACK,
+        plugin,
+    };
+    let running = |slots: &[StripInfo]| {
+        slots
+            .iter()
+            .any(|s| s.slot == slot && s.state == SlotState::Running)
+    };
+    let dormant = |slots: &[StripInfo]| slots.iter().all(|s| s.slot != slot);
+
+    rig.supervisor.slot_set_state(slot, quiet.clone()).unwrap();
+    rig.submit(vec![instrument(None)]);
+    rig.wait_for("the quiet insert to go dormant", dormant);
+    let destination = rig.handle.view().current_step;
+
+    rig.submit(vec![instrument(Some(SINE.into()))]);
+    rig.wait_for("the quiet insert to wake", running);
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
+    rig.supervisor.slot_set_state(slot, loud.clone()).unwrap();
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), loud);
+
+    assert!(
+        rig.handle
+            .go_to(destination)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_some()
+    );
+    rig.wait_for("the restored track's insert to go dormant", dormant);
+    let landed = rig.handle.view();
+    assert_eq!(landed.current_step, destination);
+    assert!(
+        landed
+            .restored_sounds
+            .as_ref()
+            .unwrap()
+            .seeds_for(&landed.session.project)
+            .contains(&(slot, DELAY.into(), quiet.clone()))
+    );
+
+    rig.submit(vec![instrument(Some(SINE.into()))]);
+    rig.wait_for("the restored insert to wake", running);
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet);
+}
+
+#[test]
+fn a_history_move_keeps_the_factory_patch_of_a_newly_dormant_insert() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let (writer, _events) = crossbeam_channel::unbounded();
+    rig.handle.attach_journal(writer);
+    rig.handle.sound_engine(rig.supervisor.engine_instance());
+    let conductor = rig.handle.clone();
+    rig.supervisor
+        .on_settled(Arc::new(move |event| conductor.settled_sound(event)));
+
+    // The destination owns the insert, but it has never had a running helper.
+    let strip = StripRef::Track { track: TRACK };
+    let done = rig.submit(vec![
+        Command::SetInstrument {
+            track: TRACK,
+            plugin: None,
+        },
+        Command::AddInsert {
+            strip,
+            plugin: DELAY.into(),
+            at: None,
+        },
+    ]);
+    let Some(Created::Insert(insert)) = done.created.first().copied() else {
+        panic!("no insert created: {:?}", done.created);
+    };
+    let slot = SlotKey::Insert { insert };
+    let destination = rig.handle.view().current_step;
+
+    rig.submit(vec![Command::SetInstrument {
+        track: TRACK,
+        plugin: Some(SINE.into()),
+    }]);
+    rig.wait_for("the insert's first launch", |slots| {
+        slots
+            .iter()
+            .any(|s| s.slot == slot && s.state == SlotState::Running)
+    });
+    let factory = rig.supervisor.slot_state(slot).unwrap();
+    assert_eq!(factory, 1.0f64.to_le_bytes());
+    rig.supervisor
+        .slot_set_state(slot, 0.75f64.to_le_bytes().to_vec())
+        .unwrap();
+
+    assert!(
+        rig.handle
+            .go_to(destination)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_some()
+    );
+    rig.wait_for("the insert to go dormant", |slots| {
+        slots.iter().all(|s| s.slot != slot)
+    });
+    let landed = rig.handle.view();
+    assert_eq!(landed.current_step, destination);
+    assert!(
+        landed
+            .restored_sounds
+            .as_ref()
+            .unwrap()
+            .seeds_for(&landed.session.project)
+            .iter()
+            .all(|(key, _, _)| *key != slot),
+        "the destination predates the first settled insert patch"
+    );
+    assert_eq!(
+        rig.supervisor.last_known_states(rig.rev()).unwrap(),
+        [(slot, DELAY.into(), factory)]
+    );
+}
+
+#[test]
+fn a_history_move_restores_the_live_instrument_after_a_controller_ride() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let (writer, _events) = crossbeam_channel::unbounded();
+    rig.handle.attach_journal(writer);
+    rig.handle.sound_engine(rig.supervisor.engine_instance());
+
+    let slot = SlotKey::Instrument { track: TRACK };
+    let quiet = (slot, SINE.to_string(), sine_state(0.25, 0.0));
+    let session = rig.handle.view().session.clone();
+    rig.open(session, vec![quiet.clone()]);
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet.2);
+    let destination = rig.handle.view().current_step;
+
+    rig.submit(vec![Command::RenameTrack {
+        track: TRACK,
+        name: "Departing".into(),
+    }]);
+    // The MIDI input thread delivers a matched CC through this same bank.
+    assert!(
+        rig.handle
+            .shared()
+            .controls(TRACK, SINE)
+            .unwrap()
+            .ride(1, 127)
+    );
+    super::p4::wait_gain(&mut rig, 1.0);
+    {
+        let captured = rig.boundary(supervisor::CaptureAt::CursorMove);
+        assert!(captured.unavailable.is_empty());
+        assert_eq!(captured.states, [(slot, SINE.into(), sine_state(1.0, 0.0))]);
+    }
+
+    assert!(
+        rig.handle
+            .go_to(destination)
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_some()
+    );
+    rig.sync();
+    let landed = rig.handle.view();
+    assert_eq!(landed.current_step, destination);
+    assert_eq!(
+        landed
+            .restored_sounds
+            .as_ref()
+            .unwrap()
+            .seeds_for(&landed.session.project)
+            .as_slice(),
+        std::slice::from_ref(&quiet)
+    );
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet.2);
+}
+
+#[test]
 fn a_state_is_given_again_while_a_change_the_plugin_reported_is_pending() {
     use crate::engine::supervisor::needs_state;
     use std::time::Instant;
