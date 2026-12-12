@@ -70,27 +70,59 @@ fn press(ui: &mut Ui, id: &str, name: &str, button: Button<'_>, radius: u8) -> R
     })
 }
 
-/// Whether a click acts on `shown`, the target this control displays now. The
-/// target is captured when the pointer goes down; a press released after it
-/// changed is cancelled rather than applied to what replaced it.
+#[derive(Clone)]
+struct ClickTarget<T> {
+    frame: u64,
+    previous: Option<T>,
+    current: Option<T>,
+    pressed: Option<T>,
+}
+
+/// Pointer events hit the last painted frame. Keep that target through release,
+/// even if egui receives both edges while painting a replacement.
 pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
     response: &Response,
     shown: T,
 ) -> bool {
-    let id = response.id.with("pressed on");
     let ctx = &response.ctx;
-    if response.is_pointer_button_down_on() {
-        if ctx.data(|d| d.get_temp::<T>(id)).is_none() {
-            ctx.data_mut(|d| d.insert_temp(id, shown));
+    let frame = ctx.cumulative_frame_nr();
+    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+    let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+    let down = response.is_pointer_button_down_on();
+    let clicked = response.clicked();
+    ctx.data_mut(|d| {
+        let target =
+            d.get_temp_mut_or_insert_with(response.id.with("click target"), || ClickTarget {
+                frame,
+                previous: None,
+                current: None,
+                pressed: None,
+            });
+        if target.frame != frame {
+            target.previous = target.current.take().filter(|_| target.frame + 1 == frame);
+            target.frame = frame;
+            if target.previous.is_none() {
+                target.pressed = None;
+            }
         }
-        return false;
-    }
-    let pressed = ctx.data_mut(|d| {
-        let pressed = d.get_temp::<T>(id);
-        d.remove::<T>(id);
-        pressed
-    });
-    response.clicked() && pressed.is_none_or(|pressed| pressed == shown)
+        target.current = response.enabled().then_some(shown);
+        if primary_pressed && (down || pointer_click) {
+            target.pressed = target.previous.clone();
+        }
+        if target.pressed != target.current {
+            target.pressed = None;
+        }
+        let activate = if pointer_click {
+            target.pressed.is_some()
+        } else {
+            // Keyboard and accessibility activations have no pointer-down event.
+            clicked && target.current.is_some() && target.previous == target.current
+        };
+        if !down {
+            target.pressed = None;
+        }
+        activate
+    })
 }
 
 pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {
