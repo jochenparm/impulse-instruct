@@ -1,5 +1,6 @@
 //! Transport and the ask line's text focus.
 use crate::app::{App, Opts};
+use crate::tree::Tree;
 
 fn playing(app: &App) -> bool {
     app.get("/api/project").1["performance"]["playing"]
@@ -13,6 +14,14 @@ fn ask_has_focus(app: &App) -> bool {
         .and_then(|index| tree.nodes.get(index))
         .and_then(|node| node.id.as_deref())
         == Some("ask.input")
+}
+
+fn shows_shortcut(tree: &Tree, query: &str, expected: &str) -> bool {
+    tree.by_id("help.shortcuts.filter")
+        .and_then(|filter| filter.value.as_deref())
+        == Some(query)
+        && tree.by_id(expected).is_some()
+        && tree.by_id("help.edit.undo").is_none()
 }
 
 #[test]
@@ -295,10 +304,9 @@ fn ci_window_menus_and_shortcuts() {
     app.type_text("library");
     app.until("only matching shortcuts remain", 5.0, |app| {
         let tree = app.tree();
-        (tree.by_id("help.view.library").is_some()
+        (shows_shortcut(&tree, "library", "help.view.library")
             && tree.by_id("help.view.library_search").is_some()
-            && tree.by_id("help.view.search").is_some()
-            && tree.by_id("help.edit.undo").is_none())
+            && tree.by_id("help.view.search").is_some())
         .then_some(())
     });
     app.until(
@@ -323,33 +331,45 @@ fn ci_window_menus_and_shortcuts() {
         app.key("ctrl+a");
         app.type_text(query);
         app.until(&format!("{query} finds {expected}"), 5.0, |app| {
-            let tree = app.tree();
-            (tree.by_id("help.shortcuts.filter")?.value.as_deref() == Some(query)
-                && tree.by_id(expected).is_some()
-                && tree.by_id("help.edit.undo").is_none())
-            .then_some(())
+            shows_shortcut(&app.tree(), query, expected).then_some(())
         });
     }
     app.key("ctrl+a");
     app.key("BackSpace");
+    let full_sheet = |app: &App| {
+        let tree = app.tree();
+        (tree
+            .by_id("help.shortcuts.filter")?
+            .value
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+            && tree.by_id("help.edit.undo").is_some())
+        .then_some(tree)
+    };
     let restored = app.until(
         "the full shortcut list returns after clearing the filter",
         5.0,
-        |app| {
-            let tree = app.tree();
-            (tree
-                .by_id("help.shortcuts.filter")?
-                .value
-                .as_deref()
-                .unwrap_or("")
-                .is_empty()
-                && tree.by_id("help.edit.undo").is_some())
-            .then_some(tree)
-        },
+        full_sheet,
     );
     assert_shortcuts_fit(&restored);
     scroll_shortcuts_at_minimum_size(&app);
-    app.click(&app.by_id("help.shortcuts.close"));
+    // Restoring the large window can move Close after the list returns.
+    let mut previous = None;
+    let close = app.until("Close to settle after resizing", 5.0, |app| {
+        let prior = previous.take();
+        let tree = full_sheet(app)?;
+        let close = tree.by_id("help.shortcuts.close")?;
+        let rect @ [left, top, right, bottom] = close.bounds?;
+        if close.disabled || right <= left || bottom <= top {
+            return None;
+        }
+        let geometry = (rect, tree.pixels_per_point);
+        previous = Some((tree.frame, geometry));
+        let (frame, prior_geometry) = prior?;
+        (frame < tree.frame && prior_geometry == geometry).then(|| close.clone())
+    });
+    app.click(&close);
     // The File button remains in the tree underneath the modal. Wait until hit testing
     // also uses a frame with the sheet closed before sending the one File click.
     let mut dismissed = None;
