@@ -34,6 +34,13 @@ fn playing(app: &App, track: u64, clip: u64) -> bool {
     p["performance"]["playing"] == true
         && p["performance"]["active"][track.to_string()]["clip"] == clip
 }
+fn track_mix(project: &Value, id: u64) -> Option<&Value> {
+    project["project"]["tracks"]
+        .as_array()?
+        .iter()
+        .find(|track| track["id"] == id)?
+        .get("mix")
+}
 fn bounds(node: &Node) -> [f64; 4] {
     node.bounds.unwrap()
 }
@@ -171,14 +178,23 @@ fn ci_next_scenes() {
     );
     assert!(playing(&app, track, clips[tracks.len()]));
     app.mixer();
-    for (field, cmd) in [("mute", "mute"), ("solo", "solo"), ("arm", "arm")] {
-        app.click(&app.by_id(&format!("mixer.track.{track}.{field}")));
-        let p = app.get("/api/project").1;
-        if cmd == "arm" {
-            assert_eq!(p["performance"]["record"], track);
-        } else {
-            assert_eq!(p["project"]["tracks"][0]["mix"][cmd], true);
-        }
+    // Each control submits against the track displayed in its frame.
+    for field in ["mute", "solo", "arm"] {
+        let id = format!("mixer.track.{track}.{field}");
+        app.click(&app.by_id(&id));
+        app.until(
+            &format!("{field} is applied to track {track}"),
+            5.0,
+            |app| {
+                let p = app.get("/api/project").1;
+                let applied = if field == "arm" {
+                    p["performance"]["record"] == track
+                } else {
+                    track_mix(&p, track)?[field] == true
+                };
+                (applied && app.tree().by_id(&id)?.toggled == Some(true)).then_some(())
+            },
+        );
     }
     for meter in [
         "mixer.master.level".to_string(),
@@ -194,12 +210,10 @@ fn ci_next_scenes() {
     }
     let g = app.by_id(&format!("mixer.track.{track}.gain"));
     app.drag(&g, 0.0, 24.0);
-    assert!(
-        app.get("/api/project").1["project"]["tracks"][0]["mix"]["gain"]
-            .as_f64()
-            .unwrap()
-            < 1.0
-    );
+    app.until("the track gain is lowered", 5.0, |app| {
+        let p = app.get("/api/project").1;
+        (track_mix(&p, track)?["gain"].as_f64()? < 1.0).then_some(())
+    });
     app.shot("scenes-playing");
     let divider = app.by_id("panel.mixer.resize");
     let before = bounds(&divider)[1];

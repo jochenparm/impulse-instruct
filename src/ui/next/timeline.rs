@@ -33,7 +33,7 @@ pub(super) struct Timeline {
     grid: Grid,
     cursor: u32,
     len: u32,
-    band: Option<Band>,
+    band: Option<lanes::LaneBand>,
     drag: Option<Drag>,
     ruler_drag: Option<locators::Drag>,
     locator_menu: Option<locators::Menu>,
@@ -254,6 +254,9 @@ pub(super) fn show(
                         Stroke::new(STROKE_WIDTH, TEXT),
                     );
                 }
+                if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {
+                    lanes::preview(ui, axis, labels, future, Some(track), frame.preview_color(future));
+                }
                 if view
                     .session
                     .perf
@@ -281,14 +284,7 @@ pub(super) fn show(
                     .iter()
                     .filter(|t| project.track(t.id).is_none())
                 {
-                    let (_, r) = row(ui, labels, &track.name, CLIP_HEIGHT);
-                    lanes::preview(
-                        ui,
-                        Axis { rect: r, ..axis },
-                        track,
-                        None,
-                        frame.preview_color(track),
-                    );
+                    lanes::preview(ui, axis, labels, track, None, frame.preview_color(track));
                 }
             }
         });
