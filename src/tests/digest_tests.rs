@@ -122,3 +122,36 @@ fn a_log_entry_describes_each_command() {
         ]
     );
 }
+
+#[test]
+fn the_summary_names_each_marker_by_id_tick_and_name() {
+    let marked = |first: &str, second: &str| {
+        let tx = Transaction {
+            author: Author::User,
+            label: "markers".into(),
+            at: At::Now,
+            cmds: vec![
+                Command::AddMarker {
+                    tick: 0,
+                    name: first.into(),
+                },
+                Command::AddMarker {
+                    tick: 3840,
+                    name: second.into(),
+                },
+            ],
+        };
+        let s = apply_tx(session(), &tx, 0).unwrap().session;
+        summarize(&s.project, &s.perf, None)
+    };
+    let text = marked("Intro", "Chorus");
+    assert!(
+        text.contains(
+            "Markers: marker 2 \"Intro\" at 1.1.000 (tick 0), \
+             marker 3 \"Chorus\" at 2.1.000 (tick 3840).\n"
+        ),
+        "{text}"
+    );
+    assert_ne!(marked("Chorus", "Intro"), text, "names tell markers apart");
+    assert!(!summarize(&session().project, &session().perf, None).contains("Markers"));
+}

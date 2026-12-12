@@ -589,6 +589,17 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
     if let Some(key) = project.key {
         out += &format!("Key: {key}.\n");
     }
+    if !project.markers.is_empty() {
+        let markers: Vec<String> = project
+            .markers
+            .iter()
+            .map(|m| {
+                let at = position(u64::from(m.tick), bar);
+                format!("{} \"{}\" at {at} (tick {})", m.id, m.name, m.tick)
+            })
+            .collect();
+        out += &format!("Markers: {}.\n", markers.join(", "));
+    }
     if !project.brief.is_empty() {
         out += &format!("Brief: {}\n", project.brief);
     }
