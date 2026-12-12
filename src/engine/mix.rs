@@ -187,6 +187,16 @@ impl MixPlan {
     /// another project keeps nothing of the one before.  Swaps buffers:
     /// allocates nothing.
     pub fn adopt(&mut self, old: &mut MixPlan) {
+        if self.epoch > old.epoch {
+            // The source plan may already be gone when its last key-up arrives.
+            for strip in &self.strips {
+                if let Some(chain) = &strip.chain
+                    && old.strips.iter().any(|o| o.track == strip.track)
+                {
+                    chain.status.reset_notes.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         if self.epoch != old.epoch {
             return;
         }
@@ -260,7 +270,43 @@ impl ChainPlan {
             let next = self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32);
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
-            for e in cycle.events.iter().filter(|e| Some(e.track) == track) {
+            if stage.insert.is_none() && self.status.reset_notes.swap(false, Ordering::Relaxed) {
+                // All Notes Off comes first. Some instruments honour it only after pedal-up.
+                scratch.extend([123, 64, 66, 67, 69].map(|key| Event {
+                    kind: EV_CC,
+                    key,
+                    ..Event::default()
+                }));
+                scratch.push(Event {
+                    kind: EV_PITCH_BEND,
+                    ..Event::default()
+                });
+                // Native instruments can accept notes without accepting MIDI controllers.
+                scratch.extend((0..128).map(|key| Event {
+                    kind: EV_NOTE_OFF,
+                    key,
+                    ..Event::default()
+                }));
+            }
+            let prefix = scratch.len();
+            let incoming = cycle.events.iter().filter(|e| Some(e.track) == track);
+            let room = scratch.capacity() - prefix;
+            // Only a full adoption block needs a second pass. Keep releases before
+            // attacks before automation in the budget, without reordering playback.
+            let mut attacks = room;
+            let mut controls = room;
+            let crowded = prefix != 0 && cycle.events.len() > room;
+            if crowded {
+                for e in incoming.clone() {
+                    if e.kind.releases_notes() {
+                        attacks = attacks.saturating_sub(1);
+                        controls = controls.saturating_sub(1);
+                    } else if matches!(e.kind, EventKind::NoteOn { .. }) {
+                        controls = controls.saturating_sub(1);
+                    }
+                }
+            }
+            for e in incoming {
                 let event = match e.kind {
                     EventKind::NoteOn { pitch, vel } if stage.insert.is_none() => Event {
                         offset: e.frame,
@@ -325,11 +371,23 @@ impl ChainPlan {
                     }
                     _ => continue,
                 };
-                if scratch.len() < scratch.capacity() {
-                    scratch.push(event);
+                if scratch.len() == scratch.capacity() {
+                    break;
                 }
+                if crowded && !e.kind.releases_notes() {
+                    let budget = if event.kind == EV_NOTE_ON {
+                        &mut attacks
+                    } else {
+                        &mut controls
+                    };
+                    if *budget == 0 {
+                        continue;
+                    }
+                    *budget -= 1;
+                }
+                scratch.push(event);
             }
-            stage.parameters.drain(scratch);
+            stage.parameters.drain_after(scratch, prefix);
             // SAFETY: the chain is idle (checked above), so the app owns
             // every stage's events.
             unsafe { write_events(&self.chain, stage.slot, scratch) };
@@ -383,12 +441,17 @@ impl ChainPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::{Author, Session};
+    use crate::engine::supervisor::{Running, RunningStage, mix_plan};
+    use crate::engine::{Engine, plan_rings};
+    use crate::midi::io::queue_live;
+    use km_ipc::client::HelperClient;
     use km_ipc::handover::{block, stage_done, wait_go};
+
+    mod open;
 
     #[test]
     fn retired_live_route_releases_only_its_mix_plan_on_open() {
-        use crate::engine::{Engine, plan_rings};
-        use crate::midi::io::queue_live;
         use crate::sequencer::render::compile_playback;
 
         let track = TrackId(0);
@@ -465,21 +528,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_loaded_instrument_receives_its_old_live_key_up_after_open() {
+    fn loaded_keys() -> Option<(HelperClient, Session, Running)> {
         use std::os::fd::AsFd;
 
-        use crate::command::{Author, Session};
-        use crate::engine::supervisor::{Running, RunningStage, mix_plan};
-        use crate::engine::{Engine, plan_rings};
-        use crate::midi::io::queue_live;
         use crate::model::{Instrument, Role, StripRef, Track};
-        use km_ipc::client::HelperClient;
         use km_ipc::wire::{Format, Request};
 
-        let Some((exe, path)) = crate::tests::engine_tests::fixtures() else {
-            return;
-        };
+        let (exe, path) = crate::tests::engine_tests::fixtures()?;
         let plugin = "kapellmeister.test.sine";
         let mut helper = HelperClient::spawn(&exe).unwrap();
         helper
@@ -511,6 +566,23 @@ mod tests {
                 parameters: Arc::new(Parameters::new(String::new(), vec![])),
             }],
         };
+        Some((helper, source, instrument))
+    }
+
+    fn render(engine: &mut Engine) -> f32 {
+        let mut out = [0.0; 128];
+        engine.process(&mut out, 1, Duration::ZERO);
+        assert_eq!(engine.missed, 0, "the instrument must finish every block");
+        let delay = engine.delays().0;
+        out[delay..].iter().map(|s| s.abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_loaded_instrument_receives_its_old_live_key_up_after_open() {
+        let Some((_helper, source, instrument)) = loaded_keys() else {
+            return;
+        };
+        let track = TrackId(0);
         let mut plan = mix_plan(
             &source.project,
             &[instrument],
@@ -527,13 +599,6 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let mut engine =
             Engine::new(48_000., clock, handle.shared().clone(), plans, midi).with_timeout(timeout);
-        let render = |engine: &mut Engine| {
-            let mut out = [0.0; 128];
-            engine.process(&mut out, 1, Duration::ZERO);
-            assert_eq!(engine.missed, 0, "the instrument must finish every block");
-            let delay = engine.delays().0;
-            out[delay..].iter().map(|s| s.abs()).fold(0.0, f32::max)
-        };
         let attack = EventKind::NoteOn {
             pitch: 69,
             vel: 100,
@@ -586,8 +651,6 @@ mod tests {
     #[test]
     #[ignore = "needs the ALSA sequencer"]
     fn opening_a_project_releases_the_live_route_only_on_its_own_mix_plan() {
-        use crate::command::{Author, Session};
-        use crate::engine::{Engine, plan_rings};
         use crate::midi::io::MidiRequest;
         use crate::model::routing::{Endpoint, Route, RouteId};
         use crate::model::{Role, Track};
@@ -761,7 +824,6 @@ mod tests {
 
     #[test]
     fn expressive_midi_skips_another_projects_mix_plan_during_handover() {
-        use crate::engine::{Engine, plan_rings};
         use crate::sequencer::render::compile_playback;
 
         let (handle, clock, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));

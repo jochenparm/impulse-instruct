@@ -21,6 +21,7 @@ use crate::sequencer::render::{
 
 impl ClockPorts {
     /// Leave input for the next project queued until its snapshot can play it.
+    /// A stalled snapshot also holds up live MIDI out behind that input.
     pub(crate) fn live_for_block(
         &mut self,
         epoch: u64,

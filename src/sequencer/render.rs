@@ -383,6 +383,8 @@ impl Events {
             (None, Some(vel)) if self.waiting_keys.len() < self.waiting_keys.capacity() => {
                 self.waiting_keys.push((event.track, pitch, vel));
             }
+            // The wire already heard this press. Without room to remember it,
+            // the instrument cannot start it when the mix plan catches up.
             (None, Some(_)) => self.dropped += 1,
             (None, None) => {}
         }
