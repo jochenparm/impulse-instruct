@@ -53,7 +53,7 @@ def kill(pids, sig):
             os.kill(pid, sig)
 
 
-async def end(child):
+async def stop(child):
     """Stop every process of a scenario's session: SIGTERM, then SIGKILL to those left after 4 s."""
     kill(session(child.pid), signal.SIGTERM)
     escalate = time.monotonic() + 4
@@ -64,6 +64,19 @@ async def end(child):
         await asyncio.sleep(0.05)
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(child.wait(), max(0, escalate + 2 - time.monotonic()))
+
+
+async def end(child):
+    """`stop`, carried to its end even when the run is cancelled meanwhile; then the cancel."""
+    stopping = asyncio.ensure_future(stop(child))
+    cancelled = False
+    while not stopping.done():
+        try:
+            await asyncio.shield(stopping)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def threads(child, stream):
