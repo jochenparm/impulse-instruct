@@ -228,6 +228,9 @@ pub(super) struct Line {
     before: Option<Receiver<Answer>>,
     /// How that turn ended.
     answer: Option<String>,
+    /// Whether `error`, why what was said was not taken, arrived once the
+    /// conductor had another project open: the line for that one shows it.
+    passed: bool,
     /// Where the suggestions were last frame, so a click on one keeps them open.
     popup: Option<Rect>,
 }
@@ -247,7 +250,11 @@ impl Line {
                 self.error = why.to_string();
             }
         }
-        self.answered();
+        // Asked once something has arrived, so no switch is missed: a refusal
+        // of what was said that arrives once the conductor has another
+        // project open than this frame shows is for that project's line.
+        let passed = || space.handle.view().epoch() != epoch;
+        self.answered(passed);
         // How the last clip handed over went: heard, it is the request the
         // line follows; refused, the reason shows as a mistake does.
         if let Some(Ok(heard)) = self.heard.as_ref().map(Receiver::try_recv) {
@@ -255,14 +262,14 @@ impl Line {
             match heard {
                 Ok(asked) if self.reopened => self.before = Some(asked.answer),
                 Ok(asked) => (self.asked, self.spoken) = (Some(asked), true),
-                Err(why) => self.error = why,
+                Err(why) => (self.error, self.passed) = (why, passed()),
             }
         }
         // What was said in the project before shows only if it was not taken.
         if let Some(Ok(answer)) = self.before.as_ref().map(Receiver::try_recv) {
             self.before = None;
             if !answer.0 {
-                self.error = outcome(&answer);
+                (self.error, self.passed) = (outcome(&answer), passed());
             }
         }
         let focused = ui.memory(|m| m.has_focus(id));
@@ -404,10 +411,15 @@ impl Line {
         action
     }
 
-    /// Keep how the last request's turn ended once it has.
-    fn answered(&mut self) {
+    /// Keep how the last request's turn ended once it has; a spoken one
+    /// not taken once another project is open ([`Line::passed`]) says why
+    /// as the line opened next would.
+    fn answered(&mut self, passed: impl Fn() -> bool) {
         let Some(asked) = &self.asked else { return };
         match asked.answer.try_recv() {
+            Ok(answer) if self.spoken && !answer.0 && passed() => {
+                (self.error, self.passed) = (outcome(&answer), true);
+            }
             Ok(answer) => self.answer = Some(outcome(&answer)),
             Err(TryRecvError::Disconnected) => {
                 self.answer = Some("The request was not answered".into());
@@ -449,7 +461,7 @@ impl Line {
     fn retire(&mut self) {
         self.talk.error.clear();
         self.heard = None;
-        self.error.clear();
+        (self.error, self.passed) = (String::new(), false);
         self.sent = None;
         (self.asked, self.spoken) = (None, false);
         self.answer = None;
@@ -458,13 +470,19 @@ impl Line {
 
     /// The line for the project opened next: empty, but what was said here
     /// and is still on its way comes along, so that why it was not taken
-    /// shows there. Nothing else of it does.
+    /// shows there, also when the last frame here took it. Nothing else of
+    /// it does.
     pub(super) fn reopened(&mut self) -> Line {
         let spoken = self.asked.take().filter(|_| self.spoken);
         Line {
             heard: self.heard.take(),
             reopened: true,
             before: spoken.map(|asked| asked.answer).or(self.before.take()),
+            error: if self.passed {
+                std::mem::take(&mut self.error)
+            } else {
+                String::new()
+            },
             ..Line::default()
         }
     }
