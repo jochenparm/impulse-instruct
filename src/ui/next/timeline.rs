@@ -1,4 +1,5 @@
 //! The arrangement shares the conductor's clip ids with Scenes and the detail editor.
+mod arrange;
 mod controls;
 mod geometry;
 mod header;
@@ -47,6 +48,7 @@ pub(super) struct Timeline {
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
     committed: Vec<Done>,
     placement_edits: Vec<PlacementEdit>,
+    arrangement: Option<arrange::Pending>,
     added_track: Option<TrackAddition>,
 }
 
@@ -77,6 +79,7 @@ impl Default for Timeline {
             changes: Vec::new(),
             committed: Vec::new(),
             placement_edits: Vec::new(),
+            arrangement: None,
             added_track: None,
         }
     }
@@ -466,10 +469,14 @@ impl Timeline {
         self.committed
             .retain(|done| view.session.project.rev < done.rev);
         self.finish_placement_edits(view, tick, selection);
+        self.finish_arrangement(view.project_at(tick), selection);
         let old_cursor = selection.cursor;
         selection.retain_live_items(
             view.project_at(tick),
-            self.changes.is_empty() && self.committed.is_empty() && self.placement_edits.is_empty(),
+            self.changes.is_empty()
+                && self.committed.is_empty()
+                && self.placement_edits.is_empty()
+                && self.arrangement.is_none(),
         );
         if old_cursor != selection.cursor {
             self.follow_placement(selection);

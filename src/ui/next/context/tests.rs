@@ -39,7 +39,7 @@ fn a_menu_keeps_only_placements_live_at_press_and_guards_their_tracks() {
         pos: Pos2::ZERO,
     };
     let widget = Id::unique("placement");
-    let target = Target::Placement(keys.0, keys.1, keys.1.start);
+    let target = Target::Placement(keys.0, keys.1, keys.1.start, keys.1.start);
 
     let open = press.clone().open(widget, &keys_only, target);
     assert!(open.matches(&keys_only));

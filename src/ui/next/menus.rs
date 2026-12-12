@@ -85,8 +85,10 @@ impl ShortcutSheet {
                         } else {
                             let count = if two_columns { 2 } else { 1 };
                             ui.columns(count, |columns| {
-                                for (i, (name, rows)) in groups.iter().enumerate() {
-                                    Self::group(&mut columns[i % count], name, rows);
+                                for (name, rows) in &groups {
+                                    let right = two_columns
+                                        && columns[1].cursor().top() < columns[0].cursor().top();
+                                    Self::group(&mut columns[usize::from(right)], name, rows);
                                 }
                             });
                         }
@@ -138,6 +140,10 @@ impl Shell {
                     && matches!(self.detail_target(view), Some(super::Selection::Clip(..)))
                     && self.workspace.editors.piano_roll()
             }
+            Action::Split | Action::Join => {
+                self.window.view == View::Timeline
+                    && self.workspace.placement_plan(view, action).is_some()
+            }
             Action::AddLocator => self.window.view == View::Timeline,
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
@@ -187,6 +193,16 @@ impl Shell {
             }
             Action::Paste => {
                 self.workspace.paste_selection(view);
+            }
+            Action::Split | Action::Join => {
+                if let Some(plan) = self.workspace.placement_plan(view, action) {
+                    self.workspace.timeline.arrange(
+                        handle,
+                        view.epoch(),
+                        &self.workspace.selection,
+                        plan,
+                    );
+                }
             }
             Action::Draw => self.workspace.editors.toggle_draw(),
             Action::Notes(action) => self.notes.run(
