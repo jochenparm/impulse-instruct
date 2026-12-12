@@ -4174,7 +4174,5 @@ mod settled_tests {
         assert_eq!(large.sequence + 1, empty.sequence);
     }
 
-    mod native_preset_baseline {
-        include!("../tests/native_preset_baseline.rs");
-    }
+    mod native_preset_baseline;
 }
