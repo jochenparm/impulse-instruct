@@ -1,10 +1,14 @@
-//! The history strip: undo, redo and the recent steps by author, the current
-//! one outlined; every retained step from the history button.
+//! The history strip: undo, redo and the recent steps of the current line by
+//! author, the current one outlined; a flag on a checkpointed step, a fork
+//! marker where other lines leave the line; every step and line from the
+//! history button.
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use egui::{Atom, RichText, Stroke, Ui, Vec2, vec2};
+use egui::{Atom, Button, RichText, Stroke, Ui, Vec2, vec2};
 
 use super::{kit, kit::icon::Icon, tokens as t};
+use crate::history_tree::StepInfo;
 use crate::{command::Author, conductor, history::Step, ui::probe};
 
 /// Steps shown as chips in the strip.
@@ -13,13 +17,12 @@ const RECENT: usize = 6;
 const CHIP_CHARS: usize = 28;
 
 /// Who made a step and what it was. An agent's turn label already names it.
-pub(super) fn parts(step: &Step) -> (String, &str) {
-    let author = step.author.to_string();
-    let what = step
-        .label
+pub(super) fn parts<'a>(author: &Author, label: &'a str) -> (String, &'a str) {
+    let author = author.to_string();
+    let what = label
         .strip_prefix(author.as_str())
         .and_then(|rest| rest.strip_prefix(": "))
-        .unwrap_or(&step.label);
+        .unwrap_or(label);
     (author, what)
 }
 
@@ -56,8 +59,58 @@ fn describe(step: &Step, index: usize, cursor: usize) -> String {
     format!("{by} step, {}", state(index, cursor))
 }
 
+/// The lines that leave the current one, each as its leaf (newest first),
+/// by the step of the current line they leave from.
+fn other_lines(steps: &[StepInfo]) -> BTreeMap<u64, Vec<&StepInfo>> {
+    let mut lines = BTreeMap::new();
+    if steps.iter().all(|s| s.branches == 0) {
+        return lines;
+    }
+    let mut children: HashMap<u64, Vec<&StepInfo>> = HashMap::new();
+    for step in steps {
+        if let Some(parent) = step.parent {
+            children.entry(parent).or_default().push(step);
+        }
+    }
+    for fork in steps.iter().filter(|s| s.on_line && s.branches > 0) {
+        let below = children.get(&fork.id).into_iter().flatten();
+        let mut open: Vec<&StepInfo> = below.filter(|c| !c.on_line).copied().collect();
+        let mut leaves = Vec::new();
+        while let Some(step) = open.pop() {
+            match children.get(&step.id) {
+                Some(below) => open.extend(below),
+                None => leaves.push(step),
+            }
+        }
+        leaves.sort_by_key(|leaf| std::cmp::Reverse(leaf.id));
+        lines.insert(fork.id, leaves);
+    }
+    lines
+}
+
+/// The lines that leave the root or a step of the line left of the chips
+/// (`hidden`), newest fork first.
+fn earlier_lines<'a>(
+    lines: &BTreeMap<u64, Vec<&'a StepInfo>>,
+    root: Option<u64>,
+    hidden: &[Step],
+) -> Vec<&'a StepInfo> {
+    let forks = root.into_iter().chain(hidden.iter().map(|s| s.id)).rev();
+    forks
+        .filter_map(|id| lines.get(&id))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// "1 other line", "2 other lines".
+fn count_lines(count: usize) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} other line{s}")
+}
+
 fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response {
-    let (author, what) = parts(step);
+    let (author, what) = parts(&step.author, &step.label);
     let agent = matches!(step.author, Author::Agent(_));
     let current = index + 1 == cursor;
     let ink = if index < cursor {
@@ -101,6 +154,86 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response
     response.on_hover_text(format!("{name} ({})", state(index, cursor)))
 }
 
+/// A flag after a checkpointed step; its names in the tooltip.
+fn flag(ui: &mut Ui, step: u64, names: &[&str]) {
+    let name = format!("Checkpoint {}", names.join(", "));
+    let flag = ui.label(
+        Icon::Checkpoint
+            .text()
+            .size(t::CAPTION)
+            .color(t::TEXT_MUTED),
+    );
+    probe::identify(&flag, &format!("history.checkpoint.{step}"));
+    flag.ctx
+        .accesskit_node_builder(flag.id, |node| node.set_label(name.as_str()));
+    flag.on_hover_text(name);
+}
+
+/// A line in a menu, by its leaf: going there makes the leaf current.
+fn line_entry(ui: &mut Ui, handle: &conductor::Handle, leaf: &StepInfo) {
+    let (author, what) = parts(&leaf.author, &leaf.label);
+    let row = ui
+        .push_id(("history.line", leaf.id), |ui| {
+            ui.button(format!("{author}: {what}"))
+        })
+        .inner;
+    probe::identify(&row, &format!("history.line.{}", leaf.id));
+    if row.clicked() {
+        drop(handle.go_to(leaf.id));
+        ui.close();
+    }
+}
+
+/// The fork marker after a step other lines leave from: their count, and a
+/// menu of them.
+fn marker(ui: &mut Ui, handle: &conductor::Handle, id: &str, name: &str, lines: &[&StepInfo]) {
+    let button = Button::new((
+        Icon::Branch.text().size(t::CAPTION).color(t::TEXT_MUTED),
+        RichText::new(lines.len().to_string())
+            .size(t::CAPTION)
+            .color(t::TEXT_MUTED),
+    ))
+    .frame(false);
+    let menu = ui
+        .push_id(id, |ui| {
+            egui::containers::menu::MenuButton::from_button(button)
+                .ui(ui, |ui| {
+                    for leaf in lines {
+                        line_entry(ui, handle, leaf);
+                    }
+                })
+                .0
+        })
+        .inner;
+    probe::identify(&menu, id);
+    menu.ctx
+        .accesskit_node_builder(menu.id, |node| node.set_label(name));
+    menu.on_hover_text(name);
+}
+
+/// What follows a step in the strip: its checkpoint flag and fork marker.
+fn after(
+    ui: &mut Ui,
+    handle: &conductor::Handle,
+    view: &conductor::View,
+    lines: &BTreeMap<u64, Vec<&StepInfo>>,
+    step: u64,
+) {
+    let names: Vec<&str> = view
+        .checkpoints
+        .iter()
+        .filter(|&(_, &at)| at == step)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !names.is_empty() {
+        flag(ui, step, &names);
+    }
+    if let Some(leaves) = lines.get(&step) {
+        let id = format!("history.branch.{step}");
+        marker(ui, handle, &id, &count_lines(leaves.len()), leaves);
+    }
+}
+
 pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::View) {
     for (id, verb, icon, label, go) in [
         ("history.undo", "Undo", Icon::Undo, &view.undo, true),
@@ -123,13 +256,14 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
     }
     let (steps, cursor) = (&view.history, view.history_cursor);
     let shown = recent(steps.len(), cursor, RECENT);
-    if steps.len() > shown.len() {
+    let lines = other_lines(&view.history_tree);
+    if steps.len() > shown.len() || !lines.is_empty() {
         let older = ui.menu_button(Icon::History.text(), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(t::DETAIL_HEIGHT)
                 .show(ui, |ui| {
                     for (index, step) in steps.iter().enumerate().rev() {
-                        let (author, what) = parts(step);
+                        let (author, what) = parts(&step.author, &step.label);
                         let row = ui
                             .push_id(("history.older", step.id), |ui| {
                                 ui.selectable_label(
@@ -144,14 +278,41 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
                             ui.close();
                         }
                     }
+                    // Newest fork first, as the line above.
+                    for (fork, leaves) in lines.iter().rev() {
+                        ui.separator();
+                        let from = view.history.iter().find(|s| s.id == *fork);
+                        let heading = from.map_or("Other lines from the start".into(), |s| {
+                            let (author, what) = parts(&s.author, &s.label);
+                            format!("Other lines after {author}: {what}")
+                        });
+                        ui.label(RichText::new(heading).size(t::CAPTION).color(t::TEXT_MUTED));
+                        for leaf in leaves {
+                            line_entry(ui, handle, leaf);
+                        }
+                    }
                 });
         });
         probe::identify(&older.response, "history.older");
-        older.response.on_hover_text("Every step");
+        older.response.on_hover_text("Every step and line");
     }
     let spacing = ui.spacing_mut();
     spacing.interact_size.y = t::HISTORY_CHIP_HEIGHT;
     spacing.button_padding = vec2(t::SPACE_MD, t::HAIRLINE);
+    // The root has no chip: what leaves it comes first. Lines that leave
+    // before the first chip share one marker at the left edge.
+    let root = view.history_tree.iter().find(|s| s.parent.is_none());
+    let root = root.map(|s| s.id);
+    match root {
+        Some(root) if shown.start == 0 => after(ui, handle, view, &lines, root),
+        _ => {
+            let earlier = earlier_lines(&lines, root, &steps[..shown.start]);
+            if !earlier.is_empty() {
+                let name = format!("{} earlier", count_lines(earlier.len()));
+                marker(ui, handle, "history.branch.earlier", &name, &earlier);
+            }
+        }
+    }
     for index in shown {
         let step = &steps[index];
         // The widget follows its step, so a press held across a new step stays on this chip.
@@ -164,6 +325,7 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         if clicked {
             drop(handle.go_to(step.id));
         }
+        after(ui, handle, view, &lines, step.id);
     }
 }
 
@@ -182,12 +344,17 @@ mod tests {
 
     #[test]
     fn a_chip_names_its_author_once() {
-        let turn = step(Author::Agent("Producer".into()), "Producer: add drums");
-        assert_eq!(parts(&turn), ("Producer".into(), "add drums"));
-        let mine = step(Author::User, "Set tempo");
-        assert_eq!(parts(&mine), ("you".into(), "Set tempo"));
-        let named = step(Author::Agent("Keys".into()), "Keys up");
-        assert_eq!(parts(&named), ("Keys".into(), "Keys up"));
+        let turn = Author::Agent("Producer".into());
+        assert_eq!(
+            parts(&turn, "Producer: add drums"),
+            ("Producer".into(), "add drums")
+        );
+        assert_eq!(
+            parts(&Author::User, "Set tempo"),
+            ("you".into(), "Set tempo")
+        );
+        let named = Author::Agent("Keys".into());
+        assert_eq!(parts(&named, "Keys up"), ("Keys".into(), "Keys up"));
     }
 
     #[test]
@@ -222,5 +389,66 @@ mod tests {
             describe(&step(Author::Api, "x"), 0, 1),
             "outside step, current"
         );
+    }
+
+    /// A step of a tree: `(id, parent, on_line)`; `branches` from the others.
+    fn tree(shape: &[(u64, Option<u64>, bool)]) -> Vec<StepInfo> {
+        shape
+            .iter()
+            .map(|&(id, parent, on_line)| {
+                let children = shape.iter().filter(|s| s.1 == Some(id));
+                let off = children.filter(|s| !s.2).count();
+                StepInfo {
+                    id,
+                    parent,
+                    author: Author::User,
+                    label: format!("step {id}"),
+                    rev: id,
+                    on_line,
+                    branches: if on_line { off } else { 0 },
+                    last_child: None,
+                    has_snapshot: true,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn other_lines_are_their_leaves_by_where_they_leave_the_line() {
+        // 0 - 1 - 2 - 6 is the line; 3 and 4 leave from 1 (3 itself splits
+        // into 4 and 5), 7 leaves from the root.
+        let steps = tree(&[
+            (0, None, true),
+            (1, Some(0), true),
+            (2, Some(1), true),
+            (3, Some(1), false),
+            (4, Some(3), false),
+            (5, Some(3), false),
+            (6, Some(2), true),
+            (7, Some(0), false),
+        ]);
+        let lines = other_lines(&steps);
+        let ids: BTreeMap<u64, Vec<u64>> = lines
+            .iter()
+            .map(|(fork, leaves)| (*fork, leaves.iter().map(|l| l.id).collect()))
+            .collect();
+        assert_eq!(ids, BTreeMap::from([(0, vec![7]), (1, vec![5, 4])]));
+        let line = |ids: &[u64]| -> Vec<Step> {
+            ids.iter()
+                .map(|&id| Step {
+                    id,
+                    ..step(Author::User, "x")
+                })
+                .collect()
+        };
+        // Chips from step 2 on: the root's line and step 1's are earlier.
+        let earlier = earlier_lines(&lines, Some(0), &line(&[1]));
+        assert_eq!(earlier.iter().map(|l| l.id).collect::<Vec<_>>(), [5, 4, 7]);
+        // Chips from step 1 on: only the root's.
+        let earlier = earlier_lines(&lines, Some(0), &line(&[]));
+        assert_eq!(earlier.iter().map(|l| l.id).collect::<Vec<_>>(), [7]);
+        assert!(other_lines(&tree(&[(0, None, true), (1, Some(0), true)])).is_empty());
+        assert_eq!(count_lines(1), "1 other line");
+        assert_eq!(count_lines(2), "2 other lines");
     }
 }
