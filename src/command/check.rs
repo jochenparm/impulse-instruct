@@ -47,10 +47,10 @@ pub fn check(project: &Project) -> Result<(), String> {
         self::track(project, track).map_err(|why| format!("{}: {why}", track.id))?;
     }
     for bus in &project.buses {
-        strip(&bus.mix, &bus.inserts).map_err(|why| format!("{}: {why}", bus.id))?;
+        strip(&bus.mix, &bus.inserts, false).map_err(|why| format!("{}: {why}", bus.id))?;
     }
     gain(project.master.gain).map_err(|why| format!("the master: {why}"))?;
-    chain(&project.master.inserts).map_err(|why| format!("the master: {why}"))?;
+    chain(&project.master.inserts, false).map_err(|why| format!("the master: {why}"))?;
     for scene in &project.scenes {
         for (track, clip) in &scene.clips {
             let on_track = project
@@ -190,24 +190,34 @@ fn gain(gain: f32) -> Result<(), String> {
     }
 }
 
-fn chain(inserts: &[Insert]) -> Result<(), String> {
+fn chain(inserts: &[Insert], track: bool) -> Result<(), String> {
     if inserts.len() > MAX_INSERTS {
         return Err(format!("a chain holds at most {MAX_INSERTS} inserts"));
+    }
+    for (index, insert) in inserts.iter().enumerate() {
+        if insert.midi_effect {
+            if !track {
+                return Err("only a track can have MIDI effects".into());
+            }
+            if index > 0 && !inserts[index - 1].midi_effect {
+                return Err("MIDI effects must precede audio effects".into());
+            }
+        }
     }
     Ok(())
 }
 
-fn strip(mix: &StripMix, inserts: &[Insert]) -> Result<(), String> {
+fn strip(mix: &StripMix, inserts: &[Insert], track: bool) -> Result<(), String> {
     gain(mix.gain)?;
     if !(-1.0..=1.0).contains(&mix.pan) {
         return Err(format!("pan {} is outside -1..=1", mix.pan));
     }
-    chain(inserts)
+    chain(inserts, track)
 }
 
 fn track(project: &Project, track: &Track) -> Result<(), String> {
     Track::check_color(track.color)?;
-    strip(&track.mix, &track.inserts)?;
+    strip(&track.mix, &track.inserts, true)?;
     if super::drum_map(&track.drums)? != track.drums {
         return Err("its drum map is not in pitch order".into());
     }

@@ -2781,6 +2781,7 @@ impl Conductor {
                     ..
                 }
                 | Command::AddInsert { plugin, .. }
+                | Command::AddMidiEffect { plugin, .. }
                     if !(self.known)(plugin) =>
                 {
                     return Err(Refusal::Invalid(format!(
