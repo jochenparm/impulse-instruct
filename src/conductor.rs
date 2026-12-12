@@ -335,6 +335,7 @@ pub enum Request {
         reply: Sender<()>,
     },
     CursorWriter(Sender<crate::projects::sound::CursorCapture>),
+    AfterCursor(AfterCursor),
     SoundEngine(u64),
     SettledSound(crate::engine::supervisor::SettledState),
     PersistJournal {
@@ -1317,6 +1318,10 @@ impl Handle {
         let _ = self.requests.send(Request::CursorWriter(tx));
     }
 
+    pub(crate) fn after_cursor(&self, notify: AfterCursor) {
+        let _ = self.requests.send(Request::AfterCursor(notify));
+    }
+
     pub(crate) fn sound_engine(&self, engine: u64) {
         let _ = self.requests.send(Request::SoundEngine(engine));
     }
@@ -1446,6 +1451,8 @@ struct TempoLanding {
 }
 
 pub type HistoryOutcome = Result<Option<String>, String>;
+type CursorReady = Box<dyn FnOnce(Result<(), String>) + Send>;
+pub(crate) type AfterCursor = Box<dyn Fn(u64, u64, CursorReady) + Send>;
 
 #[derive(Clone)]
 enum CursorReply {
@@ -1525,6 +1532,7 @@ struct Conductor {
     journal: Option<Sender<JournalEvent>>,
     sounds: crate::projects::sound::SoundOrder,
     cursor_writer: Option<Sender<crate::projects::sound::CursorCapture>>,
+    after_cursor: Option<AfterCursor>,
 }
 
 /// Start the conductor on `session`.  The clock takes the [`ClockPorts`].
@@ -1584,6 +1592,7 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         journal: None,
         sounds: Default::default(),
         cursor_writer: None,
+        after_cursor: None,
         closing: false,
     };
     conductor.send_snapshot(None);
@@ -1991,6 +2000,7 @@ impl Conductor {
                 }
             }
             Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
+            Request::AfterCursor(notify) => self.after_cursor = Some(notify),
             Request::SoundEngine(engine) => self.sounds.engine(engine),
             Request::SettledSound(event) => {
                 if self
@@ -2236,9 +2246,7 @@ impl Conductor {
             self.history_notice = Some(why.clone());
             self.publish();
         }
-        if let Some(reply) = reply {
-            reply.send(result);
-        }
+        self.reply_to_cursor(reply, result);
     }
 
     fn install_loaded(&mut self, load: LoadedStep) {
@@ -2280,8 +2288,18 @@ impl Conductor {
             self.history_notice = Some(why.clone());
             self.publish();
         }
-        if let Some(reply) = load.reply {
-            reply.send(result);
+        self.reply_to_cursor(load.reply, result);
+    }
+
+    fn reply_to_cursor(&self, reply: Option<CursorReply>, result: HistoryOutcome) {
+        let Some(reply) = reply else { return };
+        match (&self.after_cursor, result) {
+            (Some(notify), Ok(Some(label))) => notify(
+                self.epoch(),
+                self.cursor_revision,
+                Box::new(move |ready| reply.send(ready.map(|()| Some(label)))),
+            ),
+            (_, result) => reply.send(result),
         }
     }
 
