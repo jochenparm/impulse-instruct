@@ -374,17 +374,18 @@ pub(crate) fn pressed(
 }
 
 impl Entry {
-    pub(crate) fn item(self, ui: &mut Ui, enabled: bool) -> bool {
-        self.item_in(ui, enabled, "menu")
-    }
-    pub(crate) fn item_in(self, ui: &mut Ui, enabled: bool, scope: &str) -> bool {
+    pub(crate) fn button(self, ui: &mut Ui, enabled: bool, scope: &str) -> egui::Response {
         let mut button = egui::Button::new(self.label);
         if let Some(key) = self.key {
             button = button.shortcut_text(ui.ctx().format_shortcut(&key));
         }
         let response = ui.add_enabled(enabled, button);
         probe::identify(&response, &format!("{scope}.{}", self.id));
-        if response.clicked() {
+        response
+    }
+
+    pub(crate) fn item_in(self, ui: &mut Ui, enabled: bool, scope: &str) -> bool {
+        if self.button(ui, enabled, scope).clicked() {
             ui.close();
             true
         } else {

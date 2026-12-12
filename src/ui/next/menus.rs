@@ -308,7 +308,25 @@ impl Shell {
                     for entry in shortcuts::entries()
                         .filter(|e| e.group == group && !matches!(e.action, Action::Notes(_)))
                     {
-                        if entry.item(ui, self.available(entry.action, view, projects)) {
+                        let button =
+                            entry.button(ui, self.available(entry.action, view, projects), "menu");
+                        let clicked = match entry.action {
+                            Action::Split | Action::Join => {
+                                let project = view.project_at(self.workspace.handle.clock().1);
+                                kit::clicked_on(
+                                    &button,
+                                    (
+                                        view.epoch(),
+                                        project.rev,
+                                        entry.action,
+                                        self.workspace.selection.clone(),
+                                    ),
+                                )
+                            }
+                            _ => button.clicked(),
+                        };
+                        if clicked {
+                            ui.close();
                             self.perform(&ctx, entry.action, view, projects);
                         }
                     }

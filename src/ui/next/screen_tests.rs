@@ -4,6 +4,27 @@ use std::collections::BTreeMap;
 
 use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Ui, Vec2, pos2};
 
+pub(super) fn test_window(
+    source: crate::command::Session,
+    ctx: Context,
+    name: &str,
+) -> super::Shell {
+    use crate::{agent, api::EngineApi, conductor, ui::next::Shell};
+
+    let (handle, _clock, _) = conductor::spawn(source, Box::new(|_| true));
+    let engine = EngineApi {
+        data_dir: std::env::temp_dir().join(format!("km-window-{name}-{}", std::process::id())),
+        ..Default::default()
+    };
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, engine.data_dir.clone()).without_provider(),
+    );
+    Shell::new(ctx, None, handle, engine, agent)
+}
+
 pub(super) struct Shown {
     pub rect: Rect,
     pub label: Option<String>,

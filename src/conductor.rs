@@ -80,7 +80,7 @@ pub struct Done {
     pub(crate) added_note: Option<u32>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
-    /// Agent follow-ups and checked track creation bind to the installed allocations.
+    /// Installed allocations for follow-ups and checked track and placement edits.
     pub(crate) committed_tracks: Vec<Arc<Track>>,
     /// The actual allocations created here. A later view may already show a
     /// replacement on the same track, even with an identical plugin key.
@@ -3396,10 +3396,11 @@ impl Conductor {
                 rev: self.session.project.rev,
                 committed_tracks: if expect.is_some()
                     || (matches.is_some()
-                        && applied
+                        && (matches!(tx.cmds.first(), Some(Command::SplitPlacement { .. } | Command::JoinPlacements { .. }))
+                            || applied
                             .created
                             .iter()
-                            .any(|entry| matches!(entry, Created::Track(_))))
+                            .any(|entry| matches!(entry, Created::Track(_)))))
                 {
                     self.session.project.tracks.clone()
                 } else {
