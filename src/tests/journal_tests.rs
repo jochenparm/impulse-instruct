@@ -122,6 +122,7 @@ pub(super) fn landed(session: Session, rev: u64, label: &str) -> JournalEvent {
         },
         opened: None,
         restored: false,
+        step: None,
     }
 }
 

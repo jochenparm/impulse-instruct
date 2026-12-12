@@ -151,6 +151,8 @@ pub struct SettledState {
     /// The helper incarnation within this engine; changes on relaunch.
     pub slot_instance: u64,
     pub plugin: String,
+    /// Last confirmed sound before this edit, when the helper could provide one.
+    pub previous: Option<Arc<[u8]>>,
     /// None means defer these bytes until a forced boundary. Some(empty)
     /// is an observed empty state, which supersedes any previous bytes.
     pub bytes: Option<Vec<u8>>,
@@ -187,6 +189,7 @@ impl SettledObserver {
                 slot: key,
                 slot_instance: slot.helper_instance,
                 plugin: slot.plugin.clone(),
+                previous: slot.saved.as_deref().map(Arc::from),
                 bytes: ordinary.map(<[u8]>::to_vec),
                 deferred: ordinary.is_none().then(|| Arc::from(state)),
             });
@@ -919,6 +922,7 @@ pub fn spawn_seeded(
     let state = State {
         catalog: registry.list(),
         reconciled_revision: None,
+        restored_cursor: None,
         epoch: epoch.clone(),
         changes: changes.clone(),
         engine_instance,
@@ -1008,6 +1012,8 @@ struct Slot {
     latency: u32,
     editor: bool,
     realtime: bool,
+    /// Factory sound for an unseeded launch. Older project steps may predate any state file.
+    initial: Option<Arc<[u8]>>,
     /// The plugin's last captured state.
     saved: Option<Vec<u8>>,
     /// When the plugin last reported a change not captured yet.
@@ -1044,6 +1050,7 @@ impl Slot {
             latency: 0,
             editor: false,
             realtime: false,
+            initial: None,
             saved: None,
             dirty_since: None,
             loaded_at: None,
@@ -1582,6 +1589,7 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
 struct State {
     /// The revision whose slot allocations have been reconciled with the running helpers.
     reconciled_revision: Option<u64>,
+    restored_cursor: Option<(u64, u64)>,
     /// The plugin catalog as the supervisor last looked at it.
     catalog: Arc<Vec<Entry>>,
     /// The epoch of the project opened last, for the handles.
@@ -1685,8 +1693,52 @@ impl State {
         let starts = wanted(project, &fed)
             .into_iter()
             .any(|(key, spec)| self.slots.get(&key).is_none_or(|slot| !slot.matches(&spec)));
-        if starts {
+        let cursor = (view.epoch(), view.cursor_revision);
+        let restore = view
+            .restored_sounds
+            .as_ref()
+            .filter(|_| self.restored_cursor != Some(cursor));
+        let seeds = restore.map(|snapshot| {
+            let mut seeds = snapshot.seeds_for(project);
+            let owners = all_slots(project);
+            let old = all_slots(&snapshot.project);
+            for (key, spec) in &owners {
+                if old.get(key) != Some(spec) || seeds.iter().any(|(slot, _, _)| slot == key) {
+                    continue;
+                }
+                let owner = (*key, spec.0, spec.1.to_owned(), spec.2.clone());
+                self.shelf.retain(|(saved, _)| saved != &owner);
+                if let Some(slot) = self.slots.get(key).filter(|s| s.matches(spec)) {
+                    if let Some(bytes) = &slot.initial {
+                        seeds.push((*key, spec.1.to_owned(), bytes.to_vec()));
+                    } else if slot.saved.as_ref().is_some_and(|b| !b.is_empty()) {
+                        // This helper was launched with a patch. An older step with no
+                        // patch needs the plugin's actual factory sound.
+                        self.remove(*key);
+                        self.shelf.retain(|(saved, _)| saved != &owner);
+                    }
+                }
+            }
+            seeds
+        });
+        if starts
+            && (seeds.as_ref().is_none_or(Vec::is_empty) || project.rev != view.cursor_revision)
+        {
             self.checkpoint(view, &fed);
+        }
+        if let Some(seeds) = &seeds {
+            // A dormant or relaunched slot must start with the destination's sound.
+            for (owner, bytes) in shelved_seeds(project, seeds.iter().cloned()) {
+                self.shelf.retain(|(previous, _)| previous != &owner);
+                if let Some(slot) = self
+                    .slots
+                    .get_mut(&owner.0)
+                    .filter(|s| s.state != SlotState::Running && s.belongs_to(project, owner.0))
+                {
+                    slot.saved = Some(bytes.clone());
+                }
+                self.shelf.push_back((owner, bytes));
+            }
         }
         self.reconcile(view, &fed);
         self.reconciled_revision = Some(project.rev);
@@ -1700,6 +1752,13 @@ impl State {
                     "engine: {} could not finish its source edits: {why}",
                     slot.name
                 );
+            }
+        }
+        if let Some(seeds) = seeds {
+            self.restored_cursor = Some(cursor);
+            let restored = self.restore(&seeds);
+            for (slot, why) in restored.skipped {
+                log::debug!("history sound for {slot:?}: {why}");
             }
         }
     }
@@ -2060,6 +2119,12 @@ impl State {
                 slot.realtime = realtime;
                 slot.loaded_at = Some(Instant::now());
                 slot.applied.clear();
+                if slot.saved.is_none() {
+                    if let Ok(Some(initial)) = slot.project_state() {
+                        slot.initial = Some(Arc::from(initial.as_slice()));
+                        slot.saved = Some(initial);
+                    }
+                }
                 slot.refresh_parameters();
             }
             Err(why) => slot.down(SlotState::Failed, &why),

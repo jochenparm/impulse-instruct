@@ -122,7 +122,7 @@ fn chip_request(view: &crate::conductor::View, index: usize) -> u64 {
 }
 
 #[test]
-fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
+fn a_step_on_another_line_is_reachable_until_its_snapshot_is_evicted() {
     use crate::command::{At, Command, Session, Transaction};
     use std::time::Duration;
     let wait = Duration::from_secs(2);
@@ -147,12 +147,29 @@ fn a_step_replaced_or_evicted_meanwhile_is_not_gone_to() {
     handle.undo().recv_timeout(wait).unwrap();
     handle.undo().recv_timeout(wait).unwrap();
     let before = handle.view();
-    assert_eq!(handle.go_to(held).recv_timeout(wait).unwrap(), None);
     assert_eq!(
-        handle.view().session.project.rev,
-        before.session.project.rev
+        handle.go_to(held).recv_timeout(wait).unwrap().as_deref(),
+        Some("go to tempo 110")
     );
-    assert_eq!(handle.view().session.project.tempo.bpm, 90.0);
+    let moved = handle.view();
+    assert_eq!(moved.session.project.rev, before.session.project.rev + 1);
+    assert_eq!(moved.session.project.tempo.bpm, 110.0);
+    assert_eq!(moved.current_step, held);
+    assert!(
+        moved
+            .history_tree
+            .iter()
+            .any(|step| !step.on_line && step.label == "tempo 130")
+    );
+    assert_eq!(
+        moved
+            .history_tree
+            .iter()
+            .find(|step| step.label == "tempo 100")
+            .unwrap()
+            .branches,
+        1
+    );
 
     // Steps past the retention cap push the held first one out.
     let held = chip_request(&handle.view(), 0);

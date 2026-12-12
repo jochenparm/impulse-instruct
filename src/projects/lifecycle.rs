@@ -424,7 +424,14 @@ impl Handle {
         at: CaptureAt,
         timeout: Duration,
     ) -> Result<(Arc<View>, Option<CapturedStates>), String> {
-        let view = self.0.conductor.view();
+        let deadline = Instant::now() + timeout;
+        let view = self
+            .0
+            .conductor
+            .prepare_boundary(self.1)
+            .recv_timeout(timeout)
+            .map_err(|why| why.to_string())??;
+        let timeout = deadline.saturating_duration_since(Instant::now());
         let capture = self
             .0
             .capture
@@ -490,6 +497,7 @@ impl Handle {
         let states = capture
             .as_mut()
             .map_or(SoundUpdate::Stored, SoundUpdate::captured);
+        let tag = name.as_ref().map(|(name, _)| name.to_string());
         self.0
             .conductor
             .persist_sounds(rev, stamp, states, name.map(|(n, a)| (n.to_owned(), a)))
@@ -502,6 +510,13 @@ impl Handle {
                     format!("The project did not finish writing: {e}")
                 }
             })??;
+        if let Some(tag) = tag {
+            self.0
+                .conductor
+                .checkpoint_named(view.epoch(), view.current_step, tag)
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|why| why.to_string())?;
+        }
         Ok((rev, capture))
     }
 

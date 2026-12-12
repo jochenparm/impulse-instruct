@@ -11,6 +11,7 @@
 //! [`Handle::open`] replaces the whole session with another project: the
 //! only thing that carries over is the revision count.
 
+pub(crate) mod history;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -28,7 +29,8 @@ use crate::command::{
 };
 use crate::engine::params::Parameters;
 use crate::engine::supervisor::{Seed, SlotKey};
-use crate::history::{History, Step};
+use crate::history::Step;
+use crate::history_tree::StepInfo;
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::Monitor;
 use crate::midi::router::{LearnTarget, RouterStatus};
@@ -41,6 +43,7 @@ use crate::model::{
 use crate::projects::journal::JournalEvent;
 use crate::sequencer::render::{OutEvent, PlaybackSnapshot, compile_playback};
 use crate::sequencer::song::SongPlay;
+use history::{ProjectHistory, Snapshot};
 
 const UNDO_DEPTH: usize = 200;
 /// A bar-line transaction is applied when its bar line is at most this far
@@ -184,6 +187,7 @@ pub enum CursorAction {
 
 pub enum Request {
     SetClosing(bool, Sender<()>),
+    PrepareBoundary(Option<u64>, Sender<Result<Arc<View>, &'static str>>),
     /// Install a window wakeup for whole-project changes.
     OnProjectOpened {
         seen_epoch: u64,
@@ -248,12 +252,19 @@ pub enum Request {
         journal: Sender<JournalEvent>,
         reply: Sender<Result<u64, &'static str>>,
     },
+    CheckpointNamed {
+        epoch: u64,
+        step: u64,
+        name: String,
+        reply: Sender<()>,
+    },
     CursorWriter(Sender<crate::projects::sound::CursorCapture>),
     SoundEngine(u64),
     SettledSound(crate::engine::supervisor::SettledState),
     PersistJournal {
         rev: u64,
         stamp: Option<(u64, u64)>,
+        history: Option<history::CapturedSounds>,
         states: crate::projects::sound::SoundUpdate,
         checkpoint: Option<(String, Author)>,
         reply: Sender<Result<(), String>>,
@@ -262,6 +273,7 @@ pub enum Request {
         path: std::path::PathBuf,
         rev: u64,
         stamp: Option<(u64, u64)>,
+        history: Option<history::CapturedSounds>,
         states: crate::projects::sound::SoundUpdate,
         reply: Sender<Result<(), String>>,
     },
@@ -305,10 +317,17 @@ pub struct View {
     /// Labels of what undo and redo would do.
     pub undo: Option<String>,
     pub redo: Option<String>,
-    /// Retained changes in chronological order.
+    /// Changes on the selected line, excluding its root.
     pub history: Arc<Vec<Step>>,
     /// Number of retained changes currently in effect.
     pub history_cursor: usize,
+    /// All retained steps, including the root and alternate lines.
+    pub history_tree: Arc<Vec<StepInfo>>,
+    /// Stable step id at the cursor. The project epoch scopes this id.
+    pub current_step: u64,
+    /// Names of durable checkpoints and the steps they identify.
+    pub checkpoints: Arc<BTreeMap<String, u64>>,
+    pub(crate) restored_sounds: Option<Arc<Snapshot>>,
     /// Revision of the last successful history move. Ordinary edits leave it alone.
     pub(crate) cursor_revision: u64,
     pub log: Arc<Vec<LogEntry>>,
@@ -1033,6 +1052,26 @@ impl Handle {
         outcome
     }
 
+    pub(crate) fn checkpoint_named(&self, epoch: u64, step: u64, name: String) -> Receiver<()> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::CheckpointNamed {
+            epoch,
+            step,
+            name,
+            reply,
+        });
+        result
+    }
+
+    pub(crate) fn prepare_boundary(
+        &self,
+        epoch: Option<u64>,
+    ) -> Receiver<Result<Arc<View>, &'static str>> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::PrepareBoundary(epoch, reply));
+        result
+    }
+
     pub(crate) fn set_closing(&self, closing: bool) -> Receiver<()> {
         let (reply, result) = bounded(1);
         let _ = self.requests.send(Request::SetClosing(closing, reply));
@@ -1059,10 +1098,12 @@ impl Handle {
         checkpoint: Option<(String, Author)>,
     ) -> Receiver<Result<(), String>> {
         let (reply, result) = bounded(1);
+        let states = states.into();
         let _ = self.requests.send(Request::PersistJournal {
+            history: history::CapturedSounds::from_update(&states),
             rev,
             stamp,
-            states: states.into(),
+            states,
             checkpoint,
             reply,
         });
@@ -1078,6 +1119,7 @@ impl Handle {
     ) -> Receiver<Result<(), String>> {
         let (reply, result) = bounded(1);
         let _ = self.requests.send(Request::DuplicateProject {
+            history: history::CapturedSounds::from_update(&states),
             rev,
             stamp,
             states,
@@ -1152,7 +1194,9 @@ struct Conductor {
     shared: Arc<Shared>,
     session: Session,
     opened: Option<Arc<Opened>>,
-    history: History<Project>,
+    history: ProjectHistory,
+    checkpoints: Arc<BTreeMap<String, u64>>,
+    restored_sounds: Option<Arc<Snapshot>>,
     log: Vec<LogEntry>,
     /// The highest revision so far: undo and redo move to a new one too.
     last_rev: u64,
@@ -1208,9 +1252,11 @@ pub fn spawn(session: Session, known: Known) -> (Handle, ClockPorts, JoinHandle<
         shared,
         last_rev: session.project.rev,
         cursor_revision: 0,
+        history: ProjectHistory::new(&session.project, Vec::new(), "New project", false),
         session,
         opened: None,
-        history: History::new(UNDO_DEPTH),
+        checkpoints: Arc::default(),
+        restored_sounds: None,
         log: Vec::new(),
         pending: VecDeque::new(),
         pending_bar: None,
@@ -1536,6 +1582,28 @@ impl Conductor {
             Request::GoTo(step, reply, epoch) => {
                 self.request_cursor(CursorAction::GoTo(step), epoch, None, Some(reply))
             }
+            Request::CheckpointNamed {
+                epoch,
+                step,
+                name,
+                reply,
+            } => {
+                if epoch == self.epoch() && self.history.info(step).is_some() {
+                    Arc::make_mut(&mut self.checkpoints).insert(name, step);
+                    self.publish();
+                }
+                let _ = reply.send(());
+            }
+            Request::PrepareBoundary(epoch, reply) => {
+                if epoch.is_some_and(|e| self.epoch() != e) {
+                    let _ = reply.send(Err(REPLACED));
+                } else {
+                    self.finish_deferred_sounds();
+                    let view =
+                        Arc::clone(&self.shared.view.read().unwrap_or_else(|e| e.into_inner()));
+                    let _ = reply.send(Ok(view));
+                }
+            }
             Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
             Request::SoundEngine(engine) => self.sounds.engine(engine),
             Request::SettledSound(event) => {
@@ -1543,7 +1611,9 @@ impl Conductor {
                     .sounds
                     .settled(&event, self.epoch(), self.session.project.rev)
                 {
-                    self.emit_journal(JournalEvent::Settled(event));
+                    if self.history.settle(&self.session.project, &event) {
+                        self.sound_step("Update plugin sounds".into());
+                    }
                 }
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
@@ -1583,6 +1653,7 @@ impl Conductor {
                 let _ = reply.send(result);
             }
             Request::PersistJournal {
+                history,
                 rev,
                 stamp,
                 states,
@@ -1595,11 +1666,12 @@ impl Conductor {
                     checkpoint,
                     reply: reply.clone(),
                 };
-                if let Err(why) = self.send_at_revision(rev, stamp, event) {
+                if let Err(why) = self.send_at_revision(rev, stamp, history, event) {
                     let _ = reply.send(Err(why));
                 }
             }
             Request::DuplicateProject {
+                history,
                 rev,
                 stamp,
                 states,
@@ -1612,7 +1684,7 @@ impl Conductor {
                     path,
                     reply: reply.clone(),
                 };
-                if let Err(why) = self.send_at_revision(rev, stamp, event) {
+                if let Err(why) = self.send_at_revision(rev, stamp, history, event) {
                     let _ = reply.send(Err(why));
                 }
             }
@@ -1626,10 +1698,14 @@ impl Conductor {
         &mut self,
         rev: u64,
         stamp: Option<(u64, u64)>,
+        history: Option<history::CapturedSounds>,
         event: JournalEvent,
     ) -> Result<(), String> {
         if self.session.project.rev != rev || !self.sounds.accepts(stamp) {
             return Err("The project changed during capture".into());
+        }
+        if let Some(captured) = history {
+            self.history.captured(&self.session.project, captured);
         }
         self.journal
             .as_ref()
@@ -1658,28 +1734,48 @@ impl Conductor {
         }
     }
 
-    fn move_cursor(&mut self, action: CursorAction) -> Option<String> {
-        let current = self.session.project.clone();
-        match action {
-            CursorAction::Undo => {
-                let entry = self.history.undo(current)?;
-                self.restore(entry.state, format!("undo {}", entry.label));
-                Some(entry.label)
-            }
-            CursorAction::Redo => {
-                let entry = self.history.redo(current)?;
-                self.restore(entry.state, format!("redo {}", entry.label));
-                Some(entry.label)
-            }
-            CursorAction::GoTo(step) => {
-                let steps = self.history.steps();
-                let index = steps.iter().position(|s| s.id == step)?;
-                let state = self.history.scrub_to(index + 1, current)?;
-                let label = format!("go to {}", steps[index].label);
-                self.restore(state, label.clone());
-                Some(label)
-            }
+    fn finish_deferred_sounds(&mut self) {
+        if let Some(label) = self.history.finish_deferred(&self.session.project) {
+            self.sound_step(label);
         }
+    }
+
+    fn sound_step(&mut self, label: String) {
+        self.last_rev += 1;
+        self.session.project.rev = self.last_rev;
+        self.history
+            .push(Author::User, &label, &self.session.project);
+        let entry = LogEntry {
+            rev: self.last_rev,
+            author: Author::User,
+            lines: vec![label.clone()],
+            label,
+        };
+        self.log.push(entry.clone());
+        self.emit_journal(JournalEvent::Landed {
+            session: Box::new(self.session.clone()),
+            entry,
+            opened: None,
+            restored: false,
+            step: self.journal_step(true),
+        });
+        self.publish();
+    }
+
+    fn journal_step(&self, sounds: bool) -> Option<crate::projects::journal::JournalStep> {
+        let id = self.history.cursor();
+        Some(crate::projects::journal::JournalStep {
+            id,
+            parent: self.history.info(id).and_then(|step| step.parent),
+            sounds: sounds.then(|| self.history.sounds.clone()),
+        })
+    }
+
+    fn move_cursor(&mut self, action: CursorAction) -> Option<String> {
+        self.finish_deferred_sounds();
+        let (snapshot, label, reply) = self.history.move_cursor(action).ok()?;
+        self.restore(snapshot, label);
+        Some(reply)
     }
 
     fn emit_journal(&mut self, event: JournalEvent) {
@@ -1738,7 +1834,8 @@ impl Conductor {
         }
         self.before_bar = None;
         self.pending_bar = None;
-        self.history = History::new(UNDO_DEPTH);
+        self.checkpoints = Arc::default();
+        self.restored_sounds = None;
         self.transport_source = None;
         // Revisions go on counting: nothing may take the new project for
         // an earlier state of the old one.
@@ -1762,6 +1859,7 @@ impl Conductor {
         self.log.push(entry.clone());
         log::info!("rev {}: {label}", self.last_rev);
         self.session = session;
+        self.history = ProjectHistory::new(&self.session.project, states.clone(), &label, false);
         self.opened = Some(Arc::new(Opened {
             rev: self.last_rev,
             states: states.clone(),
@@ -1771,6 +1869,7 @@ impl Conductor {
             entry,
             opened: Some(states),
             restored: false,
+            step: self.journal_step(false),
         });
         // The plugins' controls are the project before's until the
         // supervisor runs this one's.
@@ -2245,8 +2344,12 @@ impl Conductor {
             let mut landed_entry = None;
             if applied.edited {
                 self.last_rev = session.project.rev;
-                self.history
-                    .push_by(tx.author.clone(), tx.label.clone(), before.project.clone());
+                self.history.edit(
+                    tx.author.clone(),
+                    &tx.label,
+                    &before.project,
+                    &session.project,
+                );
                 let entry = log_entry(&tx, &before.project, self.last_rev);
                 log::info!(
                     "rev {} by {}: {} ({})",
@@ -2279,6 +2382,7 @@ impl Conductor {
                     entry,
                     opened: None,
                     restored: false,
+                    step: self.journal_step(false),
                 });
             } else if before.perf.playing != playing_now {
                 self.emit_journal(JournalEvent::Transport {
@@ -2352,7 +2456,7 @@ impl Conductor {
     }
 
     /// Make `project` (from undo or redo) the current one, as a new revision.
-    fn restore(&mut self, mut project: Project, label: String) {
+    fn restore(&mut self, mut snapshot: Snapshot, label: String) {
         if let (Some(writer), Some(stamp)) = (&self.cursor_writer, self.sounds.stamp()) {
             let (capture, sounds) = crate::projects::sound::CursorCapture::new(
                 self.epoch(),
@@ -2369,7 +2473,9 @@ impl Conductor {
             }
         }
         self.last_rev += 1;
-        project.rev = self.last_rev;
+        snapshot.project.rev = self.last_rev;
+        let project = snapshot.project.clone();
+        self.restored_sounds = self.sounds.stamp().map(|_| Arc::new(snapshot));
         self.cursor_revision = self.last_rev;
         let perf = &mut self.session.perf;
         perf.active.retain(|track, active| {
@@ -2399,6 +2505,7 @@ impl Conductor {
             entry,
             opened: None,
             restored: true,
+            step: self.journal_step(true),
         });
         if let Some(switch) = &mut self.before_bar {
             let (playing, tick) = self.shared.clock.get();
@@ -2499,10 +2606,23 @@ impl Conductor {
                 .before_bar
                 .as_ref()
                 .map(|s| (s.tick, s.before.project.clone())),
-            undo: self.history.undo_label().map(str::to_owned),
-            redo: self.history.redo_label().map(str::to_owned),
-            history: self.history.steps(),
-            history_cursor: self.history.current_index(),
+            undo: self
+                .history
+                .line
+                .get(..self.history.position)
+                .and_then(|past| past.last())
+                .map(|step| step.label.clone()),
+            redo: self
+                .history
+                .line
+                .get(self.history.position)
+                .map(|step| step.label.clone()),
+            history: Arc::clone(&self.history.line),
+            history_cursor: self.history.position,
+            history_tree: Arc::clone(&self.history.steps),
+            current_step: self.history.cursor(),
+            checkpoints: Arc::clone(&self.checkpoints),
+            restored_sounds: self.restored_sounds.clone(),
             cursor_revision: self.cursor_revision,
             log: Arc::new(self.log.clone()),
             opened: self.opened.clone(),

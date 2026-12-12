@@ -883,6 +883,7 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
     let view = conductor.view();
     let (slot, plugin, bytes) = patch(8).pop().unwrap();
     conductor.settled_sound(SettledState {
+        previous: None,
         engine_instance: ENGINE,
         sequence: 2,
         epoch: view.epoch(),
@@ -951,6 +952,7 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
         let view = conductor.view();
         let send = |sequence, bytes, deferred| {
             conductor.settled_sound(SettledState {
+                previous: None,
                 engine_instance: ENGINE,
                 sequence,
                 epoch: view.epoch(),
@@ -994,7 +996,10 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
                     .unwrap(),
                 length
             );
-            assert_eq!(std::fs::read(&sound).unwrap(), vec![7; length]);
+            assert!(
+                std::fs::read(&sound).unwrap() == [1],
+                "Undo restores the sound preceding the grouped change"
+            );
         }
     }
 }
@@ -1037,6 +1042,7 @@ fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
         current.1[0].2.clone_from(&bytes);
         let view = conductor.view();
         conductor.settled_sound(SettledState {
+            previous: None,
             engine_instance: ENGINE,
             sequence: current.0,
             epoch: view.epoch(),
@@ -1144,6 +1150,7 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
             let (slot, plugin, bytes) = patch(9).pop().unwrap();
             if at == CaptureAt::Checkpoint {
                 editor.settled_sound(SettledState {
+                    previous: None,
                     engine_instance: ENGINE,
                     sequence: 2,
                     epoch,
@@ -1178,7 +1185,11 @@ fn a_later_native_edit_at_the_same_revision_keeps_its_sound_and_refuses_a_stale_
             .unwrap_err()
             .contains("changed")
     );
-    assert_eq!(conductor.view().session.project.rev, revision);
+    assert_eq!(conductor.view().session.project.rev, revision + 1);
+    assert_eq!(
+        conductor.view().undo.as_deref(),
+        Some("Update plugin sounds")
+    );
     assert!(projects.status().checkpoints.is_empty());
     projects.close(WAIT).unwrap();
     assert_eq!(
@@ -1226,6 +1237,7 @@ fn an_unavailable_replacement_cannot_inherit_the_previous_instruments_sound() {
         ],
     );
     conductor.settled_sound(SettledState {
+        previous: None,
         engine_instance: ENGINE,
         sequence: 1,
         epoch,
@@ -1278,6 +1290,7 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
     let publish = |sequence, revision, slot_instance, bytes| {
         let (slot, plugin, _) = patch(1).pop().unwrap();
         conductor.settled_sound(SettledState {
+            previous: None,
             engine_instance: ENGINE,
             sequence,
             epoch,
@@ -1291,7 +1304,19 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
     };
     let flush = |sequence| {
         conductor
-            .persist_sounds(rev, Some((ENGINE, sequence)), None, None)
+            .persist_sounds(
+                conductor
+                    .prepare_boundary(Some(epoch))
+                    .recv_timeout(WAIT)
+                    .unwrap()
+                    .unwrap()
+                    .session
+                    .project
+                    .rev,
+                Some((ENGINE, sequence)),
+                None,
+                None,
+            )
             .recv_timeout(WAIT)
             .unwrap()
             .unwrap()
