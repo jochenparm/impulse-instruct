@@ -251,7 +251,12 @@ impl Parameters {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn drain(&self, events: &mut Vec<Event>) {
+        self.drain_after(events, 0)
+    }
+
+    pub(super) fn drain_after(&self, events: &mut Vec<Event>, prefix: usize) {
         // The chain is idle on entry, including when its last block finished late.
         self.block_finished();
         let write = self.project_write.load(Ordering::Acquire);
@@ -282,7 +287,7 @@ impl Parameters {
             }
             // Existing notes keep their slots. Offset-zero controls precede them.
             let controls = events.len() - notes;
-            events.rotate_right(controls);
+            events[prefix..].rotate_right(controls);
         }
         // A later transient ride can set dirty again without invalidating this write.
         if complete && write != self.in_block.load(Ordering::Relaxed) {

@@ -26,7 +26,7 @@ pub mod supervisor;
 pub use mix::{BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, Stage, Strip};
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use km_ipc::handover::now_ns;
@@ -52,6 +52,8 @@ pub struct StripStatus {
     /// Monotonic ns since the chain has been missing its deadlines; 0 =
     /// on time.
     pub late_since: AtomicU64,
+    /// Survives skipped blocks and further plan updates until the instrument runs.
+    reset_notes: AtomicBool,
 }
 
 impl StripStatus {
