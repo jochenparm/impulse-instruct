@@ -118,10 +118,12 @@ impl Jam {
         }
     }
 
-    pub(super) fn sections(
+    /// `bars` gives the bars as they sound at a tick: a launch lands on the
+    /// grid of its own bar line.
+    pub(super) fn sections<'a>(
         &mut self,
         project: &Project,
-        bars: Meter<'_>,
+        bars: impl Fn(f64) -> Meter<'a>,
         playing: bool,
         tick: f64,
     ) -> Sections {
@@ -133,7 +135,9 @@ impl Jam {
                 Some(None) => {}
                 landing => {
                     let switch_bar = match landing {
-                        Some(Some(at)) => bars.bar_of(*at).min(u64::from(u32::MAX)) as u32,
+                        Some(Some(at)) => {
+                            bars(*at as f64).bar_of(*at).min(u64::from(u32::MAX)) as u32
+                        }
                         _ => launch.bar,
                     };
                     return Sections {

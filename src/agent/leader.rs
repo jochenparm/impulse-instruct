@@ -290,7 +290,7 @@ impl Leader {
         let sections = self
             .jam
             .as_mut()
-            .map(|jam| jam.sections(project, bars, playing, tick));
+            .map(|jam| jam.sections(project, |at| view.bars(at), playing, tick));
         let section = self.jam.as_ref().map_or(String::new(), |jam| {
             let bar = bars.bar_of(tick.max(0.0) as u64) as u32;
             let state = &jam.state;
