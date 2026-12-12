@@ -168,6 +168,25 @@ fn ci_piano_roll_key_and_chords() {
         },
     );
     assert_eq!(notes(&app), before_chord);
+
+    app.resize(800, 500);
+    app.click(&app.by_id(&id("pitch.tools")));
+    app.click(&app.by_id(&id("chord")));
+    app.click(&app.by_id(&id("chord.major")));
+    app.click(&app.by_id(&id("pitch.done")));
+    click_pitch(62);
+    let compact = app.until("the compact pitch chooser stamps D major", 5.0, |a| {
+        let current = notes(a);
+        (current.len() == before_chord.len() + 3).then_some(current)
+    });
+    assert!(before_chord.iter().all(|note| compact.contains(note)));
+    let mut pitches: Vec<_> = compact
+        .iter()
+        .filter(|note| !before_chord.contains(note))
+        .map(|note| note["pitch"].as_u64().unwrap())
+        .collect();
+    pitches.sort_unstable();
+    assert_eq!(pitches, [62, 66, 69]);
 }
 
 #[test]
