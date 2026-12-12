@@ -211,7 +211,7 @@ impl eframe::App for Shell {
             &view,
             self.workspace.handle.clock().1,
             &mut self.workspace.selection,
-            &mut self.window.detail,
+            &mut self.window,
         );
         self.follow_detail(&view);
         super::discard_previous_input(root, changed, &mut self.previous_input_held);
