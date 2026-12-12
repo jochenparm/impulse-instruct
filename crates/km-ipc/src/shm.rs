@@ -1,7 +1,7 @@
 //! The shared-memory block of one plugin chain.
 //!
-//! A chain is the plugins of one mixer strip in series (instrument, then its
-//! insert effects).  The app and every helper of the chain map the same
+//! A chain runs one strip's MIDI effects, instrument and audio inserts in
+//! series. The app and every helper of the chain map the same
 //! sealed memfd.  Control words are atomics; audio, events and transport are
 //! plain data whose exclusive access is guaranteed by the cycle protocol in
 //! [`crate::handover`], not by the type system — hence the raw pointers.
@@ -19,14 +19,16 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 /// "KMC1".
 pub const MAGIC: u32 = 0x4B4D_4331;
 /// Bumped on any change to the structs below; both sides must agree.
-pub const LAYOUT: u32 = 1;
+pub const LAYOUT: u32 = 2;
 
 /// Largest block a chain can carry; larger device callbacks are split.
 pub const MAX_FRAMES: usize = 2048;
 /// Longest chain: one instrument plus seven inserts.
 pub const MAX_STAGES: usize = 8;
-/// Timed events one stage can receive in one block.
+/// Timed events one producer can send to a stage in one block.
 pub const MAX_EVENTS: usize = 1024;
+/// An upstream MIDI effect and the app each have a full block's budget.
+pub const MAX_STAGE_EVENTS: usize = 2 * MAX_EVENTS;
 /// `Stage::next` value of the last stage: wake the app instead of a stage.
 pub const TAIL: u32 = u32::MAX;
 
@@ -97,13 +99,15 @@ pub struct Stage {
     pub done_ns: AtomicU64,
     /// Valid entries in the event buffer for this cycle.
     pub n_in: AtomicU32,
-    ev_in: UnsafeCell<[Event; MAX_EVENTS]>,
+    /// One for MIDI effects whose output feeds the next stage, zero otherwise.
+    pub midi_effect: AtomicU32,
+    ev_in: UnsafeCell<[Event; MAX_STAGE_EVENTS]>,
 }
 
 impl Stage {
-    /// The stage's input events.  Written by the app while the chain is
-    /// idle, read by the stage while it runs.
-    pub fn events_ptr(&self) -> *mut [Event; MAX_EVENTS] {
+    /// The app writes while idle. A preceding MIDI effect can merge its
+    /// output before waking this stage. Only then does the stage read it.
+    pub fn events_ptr(&self) -> *mut [Event; MAX_STAGE_EVENTS] {
         self.ev_in.get()
     }
 }
