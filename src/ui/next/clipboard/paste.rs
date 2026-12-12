@@ -1,6 +1,62 @@
 //! Recreate the captured material as one conductor transaction.
 use super::*;
 
+impl Location {
+    fn scene_offset(self) -> usize {
+        match self {
+            Self::Scene(row) => row,
+            _ => 0,
+        }
+    }
+}
+
+fn clip_origin(
+    p: &Project,
+    selection: &EditSelection,
+    entries: &[Entry],
+) -> Option<(usize, Option<usize>)> {
+    let base = match selection.clip_paste_track() {
+        Some(t) => track_index(p, t)?,
+        None => 0,
+    };
+    let scene = match selection.cursor {
+        Some(Cursor::Scene(_, id)) => Some(p.scenes.iter().position(|s| s.id == id)?),
+        None if matches!(selection.focus, Selection::None)
+            && entries
+                .iter()
+                .any(|e| matches!(e.location, Location::Scene(_))) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    };
+    Some((base, scene))
+}
+
+/// Check the actual rows and tracks the paste will replace; missing destinations are created.
+pub(super) fn writable_clip_origin(
+    p: &Project,
+    selection: &EditSelection,
+    entries: &[Entry],
+) -> Option<(usize, Option<usize>)> {
+    let (base, scene) = clip_origin(p, selection, entries)?;
+    for entry in entries {
+        let index = base.checked_add(entry.track)?;
+        if let Some(track) = p.tracks.get(index) {
+            let replaced = match scene {
+                Some(first) => p
+                    .scenes
+                    .get(first.checked_add(entry.location.scene_offset())?)
+                    .and_then(|row| row.clips.get(&track.id))
+                    .copied(),
+                None => None,
+            };
+            writable(p, track.id, replaced)?;
+        }
+    }
+    Some((base, scene))
+}
+
 impl Payload {
     pub(super) fn plan(&self, p: &Project, selection: &EditSelection) -> Option<Vec<Command>> {
         let mut cmds = Vec::new();
@@ -57,21 +113,7 @@ impl Payload {
                 });
             }
             Self::Clips { materials, entries } => {
-                let base = match selection.clip_paste_track() {
-                    Some(t) => track_index(p, t)?,
-                    None => 0,
-                };
-                let scene = match selection.cursor {
-                    Some(Cursor::Scene(_, id)) => Some(p.scenes.iter().position(|s| s.id == id)?),
-                    None if matches!(selection.focus, Selection::None)
-                        && entries
-                            .iter()
-                            .any(|e| matches!(e.location, Location::Scene(_))) =>
-                    {
-                        Some(0)
-                    }
-                    _ => None,
-                };
+                let (base, scene) = writable_clip_origin(p, selection, entries)?;
                 let tick = match selection.cursor {
                     Some(Cursor::TimelineInsert(_, tick)) => Some(tick),
                     Some(Cursor::Timeline(_, t)) => Some(match &selection.items {
@@ -128,7 +170,6 @@ impl Payload {
                         }
                     }
                     let track = tracks[idx];
-                    writable(p, track, None)?;
                     let material = &materials[entry.content];
                     let id = if let Some(id) = placed.get(&(track, entry.content)) {
                         *id
@@ -175,10 +216,7 @@ impl Payload {
                     };
                     match (scene, tick, entry.location) {
                         (Some(first), _, loc) => {
-                            let row = first.checked_add(match loc {
-                                Location::Scene(row) => row,
-                                _ => 0,
-                            })?;
+                            let row = first.checked_add(loc.scene_offset())?;
                             while scenes.len() <= row {
                                 scenes.push(crate::model::SceneId(allocate()?));
                                 cmds.push(Command::AddScene {
@@ -186,11 +224,6 @@ impl Payload {
                                 });
                             }
                             let scene = scenes[row];
-                            writable(
-                                p,
-                                track,
-                                p.scene(scene).and_then(|s| s.clips.get(&track)).copied(),
-                            )?;
                             if cmds.iter().any(|c|matches!(c,Command::SetSceneClip{scene:s,track:t,..} if (*s,*t)==(scene,track))){return None;}
                             cmds.push(Command::SetSceneClip {
                                 scene,

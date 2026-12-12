@@ -530,3 +530,74 @@ fn studio_copy_reconciles_placements_against_the_displayed_project() {
     assert_eq!(shell.workspace.selection.items, Items::None);
     assert!(!shell.workspace.can_copy_selection(&handle.view()));
 }
+
+#[test]
+fn paste_availability_checks_every_occupied_destination_scene_slot() {
+    use crate::{model::SceneId, ui::next::selection::Cell};
+    use serde_json::json;
+
+    let source = apply(
+        Session::default(),
+        serde_json::from_value(json!([
+            {"cmd":"add_track","name":"Bass"}, {"cmd":"add_clip","track":0,"name":"First"},
+            {"cmd":"add_clip","track":0,"name":"Second"},
+            {"cmd":"add_scene","name":"Intro"}, {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","track":0,"scene":3,"clip":1},
+            {"cmd":"set_scene_clip","track":0,"scene":4,"clip":2}
+        ]))
+        .unwrap(),
+    );
+    let mut shell = clipboard_window(source, egui::Context::default(), "scene-paste");
+    let work = &mut shell.workspace;
+    let handle = work.handle.clone();
+    work.selection.cells(
+        vec![
+            Cell {
+                track: TRACK,
+                scene: Some(SceneId(3)),
+                clip: CLIP,
+            },
+            Cell {
+                track: TRACK,
+                scene: Some(SceneId(4)),
+                clip: ClipId(2),
+            },
+        ],
+        false,
+    );
+    assert!(work.copy_selection(&handle.view()));
+    work.selection.scene_cursor(TRACK, SceneId(3));
+    let shown = handle.view();
+    assert!(work.can_paste_selection(&shown));
+    let before_lock = work
+        .clipboard
+        .payload
+        .as_ref()
+        .unwrap()
+        .plan(&shown.session.project, &work.selection)
+        .unwrap();
+    handle
+        .submit(Transaction {
+            cmds: vec![Command::Lock {
+                target: LockTarget::Clip(ClipId(2)),
+            }],
+            author: Author::User,
+            at: At::Now,
+            label: "Lock second slot".into(),
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert!(!work.can_paste_selection(&handle.view()));
+    assert!(!work.paste_selection(&handle.view()));
+    assert!(
+        submit_paste(&handle, shown.epoch(), &shown.session.project, before_lock)
+            .recv()
+            .unwrap()
+            .is_err()
+    );
+    work.selection.scene_cursor(TRACK, SceneId(4));
+    assert!(!work.can_paste_selection(&handle.view()));
+    work.selection.timeline_cursor(TRACK, 0);
+    assert!(work.can_paste_selection(&handle.view()));
+}
