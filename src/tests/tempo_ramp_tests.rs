@@ -182,6 +182,23 @@ fn a_song_that_starts_later_ramps_from_its_own_start() {
     );
 }
 
+/// The samples the note-ons of `snap` start on in blocks of `block` frames,
+/// up to sample `total`.
+fn onsets(snap: &PlaybackSnapshot, block: u32, total: u64) -> Vec<u64> {
+    let (mut state, mut out) = (RenderState::default(), Events::with_capacity(64));
+    state.play_from(0.0);
+    let mut ons = Vec::new();
+    while state.sample() < total {
+        let at = state.sample();
+        render_block(snap, None, &mut state, block, RATE, &mut out);
+        ons.extend(out.as_slice().iter().filter_map(|e| match e.kind {
+            EventKind::NoteOn { .. } => Some(at + u64::from(e.frame)),
+            _ => None,
+        }));
+    }
+    ons
+}
+
 #[test]
 fn notes_inside_a_ramp_start_on_the_frame_the_tempo_map_gives() {
     let starts = [0, 1000, 2345, 3001];
@@ -195,20 +212,36 @@ fn notes_inside_a_ramp_start_on_the_frame_the_tempo_map_gives() {
         })
         .collect();
     let total = (seconds_between(changes, 90.0, 0.0, f64::from(6 * BAR)) * RATE) as u64;
-    let mut out = Events::with_capacity(64);
     for block in [64, 77, 128, 1000] {
-        let mut state = RenderState::default();
-        state.play_from(0.0);
-        let mut ons = Vec::new();
-        while state.sample() < total {
-            let at = state.sample();
-            render_block(&snap, None, &mut state, block, RATE, &mut out);
-            ons.extend(out.as_slice().iter().filter_map(|e| match e.kind {
-                EventKind::NoteOn { .. } => Some(at + u64::from(e.frame)),
-                _ => None,
-            }));
+        assert_eq!(onsets(&snap, block, total), expected, "block {block}");
+    }
+}
+
+#[test]
+fn a_point_on_a_straight_ramp_keeps_the_note_on_it_where_it_was() {
+    // 116 to 122 BPM over a bar split at 119 on beat three; 90 to 210 BPM
+    // over 10 ticks split at 150 on tick 5. Each note sounds just before
+    // the end of a 128-frame block, after the point's fractional sample.
+    for (base, (end, to), (at, bpm), heard) in [
+        (116.0, (BAR, 122.0), (1920, 119.0), 49_023),
+        (90.0, (10, 210.0), (5, 150.0), 127),
+    ] {
+        let straight = edit(
+            ramped(0, &[at], end, to),
+            json!({"cmd":"set_tempo","bpm":base}),
+        );
+        let split = edit(
+            straight.clone(),
+            json!({"cmd":"set_tempo_change","tick":at,"bpm":bpm,"ramp":true}),
+        );
+        for block in [128, 77, 1000] {
+            let [straight, split] = [&straight, &split].map(|s| {
+                let snap = compile_playback(&s.project, &s.perf, None);
+                onsets(&snap, block, 60_000)
+            });
+            assert_eq!(straight, [heard], "{base} BPM, block {block}");
+            assert_eq!(split, straight, "{base} BPM split, block {block}");
         }
-        assert_eq!(ons, expected, "block {block}");
     }
 }
 
