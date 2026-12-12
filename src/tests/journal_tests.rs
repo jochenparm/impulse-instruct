@@ -474,7 +474,6 @@ fn failing_git_reports_error_and_leaves_conductor_undo_working() {
     }
     let dir = test_dir("fail-git");
     let flag = dir.join("fail");
-    std::fs::write(&flag, b"1").unwrap();
     let fail_git = write_script(
         &dir,
         "fail-git",
@@ -505,6 +504,12 @@ exec git \"$@\"
             ..JournalOpts::default()
         },
     );
+    wait_until(
+        "Git history before the injected commit error",
+        Duration::from_secs(30),
+        || journal.status().history_enabled,
+    );
+    std::fs::write(&flag, b"1").unwrap();
     let (handle, _ports, _thread) = conductor::spawn(Session::default(), known_none());
     handle.attach_journal(journal.sender());
 
