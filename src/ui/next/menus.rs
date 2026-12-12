@@ -117,6 +117,12 @@ impl ShortcutSheet {
 }
 
 impl Shell {
+    fn note_target_visible(&self) -> bool {
+        self.window.view.supports_detail()
+            && self.window.detail
+            && self.workspace.selection.has_notes()
+    }
+
     fn available(
         &self,
         action: Action,
@@ -124,6 +130,7 @@ impl Shell {
         projects: Option<&projects::Handle>,
     ) -> bool {
         match action {
+            Action::Notes(_) => self.note_target_visible(),
             Action::AddLocator => self.window.view == View::Timeline,
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
@@ -174,6 +181,13 @@ impl Shell {
             Action::Paste => {
                 self.workspace.paste_selection(view);
             }
+            Action::Notes(action) => self.notes.run(
+                action,
+                handle,
+                view.epoch(),
+                view.project_at(handle.clock().1),
+                &self.workspace.selection,
+            ),
             Action::Undo => drop(handle.undo()),
             Action::Redo => drop(handle.redo()),
             Action::AddTrack => handle.user(
@@ -249,15 +263,17 @@ impl Shell {
     ) {
         let ctx = ui.ctx().clone();
         if !self.sheet.open
+            && !self.notes.is_open()
             && !self.projects.has_dialog()
             && ctx.memory(|memory| memory.top_modal_layer().is_none())
             && !ctx.text_edit_focused()
             && !egui::Popup::is_any_open(&ctx)
         {
-            for action in shortcuts::pressed(&ctx, |text| self.workspace.clipboard.owns_text(text))
-            {
+            for action in shortcuts::pressed(&ctx, self.note_target_visible(), |text| {
+                self.workspace.clipboard.owns_text(text)
+            }) {
                 self.perform(&ctx, action, view, projects);
-                if self.sheet.open {
+                if self.sheet.open || self.notes.is_open() {
                     break;
                 }
             }
@@ -265,10 +281,18 @@ impl Shell {
         egui::MenuBar::new().ui(ui, |ui| {
             for group in shortcuts::GROUPS {
                 let menu = ui.menu_button(group, |ui| {
-                    for entry in shortcuts::entries().filter(|e| e.group == group) {
+                    for entry in shortcuts::entries()
+                        .filter(|e| e.group == group && !matches!(e.action, Action::Notes(_)))
+                    {
                         if entry.item(ui, self.available(entry.action, view, projects)) {
                             self.perform(&ctx, entry.action, view, projects);
                         }
+                    }
+                    if group == "Edit"
+                        && let Some(action) =
+                            shortcuts::note_items(ui, self.note_target_visible(), "menu")
+                    {
+                        self.perform(&ctx, action, view, projects);
                     }
                 });
                 probe::identify(

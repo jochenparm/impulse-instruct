@@ -133,28 +133,28 @@ impl Open {
         })
     }
 
+    pub fn notes(&self, ui: &mut Ui) {
+        if let Some(action) = kit::shortcuts::note_items(ui, self.selection.has_notes(), "context")
+        {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(action_id(), (self.clone(), Some(action))));
+        }
+    }
+
     pub fn remove(&self, ui: &mut Ui, handle: &Handle) {
-        let (name, cmds) = match &self.selection.items {
-            Items::Notes { clip, ids } => (
-                "Remove selected notes",
-                vec![Command::RemoveNotes {
-                    clip: *clip,
-                    ids: ids.iter().copied().collect(),
-                }],
-            ),
-            Items::Placements(ps) => (
-                "Remove selected placements",
-                ps.iter()
-                    .map(|(track, p)| Command::RemovePlacement {
-                        track: *track,
-                        start: p.start,
-                        expected: Some(*p),
-                    })
-                    .collect(),
-            ),
-            _ => return,
+        let Items::Placements(ps) = &self.selection.items else {
+            return;
         };
+        let name = "Remove selected placements";
         if kit::button(ui, "context.remove", name).clicked() {
+            let cmds = ps
+                .iter()
+                .map(|(track, p)| Command::RemovePlacement {
+                    track: *track,
+                    start: p.start,
+                    expected: Some(*p),
+                })
+                .collect();
             drop(self.submit(
                 handle,
                 Transaction {
@@ -264,7 +264,12 @@ pub(super) fn show(
     });
 }
 
-pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
+pub(super) fn finish(
+    ctx: &Context,
+    workspace: &mut Workspace,
+    view: &View,
+    notes: &mut super::notes::Actions,
+) {
     let Some((open, action)) = ctx.data_mut(|d| {
         let a = d.get_temp::<(Open, Option<Action>)>(action_id());
         d.remove::<(Open, Option<Action>)>(action_id());
@@ -295,6 +300,13 @@ pub(super) fn finish(ctx: &Context, workspace: &mut Workspace, view: &View) {
                 Some(&open.project),
             );
         }
+        Some(Action::Notes(action)) => notes.run(
+            action,
+            &workspace.handle,
+            open.epoch,
+            &open.project,
+            &open.selection,
+        ),
         _ => {}
     }
 }
