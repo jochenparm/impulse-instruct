@@ -78,6 +78,8 @@ pub struct Done {
     pub created: Vec<Created>,
     /// ID allocated by a single-note AddNotes transaction on its committed project.
     pub(crate) added_note: Option<u32>,
+    /// Exact result for the next keypress in a series of checked note edits.
+    pub(crate) adjusted_clip: Option<Arc<Clip>>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
     /// Installed allocations for follow-ups and checked clip and track edits.
@@ -3394,6 +3396,16 @@ impl Conductor {
             }
             Done {
                 rev: self.session.project.rev,
+                adjusted_clip: match tx.cmds.first() {
+                    Some(
+                        Command::MoveNotes { clip, .. }
+                        | Command::EditNotes { clip, .. }
+                        | Command::Transpose { clip, .. },
+                    ) if matches.is_some() => {
+                        self.session.project.clip(*clip).map(|(_, c)| c.clone())
+                    }
+                    _ => None,
+                },
                 committed_tracks: if expect.is_some()
                     || (matches.is_some()
                         && (matches!(tx.cmds.first(), Some(Command::SplitPlacement { .. }))

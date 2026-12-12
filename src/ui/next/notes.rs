@@ -16,12 +16,16 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{Context, Key};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(super) struct Actions {
     draft: Option<Quantize>,
     pending: Option<Pending>,
+    keys: VecDeque<(Target, Adjustment)>,
     copied: Option<(u64, EditSelection, Arc<Clip>)>,
     error: Option<String>,
 }
@@ -96,20 +100,30 @@ impl Target {
         }
     }
 
+    fn same_notes(&self, clip: &Clip) -> bool {
+        clip.same_instance(&self.clip)
+            && clip.len == self.clip.len
+            && clip.next_note == self.clip.next_note
+            && Arc::ptr_eq(&clip.notes, &self.clip.notes)
+    }
+
     fn matches(&self, project: &Project) -> bool {
-        project.clip(self.clip.id).is_some_and(|(t, c)| {
-            t.id == self.track
-                && c.same_instance(&self.clip)
-                && c.len == self.clip.len
-                && c.next_note == self.clip.next_note
-                && Arc::ptr_eq(&c.notes, &self.clip.notes)
-        })
+        project
+            .clip(self.clip.id)
+            .is_some_and(|(t, c)| t.id == self.track && self.same_notes(c))
     }
 }
 
 struct Pending {
     reply: Receiver<Result<Done, Refusal>>,
-    duplicate: Option<(EditSelection, Arc<Clip>)>,
+    original: Arc<Clip>,
+    duplicate: Option<EditSelection>,
+}
+
+enum Adjustment {
+    Nudge(Nudge, u32),
+    Transpose(i32),
+    Remove,
 }
 
 struct Quantize {
@@ -148,18 +162,12 @@ impl Actions {
             clip: original.clone(),
             ids: ids.iter().copied().collect(),
         };
-        let (label, cmds, duplicate) = match action {
-            Action::Notes(NoteAction::Nudge(nudge)) => {
-                let cmds = target.nudge(nudge, step);
-                if cmds.is_empty() {
-                    return;
-                }
-                let label = match nudge {
-                    Nudge::Earlier | Nudge::Later => "Move notes",
-                    Nudge::Shorten | Nudge::Lengthen => "Resize notes",
-                };
-                (label, cmds, None)
+        let key = match action {
+            Action::Notes(NoteAction::Nudge(nudge)) => Adjustment::Nudge(nudge, step),
+            Action::Notes(NoteAction::Transpose(interval)) => {
+                Adjustment::Transpose(interval as i32)
             }
+            Action::Notes(NoteAction::Delete) => Adjustment::Remove,
             Action::Notes(NoteAction::Quantize) => {
                 self.draft = Some(Quantize {
                     target,
@@ -174,32 +182,56 @@ impl Actions {
                     self.error = Some("The selected notes cannot be duplicated here.".into());
                     return;
                 };
-                (
+                self.submit(
+                    handle,
+                    target,
                     "Duplicate notes",
                     cmds,
-                    Some((selection.clone(), original.clone())),
-                )
+                    Some(selection.clone()),
+                );
+                return;
             }
-            Action::Notes(NoteAction::Delete) => (
-                "Remove selected notes",
-                vec![Command::RemoveNotes {
-                    clip: *clip,
-                    ids: target.ids.clone(),
-                }],
-                None,
-            ),
-            Action::Notes(NoteAction::Transpose(interval)) => (
-                "Transpose notes",
-                vec![Command::Transpose {
-                    clip: *clip,
-                    ids: Some(target.ids.clone()),
-                    semitones: interval as i32,
-                }],
-                None,
-            ),
             _ => return,
         };
-        self.submit(handle, target, label, cmds, duplicate);
+        self.keys.push_back((target, key));
+        self.advance(handle);
+    }
+
+    /// Build each command from the preceding edit's result. Recompute bounds
+    /// and individual lengths even when several keys arrived in one frame.
+    fn advance(&mut self, handle: &Handle) {
+        while self.pending.is_none()
+            && let Some((target, key)) = self.keys.pop_front()
+        {
+            let clip = target.clip.id;
+            let (label, cmds) = match key {
+                Adjustment::Nudge(nudge, step) => {
+                    let label = match nudge {
+                        Nudge::Earlier | Nudge::Later => "Move notes",
+                        Nudge::Shorten | Nudge::Lengthen => "Resize notes",
+                    };
+                    (label, target.nudge(nudge, step))
+                }
+                Adjustment::Transpose(semitones) => (
+                    "Transpose notes",
+                    vec![Command::Transpose {
+                        clip,
+                        ids: Some(target.ids.clone()),
+                        semitones,
+                    }],
+                ),
+                Adjustment::Remove => (
+                    "Remove selected notes",
+                    vec![Command::RemoveNotes {
+                        clip,
+                        ids: target.ids.clone(),
+                    }],
+                ),
+            };
+            if !cmds.is_empty() {
+                self.submit(handle, target, label, cmds, None);
+            }
+        }
     }
 
     fn submit(
@@ -208,7 +240,7 @@ impl Actions {
         target: Target,
         label: &str,
         cmds: Vec<Command>,
-        duplicate: Option<(EditSelection, Arc<Clip>)>,
+        duplicate: Option<EditSelection>,
     ) {
         self.copied = None;
         self.error = None;
@@ -218,20 +250,33 @@ impl Actions {
             label: label.into(),
             cmds,
         };
+        let original = target.clip.clone();
         let reply =
             handle.submit_checked(target.epoch, tx, "The selected notes changed", move |p| {
                 target.matches(p)
             });
-        self.pending = Some(Pending { reply, duplicate });
+        self.pending = Some(Pending {
+            reply,
+            original,
+            duplicate,
+        });
     }
 
     fn settle(&mut self, project: &Project, selection: &mut EditSelection) {
         if let Some(pending) = self.pending.take() {
             match pending.reply.try_recv() {
                 Ok(Ok(done)) => {
-                    self.copied = pending
-                        .duplicate
-                        .map(|(selection, clip)| (done.rev, selection, clip))
+                    // Only advance keys aimed at these exact notes. The next
+                    // submit still checks this version in the conductor, so a
+                    // concurrent writer cannot lend us its replacement notes.
+                    if let Some(clip) = done.adjusted_clip {
+                        for (target, _) in &mut self.keys {
+                            if target.same_notes(&pending.original) {
+                                target.clip = clip.clone();
+                            }
+                        }
+                    }
+                    self.copied = pending.duplicate.map(|s| (done.rev, s, pending.original));
                 }
                 Ok(Err(reason)) => self.error = Some(reason.to_string()),
                 Err(TryRecvError::Disconnected) => self.error = Some("The editor stopped.".into()),
@@ -258,6 +303,10 @@ impl Actions {
     pub fn show(&mut self, ctx: &Context, workspace: &mut Workspace, view: &View) {
         let project = view.project_at(workspace.handle.clock().1);
         self.settle(project, &mut workspace.selection);
+        self.advance(&workspace.handle);
+        if !self.keys.is_empty() {
+            ctx.request_repaint();
+        }
         if let Some(reason) = &self.error {
             let mut open = true;
             egui::Window::new("Edit notes")
@@ -358,6 +407,9 @@ impl Quantize {
         .inner
     }
 }
+
+#[cfg(test)]
+mod keys;
 
 #[cfg(test)]
 mod tests {
