@@ -301,7 +301,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
         }
         84 => {
             json!({ "cmd": "set_midi_lane", "clip": clip, "lane": {"kind":"cc", "controller":rng.next(130)},
-                      "points": [{"tick": rng.next(16)*240, "value":rng.next(130), "shape":"linear"}] })
+                      "allow_tail": rng.next(2) == 1,
+                      "points": [{"tick": rng.next(32)*240, "value":rng.next(130), "shape":"linear"}] })
         }
         _ => json!({ "cmd": "set_param", "track": track, "plugin": "clap:synth", "id": 1,
                      "value": 0.5 }),
