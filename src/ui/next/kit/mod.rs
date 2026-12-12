@@ -91,7 +91,7 @@ fn press(ui: &mut Ui, id: &str, name: &str, button: Button<'_>, radius: u8) -> R
 }
 
 #[derive(Clone)]
-struct ClickTarget<T> {
+struct PressTarget<T> {
     last_pass: u64,
     generation: u64,
     frame: u64,
@@ -100,18 +100,37 @@ struct ClickTarget<T> {
     pressed: Option<T>,
 }
 
-/// Pointer events hit the last painted frame. Keep that target through release,
-/// even if egui receives both edges while painting a replacement.
 pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
     response: &Response,
     shown: T,
 ) -> bool {
+    clicked_target(response, 0, shown).is_some()
+}
+
+/// Call on every paint. A click returns the target the user pressed.
+pub fn clicked_target<T: Clone + PartialEq + Send + Sync + 'static>(
+    response: &Response,
+    epoch: u64,
+    shown: T,
+) -> Option<T> {
+    press_target(response, epoch, shown, response.clicked())
+}
+
+/// Pointer events hit the last painted frame. Keep its target through release,
+/// even if egui receives both edges while painting a replacement.
+pub(super) fn press_target<T: Clone + PartialEq + Send + Sync + 'static>(
+    response: &Response,
+    epoch: u64,
+    shown: T,
+    active: bool,
+) -> Option<T> {
+    let shown = (epoch, shown);
     let ctx = &response.ctx;
     let frame = ctx.cumulative_frame_nr();
-    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+    let primary = egui::PointerButton::Primary;
     // A release can be followed by the next press in the same frame. Egui
     // reports both the completed click and the new button-down owner.
-    let (fresh_click, fresh_down, held) = ctx.input(|i| {
+    let (fresh_click, fresh_down, held, released) = ctx.input(|i| {
         let mut down = false;
         let mut click = false;
         let mut released = false;
@@ -131,14 +150,19 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
                 down = *pressed;
             }
         }
-        (click, down, i.pointer.primary_down())
+        (click, down, i.pointer.primary_down(), released)
     });
-    let clicked = response.clicked();
+    let non_pointer_click = response.clicked() && !response.clicked_by(primary);
+    let from_hold = !non_pointer_click
+        && !fresh_click
+        && (response.clicked_by(primary)
+            || response.drag_stopped_by(primary)
+            || (!fresh_down && (held || released)));
     let pass = ctx.cumulative_pass_nr();
     let cancelled = click_input::cancelled(ctx);
-    let (active, generation) = ctx.data_mut(|d| {
+    let (captured, generation) = ctx.data_mut(|d| {
         let target =
-            d.get_temp_mut_or_insert_with(response.id.with("click target"), || ClickTarget {
+            d.get_temp_mut_or_insert_with(response.id.with("press target"), || PressTarget {
                 frame,
                 generation: pass,
                 last_pass: pass,
@@ -161,16 +185,17 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
         if cancelled {
             target.pressed = None;
         }
-        let click_origin = if pointer_click && !fresh_click {
+        let origin = if from_hold {
             &target.pressed
         } else {
-            // A complete click in this batch, or keyboard/accessibility activation.
+            // A fresh press or click, or keyboard/accessibility activation.
             &target.previous
         };
-        let activate = clicked
-            && !(pointer_click && cancelled)
-            && target.current.is_some()
-            && click_origin == &target.current;
+        let captured = if active && (non_pointer_click || !cancelled) && origin == &target.current {
+            origin.clone()
+        } else {
+            None
+        };
         // Egui identifies the pressed widget on release. Remember what each
         // control displayed, including when another release shared this frame.
         if fresh_down && !cancelled {
@@ -179,10 +204,10 @@ pub fn clicked_on<T: Clone + PartialEq + Send + Sync + 'static>(
         if !held || target.pressed != target.current {
             target.pressed = None;
         }
-        (activate, target.generation)
+        (captured, target.generation)
     });
     click_input::painted(response, generation);
-    active
+    captured.map(|(_, pressed)| pressed)
 }
 
 pub fn button(ui: &mut Ui, id: &str, name: &str) -> Response {

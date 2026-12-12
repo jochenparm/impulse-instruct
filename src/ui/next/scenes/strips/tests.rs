@@ -3,9 +3,18 @@ use egui::{Context, Event, RawInput};
 
 /// Feed the same physical mouse events, varying how they fall between frames.
 fn click_frames(
+    current: f32,
+    draw: fn(&mut Ui, &mut f32) -> Response,
+    clicks: &[&[bool]],
+) -> Vec<f32> {
+    click_targets(current, draw, clicks, |_| Owner::Master)
+}
+
+fn click_targets(
     mut current: f32,
     draw: fn(&mut Ui, &mut f32) -> Response,
     clicks: &[&[bool]],
+    owner: impl Fn(usize) -> Owner,
 ) -> Vec<f32> {
     let ctx = Context::default();
     let mut edits = Edits::default();
@@ -30,7 +39,7 @@ fn click_frames(
                 ..Default::default()
             },
             |ui| {
-                if let Some(value) = edits.adjust(ui, current, Owner::Master, |ui, value| {
+                if let Some(value) = edits.adjust(ui, current, owner(frame), |ui, value| {
                     let r = draw(ui, value);
                     if frame == 0 {
                         pos = r.rect.center();
@@ -48,6 +57,20 @@ fn click_frames(
         output.textures_delta.clear();
     }
     commits
+}
+
+#[test]
+fn a_gain_press_cannot_transfer_to_a_replacement_strip() {
+    let gain = |ui: &mut Ui, v: &mut f32| kit::fader(ui, "gain", "Gain", v);
+    let old = Owner::Allocation(Arc::new(()));
+    let new = Owner::Allocation(Arc::new(()));
+    let replacement = |frame| if frame == 0 { old.clone() } else { new.clone() };
+    for edges in [&[&[true, false][..]][..], &[&[true][..], &[false][..]]] {
+        assert!(click_targets(0.5, gain, edges, replacement).is_empty());
+    }
+    let edits = click_targets(0.5, gain, &[&[], &[true], &[false]], replacement);
+    assert_eq!(edits.len(), 1);
+    assert_ne!(edits[0], 0.5);
 }
 
 #[test]
