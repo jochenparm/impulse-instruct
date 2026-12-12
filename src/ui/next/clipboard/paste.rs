@@ -57,9 +57,9 @@ impl Payload {
                 });
             }
             Self::Clips { materials, entries } => {
-                let base = match selection.focus {
-                    Selection::Track(t) | Selection::Clip(t, _) => track_index(p, t)?,
-                    Selection::None => 0,
+                let base = match selection.clip_paste_track() {
+                    Some(t) => track_index(p, t)?,
+                    None => 0,
                 };
                 let scene = match selection.cursor {
                     Some(Cursor::Scene(_, id)) => Some(p.scenes.iter().position(|s| s.id == id)?),
@@ -73,7 +73,7 @@ impl Payload {
                     _ => None,
                 };
                 let tick = match selection.cursor {
-                    Some(Cursor::TimelineInsert(tick)) => Some(tick),
+                    Some(Cursor::TimelineInsert(_, tick)) => Some(tick),
                     Some(Cursor::Timeline(_, t)) => Some(match &selection.items {
                         Items::Placements(ps) => ps.iter().map(|(_, p)| p.end()).max()?,
                         Items::Time { end, .. } => u32::try_from(*end).ok()?,
