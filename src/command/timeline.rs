@@ -538,8 +538,9 @@ pub(super) fn delete_time(
 /// Move the meter changes with the time around them: `moved` says where a
 /// change's bar line goes (none once cut away), and `resume` is a signature
 /// taken up at a tick unless it holds there already. Each change starts on
-/// the first bar line at or after where it lands; one that lands past the
-/// last bar there can be is refused.
+/// the first bar line at or after where it lands, or the bar after the
+/// change before it if they would share one; one that lands past the last
+/// bar there can be is refused.
 fn move_meter(
     project: &mut Project,
     moved: impl Fn(u64) -> Option<u64>,
@@ -556,6 +557,8 @@ fn move_meter(
     wanted.sort_by_key(|w| w.0);
     let (mut num, mut den) = (project.tempo.num, project.tempo.den);
     let mut changes: Vec<MeterChange> = Vec::new();
+    // The first bar (from 0) the next moved change may take.
+    let mut free = 0;
     for (tick, (n, d), kept) in wanted {
         let meter = Meter {
             num,
@@ -563,9 +566,13 @@ fn move_meter(
             changes: &changes,
             start: 0,
         };
-        let bar = meter.bar_of(tick) + u64::from(meter.bar_start(tick) != tick);
+        let mut bar = meter.bar_of(tick) + u64::from(meter.bar_start(tick) != tick);
         if !kept && meter.signature_at(meter.tick_of_bar(bar)) == (n, d) {
             continue;
+        }
+        if kept {
+            bar = bar.max(free);
+            free = bar + 1;
         }
         match u32::try_from(bar + 1) {
             Ok(1) => (num, den) = (n, d),
