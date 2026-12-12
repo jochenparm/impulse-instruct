@@ -211,7 +211,8 @@ enum Input {
         action: jam::Adjustment,
     },
     Voice(Option<String>),
-    Heard(Recording, Sender<Result<Asked, String>>),
+    /// A clip said while the project of the epoch was open.
+    Heard(u64, Recording, Sender<Result<Asked, String>>),
 }
 
 /// How everyone else reaches the agents.
@@ -274,14 +275,16 @@ impl Handle {
         let _ = self.inputs.send(Input::Voice(voice.map(str::to_string)));
     }
 
-    /// What the user said while holding the talk key: it is transcribed and
-    /// becomes a prompt. The receiver hears how that went: once the prompt
-    /// is queued, that request (how its turn ends, and its stop), else why
-    /// not, as the note in the Producer's lines. Nothing arrives for a clip
-    /// too short to be meant.
-    pub fn hear(&self, clip: Recording) -> Receiver<Result<Asked, String>> {
+    /// What the user said while holding the talk key, with the project of
+    /// `epoch` open ([`conductor::View::epoch`]): it is transcribed and
+    /// becomes a prompt, unless another project is open by then. The
+    /// receiver hears how that went: once the prompt is queued, that
+    /// request (how its turn ends, and its stop), else why not, as the note
+    /// in the Producer's lines. Nothing arrives for a clip too short to be
+    /// meant.
+    pub fn hear(&self, epoch: u64, clip: Recording) -> Receiver<Result<Asked, String>> {
         let (heard, outcome) = crossbeam_channel::bounded(1);
-        let _ = self.inputs.send(Input::Heard(clip, heard));
+        let _ = self.inputs.send(Input::Heard(epoch, clip, heard));
         outcome
     }
 
@@ -1054,7 +1057,7 @@ impl Leader {
                         }
                     }
                     Ok(Input::Voice(voice)) => self.voice = voice,
-                    Ok(Input::Heard(clip, heard)) => self.heard(clip, heard),
+                    Ok(Input::Heard(epoch, clip, heard)) => self.heard(epoch, clip, heard),
                     Err(_) => return,
                 },
                 recv(finished) -> turn => if let Ok(turn) = turn {
@@ -1277,13 +1280,13 @@ impl Leader {
     }
 
     /// What the user said while holding the talk key is made into words on
-    /// a thread of its own.
-    fn heard(&mut self, clip: Recording, heard: Sender<Result<Asked, String>>) {
+    /// a thread of its own, for the project it was said in.
+    fn heard(&mut self, epoch: u64, clip: Recording, heard: Sender<Result<Asked, String>>) {
         let seconds = clip.samples.len() as f32 / clip.sample_rate.max(1) as f32;
         if seconds < voice::SHORTEST_CLIP {
             return;
         }
-        let (hear, epoch) = (self.outside.hear.clone(), self.epoch);
+        let hear = self.outside.hear.clone();
         self.update(|s| s.hearing = true);
         self.start(move || Finished::Heard(epoch, hear(&clip), heard));
     }

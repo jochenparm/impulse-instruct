@@ -26,11 +26,13 @@ pub fn spend_line(spent_usd: f64, budget_usd: f64) -> String {
 }
 
 impl Talk {
-    /// Capture while held and hand the clip to the agent on release.
+    /// Capture while held and hand the clip to the agent on release, as
+    /// said in the project of `epoch`.
     pub(super) fn press(
         &mut self,
         ui: &mut Ui,
         agent: &agent::Handle,
+        epoch: u64,
         button: egui::Button<'_>,
     ) -> (Option<f32>, Option<Heard>) {
         let (mut level, mut heard) = (None, None);
@@ -52,7 +54,7 @@ impl Talk {
                 self.take = Some(take);
             }
             // Released: close it and hand over what was said.
-            (false, Some(take)) => heard = Some(agent.hear(take.stop())),
+            (false, Some(take)) => heard = Some(agent.hear(epoch, take.stop())),
             _ => {}
         }
         self.held = held;

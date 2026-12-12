@@ -234,8 +234,8 @@ pub(super) struct Line {
 impl Line {
     /// The line as a recessed pill: speech mark, the field, what happened to
     /// the last entry, a stop while a request runs, the Ctrl K cap and the
-    /// hold-to-talk pill.
-    pub(super) fn show(&mut self, ui: &mut Ui, space: &Workspace) -> Option<Action> {
+    /// hold-to-talk pill. `epoch` is the project the window shows.
+    pub(super) fn show(&mut self, ui: &mut Ui, space: &Workspace, epoch: u64) -> Option<Action> {
         let id = egui::Id::unique("ask.input");
         if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
             ui.memory_mut(|m| m.request_focus(id));
@@ -299,7 +299,7 @@ impl Line {
                         .fill(t::CONTROL)
                         .corner_radius(t::RADIUS_PILL)
                         .min_size(Vec2::splat(t::BUTTON_HEIGHT));
-                    let (level, clip) = self.talk.press(ui, &space.agent, mic);
+                    let (level, clip) = self.talk.press(ui, &space.agent, epoch, mic);
                     if let Some(heard) = clip {
                         self.hand_over(heard);
                     }
@@ -733,7 +733,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw, |ui| {
-                    line.show(ui, space);
+                    line.show(ui, space, space.handle.view().epoch());
                 });
                 out.textures_delta.clear();
             };
@@ -761,7 +761,7 @@ mod tests {
             } = self;
             ctx.enable_accesskit();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                line.show(ui, space);
+                line.show(ui, space, space.handle.view().epoch());
             });
             out.textures_delta.clear();
             let tree = probe::snapshot(0, 1.0, &out.platform_output.accesskit_update.unwrap());
