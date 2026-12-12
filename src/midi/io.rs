@@ -899,7 +899,7 @@ impl Routing {
             return;
         }
         if let Some((owner, take)) = self.take.take() {
-            let grid = view.bars(&view.session.project);
+            let grid = view.bars(self.take_end);
             if let Some(clip) = take.finish(self.take_end, grid) {
                 self.takes += 1;
                 self.landing = Some(self.handle.record_take(self.epoch, owner, self.takes, clip));
