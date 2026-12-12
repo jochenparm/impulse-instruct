@@ -1225,7 +1225,7 @@ fn cursor_boundaries_keep_seeded_states_including_ones_above_one_mib() {
     }
 }
 
-fn sine_editor_id(title: &str) -> u32 {
+pub(crate) fn sine_editor_id(title: &str) -> u32 {
     let info = std::process::Command::new("xwininfo")
         .args(["-name", title])
         .output()
@@ -1243,7 +1243,7 @@ fn sine_editor_id(title: &str) -> u32 {
 }
 
 /// Send a press or release directly to the test plugin's embedded gain control.
-fn sine_editor_button(title: &str, x: i16, pressed: bool) {
+pub(crate) fn sine_editor_button(title: &str, x: i16, pressed: bool) {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
 
