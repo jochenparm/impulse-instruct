@@ -108,7 +108,8 @@ jobs:
       - &release_fixtures
         name: Release unit test storage
         if: always() && steps.fixtures.outcome == 'success'
-        run: sudo umount "$RUNNER_TEMP/km-unit" && rmdir "$RUNNER_TEMP/km-unit"
+        # A child of a killed mutant may still hold a fixture open on this disposable runner.
+        run: sudo umount --lazy "$RUNNER_TEMP/km-unit" && rmdir "$RUNNER_TEMP/km-unit"
 
   mutations:
     name: Mutations ${{ matrix.config }} ${{ matrix.shard }}
