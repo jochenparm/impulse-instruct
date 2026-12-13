@@ -25,11 +25,12 @@ fn ci_edit_midi_lanes() {
     });
     let tick = first["tick"].as_u64().unwrap();
     assert_eq!(tick % 240, 0);
-    let point = id(&format!("midi.0.{tick}"));
+    let point = |row: u8| id(&format!("midi.{row}.{tick}"));
     // The preview and the committed point share an id. Aim at a fresh paint
     // after the conductor reports the edit, including when its value moved.
-    let painted = |value: u64, shape: &str| {
-        let label = format!("CC 74 · {value} at tick {tick} · {shape}");
+    let painted = |row, lane: &str, value: u64, shape: &str| {
+        let point = point(row);
+        let label = format!("{lane} · {value} at tick {tick} · {shape}");
         let after = app.tree().frame;
         app.until(&label, 5.0, |a| {
             let tree = a.tree();
@@ -38,26 +39,27 @@ fn ci_edit_midi_lanes() {
                 .then(|| node.clone())
         })
     };
+    let cutoff = |value, shape| painted(0, "CC 74", value, shape);
     let initial = first["value"].as_u64().unwrap();
-    app.click_with(&painted(initial, "Linear"), "shift");
+    app.click_with(&cutoff(initial, "Linear"), "shift");
     app.until("a held value", 5.0, |_| {
         (events()[0]["shape"] == "step").then_some(())
     });
-    let held = painted(initial, "Step");
+    let held = cutoff(initial, "Step");
     app.drag(&held, 0.0, -13.0);
     let higher = app.until("a higher value on the same tick", 5.0, |_| {
         let event = &events()[0];
         let value = event["value"].as_u64()?;
         (event["tick"] == tick && value > initial).then_some(value)
     });
-    let moved = painted(higher, "Step");
+    let moved = cutoff(higher, "Step");
     assert!(moved.center().unwrap().1 < held.center().unwrap().1);
     app.right_click(&moved);
     app.until("remove the last event", 5.0, |a| {
-        (events().is_null() && a.tree().by_id(&point).is_none()).then_some(())
+        (events().is_null() && a.tree().by_id(&point(0)).is_none()).then_some(())
     });
     app.key("ctrl+z");
-    let restored = painted(higher, "Step");
+    let restored = cutoff(higher, "Step");
     let cc = json!({"kind":"cc","controller":74});
     let replace = || {
         command(
@@ -99,15 +101,20 @@ fn ci_edit_midi_lanes() {
     app.shot("midi-lanes");
     app.click(&find("midi.1.select"));
     app.click(&find("midi.1.Program"));
-    app.click(&find("midi.1"));
-    app.until("program changes always step", 5.0, |_| {
-        events()
-            .as_array()?
-            .iter()
-            .any(|e| e["lane"]["kind"] == "program" && e["shape"] == "step")
-            .then_some(())
+    let lane = app.until("the second lane edits programs", 5., |a| {
+        let tree = a.tree();
+        let lane = tree.by_id(&id("midi.1"))?;
+        (lane.name()? == "Edit program" && lane.bounds.is_some()).then(|| lane.clone())
     });
-    app.click(&find(&format!("midi.1.{tick}")));
+    app.click(&lane);
+    let program = app.until("program changes always step", 5.0, |_| {
+        let lane = events();
+        let point = lane.as_array()?.iter().find(|e| {
+            e["lane"]["kind"] == "program" && e["tick"] == tick && e["shape"] == "step"
+        })?;
+        point["value"].as_u64()
+    });
+    app.click(&painted(1, "program", program, "Step"));
     app.click(&find("midi.1.value"));
     app.key("ctrl+a");
     app.type_text("99");
