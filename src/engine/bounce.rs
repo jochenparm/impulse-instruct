@@ -271,7 +271,10 @@ pub fn render(
     progress: &dyn Fn(f32),
 ) -> Result<Rendered, String> {
     check(job)?;
-    let session = prepare(job.session.clone());
+    let mut session = prepare(job.session.clone());
+    if session.project.has_audio() {
+        session.project = crate::projects::media::at_rate(&session.project, job.sample_rate)?;
+    }
     let wanted = supervisor::wanted(&session.project, &Default::default()).len();
     if wanted == 0 && !session.project.has_audio() {
         return Err("nothing to bounce: no track plays a plugin".into());

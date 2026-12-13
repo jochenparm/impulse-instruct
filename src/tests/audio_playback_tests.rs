@@ -175,6 +175,20 @@ fn native_one_shots_fade_in_playback_order_and_leave_no_repeated_data() {
 }
 
 #[test]
+fn an_export_at_the_source_rate_uses_the_original_recording() {
+    let mut device = audio_song(false);
+    device.project = crate::projects::media::at_rate(&device.project, 44_100).unwrap();
+    let Some(rendered) = bounce(&job(device, 0, 4, 0.)) else {
+        return;
+    };
+    assert_eq!(rendered.master.len(), 100);
+    for (i, &sample) in rendered.master.iter().enumerate() {
+        let v = (101 - i) as f32;
+        assert_eq!(sample, [v / 512., -v / 1024.], "source frame {}", 101 - i);
+    }
+}
+
+#[test]
 fn live_audio_runs_on_its_own_mix_plan_and_survives_a_fader_change() {
     let (handle, ports, _thread) = conductor::spawn(audio_song(false), Box::new(|_| true));
     let (mut plans, plan_ports) = plan_rings();
