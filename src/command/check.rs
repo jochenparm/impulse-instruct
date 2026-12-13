@@ -266,6 +266,12 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
     if clip.len == 0 {
         return Err("it has no length".into());
     }
+    if let Some(audio) = &clip.audio {
+        audio.check(clip.len)?;
+        if !clip.notes.is_empty() || !clip.midi.is_empty() || clip.comp.is_some() {
+            return Err("an audio clip cannot contain MIDI or MIDI takes".into());
+        }
+    }
     if clip.next_note > ID_MAX {
         return Err(format!("the next note id is above {ID_MAX}"));
     }

@@ -10,6 +10,7 @@ use std::ops::Range;
 pub enum TrackKind {
     #[default]
     Midi,
+    Audio,
     Group,
 }
 
@@ -18,20 +19,34 @@ impl Track {
         self.kind == TrackKind::Midi
     }
 
+    pub fn is_audio(&self) -> bool {
+        self.kind == TrackKind::Audio
+    }
+
     pub fn is_group(&self) -> bool {
         self.kind == TrackKind::Group
     }
 
     pub(crate) fn check_kind(&self) -> Result<(), String> {
-        if self.is_group()
+        if self.is_group() && (!self.clips.is_empty() || !self.timeline.is_empty()) {
+            return Err("a group sums its members and cannot hold clips".into());
+        }
+        if !self.is_midi()
             && (self.instrument.is_some()
                 || self.midi_out.is_some()
                 || !self.drums.is_empty()
-                || !self.clips.is_empty()
-                || !self.timeline.is_empty()
                 || self.inserts.iter().any(|i| i.midi_effect))
         {
-            return Err("a group sums its members and accepts only audio effects".into());
+            return Err(
+                "only a MIDI track accepts instruments, MIDI effects and MIDI output".into(),
+            );
+        }
+        if self
+            .clips
+            .iter()
+            .any(|clip| self.is_audio() != clip.audio.is_some())
+        {
+            return Err("audio and MIDI clips need matching tracks".into());
         }
         Ok(())
     }

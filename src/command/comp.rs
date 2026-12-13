@@ -74,6 +74,7 @@ pub(super) fn record(
         next_note: last.notes.len() as u32 + 1,
         notes: last.notes.clone(),
         midi: last.midi.clone(),
+        audio: None,
         comp: Some(Arc::new(Comp {
             takes,
             picks: Vec::new(),

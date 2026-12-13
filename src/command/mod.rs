@@ -1073,6 +1073,9 @@ fn edit_content(
     f: impl FnOnce(&Clip) -> Result<Clip, Refusal>,
 ) -> Result<Project, Refusal> {
     edit_clip(project, author, id, |clip| {
+        if clip.audio.is_some() {
+            return invalid(format!("{id} needs an audio edit"));
+        }
         if clip.comp.is_some() {
             return invalid(format!(
                 "flatten {id} before editing its length, notes or MIDI"
@@ -1390,6 +1393,7 @@ pub fn apply(
                 len: len as u32,
                 notes: Arc::new(Vec::new()),
                 next_note: 1,
+                audio: None,
                 comp: None,
                 automation: Vec::new(),
                 midi: Default::default(),

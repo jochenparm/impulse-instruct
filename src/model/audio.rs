@@ -1,0 +1,131 @@
+//! Source coordinates stay in the original file's frames across device changes.
+mod peaks;
+pub use peaks::Peaks;
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+impl super::Project {
+    pub fn has_audio(&self) -> bool {
+        self.tracks.iter().any(|t| t.is_audio())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pcm {
+    pub sample_rate: u32,
+    pub samples: Vec<[f32; 2]>,
+    pub peaks: Peaks,
+}
+
+impl Pcm {
+    pub fn new(sample_rate: u32, samples: Vec<[f32; 2]>) -> Self {
+        Self {
+            sample_rate,
+            peaks: Peaks::new(&samples),
+            samples,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MediaRef {
+    pub sha256: String,
+    pub ext: String,
+    pub frames: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    #[serde(skip)]
+    pub(crate) pcm: Option<Arc<Pcm>>,
+}
+
+// Session-local buffers are independent of project history and file identity.
+impl PartialEq for MediaRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256
+            && self.ext == other.ext
+            && self.frames == other.frames
+            && self.sample_rate == other.sample_rate
+            && self.channels == other.channels
+    }
+}
+
+impl MediaRef {
+    pub fn pcm(&self) -> Option<&Arc<Pcm>> {
+        self.pcm.as_ref()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        {
+            return Err("invalid media digest".into());
+        }
+        if !matches!(self.ext.as_str(), "wav" | "aiff" | "flac") {
+            return Err("expected WAV, AIFF or FLAC media".into());
+        }
+        if self.frames == 0 || self.sample_rate == 0 || !matches!(self.channels, 1 | 2) {
+            return Err("expected non-empty mono or stereo audio with a sample rate".into());
+        }
+        Ok(())
+    }
+
+    pub fn at_rate(&self, frame: u64, rate: u32) -> usize {
+        let from = u128::from(self.sample_rate.max(1));
+        let scaled = (u128::from(frame) * u128::from(rate) + from / 2) / from;
+        usize::try_from(scaled).unwrap_or(usize::MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Fade {
+    pub ticks: u32,
+    pub curve: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AudioClip {
+    pub media: MediaRef,
+    pub start: u64,
+    pub end: u64,
+    pub gain: f32,
+    pub reverse: bool,
+    pub looped: bool,
+    pub fade_in: Fade,
+    pub fade_out: Fade,
+}
+
+impl AudioClip {
+    pub fn new(media: MediaRef) -> Self {
+        Self {
+            start: 0,
+            end: media.frames,
+            media,
+            gain: 1.,
+            reverse: false,
+            looped: true,
+            fade_in: Fade::default(),
+            fade_out: Fade::default(),
+        }
+    }
+
+    pub fn check(&self, len: u32) -> Result<(), String> {
+        self.media.check()?;
+        if self.start >= self.end || self.end > self.media.frames {
+            return Err("audio trim must be within its source".into());
+        }
+        if !self.gain.is_finite() || self.gain < 0. {
+            return Err("clip gain must be a nonnegative linear level".into());
+        }
+        if [self.fade_in, self.fade_out]
+            .iter()
+            .any(|f| f.ticks > len || !(-1.0..=1.0).contains(&f.curve))
+        {
+            return Err("audio fades must fit the clip with a curve between -1 and 1".into());
+        }
+        Ok(())
+    }
+}

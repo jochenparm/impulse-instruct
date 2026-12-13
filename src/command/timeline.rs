@@ -175,6 +175,9 @@ pub(super) fn join(
         ));
     }
     let t = project.track(track).expect("a track found before");
+    if t.is_audio() {
+        return invalid("join requires MIDI placements");
+    }
     let joined = &t.timeline[first..=last];
     let len = joined[joined.len() - 1].end() - from;
     if len > MAX_CLIP_TICKS {
@@ -217,6 +220,7 @@ pub(super) fn join(
         name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| numbered(&c.name, &t.clips)),
         len,
         next_note: notes.len() as u32 + 1,
+        audio: None,
         comp: None,
         notes: Arc::new(notes),
         automation: Vec::new(),

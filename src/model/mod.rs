@@ -15,6 +15,8 @@ mod automation;
 mod writing;
 pub use automation::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
 pub use writing::{AutomationArm, AutomationPass};
+pub mod audio;
+pub use audio::AudioClip;
 mod comp;
 mod groups;
 mod signal;
@@ -151,6 +153,9 @@ pub struct Clip {
     /// Original passes behind the notes and expression heard in this clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp: Option<Arc<Comp>>,
+    /// Source frames and edits. The audio itself lives outside project history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Arc<AudioClip>>,
 }
 
 impl Clip {
