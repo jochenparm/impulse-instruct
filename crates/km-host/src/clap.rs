@@ -732,7 +732,19 @@ impl Backend for ClapBackend {
         self.edits.collect();
         self.edits.receiver = Some(consumer);
         let channels = |ports: &[Vec<Vec<f32>>]| ports.iter().map(Vec::len).sum();
+        // The main port comes first. Keep other auxiliary inputs silent.
+        let key = if self.desc.is_instrument || self.desc.is_midi_effect {
+            None
+        } else {
+            inputs
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, port)| matches!(port.len(), 1 | 2).then_some(i))
+        };
+        let key_channels = key.map_or(0, |i| inputs[i].len() as u8);
         let processor = ClapProcessor {
+            key,
             batch: flush::Batch::default(),
             plugin: plugin.into(),
             is_instrument: self.desc.is_instrument,
@@ -749,7 +761,7 @@ impl Backend for ClapBackend {
             params: self.params,
         };
         let activated = Activated {
-            key_channels: 0,
+            key_channels,
             latency: self.reported_latency,
             tail,
         };
@@ -993,6 +1005,7 @@ impl Drop for ClapBackend {
 // ── audio-thread half ───────────────────────────────────────────────────────
 
 struct ClapProcessor {
+    key: Option<usize>,
     batch: flush::Batch,
     plugin: PluginAudioProcessor<KmHost>,
     is_instrument: bool,
@@ -1132,6 +1145,12 @@ impl ClapProcessor {
         {
             for (channel, input) in main.iter_mut().zip(block.input) {
                 channel[..frames].copy_from_slice(&input[..frames]);
+            }
+        }
+        if let Some(i) = self.key {
+            let mono = self.inputs[i].len() == 1;
+            for (ch, out) in self.inputs[i].iter_mut().enumerate() {
+                crate::backend::copy_key(&mut out[..frames], block.key, mono, ch);
             }
         }
         let inputs = self

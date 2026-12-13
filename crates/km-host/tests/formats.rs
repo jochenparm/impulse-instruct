@@ -138,12 +138,42 @@ fn event(offset: u32, kind: u16, key_or_id: u32, value: f64) -> Event {
     }
 }
 
+#[test]
+fn clap_sidechain_reaches_the_insert_before_its_latency() {
+    let (helper, _) = Plugin::Clap.load_id("kapellmeister.test.delay");
+    let mut s = Session::activate(Plugin::Clap, helper, 256);
+    // SAFETY: the app owns the samples until the first cycle starts.
+    unsafe {
+        let input = &mut *s.chain.buffer_ptr(0);
+        input[0][9] = 0.5;
+        input[1][9] = -0.5;
+        input[0][10] = 0.75;
+        let key = &mut *s.chain.stages[0].key_ptr();
+        key[0][9] = -0.75;
+        key[1][9] = 0.25;
+        key[1][10] = 1.;
+    }
+    let [l, r] = s.run(&[]);
+    assert_eq!((l[109], r[109]), (0.125, -0.375));
+    assert_eq!((l[110], r[110]), (0.75, 0.));
+    assert_eq!(s.key_channels, 2);
+    // SAFETY: run waited for the previous cycle. Keep the main samples intact.
+    unsafe {
+        for ch in &mut *s.chain.stages[0].key_ptr() {
+            ch[..256].fill(0.);
+        }
+    }
+    let [l, r] = s.run(&[]);
+    assert_eq!((l[109], r[109]), (0.5, -0.5));
+}
+
 /// A helper whose plugin is the last stage of a chain.
 struct Session {
     plugin: Plugin,
     helper: HelperClient,
     chain: Chain,
     chain_fd: OwnedFd,
+    key_channels: u8,
     frames: usize,
     cycle: u32,
 }
@@ -157,11 +187,11 @@ impl Session {
     fn activate(plugin: Plugin, mut helper: HelperClient, frames: usize) -> Session {
         let (chain, chain_fd) = Chain::create().unwrap();
         let reply = helper.activate(RATE, frames as u32, 0, None, chain_fd.as_fd());
-        assert!(
-            matches!(reply, Ok(Reply::Activated { .. })),
-            "{plugin:?}: {reply:?}"
-        );
+        let Ok(Reply::Activated { key_channels, .. }) = reply else {
+            panic!("{plugin:?}: {reply:?}")
+        };
         Session {
+            key_channels,
             plugin,
             helper,
             chain,
