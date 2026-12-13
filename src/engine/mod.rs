@@ -531,15 +531,30 @@ impl Engine {
             {
                 self.missed += 1;
             }
-            for c in 0..2 {
-                let source: &[f32] = match ran {
+            let silence = [&[0.0; MAX_FRAMES][..frames]; 2];
+            let source = match ran {
+                Some((chain, Some(index))) => {
                     // SAFETY: the chain just finished and is idle.
-                    Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
-                    Some((_, None)) => &[],
-                    None => input.map_or(&[], |i| i[c]),
-                };
-                post[c][..frames].fill(0.0);
-                for (p, s) in post[c][..frames].iter_mut().zip(source) {
+                    let output = unsafe { chain.output(index) };
+                    [&output[0][..frames], &output[1][..frames]]
+                }
+                Some((_, None)) => silence,
+                None => input.unwrap_or(silence),
+            };
+            if let Some(delay) = &mut strip.pre_delay {
+                let [l, r] = near;
+                let [a, b] = far;
+                delay.run(
+                    source,
+                    [&mut l[..frames], &mut r[..frames]],
+                    [&mut a[..frames], &mut b[..frames]],
+                );
+                BusStrip::feed(buses, &strip.pre_sends, [&l[..frames], &r[..frames]]);
+            } else {
+                BusStrip::feed(buses, &strip.pre_sends, source);
+            }
+            for c in 0..2 {
+                for (p, s) in post[c][..frames].iter_mut().zip(source[c]) {
                     *p = s * strip.gains[c];
                 }
             }
@@ -559,15 +574,11 @@ impl Engine {
             if share && let Some(ring) = &strip.stem {
                 ring.write(&far[0][..frames], &far[1][..frames]);
             }
-            for &(at, level) in &strip.sends {
-                if let Some(bus) = buses.get_mut(at) {
-                    for (input, near) in bus.input.iter_mut().zip(near.iter()) {
-                        for (b, n) in input[..frames].iter_mut().zip(&near[..frames]) {
-                            *b += n * level;
-                        }
-                    }
-                }
-            }
+            BusStrip::feed(
+                buses,
+                &strip.post_sends,
+                [&near[0][..frames], &near[1][..frames]],
+            );
             for (m, f) in left[..frames].iter_mut().zip(&far[0][..frames]) {
                 *m += f;
             }

@@ -264,12 +264,18 @@ pub enum Command {
         pan: Option<f32>,
         mute: Option<bool>,
     },
-    /// Send the track, after its fader, to a bus at `level` (linear
-    /// 0..=2); no level removes the send.
+    /// Connect a send or change its level (linear 0..=2). New sends are
+    /// post-fader. Omit the level to disconnect.
     SetSend {
         track: TrackId,
         bus: BusId,
         level: Option<f32>,
+    },
+    /// Take an existing send before or after the track's gain and pan.
+    SetSendTap {
+        track: TrackId,
+        bus: BusId,
+        tap: crate::model::SendTap,
     },
     /// Adjust the level of a send that is still connected at apply time.
     #[schemars(skip)]
@@ -1855,6 +1861,7 @@ pub fn apply(
         | Command::RenameBus { .. }
         | Command::SetBusMix { .. }
         | Command::SetSend { .. }
+        | Command::SetSendTap { .. }
         | Command::SetSendLevel { .. }
         | Command::SetMasterGain { .. }
         | Command::SetModulator { .. }

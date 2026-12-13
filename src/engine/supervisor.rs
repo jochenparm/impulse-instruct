@@ -467,20 +467,28 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
     let strips = tracks
         .into_iter()
         .map(|(t, chain, own, pcm)| {
-            let sends = t
-                .sends
-                .iter()
-                .filter_map(|s| {
-                    let at = project.buses.iter().position(|b| b.id == s.bus)?;
-                    Some((at, s.level))
-                })
-                .collect();
+            let mut pre_sends = Vec::new();
+            let mut post_sends = Vec::new();
+            for s in &t.sends {
+                let Some(at) = project.buses.iter().position(|b| b.id == s.bus) else {
+                    continue;
+                };
+                match s.tap {
+                    crate::model::SendTap::Pre if t.mix.audible(any_solo) => {
+                        pre_sends.push((at, s.level))
+                    }
+                    crate::model::SendTap::Pre => {}
+                    crate::model::SendTap::Post => post_sends.push((at, s.level)),
+                }
+            }
             let near = track_latency - own;
             Strip {
                 track: t.id,
                 chain,
                 gains: t.mix.channel_gains(any_solo),
-                sends,
+                pre_sends,
+                post_sends,
+                pre_delay: (near != 0 && !t.sends.is_empty()).then(|| Delay::new(near, near)),
                 delay: Delay::new(near, near + bus_latency),
                 listen: ring(ListenPoint::Track(t.id)),
                 stem: stem(ListenPoint::Track(t.id)),
@@ -3512,10 +3520,15 @@ fn plan_inputs(
             .collect()
     };
     for t in &project.tracks {
-        let sends: Vec<_> = t.sends.iter().map(|s| (s.bus, s.level.to_bits())).collect();
+        let sends: Vec<_> = t
+            .sends
+            .iter()
+            .map(|s| (s.bus, s.level.to_bits(), s.tap))
+            .collect();
         (
             t.id,
             t.instrument.as_ref().map(|i| i.bypass),
+            t.mix.audible(any_solo),
             bits(t.mix.channel_gains(any_solo)),
         )
             .hash(&mut h);

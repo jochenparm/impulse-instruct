@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{Author, Command, Created, Refusal, edit_clip, edit_track, invalid, writable_track};
 use crate::model::{
     Automation, Bus, BusId, Insert, InsertId, LockTarget, MAX_INSERTS, ModTarget, Modulation,
-    Project, StripMix, StripRef,
+    Project, Send, StripMix, StripRef, TrackId,
 };
 
 /// Linear gains a fader, send or the master may take.
@@ -122,6 +122,23 @@ fn add_effect(
         Ok(())
     })?;
     Ok((project, Some(Created::Insert(id))))
+}
+
+fn edit_send(
+    project: Project,
+    author: &Author,
+    track: TrackId,
+    bus: BusId,
+    edit: impl FnOnce(&mut Send),
+) -> Result<Project, Refusal> {
+    writable_track(&project, author, track)?;
+    edit_track(project, track, |mut t| {
+        let Some(send) = t.sends.iter_mut().find(|s| s.bus == bus) else {
+            return invalid(format!("there is no send from {track} to {bus}"));
+        };
+        edit(send);
+        Ok(t)
+    })
 }
 
 /// Apply one of the mixer's commands.
@@ -254,7 +271,7 @@ pub(super) fn apply(
                     if let Some(send) = t.sends.iter_mut().find(|s| s.bus == *bus) {
                         send.level = *level;
                     } else {
-                        t.sends.push(crate::model::Send::new(*bus, *level));
+                        t.sends.push(Send::new(*bus, *level));
                     }
                     t.sends.sort_by_key(|s| s.bus);
                 } else {
@@ -263,16 +280,12 @@ pub(super) fn apply(
                 Ok(t)
             })?;
         }
+        Command::SetSendTap { track, bus, tap } => {
+            project = edit_send(project, author, *track, *bus, |s| s.tap = *tap)?;
+        }
         Command::SetSendLevel { track, bus, level } => {
-            writable_track(&project, author, *track)?;
             check_gain(*level)?;
-            project = edit_track(project, *track, |mut t| {
-                let Some(send) = t.sends.iter_mut().find(|s| s.bus == *bus) else {
-                    return invalid(format!("there is no send from {track} to {bus}"));
-                };
-                send.level = *level;
-                Ok(t)
-            })?;
+            project = edit_send(project, author, *track, *bus, |s| s.level = *level)?;
         }
         Command::SetMasterGain { gain } => {
             check_gain(*gain)?;

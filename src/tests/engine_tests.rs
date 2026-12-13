@@ -627,10 +627,17 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     assert_eq!(delays, [(110, 160), (0, 50)]);
     let stages = &plan.strips[1].chain.as_ref().unwrap().stages;
     assert_eq!(stages.len(), 2, "bypassed: left out");
-    assert_eq!(plan.strips[1].sends, [(0, 0.5)]);
+    assert_eq!(plan.strips[1].post_sends, [(0, 0.5)]);
     assert_eq!((plan.buses[0].delay.near, plan.buses[0].delay.far), (0, 0));
     assert!(plan.master.chain.is_some());
     assert_eq!(plan.latency, 110 + 50 + 7);
+    std::sync::Arc::make_mut(&mut project.tracks[0]).mix.solo = true;
+    std::sync::Arc::make_mut(&mut project.tracks[1]).sends[0].tap = crate::model::SendTap::Pre;
+    let plan = supervisor::mix_plan(&project, &chains, &Default::default(), &Default::default());
+    assert!(
+        plan.strips[1].pre_sends.is_empty(),
+        "another track is soloed"
+    );
 }
 
 fn found(path: &str, mtime: u64) -> Found {

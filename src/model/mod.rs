@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 pub use mixer::{
     AutoPoint, Automation, Bus, BusId, Insert, InsertId, MAX_INSERTS, Master, ParamTarget, Send,
-    StripRef,
+    SendTap, StripRef,
 };
 
 use schemars::JsonSchema;
@@ -311,7 +311,7 @@ pub struct Track {
     /// Effects after the instrument, in order.
     #[serde(default)]
     pub inserts: Vec<Insert>,
-    /// To buses, after the fader.
+    /// Connections to return buses.
     #[serde(default)]
     pub sends: Vec<Send>,
     pub clips: Vec<Arc<Clip>>,
