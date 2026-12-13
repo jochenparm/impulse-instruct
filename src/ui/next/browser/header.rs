@@ -33,7 +33,10 @@ impl Browser {
                     "Search the library",
                     Icon::Search,
                 )
-                .on_hover_text("Search the library (Ctrl+F)")
+                .on_hover_text(format!(
+                    "Search the library ({})",
+                    kit::shortcuts::LIBRARY_SEARCH.keycap(ui.ctx())
+                ))
                 .clicked()
                 {
                     self.focus_search = true;
@@ -67,14 +70,15 @@ impl Browser {
             && !dialog
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
-                    || (open && i.consume_shortcut(&kit::shortcuts::SEARCH.key))
+                kit::shortcuts::LIBRARY_SEARCH.consume_exact(i)
+                    || (open && kit::shortcuts::SEARCH.consume_exact(i))
             });
         self.focus_search |= requested;
         requested
     }
 
     pub(super) fn search(&mut self, ui: &mut Ui) {
+        let keys = kit::shortcuts::LIBRARY_SEARCH.keycap(ui.ctx());
         let search = egui::Frame::new()
             .fill(tokens::GROUND)
             .corner_radius(tokens::RADIUS_PILL)
@@ -87,7 +91,7 @@ impl Browser {
                     ui.set_min_height(tokens::LIBRARY_SEARCH_HEIGHT);
                     ui.label(Icon::Search.text().color(tokens::TEXT_MUTED));
                     let width = (ui.available_width()
-                        - kit::keycap_width(ui, "Ctrl F")
+                        - kit::keycap_width(ui, &keys)
                         - ui.spacing().item_spacing.x)
                         .max(tokens::SPACE_MD);
                     let input = ui
@@ -102,7 +106,7 @@ impl Browser {
                                 .desired_width(width),
                         )
                         .accessible_name("Search the library");
-                    if kit::keycap(ui, "Ctrl F")
+                    if kit::keycap(ui, &keys)
                         .interact(egui::Sense::click())
                         .clicked()
                     {
@@ -302,6 +306,40 @@ mod tests {
     use super::*;
     use crate::ui::next::screen_tests::{Screen, press, release};
     use egui::accesskit::Toggled::{False, True};
+
+    #[test]
+    fn only_exact_library_shortcuts_take_a_key_press() {
+        use egui::{Event, Key, Modifiers as Mods};
+        for (key, modifiers, open, expected) in [
+            (Key::F, Mods::COMMAND, false, true),
+            (Key::F, Mods::COMMAND.plus(Mods::SHIFT), false, false),
+            (Key::F, Mods::COMMAND.plus(Mods::ALT), true, false),
+            (Key::F, Mods::NONE, true, false),
+            (Key::Slash, Mods::NONE, false, false),
+            (Key::Slash, Mods::NONE, true, true),
+            (Key::Slash, Mods::SHIFT, true, false),
+            (Key::Slash, Mods::ALT, true, false),
+        ] {
+            let screen = Screen::new(vec2(tokens::BROWSER_WIDTH, 480.0));
+            let mut browser = Browser::default();
+            let press = Event::Key {
+                key,
+                modifiers,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+            };
+            screen.frame(vec![press.clone()], |ui| {
+                assert_eq!(
+                    browser.search_requested(ui, open, false),
+                    expected,
+                    "{press:?}"
+                );
+                assert_eq!(browser.focus_search, expected);
+                assert_eq!(ui.input(|i| i.events.contains(&press)), !expected);
+            });
+        }
+    }
 
     #[test]
     fn each_release_has_one_active_kind_and_its_matching_heading() {
