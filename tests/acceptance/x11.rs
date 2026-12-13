@@ -21,13 +21,33 @@ pub struct Display {
 
 const SHIFT: u32 = 0xffe1;
 
-/// A point in a plugin window and its expected RGB colour.
-pub type PanelPixel = ((i32, i32), [u8; 3]);
+/// A point on the editor background and one on a control, with their RGB colours.
+pub type Panel = [((i32, i32), [u8; 3]); 2];
 
 /// X11 pads each RGB pixel to four bytes. Only visible changes count.
 fn has_multiple_colours(data: &[u8]) -> bool {
     let pixels = data.as_chunks::<4>().0;
     pixels.windows(2).any(|pair| pair[0][..3] != pair[1][..3])
+}
+
+fn check_panel(data: &[u8], width: u16, origin: (i32, i32), panel: Panel) {
+    assert!(has_multiple_colours(data), "plugin panel is blank");
+    let pixels = data.as_chunks::<4>().0;
+    let height = pixels.len() / usize::from(width);
+    for ((px, py), expected) in panel {
+        let (col, row) = (origin.0 + px, origin.1 + py);
+        assert!(
+            (0..i32::from(width)).contains(&col) && (0..height as i32).contains(&row),
+            "plugin panel is outside the screenshot"
+        );
+        let index = row as usize * usize::from(width) + col as usize;
+        let [b, g, r, _] = pixels[index];
+        assert_eq!(
+            [r, g, b],
+            expected,
+            "plugin panel is covered or unpainted at ({px}, {py})"
+        );
+    }
 }
 
 impl Display {
@@ -307,7 +327,7 @@ impl Display {
 
     /// The window's pixels as a PNG, as far as it is on the screen (and
     /// with whatever covers it, as a user would see it).
-    pub fn screenshot(&self, win: Window, path: &Path, panel: Option<PanelPixel>) {
+    pub fn screenshot(&self, win: Window, path: &Path, panel: Option<Panel>) {
         let setup = self.conn.setup();
         assert_eq!(setup.image_byte_order, ImageOrder::LSB_FIRST);
         let screen = &setup.roots[0];
@@ -345,20 +365,8 @@ impl Display {
             .expect("the window's pixels");
         // Check the very frame going to disk. An earlier sample can miss
         // another window coming to the front between the wait and capture.
-        if let Some(((px, py), expected)) = panel {
-            let (col, row) = (left + px - x, top + py - y);
-            assert!(
-                (0..i32::from(w)).contains(&col) && (0..i32::from(h)).contains(&row),
-                "plugin panel is outside the screenshot"
-            );
-            let index = row as usize * usize::from(w) + col as usize;
-            let [b, g, r, _] = image.data.as_chunks::<4>().0[index];
-            assert_eq!(
-                [r, g, b],
-                expected,
-                "plugin panel is covered at ({px}, {py})"
-            );
-            assert!(has_multiple_colours(&image.data), "plugin panel is blank");
+        if let Some(panel) = panel {
+            check_panel(&image.data, w, (left - x, top - y), panel);
         }
         let rgb: Vec<u8> = image
             .data
@@ -536,6 +544,14 @@ mod tests {
         assert!(!has_multiple_colours(&pixels));
         pixels[10] += 1;
         assert!(has_multiple_colours(&pixels));
+    }
+
+    #[test]
+    #[should_panic(expected = "covered or unpainted at (2, 0)")]
+    fn a_meter_on_an_otherwise_blank_panel_is_not_the_slider() {
+        let grey = [205, 206, 212];
+        let pixels = [212, 206, 205, 0, 0, 0, 0, 0, 212, 206, 205, 0];
+        check_panel(&pixels, 3, (0, 0), [((0, 0), grey), ((2, 0), [0, 0, 0])]);
     }
 
     #[test]
