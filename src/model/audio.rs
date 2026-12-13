@@ -1,6 +1,10 @@
 //! Source coordinates stay in the original file's frames across device changes.
 mod peaks;
 pub use peaks::Peaks;
+mod rhythm;
+pub use rhythm::Rhythm;
+mod warp;
+pub use warp::{Warp, WarpMarker, WarpMode, Warped};
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -39,15 +43,29 @@ pub struct Pcm {
     pub sample_rate: u32,
     pub samples: Vec<[f32; 2]>,
     pub peaks: Peaks,
+    /// Analysis always describes the original file, even at a different output rate.
+    pub rhythm: Arc<Rhythm>,
     pub(crate) original: Option<Arc<Pcm>>,
 }
 
 impl Pcm {
     pub fn new(sample_rate: u32, samples: Vec<[f32; 2]>) -> Self {
+        let rhythm = Arc::new(Rhythm::analyze(&samples, sample_rate));
+        Self {
+            sample_rate,
+            rhythm,
+            peaks: Peaks::new(&samples),
+            original: None,
+            samples,
+        }
+    }
+
+    pub(crate) fn converted(sample_rate: u32, samples: Vec<[f32; 2]>, original: Arc<Self>) -> Self {
         Self {
             sample_rate,
             peaks: Peaks::new(&samples),
-            original: None,
+            rhythm: original.rhythm.clone(),
+            original: Some(original),
             samples,
         }
     }
@@ -123,6 +141,8 @@ pub struct AudioClip {
     pub looped: bool,
     pub fade_in: Fade,
     pub fade_out: Fade,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<Warp>,
 }
 
 impl AudioClip {
@@ -136,11 +156,15 @@ impl AudioClip {
             looped: true,
             fade_in: Fade::default(),
             fade_out: Fade::default(),
+            warp: None,
         }
     }
 
     pub fn check(&self, len: u32) -> Result<(), String> {
         self.media.check()?;
+        if let Some(warp) = &self.warp {
+            warp.check(&self.media)?;
+        }
         if self.start >= self.end || self.end > self.media.frames {
             return Err("audio trim must be within its source".into());
         }
