@@ -79,7 +79,8 @@ pub(super) struct Path {
 impl Path {
     pub fn align(&self, chain: &mut Option<ChainPlan>) {
         if let Some(c) = chain {
-            c.align(self.input, self.hold);
+            let track = matches!(self.node, Some(Node::Track(_)));
+            c.align(track.then_some(self.input), self.hold);
         }
     }
 }

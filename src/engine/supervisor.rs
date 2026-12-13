@@ -1424,6 +1424,22 @@ impl Slot {
         }
     }
 
+    // Compensation buffers are sized from this value, including after a
+    // live latency change. Reject an unusable report before building a plan.
+    fn check_latency(&mut self, sample_rate: u32) -> bool {
+        const LIMIT_SECONDS: u32 = 5;
+        if self.latency <= sample_rate.saturating_mul(LIMIT_SECONDS) {
+            return true;
+        }
+        let message = format!(
+            "Plugin reported {} frames of latency at {sample_rate} Hz. The limit is {LIMIT_SECONDS} seconds. Reduce its latency setting and reload.",
+            self.latency
+        );
+        self.down(SlotState::Failed, &message);
+        self.latency = 0;
+        false
+    }
+
     /// Stop the helper; the plugin leaves its chain.
     fn down(&mut self, state: SlotState, why: &str) {
         log::warn!("engine: {}: {why}", self.name);
@@ -2657,6 +2673,10 @@ impl State {
                 key_channels,
                 initial,
             }) => {
+                slot.latency = latency;
+                if !slot.check_latency(self.config.sample_rate) {
+                    return;
+                }
                 slot.initial = initial;
                 log::info!(
                     "engine: {} runs{}",
@@ -2674,7 +2694,6 @@ impl State {
                 slot.helper = Some(helper);
                 slot.stage = Some(stage);
                 slot.key_channels = key_channels;
-                slot.latency = latency;
                 slot.realtime = realtime;
                 slot.loaded_at = Some(Instant::now());
                 slot.applied.clear();
@@ -2717,6 +2736,7 @@ impl State {
                     slot.key_channels = key_channels;
                     slot.latency = latency;
                     slot.realtime = realtime;
+                    slot.check_latency(rate);
                 }
                 _ => slot.down(SlotState::Crashed, "could not restart with its chain"),
             }
@@ -2810,6 +2830,10 @@ impl State {
                 self.failed_editor_controls.remove(key);
             }
             slot.apply_notices(*key, &self.conductor, view, now);
+            if !slot.check_latency(self.config.sample_rate) {
+                rebuild.insert(slot.strip);
+                continue;
+            }
             if let Some(since) = slot.dirty_since.filter(|since| since.elapsed() >= QUIET)
                 && slot.parameters.project_applied()
                 && epoch == view.epoch()
@@ -3890,6 +3914,32 @@ mod settled_tests {
             },
         );
         track
+    }
+
+    #[test]
+    fn high_latency_is_rate_relative_and_an_invalid_notice_retires_the_helper() {
+        let Some(mut slot) = sine_slot() else { return };
+        slot.latency = 66_560;
+        assert!(slot.check_latency(44_100));
+        slot.latency = 5 * 96_000;
+        assert!(slot.check_latency(96_000));
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = add_test_instrument(&handle, &slot);
+        slot.helper()
+            .unwrap()
+            .notices
+            .push_back(Notice::LatencyChanged { samples: u32::MAX });
+        slot.apply_notices(
+            SlotKey::Instrument { track },
+            &handle,
+            &handle.view(),
+            Instant::now(),
+        );
+        assert!(!slot.check_latency(96_000));
+        assert_eq!(slot.state, SlotState::Failed);
+        assert!(slot.helper.is_none());
+        assert_eq!(slot.latency, 0);
+        assert!(slot.message.unwrap().contains("5 seconds"));
     }
 
     #[test]
