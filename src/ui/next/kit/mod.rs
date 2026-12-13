@@ -354,7 +354,13 @@ pub fn more_filters(ui: &mut Ui) -> Response {
     })
 }
 
-fn selection(ui: &mut Ui, id: &str, name: &str, text: egui::RichText, selected: bool) -> Response {
+pub(super) fn selection(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    text: egui::RichText,
+    selected: bool,
+) -> Response {
     let (ink, fill) = if selected {
         (tokens::GROUND, tokens::TEXT)
     } else {
