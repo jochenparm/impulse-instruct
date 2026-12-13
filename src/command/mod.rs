@@ -686,6 +686,10 @@ pub enum Command {
     SetLoopRegion {
         region: Option<LoopRegion>,
     },
+    /// Enable or disable Timeline looping without moving its punch range.
+    SetLoopEnabled {
+        enabled: bool,
+    },
     AppendSection {
         scene: SceneId,
         bars: u16,
@@ -724,6 +728,10 @@ pub enum Command {
     RecordScene {
         scene: Option<SceneId>,
     },
+    /// Record armed tracks at the Timeline playhead. Omit start to finish.
+    RecordTimeline {
+        start: Option<crate::model::TimelineRecord>,
+    },
 }
 
 impl Command {
@@ -754,6 +762,7 @@ impl Command {
                 | Command::SetRecordSettings { .. }
                 | Command::AuditionTake { .. }
                 | Command::RecordScene { .. }
+                | Command::RecordTimeline { .. }
         )
     }
 }
@@ -1089,6 +1098,7 @@ pub fn apply(
         }
         perf.end_audition();
     }
+    let timeline = perf.timeline_pass.clone();
     let mut created = None;
     match cmd {
         Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
@@ -1768,7 +1778,16 @@ pub fn apply(
             if region.is_some_and(|r| r.start >= r.end) {
                 return invalid("the loop end must follow the start");
             }
+            if region.is_none() || project.loop_region.is_none() {
+                project.loop_disabled = false;
+            }
             project.loop_region = *region;
+        }
+        Command::SetLoopEnabled { enabled } => {
+            if project.loop_region.is_none() {
+                return invalid("draw a loop range on the Timeline first");
+            }
+            project.loop_disabled = !enabled;
         }
         Command::AppendSection { scene, bars } => {
             timeline::append(&mut project, author, *scene, *bars)?;
@@ -1821,7 +1840,8 @@ pub fn apply(
         | Command::ArmTrack { .. }
         | Command::SetRecordInput { .. }
         | Command::SetRecordSettings { .. }
-        | Command::RecordScene { .. } => {
+        | Command::RecordScene { .. }
+        | Command::RecordTimeline { .. } => {
             recording::apply(&project, &mut perf, cmd, author, at_tick)?
         }
         Command::AddInsert { .. }
@@ -1893,6 +1913,25 @@ pub fn apply(
                 return invalid("only the user may stop recording");
             }
             perf.scene_pass = None;
+        }
+    }
+    if let Some(pass) = timeline {
+        if !pass.matches(&project) {
+            return invalid("finish recording before changing its Timeline or punch range");
+        }
+        if !perf.playing
+            || matches!(
+                cmd,
+                Command::PlaySong | Command::PlayTimeline | Command::LaunchScene { .. }
+            )
+            || perf.song.as_ref().is_none_or(|s| {
+                !s.timeline || s.overrides.iter().any(|id| pass.tracks.contains_key(id))
+            })
+        {
+            if author.automated() {
+                return invalid("only the user may stop recording");
+            }
+            perf.timeline_pass = None;
         }
     }
     // Launching a scene or a song can start a take just as Play can.

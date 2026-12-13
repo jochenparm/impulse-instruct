@@ -1,12 +1,15 @@
 //! One clock and one undoable edit for all tracks of a recording pass.
 
+mod timeline;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::command::{At, Author, Command, MAX_CLIP_TICKS, NoteSpec, Session, Transaction};
 use crate::model::routing::Msg;
 use crate::model::{
-    ClipId, Meter, MidiLane, MidiPoint, MidiShape, Project, ScenePass, TrackId, bar_ticks,
+    ClipId, Meter, MidiLane, MidiPoint, MidiShape, Project, ScenePass, TimelinePass, TrackId,
+    bar_ticks,
 };
 
 /// Notes as they were played: start, end, key, velocity (ticks may be
@@ -34,6 +37,7 @@ pub struct Recording {
 pub(crate) enum Destination {
     Studio(TrackId, Arc<()>),
     Scene(Arc<ScenePass>),
+    Timeline(Arc<TimelinePass>),
 }
 
 impl Destination {
@@ -43,6 +47,7 @@ impl Destination {
                 .track(*track)
                 .is_some_and(|t| Arc::ptr_eq(&t.allocation, owner)),
             Self::Scene(pass) => pass.matches(project),
+            Self::Timeline(pass) => pass.matches(project),
         }
     }
 }
@@ -51,7 +56,13 @@ impl Destination {
 #[derive(Clone, Debug)]
 pub struct FinishedPass {
     destination: Destination,
-    recordings: Vec<Recording>,
+    recordings: Vec<Capture>,
+}
+
+#[derive(Clone, Debug)]
+enum Capture {
+    Clip(Recording),
+    Timeline(timeline::Recorded),
 }
 
 impl FinishedPass {
@@ -59,6 +70,13 @@ impl FinishedPass {
     pub(crate) fn into_edit(self, number: u32, mut next_id: u32) -> (Destination, Transaction) {
         let mut cmds = Vec::new();
         for recording in self.recordings {
+            let recording = match recording {
+                Capture::Timeline(recorded) => {
+                    recorded.place(&mut cmds, number, &mut next_id);
+                    continue;
+                }
+                Capture::Clip(recording) => recording,
+            };
             let Recording {
                 track,
                 bars,
@@ -66,7 +84,7 @@ impl FinishedPass {
                 mut lanes,
             } = recording;
             let source = match &self.destination {
-                Destination::Studio(..) => None,
+                Destination::Studio(..) | Destination::Timeline(_) => None,
                 Destination::Scene(pass) => pass.slots[&track]
                     .playing
                     .as_ref()
@@ -134,13 +152,35 @@ impl FinishedPass {
 #[derive(Default)]
 pub(crate) struct Monitor {
     draft: std::sync::RwLock<Option<Arc<Draft>>>,
+    loop_changed: std::sync::atomic::AtomicBool,
     notice: std::sync::Mutex<Option<String>>,
 }
 
 impl Monitor {
-    pub(crate) fn show(&self, pass: Option<&Pass>) {
-        let draft = pass.and_then(Pass::draft).map(Arc::new);
+    pub(crate) fn show(&self, pass: Option<&Pass>, now: u64) {
+        let draft = pass.and_then(|p| p.draft(now)).map(Arc::new);
+        let looped = draft
+            .as_ref()
+            .is_some_and(|d| matches!(&d.pass, Destination::Timeline(p) if p.looped));
         *self.draft.write().unwrap_or_else(|e| e.into_inner()) = draft;
+        if looped {
+            self.loop_changed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn loop_changed(&self) -> bool {
+        self.loop_changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn timeline(&self, pass: &Arc<TimelinePass>) -> Option<Arc<Draft>> {
+        self.draft
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|d| matches!(&d.pass, Destination::Timeline(p) if Arc::ptr_eq(p, pass)))
+            .cloned()
     }
 
     pub(crate) fn draft(&self, pass: &Arc<ScenePass>) -> Option<Arc<Draft>> {
@@ -148,7 +188,7 @@ impl Monitor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .filter(|d| Arc::ptr_eq(&d.pass, pass))
+            .filter(|d| matches!(&d.pass, Destination::Scene(p) if Arc::ptr_eq(p, pass)))
             .cloned()
     }
 
@@ -167,8 +207,9 @@ impl Monitor {
 }
 
 pub(crate) struct Draft {
-    pass: Arc<ScenePass>,
+    pass: Destination,
     pub notes: BTreeMap<TrackId, Vec<DraftNote>>,
+    pub playback: BTreeMap<TrackId, Vec<crate::sequencer::render::TrackPlay>>,
 }
 
 pub(crate) struct DraftNote {
@@ -188,6 +229,12 @@ impl Pass {
         if !perf.playing {
             return None;
         }
+        if let Some(pass) = &perf.timeline_pass {
+            return Some(Self {
+                destination: Destination::Timeline(pass.clone()),
+                takes: pass.tracks.keys().map(|&id| (id, Take::new(id))).collect(),
+            });
+        }
         if let Some(pass) = &perf.scene_pass {
             return Some(Self {
                 destination: Destination::Scene(pass.clone()),
@@ -201,8 +248,8 @@ impl Pass {
         })
     }
 
-    fn draft(&self) -> Option<Draft> {
-        let Destination::Scene(pass) = &self.destination else {
+    fn draft(&self, now: u64) -> Option<Draft> {
+        if matches!(self.destination, Destination::Studio(..)) {
             return None;
         };
         let notes = self
@@ -229,8 +276,17 @@ impl Pass {
                 (id, recent.chain(held).collect())
             })
             .collect();
+        let playback = match &self.destination {
+            Destination::Timeline(pass) if pass.looped => self
+                .takes
+                .iter()
+                .filter_map(|(&id, t)| timeline::playback(t, pass, now).map(|parts| (id, parts)))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
         Some(Draft {
-            pass: pass.clone(),
+            pass: self.destination.clone(),
+            playback,
             notes,
         })
     }
@@ -241,6 +297,11 @@ impl Pass {
                 Destination::Studio(id, _) => {
                     session.perf.record == Some(*id) && self.destination.matches(&session.project)
                 }
+                Destination::Timeline(pass) => session
+                    .perf
+                    .timeline_pass
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, pass)),
                 Destination::Scene(pass) => session
                     .perf
                     .scene_pass
@@ -250,9 +311,14 @@ impl Pass {
     }
 
     pub(crate) fn record(&mut self, track: TrackId, tick: f64, msg: Msg) {
-        if let Destination::Scene(pass) = &self.destination
-            && tick < pass.start as f64
-        {
+        if match &self.destination {
+            Destination::Timeline(pass) => {
+                tick < pass.tick(pass.first()) as f64
+                    || pass.until().is_some_and(|end| tick >= end as f64)
+            }
+            Destination::Scene(pass) => tick < pass.start as f64,
+            Destination::Studio(..) => false,
+        } {
             return;
         }
         if let Some(take) = self.takes.get_mut(&track) {
@@ -265,8 +331,13 @@ impl Pass {
             .takes
             .into_values()
             .filter_map(|take| match &self.destination {
-                Destination::Studio(..) => take.finish(end, bars),
-                Destination::Scene(pass) => take.finish_at(end, bars, Some(pass)),
+                Destination::Studio(..) => take.finish(end, bars).map(Capture::Clip),
+                Destination::Scene(pass) => {
+                    take.finish_at(end, bars, Some(pass)).map(Capture::Clip)
+                }
+                Destination::Timeline(pass) => {
+                    timeline::finish(take, end, pass).map(Capture::Timeline)
+                }
             })
             .collect();
         (!clips.is_empty()).then_some(FinishedPass {
@@ -329,18 +400,21 @@ impl Take {
         self.finish_at(end, bars, None)
     }
 
+    fn finish_notes(&mut self, end: f64) {
+        for (key, (start, velocity)) in self.held.drain() {
+            self.notes.push((start, end.max(start), key, velocity));
+        }
+        self.notes
+            .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+    }
+
     fn finish_at(
         mut self,
         end: f64,
         bars: Meter<'_>,
         pass: Option<&ScenePass>,
     ) -> Option<Recording> {
-        let held: Vec<(u8, (f64, u8))> = self.held.drain().collect();
-        for (key, (start, velocity)) in held {
-            self.notes.push((start, end.max(start), key, velocity));
-        }
-        self.notes
-            .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        self.finish_notes(end);
         let bar = bar_ticks(bars.num, bars.den);
         // A pickup before the song's start counts bars of the project's
         // time signature back from tick 0.

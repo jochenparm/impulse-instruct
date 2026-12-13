@@ -979,16 +979,12 @@ fn release_changed(
     for i in (0..state.sounding.len()).rev() {
         let held = state.sounding[i];
         let replaced = timeline.is_some_and(|s| {
-            let active = s
-                .lanes
-                .get(&held.track)
-                .and_then(|lane| s.active(lane, tick))
-                .or_else(|| {
-                    snap.tracks
-                        .iter()
-                        .find(|t| t.track == held.track)
-                        .map(|t| (t, t.launch))
-                });
+            let active = s.playing(held.track, tick).or_else(|| {
+                snap.tracks
+                    .iter()
+                    .find(|t| t.track == held.track)
+                    .map(|t| (t, t.launch))
+            });
             active.is_none_or(|(t, launch)| t.clip != held.clip || launch != held.launch)
         });
         if replaced || snap.muted.contains(&held.track) {
@@ -1254,19 +1250,14 @@ fn render_span(
             pace: span.pace.after(from - span.from),
         };
         for t in &snap.tracks {
-            if song
-                .lanes
-                .get(&t.track)
-                .and_then(|lane| song.active(lane, tick))
-                .is_none()
-            {
+            if song.playing(t.track, tick).is_none() {
                 automate(t, t.launch, &piece, out);
                 play_clip(t, t.launch, swing, &piece, state, out);
             }
         }
         state.chase_midi |= wrapped;
-        for lane in song.lanes.values() {
-            if let Some((t, launch)) = song.active(lane, tick) {
+        for &track in song.lanes.keys() {
+            if let Some((t, launch)) = song.playing(track, tick) {
                 automate(t, launch, &piece, out);
                 play_clip(t, launch, swing, &piece, state, out);
             }

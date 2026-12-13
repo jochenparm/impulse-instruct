@@ -18,6 +18,8 @@ pub struct SongPlay {
     cycle: Option<Cycle>,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
+    /// Absolute launches on the next turn of a recorded loop.
+    pub(crate) recording: BTreeMap<TrackId, Vec<TrackPlay>>,
 }
 
 /// A live launch can remain in memory while the chain plays a different clip.
@@ -37,6 +39,10 @@ pub(crate) fn active_with_offset(
         ));
     }
     if let Some(song) = song
+        && !song
+            .recording
+            .get(&track)
+            .is_some_and(|parts| parts.iter().any(|t| t.launch <= tick))
         && let Some(lane) = song.lanes.get(&track)
         && let Some((part, launch)) = song.active(lane, tick)
     {
@@ -126,11 +132,14 @@ impl SongPlay {
             cycle: looped.then(|| meter.looped(0, length).cycle).flatten(),
             boundaries,
             lanes,
+            recording: BTreeMap::new(),
         })
     }
 
     fn timeline(project: &Project, transport: &SongTransport, any_solo: bool) -> Self {
-        let region = project.loop_region.filter(|r| r.start < r.end);
+        let region = project
+            .loop_region
+            .filter(|r| !project.loop_disabled && r.start < r.end);
         let mut boundaries = Vec::new();
         let mut lanes = BTreeMap::new();
         let mut midi = BTreeMap::new();
@@ -176,6 +185,7 @@ impl SongPlay {
             cycle: region.and_then(|_| meter.looped(loop_from, length).cycle),
             boundaries,
             lanes,
+            recording: BTreeMap::new(),
         }
     }
 
@@ -233,6 +243,15 @@ impl SongPlay {
             return boundary.map(|b| base + b);
         }
         Some(base + boundary.unwrap_or(self.length).min(self.length))
+    }
+
+    pub(crate) fn playing(&self, track: TrackId, tick: u64) -> Option<(&TrackPlay, u64)> {
+        if let Some(takes) = self.recording.get(&track)
+            && let Some(take) = takes.iter().rev().find(|t| t.launch <= tick)
+        {
+            return (tick - take.launch < u64::from(take.len)).then_some((take, take.launch));
+        }
+        self.active(self.lanes.get(&track)?, tick)
     }
 
     /// The clip and absolute launch tick, including one carried into the next cycle.

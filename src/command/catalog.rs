@@ -14,6 +14,7 @@ pub(crate) const RECORDING_CONTROLS: &[&str] = &[
     "record_takes",
     "audition_take",
     "record_scene",
+    "record_timeline",
     "set_record_settings",
 ];
 

@@ -1979,6 +1979,24 @@ impl Conductor {
             if self.closing_since.is_none() {
                 self.drop_stopped();
                 self.land_pending();
+                if self.shared.recording.loop_changed() && self.session.perf.timeline_pass.is_some()
+                {
+                    self.send_snapshot(None);
+                }
+                if let Some(pass) = &self.session.perf.timeline_pass
+                    && let Some(end) = pass.until()
+                    && let (true, tick) = self.shared.clock.get()
+                    && tick >= end as f64
+                {
+                    if !pass.punch_out || pass.region.is_none_or(|r| pass.tick(r.end) > end) {
+                        self.shared
+                            .recording
+                            .notify("Recording ended at the maximum clip length".into());
+                    }
+                    self.session.perf.timeline_pass = None;
+                    self.send_snapshot(None);
+                    self.publish();
+                }
                 if let Some(pass) = &self.session.perf.scene_pass
                     && let Some(bar) = pass.new_clip_bar
                     && let (true, tick) = self.shared.clock.get()
@@ -2004,6 +2022,7 @@ impl Conductor {
                 self.session.perf.playing = false;
                 self.session.perf.audition = None;
                 self.session.perf.scene_pass = None;
+                self.session.perf.timeline_pass = None;
                 self.emit_journal(JournalEvent::Transport { playing: false });
                 self.publish();
             }
@@ -2430,7 +2449,7 @@ impl Conductor {
     }
 
     fn recording_move_refusal(&self, reply: Option<&CursorReply>) -> Option<&'static str> {
-        if self.session.perf.scene_pass.is_some() {
+        if self.session.perf.scene_pass.is_some() || self.session.perf.timeline_pass.is_some() {
             return Some("finish recording before moving through history");
         }
         let pending = self.shared.take_pending.load(Ordering::Acquire);
@@ -3274,6 +3293,10 @@ impl Conductor {
         };
         let outcome = result.map(|(mut before, applied, knobs)| {
             let mut session = applied.session;
+            if from_tick.is_some() {
+                // A locate ends this pass on the old clock.
+                session.perf.timeline_pass = None;
+            }
             if from_tick.is_none()
                 && tx.cmds.iter().any(|cmd| {
                     matches!(
@@ -3284,6 +3307,7 @@ impl Conductor {
                             | Command::PlayTimeline
                             | Command::RecordScene { scene: Some(_) }
                             | Command::AuditionTake { .. }
+                            | Command::RecordTimeline { start: Some(_) }
                     )
                 })
             {
@@ -3430,11 +3454,14 @@ impl Conductor {
                     && from_tick.is_none()
                     && tx.cmds.iter().any(|c| match c {
                         Command::Play => tx.author == Author::User,
-                        Command::RecordScene { scene: Some(_) } => !tx.author.automated(),
+                        Command::RecordScene { scene: Some(_) }
+                        | Command::RecordTimeline { start: Some(_) } => !tx.author.automated(),
                         _ => false,
                     });
                 self.unsent.push_back(ClockMsg::Play {
-                    from_tick: from_tick.unwrap_or(0) as f64,
+                    from_tick: from_tick
+                        .or_else(|| self.session.perf.timeline_pass.as_ref().map(|p| p.start))
+                        .unwrap_or(0) as f64,
                     count_in: self.shared.metronome.request(recording),
                 });
             }
@@ -3613,6 +3640,18 @@ impl Conductor {
         let pending = self.before_bar.as_ref().filter(|_| bar.is_none());
         let compile = |session: &Session, switch_at| {
             let mut snap = compile_playback(&session.project, &session.perf, switch_at);
+            if let Some(pass) = &session.perf.timeline_pass
+                && let Some(draft) = self.shared.recording.timeline(pass)
+                && let Some(song) = &mut snap.song
+            {
+                let song = Arc::make_mut(song);
+                for (&id, takes) in &draft.playback {
+                    if !snap.muted.contains(&id) {
+                        song.lanes.entry(id).or_default();
+                        song.recording.insert(id, takes.clone());
+                    }
+                }
+            }
             snap.epoch = self.opened.as_ref().map_or(0, |o| o.rev);
             if let Some((_, bpm)) = self.tempo_source {
                 // An outside clock sets the tempo, the song's changes too.

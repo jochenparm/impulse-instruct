@@ -734,3 +734,354 @@ fn overdubbing_a_trimmed_placement_keeps_the_offset_in_the_recorded_notes() {
         matches!(&tx.cmds[..], [Command::AddNotes {clip: c,notes}] if *c==clip && notes[0].start==360)
     );
 }
+
+mod timeline {
+    use super::*;
+    use crate::command::{apply, apply_tx};
+    use crate::model::{ClipId, LoopRegion, Placement, TimelineRecord};
+
+    const A: TrackId = TrackId(0);
+    const B: TrackId = TrackId(1);
+    const REGION: LoopRegion = LoopRegion {
+        start: 200,
+        end: 600,
+    };
+
+    fn armed(looped: bool) -> Session {
+        let mut s = Session::default();
+        for cmd in [
+            keys("Bass"),
+            keys("Piano"),
+            keys("Other"),
+            Command::AddClip {
+                track: A,
+                name: None,
+                bars: Some(1),
+                notes: None,
+                launch: None,
+            },
+            Command::PlaceClip {
+                clip: ClipId(3),
+                start: 100,
+                len: 640,
+                offset: Some(11),
+            },
+            Command::SetLoopRegion {
+                region: Some(REGION),
+            },
+            Command::SetLoopEnabled { enabled: looped },
+            Command::ArmTrack {
+                track: A,
+                armed: true,
+            },
+            Command::ArmTrack {
+                track: B,
+                armed: true,
+            },
+        ] {
+            s = apply(s, &cmd, &Author::User, 0).unwrap().0;
+        }
+        s
+    }
+
+    fn record(cursor: u32, punch_in: bool, punch_out: bool) -> Command {
+        Command::RecordTimeline {
+            start: Some(TimelineRecord {
+                cursor,
+                punch_in,
+                punch_out,
+            }),
+        }
+    }
+
+    fn finish(s: Session, pass: Pass, end: u64) -> Session {
+        let tx = pass
+            .finish(end as f64, four())
+            .unwrap()
+            .into_edit(2, s.project.next_id)
+            .1;
+        let s = apply(
+            s,
+            &Command::RecordTimeline { start: None },
+            &Author::User,
+            end,
+        )
+        .unwrap()
+        .0;
+        assert!(s.perf.playing);
+        let rev = s.project.rev;
+        let s = apply_tx(s, &tx, end).unwrap().session;
+        assert_eq!(s.project.rev, rev + 1);
+        s
+    }
+
+    #[test]
+    fn one_shot_punch_trims_both_edges_keeps_the_offset_and_survives_reopen() {
+        let s = apply(armed(false), &record(50, true, true), &Author::User, 0)
+            .unwrap()
+            .0;
+        let mut pass = Pass::begin(&s).unwrap();
+        pass.record(A, 199., attack(50));
+        pass.record(A, 233., attack(62));
+        pass.record(A, 600., attack(72));
+        for value in [100, 1200] {
+            pass.record(B, 300.2, Msg::PitchBend { channel: 0, value });
+        }
+        let s = finish(s, pass, 680);
+        let a = &s.project.tracks[0];
+        let b = &s.project.tracks[1];
+        assert_eq!(
+            a.timeline,
+            [
+                Placement {
+                    clip: ClipId(3),
+                    start: 100,
+                    len: 100,
+                    offset: 11
+                },
+                Placement {
+                    clip: ClipId(4),
+                    start: 200,
+                    len: 400,
+                    offset: 0
+                },
+                Placement {
+                    clip: ClipId(3),
+                    start: 600,
+                    len: 140,
+                    offset: 511
+                },
+            ]
+        );
+        assert_eq!(
+            b.timeline,
+            [Placement {
+                clip: ClipId(5),
+                start: 200,
+                len: 400,
+                offset: 0
+            }]
+        );
+        let notes = &a.clips[1].notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            (notes[0].pitch, notes[0].start, notes[0].len),
+            (62, 33, 367)
+        );
+        assert_eq!(b.clips[0].midi.len(), 1);
+        assert_eq!(
+            b.clips[0].midi[0].point,
+            MidiPoint::new(100, 1200, MidiShape::Step)
+        );
+        use crate::projects::{
+            file::Content,
+            folder::{files, read},
+        };
+        let saved = Content::of(&s.project, &s.perf, Vec::new());
+        assert_eq!(read(&files(&saved).unwrap()).unwrap(), saved);
+        let song = crate::sequencer::song::SongPlay::compile(
+            &s.project,
+            s.perf.song.as_ref().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(song.position(650), Some(650));
+    }
+
+    #[test]
+    fn a_loop_preserves_silent_middle_passes_and_splits_held_keys() {
+        let s = apply(armed(true), &record(0, true, true), &Author::User, 0)
+            .unwrap()
+            .0;
+        let mut pass = Pass::begin(&s).unwrap();
+        pass.record(A, 590., attack(60));
+        pass.record(
+            A,
+            645.,
+            Msg::NoteOff {
+                channel: 0,
+                key: 60,
+                velocity: 0,
+            },
+        );
+        pass.record(B, 210., attack(63));
+        pass.record(
+            B,
+            220.,
+            Msg::NoteOff {
+                channel: 0,
+                key: 63,
+                velocity: 0,
+            },
+        );
+        pass.record(B, 1000., attack(65));
+        let s = finish(s, pass, 1200);
+        let a = &s.project.tracks[0].clips[1];
+        let parts = &a.comp.as_ref().unwrap().takes;
+        assert_eq!((parts[0].notes[0].start, parts[0].notes[0].len), (390, 10));
+        assert_eq!((parts[1].notes[0].start, parts[1].notes[0].len), (0, 45));
+        let b = &s.project.tracks[1].clips[0];
+        let parts = &b.comp.as_ref().unwrap().takes;
+        assert_eq!(parts.len(), 3);
+        assert!(parts[1].notes.is_empty());
+        assert_eq!((b.notes[0].pitch, b.notes[0].len), (65, 200));
+    }
+
+    #[test]
+    fn the_live_playhead_wins_over_the_cursor_even_on_later_turns() {
+        let s = apply(armed(true), &Command::PlayTimeline, &Author::User, 120)
+            .unwrap()
+            .0;
+        let s = apply(s, &record(160, false, false), &Author::User, 1050)
+            .unwrap()
+            .0;
+        let mut pass = Pass::begin(&s).unwrap();
+        pass.record(A, 1055., attack(60));
+        let s = finish(s, pass, 1070);
+        assert_eq!(
+            s.project.tracks[0].timeline[1],
+            Placement {
+                clip: ClipId(4),
+                start: 530,
+                len: 20,
+                offset: 0
+            }
+        );
+        assert_eq!(s.project.tracks[0].clips[1].notes[0].start, 5);
+    }
+
+    #[test]
+    fn loop_starting_before_the_brace_keeps_the_pickup_separate() {
+        let s = apply(armed(true), &record(150, false, false), &Author::User, 0)
+            .unwrap()
+            .0;
+        let mut pass = Pass::begin(&s).unwrap();
+        pass.record(A, 156., attack(50));
+        pass.record(
+            A,
+            220.,
+            Msg::NoteOff {
+                channel: 0,
+                key: 50,
+                velocity: 0,
+            },
+        );
+        pass.record(A, 600., attack(52));
+        let s = finish(s, pass, 670);
+        let a = &s.project.tracks[0];
+        assert_eq!(a.timeline.len(), 4);
+        assert_eq!((a.clips[1].len, a.clips[1].notes[0].len), (50, 44));
+        let parts = &a.clips[2].comp.as_ref().unwrap().takes;
+        assert_eq!((parts[0].notes[0].start, parts[0].notes[0].len), (0, 20));
+        assert_eq!(parts[1].notes[0].pitch, 52);
+    }
+
+    #[test]
+    fn only_a_musician_can_interrupt_a_take_and_other_players_can_edit_elsewhere() {
+        let s = armed(true);
+        assert!(apply(s.clone(), &record(10, false, false), &Author::Mcp, 0).is_err());
+        let s = apply(s, &record(10, false, false), &Author::User, 0)
+            .unwrap()
+            .0;
+        for cmd in [
+            Command::Stop,
+            Command::PlayTimeline,
+            Command::RecordTimeline { start: None },
+            Command::StopClip { track: A },
+        ] {
+            assert!(apply(s.clone(), &cmd, &Author::Mcp, 10).is_err());
+        }
+        for cmd in [
+            Command::SetLoopEnabled { enabled: false },
+            Command::SetLoopRegion { region: None },
+            Command::ArmTrack {
+                track: A,
+                armed: false,
+            },
+            Command::RemovePlacement {
+                track: A,
+                start: 100,
+                expected: None,
+            },
+        ] {
+            assert!(apply(s.clone(), &cmd, &Author::User, 10).is_err());
+        }
+        let mut pass = Pass::begin(&s).unwrap();
+        let other = Command::AddClip {
+            track: TrackId(2),
+            name: None,
+            bars: None,
+            notes: None,
+            launch: None,
+        };
+        let s = apply(s, &other, &Author::Agent("Producer".into()), 10)
+            .unwrap()
+            .0;
+        assert!(pass.active(&s));
+        pass.record(B, 10., attack(60));
+        let s = finish(s, pass, 123);
+        assert_eq!(s.project.tracks[1].timeline[0].clip, ClipId(5));
+        assert_eq!(s.project.tracks[2].clips[0].id, ClipId(4));
+    }
+
+    #[test]
+    fn loop_replays_the_last_completed_pass_without_changing_the_project() {
+        use crate::{
+            conductor::ClockMsg,
+            sequencer::render::{EventKind, Events, RenderState, render_block},
+        };
+        let (handle, mut ports, _) = crate::conductor::spawn(armed(true), Box::new(|_| true));
+        handle
+            .submit(Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: "Punch".into(),
+                cmds: vec![record(0, true, true)],
+            })
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let initial = handle.view();
+        let mut pass = Pass::begin(&initial.session).unwrap();
+        pass.record(B, 200., attack(62));
+        pass.record(
+            B,
+            270.,
+            Msg::NoteOff {
+                channel: 0,
+                key: 62,
+                velocity: 0,
+            },
+        );
+        pass.record(B, 645., attack(64));
+        handle.shared().recording.show(Some(&pass), 660);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let snap = loop {
+            if let Ok(ClockMsg::Snapshot(snap)) = ports.from_conductor.pop()
+                && snap
+                    .song
+                    .as_ref()
+                    .is_some_and(|s| s.recording.contains_key(&B))
+            {
+                break snap;
+            }
+            assert!(Instant::now() < deadline, "no recording preview");
+            std::thread::yield_now();
+        };
+        let mut state = RenderState::default();
+        state.play_from(0.);
+        let mut out = Events::with_capacity(128);
+        render_block(&snap, None, &mut state, 1200, 1920., &mut out);
+        let attacks: Vec<_> = out
+            .as_slice()
+            .iter()
+            .filter_map(|e| match e.kind {
+                EventKind::NoteOn { pitch, .. } if e.track == B => Some((e.frame, pitch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attacks, [(600, 62), (1045, 64)]);
+        assert_eq!(initial.session.project, handle.view().session.project);
+        assert!(handle.view().active_at(B, 650).is_none());
+    }
+}

@@ -1863,3 +1863,53 @@ fn instrument_instance_across_a_pending_bar_tracks_the_install_that_created_it()
         "a same-key edit keeps each owner"
     );
 }
+
+#[test]
+fn timeline_count_starts_at_the_cursor_and_punch_out_keeps_transport_running() {
+    use crate::model::{LoopRegion, TimelineRecord};
+    let (handle, mut ports) = started();
+    handle.shared().metronome.set_count_bars(1);
+    handle
+        .submit(tx(
+            Author::User,
+            At::Now,
+            vec![
+                Command::ArmTrack {
+                    track: TrackId(0),
+                    armed: true,
+                },
+                Command::SetLoopRegion {
+                    region: Some(LoopRegion {
+                        start: 400,
+                        end: 800,
+                    }),
+                },
+                Command::SetLoopEnabled { enabled: false },
+                Command::RecordTimeline {
+                    start: Some(TimelineRecord {
+                        cursor: 250,
+                        punch_in: true,
+                        punch_out: true,
+                    }),
+                },
+            ],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let mut counted = None;
+    while let Ok(msg) = ports.from_conductor.pop() {
+        if let ClockMsg::Play {
+            from_tick,
+            count_in: Some(_),
+        } = msg
+        {
+            counted = Some(from_tick);
+        }
+    }
+    assert_eq!(counted, Some(250.));
+    assert!(handle.view().session.perf.recording());
+    handle.shared().clock.set(true, 800.);
+    wait_for_view(&handle, |v| v.session.perf.timeline_pass.is_none());
+    assert!(handle.view().session.perf.playing);
+}
