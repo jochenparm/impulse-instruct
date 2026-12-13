@@ -88,6 +88,8 @@ On the **Timeline**, select a clip with takes to see its passes below the track.
 
 Click the headphones to hear one pass through the track's instrument and MIDI output. Click again to return to the mix or to stop if playback was stopped. Bounces and exported stems use the assembled clip. The band's listening pauses during the solo and its processing delay. Once the mix resumes, the band can hear any echo or reverb that is still ringing out.
 
+In the **Mixer**, turn a send knob to feed a return bus. Click **Post** below the knob to switch to **Pre**. Post follows the track’s volume and pan. Pre sends the stereo signal after the inserts, even with the fader down. Both respect mute and solo. Selecting Pre on an unused send connects it at zero volume. The return strip counts its connections and shows how many are Pre. You can also switch a connected send in **Studio → Mixer**.
+
 Under **Studio → Devices → Controller learning**, select the track and plugin parameter, choose **Learn controller**, then turn the hardware knob.
 
 Click the **Metronome** beside the time signature to hear the beat during playback. Hover, hold or right-click it to adjust volume and the first-beat accent. The click goes only to your monitoring output. Recordings, exports, stems and the band's listening stay free of it.
@@ -168,7 +170,6 @@ Kapellmeister is at 0.9. What it does not do:
 - It runs on Linux only.
 - Tracks hold MIDI: there are no audio tracks and no audio recording.
 - There is no CV output, MPE or MIDI 2.0.
-- Sends are after the fader only.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
 - Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
@@ -223,6 +224,8 @@ Choose the Producer and player models in the `roles` section of `config.json`. E
 On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a browser page on another origin, or under a foreign `Host` name, are refused. `--api-host <addr>` binds another address and then requires `Authorization: Bearer $KAPELLMEISTER_API_TOKEN`.
 
 Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Editing tools take named arguments. Arming and recording are musician controls. Neither MCP clients nor band members can arm a track, start or stop a take, or switch projects while a track is armed. During this time, use the window for Undo, Redo and Go To. You can still arm a track through HTTP or OSC with `record`. `get_project` reads the arrangement and performance. `list_projects`, `open_project`, `new_project`, `checkpoint_project`, `duplicate_project` and `rename_project` work by name; a refusal comes back with its reason. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
+
+Use `set_send_tap` with `{"track":0,"bus":2,"tap":"pre"}` to change an existing send. Choose `"post"` for the default. Changing the level with `set_send` preserves this choice.
 
 For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` or over OSC. Recording choices last for the current project session.
 

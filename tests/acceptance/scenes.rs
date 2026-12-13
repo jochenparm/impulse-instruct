@@ -470,6 +470,93 @@ fn ci_next_scenes_interrupted_fader() {
 }
 
 #[test]
+#[ignore = "choose a send tap in the mixer and Studio on a private display"]
+fn ci_next_send_taps() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    command(
+        &app,
+        json!({"cmds":[
+            {"cmd":"add_track","name":"Voice"},
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_bus","name":"Plate"},
+            {"cmd":"add_bus","name":"Echo"},
+            {"cmd":"set_send","track":1,"bus":2,"level":0.5}
+        ]}),
+    );
+    app.mixer();
+    let button = "mixer.track.0.send.2.tap";
+    let click = |id: &str| app.click(&app.by_id(id));
+    let sends = || app.get("/api/project").1["project"]["tracks"][0]["sends"].clone();
+    let shown = |name: &str| {
+        app.until(name, 5., |a| {
+            (a.tree().by_id(button)?.name()? == name).then_some(())
+        });
+    };
+    let one_row = || {
+        let [left, top, right, bottom] = bounds(&app.by_id(button));
+        assert!(bottom - top <= 24., "wrapped send label");
+        let next = bounds(&app.by_id("mixer.track.0.send.3.tap"));
+        assert!(left < right && right < next[0], "overlapping send buttons");
+    };
+    shown("Post");
+    one_row();
+    click(button);
+    shown("Pre");
+    assert_eq!(sends(), json!([{"bus":2,"level":0.0,"tap":"pre"}]));
+    app.key("ctrl+z");
+    shown("Post");
+    assert_eq!(sends(), json!([]));
+    app.key("ctrl+shift+z");
+    shown("Pre");
+    app.drag(&app.by_id("mixer.track.0.send.2.level"), 0., -32.);
+    app.until("the knob preserves Pre", 5., |_| {
+        let s = sends();
+        (s[0]["level"].as_f64()? > 0. && s[0]["tap"] == "pre").then_some(())
+    });
+    app.until("Plate counts both sends", 5., |a| {
+        (a.tree().by_id("mixer.bus.2.sources")?.name()? == "2 sends in · 1 Pre").then_some(())
+    });
+    app.shot("mixer-sends");
+    let kept = sends();
+    click("view.studio");
+    click("studio.mixer");
+    shown("Pre");
+    click(button);
+    shown("Post");
+    assert_eq!(sends()[0]["level"], kept[0]["level"]);
+    click("view.scenes");
+    app.by_id("panel.mixer.resize");
+    shown("Post");
+    app.drag_with(
+        &app.by_id(button),
+        0.,
+        0.,
+        || {
+            command(
+                &app,
+                json!({"cmds":[
+                    {"cmd":"set_send","track":0,"bus":2,"level":null},
+                    {"cmd":"set_send","track":0,"bus":2,"level":0.25}
+                ]}),
+            );
+        },
+        || {},
+    );
+    assert_eq!(sends(), json!([{"bus":2,"level":0.25}]));
+    app.resize(800, 500);
+    shown("Post");
+    click(button);
+    shown("Pre");
+    one_row();
+    app.shot("mixer-sends-minimum");
+}
+
+#[test]
 #[ignore = "drives track sends and return faders on the private display: scripts/acceptance.sh"]
 fn ci_next_mixer_returns() {
     let app = App::start(Opts::default());
