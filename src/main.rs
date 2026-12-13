@@ -403,7 +403,8 @@ fn run(args: Args) -> anyhow::Result<()> {
             )
             .with_parallel_chains(!chains.cores.is_empty())
             .with_metronome()
-            .with_previews(player);
+            .with_previews(player)
+            .with_inputs(handle.clone());
             let stats = engine.stats();
             let config = supervisor::Config {
                 helper: helper.clone(),
