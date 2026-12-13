@@ -29,7 +29,7 @@ pub(super) struct Details<'a> {
 }
 
 impl Details<'_> {
-    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser) {
+    pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser, keep_open: bool) {
         let catalog = browser.catalog.clone();
         let item = catalog.items.iter().find(|row| {
             browser
@@ -100,8 +100,6 @@ impl Details<'_> {
                 _ => {}
             }
         }
-        // The extra space for these fields is reserved before painting the button.
-        let show_form = browser.save.as_ref().is_some_and(|draft| draft.open);
         let track = ui
             .horizontal(|ui| {
                 if let Some(instrument) = target_track(project, self.selection.focus)
@@ -200,7 +198,7 @@ impl Details<'_> {
                 _ => {}
             }
         }
-        if show_form {
+        if keep_open {
             browser.keep_form(ui, self, track, busy);
         }
     }
@@ -397,7 +395,7 @@ fn target_action(ui: &mut Ui, id: &str, label: &str) -> egui::Response {
     kit::button(ui, id, label).on_hover_text(label)
 }
 
-fn target_track(project: &Project, selection: Selection) -> Option<&Track> {
+pub(super) fn target_track(project: &Project, selection: Selection) -> Option<&Track> {
     let selected = match selection {
         Selection::Track(id) | Selection::Clip(id, _) => project.track(id),
         Selection::None => None,
