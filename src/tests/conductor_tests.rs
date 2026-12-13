@@ -715,6 +715,37 @@ fn locks_are_checked_when_a_bar_line_transaction_lands() {
 }
 
 #[test]
+fn count_in_only_holds_an_armed_start_by_the_musician() {
+    let (handle, _ports) = started();
+    let click = &handle.shared().metronome;
+    let run = |who, cmds| {
+        handle
+            .submit(tx(who, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        click.accepts(std::time::Instant::now())
+    };
+    click.set_count_bars(2);
+    assert!(run(Author::User, vec![Command::Play]));
+    assert!(!run(
+        Author::User,
+        vec![
+            Command::Stop,
+            Command::Record {
+                track: Some(TrackId(0))
+            }
+        ]
+    ));
+    assert!(run(Author::Api, vec![Command::Play]));
+    assert!(!run(Author::User, vec![Command::Stop]));
+    assert!(!run(Author::User, vec![Command::Play]));
+    assert!(!run(Author::User, vec![Command::Stop]));
+    click.set_count_bars(0);
+    assert!(run(Author::User, vec![Command::Play]));
+}
+
+#[test]
 fn play_and_stop_reach_the_clock() {
     let (handle, mut ports) = started();
     handle.user("Play", Command::Play);
@@ -723,7 +754,13 @@ fn play_and_stop_reach_the_clock() {
     let mut seen = Vec::new();
     while seen.len() < 2 && std::time::Instant::now() < deadline {
         match ports.from_conductor.pop() {
-            Ok(ClockMsg::Play { from_tick }) => seen.push(format!("play {from_tick}")),
+            Ok(ClockMsg::Play {
+                from_tick,
+                count_in: None,
+            }) => seen.push(format!("play {from_tick}")),
+            Ok(ClockMsg::Play {
+                count_in: Some(_), ..
+            }) => panic!("a clock start cannot count in"),
             Ok(ClockMsg::Stop) => seen.push("stop".to_string()),
             Ok(ClockMsg::Snapshot(_) | ClockMsg::BeforeBar { .. }) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(5)),

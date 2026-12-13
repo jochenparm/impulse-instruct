@@ -397,6 +397,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                 to_midi,
             )
             .with_parallel_chains(!chains.cores.is_empty())
+            .with_metronome()
             .with_previews(player);
             let stats = engine.stats();
             let config = supervisor::Config {
