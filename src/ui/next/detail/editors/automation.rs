@@ -39,6 +39,30 @@ fn fallback_range(points: &[AutoPoint], preview: &Preview<'_>) -> (f64, f64) {
         })
 }
 
+fn visible_points(
+    points: &[AutoPoint],
+    area: Rect,
+    position: impl Fn(AutoPoint) -> Pos2,
+) -> impl Iterator<Item = (AutoPoint, Pos2)> {
+    points
+        .iter()
+        .map(move |&p| (p, position(p)))
+        .filter(move |(_, pos)| area.contains(*pos))
+}
+
+fn hit(
+    points: &[AutoPoint],
+    area: Rect,
+    position: impl Fn(AutoPoint) -> Pos2,
+    at: Pos2,
+) -> Option<AutoPoint> {
+    visible_points(points, area, position)
+        .map(|(p, pos)| (p, pos.distance(at)))
+        .filter(|(_, distance)| *distance <= tokens::SPACE_SM)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(p, _)| p)
+}
+
 #[derive(Default)]
 pub(super) struct Automation {
     lane: Lane,
@@ -147,11 +171,7 @@ impl Automation {
         if let Preview::Points(prepared) = preview {
             draw(prepared, ctx.preview_color());
         }
-        for p in points {
-            let at = position(*p);
-            if !area.contains(at) {
-                continue;
-            }
+        for (p, at) in visible_points(points, area, position) {
             let selected = selected.contains(&p.tick);
             painter.circle_filled(at, tokens::SPACE_XS, ctx.color);
             if selected {
@@ -173,12 +193,7 @@ impl Automation {
         if response.clicked()
             && let Some(at) = response.interact_pointer_pos()
         {
-            let near = points
-                .iter()
-                .map(|p| (*p, position(*p).distance(at)))
-                .filter(|(_, distance)| *distance <= tokens::SPACE_SM)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((p, _)) = near {
+            if let Some(p) = hit(points, area, position, at) {
                 if ui.input(|i| i.modifiers.shift) {
                     if !selected.remove(&p.tick) {
                         selected.insert(p.tick);
@@ -222,12 +237,7 @@ impl Automation {
                 if !band.extend {
                     selected.clear();
                 }
-                selected.extend(
-                    points
-                        .iter()
-                        .filter(|p| bounds.contains(position(**p)))
-                        .map(|p| p.tick),
-                );
+                selected.extend(visible_points(points, bounds, position).map(|(p, _)| p.tick));
                 selection.points(
                     ctx.track.id,
                     ctx.clip.id,
@@ -263,6 +273,19 @@ impl Automation {
 mod tests {
     use super::*;
     use crate::model::{self, ClipId};
+
+    #[test]
+    fn only_painted_automation_points_are_selectable_at_the_edges() {
+        let points = [119, 120, 600, 601].map(|tick| AutoPoint { tick, value: 0.5 });
+        let area = Rect::from_min_max(pos2(0., 0.), pos2(480., 10.));
+        let position = |p: AutoPoint| pos2(p.tick as f32 - 120., 5.);
+        let pick = |p: &[_], x| hit(p, area, position, pos2(x, 5.)).map(|p| p.tick);
+        assert_eq!(pick(&points[..1], 0.), None);
+        assert_eq!(pick(&points[3..], 480.), None);
+        assert_eq!(pick(&points, 0.), Some(120));
+        assert_eq!(pick(&points, 480.), Some(600));
+    }
+
     #[test]
     fn fallback_range_includes_prepared_values_and_removed_lanes_are_explicit() {
         let target = ParamTarget {
