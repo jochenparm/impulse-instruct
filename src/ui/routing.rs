@@ -336,7 +336,7 @@ impl Routing {
         for route in routes {
             ui.push_id(("route", self.studio, route.id), |ui| {
                 let state = states.iter().find(|s| s.id == route.id);
-                self.route_row(ui, route, state.copied(), routes, handle);
+                self.route_row(ui, route, state.copied(), routes, view, handle);
             });
         }
     }
@@ -432,6 +432,7 @@ impl Routing {
         route: &Route,
         state: Option<&RouteState>,
         routes: &[Route],
+        view: &View,
         handle: &Handle,
     ) {
         let how = match state {
@@ -490,6 +491,16 @@ impl Routing {
         else {
             return;
         };
+        let revision = if self.studio {
+            router::Revision::Studio(Arc::downgrade(&handle.shared().studio()))
+        } else {
+            router::Revision::Project(view.cursor_revision)
+        };
+        let stats = handle
+            .shared()
+            .monitor
+            .traffic(view.epoch(), revision, route.id);
+        traffic(ui, route.id, stats);
         let editor = ui.add(
             TextEdit::multiline(text)
                 .code_editor()
@@ -555,6 +566,32 @@ impl Routing {
         }
         self.save_studio(next, handle);
     }
+}
+
+fn traffic(ui: &mut Ui, id: RouteId, counts: crate::midi::monitor::Counts) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Last 10 seconds");
+        let mut count = |label: &str, n: usize| {
+            probe::identify(
+                &ui.label(format!("{label} · {n}")),
+                &format!("route.{}.stats.{label}", id.0),
+            );
+        };
+        count("Notes passed", counts.notes);
+        count("Controllers passed", counts.controllers);
+        for (rule, n) in counts.drops {
+            count(&format!("Dropped by rule {rule}"), n);
+        }
+        for (label, n) in [
+            ("Other messages", counts.other),
+            ("Suppressed", counts.suppressed),
+            ("Not sent", counts.not_sent),
+        ] {
+            if n > 0 {
+                count(label, n);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -60,6 +60,28 @@ impl Held {
         self.notes.contains_key(&(channel, key))
     }
 
+    pub(super) fn sounding(&self, channel: u8, key: u8) -> bool {
+        self.notes
+            .get(&(channel, key))
+            .is_some_and(|notes| !notes.is_empty())
+    }
+
+    pub(super) fn reserve_release(&mut self, channel: u8, key: u8) {
+        self.notes.entry((channel, key)).or_default();
+    }
+
+    pub(super) fn released_output(&mut self, channel: u8, key: u8) -> bool {
+        let mut removed = false;
+        for notes in self.notes.values_mut() {
+            notes.retain(|msg| {
+                let hit = matches!(*msg, Msg::NoteOn { channel: ch, key: k, .. } if ch == channel && k == key);
+                removed |= hit;
+                !hit
+            });
+        }
+        removed
+    }
+
     /// A successor ignores retired keys' physical releases. A continuing route
     /// still receives its controllers, even if it used them for something else.
     pub(super) fn suppress_releases_in(&self, successor: &mut Self, new_route: bool) {
@@ -196,6 +218,18 @@ fn release(became: &[Msg], velocity: u8, out: &mut Vec<Msg>) {
 /// on to the next.  A note-off whose note-on came through ends whatever
 /// that note-on became.
 pub fn process(rules: &[Rule], held: &mut Held, msg: Msg, out: &mut Vec<Msg>) {
+    process_observed(rules, held, msg, out, |_| {});
+}
+
+/// Report the one-based rule which consumed a message. An Emit can split
+/// the signal, so one branch may be dropped while another keeps going.
+pub(super) fn process_observed(
+    rules: &[Rule],
+    held: &mut Held,
+    msg: Msg,
+    out: &mut Vec<Msg>,
+    mut dropped: impl FnMut(usize),
+) {
     if let Msg::NoteOff {
         channel,
         key,
@@ -207,7 +241,7 @@ pub fn process(rules: &[Rule], held: &mut Held, msg: Msg, out: &mut Vec<Msg>) {
         return;
     }
     let mut msgs = vec![msg];
-    for rule in rules {
+    for (index, rule) in rules.iter().enumerate() {
         let mut next = Vec::with_capacity(msgs.len());
         for msg in msgs {
             if !rule.when.matches(&msg) {
@@ -216,7 +250,16 @@ pub fn process(rules: &[Rule], held: &mut Held, msg: Msg, out: &mut Vec<Msg>) {
             }
             let mut now = vec![msg];
             for action in &rule.then {
-                now = now.into_iter().flat_map(|m| apply(action, m)).collect();
+                now = now
+                    .into_iter()
+                    .flat_map(|m| {
+                        let result = apply(action, m);
+                        if result.is_empty() {
+                            dropped(index + 1);
+                        }
+                        result
+                    })
+                    .collect();
             }
             next.extend(now);
         }

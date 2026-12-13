@@ -71,6 +71,20 @@ impl Keyboard {
         self.seq.event_output_direct(&mut event).unwrap();
     }
 
+    pub fn key_to(&self, dest: Addr, key: u8, down: bool) {
+        let kind = if down {
+            EventType::Noteon
+        } else {
+            EventType::Noteoff
+        };
+        let note = EvNote {
+            note: key,
+            velocity: if down { 94 } else { 0 },
+            ..EvNote::default()
+        };
+        self.send_to(dest, Event::new(kind, &note));
+    }
+
     pub fn note_to(&self, client: i32, pitch: u8, velocity: u8, duration_ms: u32) {
         // Other applications can subscribe too. Play only to the test app's subscription.
         let dest = self

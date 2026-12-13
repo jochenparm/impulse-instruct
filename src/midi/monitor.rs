@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::router::RouterStatus;
+use super::router::{Delivery, RouterStatus};
 use crate::model::Track;
 use crate::model::routing::{Kind, Match, Msg};
 
@@ -27,6 +27,9 @@ pub const TRACK_CLIENT: i32 = -1;
 
 /// Records the log keeps; older ones make room.
 pub const LOG: usize = 20_000;
+
+mod traffic;
+pub(crate) use traffic::Counts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,9 +282,22 @@ pub(crate) fn port_names(status: &RouterStatus, tracks: &[Arc<Track>]) -> PortNa
         .collect()
 }
 
+/// The MIDI thread records what each branch actually did, before a rescan
+/// or a project edit can change the route or the name of its endpoints.
+#[derive(Clone, Debug)]
+pub(crate) enum Flow {
+    Direct,
+    Profile,
+    Unrouted,
+    Incoming(Arc<[Delivery]>),
+    From(Arc<str>),
+}
+
 /// Copy just the label, before an ALSA address can be reused. Unknown
 /// addresses stay unknown even if the monitor thread drains after a rescan.
 pub(crate) struct NamedTap {
+    pub press: Option<std::sync::Weak<super::io::HeldNote>>,
+    pub flow: Flow,
     tap: Tap,
     name: Option<Arc<PortName>>,
 }
@@ -289,6 +305,8 @@ pub(crate) struct NamedTap {
 impl Tap {
     pub(crate) fn named(self, names: &PortNames) -> NamedTap {
         NamedTap {
+            press: None,
+            flow: Flow::Direct,
             name: names.get(&(self.client, self.port)).cloned(),
             tap: self,
         }
@@ -297,11 +315,14 @@ impl Tap {
 
 #[derive(Clone)]
 pub(crate) struct Entry {
+    pub flow: Flow,
     pub record: Record,
     pub name: Arc<PortName>,
 }
 
 struct Log {
+    traffic: traffic::Traffic,
+    presses: Vec<std::sync::Weak<super::io::HeldNote>>,
     records: VecDeque<Entry>,
     next: u64,
     capture: Option<(PathBuf, std::io::BufWriter<std::fs::File>)>,
@@ -320,6 +341,8 @@ impl Default for Monitor {
             epoch: Instant::now(),
             names: RwLock::default(),
             log: Mutex::new(Log {
+                traffic: traffic::Traffic::default(),
+                presses: Vec::new(),
                 records: VecDeque::new(),
                 next: 1,
                 capture: None,
@@ -360,11 +383,23 @@ impl Monitor {
     pub(crate) fn push_named(&self, taps: impl IntoIterator<Item = NamedTap>) {
         let mut log = self.log();
         let Log {
+            traffic,
+            presses,
             records,
             next,
             capture,
         } = &mut *log;
-        for NamedTap { mut tap, name } in taps {
+        presses.retain(|press| press.strong_count() > 0);
+        for NamedTap {
+            press,
+            mut tap,
+            name,
+            flow,
+        } in taps
+        {
+            if let Some(press) = press {
+                presses.push(press);
+            }
             let decoded = tap
                 .profile
                 .as_ref()
@@ -386,6 +421,9 @@ impl Monitor {
                 sysex: tap.sysex,
             };
             *next += 1;
+            if let Flow::Incoming(branches) = &flow {
+                traffic.record(record.at, branches);
+            }
             if let Some((path, file)) = capture.as_mut() {
                 let line = serde_json::to_string(&record).unwrap_or_default();
                 if let Err(e) = writeln!(file, "{line}") {
@@ -406,7 +444,7 @@ impl Monitor {
                     },
                 })
             });
-            records.push_back(Entry { record, name });
+            records.push_back(Entry { record, name, flow });
         }
     }
 
@@ -441,6 +479,16 @@ impl Monitor {
         records
     }
 
+    /// A long note can outlive the bounded message log.
+    pub(crate) fn held(&self) -> Vec<Arc<super::io::HeldNote>> {
+        self.log()
+            .presses
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|note| note.at.elapsed().as_secs() >= 1)
+            .collect()
+    }
+
     /// Statistics over the whole log; notes held a second count as hanging.
     pub fn stats(&self) -> Vec<PortStats> {
         let records: Vec<Record> = self
@@ -457,7 +505,7 @@ impl Monitor {
     pub(crate) fn named_stats(&self) -> Vec<(Arc<PortName>, PortStats)> {
         let current = self.names();
         let mut sources = BTreeMap::new();
-        for Entry { name, record } in self.entries_since(0, LOG) {
+        for Entry { name, record, .. } in self.entries_since(0, LOG) {
             let id = (record.client, record.port);
             let records = sources.entry((id, name.source.clone())).or_insert_with(|| {
                 let display = current.get(&id).filter(|p| p.source == name.source);
@@ -477,7 +525,18 @@ impl Monitor {
     }
 
     pub fn clear(&self) {
-        self.log().records.clear();
+        let mut log = self.log();
+        log.records.clear();
+        log.traffic = traffic::Traffic::default();
+    }
+
+    pub(crate) fn traffic(
+        &self,
+        epoch: u64,
+        revision: super::router::Revision,
+        id: crate::model::routing::RouteId,
+    ) -> Counts {
+        self.log().traffic.counts(self.now(), epoch, revision, id)
     }
 
     /// Start writing every record to `file` (JSON lines), or stop.

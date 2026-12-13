@@ -68,6 +68,38 @@ fn off(key: u8) -> Msg {
 }
 
 #[test]
+fn releasing_one_branch_leaves_the_other_and_never_plays_a_new_route() {
+    let ports = [keystation(24), synth()];
+    let keys = End::Port(addr(24, 0));
+    let routes = [
+        route(1, port("Keystation"), port("Synth"), vec![]),
+        route(
+            2,
+            port("Keystation"),
+            virtual_port("Bass"),
+            vec![Action::Transpose { semitones: -12 }],
+        ),
+        route(3, port("Keystation"), virtual_port("Pad"), vec![]),
+    ];
+    let before = Table::compile(&[], &routes[..2], &ports, &[], None);
+    let after = Table::compile(&[], &routes, &ports, &[], None);
+    let mut held = BTreeMap::new();
+    let mut out = Vec::new();
+    before.deliver(&mut held, &keys, on(60), &mut out);
+    assert_eq!(out.len(), 2);
+    out.clear();
+    before.retire(&after, false, &mut held, &mut out);
+    assert!(after.released_output(&mut held, &End::Port(addr(28, 0)), 0, 60));
+    assert!(after.sounding(&held, &keys, 0, 60));
+    after.reserve_release(&mut held, &keys, 0, 60);
+    after.deliver(&mut held, &keys, off(60), &mut out);
+    after.reserve_release(&mut held, &keys, 0, 60);
+    assert!(!after.sounding(&held, &keys, 0, 60));
+    after.deliver(&mut held, &keys, off(60), &mut out);
+    assert_eq!(out, [(End::Virtual("Bass".into()), off(48))]);
+}
+
+#[test]
 fn arming_routes_only_unclaimed_inputs_and_releases_notes_when_their_route_changes() {
     use crate::model::TrackId;
 

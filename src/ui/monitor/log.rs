@@ -7,6 +7,7 @@ struct Columns {
     time: f32,
     port: f32,
     channel: f32,
+    route: f32,
 }
 
 impl Columns {
@@ -15,6 +16,7 @@ impl Columns {
             time: tokens::MONITOR_TIME.min(width * 0.18),
             port: tokens::MONITOR_PORT.min(width * 0.23),
             channel: tokens::MONITOR_CHANNEL.min(width * 0.12),
+            route: (width * 0.25).min(tokens::MONITOR_SIDEBAR),
         }
     }
 
@@ -25,8 +27,14 @@ impl Columns {
             (self.port, "Port / track", "port"),
             (self.channel, "Ch", "channel"),
             (ui.available_width(), "Message", "message"),
+            (self.route, "Routing", "routing"),
         ] {
             let text = if name == "direction" { "I/O" } else { label };
+            let width = if name == "message" {
+                self.message_width(ui)
+            } else {
+                width
+            };
             let response = column(
                 ui,
                 width.min(ui.available_width()),
@@ -35,6 +43,10 @@ impl Columns {
             .accessible_name(label);
             probe::identify(&response, &format!("monitor.events.{name}"));
         }
+    }
+
+    fn message_width(&self, ui: &Ui) -> f32 {
+        (ui.available_width() - self.route - ui.spacing().item_spacing.x).max(0.)
     }
 
     fn event(&self, ui: &mut Ui, row: &rows::Row<'_>) {
@@ -80,10 +92,21 @@ impl Columns {
         } else {
             format!("{time} {way} {port} {message}")
         };
-        let response = column(ui, ui.available_width(), text)
+        let response = column(ui, self.message_width(ui), text)
             .accessible_name(name)
             .on_hover_text(info);
         probe::identify(&response, &format!("monitor.event.{}", r.seq));
+        let result = outcome::label(row.flow, r.msg);
+        if !result.is_empty() {
+            let response = column(
+                ui,
+                ui.available_width(),
+                RichText::new(&result).small().color(tokens::TEXT_MUTED),
+            )
+            .accessible_name(&result)
+            .on_hover_text(&result);
+            probe::identify(&response, &format!("monitor.event.{}.route", r.seq));
+        }
     }
 }
 
@@ -106,7 +129,7 @@ impl MonitorPanel {
         let mut rows = rows::group(
             self.shown
                 .iter()
-                .map(|entry| (&entry.record, entry.name.label.as_ref())),
+                .map(|entry| (&entry.record, entry.name.label.as_ref(), &entry.flow)),
         );
         rows.retain(|row| self.filters.keeps(row.last));
         egui::Frame::new()
