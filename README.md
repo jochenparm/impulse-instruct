@@ -200,6 +200,8 @@ Audio clips play at their recorded pitch in Scenes and on the Timeline. Tempo ch
 
 Playback, bounces and stems use the same clip gain, fades, reverse setting and track effects. A bounce at a different sample rate uses the original recording for conversion. A missing recording leaves its clip silent.
 
+Use `POST /api/cmd/edit_audio_clip` or the `edit_audio_clip` tool to change playback in one undo step. For example, `{"clip":1,"start":48000,"end":96000,"gain":0.5,"fade_in":{"ticks":120,"curve":0}}` plays from 1 s to 2 s in a 48 kHz recording at half gain with a linear fade in. Source frames start at zero and the end frame is excluded. Fades use clip ticks and a curve from −1 to 1. You can also set `fade_out`, `reverse` and `looped`. Omitted fields keep their values.
+
 ## Known limits
 
 Kapellmeister is at 0.9. What it does not do:
