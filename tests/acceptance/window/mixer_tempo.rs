@@ -250,6 +250,14 @@ fn mixer(opts: Opts, effect: &str) {
             "missing engine readout: {prefix}"
         );
     }
+    // Keep the hard-left live check above, then give both sides a peak to clear.
+    command(&app, json!({"cmd":"set_mix","track":track,"pan":-0.5}));
+    app.until("each strip has two audible channels", 10.0, |a| {
+        meters_agree(a, &strips, |readout, row| {
+            row["level"][1].as_f64().unwrap() > 0.001 && live_levels_match(readout, row)
+        })
+        .then_some(())
+    });
     click("transport.stop");
     app.until("the stopped strips keep their held peaks", 10.0, |app| {
         meters_agree(app, &strips, held_peaks_match).then_some(())
@@ -261,31 +269,50 @@ fn mixer(opts: Opts, effect: &str) {
         meters_agree(app, &strips, held_peaks_match).then_some(())
     });
     let before = get(&app, "/api/meters");
-    assert!(app.tree().by_id("mixer.peaks.reset").is_none());
-    click("mixer.master.name");
-    let mut previous = None;
-    app.until("the Master menu has settled", 5.0, |a| {
-        let tree = a.tree();
-        let reset = tree.by_id("mixer.peaks.reset")?;
-        let bounds = reset.bounds?;
-        let stable = previous
-            .replace((tree.frame, bounds))
-            .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
-        (stable && !reset.disabled).then_some(())
+    let original = |row: &Value| {
+        &before["strips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["strip"] == row["strip"])
+            .unwrap()["held"]
+    };
+    let preserved = || {
+        meters_agree(&app, &strips, |readout, row| {
+            &row["held"] == original(row) && held_readout_matches(readout, row)
+        })
+    };
+    let open_master = || {
+        assert!(app.tree().by_id("mixer.peaks.reset").is_none());
+        click("mixer.master.name");
+        let mut previous = None;
+        app.until("the Master menu has settled", 5.0, |a| {
+            let tree = a.tree();
+            let reset = tree.by_id("mixer.peaks.reset")?;
+            let bounds = reset.bounds?;
+            let stable = previous
+                .replace((tree.frame, bounds))
+                .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
+            (stable && !reset.disabled).then_some(())
+        });
+        assert!(preserved(), "opening Master must preserve the peaks");
+    };
+    open_master();
+    app.key("Escape");
+    app.until("Escape dismisses Master", 5.0, |a| {
+        a.tree().by_id("mixer.peaks.reset").is_none().then_some(())
     });
+    assert!(preserved(), "dismissing Master must preserve the peaks");
+    open_master();
     app.shot("master-peaks-menu");
     click("mixer.peaks.reset");
     app.until("one reset clears held peaks on every strip", 5.0, |a| {
         let reset = meters_agree(a, &strips, |readout, row| {
-            let old = before["strips"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["strip"] == row["strip"])
-                .unwrap();
-            [0, 1].into_iter().all(|side| {
-                row["held"][side].as_f64().unwrap() <= old["held"][side].as_f64().unwrap() / 4.0
-            }) && held_readout_matches(readout, row)
+            let old = original(row);
+            [0, 1]
+                .into_iter()
+                .all(|side| row["held"][side].as_f64().unwrap() < old[side].as_f64().unwrap() / 4.0)
+                && held_readout_matches(readout, row)
         });
         (reset && a.tree().by_id("mixer.peaks.reset").is_none()).then_some(())
     });
@@ -438,8 +465,9 @@ fn live_levels_match(readout: &str, row: &Value) -> bool {
 
 fn held_peaks_match(readout: &str, row: &Value) -> bool {
     // Wait for the live reading to decay by 12 dB while the peak stays high.
-    row["level"][0].as_f64().unwrap() < row["held"][0].as_f64().unwrap() / 4.0
-        && held_readout_matches(readout, row)
+    [0, 1].into_iter().all(|side| {
+        row["level"][side].as_f64().unwrap() < row["held"][side].as_f64().unwrap() / 4.0
+    }) && held_readout_matches(readout, row)
 }
 
 fn held_readout_matches(readout: &str, row: &Value) -> bool {
