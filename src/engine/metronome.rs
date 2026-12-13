@@ -104,7 +104,7 @@ impl Metronome {
             .compare_exchange(count.id, 0, Release, Relaxed);
     }
 
-    pub(super) fn take_started(&self, at: Instant) {
+    pub(crate) fn take_started(&self, at: Instant) {
         self.record_at.store(self.nanos(at), Release);
     }
 
@@ -155,13 +155,41 @@ struct Strike {
     count: bool,
 }
 
-struct LeadIn {
+pub(crate) struct LeadIn {
     request: CountIn,
     from_tick: f64,
     beats: u8,
     period: f64,
     frames: u64,
+    duration: Duration,
     next: u8,
+}
+
+impl LeadIn {
+    pub(crate) fn new(
+        request: CountIn,
+        from_tick: f64,
+        snap: &PlaybackSnapshot,
+        rate: f64,
+    ) -> Self {
+        let (_, _, (beats, den)) = snap.bar_at(from_tick);
+        let period = rate * 60. * 4. / (bpm_at(snap, from_tick) * f64::from(den));
+        let frames = (period * f64::from(request.bars * beats)).round() as u64;
+        Self {
+            request,
+            from_tick,
+            beats,
+            period,
+            frames,
+            duration: Duration::from_secs_f64(frames as f64 / rate),
+            next: 0,
+        }
+    }
+
+    pub(crate) fn announce(&self, controls: &Metronome, start: Instant) -> Instant {
+        controls.announce(self.request, self.beats, start, self.duration);
+        start + self.duration
+    }
 }
 
 pub(super) struct Player {
@@ -203,16 +231,7 @@ impl Player {
     }
 
     pub fn count(&mut self, request: CountIn, from_tick: f64, snap: &PlaybackSnapshot) {
-        let (_, _, (beats, den)) = snap.bar_at(from_tick);
-        let period = self.rate * 60. * 4. / (bpm_at(snap, from_tick) * f64::from(den));
-        self.lead = Some(LeadIn {
-            request,
-            from_tick,
-            beats,
-            period,
-            frames: (period * f64::from(request.bars * beats)).round() as u64,
-            next: 0,
-        });
+        self.lead = Some(LeadIn::new(request, from_tick, snap, self.rate));
     }
 
     /// Keep processing live input during the count, then start a new render
@@ -232,12 +251,7 @@ impl Player {
             return (frames, None);
         };
         if self.cursor == 0 {
-            controls.announce(
-                lead.request,
-                lead.beats,
-                heard,
-                Duration::from_secs_f64(lead.frames as f64 / self.rate),
-            );
+            lead.announce(controls, heard);
         }
         let left = lead.frames - self.cursor;
         if left == 0 {

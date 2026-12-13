@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rtrb::Producer;
 
 use crate::conductor::{ClockMsg, ClockPorts, Shared};
+use crate::engine::metronome::LeadIn;
 use crate::model::TrackId;
 use crate::model::tempo::{Course, Knot, Pace};
 use crate::sequencer::render::{
@@ -139,6 +140,7 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
     let mut state = RenderState::default();
     let mut out = Events::with_capacity(EVENTS);
     let mut origin = Instant::now();
+    let mut count_from = None;
     loop {
         while let Ok(msg) = ports.from_conductor.pop() {
             match msg {
@@ -158,13 +160,24 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
                     from_tick,
                     count_in,
                 } => {
-                    if let Some(count) = count_in {
-                        shared.metronome.skip(count);
-                    }
                     state.play_from(from_tick);
                     origin = Instant::now() + LOOKAHEAD;
+                    count_from = None;
+                    if let Some(count) = count_in {
+                        if let Some(snap) = next.as_deref().or(cur.as_deref()) {
+                            let lead = LeadIn::new(count, from_tick, snap, SAMPLE_RATE);
+                            origin = lead.announce(&shared.metronome, origin);
+                            count_from = Some(from_tick);
+                            state.stop();
+                        } else {
+                            shared.metronome.skip(count);
+                        }
+                    }
                 }
-                ClockMsg::Stop => state.stop(),
+                ClockMsg::Stop => {
+                    count_from = None;
+                    state.stop();
+                }
             }
         }
         while let Some(old) = parked.pop() {
@@ -177,6 +190,10 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
+        // Keep passing live MIDI through during the visual count-in.
+        if let Some(tick) = count_from.take_if(|_| Instant::now() + LOOKAHEAD >= origin) {
+            state.play_from(tick);
+        }
         if state.playing {
             // Render each block LOOKAHEAD before it is due.
             let wake = due(origin, state.sample(), SAMPLE_RATE) - LOOKAHEAD;
@@ -214,7 +231,6 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
         };
         let change = switched.zip(next.as_deref().map(|n| n.epoch));
         send_midi(&mut events, &out, heard, SAMPLE_RATE, snap.epoch, change);
-        let at = due(origin, start, SAMPLE_RATE);
         let playing_now = switched.and(next.as_deref()).unwrap_or(snap);
         let end = block_end(playing_now, &state, BLOCK, SAMPLE_RATE).filter(|_| was_playing);
         if switched.is_some()
@@ -229,11 +245,14 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
             false => 0.0,
         };
         shared.clock.set_anchor(crate::conductor::Anchor {
-            at,
+            at: heard,
             tick: start_tick,
             rate,
             end,
         });
+        if was_playing && start == 0 {
+            shared.metronome.take_started(heard);
+        }
         if !state.playing {
             std::thread::sleep(
                 Duration::from_secs_f64(f64::from(BLOCK) / SAMPLE_RATE)

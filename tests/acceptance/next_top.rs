@@ -5,6 +5,39 @@ use crate::app::{App, Opts};
 use crate::window::command;
 
 #[test]
+#[ignore = "checks the visual count-in on the MIDI-only clock"]
+fn ci_next_count_in_without_audio() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        plugins: vec![],
+        ..Opts::default()
+    });
+    app.fullscreen();
+    command(&app, json!({"cmd":"add_track","name":"Keys"}));
+    command(&app, json!({"cmd":"record","track":0}));
+    app.click(&app.by_id("transport.count_in"));
+    app.click(&app.by_id("transport.count_in.1"));
+    app.until("one bar selected", 5., |a| {
+        (a.tree().by_id("transport.count_in")?.value.as_deref() == Some("1 bar")).then_some(())
+    });
+    app.click(&app.by_id("transport.play"));
+    app.until("the visual count before the MIDI clock starts", 4., |a| {
+        let tree = a.tree();
+        let beat = tree.by_id("transport.count_in.progress")?.name()?;
+        (beat.starts_with("Bar 1 of 1, beat ") && tree.by_id("transport.position").is_none())
+            .then_some(())
+    });
+    app.until("the song advances after the count", 5., |a| {
+        let tree = a.tree();
+        (tree.by_id("transport.count_in.progress").is_none()
+            && tree.by_id("transport.position")?.name()? != "1.1.000")
+            .then_some(())
+    });
+    app.click(&app.by_id("transport.stop"));
+}
+
+#[test]
 #[ignore = "checks the metronome on a private display and audio output"]
 fn ci_next_metronome() {
     let app = App::start(Opts {

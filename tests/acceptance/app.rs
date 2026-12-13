@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(25);
 const START_SECS: f64 = 90.0;
 
 pub struct Opts {
+    /// Exercise the software clock without an audio device.
+    pub no_audio: bool,
     /// Keep a private sequencer source for scenarios where the first CC matters.
     pub midi_input: Option<alsa::seq::Addr>,
     /// Hide all ports except the optional keyboard, including other test windows.
@@ -51,6 +53,7 @@ impl Default for Opts {
         Self {
             midi_input: None,
             private_midi: false,
+            no_audio: false,
             osc: false,
             plugins: vec![test_plugin()],
             model: None,
@@ -304,6 +307,9 @@ impl App {
             .expect("a free port")
             .port();
         args.push(port.to_string());
+        if opts.no_audio {
+            args.push("--no-audio".into());
+        }
         if opts.osc {
             args.extend(["--osc-port".into(), "0".into()]);
         }
@@ -442,21 +448,25 @@ impl App {
             (a.get("/api/status").0 == 200).then_some(())
         });
         let (_, engine) = self.get("/api/engine");
-        assert!(
-            !engine["audio"].is_null(),
-            "the audio device did not open; see {}",
-            self.dir.join("app.log").display()
-        );
-        // The sound server asks for a few blocks when the stream opens and
-        // then for none for up to two seconds; the clock stands still in
-        // between.  Only a run of blocks says the callback is steady.
-        let blocks = |a: &Self| a.get("/api/meters").1["engine"]["blocks"].as_u64();
-        let first = self.until("the audio callback", START_SECS, |a| {
-            blocks(a).filter(|n| *n > 0)
-        });
-        self.until("a steady audio callback", START_SECS, |a| {
-            (blocks(a)? >= first + 50).then_some(())
-        });
+        if self.args.iter().any(|arg| arg == "--no-audio") {
+            assert!(engine["audio"].is_null());
+        } else {
+            assert!(
+                !engine["audio"].is_null(),
+                "the audio device did not open; see {}",
+                self.dir.join("app.log").display()
+            );
+            // The sound server asks for a few blocks when the stream opens and
+            // then for none for up to two seconds; the clock stands still in
+            // between.  Only a run of blocks says the callback is steady.
+            let blocks = |a: &Self| a.get("/api/meters").1["engine"]["blocks"].as_u64();
+            let first = self.until("the audio callback", START_SECS, |a| {
+                blocks(a).filter(|n| *n > 0)
+            });
+            self.until("a steady audio callback", START_SECS, |a| {
+                (blocks(a)? >= first + 50).then_some(())
+            });
+        }
         let links: Vec<String> = ["clap", "vst3", "lv2"]
             .iter()
             .flat_map(|f| {
