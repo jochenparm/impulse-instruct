@@ -1357,8 +1357,15 @@ fn ci_timeline_automation() {
     });
     let moved = lines();
     {
-        let _alt = app.hold("alt");
-        app.drag(&at(0.185, 0.6), 0., -13.);
+        // Openbox grabs Alt+button to move a window. Hold Alt from the first motion.
+        let mut alt = None;
+        app.drag_with(
+            &at(0.185, 0.6),
+            0.,
+            -13.,
+            || alt = Some(app.hold("alt")),
+            || {},
+        );
     }
     wait("bend the first segment", &|| {
         lines()[0]["points"][0]["curve"]
@@ -1384,27 +1391,47 @@ fn ci_timeline_automation() {
     wait("hide automation", &|| app.tree().by_id(&graph).is_none());
     app.key("a");
     app.by_id(&graph);
-    app.drag_then(&at(0.75,0.5), 10.,-16.,||{
-        command(&app,json!({"cmd":"set_timeline_automation","track":track,"target":{"kind":"volume"},"points":[{"tick":23,"value":0.2}]}));
-        wait("a competing edit replaces the line",&||lines()[0]["points"][0]["tick"]==23);
+    app.drag_then(&at(0.75, 0.5), 10., -16., || {
+        let replacement = json!({
+            "cmd":"set_timeline_automation", "track":track,
+            "target":{"kind":"volume"}, "points":[{"tick":23,"value":0.2}]
+        });
+        command(&app, replacement);
+        wait("a competing edit replaces the line", &|| {
+            lines()[0]["points"][0]["tick"] == 23
+        });
     });
     let updated = lines();
     assert_eq!(updated[0]["points"].as_array().unwrap().len(), 1);
     assert_eq!(updated[0]["points"][0]["tick"], 23);
     app.resize(800, 500);
+    let pan = format!("{base}.lane.pan.remove");
+    let visible = |a: &App| {
+        let tree = a.tree();
+        let bounds = tree.by_id(&pan)?.bounds?;
+        a.client_contains(bounds, tree.pixels_per_point)
+            .then_some(())
+    };
     let top = app.by_id(&format!("{base}.lane"));
     for _ in 0..6 {
-        if app
-            .tree()
-            .by_id(&format!("{base}.lane.pan.graph"))
-            .and_then(|n| n.bounds)
-            .is_some_and(|b| b[3] - b[1] > 75.)
-        {
+        if visible(&app).is_some() {
             break;
         }
         app.scroll_down(&top);
     }
-    app.by_id(&format!("{base}.lane.pan.graph"));
+    app.until("pan controls fit the small window", 5., visible);
+    let mut previous = None;
+    app.until("the pan controls to stop scrolling", 5., |a| {
+        let tree = a.tree();
+        let bounds = tree.by_id(&pan)?.bounds?;
+        if let Some((frame, b)) = previous
+            && bounds == b
+        {
+            return (tree.frame > frame + 2).then_some(());
+        }
+        previous = Some((tree.frame, bounds));
+        None
+    });
     app.shot("timeline-automation-small");
     click("lane.pan.remove");
     wait("remove pan", &|| {

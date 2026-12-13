@@ -511,11 +511,14 @@ impl Graph {
         let response = ui.interact(rect, ui.make_persistent_id(base), Sense::click_and_drag());
         probe::identify(&response, &format!("{base}.graph"));
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Timeline automation"));
-        let points = self.gesture(&response, line, frame, owner);
-        let preview = points.as_ref().map(|points| TimelineLane {
-            points: points.clone(),
-            ..line.clone()
-        });
+        let preview = self
+            .gesture(&response, line, frame, owner)
+            .map(|points| TimelineLane {
+                points,
+                target: line.target,
+                enabled: line.enabled,
+                mode: line.mode,
+            });
         let shown = preview.as_ref().unwrap_or(line);
         let paint = ui.painter_at(rect);
         let ink = if line.enabled {
@@ -565,8 +568,12 @@ impl Graph {
             .or_else(|| response.hover_pos())
         {
             let nearest = self.hit(shown, pos).or_else(|| {
-                points.as_ref()?;
-                shown.points.iter().position(|p| !line.points.contains(p))
+                preview.as_ref()?;
+                shown
+                    .points
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, p)| (line.points.get(i) != Some(p)).then_some(i))
             });
             if let Some(i) = nearest {
                 let p = shown.points[i];
@@ -574,10 +581,10 @@ impl Graph {
                 let center = self.pos(p);
                 let rect = Rect::from_center_size(center, vec2(SPACE_XXXL * 3., SPACE_XL));
                 let at = pos2(
-                    center.x.clamp(
-                        self.axis.rect.left() + rect.width().min(self.axis.rect.width()) / 2.,
-                        self.axis.rect.right() - rect.width().min(self.axis.rect.width()) / 2.,
-                    ),
+                    (center.x - rect.width() / 2.).clamp(
+                        self.axis.rect.left(),
+                        (self.axis.rect.right() - rect.width()).max(self.axis.rect.left()),
+                    ) + rect.width() / 2.,
                     if center.y < self.axis.rect.center().y {
                         center.y + SPACE_XL
                     } else {
@@ -595,7 +602,7 @@ impl Graph {
             }
         }
         if response.clicked() || response.secondary_clicked() || response.drag_stopped() {
-            points.map(Edit::Points)
+            preview.map(|l| Edit::Points(l.points))
         } else {
             None
         }
