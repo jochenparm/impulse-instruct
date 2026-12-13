@@ -1,5 +1,4 @@
-// A plugin's own presets through the supervisor, against the test
-// plugin's CLAP face, which ships one: Quiet, at gain 0.25.
+// The test plugin ships a Quiet preset at gain 0.25.
 
 use super::*;
 use crate::engine::supervisor::{PluginTarget, SlotKey};
@@ -70,6 +69,68 @@ fn an_inactive_instrument_applies_queued_controls_before_a_preset() {
     rig.submit(vec![power(false)]);
     rig.sync();
     assert_eq!(rig.supervisor.state(TRACK).unwrap(), sine_state(0.25, 0.0));
+}
+
+#[test]
+fn a_bypassed_single_vst3_does_not_queue_a_program_for_later() {
+    check_bypassed_program("4B4D544553542053494E452056535433");
+}
+
+#[test]
+fn a_bypassed_split_vst3_does_not_change_either_half() {
+    check_bypassed_program("4B4D544553542053494E452053504C54");
+}
+
+fn check_bypassed_program(id: &str) {
+    let Some((helper, library)) = fixtures() else {
+        return;
+    };
+    let bundle = std::env::current_exe()
+        .unwrap()
+        .with_extension("bundles")
+        .join(format!("{id}.vst3"));
+    let dir = bundle
+        .join("Contents")
+        .join(format!("{}-linux", std::env::consts::ARCH));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.so"));
+    let staging = file.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::copy(library, &staging).unwrap();
+    std::fs::rename(staging, file).unwrap();
+
+    let mut entry = sine_entry(bundle);
+    entry.format = Format::Vst3;
+    entry.desc.id = id.into();
+    entry.key = registry::key(entry.format, id);
+    let plugin = entry.key.clone();
+    let mut rig = Rig::with(helper, vec![entry], 128, 50.0, a4_all_bar());
+    let power = |bypass| Command::BypassInstrument {
+        track: TRACK,
+        plugin: plugin.clone(),
+        bypass,
+    };
+    let slot = SlotKey::Instrument { track: TRACK };
+    let quiet = rig
+        .supervisor
+        .slot_presets(slot)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "Quiet")
+        .unwrap();
+    let before = rig.supervisor.state(TRACK).unwrap();
+    rig.submit(vec![power(true)]);
+    rig.sync();
+    let listed = rig.supervisor.slot_presets(slot);
+    let loaded = rig.supervisor.slot_load_preset(slot, &quiet.id);
+    let saved = rig.supervisor.state(TRACK).unwrap();
+    rig.submit(vec![power(false)]);
+    rig.sync();
+    let gain = peak(&rig.play(8));
+    assert_eq!(saved, before, "{plugin} changed while off: {loaded:?}");
+    assert!((gain - 0.5).abs() < 1e-3, "{plugin} resumed at {gain}");
+    assert!(loaded.unwrap_err().contains("Turn on"));
+    assert!(listed.unwrap_err().contains("Turn on"));
+    assert!(rig.supervisor.slot_presets(slot).is_ok());
 }
 
 #[test]

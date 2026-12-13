@@ -1320,6 +1320,20 @@ impl Slot {
         self.strip == *strip && self.plugin == *plugin && self.instance == *instance
     }
 
+    // Both single and split VST3 plugins queue program changes for the next block.
+    // Refuse before touching the controller, including choices made before bypass.
+    fn check_preset(&self, key: SlotKey, project: &Project) -> Result<(), String> {
+        if self.plugin.starts_with("vst3:") && key.bypassed(project) {
+            return Err(if self.midi_effect {
+                "Turn on the instrument and this MIDI effect to use VST3 presets."
+            } else {
+                "Turn on this device to use VST3 presets."
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// The running helper.
     fn helper(&mut self) -> Result<&mut HelperClient, String> {
         match (self.state, self.helper.as_mut()) {
@@ -3001,6 +3015,9 @@ impl State {
             );
         }
         slot.helper()?;
+        if matches!(change, PluginChange::Preset(_)) {
+            slot.check_preset(key, &view.session.project)?;
+        }
         // A previous mix plan may still deliver a committed knob value to
         // this helper. Apply the current project's overrides (and removals)
         // on its old bank before the helper takes the new sound.
@@ -3164,6 +3181,7 @@ impl State {
             }
             Ask::Presets(target, reply) => {
                 let result = target.resolve(self, &view).and_then(|slot| {
+                    slot.check_preset(target.slot, &view.session.project)?;
                     match slot.request(Request::Presets, &[])? {
                         (Reply::Presets { presets }, _) => Ok(presets),
                         (other, _) => Err(format!("unexpected reply: {other:?}")),
