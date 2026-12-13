@@ -5,6 +5,7 @@ mod geometry;
 mod header;
 mod lanes;
 mod locators;
+mod recording;
 mod takes;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,8 @@ pub(super) struct Timeline {
     first: f64,
     grid: Grid,
     cursor: u32,
+    punch_in: bool,
+    punch_out: bool,
     len: u32,
     band: Option<lanes::LaneBand>,
     drag: Option<Drag>,
@@ -69,6 +72,8 @@ impl Default for Timeline {
             first: 0.0,
             grid: Grid::Bar,
             cursor: 0,
+            punch_in: false,
+            punch_out: false,
             len: crate::model::PPQ * 4,
             band: None,
             drag: None,
@@ -259,7 +264,11 @@ pub(super) fn show(
                         Stroke::new(STROKE_WIDTH, TEXT),
                     );
                 }
-                let source = timeline.take_lanes(ui, &frame, axis, labels, track, selection);
+                let source = if frame.recording_lanes(ui, Axis { rect: lane, ..axis }, labels, track, tick) {
+                    None
+                } else {
+                    timeline.take_lanes(ui, &frame, axis, labels, track, selection)
+                };
                 headers.push(name);
                 sources.push(source);
                 if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {

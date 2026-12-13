@@ -471,3 +471,175 @@ fn ci_record_scene_slots() {
     selected("record.replace");
     app.shot("record-settings-small");
 }
+
+fn armed_timeline(opts: Opts) -> App {
+    let app = armed_scene(opts);
+    app.key("ctrl+alt+m");
+    app.until("mixer closed", 5., |a| {
+        a.tree().by_id("panel.mixer.resize").is_none().then_some(())
+    });
+    app.click(&app.by_id("view.timeline"));
+    assert!(app.by_id("timeline.punch.in").disabled);
+    cmd(
+        &app,
+        json!({"cmd":"set_loop_region","region":{"start":3840,"end":7680}}),
+    );
+    app.until("loop enabled", 5., |a| {
+        (a.tree().by_id("timeline.loop.enabled")?.toggled == Some(true)).then_some(())
+    });
+    for id in ["timeline.punch.in", "timeline.punch.out"] {
+        app.click(&app.by_id(id));
+        app.until(id, 5., |a| {
+            (a.tree().by_id(id)?.toggled == Some(true)).then_some(())
+        });
+    }
+    app
+}
+
+#[test]
+#[ignore = "requires a virtual display and private audio"]
+fn ci_timeline_punch() {
+    let app = armed_timeline(Opts {
+        private_midi: true,
+        ..Default::default()
+    });
+    app.resize(800, 500);
+    app.click(&app.by_id("timeline.loop.enabled"));
+    app.until("brace ready for one pass", 5., |a| {
+        (a.tree().by_id("timeline.loop.enabled")?.toggled == Some(false)).then_some(())
+    });
+    app.key("shift+F9");
+    app.until("punch waits for the brace", 5., |a| {
+        let t = a.tree();
+        (t.by_id("timeline.record.0.1")?.name()? == "Waiting for punch"
+            && t.by_id("timeline.punch.in")?.disabled
+            && t.by_id("transport.record_timeline")?.toggled == Some(true)
+            && t.by_id("transport.record_scene")?.disabled)
+            .then_some(())
+    });
+    app.shot("punch-small");
+    app.until("punch started", 6., |a| {
+        (a.tree().by_id("timeline.record.0.1")?.name()? == "Take 1 · Recording").then_some(())
+    });
+    app.until("punch-out ends recording and playback continues", 6., |a| {
+        let state = get(a, "/api/project");
+        (state["performance"]["playing"] == true
+            && state["performance"]["timeline_pass"].is_null()
+            && recorded_take(&state, 0).is_none()
+            && !a.tree().by_id("timeline.punch.out")?.disabled)
+            .then_some(())
+    });
+    app.click(&app.by_id("transport.stop"));
+}
+
+#[test]
+#[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
+fn ci_record_timeline_takes() {
+    let app = armed_timeline(Opts::default());
+    let keys = Keyboard::open();
+    let receiver =
+        i32::try_from(get(&app, "/api/midi/routes")["client"].as_i64().unwrap()).unwrap();
+    app.until("connected keyboard", 5., |_| {
+        keys.subscribed_by(receiver).then_some(())
+    });
+    app.click(&app.by_id("transport.record_timeline"));
+    let play = |key| {
+        keys.note_to(receiver, key, 91, 160);
+        wait_for_release(&app, &keys, key, 91);
+    };
+    app.by_id("timeline.record.0.1");
+    play(55);
+    for (n, key) in [(1, 60), (2, 64), (3, 67)] {
+        let name = format!("Take {n} · Recording");
+        app.until(&name, 6., |a| {
+            let tree = a.tree();
+            for track in 0..2 {
+                if tree
+                    .by_id(&format!("timeline.record.{track}.{n}"))?
+                    .name()?
+                    != name
+                {
+                    return None;
+                }
+            }
+            Some(())
+        });
+        play(key);
+    }
+    let position = app.by_id("transport.position");
+    assert!(
+        position.name().unwrap().starts_with("2."),
+        "clock should follow the loop, got {:?}",
+        position.name()
+    );
+    app.shot("timeline-recording");
+    app.click(&app.by_id("transport.stop"));
+    let recorded = app.until("both tracks have three takes", 5., |a| {
+        let s = get(a, "/api/project");
+        for t in 0..2 {
+            if recorded_take(&s, t)?["comp"]["takes"].as_array()?.len() != 3 {
+                return None;
+            }
+        }
+        Some(s)
+    });
+    for t in 0..2 {
+        let clip = recorded_take(&recorded, t).unwrap();
+        assert_eq!(clip["len"], 3840);
+        let placement = &recorded["project"]["tracks"][t as usize]["timeline"][0];
+        assert_eq!(placement["start"], 3840);
+        assert_eq!(placement["clip"], clip["id"]);
+        for (i, key) in [60, 64, 67].into_iter().enumerate() {
+            let notes = clip["comp"]["takes"][i]["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0]["pitch"], key);
+        }
+        assert_eq!(clip["notes"][0]["pitch"], 67);
+    }
+    let unchanged =
+        |a: &App| get(a, "/api/project")["project"]["tracks"] == recorded["project"]["tracks"];
+    app.key("ctrl+z");
+    app.until("one Undo removes both tracks' recordings", 5., |a| {
+        let s = get(a, "/api/project");
+        (0..2)
+            .all(|t| {
+                recorded_take(&s, t).is_none()
+                    && s["project"]["tracks"][t as usize]["timeline"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+            })
+            .then_some(())
+    });
+    app.key("ctrl+shift+z");
+    app.until("Redo restores all passes", 5., |a| {
+        unchanged(a).then_some(())
+    });
+    let clip = recorded_take(&recorded, 0).unwrap()["id"].as_u64().unwrap();
+    let mut node = app.by_id(&format!("timeline.comp.{clip}.take.1"));
+    let [left, top, right, bottom] = node.bounds.unwrap();
+    let x = left + (right - left) * 0.1;
+    node.bounds = Some([x, top, x, bottom]);
+    app.drag(&node, 0.8 * (right - left), 0.);
+    let assembled = app.until(
+        "listen to the first pass on Keys and the last on Voice",
+        5.,
+        |a| {
+            let s = get(a, "/api/project");
+            (recorded_take(&s, 0)?["notes"][0]["pitch"] == 60
+                && recorded_take(&s, 1)?["notes"][0]["pitch"] == 67)
+                .then_some(s)
+        },
+    );
+    app.key("ctrl+z");
+    app.until("Undo restores the newest take", 5., |a| {
+        unchanged(a).then_some(())
+    });
+    app.key("ctrl+shift+z");
+    let matches =
+        |a: &App| get(a, "/api/project")["project"]["tracks"] == assembled["project"]["tracks"];
+    app.until("Redo restores the comp", 5., |a| matches(a).then_some(()));
+    let (status, reply) = app.post("/api/projects/checkpoint", json!({"name":"Both parts"}));
+    assert_eq!(status, 200, "{reply}");
+    app.restart();
+    assert!(matches(&app), "reopened notes, passes, picks and placement");
+}

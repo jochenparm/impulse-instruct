@@ -78,7 +78,7 @@ pub const BAND_LIMITS: RangeInclusive<f32> = 256.0..=560.0;
 pub const DETAIL_LIMITS: RangeInclusive<f32> = 100.0..=840.0;
 pub const SCENE_LABEL_WIDTH: f32 = 164.0;
 pub const SCENE_TRACK_WIDTH: f32 = 176.0;
-pub const TIMELINE_TOOLS_WIDTH: f32 = 234.0;
+pub const TIMELINE_TOOLS_WIDTH: f32 = 234.0 + 3.0 * (BUTTON_HEIGHT + SPACE_SM);
 pub const TIMELINE_TRACK_HEIGHT: f32 = 82.0;
 pub const TIMELINE_LABEL_WIDTH: f32 = 208.0;
 pub const VIEW_BAR_HEIGHT: f32 = 44.0;

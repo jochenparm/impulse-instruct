@@ -319,6 +319,7 @@ impl Timeline {
                 probe::identify(&placement.response, "timeline.placement");
             });
             probe::identify(&menu, "timeline.arrange");
+            self.punch_controls(ui, handle, view, project);
         });
     }
 

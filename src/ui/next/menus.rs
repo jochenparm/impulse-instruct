@@ -387,7 +387,7 @@ impl Shell {
                             &self.workspace.handle,
                             view,
                             &self.workspace.selection,
-                            self.window.view,
+                            (self.window.view, self.workspace.timeline.record_options()),
                         );
                     },
                 );

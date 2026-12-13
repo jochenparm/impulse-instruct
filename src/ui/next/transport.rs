@@ -61,7 +61,7 @@ impl Transport {
         view: &View,
         tiles: bool,
         selection: &super::selection::EditSelection,
-        page: super::state::View,
+        page: (super::state::View, crate::model::TimelineRecord),
     ) -> Option<f32> {
         let playing = view.session.perf.playing;
         for (label, id, icon, active, command) in [
@@ -206,8 +206,10 @@ impl Transport {
             metronome::progress(ui, progress);
         } else {
             let (_, tick) = handle.clock();
-            let bars = view.bars(tick);
-            let at = bars.position(tick.max(0.0) as u64);
+            let at = match view.timeline_position(tick as u64) {
+                Some(position) => view.project_at(tick).meter().position(position),
+                None => view.bars(tick).position(tick as u64),
+            };
             kit::stat(ui, "Position", |ui| {
                 probe::identify(&ui.label(at), "transport.position");
             });

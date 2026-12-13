@@ -74,12 +74,13 @@ In **Studio → MIDI monitor**, the Routing column shows where each input went, 
 
 ### Record MIDI
 
-Arm one or more tracks on the mixer strips or in the Timeline headers. Each armed track plays its instrument while stopped. The chevron beside **Record in Scenes** opens recording settings. In a narrow window the recording buttons sit beside the menus.
+Arm one or more tracks on the mixer strips or in the Timeline headers. Each armed track plays its instrument while stopped. The chevron beside the two record buttons opens recording settings. In a narrow window the recording buttons sit beside the menus.
 
 - Choose **Free inputs** for keyboards with no enabled route, pick a named MIDI port, or choose **Routed** to record what existing routes send to that track. A missing named port stays silent.
 - Choose an input grid to snap new note starts, or **Off** to keep your timing. Notes and MIDI expression share the same starting point.
 - Select an empty slot in **Scenes** and press **Shift+F9** or click the dot in a slot. All armed tracks record into that row. For occupied slots, launch the clips first. **Overdub** adds to the playing clips. **Replace** replaces the notes and expression in each clip that receives input.
-- Click the record button again to finish while playback continues, or stop playback or launch another scene. New clips grow to whole bars. The pass ends when a new clip reaches the length limit of 64 bars in 4/4 or the equivalent in other meters. One **Undo** removes the entire pass, including the changes on other armed tracks.
+- On the **Timeline**, click the round dot or press **Shift+F9**. Recording starts at the playhead, or at the edit cursor when stopped. Drag a brace above the ruler and enable **Punch in** to start at its left edge and **Punch out** to end at its right edge. Turn **Loop** off for a single pass or leave it on to hear the last take while recording the next one.
+- Click the active record button again to finish and keep playing, or stop playback. Launching another scene ends a Scenes pass. New Scenes clips grow to whole bars. A single clip can span up to 64 bars in 4/4 or its equivalent in other meters. One **Undo** removes the entire recording across all armed tracks.
 
 Arming leaves Undo history alone. Removing a track disarms it. **Studio → MIDI → Record** selects a single track instead. In that mode **Play** starts a new clip and **Stop** finishes it. With mixer arms, **Play** alone only starts playback.
 
