@@ -22,6 +22,61 @@ fn heat(app: &App, pct: u8) {
 }
 
 #[test]
+#[ignore = "the real Stage and a scripted player on Xvfb"]
+fn ci_next_stage_draft() {
+    let app = App::start(Opts {
+        private_midi: true,
+        script: Some(json!({
+            "producer": [
+                {"calls":[["plan_section",{"scene":3,"briefs":[{"player":"Drummer","task":"Write a backbeat."}]}]]},
+                {"text":"Chorus next."}
+            ],
+            "player": [
+                {"calls":[["write_part",{"track":0,"name":"Backbeat","bars":1,
+                    "notes":[{"start":960,"len":240,"pitch":38},{"start":2880,"len":240,"pitch":38}]}]]},
+                {"text":"Backbeat ready.", "delay_ms":3000}
+            ]
+        })),
+        ..Opts::default()
+    });
+    command(
+        &app,
+        json!({"cmds":[
+            {"cmd":"add_track","name":"Drums","role":"drums"},
+            {"cmd":"add_clip","track":0,"name":"Pulse","bars":1,"launch":true},
+            {"cmd":"add_scene","name":"Verse"},
+            {"cmd":"set_scene_clip","scene":2,"track":0,"clip":1},
+            {"cmd":"add_scene","name":"Chorus"},
+            {"cmd":"set_owner","track":0,"owner":"Drummer"}
+        ]}),
+    );
+    app.click(&app.by_id("view.stage"));
+    heat(&app, 20);
+    app.click(&app.by_id("stage.jam"));
+    let badge = "stage.agent.Drummer.delivery";
+    let draft = "Drums draft · 2 notes";
+    app.until("the player previews the part before delivery", 10.0, |a| {
+        let tree = a.tree();
+        (tree.by_id(badge)?.name()? == "Chorus · draft"
+            && tree.by_id("band.agent.Drummer.part")?.name()? == "Draft for Chorus"
+            && tree.find(draft).is_some())
+        .then_some(())
+    });
+    let project = || crate::producer::view(&app)["project"].clone();
+    assert!(project()["scenes"][1]["clips"]["0"].is_null());
+    app.shot("stage-draft");
+    app.until("the delivered part replaces the draft", 10.0, |a| {
+        let tree = a.tree();
+        (tree.by_id(badge)?.name()? == "Chorus · ready"
+            && tree.by_id("band.agent.Drummer.part")?.name()? == "Part ready for Chorus"
+            && tree.find(draft).is_none())
+        .then_some(())
+    });
+    assert!(project()["scenes"][1]["clips"]["0"].is_number());
+    app.click(&app.by_id("stage.jam"));
+}
+
+#[test]
 #[ignore = "the real Stage, private sound server and scripted band on Xvfb"]
 fn ci_next_stage_room() {
     // Drop is the third scene. Keys receives a brief but supplies no part;
