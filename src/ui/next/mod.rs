@@ -1,5 +1,6 @@
 //! The second window. The conductor owns the project and playback in either shell.
 mod ask;
+mod audio;
 mod band;
 mod browser;
 mod clip_meter;

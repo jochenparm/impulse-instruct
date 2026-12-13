@@ -1,10 +1,7 @@
 //! A clip contributes to the same part of a block as its sequenced events.
 //! Only the transport and immutable sample slices cross into the mixer.
 use super::{FRAME_EPSILON, PlaybackSnapshot, Span, TrackPlay};
-use crate::model::{
-    AudioClip, ClipId, TrackId,
-    tempo::{Pace, seconds_between, tempo_at},
-};
+use crate::model::{AudioClip, ClipId, TrackId, tempo::seconds_from_origin};
 
 use std::sync::Arc;
 
@@ -48,19 +45,13 @@ impl Piece<'_> {
         // tempo map, even when its launch lies before this pass's loop start.
         let launch = self.launch as f64;
         let frames = if self.track.duration.is_some() {
-            // A split advances launch and offset equally. Keep the time
-            // origin fixed, extending the opening tempo before tick zero.
             let start = self.track.launch as f64;
-            let origin = start - f64::from(self.track.offset);
-            let changes = &self.snap.tempo_changes;
-            let base = self.snap.tempo.bpm;
-            let lead = if origin < 0. {
-                Pace::new(tempo_at(changes, base, 0.), 0., 1.).time(-origin)
-            } else {
-                0.
-            };
-            (lead + seconds_between(changes, base, origin.max(0.), start + (tick - launch)))
-                * f64::from(rate)
+            seconds_from_origin(
+                &self.snap.tempo_changes,
+                self.snap.tempo.bpm,
+                start - f64::from(self.track.offset),
+                start + (tick - launch),
+            ) * f64::from(rate)
         } else {
             super::samples_between(self.snap, launch, tick, f64::from(rate))
         };

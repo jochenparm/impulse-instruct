@@ -200,6 +200,8 @@ Audio clips play at their recorded pitch in Scenes and on the Timeline. Tempo ch
 
 Playback, bounces and stems use the same clip gain, fades, reverse setting and track effects. A bounce at a different sample rate uses the original recording for conversion. A missing recording leaves its clip silent.
 
+Select an audio placement to see its waveform. Drag the round handle for gain, a square for fade length, or a hollow dot to bend a fade. Dashed lines mark repeats. Detail shows both channels of a stereo file. Drag either end of the brace or enter **Start** and **End** in original source frames. **Reverse** changes playback direction and **Loop** repeats the selected range. Other placements of the same clip follow the edit. Undo restores one gesture at a time.
+
 Use `POST /api/cmd/edit_audio_clip` or the `edit_audio_clip` tool to change playback in one undo step. For example, `{"clip":1,"start":48000,"end":96000,"gain":0.5,"fade_in":{"ticks":120,"curve":0}}` plays from 1 s to 2 s in a 48 kHz recording at half gain with a linear fade in. Source frames start at zero and the end frame is excluded. Fades use clip ticks and a curve from −1 to 1. You can also set `fade_out`, `reverse` and `looped`. Omitted fields keep their values.
 
 ## Known limits

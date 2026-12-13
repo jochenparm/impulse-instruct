@@ -44,7 +44,11 @@ impl Header {
             ui.add(
                 TextEdit::singleline(&mut name)
                     .id(id)
-                    .desired_width(tokens::CLIP_WIDTH)
+                    .desired_width(if clip.audio.is_some() {
+                        tokens::CLIP_WIDTH - tokens::SPACE_XL
+                    } else {
+                        tokens::CLIP_WIDTH
+                    })
                     .align(egui::Align2::LEFT_CENTER),
             ),
             &ctx.id("name"),
