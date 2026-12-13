@@ -127,7 +127,9 @@ fn midi_loopback_notes_keep_time_within_a_millisecond() {
         }
     }
     handle.user("Stop", Command::Stop);
-    std::thread::sleep(Duration::from_millis(100));
+    super::wait_until("the clock to stop", Duration::from_secs(2), || {
+        !handle.clock().0
+    });
     seq.unsubscribe_port(through, me).unwrap();
 
     assert!(ons.len() >= 20, "only {} notes arrived", ons.len());

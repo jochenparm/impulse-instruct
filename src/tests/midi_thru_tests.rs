@@ -345,12 +345,13 @@ fn midi_thru_plays_a_port_into_a_track() {
             vel: 100
         }
     );
-    std::thread::sleep(Duration::from_millis(20));
-    let records = shared.monitor.since(0, &Default::default(), 100);
-    let to_track = records
-        .iter()
-        .any(|r| r.dir == Dir::Out && (r.client, r.port) == (TRACK_CLIENT, 0));
-    assert!(to_track, "{records:?}");
+    super::wait_until("live output in the monitor", Duration::from_secs(2), || {
+        shared
+            .monitor
+            .since(0, &Default::default(), 100)
+            .iter()
+            .any(|r| r.dir == Dir::Out && (r.client, r.port) == (TRACK_CLIENT, 0))
+    });
 }
 
 #[test]

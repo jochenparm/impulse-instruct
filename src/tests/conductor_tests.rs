@@ -435,10 +435,8 @@ fn a_bar_line_transaction_waits_for_its_bar_and_switches_on_it() {
         At::NextBar,
         vec![Command::SetTempo { bpm: 128.0 }],
     ));
-    assert!(
-        outcome.recv_timeout(Duration::from_millis(100)).is_err(),
-        "applied too early"
-    );
+    wait_for_view(&handle, |v| v.upcoming.is_some());
+    assert!(outcome.try_recv().is_err(), "applied too early");
     assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
     last_snapshot(&mut ports);
     // ... then 100 ms before it (ticks: 0.1 s × 1920 ticks/s = 192).
@@ -625,7 +623,8 @@ fn a_scene_launch_from_the_window_or_api_uses_the_next_bar() {
         At::Now,
         vec![Command::LaunchScene { scene }],
     ));
-    assert!(launch.recv_timeout(Duration::from_millis(40)).is_err());
+    wait_for_view(&handle, |v| v.upcoming.is_some());
+    assert!(launch.try_recv().is_err());
     last_snapshot(&mut ports);
     handle.shared().clock.set(true, 3840.0 - 192.0);
     launch.recv_timeout(WAIT).unwrap().unwrap();
@@ -1099,7 +1098,8 @@ fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
         At::NextBar,
         vec![Command::SetTempo { bpm: 128.0 }],
     ));
-    assert!(waiting.recv_timeout(Duration::from_millis(100)).is_err());
+    wait_for_view(&handle, |v| v.upcoming.is_some());
+    assert!(waiting.try_recv().is_err());
     handle
         .open(another_session(), Vec::new(), Author::Api, "Open \"Other\"")
         .recv_timeout(WAIT)
@@ -1125,7 +1125,9 @@ fn opening_refuses_what_waited_for_a_bar_and_stops_playback() {
     assert!(stopped, "the clock was not told to stop");
     // Reaching the bar line later lands nothing of the old project.
     handle.shared().clock.set(false, 0.0);
-    std::thread::sleep(Duration::from_millis(30));
+    // The conductor checks pending edits between requests. Wait for a complete pass.
+    let _wake = handle.set_closing(false);
+    handle.set_closing(false).recv_timeout(WAIT).unwrap();
     assert_eq!(handle.view().session.project.tempo.bpm, 120.0);
 }
 
