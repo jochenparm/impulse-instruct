@@ -194,15 +194,18 @@ fn port_lines(status: &RouterStatus, sending: bool) -> Vec<Line> {
         .ports
         .iter()
         .filter(|p| if sending { p.input } else { p.output });
-    let lines = usable.map(|p| Line {
-        spot: Spot::Port(p.addr()),
-        end: Endpoint::Port {
-            name: p.name.clone(),
-        },
-        label: match p.network {
-            true => format!("{} (network)", p.name),
-            false => p.name.clone(),
-        },
+    let lines = usable.map(|p| {
+        // Check both axes. Equal endpoint names would also hide the
+        // connection between a separate input and output as a self-route.
+        let (mut label, name) = super::midi_panel::port_choice(status.ports.iter(), p);
+        if p.network {
+            label.push_str(" (network)");
+        }
+        Line {
+            spot: Spot::Port(p.addr()),
+            end: Endpoint::Port { name },
+            label,
+        }
     });
     lines.collect()
 }
@@ -558,6 +561,48 @@ impl Routing {
 mod tests {
     use super::*;
     use crate::{command::Session, conductor};
+
+    #[test]
+    fn a_fresh_cell_addresses_its_own_port_even_when_names_repeat() {
+        let port = |client, name: &str, input, output| router::PortInfo {
+            name: name.into(),
+            client,
+            port: 1,
+            input,
+            output,
+            network: false,
+        };
+        let status = RouterStatus {
+            ports: vec![
+                port(20, "Keys", true, true),
+                port(21, "KEYS", true, true),
+                port(22, "Drums", true, false),
+                port(23, "Drums", false, true),
+                port(24, "Organ", true, true),
+            ],
+            ..Default::default()
+        };
+        let project = Session::default().project;
+        for sending in [true, false] {
+            let lines = port_lines(&status, sending);
+            assert_ne!(lines[0].end, lines[1].end);
+            for line in &lines {
+                assert!(spot(&status, &project, &line.end, sending) == line.spot);
+            }
+            assert!(lines[1].label.contains("21:1"));
+            // A unique name remains portable.
+            assert_eq!(
+                lines[3].end,
+                Endpoint::Port {
+                    name: "Organ".into()
+                }
+            );
+        }
+        // Two separate ports must not be hidden as a route to itself.
+        let rows = port_lines(&status, true);
+        let columns = port_lines(&status, false);
+        assert_ne!(rows[2].end, columns[2].end);
+    }
 
     fn cell(handle: &Handle, studio: bool) -> Cell {
         let view = handle.view();
