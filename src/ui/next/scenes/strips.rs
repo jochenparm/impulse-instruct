@@ -405,16 +405,7 @@ impl Mixer<'_> {
                                 );
                             }
                         }
-                        Channel::Master => {
-                            if let Some(s) = &self.workspace.engine.supervisor
-                                && kit::clicked_on(
-                                    &kit::button(ui, "mixer.peaks.reset", "Reset peaks"),
-                                    self.view.epoch(),
-                                )
-                            {
-                                s.reset_levels();
-                            }
-                        }
+                        Channel::Master => {}
                     }
                 });
             });
@@ -448,6 +439,23 @@ impl Mixer<'_> {
                 let response = named(response, &format!("{base}.select"));
                 return kit::clicked_on(&response, (self.view.epoch(), owner.clone()))
                     .then_some(tr.id);
+            }
+            if matches!(channel, Channel::Master)
+                && let Some(engine) = &self.workspace.engine.supervisor
+            {
+                let face = egui::Button::new(RichText::new(name).color(t::GROUND).strong())
+                    .corner_radius(t::RADIUS_PILL)
+                    .fill(t::TEXT);
+                let menu = named(ui.put(title, face), "mixer.master.name")
+                    .on_hover_text("Master menu · Reset held peaks on all strips");
+                egui::Popup::menu(&menu).show(|ui| {
+                    let reset = kit::button(ui, "mixer.peaks.reset", "Reset peaks");
+                    if kit::clicked_on(&reset, self.view.epoch()) {
+                        engine.reset_levels();
+                        ui.close();
+                    }
+                });
+                return None;
             }
             let (fill, ink) = match channel {
                 Channel::Master => (t::TEXT, t::GROUND),

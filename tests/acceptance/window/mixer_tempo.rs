@@ -254,6 +254,41 @@ fn mixer(opts: Opts, effect: &str) {
     app.until("the stopped strips keep their held peaks", 10.0, |app| {
         meters_agree(app, &strips, held_peaks_match).then_some(())
     });
+    click("view.scenes");
+    app.by_id("scenes.quantize");
+    app.mixer();
+    app.until("the same held peaks in the mixer panel", 5.0, |app| {
+        meters_agree(app, &strips, held_peaks_match).then_some(())
+    });
+    let before = get(&app, "/api/meters");
+    assert!(app.tree().by_id("mixer.peaks.reset").is_none());
+    click("mixer.master.name");
+    let mut previous = None;
+    app.until("the Master menu has settled", 5.0, |a| {
+        let tree = a.tree();
+        let reset = tree.by_id("mixer.peaks.reset")?;
+        let bounds = reset.bounds?;
+        let stable = previous
+            .replace((tree.frame, bounds))
+            .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
+        (stable && !reset.disabled).then_some(())
+    });
+    app.shot("master-peaks-menu");
+    click("mixer.peaks.reset");
+    app.until("one reset clears held peaks on every strip", 5.0, |a| {
+        let reset = meters_agree(a, &strips, |readout, row| {
+            let old = before["strips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["strip"] == row["strip"])
+                .unwrap();
+            [0, 1].into_iter().all(|side| {
+                row["held"][side].as_f64().unwrap() <= old["held"][side].as_f64().unwrap() / 4.0
+            }) && held_readout_matches(readout, row)
+        });
+        (reset && a.tree().by_id("mixer.peaks.reset").is_none()).then_some(())
+    });
 }
 
 #[test]
@@ -359,7 +394,7 @@ fn ci_07_replacing_an_insert_cancels_its_parameter_drag() {
 fn meters_agree(
     app: &App,
     strips: &[(Value, String, &str)],
-    check: fn(&str, &Value) -> bool,
+    check: impl Fn(&str, &Value) -> bool,
 ) -> bool {
     let meters = get(app, "/api/meters");
     let rows = meters["strips"].as_array().unwrap();
@@ -402,19 +437,23 @@ fn live_levels_match(readout: &str, row: &Value) -> bool {
 }
 
 fn held_peaks_match(readout: &str, row: &Value) -> bool {
+    // Wait for the live reading to decay by 12 dB while the peak stays high.
+    row["level"][0].as_f64().unwrap() < row["held"][0].as_f64().unwrap() / 4.0
+        && held_readout_matches(readout, row)
+}
+
+fn held_readout_matches(readout: &str, row: &Value) -> bool {
     let mut lines = readout.split(" · ");
     let held = &row["held"];
-    // Wait for the live reading to decay by 12 dB while the peak stays high.
-    row["level"][0].as_f64().unwrap() < held[0].as_f64().unwrap() / 4.0
-        && [0, 1].into_iter().all(|side| {
-            let gain = held[side].as_f64().unwrap() as f32;
-            let db = if gain == 0.0 {
-                "−∞".to_owned()
-            } else {
-                format!("{:.1}", 20.0 * gain.log10())
-            };
-            lines
-                .next()
-                .is_some_and(|line| line.ends_with(&format!(", held {db} dBFS")))
-        })
+    [0, 1].into_iter().all(|side| {
+        let gain = held[side].as_f64().unwrap() as f32;
+        let db = if gain == 0.0 {
+            "−∞".to_owned()
+        } else {
+            format!("{:.1}", 20.0 * gain.log10())
+        };
+        lines
+            .next()
+            .is_some_and(|line| line.ends_with(&format!(", held {db} dBFS")))
+    })
 }
