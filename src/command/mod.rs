@@ -288,6 +288,16 @@ pub enum Command {
     SetMasterGain {
         gain: f32,
     },
+    /// Edit a track's Timeline automation. Ticks are absolute. Volume and send
+    /// levels are linear 0 to 2, pan is -1 to 1, and parameters use plugin units.
+    /// Omit points to change only the mode or switch. An empty list removes the lane.
+    SetTimelineAutomation {
+        track: TrackId,
+        target: crate::model::LaneTarget,
+        points: Option<Vec<crate::model::LanePoint>>,
+        enabled: Option<bool>,
+        mode: Option<crate::model::AutomationMode>,
+    },
     /// Replace the clip's automation of one parameter of its track's
     /// instrument (`insert` none) or of one of its inserts: points in clip
     /// ticks and plugin units, joined by straight lines.  No points removes
@@ -1227,7 +1237,16 @@ pub fn apply(
                         )
                 });
                 let instrument = plugin.clone().map(Instrument::new);
-                project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
+                project = edit_track(project, *track, |mut t| {
+                    t.automation_lanes.retain(|lane| {
+                        !matches!(
+                            lane.target,
+                            crate::model::LaneTarget::Parameter { insert: None, .. }
+                        )
+                    });
+                    t.instrument = instrument;
+                    Ok(t)
+                })?;
             }
         }
         Command::BypassInstrument {
@@ -1865,6 +1884,7 @@ pub fn apply(
         | Command::SetSendLevel { .. }
         | Command::SetMasterGain { .. }
         | Command::SetModulator { .. }
+        | Command::SetTimelineAutomation { .. }
         | Command::SetAutomation { .. } => {
             (project, created) = mixer::apply(project, cmd, author)?;
         }

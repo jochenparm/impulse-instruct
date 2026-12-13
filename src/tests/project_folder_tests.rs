@@ -520,3 +520,25 @@ fn a_folder_with_a_nameless_or_unordered_marker_is_refused() {
     });
     assert!(why.contains("used twice"), "{why}");
 }
+
+#[test]
+fn track_automation_round_trips_separately_from_clip_automation() {
+    let tx = Transaction {
+        author: Author::User, at: At::Now, label: "Ride".into(),
+        cmds: serde_json::from_value(json!([{
+            "cmd":"set_timeline_automation", "track":0, "target":{"kind":"volume"},
+            "mode":"latch", "points":[{"tick":960,"value":0.2,"curve":-0.8},{"tick":1920,"value":1.0}]
+        }])).unwrap(),
+    };
+    let s = apply_tx(full(), &tx, 0).unwrap().session;
+    let written = Content::of(&s.project, &s.perf, states());
+    let mut map = files(&written).unwrap();
+    let loaded = read(&map).unwrap();
+    assert_eq!(loaded, written);
+    assert_eq!(files(&loaded).unwrap(), map);
+    let path = "tracks/0/track.json";
+    let mut bad: Value = serde_json::from_slice(&map[path]).unwrap();
+    bad["automation_lanes"][0]["points"][0]["curve"] = json!(2.0);
+    map.insert(path.into(), serde_json::to_vec(&bad).unwrap());
+    assert!(read(&map).unwrap_err().contains("curve"));
+}

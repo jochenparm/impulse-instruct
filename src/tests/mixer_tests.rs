@@ -775,3 +775,105 @@ fn moving_onto_another_point_keeps_one_value_per_tick() {
     );
     assert_eq!(edit_points(&[a], Some(a.tick), None), []);
 }
+
+#[test]
+fn timeline_automation_follows_the_device_and_preserves_a_disabled_curve() {
+    use crate::model::{AutomationMode, LaneTarget};
+    use serde_json::json;
+    let cmd = |target: serde_json::Value| {
+        serde_json::from_value::<Command>(json!({
+        "cmd":"set_timeline_automation","track":0,"target":target,
+        "mode":"touch","points":[{"tick":100,"value":0.1},{"tick":0,"value":0.25,"curve":1.0},{"tick":100,"value":0.75}]
+    })).unwrap()
+    };
+    let mut s = super::project_file_tests::full();
+    let pan = cmd(json!({"kind":"pan"}));
+    let instrument = cmd(json!({"kind":"parameter","id":13}));
+    let insert = cmd(json!({"kind":"parameter","insert":3,"id":2}));
+    let send = cmd(json!({"kind":"send","bus":2}));
+    s = user(s, vec![pan.clone(), instrument.clone(), insert, send]).session;
+    let switch = serde_json::from_value(
+        json!({"cmd":"set_timeline_automation","track":0,"target":{"kind":"pan"},"enabled":false}),
+    )
+    .unwrap();
+    s = user(s, vec![switch]).session;
+    let lanes = &s.project.tracks[0].automation_lanes;
+    assert_eq!(lanes.len(), 4);
+    let p = &lanes[0];
+    assert!(!p.enabled);
+    assert_eq!(p.mode, AutomationMode::Touch);
+    assert_eq!(p.value_at(50.), Some(0.625));
+    assert_eq!(p.value_at(999.), Some(0.75));
+    let mut invalid = pan;
+    let Command::SetTimelineAutomation {
+        points: Some(points),
+        ..
+    } = &mut invalid
+    else {
+        panic!()
+    };
+    points[1].value = 1.1;
+    assert!(run(s.clone(), Author::User, vec![invalid]).is_err());
+    let locked = user(
+        s.clone(),
+        vec![Command::Lock {
+            target: LockTarget::Param {
+                track: TRACK,
+                id: 13,
+            },
+        }],
+    )
+    .session;
+    assert!(matches!(
+        run(locked, Author::Api, vec![instrument]),
+        Err(Refusal::Locked(_))
+    ));
+    assert!(
+        run(
+            s.clone(),
+            Author::Agent("Other".into()),
+            vec![cmd(json!({"kind":"volume"}))]
+        )
+        .is_err()
+    );
+    assert!(
+        run(
+            s.clone(),
+            Author::Agent("Bassist".into()),
+            vec![cmd(json!({"kind":"volume"}))]
+        )
+        .is_ok()
+    );
+    assert!(
+        run(
+            s.clone(),
+            Author::User,
+            vec![cmd(json!({"kind":"parameter","insert":4,"id":2}))]
+        )
+        .is_err()
+    );
+    s = user(
+        s,
+        vec![
+            Command::SetInstrument {
+                track: TRACK,
+                plugin: Some("new".into()),
+            },
+            Command::RemoveInsert {
+                insert: InsertId(3),
+            },
+            Command::SetSend {
+                track: TRACK,
+                bus: BusId(2),
+                level: None,
+            },
+        ],
+    )
+    .session;
+    assert_eq!(s.project.tracks[0].automation_lanes.len(), 1);
+    assert_eq!(
+        s.project.tracks[0].automation_lanes[0].target,
+        LaneTarget::Pan
+    );
+    assert!(run(s, Author::User, vec![cmd(json!({"kind":"send","bus":2}))]).is_err());
+}

@@ -67,6 +67,7 @@ const PLAYER_COMMANDS: &[&str] = &[
     "remove_notes",
     "rename_clip",
     "set_automation",
+    "set_timeline_automation",
     "set_clip_length",
     "set_drum_map",
     "set_midi_lane",

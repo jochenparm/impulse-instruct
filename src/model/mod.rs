@@ -11,6 +11,8 @@ pub use track_color::TRACK_COLORS;
 pub(crate) use track_color::TrackColors;
 pub mod midi;
 pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
+mod automation;
+pub use automation::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
 mod comp;
 pub use comp::{Audition, Comp, Pick, Take, TakeId};
 pub mod mixer;
@@ -317,6 +319,8 @@ pub struct Track {
     pub clips: Vec<Arc<Clip>>,
     #[serde(default)]
     pub timeline: Vec<Placement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_lanes: Vec<Arc<TimelineLane>>,
     /// What each pitch plays on a drum instrument, in pitch order. Empty
     /// means the General MIDI drum layout is assumed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +366,7 @@ impl Track {
             sends: Vec::new(),
             clips: Vec::new(),
             timeline: Vec::new(),
+            automation_lanes: Vec::new(),
             drums: Vec::new(),
         }
     }

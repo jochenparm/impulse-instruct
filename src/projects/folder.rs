@@ -108,6 +108,8 @@ struct TrackDoc {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     timeline: Vec<Placement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automation_lanes: Vec<Arc<crate::model::TimelineLane>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     drums: Vec<DrumName>,
     /// The clips in the track's order (their files are by id).
     clips: Vec<ClipId>,
@@ -307,6 +309,14 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     }
     if !track.timeline.is_empty() {
         push_array_field(&mut out, &mut first, "timeline", &track.timeline)?;
+    }
+    if !track.automation_lanes.is_empty() {
+        push_array_field(
+            &mut out,
+            &mut first,
+            "automation_lanes",
+            &track.automation_lanes,
+        )?;
     }
     if !track.drums.is_empty() {
         push_array_field(&mut out, &mut first, "drums", &track.drums)?;
@@ -598,6 +608,7 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                     sends: doc.sends,
                     clips: track_clips,
                     timeline: doc.timeline,
+                    automation_lanes: doc.automation_lanes,
                     drums: doc.drums,
                 }))
             })
