@@ -464,7 +464,6 @@ impl Stage<'_> {
                 self.heat(ui, workspace, ui.available_width());
             });
         }
-        let section = self.current_scene().map_or("", |s| s.name.as_str());
         ui.allocate_ui_with_layout(
             vec2(width, t::STAGE_ACTION_ROW),
             Layout::left_to_right(Align::Center),
@@ -481,7 +480,7 @@ impl Stage<'_> {
                     &workspace.agent,
                     self.view,
                     &self.band,
-                    Some(section),
+                    band::session::Controls::Stage(self.current_scene()),
                 );
                 self.performer(ui);
             },
@@ -1239,6 +1238,92 @@ mod tests {
         assert_eq!(stage(tick, None, 7), ("Live clips".into(), "D".into()));
         assert_eq!(stage(tick, Some(4), 7), ("Live clips".into(), "D".into()));
         assert_eq!(stage(tick, Some(10), 7), ("Full".into(), "D".into()));
+    }
+
+    #[test]
+    fn stage_adjustments_follow_a_manual_launch_only_on_a_fresh_press() {
+        use crate::{
+            agent::{
+                Input,
+                jam::{Adjustment, Sections},
+            },
+            command::{At, Session, Transaction},
+            model::SceneId,
+            ui::next::screen_tests::{Screen, press, release},
+        };
+        use serde_json::json;
+
+        for id in ["stage.jam.hold", "stage.jam.extend"] {
+            let (handle, _ports, _thread) =
+                crate::conductor::spawn(Session::default(), Box::new(|_| true));
+            let edit = |at, cmds| {
+                handle
+                    .submit(Transaction {
+                        author: Author::User,
+                        label: "Play a scene".into(),
+                        at,
+                        cmds: serde_json::from_value(cmds).unwrap(),
+                    })
+                    .recv()
+                    .unwrap()
+                    .unwrap();
+            };
+            edit(
+                At::Now,
+                json!([
+                    {"cmd":"add_track","name":"Bass"},
+                    {"cmd":"add_clip","track":0,"name":"Verse part"},
+                    {"cmd":"add_clip","track":0,"name":"Chorus part"},
+                    {"cmd":"add_scene","name":"Verse"},
+                    {"cmd":"set_scene_clip","track":0,"scene":3,"clip":1},
+                    {"cmd":"add_scene","name":"Chorus"},
+                    {"cmd":"set_scene_clip","track":0,"scene":4,"clip":2},
+                    {"cmd":"launch_scene","scene":3},
+                    {"cmd":"play"}
+                ]),
+            );
+            handle.shared().clock.set(true, 3740.0);
+            let (agent, sent) = agent::Handle::detached();
+            agent.show(|s| {
+                s.jam = true;
+                s.sections = Some(Sections {
+                    current: Some(SceneId(3)),
+                    can_adjust: true,
+                    switch_bar: 8,
+                    ..Default::default()
+                });
+            });
+            let workspace = workspace(&handle, agent);
+            let screen = Screen::new(vec2(1200.0, 800.0));
+            let draw = |events| screen.frame(events, |ui| show(ui, &workspace, &handle.view()));
+            let shown = draw(vec![]);
+            assert_eq!(shown["stage.jam.hold"].label.as_deref(), Some("Hold Verse"));
+            let at = shown[id].rect.center();
+            draw(press(at));
+            // The leader still plans Verse when a manual launch lands.
+            edit(At::NextBar, json!([{"cmd":"launch_scene","scene":4}]));
+            handle.shared().clock.set(true, 3856.0);
+            let shown = draw(vec![]);
+            assert_eq!(
+                shown["stage.jam.hold"].label.as_deref(),
+                Some("Hold Chorus")
+            );
+            assert!(shown[id].rect.contains(at));
+            draw(release(at));
+            assert!(sent.try_recv().is_err(), "{id} affected the new scene");
+
+            draw(press(at));
+            edit(At::Now, json!([{"cmd":"set_tempo","bpm":131}]));
+            draw(release(at));
+            let Input::Section { action, .. } = sent.try_recv().unwrap() else {
+                panic!("expected section adjustment")
+            };
+            assert!(matches!(
+                (id, action),
+                ("stage.jam.hold", Adjustment::Hold(true))
+                    | ("stage.jam.extend", Adjustment::Extend)
+            ));
+        }
     }
 
     #[test]
