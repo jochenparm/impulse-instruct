@@ -25,22 +25,39 @@ fn ci_edit_midi_lanes() {
     });
     let tick = first["tick"].as_u64().unwrap();
     assert_eq!(tick % 240, 0);
-    let point = format!("midi.0.{tick}");
-    app.click_with(&find(&point), "shift");
+    let point = id(&format!("midi.0.{tick}"));
+    // The preview and the committed point share an id. Aim at a fresh paint
+    // after the conductor reports the edit, including when its value moved.
+    let painted = |value: u64, shape: &str| {
+        let label = format!("CC 74 · {value} at tick {tick} · {shape}");
+        let after = app.tree().frame;
+        app.until(&label, 5.0, |a| {
+            let tree = a.tree();
+            let node = tree.by_id(&point)?;
+            (tree.frame > after && node.name()? == label && node.bounds.is_some())
+                .then(|| node.clone())
+        })
+    };
+    let initial = first["value"].as_u64().unwrap();
+    app.click_with(&painted(initial, "Linear"), "shift");
     app.until("a held value", 5.0, |_| {
         (events()[0]["shape"] == "step").then_some(())
     });
-    app.drag(&find(&point), 0.0, -13.0);
-    app.until("a higher value on the same tick", 5.0, |_| {
+    let held = painted(initial, "Step");
+    app.drag(&held, 0.0, -13.0);
+    let higher = app.until("a higher value on the same tick", 5.0, |_| {
         let event = &events()[0];
-        (event["tick"] == tick && event["value"].as_u64()? > first["value"].as_u64()?).then_some(())
+        let value = event["value"].as_u64()?;
+        (event["tick"] == tick && value > initial).then_some(value)
     });
-    app.right_click(&find(&point));
-    app.until("remove the last event", 5.0, |_| {
-        events().is_null().then_some(())
+    let moved = painted(higher, "Step");
+    assert!(moved.center().unwrap().1 < held.center().unwrap().1);
+    app.right_click(&moved);
+    app.until("remove the last event", 5.0, |a| {
+        (events().is_null() && a.tree().by_id(&point).is_none()).then_some(())
     });
     app.key("ctrl+z");
-    find(&point);
+    let restored = painted(higher, "Step");
     let cc = json!({"kind":"cc","controller":74});
     let replace = || {
         command(
@@ -50,9 +67,9 @@ fn ci_edit_midi_lanes() {
                       {"tick":5040,"value":32,"shape":"linear"},{"tick":8400,"value":112}]}),
         );
     };
-    app.drag_then(&find(&point), 46.0, 6.0, || {
+    app.drag_then(&restored, 46.0, 6.0, || {
         replace();
-        find("midi.0.1920");
+        find("midi.0.0");
     });
     app.click(&find("midi.1"));
     app.until("a centred pitch bend", 5.0, |_| {
