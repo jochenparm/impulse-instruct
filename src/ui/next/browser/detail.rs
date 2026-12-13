@@ -15,7 +15,7 @@ use crate::{
     llm::styles::StyleCatalog,
     model::{Project, StripRef, Track, TrackId},
     ui::{
-        next::{Selection, kit, kit::icon::Icon, tokens},
+        next::{Selection, kit, kit::icon::Icon, selection::EditSelection, tokens},
         probe,
         projects::{Action, Projects},
     },
@@ -24,7 +24,7 @@ use crate::{
 pub(super) struct Details<'a> {
     pub engine: &'a EngineApi,
     pub handle: &'a Handle,
-    pub selection: &'a mut Selection,
+    pub selection: &'a mut EditSelection,
     pub projects: &'a mut Projects,
     pub view: &'a Arc<View>,
 }
@@ -362,7 +362,7 @@ impl Details<'_> {
                 .iter()
                 .copied()
                 .fold(f32::EPSILON, f32::max);
-            let ink = target_track(&self.view.session.project, *self.selection)
+            let ink = target_track(&self.view.session.project, self.selection.focus)
                 .and_then(|track| tokens::TRACKS.get(usize::from(track.color)))
                 .map_or(tokens::TEXT_MUTED, |(_, ink)| *ink);
             for (i, sample) in browser.waveform.iter().enumerate() {
@@ -442,9 +442,9 @@ impl Details<'_> {
     }
 }
 
-fn select_loaded_track(selection: &mut Selection, target: TrackId) {
-    if !matches!(selection, Selection::Clip(track, _) if *track == target) {
-        *selection = Selection::Track(target);
+fn select_loaded_track(selection: &mut EditSelection, target: TrackId) {
+    if selection.focused_track() != Some(target) {
+        selection.track(target);
     }
 }
 
@@ -464,8 +464,12 @@ fn target_track(project: &Project, selection: Selection) -> Option<&Track> {
         .map(AsRef::as_ref)
 }
 
-fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> Option<&'a Track> {
-    let current = target_track(project, *selection)?;
+fn target<'a>(
+    ui: &mut Ui,
+    project: &'a Project,
+    selection: &mut EditSelection,
+) -> Option<&'a Track> {
+    let current = target_track(project, selection.focus)?;
     let choice = ComboBox::from_id_salt("browser.target")
         .selected_text(&current.name)
         .width(ui.available_width())
@@ -482,7 +486,8 @@ fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> O
                 )
                 .clicked()
                 {
-                    *selection = Selection::Track(track.id);
+                    // Re-selecting this track still takes precedence over a pending drop.
+                    selection.track(track.id);
                 }
             }
         });
@@ -493,7 +498,7 @@ fn target<'a>(ui: &mut Ui, project: &'a Project, selection: &mut Selection) -> O
             .accessible_name("Destination track"),
         "browser.target",
     );
-    target_track(project, *selection)
+    target_track(project, selection.focus)
 }
 
 #[cfg(test)]
@@ -567,12 +572,14 @@ mod tests {
             drawn.session.project.tracks
         );
         let mut browser = Browser::default();
+        let mut selection = EditSelection::default();
+        selection.track(track);
         // Even if newer data reaches the inspector, the drawn frame owns the edit.
         Details {
             engine: &Default::default(),
             handle: &frame,
             projects: &mut Default::default(),
-            selection: &mut Selection::Track(track),
+            selection: &mut selection,
             view: if reopen { &replacement } else { &drawn },
         }
         .command(
@@ -592,15 +599,57 @@ mod tests {
     }
 
     #[test]
+    fn choosing_the_current_destination_is_a_new_selection() {
+        use crate::command::{Session, apply_tx};
+        use crate::ui::next::screen_tests::{Screen, press, release};
+
+        let add = Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Track".into(),
+            cmds: vec![Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            }],
+        };
+        let project = apply_tx(Session::default(), &add, 0)
+            .unwrap()
+            .session
+            .project;
+        let screen = Screen::new(vec2(300., 200.));
+        let mut selection = EditSelection::default();
+        selection.track(TrackId(0));
+        let issued = selection.clone();
+        let frame = |events, current: &mut EditSelection| {
+            screen.frame(events, |ui| {
+                target(ui, &project, current);
+            })
+        };
+        let open = frame(vec![], &mut selection)["browser.target"]
+            .rect
+            .center();
+        frame(press(open), &mut selection);
+        frame(release(open), &mut selection);
+        let bass = frame(vec![], &mut selection)["browser.target.0"]
+            .rect
+            .center();
+        assert!(selection.unchanged_since(&issued));
+        frame(press(bass), &mut selection);
+        frame(release(bass), &mut selection);
+        assert_eq!(selection, issued);
+        assert!(!selection.unchanged_since(&issued));
+    }
+
+    #[test]
     fn loading_selects_the_destination_and_preserves_its_open_clip() {
         let target = TrackId(2);
-        let mut selection = Selection::None;
+        let mut selection = EditSelection::default();
         select_loaded_track(&mut selection, target);
-        assert_eq!(selection, Selection::Track(target));
-        selection = Selection::Clip(target, ClipId(3));
+        assert_eq!(selection.focus, Selection::Track(target));
+        selection.focus = Selection::Clip(target, ClipId(3));
         select_loaded_track(&mut selection, target);
-        assert_eq!(selection, Selection::Clip(target, ClipId(3)));
+        assert_eq!(selection.focus, Selection::Clip(target, ClipId(3)));
         select_loaded_track(&mut selection, TrackId(7));
-        assert_eq!(selection, Selection::Track(TrackId(7)));
+        assert_eq!(selection.focus, Selection::Track(TrackId(7)));
     }
 }

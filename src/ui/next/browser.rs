@@ -576,20 +576,14 @@ pub(super) fn show(
         .show(ui, |ui| {
             super::style::inner_card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let mut focus = selection.focus;
                 detail::Details {
                     engine,
                     handle,
-                    selection: &mut focus,
+                    selection,
                     projects,
                     view,
                 }
                 .show(ui, browser);
-                if focus != selection.focus
-                    && let super::Selection::Track(id) = focus
-                {
-                    selection.track(id);
-                }
                 if !browser.message.is_empty() {
                     ui.label(&browser.message);
                 }
