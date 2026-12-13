@@ -377,6 +377,21 @@ impl Shell {
                     &format!("menu.{}", group.to_ascii_lowercase()),
                 );
             }
+            if ctx.content_rect().width() < tokens::RECORD_INLINE_WIDTH {
+                ui.add_space(tokens::SPACE_XL);
+                ui.add_enabled_ui(
+                    !self.sheet.open && !self.notes.is_open() && !self.projects.has_dialog(),
+                    |ui| {
+                        self.transport.recording.show(
+                            ui,
+                            &self.workspace.handle,
+                            view,
+                            &self.workspace.selection,
+                            self.window.view,
+                        );
+                    },
+                );
+            }
         });
     }
 }

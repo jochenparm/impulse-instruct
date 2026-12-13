@@ -191,7 +191,7 @@ fn ci_next_scenes() {
             |app| {
                 let p = app.get("/api/project").1;
                 let applied = if field == "arm" {
-                    p["performance"]["record"] == track
+                    p["performance"]["arming"]["tracks"] == serde_json::json!([track])
                 } else {
                     track_mix(&p, track)?[field] == true
                 };

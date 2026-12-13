@@ -72,11 +72,22 @@ Right-click a connection or choose **Rules** to see its last ten seconds of traf
 
 In **Studio → MIDI monitor**, the Routing column shows where each input went, what changed and which rule dropped a message. Clock runs and controller sweeps fold together. Capture saves every raw message, even while the display is paused. The sidebar shows clock jitter and notes held for at least a second. Release an input note to stop its routed copies or release just one output note. Panic stops all notes.
 
-Choose a track in the **Record** selector to play its instrument from a MIDI input. Its instrument receives notes, controllers, pitch bend, channel and polyphonic aftertouch, and program changes according to the plugin’s MIDI support. Each recording pass saves the notes in a new clip. Arming a track leaves your Undo history alone. Removing the track disarms it. If any enabled project or studio route uses that input as its source, its routes determine where it plays. Under **Studio → Devices → Controller learning**, select the track and plugin parameter, choose **Learn controller**, then turn the hardware knob.
+### Record MIDI
+
+Arm one or more tracks on the mixer strips or in the Timeline headers. Each armed track plays its instrument while stopped. The chevron beside **Record in Scenes** opens recording settings. In a narrow window the recording buttons sit beside the menus.
+
+- Choose **Free inputs** for keyboards with no enabled route, pick a named MIDI port, or choose **Routed** to record what existing routes send to that track. A missing named port stays silent.
+- Choose an input grid to snap new note starts, or **Off** to keep your timing. Notes and MIDI expression share the same starting point.
+- Select an empty slot in **Scenes** and press **Shift+F9** or click the dot in a slot. All armed tracks record into that row. For occupied slots, launch the clips first. **Overdub** adds to the playing clips. **Replace** replaces the notes and expression in each clip that receives input.
+- Click the record button again to finish while playback continues, or stop playback or launch another scene. New clips grow to whole bars. The pass ends when a new clip reaches the length limit of 64 bars in 4/4 or the equivalent in other meters. One **Undo** removes the entire pass, including the changes on other armed tracks.
+
+Arming leaves Undo history alone. Removing a track disarms it. **Studio → MIDI → Record** selects a single track instead. In that mode **Play** starts a new clip and **Stop** finishes it. With mixer arms, **Play** alone only starts playback.
+
+Under **Studio → Devices → Controller learning**, select the track and plugin parameter, choose **Learn controller**, then turn the hardware knob.
 
 Click the **Metronome** beside the time signature to hear the beat during playback. Hover, hold or right-click it to adjust volume and the first-beat accent. The click goes only to your monitoring output. Recordings, exports, stems and the band's listening stay free of it.
 
-Choose **Count-in** beside the metronome or in its settings in a narrow window. With a track armed, press **Play** from a stop to hear one or two bars before recording, even when the playback click is off. You can play along during the count. Recording begins on the next downbeat, and **Stop** cancels the count.
+Choose **Count-in** beside the metronome or in its settings in a narrow window. Start recording from a stop to hear one or two bars before recording, even when the playback click is off. You can play along during the count. Recording begins on the next downbeat, and **Stop** cancels the count.
 
 Select a clip in **Scenes** and switch to **Timeline**. Open **Arrange → Placements**, set its start and length in ticks, then choose **Place selected clip**. A placement trims or repeats its clip. Drag a placement to move it or drag its right edge to resize it. To remove it, select it and choose **Arrange → Placements → Remove**. Press **Ctrl+E** to split at the playhead, at a position chosen on the ruler, or at both edges of a time selection. Right-click a placement to split it at the nearest grid line. **Ctrl+J** joins consecutive placements into a new clip and keeps gaps silent. Each edit is one Undo step. **Arrange → Append section** adds a scene on the first free bar. Set a loop under **Arrange → Loop** using its start and end ticks. Launching a scene takes over its occupied tracks until you choose **Back to timeline** on each one.
 

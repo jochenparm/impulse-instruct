@@ -177,32 +177,37 @@ impl MonitorPanel {
 
 fn arm(ui: &mut Ui, view: &View, handle: &Handle) {
     let project = &view.session.project;
-    let armed = view.session.perf.record;
-    let shown = armed.and_then(|id| project.track(id)).map_or_else(
-        || "Record: off".to_owned(),
-        |t| format!("Record: {}", t.name),
-    );
+    let perf = &view.session.perf;
+    let armed = perf.record;
+    let active: Vec<_> = project
+        .tracks
+        .iter()
+        .filter(|t| perf.armed(t.id))
+        .map(|t| Destination::new(t))
+        .collect();
+    let shown = match armed.and_then(|id| project.track(id)) {
+        Some(t) => format!("Record: {}", t.name),
+        None if active.is_empty() => "Record: off".into(),
+        None => format!("Armed: {}", active.len()),
+    };
     let arm = ComboBox::from_id_salt("record_arm")
         .width(ui.available_width().min(tokens::MONITOR_PORT))
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            let mut choice = armed;
-            let active = armed
-                .and_then(|id| project.track(id))
-                .map(|t| Destination::new(t));
-            let off = ui.selectable_label(armed.is_none(), "Off");
+            let mut choice = None;
+            let off = ui.selectable_label(active.is_empty(), "Off");
             probe::identify(&off, "midi.record-arm.off");
             if kit::clicked_on(&off, (view.epoch(), active.clone())) {
-                choice = None;
+                choice = Some(None);
             }
             for t in &project.tracks {
                 let row = ui.selectable_label(armed == Some(t.id), &t.name);
                 probe::identify(&row, &format!("midi.record-arm.{}", t.id.0));
-                if kit::clicked_on(&row, (view.epoch(), Destination::new(t))) {
-                    choice = Some(t.id);
+                if kit::clicked_on(&row, (view.epoch(), Destination::new(t), active.clone())) {
+                    choice = Some(Some(t.id));
                 }
             }
-            if choice != armed {
+            if let Some(choice) = choice.filter(|c| *c != armed || !perf.arming.tracks.is_empty()) {
                 let target = choice
                     .and_then(|id| project.track(id))
                     .map(|t| Destination::new(t));
@@ -214,13 +219,15 @@ fn arm(ui: &mut Ui, view: &View, handle: &Handle) {
                 };
                 let owner = handle.clone();
                 handle.submit_checked(view.epoch(), tx, "The recording track changed", move |p| {
-                    match &target {
-                        Some(dest) => dest.matches(p),
-                        None => {
-                            owner.view().session.perf.record == armed
-                                && active.as_ref().is_some_and(|dest| dest.matches(p))
-                        }
-                    }
+                    let live = owner.view();
+                    let perf = &live.session.perf;
+                    perf.record == armed
+                        && p.tracks
+                            .iter()
+                            .filter(|t| perf.armed(t.id))
+                            .map(|t| Destination::new(t))
+                            .eq(active.iter().cloned())
+                        && target.as_ref().is_none_or(|dest| dest.matches(p))
                 });
             }
         });

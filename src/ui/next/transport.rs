@@ -1,6 +1,8 @@
 //! Transport controls for the new window's top bar.
 
 mod metronome;
+mod recording;
+pub(super) use recording::input_name;
 
 use super::{kit, kit::icon::Icon, tokens};
 use egui::{ComboBox, DragValue, Response, Ui};
@@ -13,6 +15,7 @@ use crate::ui::probe;
 /// The conductor receives one edit when the user finishes adjusting a value.
 #[derive(Default)]
 pub(super) struct Transport {
+    pub(super) recording: recording::Bar,
     bpm: Option<f64>,
     numerator: Option<u8>,
     swing_percent: Option<f64>,
@@ -57,6 +60,8 @@ impl Transport {
         handle: &Handle,
         view: &View,
         tiles: bool,
+        selection: &super::selection::EditSelection,
+        page: super::state::View,
     ) -> Option<f32> {
         let playing = view.session.perf.playing;
         for (label, id, icon, active, command) in [
@@ -77,6 +82,9 @@ impl Transport {
             }
         }
 
+        if ui.ctx().content_rect().width() >= tokens::RECORD_INLINE_WIDTH {
+            self.recording.show(ui, handle, view, selection, page);
+        }
         let tempo = view.session.project.tempo;
         let source = tempo_source(handle, view);
         let source = source.filter(|&(_, bpm)| {
@@ -222,7 +230,14 @@ mod tests {
         kit::font::install(&ctx);
         ctx.enable_accesskit();
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            Transport::default().show(ui, handle, view, tiles);
+            Transport::default().show(
+                ui,
+                handle,
+                view,
+                tiles,
+                &Default::default(),
+                Default::default(),
+            );
         });
         output.textures_delta.clear();
         probe::snapshot(0, 1.0, &output.platform_output.accesskit_update.unwrap())

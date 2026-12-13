@@ -395,6 +395,11 @@ pub(crate) const ASK: Binding = Binding {
     label: "Focus Ask",
     key: KeyboardShortcut::new(CMD, Key::K),
 };
+pub(crate) const RECORD: Binding = Binding {
+    id: "view.record",
+    label: "Record in this view",
+    key: KeyboardShortcut::new(Modifiers::SHIFT, Key::F9),
+};
 pub(crate) const TALK: Binding = Binding {
     id: "view.talk",
     label: "Push-to-talk (hold)",
@@ -420,7 +425,7 @@ pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
         })
     });
     menu.chain(
-        [ASK, TALK, LIBRARY_SEARCH, SEARCH]
+        [ASK, TALK, RECORD, LIBRARY_SEARCH, SEARCH]
             .into_iter()
             .filter(move |_| group == "View"),
     )

@@ -309,6 +309,101 @@ pub(super) fn add(ui: &Ui, rect: Rect, frame: &Frame<'_>, track: Option<&Track>)
     }
 }
 
+fn recording_slot(
+    ui: &Ui,
+    body: Rect,
+    id: &str,
+    frame: &Frame,
+    track: TrackId,
+    pass: &Arc<crate::model::ScenePass>,
+) {
+    let shared = frame.handle.shared();
+    let ink = t::METER_CLIP;
+    let painter = ui.painter_at(body);
+    let area = body.shrink(t::SPACE_SM);
+    if let Some(count) = shared.metronome.progress(std::time::Instant::now()) {
+        let text = format!(
+            "Count-in  {}/{} · {}/{}",
+            count.bar, count.bars, count.beat, count.beats
+        );
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            &text,
+            FontId::proportional(t::BODY),
+            ink,
+        );
+        readout(
+            ui,
+            body,
+            &format!("{id}.recording"),
+            Role::Label,
+            "Count-in",
+            &text,
+        );
+        return;
+    }
+    let playing = pass.slots[&track].playing.as_ref();
+    let start = playing.map_or(pass.start, |(_, start)| *start);
+    let elapsed = frame.tick.saturating_sub(start);
+    let bar = crate::model::bar_ticks(frame.project.tempo.num, frame.project.tempo.den);
+    let (label, length) = match playing {
+        None => ("Recording", (elapsed / u64::from(bar) + 1) * u64::from(bar)),
+        Some((clip, _)) => (
+            if pass.settings.replace {
+                "Replacing"
+            } else {
+                "Overdub"
+            },
+            u64::from(clip.len),
+        ),
+    };
+    let x = |tick: u64| area.left() + area.width() * (tick % length) as f32 / length as f32;
+    let graph = area
+        .with_min_y(body.top() + t::SPACE_XL)
+        .with_max_y(area.bottom() - t::SPACE_XS);
+    let draft = shared.recording.draft(pass);
+    let notes = draft
+        .as_ref()
+        .and_then(|d| d.notes.get(&track))
+        .map_or(&[][..], Vec::as_slice);
+    let low = notes.iter().map(|n| n.key).min().unwrap_or(0);
+    let high = notes.iter().map(|n| n.key).max().unwrap_or(0);
+    for note in notes {
+        let y = if low == high {
+            graph.center().y
+        } else {
+            graph.bottom() - graph.height() * f32::from(note.key - low) / f32::from(high - low)
+        };
+        let left = x(note.start.saturating_sub(start));
+        let duration = note.end.unwrap_or(frame.tick).saturating_sub(note.start);
+        let width = (duration as f32 / length as f32 * area.width()).max(t::STROKE_WIDTH);
+        painter.line_segment(
+            [pos2(left, y), pos2((left + width).min(graph.right()), y)],
+            Stroke::new(t::STROKE_WIDTH, ink),
+        );
+    }
+    painter.text(
+        area.left_top(),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(t::CAPTION),
+        ink,
+    );
+    painter.line_segment(
+        [area.left_bottom(), pos2(x(elapsed), area.bottom())],
+        Stroke::new(t::STROKE_WIDTH, ink),
+    );
+    readout(
+        ui,
+        body,
+        &format!("{id}.recording"),
+        Role::Label,
+        label,
+        &format!("{} notes", notes.len()),
+    );
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     rect: Rect,
@@ -503,6 +598,12 @@ pub(super) fn draw(
     };
     ui.painter().rect_filled(rect, t::RADIUS_MEDIUM, fill);
     let mut body = rect;
+    let perf = &frame.view.session.perf;
+    let pass = perf
+        .scene_pass
+        .as_ref()
+        .filter(|pass| !future && pass.scene == scene.id && pass.slots.contains_key(&track.id));
+    let armed = !future && perf.armed(track.id) && display.is_none();
     let name = display.map_or("Empty", |c| c.name.as_str());
     if let Some(c) = current {
         let play = Rect::from_min_max(rect.min, pos2(rect.left() + t::SPACE_XL, rect.bottom()));
@@ -593,7 +694,7 @@ pub(super) fn draw(
     }
     let top = rect.top() + t::SPACE_MD;
     let badge_text = when.map(|at| at.remaining.clone()).or(progress);
-    if let Some(text) = badge_text {
+    if let Some(text) = badge_text.filter(|_| pass.is_none()) {
         let color = if agent { t::AGENT_TEXT } else { t::TEXT_MUTED };
         badge(&ui, &mut title, top, text, color, when.is_some());
     }
@@ -608,7 +709,7 @@ pub(super) fn draw(
             "Locked",
         );
     }
-    if display.is_some() {
+    if display.is_some() && pass.is_none() {
         paint_title(&ui, title, top, name, t::BODY, t::TEXT, &r);
     } else if owed.is_some() {
         ui.painter().text(
@@ -618,9 +719,19 @@ pub(super) fn draw(
             FontId::proportional(t::CAPTION),
             t::AGENT_TEXT,
         );
-    } else if change.is_none() {
-        ui.painter()
-            .circle_filled(rect.center(), t::STROKE_WIDTH, t::LINE_STRONG);
+    } else if change.is_none() && pass.is_none() {
+        if armed {
+            ui.painter().circle_stroke(
+                rect.center(),
+                t::SPACE_SM,
+                Stroke::new(t::STROKE_WIDTH, t::METER_CLIP),
+            );
+            r.ctx
+                .accesskit_node_builder(r.id, |node| node.set_value("Armed"));
+        } else {
+            ui.painter()
+                .circle_filled(rect.center(), t::STROKE_WIDTH, t::LINE_STRONG);
+        }
     }
     if let Some(clip) = display {
         let (top, bottom) = if replacement {
@@ -628,13 +739,16 @@ pub(super) fn draw(
         } else {
             (t::SPACE_XL, t::SPACE_SM)
         };
+        let bounds = if pass.is_some() { body } else { rect };
         let mini = Rect::from_min_max(
-            rect.left_top() + vec2(t::SPACE_SM, top),
+            bounds.left_top() + vec2(t::SPACE_SM, top),
             rect.right_bottom() - vec2(t::SPACE_SM, bottom),
         );
         miniature(&ui, mini, &format!("{id}.miniature"), clip, cache, ink);
     }
-    if let (Some(a), Some(c)) = (active, current) {
+    if let (Some(a), Some(c)) = (active, current)
+        && pass.is_none()
+    {
         let progress = a.phase as f32 / c.len as f32;
         let line = rect.shrink(t::SPACE_XS);
         ui.painter().line_segment(
@@ -647,6 +761,9 @@ pub(super) fn draw(
     }
     if future {
         return None;
+    }
+    if let Some(pass) = pass {
+        recording_slot(&ui, body, &id, frame, track.id, pass);
     }
     if let Some(c) = current {
         r.dnd_set_drag_payload(DragPayload::Clip(c.id));
@@ -665,17 +782,19 @@ pub(super) fn draw(
             |ui, target| assign_menu(ui, frame, scene, track, Some(target)),
         );
     } else {
-        egui::Popup::menu(&r).show(|ui| {
-            // A single click both selects an empty slot and opens its assignment
-            // menu. While that menu owns the keyboard the shell ignores shortcuts.
-            use kit::shortcuts::{self, Action, Create};
-            if selected && shortcuts::consume(ui.ctx(), Action::Create(Create::Clip)) {
-                frame.create_clip(track, create::Destination::Slot(scene.id), None);
-                ui.close();
-            } else {
-                assign_menu(ui, frame, scene, track, None);
-            }
-        });
+        egui::Popup::menu(&r)
+            .id(slot_menu(frame.view.epoch(), track.id, scene.id))
+            .show(|ui| {
+                // A single click both selects an empty slot and opens its assignment
+                // menu. While that menu owns the keyboard the shell ignores shortcuts.
+                use kit::shortcuts::{self, Action, Create};
+                if selected && shortcuts::consume(ui.ctx(), Action::Create(Create::Clip)) {
+                    frame.create_clip(track, create::Destination::Slot(scene.id), None);
+                    ui.close();
+                } else {
+                    assign_menu(ui, frame, scene, track, None);
+                }
+            });
     }
     Some((r, cell))
 }

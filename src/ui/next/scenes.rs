@@ -200,6 +200,10 @@ fn state_id() -> Id {
     Id::unique("scenes.view.state")
 }
 
+pub(super) fn slot_menu(epoch: u64, track: TrackId, scene: SceneId) -> Id {
+    Id::unique(("scenes.slot", epoch, track, scene))
+}
+
 fn launch_id(epoch: u64) -> Id {
     Id::unique(("scenes.launch", epoch))
 }
