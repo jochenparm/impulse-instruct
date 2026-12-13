@@ -59,6 +59,25 @@ fn ci_next_timeline_drag() {
         .unwrap();
     let (t, c) = part(&app, bass, 7, "Pulse", &[36, 43, 38, 46, 41, 43, 38, 36]);
     let (keys, chord) = part(&app, keys, 2, "Arpeggio", &[60, 64, 67, 72, 67, 64, 62, 69]);
+    command(&app, json!({"cmd":"set_owner","track":t,"owner":"Bassist"}));
+    for selected in [keys, t] {
+        app.click(&app.by_id(&format!("track.{selected}.select")));
+        app.until(
+            "both track headers to report the new selection and their captions",
+            5.0,
+            |a| {
+                let tree = a.tree();
+                for (id, name, caption) in [(t, "Bass", "Bassist"), (keys, "Keys", "1 clip")] {
+                    let button = tree.by_id(&format!("track.{id}.select"))?;
+                    (button.label.as_deref() == Some(name)
+                        && button.value.as_deref() == Some(caption)
+                        && button.toggled == Some(id == selected))
+                    .then_some(())?;
+                }
+                Some(())
+            },
+        );
+    }
     let sections = [("Build", 4), ("Drop", 3)].map(|(name, bars)| {
         let scene = command(&app, json!({"cmd":"add_scene","name":name}))["created"][0]["scene"]
             .as_u64()
