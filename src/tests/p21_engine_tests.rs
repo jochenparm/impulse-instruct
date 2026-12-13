@@ -118,7 +118,7 @@ fn parallel_chains_fall_back_to_one_core_and_say_why() {
     );
     assert_eq!(
         chains_for(true, Ok(()), vec![2]),
-        off("this machine offers one core for them")
+        off("fewer than two selected cores are available")
     );
     assert_eq!(
         chains_for(true, Ok(()), vec![2, 3]),

@@ -370,7 +370,11 @@ fn run(args: Args) -> anyhow::Result<()> {
         Err("--no-audio".to_string())
     } else {
         let name = args.audio_device.clone().or(settings.audio_device.clone());
-        device::prepare(name.as_deref(), args.frames.or(settings.frames))
+        device::prepare(
+            name.as_deref(),
+            args.frames.or(settings.frames),
+            settings.sample_rate,
+        )
     };
     // The output lives in `engine_api.audio`, as long as the app does.
     match prepared {
@@ -381,7 +385,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         Ok(prepared) => {
             let cpu = settings.audio_cpu.or_else(device::default_cpu);
             let wanted = args.parallel_chains || settings.parallel_chains;
-            let (chains, awake) = device::parallel_chains(wanted, cpu);
+            let (chains, awake) = device::parallel_chains(wanted, cpu, &settings.chain_cores);
             let sample_rate = prepared.sample_rate();
             let (plans, plan_ports) = engine::plan_rings();
             let (previews, player) = engine::preview::rings();

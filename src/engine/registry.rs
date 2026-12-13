@@ -209,6 +209,7 @@ pub fn find(dirs: &[(Format, PathBuf)]) -> Vec<Found> {
         }
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
+    found.dedup_by(|a, b| a.path == b.path);
     found
 }
 
@@ -369,6 +370,55 @@ fn decode_cache(bytes: &[u8]) -> Option<Cache> {
     Some(stored.cache)
 }
 
+const FOLDERS_FILE: &str = "plugin-folders.json";
+
+pub(crate) fn extra_folders(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let path = data_dir.join(FOLDERS_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Studio's extra folders can contain any of the three formats.
+pub(crate) fn edit_folder(data_dir: &Path, path: &Path, add: bool) -> Result<(), String> {
+    let mut extra = extra_folders(data_dir)?;
+    if add {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err("Enter the full path of a plugin folder".into());
+        }
+        let folder = path.canonicalize().map_err(|e| e.to_string())?;
+        if !extra.contains(&folder) {
+            extra.push(folder);
+        }
+    } else {
+        extra.retain(|d| d != path);
+    }
+    let bytes = serde_json::to_vec_pretty(&extra).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(data_dir)
+        .and_then(|()| crate::paths::write_file(&data_dir.join(FOLDERS_FILE), &bytes, true))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn folders(extra: &[PathBuf]) -> Vec<(Format, PathBuf)> {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut folders = search_dirs(&home, |var| std::env::var(var).ok());
+    for path in extra {
+        for format in [Format::Clap, Format::Vst3, Format::Lv2] {
+            folders.push((format, path.clone()));
+        }
+    }
+    folders
+}
+
+pub(crate) fn last_scan(data_dir: &Path) -> (Vec<Blocked>, Option<std::time::SystemTime>) {
+    let modified = std::fs::metadata(data_dir.join(CACHE_FILE))
+        .and_then(|m| m.modified())
+        .ok();
+    (read_cache(data_dir).blocked, modified)
+}
+
 /// Scan what changed since the cache in `data_dir` was written, keep the
 /// rest, write the cache back, and return the registry entries.  Formats
 /// the helper was not built with are left out, not blocked.
@@ -376,8 +426,7 @@ pub fn refresh(helper: &Path, data_dir: &Path) -> Result<Vec<Entry>, String> {
     let formats = helper_formats(helper)?;
     let path = data_dir.join(CACHE_FILE);
     let cache = read_cache(data_dir);
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let mut found = find(&search_dirs(&home, |var| std::env::var(var).ok()));
+    let mut found = find(&folders(&extra_folders(data_dir)?));
     found.retain(|f| formats.contains(&f.format));
     let (mut cache, to_scan) = plan(&cache, &found);
     for file in to_scan {
@@ -452,4 +501,30 @@ fn pre_midi_effect_descriptors_are_rescanned_without_retrying_blocked_plugins() 
     };
     let current = decode_cache(&serde_json::to_vec(&stored).unwrap()).unwrap();
     assert_eq!(current, stored.cache);
+}
+
+#[test]
+fn studio_folders_scan_each_plugin_once_and_preserve_unreadable_preferences() {
+    let dir = std::env::temp_dir().join(format!("km-extra-plugins-{}", std::process::id()));
+    let plugin_dir = dir.join("plugins");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    for file in ["voice.clap", "room.vst3", "piano.lv2", "readme.txt"] {
+        std::fs::write(plugin_dir.join(file), []).unwrap();
+    }
+    assert!(edit_folder(&dir, Path::new("relative"), true).is_err());
+    edit_folder(&dir, &plugin_dir, true).unwrap();
+    edit_folder(&dir, &plugin_dir, true).unwrap();
+    let extra = extra_folders(&dir).unwrap();
+    assert_eq!(extra, std::slice::from_ref(&plugin_dir));
+    let mut dirs = folders(&extra);
+    dirs.retain(|(_, folder)| folder == &plugin_dir);
+    dirs.push((Format::Clap, plugin_dir.clone()));
+    assert_eq!(find(&dirs).len(), 3);
+    edit_folder(&dir, &plugin_dir, false).unwrap();
+    assert!(extra_folders(&dir).unwrap().is_empty());
+    let file = dir.join(FOLDERS_FILE);
+    std::fs::write(&file, b"?").unwrap();
+    assert!(edit_folder(&dir, &plugin_dir, true).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"?");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
