@@ -11,7 +11,8 @@ use crate::engine::supervisor::{Seed, SlotKey};
 use crate::model::{Performance, Project};
 
 /// The version of the file's layout.  A newer one is refused, not guessed at.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
+const MIDI_FORMAT: u32 = 1;
 /// A project file's extension.
 pub const EXTENSION: &str = "kmproj";
 /// The longest name a project may have, in characters.
@@ -70,6 +71,8 @@ struct Document {
     performance: Performance,
     #[serde(default)]
     states: Vec<State>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    media: super::media::Archive,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +87,7 @@ struct State {
 #[derive(Debug, PartialEq)]
 pub struct Read {
     pub content: Content,
+    pub(super) media: super::media::Sources,
     pub name: Option<String>,
     pub unsaved: bool,
     /// The named file's fingerprint when the session last read or wrote it.
@@ -112,8 +116,29 @@ pub fn encode(content: &Content, name: Option<&str>, unsaved: bool) -> Result<Ve
 
 /// [`encode`] for an autosave that also keeps its named file's fingerprint.
 pub fn encode_of(content: &Content, of: Of<'_>) -> Result<Vec<u8>, String> {
+    encode_with(content, of, Default::default())
+}
+
+pub(super) fn portable(content: &Content, root: &std::path::Path) -> Result<Vec<u8>, String> {
+    encode_with(
+        content,
+        Of::default(),
+        super::media::pack(root, &content.project)?,
+    )
+}
+
+fn encode_with(
+    content: &Content,
+    of: Of<'_>,
+    media: super::media::Archive,
+) -> Result<Vec<u8>, String> {
     let document = Document {
-        format: FORMAT,
+        format: if content.project.has_audio() {
+            FORMAT
+        } else {
+            MIDI_FORMAT
+        },
+        media,
         app: env!("CARGO_PKG_VERSION").into(),
         name: of.name.map(str::to_owned),
         unsaved: of.unsaved,
@@ -171,6 +196,7 @@ pub fn decode(bytes: &[u8]) -> Result<Read, String> {
         )
         .collect::<Result<Vec<Seed>, String>>()?;
     Ok(Read {
+        media: super::media::Sources::unpack(&document.project, document.media)?,
         content: Content::of(&document.project, &document.performance, states),
         name: document.name.filter(|name| valid_name(name).is_ok()),
         unsaved: document.unsaved,

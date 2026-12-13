@@ -334,7 +334,7 @@ fn a_project_file_reads_back_exactly_what_was_saved() {
     assert_eq!(read.content, content);
     assert_eq!((read.name, read.unsaved), (None, false));
     let json: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["format"], FORMAT);
+    assert_eq!(json["format"], 1);
     assert_eq!(json["app"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         json["states"][0]["slot"],

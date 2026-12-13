@@ -699,7 +699,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     super::recovery::atomic_write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Keep `local/` out of the repository.
+/// Keep local playback state and original audio out of the repository.
 pub fn ensure_exclude(repo: &Path) -> Result<(), String> {
     let exclude = repo.join(".git/info/exclude");
     if let Some(parent) = exclude.parent() {
@@ -707,15 +707,22 @@ pub fn ensure_exclude(repo: &Path) -> Result<(), String> {
     }
     let bytes = super::recovery::optional_bytes(&exclude)?.unwrap_or_default();
     let current = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-    if !current
-        .lines()
-        .any(|l| l.trim() == "local/" || l.trim() == "/local/")
-    {
-        let mut updated = current;
+    let mut updated = current.clone();
+    for dir in ["local/", "media/"] {
+        if current
+            .lines()
+            .any(|line| line.trim().trim_start_matches('/') == dir)
+        {
+            continue;
+        }
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
         }
-        updated.push_str("/local/\n");
+        updated.push('/');
+        updated.push_str(dir);
+        updated.push('\n');
+    }
+    if updated != current {
         write_new(&exclude, updated.as_bytes())?;
     }
     Ok(())
