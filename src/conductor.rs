@@ -110,9 +110,10 @@ fn installed_instruments(
 
 pub type Reply = Sender<Result<Done, Refusal>>;
 
+pub(crate) const CLOSING: &str = "The project is closing";
+
 /// Why a transaction that waited for its bar line is refused when the
 /// project it was meant for is replaced.
-const CLOSING: &str = "The project is closing";
 pub const REPLACED: &str = "another project was opened, so nothing was applied";
 
 /// Why a transaction whose request was stopped is refused where it would land.
@@ -414,6 +415,9 @@ pub struct View {
     pub upcoming: Option<Upcoming>,
     pub tempo_source: Option<ClockSource>,
     pub session: Session,
+    /// The revision at which Close stopped admitting edits. A sound already
+    /// being applied can still reach history before the final capture.
+    pub(crate) closing_since: Option<u64>,
     /// Labels of what undo and redo would do.
     pub undo: Option<String>,
     pub redo: Option<String>,
@@ -441,6 +445,11 @@ pub struct View {
 }
 
 impl View {
+    pub(crate) fn closing_from(&self, revision: u64) -> bool {
+        self.closing_since
+            .is_some_and(|start| (start..=self.session.project.rev).contains(&revision))
+    }
+
     /// Which project this is: a number that changes whenever the whole
     /// project is replaced (0 until it first is).  Ids remembered from
     /// before a change of it mean nothing afterwards.
@@ -1554,7 +1563,7 @@ struct LoadedStep {
 struct Conductor {
     loaded_tx: Sender<JournalReply>,
     loaded: Receiver<JournalReply>,
-    closing: bool,
+    closing_since: Option<u64>,
     tempo_source: Option<(ClockSource, f64)>,
     transport_source: Option<ClockSource>,
     song: Option<Arc<SongPlay>>,
@@ -1664,7 +1673,7 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
         journal: None,
         sounds: Default::default(),
         cursor_writer: None,
-        closing: false,
+        closing_since: None,
     };
     conductor.send_snapshot(None);
     conductor.publish();
@@ -1862,11 +1871,11 @@ impl Conductor {
                 }
             }
             while self.retired.pop().is_ok() {}
-            if !self.closing {
+            if self.closing_since.is_none() {
                 self.drop_stopped();
                 self.land_pending();
             }
-            if !self.closing
+            if self.closing_since.is_none()
                 && self
                     .shared
                     .clock
@@ -1886,7 +1895,11 @@ impl Conductor {
     fn serve(&mut self, request: Request) {
         match request {
             Request::SetClosing(closing, reply) => {
-                self.closing = closing;
+                if self.closing_since.is_some() == closing {
+                    let _ = reply.send(());
+                    return;
+                }
+                self.closing_since = closing.then_some(self.session.project.rev);
                 if closing {
                     for Queued { reply, .. } in self.pending.drain(..) {
                         if let Some(reply) = reply {
@@ -1895,13 +1908,14 @@ impl Conductor {
                     }
                     self.pending_bar = None;
                 }
+                self.publish();
                 let _ = reply.send(());
             }
             Request::ExternalTempo(..)
             | Request::ExternalTransport { .. }
             | Request::ClockLost(_)
             | Request::Learned { .. }
-                if self.closing => {}
+                if self.closing_since.is_some() => {}
             Request::ExternalTempo(source, bpm) => self.set_clock_tempo(source, bpm),
             Request::ClockLost(source) => {
                 if self.transport_source == Some(source) && self.session.perf.playing {
@@ -2102,9 +2116,9 @@ impl Conductor {
                 cursor,
                 reply,
             } => {
-                let result = if self.closing {
-                    Err(CLOSING.into())
-                } else if event.epoch != self.epoch() {
+                // The supervisor admitted this load before writing to the helper.
+                // Its serial Close capture runs only after this reply.
+                let result = if event.epoch != self.epoch() {
                     Err(REPLACED.into())
                 } else if cursor != self.cursor_revision {
                     Err(SOUND_CURSOR_MOVED.into())
@@ -2124,7 +2138,7 @@ impl Conductor {
                 self.project_wakeup = Some(wake);
             }
             Request::Open(session, states, author, label, reply) => {
-                if !self.closing {
+                if self.closing_since.is_none() {
                     let recovered = self.journal.as_ref().map(|_| {
                         let next = self.history.reserve_capture();
                         Box::new((
@@ -2151,7 +2165,7 @@ impl Conductor {
                 recovered,
                 reply,
             } => {
-                let result = if self.closing {
+                let result = if self.closing_since.is_some() {
                     Err(CLOSING)
                 } else if self.session.perf.playing && self.session.perf.record.is_some() {
                     Err(RECORDING)
@@ -2291,7 +2305,7 @@ impl Conductor {
         revision: Option<u64>,
         reply: Option<CursorReply>,
     ) {
-        let result = if self.closing {
+        let result = if self.closing_since.is_some() {
             Err(CLOSING.to_owned())
         } else if epoch.is_some_and(|e| e != self.epoch()) {
             Err(REPLACED.to_owned())
@@ -2353,11 +2367,13 @@ impl Conductor {
     fn install_loaded(&mut self, load: LoadedStep) {
         // A large plugin edit can arrive without advancing the source revision.
         // Finish the same source boundary again before testing the revision.
-        if !self.closing && self.epoch() == load.epoch && self.session.project.rev == load.revision
+        if self.closing_since.is_none()
+            && self.epoch() == load.epoch
+            && self.session.project.rev == load.revision
         {
             self.finish_deferred_sounds();
         }
-        let result = if self.closing {
+        let result = if self.closing_since.is_some() {
             Err(CLOSING.to_owned())
         } else if self.epoch() != load.epoch {
             Err(REPLACED.to_owned())
@@ -2384,7 +2400,7 @@ impl Conductor {
         };
         if let Err(why) = &result
             && self.epoch() == load.epoch
-            && !self.closing
+            && self.closing_since.is_none()
         {
             self.history_notice = Some(why.clone());
             self.publish();
@@ -2418,6 +2434,10 @@ impl Conductor {
         }
         if self.history.settle(event) {
             self.sound_step("Update plugin sounds".into());
+        }
+        if self.closing_since.is_some() {
+            // Close may have prepared its boundary before this large sound arrived.
+            self.finish_deferred_sounds();
         }
         true
     }
@@ -2486,7 +2506,7 @@ impl Conductor {
     /// here: requests arrive in order, so nothing prepared for a project
     /// that went can land on the one that came.
     fn still_open(&self, epoch: Option<u64>, tx: &Transaction, reply: Option<&Reply>) -> bool {
-        let why = if self.closing {
+        let why = if self.closing_since.is_some() {
             CLOSING
         } else if epoch.is_some_and(|epoch| epoch != self.epoch()) {
             REPLACED
@@ -3388,6 +3408,7 @@ impl Conductor {
             tempo_source: self.tempo_source.map(|(source, _)| source),
             song: self.song.clone(),
             session: self.session.clone(),
+            closing_since: self.closing_since,
             upcoming: self.upcoming(),
             before_bar: self
                 .before_bar

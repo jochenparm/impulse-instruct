@@ -2708,6 +2708,14 @@ impl State {
         // A request made for a project that is no longer open: once the
         // conductor has opened another, the slot it names is that one's.
         let view = self.conductor.view();
+        // Admission precedes any helper write. Once this worker starts a load it
+        // finishes the history receipt before it can process the Close capture.
+        if view.closing_since.is_some()
+            && let Ask::ChangeState(_, _, _, reply) = &ask
+        {
+            let _ = reply.send(Err(conductor::CLOSING.into()));
+            return;
+        }
         if self.reconciled_revision != Some(view.session.project.rev)
             || self.opened.unwrap_or(0) != view.epoch()
             || self
@@ -2911,7 +2919,9 @@ impl State {
         revision: u64,
         at: CaptureAt,
     ) -> Result<CapturedStates, String> {
-        if view.epoch() != epoch || view.session.project.rev != revision {
+        // A load admitted before Close can have landed while its capture was queued.
+        let finishing = at == CaptureAt::Close && view.closing_from(revision);
+        if view.epoch() != epoch || (view.session.project.rev != revision && !finishing) {
             return Err("the project changed before plugin capture".into());
         }
         self.sync(view, &self.feeds());
@@ -2953,7 +2963,7 @@ impl State {
         }
         Ok(CapturedStates {
             epoch,
-            revision,
+            revision: view.session.project.rev,
             engine_instance: self.engine_instance,
             sequence: self.changes.load(Ordering::Acquire),
             states,

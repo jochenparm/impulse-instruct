@@ -425,7 +425,7 @@ impl Handle {
         timeout: Duration,
     ) -> Result<(Arc<View>, Option<CapturedStates>), String> {
         let deadline = Instant::now() + timeout;
-        let view = self
+        let mut view = self
             .0
             .conductor
             .prepare_boundary(self.1)
@@ -438,6 +438,14 @@ impl Handle {
             .get()
             .map(|capture| capture(view.epoch(), view.session.project.rev, at, timeout))
             .transpose()?;
+        // The supervisor finishes an admitted sound load before it captures
+        // Close. Pair its bytes with that exact revision in this same project.
+        if at == CaptureAt::Close && capture.is_some() {
+            let current = self.0.conductor.view();
+            if current.epoch() == view.epoch() && current.closing_from(view.session.project.rev) {
+                view = current;
+            }
+        }
         if capture
             .as_ref()
             .is_some_and(|c| c.epoch != view.epoch() || c.revision != view.session.project.rev)
