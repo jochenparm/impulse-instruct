@@ -540,30 +540,12 @@ impl View {
     }
 
     fn active_with_offset(&self, track: TrackId, tick: u64) -> Option<(crate::model::Active, u32)> {
-        self.song
-            .as_ref()
-            .and_then(|song| song.active(song.lanes.get(&track)?, tick))
-            .map(|(p, launch)| {
-                (
-                    crate::model::Active {
-                        clip: p.clip,
-                        launch,
-                    },
-                    p.offset,
-                )
-            })
-            .or_else(|| {
-                let perf = &self.session.perf;
-                if perf
-                    .song
-                    .as_ref()
-                    .is_some_and(|s| s.timeline && !s.overrides.contains(&track))
-                {
-                    None
-                } else {
-                    perf.active.get(&track).copied().map(|active| (active, 0))
-                }
-            })
+        crate::sequencer::song::active_with_offset(
+            self.song.as_deref(),
+            &self.session.perf,
+            track,
+            tick,
+        )
     }
 
     /// Seconds the song takes from song tick `from` to `to` (none
