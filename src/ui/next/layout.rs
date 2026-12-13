@@ -170,7 +170,9 @@ pub(super) fn show(
         panel
     };
     panel.show(root, |ui| {
-        let tick = workspace.handle.clock().1.max(0.0);
+        let tick = super::transport::position(&workspace.handle, frame_view)
+            .1
+            .max(0.0);
         ui.horizontal_wrapped(|ui| {
             for (view, label, id) in [
                 (View::Scenes, "Scenes", "view.scenes"),
