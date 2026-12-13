@@ -285,6 +285,68 @@ fn sends_need_their_bus_and_go_with_it() {
 }
 
 #[test]
+fn send_taps_belong_to_connections_and_survive_level_edits_and_reopening() {
+    use crate::model::{Send, SendTap};
+    use crate::projects::{file::Content, folder};
+    let bus = BusId(2);
+    let old: Send = serde_json::from_str(r#"{"bus":2,"level":0.4}"#).unwrap();
+    assert_eq!(old.tap, SendTap::Post);
+    let route = |level| Command::SetSend {
+        track: TRACK,
+        bus,
+        level,
+    };
+    let pre = Command::SetSendTap {
+        track: TRACK,
+        bus,
+        tap: SendTap::Pre,
+    };
+    let s = user(
+        session(),
+        vec![Command::AddBus {
+            name: "Plate".into(),
+        }],
+    )
+    .session;
+    assert!(run(s.clone(), Author::Api, vec![pre.clone()]).is_err());
+    let s = user(s, vec![route(Some(1.)), pre.clone(), route(Some(0.))]).session;
+    let send = s.project.send(TRACK, bus).unwrap();
+    assert_eq!((send.level, send.tap), (0., SendTap::Pre));
+    let owner = send.allocation.clone();
+    let s = user(
+        s,
+        vec![Command::SetSendLevel {
+            track: TRACK,
+            bus,
+            level: 0.6,
+        }],
+    )
+    .session;
+    let send = s.project.send(TRACK, bus).unwrap();
+    assert_eq!((send.level, send.tap), (0.6, SendTap::Pre));
+    assert!(std::sync::Arc::ptr_eq(&owner, &send.allocation));
+    let content = Content::of(&s.project, &s.perf, vec![]);
+    let restored = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(restored, content);
+    let s = user(
+        s,
+        vec![
+            route(None),
+            route(Some(1.)),
+            Command::Lock {
+                target: LockTarget::Track(TRACK),
+            },
+        ],
+    )
+    .session;
+    assert_eq!(s.project.send(TRACK, bus).unwrap().tap, SendTap::Post);
+    assert_eq!(
+        run(s, Author::Agent("Producer".into()), vec![pre]).unwrap_err(),
+        Refusal::Locked(LockTarget::Track(TRACK))
+    );
+}
+
+#[test]
 fn releasing_a_send_fader_cannot_reconnect_a_removed_send() {
     let bus = BusId(2);
     let route = |level| Command::SetSend {

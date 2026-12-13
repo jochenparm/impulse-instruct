@@ -93,9 +93,12 @@ pub struct Strip {
     pub chain: Option<ChainPlan>,
     /// Left and right linear gains after the chain (fader and pan).
     pub gains: [f32; 2],
-    /// Post-fader sends: a bus's place in [`MixPlan::buses`], and the
-    /// level.
-    pub sends: Vec<(usize, f32)>,
+    /// Each send names a bus's place in [`MixPlan::buses`] and a linear level.
+    pub post_sends: Vec<(usize, f32)>,
+    pub pre_sends: Vec<(usize, f32)>,
+    /// Keep the pre-fader signal aligned even while a send is set to Post,
+    /// so switching the tap does not introduce a gap.
+    pub pre_delay: Option<Delay>,
     /// Near: to the sends; far: to the master.
     pub delay: Delay,
     /// Where to keep what it sounds like after its fader.
@@ -127,6 +130,19 @@ pub struct BusStrip {
 }
 
 impl BusStrip {
+    pub(super) fn feed(buses: &mut [Self], sends: &[(usize, f32)], source: [&[f32]; 2]) {
+        for &(at, level) in sends {
+            let Some(bus) = buses.get_mut(at) else {
+                continue;
+            };
+            for (input, channel) in bus.input.iter_mut().zip(source) {
+                for (b, s) in input.iter_mut().zip(channel) {
+                    *b += s * level;
+                }
+            }
+        }
+    }
+
     pub fn new(bus: BusId, chain: Option<ChainPlan>, gains: [f32; 2], delay: Delay) -> BusStrip {
         BusStrip {
             bus,
@@ -231,6 +247,11 @@ impl MixPlan {
             }
             if before.delay.same(&strip.delay) {
                 std::mem::swap(&mut strip.delay, &mut before.delay);
+            }
+            if let (Some(a), Some(b)) = (&mut strip.pre_delay, &mut before.pre_delay)
+                && a.same(b)
+            {
+                std::mem::swap(a, b);
             }
         }
         for bus in &mut self.buses {

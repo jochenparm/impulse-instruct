@@ -199,6 +199,15 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 bus_name(*bus)
             ),
         },
+        Command::SetSendTap { track, bus, tap } => format!(
+            "set the send from {} to {} {} the fader",
+            track_name(*track),
+            bus_name(*bus),
+            match tap {
+                crate::model::SendTap::Pre => "before",
+                crate::model::SendTap::Post => "after",
+            }
+        ),
         Command::SetSendLevel { track, bus, level } => format!(
             "set the send from {} to {} to {level:.2}",
             track_name(*track),

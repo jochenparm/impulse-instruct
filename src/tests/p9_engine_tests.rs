@@ -223,6 +223,59 @@ fn a_send_feeds_its_bus_and_the_track_waits_for_the_bus_and_master() {
 }
 
 #[test]
+fn a_pre_send_follows_inserts_and_mute_when_the_fader_is_down() {
+    use crate::model::SendTap;
+    let Some(mut rig) = Rig::start(128, 50.0, a4_on_the_second_sixteenth()) else {
+        return;
+    };
+    let add = rig.submit(vec![Command::AddBus {
+        name: "Plate".into(),
+    }]);
+    let Created::Bus(bus) = add.created[0] else {
+        panic!("no bus")
+    };
+    let insert = rig.add_delay(StripRef::Track { track: TRACK });
+    let tap = |tap| Command::SetSendTap {
+        track: TRACK,
+        bus,
+        tap,
+    };
+    let mute = |mute| Command::SetMix {
+        track: TRACK,
+        gain: Some(0.),
+        pan: Some(1.),
+        mute: Some(mute),
+        solo: None,
+    };
+    rig.submit(vec![
+        Command::SetInsertParam {
+            insert,
+            id: 1,
+            value: 0.5,
+        },
+        Command::SetSend {
+            track: TRACK,
+            bus,
+            level: Some(0.5),
+        },
+        mute(false),
+    ]);
+    rig.sync();
+    assert_eq!(first_sound(&rig.play(HALF)), None);
+    rig.submit(vec![tap(SendTap::Pre)]);
+    rig.sync();
+    let bar = rig.bar(1);
+    assert_eq!(first_sound(&bar), Some(NOTE + LATENCY));
+    assert_cosine(&bar, NOTE + LATENCY, 0.125);
+    rig.submit(vec![mute(true)]);
+    rig.sync();
+    assert_eq!(first_sound(&rig.bar(3)), None);
+    rig.submit(vec![mute(false), tap(SendTap::Post)]);
+    rig.sync();
+    assert_eq!(first_sound(&rig.bar(5)), None);
+}
+
+#[test]
 fn automation_moves_an_insert_parameter_on_its_frame() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

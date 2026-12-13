@@ -1,5 +1,5 @@
 //! The mixer: effect inserts on tracks, buses and the master; sends from
-//! tracks (after their fader) to buses; and clips' automation of plugin
+//! tracks to buses; and clips' automation of plugin
 //! parameters.
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
@@ -103,10 +103,28 @@ impl Insert {
     }
 }
 
-/// Part of a track's signal, after its fader and pan, to a bus.
+/// Both taps follow mute and solo. Pre takes the signal after the inserts,
+/// before gain and pan. Post takes the same signal as the track output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SendTap {
+    Pre,
+    #[default]
+    Post,
+}
+
+impl SendTap {
+    fn is_post(&self) -> bool {
+        *self == Self::Post
+    }
+}
+
+/// Part of a track's signal sent to a bus.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Send {
     pub bus: BusId,
+    #[serde(default, skip_serializing_if = "SendTap::is_post")]
+    pub tap: SendTap,
     /// Linear, 0..=2.
     pub level: f32,
     /// Connections in Undo snapshots keep their owner. Reconnecting creates a fresh one.
@@ -118,6 +136,7 @@ impl Send {
     pub fn new(bus: BusId, level: f32) -> Self {
         Self {
             bus,
+            tap: SendTap::Post,
             level,
             allocation: Arc::default(),
         }

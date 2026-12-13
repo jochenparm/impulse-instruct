@@ -222,6 +222,75 @@ fn stems_line_up_with_the_master_whatever_their_plugins_delay() {
 }
 
 #[test]
+fn a_pre_send_waits_for_the_slowest_track_in_both_bus_stem_and_bounce() {
+    use crate::model::{BusId, SendTap};
+    let session = song(2, a4_on_the_second_sixteenth(), Some(1));
+    let bus = BusId(session.project.next_id);
+    let tx = Transaction {
+        author: Author::User,
+        label: "Headphone mix".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::AddBus {
+                name: "Monitor".into(),
+            },
+            Command::AddInsert {
+                strip: StripRef::Bus { bus },
+                plugin: DELAY.into(),
+                at: None,
+            },
+            Command::SetMix {
+                track: TRACK,
+                gain: Some(0.5),
+                pan: Some(1.),
+                mute: None,
+                solo: None,
+            },
+            Command::SetMix {
+                track: TrackId(1),
+                gain: Some(0.),
+                pan: None,
+                mute: None,
+                solo: None,
+            },
+            Command::SetSend {
+                track: TRACK,
+                bus,
+                level: Some(0.5),
+            },
+            Command::SetSendTap {
+                track: TRACK,
+                bus,
+                tap: SendTap::Pre,
+            },
+        ],
+    };
+    let session = apply_tx(session, &tx, 0).unwrap().session;
+    let mut job = job(session, 0, 960, 0.);
+    job.stems = vec![ListenPoint::Track(TRACK), ListenPoint::Bus(bus)];
+    let Some(rendered) = bounce(&job) else { return };
+    let at = 240 * SAMPLES_PER_TICK;
+    assert_eq!(rendered.stems.len(), 2);
+    for (point, stem) in &rendered.stems {
+        let l = left(stem);
+        if *point == ListenPoint::Track(TRACK) {
+            assert_eq!(first_sound(&l), None);
+        } else {
+            assert_eq!(first_sound(&l), Some(at));
+            assert_cosine(&l, at, 0.25);
+        }
+    }
+    let mix = left(&rendered.master);
+    assert_eq!(first_sound(&mix), Some(at));
+    assert_cosine(&mix, at, 0.25);
+    assert_cosine(
+        &rendered.master.iter().map(|f| f[1]).collect::<Vec<_>>(),
+        at,
+        0.5,
+    );
+}
+
+#[test]
 fn the_tail_rings_out_what_sounds_and_starts_nothing() {
     let end = 960 * SAMPLES_PER_TICK;
     // A note held over the end stops on it; one on the end never starts.
