@@ -121,6 +121,8 @@ impl Timeline {
         };
         let comp = clip.comp.as_ref()?;
         let bounds = pitch_range(comp);
+        // A meter edit can move a bar or beat without changing the visible span.
+        let grid = egui::Id::unique(("timeline.snap", frame.grid));
         let color = TRACKS[usize::from(track.color)].1;
         // A short viewport can still show three passes and the Add Track row.
         let narrow = labels - 2. * SPACE_SM < 4. * BUTTON_HEIGHT;
@@ -221,7 +223,7 @@ impl Timeline {
                 .interact(rect, ui.scope_id().with(&base), Sense::drag())
                 .on_hover_cursor(egui::CursorIcon::Crosshair);
             named(&response, &base, &format!("{name} · Drag to pick a range"));
-            if let Some((from, to)) = drag(&response, axis, frame, &source, take.id, self.grid)
+            if let Some((from, to)) = drag(&response, axis, frame, &source, take.id, grid)
                 && let Some(area) = interval(axis, rect, from.into(), to.into())
             {
                 painter.rect_filled(area, RADIUS_SMALL, color.gamma_multiply(0.25));
@@ -251,7 +253,7 @@ fn drag(
     frame: &LaneFrame<'_>,
     source: &Source,
     take: TakeId,
-    grid: Grid,
+    grid: egui::Id,
 ) -> Option<(u32, u32)> {
     let primary = egui::PointerButton::Primary;
     let ctx = &response.ctx;

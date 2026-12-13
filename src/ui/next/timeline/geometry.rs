@@ -4,7 +4,7 @@ use crate::model::{Meter, Placement};
 
 /// What an edit snaps to: steps of ticks from 0, or the song's bar lines, or
 /// the beats of the bar it is in.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub(super) enum Snap<'a> {
     Ticks(u32),
     Bars(Meter<'a>),
