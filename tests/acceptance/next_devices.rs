@@ -36,7 +36,15 @@ fn ci_next_track_settings() {
         assert_eq!(app.post("/api/undo", json!({})).0, 200);
     }
     add("Brass");
-    click("track.0.select");
+    // Both tracks have the same id and name. The old header stays
+    // selected until a frame paints the replacement.
+    let replacement = app.until("the unselected replacement track", 10., |a| {
+        a.tree()
+            .by_id("track.0.select")
+            .filter(|n| n.name() == Some("Brass") && n.toggled == Some(false) && n.bounds.is_some())
+            .cloned()
+    });
+    app.click(&replacement);
     app.by_id("track.0.settings");
     assert!(
         app.tree().by_id("track.0.apply").is_none(),
