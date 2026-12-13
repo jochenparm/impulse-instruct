@@ -2976,7 +2976,14 @@ fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     projects.import(&archive).unwrap();
     let original = home.join("projects/Vocal");
     assert_eq!(fs::read(original.join(&path)).unwrap(), wave);
+    // A project may no longer have space for a second copy, even temporarily.
+    use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, original.join("media"), WatchFlags::CREATE).unwrap();
     media::store(&original, &source, wave).unwrap();
+    let mut buf = [std::mem::MaybeUninit::uninit(); 512];
+    let mut events = Reader::new(watch, &mut buf);
+    assert!(matches!(events.next(), Err(rustix::io::Errno::AGAIN)));
     let oid = git_out(&original, &["hash-object", &path]);
     edit(&conductor, vec![Command::DuplicateClip { clip: ClipId(1) }]);
     edit(&conductor, vec![Command::RemoveClip { clip: ClipId(1) }]);

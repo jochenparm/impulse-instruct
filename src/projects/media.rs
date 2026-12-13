@@ -62,21 +62,23 @@ fn directory(root: &Path, create: bool) -> io::Result<File> {
     Ok(openat(project, "media", flags, Mode::empty())?.into())
 }
 
-fn bytes(dir: &File, file: &str) -> io::Result<Vec<u8>> {
+fn open(dir: &File, file: &str) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut f = File::from(openat(dir, file, flags, Mode::empty())?);
+    let f = File::from(openat(dir, file, flags, Mode::empty())?);
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("expected a regular audio file"));
     }
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(f)
 }
 
 pub(crate) fn read(root: &Path, source: &MediaRef) -> Result<Vec<u8>, String> {
     let file = name(source)?;
     let data = directory(root, false)
-        .and_then(|dir| bytes(&dir, &file))
+        .and_then(|dir| {
+            let mut bytes = Vec::new();
+            open(&dir, &file)?.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
         .map_err(|why| format!("media/{file}: {why}"))?;
     check(source, &data)?;
     Ok(data)
@@ -107,17 +109,32 @@ fn publish(dir: &File, file: &str, data: &[u8]) -> io::Result<()> {
 pub(crate) fn store(root: &Path, source: &MediaRef, data: &[u8]) -> Result<(), String> {
     let file = name(source)?;
     check(source, data)?;
-    let result = directory(root, true).and_then(|dir| match publish(&dir, &file, data) {
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            if bytes(&dir, &file)? == data {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "a different file already occupies this digest",
-                ))
+    let result = directory(root, true).and_then(|dir| {
+        let existing = || {
+            let mut input = open(&dir, &file)?;
+            let mut buffer = [0; 16 * 1024];
+            for chunk in data.chunks(buffer.len()) {
+                let part = &mut buffer[..chunk.len()];
+                input.read_exact(part)?;
+                if part != chunk {
+                    return Err(io::Error::other(
+                        "a different file already occupies this digest",
+                    ));
+                }
             }
+            if input.read(&mut buffer)? != 0 {
+                return Err(io::Error::other("the stored audio has extra data"));
+            }
+            Ok(())
+        };
+        match existing() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
         }
-        result => result,
+        match publish(&dir, &file, data) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => existing(),
+            result => result,
+        }
     });
     result.map_err(|why| format!("media/{file}: {why}"))
 }
