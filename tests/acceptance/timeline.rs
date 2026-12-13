@@ -253,6 +253,11 @@ fn ci_next_timeline_tempo_and_meter() {
     let app = App::start(Opts::default());
     let click = |id: &str| app.click(&app.by_id(id));
     let arrange = |submenu: &str| {
+        app.until("the previous Arrange menu has closed", 5., |a| {
+            let tree = a.tree();
+            (tree.by_id("timeline.meter").is_none() && tree.by_id("timeline.tempo").is_none())
+                .then_some(())
+        });
         click("timeline.arrange");
         click(submenu);
     };
@@ -290,6 +295,7 @@ fn ci_next_timeline_tempo_and_meter() {
     click("timeline.meter.set");
     let both = json!([first, {"bar":3,"num":5,"den":4}]);
     expect_map("meter_changes", both.clone());
+    assert_eq!(app.by_id("timeline.meter.marker.3").name(), Some("5/4"));
 
     // At 960 PPQ, one 4/4 bar and one 7/8 bar put bar 3 at 7200.
     arrange("timeline.tempo");
