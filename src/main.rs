@@ -356,7 +356,8 @@ fn run(args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
-    midi::io::spawn_with_input(from_clock, handle.clone(), input);
+    let private_ports = args.ui_test && std::env::var_os("KM_TEST_PRIVATE_MIDI").is_some();
+    midi::io::spawn_with_input(from_clock, handle.clone(), input, private_ports);
     if args.link {
         kapellmeister::sync::spawn(handle.clone())?;
     }

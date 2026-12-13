@@ -6,16 +6,22 @@ use serde_json::json;
 #[test]
 #[ignore = "a private MIDI keyboard and the Studio window"]
 fn local_next_studio_monitor_sweep() {
-    let app = App::start(Opts::default());
-    let track = add_sine_track(&app);
     let keyboard = Keyboard::open();
+    let app = App::start(Opts {
+        midi_input: Some(keyboard.addr),
+        private_midi: true,
+        ..Opts::default()
+    });
+    let track = add_sine_track(&app);
     let click = |id: &str| app.click(&app.by_id(id));
     click("view.studio");
     click("midi.record-arm");
     click(&format!("midi.record-arm.{track}"));
     let dest = app.until("monitor keyboard subscribed", 5., |app| {
         let routes = app.get("/api/midi/routes").1;
-        keyboard.subscriber(i32::try_from(routes["client"].as_i64()?).ok()?)
+        let dest = keyboard.subscriber(i32::try_from(routes["client"].as_i64()?).ok()?)?;
+        assert_eq!(routes["ports"].as_array()?.len(), 1);
+        Some(dest)
     });
     click("monitor.capture");
     let file = app.by_id("monitor.capture.path").name().unwrap().to_owned();
@@ -196,7 +202,11 @@ fn ci_next_studio_full_height() {
 #[test]
 #[ignore = "holds MIDI routing cells on the private display"]
 fn ci_next_studio_held_route() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    assert_eq!(app.get("/api/midi/routes").1["ports"], json!([]));
     let submit = |cmds| crate::producer::submit(&app, cmds);
     let tracks = submit(json!([
         {"cmd":"add_track","name":"Organ"},
@@ -248,7 +258,10 @@ fn ci_next_studio_held_route() {
 #[test]
 #[ignore = "drives Studio on a virtual display: scripts/acceptance.sh"]
 fn ci_next_studio_routes_and_devices() {
-    let app = App::start(Opts::default());
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
     let track = add_sine_track(&app);
     let (status, reply) = app.post("/api/cmd", json!({
         "cmd":"add_route","from":{"kind":"port","name":"Missing Studio keys"},"to":{"kind":"track","track":track}
