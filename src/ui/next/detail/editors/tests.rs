@@ -133,7 +133,7 @@ fn clip_frame(
         project: &view.session.project,
         clip,
         track,
-        bar: 3840,
+        bar: view.session.project.tempo.bar_ticks(),
         key: view.session.project.key,
         epoch: view.epoch(),
         tempo: view.session.project.tempo,
@@ -1067,4 +1067,5 @@ fn the_drawn_playhead_follows_clip_time_across_splits_and_wraps() {
     }
 }
 
+mod header_edits;
 mod pointer;
