@@ -106,7 +106,7 @@ impl MonitorPanel {
         let mut rows = rows::group(
             self.shown
                 .iter()
-                .map(|(record, name)| (record, name.as_str())),
+                .map(|entry| (&entry.record, entry.name.label.as_ref())),
         );
         rows.retain(|row| self.filters.keeps(row.last));
         egui::Frame::new()

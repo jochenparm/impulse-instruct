@@ -65,7 +65,7 @@ impl Filters {
             && !self.ports.contains(&(r.client, r.port))
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, ports: &Ports) {
+    pub(super) fn show(&mut self, ui: &mut Ui, ports: &PortNames) {
         self.ports.retain(|p| ports.contains_key(p));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
@@ -112,9 +112,9 @@ impl Filters {
                 {
                     break;
                 }
-                let text = match name.split_once(':') {
+                let text = match name.label.split_once(':') {
                     Some((client, port)) if port.starts_with(client) => port,
-                    _ => name.as_str(),
+                    _ => name.label.as_ref(),
                 };
                 let short = if text.chars().count() > 17 {
                     format!(
@@ -164,7 +164,7 @@ impl Filters {
                         .show(ui, |ui| {
                             for (&(client, port), name) in ports.iter().skip(shown) {
                                 let id = format!("monitor.filter.port.{client}.{port}");
-                                chip(ui, &mut self.ports, (client, port), &id, name, None);
+                                chip(ui, &mut self.ports, (client, port), &id, &name.label, None);
                             }
                         });
                     if kit::button(ui, "monitor.filter.reset", "Show all").clicked() {

@@ -193,3 +193,111 @@ fn a_frozen_row_keeps_its_source_when_an_address_is_reused() {
             .contains("Desk:Bass")
     );
 }
+
+#[test]
+fn disambiguating_a_port_does_not_split_its_note_on_from_its_release() {
+    let (handle, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let log = &handle.shared().monitor;
+    for (ports, msg) in [
+        (
+            vec![port(1, "Desk:Keys")],
+            Msg::NoteOn {
+                channel: 0,
+                key: 64,
+                velocity: 90,
+            },
+        ),
+        (
+            vec![port(1, "Desk:Keys"), port(2, "Desk:Keys")],
+            Msg::NoteOff {
+                channel: 0,
+                key: 64,
+                velocity: 0,
+            },
+        ),
+    ] {
+        handle.shared().publish_routing(RouterStatus {
+            ports,
+            ..Default::default()
+        });
+        log.push([Tap {
+            msg: Observed::Midi(msg),
+            ..tap(1, 0)
+        }]);
+    }
+    let stats = log.named_stats();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].0.label.as_ref(), "21:1 · Desk:Keys");
+    assert_eq!(stats[0].1.messages, 2);
+}
+
+#[test]
+fn a_paused_monitor_keeps_the_sender_even_if_the_address_changes_before_draining() {
+    let (handle, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let connect = |ports| {
+        handle.shared().publish_routing(RouterStatus {
+            ports,
+            ..Default::default()
+        })
+    };
+    let log = &handle.shared().monitor;
+    let screen = Screen::new(egui::vec2(1440., 920.));
+    let mut panel = MonitorPanel::default();
+    let mut draw = |events| {
+        screen.frame(events, |ui| {
+            let view = handle.view();
+            ui.horizontal(|ui| panel.actions(ui, &handle, view.epoch()));
+            panel.show(ui, &view, &handle);
+        })
+    };
+    connect(vec![port(1, "Desk:Lead")]);
+    draw(vec![]);
+    let pause = draw(vec![])["monitor.pause"].rect.center();
+    draw(press(pause));
+    draw(release(pause));
+    log.push([tap(1, 63)]);
+
+    // The worker has seen two more messages but the monitor thread hasn't
+    // drained them yet. The second sender isn't in the list of ports.
+    let names = log.names();
+    let sysex = |port| Tap {
+        msg: Observed::SysEx { sysex_bytes: 3 },
+        sysex: vec![0xf0, 0x7d, 0xf7],
+        ..tap(port, 0)
+    };
+    let queued = [sysex(1).named(&names), sysex(2).named(&names)];
+    connect(vec![]);
+    connect(vec![port(1, "Desk:Bass"), port(2, "Desk:Keys")]);
+    log.push_named(queued);
+    log.push([tap(1, 64)]);
+    let counts = log.named_stats();
+    for (name, messages) in [("Desk:Lead", 2), ("21:2", 1), ("Desk:Bass", 1)] {
+        assert!(
+            counts
+                .iter()
+                .any(|(label, stat)| label.label.as_ref() == name && stat.messages == messages)
+        );
+    }
+    let paused = draw(vec![]);
+    assert!(!paused.contains_key("monitor.event.1"));
+    let resume = paused["monitor.pause"].rect.center();
+    draw(press(resume));
+    draw(release(resume));
+    let after = draw(vec![]);
+    for (seq, expected) in [
+        (1, "Desk:Lead"),
+        (2, "Desk:Lead"),
+        (3, "21:2"),
+        (4, "Desk:Bass"),
+    ] {
+        let label = after[&format!("monitor.event.{seq}")]
+            .label
+            .as_deref()
+            .unwrap();
+        assert!(
+            label.contains(expected),
+            "{label} should identify {expected}"
+        );
+        assert!(!label.contains("Desk:Keys"));
+    }
+}
