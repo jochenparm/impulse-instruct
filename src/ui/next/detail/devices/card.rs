@@ -795,6 +795,7 @@ mod tests {
                 allocation: Default::default(),
                 knob_players: Default::default(),
                 midi_effect: false,
+                sidechain: None,
                 id: InsertId(id),
                 plugin: "clap:delay".into(),
                 params: Default::default(),

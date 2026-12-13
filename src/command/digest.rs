@@ -177,6 +177,15 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             true => format!("bypassed {}", insert_name(*insert)),
             false => format!("put {} back in", insert_name(*insert)),
         },
+        Command::SetSidechain { insert, sidechain } => match sidechain {
+            Some(key) => format!(
+                "{} sidechain from {} to {}",
+                if key.enabled { "enabled" } else { "disabled" },
+                strip_name(key.source),
+                insert_name(*insert)
+            ),
+            None => format!("disconnected the sidechain of {}", insert_name(*insert)),
+        },
         Command::SetInsertParam { insert, id, value } => {
             format!("set parameter {id} of {} to {value}", insert_name(*insert))
         }

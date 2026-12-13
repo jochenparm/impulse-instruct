@@ -64,6 +64,147 @@ fn plugins(session: &Session, strip: StripRef) -> Vec<String> {
     inserts.iter().map(|i| i.plugin.clone()).collect()
 }
 
+fn key(insert: InsertId, source: StripRef, enabled: bool) -> Command {
+    Command::SetSidechain {
+        insert,
+        sidechain: Some(crate::model::Sidechain { source, enabled }),
+    }
+}
+
+#[test]
+fn sidechains_follow_their_insert_and_cannot_close_a_send_loop() {
+    use crate::projects::{file::Content, folder};
+    let strip = StripRef::Track { track: TRACK };
+    let bus = BusId(2);
+    let source = StripRef::Bus { bus };
+    let s = user(
+        session(),
+        vec![
+            Command::AddBus {
+                name: "Room".into(),
+            },
+            midi("arp", None),
+            add_insert(strip, "gate", None),
+        ],
+    )
+    .session;
+    let insert = s.project.inserts(strip).unwrap()[1].id;
+    let midi = s.project.inserts(strip).unwrap()[0].id;
+    for (id, from) in [
+        (midi, source),
+        (insert, strip),
+        (insert, StripRef::Master),
+        (insert, StripRef::Track { track: TrackId(99) }),
+    ] {
+        assert!(!s.project.can_key(id, from));
+        assert!(run(s.clone(), Author::Api, vec![key(id, from, true)]).is_err());
+    }
+    assert!(s.project.can_key(insert, source));
+    let s = user(
+        s,
+        vec![
+            key(insert, source, true),
+            Command::BypassInsert {
+                insert,
+                bypass: true,
+            },
+        ],
+    )
+    .session;
+    let send = Command::SetSend {
+        track: TRACK,
+        bus,
+        level: Some(0.),
+    };
+    assert!(run(s.clone(), Author::Api, vec![send.clone()]).is_err());
+    let s = user(s, vec![key(insert, source, false), send]).session;
+    assert!(!s.project.can_key(insert, source));
+    assert!(run(s.clone(), Author::Api, vec![key(insert, source, true)]).is_err());
+    let content = Content::of(&s.project, &s.perf, vec![]);
+    let restored = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(restored, content);
+    let mut invalid = s.project.clone();
+    invalid
+        .insert_mut(insert)
+        .unwrap()
+        .sidechain
+        .as_mut()
+        .unwrap()
+        .enabled = true;
+    assert!(
+        crate::command::check::check(&invalid)
+            .unwrap_err()
+            .contains("feedback")
+    );
+    let s = user(s, vec![Command::RemoveBus { bus }]).session;
+    assert!(s.project.insert(insert).unwrap().2.sidechain.is_none());
+}
+
+#[test]
+fn grouping_and_source_removal_respect_the_full_key_path() {
+    let track = StripRef::Track { track: TRACK };
+    let other = TrackId(2);
+    let group = TrackId(3);
+    let source = StripRef::Track { track: group };
+    let s = user(
+        session(),
+        vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            Command::GroupTracks {
+                tracks: vec![other],
+                name: "Rhythm".into(),
+            },
+            add_insert(track, "compressor", None),
+            add_insert(source, "expander", None),
+        ],
+    )
+    .session;
+    let insert = s.project.inserts(track).unwrap()[0].id;
+    let expander = s.project.inserts(source).unwrap()[0].id;
+    let s = user(s, vec![key(insert, source, true)]).session;
+    assert!(!s.project.can_key(expander, track));
+    assert!(
+        run(
+            s.clone(),
+            Author::Api,
+            vec![Command::SetTrackGroup {
+                track: TRACK,
+                group: Some(group)
+            }]
+        )
+        .is_err()
+    );
+    let mut invalid = s.project.clone();
+    invalid.tracks.retain(|t| t.id == TRACK);
+    assert!(
+        crate::command::check::check(&invalid)
+            .unwrap_err()
+            .contains("missing")
+    );
+    let s = user(
+        s,
+        vec![Command::Lock {
+            target: LockTarget::Track(TRACK),
+        }],
+    )
+    .session;
+    let remove = Command::RemoveTrack { track: group };
+    assert_eq!(
+        run(
+            s.clone(),
+            Author::Agent("Producer".into()),
+            vec![remove.clone()]
+        )
+        .unwrap_err(),
+        Refusal::Locked(LockTarget::Track(TRACK))
+    );
+    let s = user(s, vec![remove]).session;
+    assert!(s.project.insert(insert).unwrap().2.sidechain.is_none());
+}
+
 #[test]
 fn inserts_go_where_asked_and_a_chain_holds_seven() {
     let track = StripRef::Track { track: TRACK };

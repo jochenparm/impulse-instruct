@@ -449,6 +449,7 @@ mod tests {
                 plugin: "clap:delay".into(),
                 params: Default::default(),
                 midi_effect: false,
+                sidechain: None,
                 bypass: false,
             })
             .to_vec();

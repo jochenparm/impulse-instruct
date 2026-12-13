@@ -17,6 +17,7 @@ pub use automation::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
 pub use writing::{AutomationArm, AutomationPass};
 mod comp;
 mod groups;
+mod signal;
 pub use comp::{Audition, Comp, Pick, Take, TakeId};
 pub use groups::{TrackKind, TrackTree};
 pub mod mixer;
@@ -35,7 +36,7 @@ use std::sync::Arc;
 
 pub use mixer::{
     AutoPoint, Automation, Bus, BusId, Insert, InsertId, MAX_INSERTS, Master, ParamTarget, Send,
-    SendTap, StripRef,
+    SendTap, Sidechain, StripRef,
 };
 
 use schemars::JsonSchema;
@@ -664,14 +665,7 @@ impl Project {
 
     /// The strip holding insert `id`, its place there, and the insert.
     pub fn insert(&self, id: InsertId) -> Option<(StripRef, usize, &Insert)> {
-        let strips = self
-            .tracks
-            .iter()
-            .map(|t| StripRef::Track { track: t.id })
-            .chain(self.buses.iter().map(|b| StripRef::Bus { bus: b.id }))
-            .chain([StripRef::Master]);
-        strips.into_iter().find_map(|strip| {
-            let inserts = self.inserts(strip)?;
+        self.strips().find_map(|(strip, inserts)| {
             let at = inserts.iter().position(|i| i.id == id)?;
             Some((strip, at, &inserts[at]))
         })

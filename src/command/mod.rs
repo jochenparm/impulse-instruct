@@ -251,6 +251,11 @@ pub enum Command {
         insert: InsertId,
         bypass: bool,
     },
+    /// Set the auxiliary input of an audio effect. Use null to disconnect it.
+    SetSidechain {
+        insert: InsertId,
+        sidechain: Option<crate::model::Sidechain>,
+    },
     /// Set a parameter of an insert, in plugin units.
     SetInsertParam {
         insert: InsertId,
@@ -1178,6 +1183,7 @@ pub fn apply(
         }
         Command::SetTrackGroup { track, group } => {
             groups::move_track(&mut project, &perf, author, *track, *group)?;
+            project.signal_layers().map_err(Refusal::Invalid)?;
         }
         Command::RemoveTrack { track } => {
             let t = writable_track(&project, author, *track)?;
@@ -1196,6 +1202,7 @@ pub fn apply(
                 groups::promote(&mut project, &perf, author, *track)?;
             }
             remove_param_locks(&mut project, author, *track)?;
+            mixer::disconnect(&mut project, author, StripRef::Track { track: *track })?;
             project.tracks.retain(|t| t.id != *track);
             project.modulators.retain(|m| m.track != *track);
             for scene in &mut project.scenes {
@@ -1931,6 +1938,7 @@ pub fn apply(
         | Command::RemoveInsert { .. }
         | Command::MoveInsert { .. }
         | Command::BypassInsert { .. }
+        | Command::SetSidechain { .. }
         | Command::SetInsertParam { .. }
         | Command::AddBus { .. }
         | Command::RemoveBus { .. }

@@ -62,6 +62,13 @@ impl KnobPlayers {
     }
 }
 
+/// The post-fader signal feeding an effect's auxiliary audio input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct Sidechain {
+    pub source: StripRef,
+    pub enabled: bool,
+}
+
 /// An effect plugin in a chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Insert {
@@ -69,6 +76,8 @@ pub struct Insert {
     /// MIDI effects precede the instrument. Older projects have only audio effects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub midi_effect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<Sidechain>,
     /// Clones, including Undo snapshots, share the allocation. Its unit value
     /// keeps structural equality independent of the runtime plugin instance.
     #[serde(skip)]

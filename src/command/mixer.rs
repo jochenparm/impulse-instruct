@@ -114,6 +114,7 @@ fn add_effect(
         knob_players: Default::default(),
         id,
         midi_effect,
+        sidechain: None,
         plugin: plugin.to_owned(),
         params: Default::default(),
         bypass: false,
@@ -123,6 +124,28 @@ fn add_effect(
         Ok(())
     })?;
     Ok((project, Some(Created::Insert(id))))
+}
+
+/// Removing a source also edits every insert that refers to it.
+pub(super) fn disconnect(
+    project: &mut Project,
+    author: &Author,
+    source: StripRef,
+) -> Result<(), Refusal> {
+    let targets: Vec<_> = project
+        .strips()
+        .flat_map(|(strip, inserts)| {
+            inserts
+                .iter()
+                .filter(|i| i.sidechain.is_some_and(|k| k.source == source))
+                .map(move |i| (strip, i.id))
+        })
+        .collect();
+    for (strip, id) in targets {
+        writable_strip(project, author, strip)?;
+        project.insert_mut(id).unwrap().sidechain = None;
+    }
+    Ok(())
 }
 
 fn edit_send(
@@ -197,6 +220,14 @@ pub(super) fn apply(
                 Ok(())
             })?;
         }
+        Command::SetSidechain { insert, sidechain } => {
+            let (strip, at) = writable_insert(&project, author, *insert)?;
+            project = edit_inserts(project, strip, |inserts| {
+                inserts[at].sidechain = *sidechain;
+                Ok(())
+            })?;
+            project.signal_layers().map_err(Refusal::Invalid)?;
+        }
         Command::SetInsertParam { insert, id, value } => {
             if !value.is_finite() {
                 return invalid("a parameter value must be finite");
@@ -240,6 +271,7 @@ pub(super) fn apply(
                     Ok(t)
                 })?;
             }
+            disconnect(&mut project, author, StripRef::Bus { bus: *bus })?;
             project.buses.retain(|b| b.id != *bus);
         }
         Command::RenameBus { bus, name } => {
@@ -292,6 +324,7 @@ pub(super) fn apply(
                 }
                 Ok(t)
             })?;
+            project.signal_layers().map_err(Refusal::Invalid)?;
         }
         Command::SetSendTap { track, bus, tap } => {
             project = edit_send(project, author, *track, *bus, |s| s.tap = *tap)?;
