@@ -5,7 +5,7 @@ use crate::{
     model::{Clip, Meter, PPQ, Placement, Project, SceneId, Track, bar_ticks},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub(super) struct ClipMeter<'a> {
     meter: Meter<'a>,
     // A trimmed placement at the start of the song can put clip zero before song zero.
