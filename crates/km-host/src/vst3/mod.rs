@@ -313,6 +313,7 @@ impl Backend for Vst3Backend {
         self.from_audio = Some(from_audio);
         let mut processor = Vst3Processor::new(Setup {
             processor: self.processor.clone(),
+            is_midi_effect: self.desc.is_midi_effect,
             sample_rate,
             max_frames: max_frames as usize,
             buses,

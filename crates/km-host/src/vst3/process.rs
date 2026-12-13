@@ -382,6 +382,7 @@ pub fn midi_map(controller: &ComPtr<IEditController>) -> Option<Box<MidiMap>> {
 /// What `activate` hands to the audio thread.
 pub struct Setup {
     pub processor: ComPtr<IAudioProcessor>,
+    pub is_midi_effect: bool,
     pub sample_rate: f64,
     pub max_frames: usize,
     pub buses: Buses,
@@ -399,8 +400,9 @@ pub struct Setup {
 
 pub struct Vst3Processor {
     processor: ComPtr<IAudioProcessor>,
+    is_midi_effect: bool,
     events: ComWrapper<EventList>,
-    /// Nothing reads it; some plugins write without asking.
+    /// Only MIDI effects forward these events, but other plugins can write them.
     out_events: ComWrapper<EventList>,
     changes: ComWrapper<ParamChanges>,
     /// Queue index, frame, and value of each timed parameter input.
@@ -468,6 +470,7 @@ impl Vst3Processor {
         context.sampleRate = setup.sample_rate;
         Vst3Processor {
             processor: setup.processor,
+            is_midi_effect: setup.is_midi_effect,
             events: EventList::new(MAX_INPUT_EVENTS),
             out_events: EventList::new(MAX_STAGE_EVENTS),
             changes: ParamChanges::new(MAX_CONTROLS),
@@ -752,7 +755,7 @@ impl Processor for Vst3Processor {
         midi: &mut crate::midi_output::MidiOutput,
     ) -> bool {
         // An idle MIDI effect can receive editor controls with neither output connected.
-        let ok = self.render(block);
+        let ok = (self.is_midi_effect || !self.out_ptrs.is_empty()) && self.render(block);
         if !ok {
             for channel in &mut block.output {
                 channel.fill(0.0);
