@@ -27,6 +27,7 @@ pub(crate) enum Action {
     Create(Create),
     PlayStop,
     SwitchView,
+    Automation,
     Detail,
     Mixer,
     Browser,
@@ -216,6 +217,12 @@ impl Action {
                 "Play or stop",
                 key(Modifiers::NONE, Key::Space),
             ),
+            Self::Automation => (
+                "View",
+                "view.automation",
+                "Show or hide Timeline automation",
+                key(Modifiers::NONE, Key::A),
+            ),
             Self::SwitchView => (
                 "View",
                 "view.switch",
@@ -293,6 +300,7 @@ const ACTIONS: &[Action] = &[
     Action::Create(Create::Clip),
     Action::Create(Create::Locator),
     Action::SwitchView,
+    Action::Automation,
     Action::Detail,
     Action::Mixer,
     Action::Browser,

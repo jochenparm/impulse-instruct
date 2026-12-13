@@ -1,5 +1,6 @@
 //! The arrangement shares the conductor's clip ids with Scenes and the detail editor.
 mod arrange;
+mod automation;
 mod controls;
 mod geometry;
 mod header;
@@ -56,6 +57,7 @@ pub(super) struct Timeline {
     arrangement: Option<arrange::Pending>,
     added_track: Option<TrackAddition>,
     plugins: track_drop::PluginDrag,
+    automation: automation::Lanes,
 }
 
 /// Only the latest Add Track may move focus when its row becomes visible.
@@ -91,6 +93,7 @@ impl Default for Timeline {
             arrangement: None,
             added_track: None,
             plugins: Default::default(),
+            automation: Default::default(),
         }
     }
 }
@@ -259,7 +262,7 @@ pub(super) fn show(
                     rows.push((track.as_ref(), lane));
                 }
                 let name = ui.interact(
-                    head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS),
+                    head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS).with_max_x(head.right()-BUTTON_HEIGHT-SPACE_SM),
                     ui.scope_id().with(("timeline.track", track.id)),
                     Sense::click(),
                 );
@@ -307,6 +310,7 @@ pub(super) fn show(
                 } else {
                     timeline.take_lanes(ui, &frame, axis, labels, track, selection)
                 };
+                timeline.automation_rows(ui, &frame, axis, labels, track, playhead);
                 headers.push(name);
                 sources.push(source);
                 if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {

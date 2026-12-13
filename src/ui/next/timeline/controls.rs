@@ -197,7 +197,7 @@ impl Timeline {
             {
                 handle.user("Play timeline", Command::PlayTimeline);
             }
-            if ui.available_width() > TIMELINE_TOOLS_WIDTH - BUTTON_HEIGHT - SPACE_MD {
+            if ui.available_width() > TIMELINE_TOOLS_WIDTH {
                 ui.weak("Snap");
             }
             let menu = ui.menu_button(self.grid.name(), |ui| {
@@ -216,6 +216,17 @@ impl Timeline {
                 }
             });
             probe::identify(&menu.response, "timeline.snap");
+            if kit::icon_button(
+                ui,
+                "timeline.automation",
+                "Show or hide automation (A)",
+                kit::icon::Icon::Automation,
+                self.automation.any(project),
+            )
+            .clicked()
+            {
+                self.toggle_automation(project);
+            }
             let form = egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let arrange = egui::containers::menu::MenuButton::new("Arrange").config(form);

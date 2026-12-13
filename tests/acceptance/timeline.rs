@@ -1301,3 +1301,113 @@ fn ci_next_timeline_range_across_preview_landing() {
 }
 
 mod split_join;
+
+#[test]
+#[ignore = "edit Timeline automation on a private display"]
+fn ci_timeline_automation() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    app.click(&app.by_id("view.timeline"));
+    let track = command(&app, json!({"cmd":"add_track","name":"Lead"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    let base = format!("timeline.track.{track}");
+    let click = |id: &str| app.click(&app.by_id(&format!("{base}.{id}")));
+    let lines = || app.get("/api/project").1["project"]["tracks"][0]["automation_lanes"].clone();
+    let wait = |what: &str, check: &dyn Fn() -> bool| {
+        app.until(what, 10., |_| check().then_some(()));
+        let frame = app.tree().frame;
+        app.until("paint the committed lane", 5., |a| {
+            (a.tree().frame > frame).then_some(())
+        });
+    };
+    click("automation");
+    click("lane.target");
+    click("lane.target.volume");
+    wait("create volume", &|| {
+        lines()[0]["target"]["kind"] == "volume"
+    });
+    let graph = format!("{base}.lane.volume.graph");
+    let at = |x: f64, y: f64| {
+        let mut node = app.by_id(&graph);
+        let [l, t, r, b] = node.bounds.unwrap();
+        let x = l + (r - l) * x;
+        let y = t + (b - t) * y;
+        node.bounds = Some([x, y, x, y]);
+        node
+    };
+    let width = || {
+        let [l, _, r, _] = app.by_id(&graph).bounds.unwrap();
+        r - l
+    };
+    app.click(&at(0.5, 0.82));
+    wait("add a low point", &|| {
+        lines()[0]["points"][1]["value"]
+            .as_f64()
+            .is_some_and(|v| v < 0.5)
+    });
+    let before = lines();
+    app.drag(&at(0.5, 0.82), -width() * 0.125, -12.);
+    wait("move the point on the grid", &|| {
+        lines()[0]["points"][1]["tick"].as_u64() < before[0]["points"][1]["tick"].as_u64()
+    });
+    let moved = lines();
+    {
+        let _alt = app.hold("alt");
+        app.drag(&at(0.185, 0.6), 0., -13.);
+    }
+    wait("bend the first segment", &|| {
+        lines()[0]["points"][0]["curve"]
+            .as_f64()
+            .is_some_and(|v| v.abs() > 0.1)
+    });
+    app.key("ctrl+z");
+    wait("a gesture is one Undo", &|| lines() == moved);
+    click("lane.volume.mode");
+    click("lane.volume.mode.Touch");
+    wait("arm Touch on the lane", &|| lines()[0]["mode"] == "touch");
+    click("lane.volume.enabled");
+    wait("turn off volume automation", &|| {
+        lines()[0]["enabled"] == false
+    });
+    click("lane.volume.target");
+    click("lane.volume.target.pan");
+    wait("two independent lanes", &|| {
+        lines()[1]["target"]["kind"] == "pan"
+    });
+    app.shot("timeline-automation");
+    app.key("a");
+    wait("hide automation", &|| app.tree().by_id(&graph).is_none());
+    app.key("a");
+    app.by_id(&graph);
+    app.drag_then(&at(0.75,0.5), 10.,-16.,||{
+        command(&app,json!({"cmd":"set_timeline_automation","track":track,"target":{"kind":"volume"},"points":[{"tick":23,"value":0.2}]}));
+        wait("a competing edit replaces the line",&||lines()[0]["points"][0]["tick"]==23);
+    });
+    let updated = lines();
+    assert_eq!(updated[0]["points"].as_array().unwrap().len(), 1);
+    assert_eq!(updated[0]["points"][0]["tick"], 23);
+    app.resize(800, 500);
+    let top = app.by_id(&format!("{base}.lane"));
+    for _ in 0..6 {
+        if app
+            .tree()
+            .by_id(&format!("{base}.lane.pan.graph"))
+            .and_then(|n| n.bounds)
+            .is_some_and(|b| b[3] - b[1] > 75.)
+        {
+            break;
+        }
+        app.scroll_down(&top);
+    }
+    app.by_id(&format!("{base}.lane.pan.graph"));
+    app.shot("timeline-automation-small");
+    click("lane.pan.remove");
+    wait("remove pan", &|| {
+        lines().as_array().is_some_and(|l| l.len() == 1)
+    });
+}
