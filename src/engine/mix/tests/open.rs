@@ -134,8 +134,11 @@ fn instrument_with_knob() -> ChainPlan {
     };
     let parameters = Arc::new(Parameters::new("source".into(), vec![knob]));
     ChainPlan {
+        hold: None,
         chain: Arc::new(chain),
         stages: vec![Stage {
+            before: 0,
+            key: None,
             helper_instance: 1,
             slot: 0,
             insert: None,
@@ -149,7 +152,7 @@ fn instrument_with_knob() -> ChainPlan {
 fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
     use km_ipc::shm::MAX_EVENTS;
 
-    let plan = instrument_with_knob();
+    let mut plan = instrument_with_knob();
     let track = TrackId(0);
     assert!(plan.stages[0].parameters.preview(1, 0.75));
     plan.status.reset_notes.store(true, Ordering::Relaxed);
@@ -178,9 +181,9 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
         frames: 64,
         events: &input,
     };
-    assert!(!plan.start(Some(track), None, &cycle, &mut scratch));
+    assert!(!plan.start(Some(track), None, &cycle, &[], &mut scratch));
     cycle.deadline = Instant::now() + Duration::from_secs(2);
-    assert!(plan.start(Some(track), None, &cycle, &mut scratch));
+    assert!(plan.start(Some(track), None, &cycle, &[], &mut scratch));
     assert_eq!(scratch.capacity(), MAX_EVENTS);
     assert_eq!(
         wait_go(&plan.chain, 0, 0, Duration::ZERO, Some(cycle.deadline)),
@@ -215,7 +218,7 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
     // The full adoption block deferred the knob. The next block has all its
     // ordinary slots, with the knob before the attacks and the release last.
     cycle.number = 2;
-    assert!(plan.start(Some(track), None, &cycle, &mut scratch));
+    assert!(plan.start(Some(track), None, &cycle, &[], &mut scratch));
     assert_eq!(
         wait_go(&plan.chain, 0, 1, Duration::ZERO, Some(cycle.deadline)),
         Some(2)
@@ -240,7 +243,7 @@ fn a_skipped_block_keeps_the_reset_ahead_of_a_full_instrument_block() {
     cycle.events = &automated;
     cycle.number = 3;
     plan.status.reset_notes.store(true, Ordering::Relaxed);
-    assert!(plan.start(Some(track), None, &cycle, &mut scratch));
+    assert!(plan.start(Some(track), None, &cycle, &[], &mut scratch));
     assert_eq!(
         wait_go(&plan.chain, 0, 2, Duration::ZERO, Some(cycle.deadline)),
         Some(3)
@@ -263,6 +266,8 @@ fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact(
     plan.stages.insert(
         0,
         Stage {
+            before: 0,
+            key: None,
             helper_instance: 2,
             slot: 1,
             insert: Some(crate::model::InsertId(3)),
@@ -303,7 +308,7 @@ fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact(
         frames: 64,
         events: &input,
     };
-    assert!(plan.start(Some(track), None, &cycle, &mut scratch));
+    assert!(plan.start(Some(track), None, &cycle, &[], &mut scratch));
     assert_eq!(
         wait_go(&plan.chain, 1, 0, Duration::ZERO, Some(cycle.deadline)),
         Some(1)

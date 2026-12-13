@@ -493,6 +493,7 @@ impl Engine {
             epoch,
             strips,
             layers,
+            keys,
             buses,
             master,
             ..
@@ -509,17 +510,36 @@ impl Engine {
         for strip in strips.iter_mut() {
             strip.input.clear(frames);
         }
+        use routing::{Key, Node};
         for layer in layers.iter() {
             if parallel {
-                for &index in layer {
-                    let strip = &strips[index];
-                    if let Some(chain) = &strip.chain {
-                        let input = strip.input.read(&mut pcm[..frames]);
-                        chain.start(Some(strip.track), input, &cycle, &mut self.scratch);
+                for &node in layer {
+                    match node {
+                        Node::Track(index) => {
+                            let strip = &mut strips[index];
+                            if let Some(chain) = &mut strip.chain {
+                                let input = strip.input.read(&mut pcm[..frames]);
+                                chain.start(
+                                    Some(strip.track),
+                                    input,
+                                    &cycle,
+                                    keys,
+                                    &mut self.scratch,
+                                );
+                            }
+                        }
+                        Node::Bus(index) => {
+                            let bus = &mut buses[index];
+                            if let Some(chain) = &mut bus.chain {
+                                let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
+                                chain.start(None, Some(input), &cycle, keys, &mut self.scratch);
+                            }
+                        }
                     }
                 }
             }
-            for &index in layer {
+            for &node in layer {
+                let Node::Track(index) = node else { continue };
                 let (parents, rest) = strips.split_at_mut(index);
                 let strip = &mut rest[0];
                 let started = parallel && strip.chain.is_some();
@@ -528,12 +548,13 @@ impl Engine {
                 } else {
                     strip.input.read(&mut pcm[..frames])
                 };
-                let ran = strip.chain.as_ref().map(|chain| match parallel {
-                    true => (chain, chain.finish(&cycle)),
-                    false => {
-                        let track = Some(strip.track);
-                        (chain, chain.run(track, input, &cycle, &mut self.scratch))
-                    }
+                let ran = strip.chain.as_mut().map(|chain| {
+                    let index = if parallel {
+                        chain.finish(&cycle)
+                    } else {
+                        chain.run(Some(strip.track), input, &cycle, keys, &mut self.scratch)
+                    };
+                    (&*chain, index)
                 });
                 if let Some((chain, None)) = ran
                     && !chain.stages.is_empty()
@@ -565,14 +586,23 @@ impl Engine {
                         &strip.pre_sends,
                         &mut strip.levels,
                         [&l[..frames], &r[..frames]],
+                        Some(delay),
                         lanes,
                     );
                 } else {
-                    BusStrip::feed(buses, &strip.pre_sends, &mut strip.levels, source, lanes);
+                    BusStrip::feed(
+                        buses,
+                        &strip.pre_sends,
+                        &mut strip.levels,
+                        source,
+                        None,
+                        lanes,
+                    );
                 }
                 strip
                     .fader
                     .apply_gain(strip.mix, strip.gains, source, post, lanes);
+                Key::feed(keys, &strip.keys, post, frames, fall);
                 if share && let Some(ring) = &strip.listen {
                     ring.write(&post[0][..frames], &post[1][..frames]);
                 }
@@ -594,6 +624,7 @@ impl Engine {
                     &strip.post_sends,
                     &mut strip.levels,
                     [&near[0][..frames], &near[1][..frames]],
+                    Some(&strip.delay),
                     lanes,
                 );
                 if let Some(dest) = &strip.parent {
@@ -609,67 +640,63 @@ impl Engine {
                     *m += f;
                 }
             }
-        }
-        if parallel {
-            for bus in buses.iter() {
-                if let Some(chain) = &bus.chain {
-                    let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
-                    chain.start(None, Some(input), &cycle, &mut self.scratch);
-                }
-            }
-        }
-        for bus in buses.iter_mut() {
-            let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
-            let ran = bus.chain.as_ref().map(|chain| match parallel {
-                true => (chain, chain.finish(&cycle)),
-                false => (
-                    chain,
-                    chain.run(None, Some(input), &cycle, &mut self.scratch),
-                ),
-            });
-            for c in 0..2 {
-                let source: &[f32] = match ran {
-                    // SAFETY: the chain just finished and is idle.
-                    Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
-                    Some((chain, None)) => {
-                        if c == 0 && !chain.stages.is_empty() {
-                            self.missed += 1;
+            for &node in layer {
+                let Node::Bus(index) = node else { continue };
+                let bus = &mut buses[index];
+                let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
+                let ran = bus.chain.as_mut().map(|chain| {
+                    let index = if parallel {
+                        chain.finish(&cycle)
+                    } else {
+                        chain.run(None, Some(input), &cycle, keys, &mut self.scratch)
+                    };
+                    (&*chain, index)
+                });
+                for c in 0..2 {
+                    let source: &[f32] = match ran {
+                        // SAFETY: the chain just finished and is idle.
+                        Some((chain, Some(index))) => unsafe { &chain.output(index)[c][..frames] },
+                        Some((chain, None)) => {
+                            if c == 0 && !chain.stages.is_empty() {
+                                self.missed += 1;
+                            }
+                            &[]
                         }
-                        &[]
+                        None => input[c],
+                    };
+                    post[c][..frames].fill(0.0);
+                    for (p, s) in post[c][..frames].iter_mut().zip(source) {
+                        *p = s * bus.gains[c];
                     }
-                    None => input[c],
-                };
-                post[c][..frames].fill(0.0);
-                for (p, s) in post[c][..frames].iter_mut().zip(source) {
-                    *p = s * bus.gains[c];
+                }
+                Key::feed(keys, &bus.keys, post, frames, fall);
+                if share && let Some(ring) = &bus.listen {
+                    ring.write(&post[0][..frames], &post[1][..frames]);
+                }
+                if let Some(meter) = &bus.meter {
+                    meter.write(&post[0][..frames], &post[1][..frames], fall);
+                }
+                let [near_l, near_r] = near;
+                let [far_l, far_r] = far;
+                bus.delay.run(
+                    [&post[0][..frames], &post[1][..frames]],
+                    [&mut near_l[..frames], &mut near_r[..frames]],
+                    [&mut far_l[..frames], &mut far_r[..frames]],
+                );
+                if share && let Some(ring) = &bus.stem {
+                    ring.write(&near[0][..frames], &near[1][..frames]);
+                }
+                for (m, n) in left[..frames].iter_mut().zip(&near[0][..frames]) {
+                    *m += n;
+                }
+                for (m, n) in right[..frames].iter_mut().zip(&near[1][..frames]) {
+                    *m += n;
                 }
             }
-            if share && let Some(ring) = &bus.listen {
-                ring.write(&post[0][..frames], &post[1][..frames]);
-            }
-            if let Some(meter) = &bus.meter {
-                meter.write(&post[0][..frames], &post[1][..frames], fall);
-            }
-            let [near_l, near_r] = near;
-            let [far_l, far_r] = far;
-            bus.delay.run(
-                [&post[0][..frames], &post[1][..frames]],
-                [&mut near_l[..frames], &mut near_r[..frames]],
-                [&mut far_l[..frames], &mut far_r[..frames]],
-            );
-            if share && let Some(ring) = &bus.stem {
-                ring.write(&near[0][..frames], &near[1][..frames]);
-            }
-            for (m, n) in left[..frames].iter_mut().zip(&near[0][..frames]) {
-                *m += n;
-            }
-            for (m, n) in right[..frames].iter_mut().zip(&near[1][..frames]) {
-                *m += n;
-            }
         }
-        if let Some(chain) = &master.chain {
+        if let Some(chain) = &mut master.chain {
             let input = [&left[..frames], &right[..frames]];
-            match chain.run(None, Some(input), &cycle, &mut self.scratch) {
+            match chain.run(None, Some(input), &cycle, keys, &mut self.scratch) {
                 Some(index) => {
                     // SAFETY: the chain just finished and is idle.
                     let output = unsafe { chain.output(index) };

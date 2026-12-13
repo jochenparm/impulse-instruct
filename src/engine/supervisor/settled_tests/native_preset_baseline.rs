@@ -108,9 +108,12 @@ fn check_gesture(loaded: f64, replace: fn(&mut Slot), editor: bool) {
         .publish_controls(std::iter::once((track, slot.parameters.clone())));
     slot.apply_notices(key, &handle, &view, Instant::now());
 
-    let plan = ChainPlan {
+    let mut plan = ChainPlan {
+        hold: None,
         chain: Arc::new(chain),
         stages: vec![Stage {
+            before: 0,
+            key: None,
             helper_instance: slot.helper_instance,
             slot: 0,
             insert: None,
@@ -138,7 +141,7 @@ fn check_gesture(loaded: f64, replace: fn(&mut Slot), editor: bool) {
             events: &[],
         };
         assert!(
-            plan.run(Some(track), None, &cycle, &mut Vec::with_capacity(2))
+            plan.run(Some(track), None, &cycle, &[], &mut Vec::with_capacity(2))
                 .is_some()
         );
         assert_eq!(live_gain(&mut slot), expected, "gain the helper played");

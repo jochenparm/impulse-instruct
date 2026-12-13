@@ -36,7 +36,7 @@ use super::mix::Input;
 use super::params::{Gestures, Parameters};
 use super::pcm::{self, PcmInput, PcmRing};
 use super::registry::{Entry, Registry};
-use super::routing::Routing;
+use super::routing::{Key, Node, Routing};
 use super::{
     BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
 };
@@ -328,6 +328,24 @@ fn not_found(key: SlotKey) -> String {
     }
 }
 
+/// An activated insert's auxiliary audio input, even before a source is chosen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyInfo {
+    pub insert: InsertId,
+    pub channels: u8,
+    /// Stereo peaks before any mono fold-down in the helper.
+    pub level: [f32; 2],
+    /// Frames of compensation applied to the sidechain.
+    pub delay: usize,
+}
+
+struct KeyMeter {
+    insert: InsertId,
+    channels: u8,
+    delay: usize,
+    meter: Option<Arc<Meter>>,
+}
+
 /// Every strip's level meter, the master's included.
 pub type Meters = BTreeMap<ListenPoint, Arc<Meter>>;
 
@@ -381,14 +399,9 @@ fn chain_plan(
     strip: StripRef,
     instrument: bool,
     inserts: &[Insert],
+    keys: &mut Vec<Key>,
 ) -> Option<(ChainPlan, usize)> {
     let r = running.iter().find(|r| r.strip == strip)?;
-    let stage = |s: &RunningStage| Stage {
-        helper_instance: s.helper_instance,
-        slot: s.slot,
-        parameters: s.parameters.clone(),
-        insert: s.insert,
-    };
     let active = |i: &Insert| {
         r.stages
             .iter()
@@ -398,7 +411,25 @@ fn chain_plan(
     let mut stages = Vec::new();
     let mut latency = 0;
     let mut append = |s: &RunningStage| {
-        stages.push(stage(s));
+        let key = s.insert.filter(|_| s.key_channels > 0).map(|id| {
+            let source = inserts
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.sidechain)
+                .filter(|k| k.enabled)
+                .map(|k| k.source);
+            let index = keys.len();
+            keys.push(Key::new(id, source));
+            index
+        });
+        stages.push(Stage {
+            helper_instance: s.helper_instance,
+            slot: s.slot,
+            parameters: s.parameters.clone(),
+            insert: s.insert,
+            before: latency,
+            key,
+        });
         latency += s.latency as usize;
     };
     if instrument {
@@ -418,6 +449,7 @@ fn chain_plan(
         chain: r.chain.clone(),
         stages,
         status: r.status.clone(),
+        hold: None,
     };
     Some((plan, latency))
 }
@@ -435,6 +467,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
     let stem = |point| taps.stems.get(&point).cloned();
     let meter = |point| taps.meters.get(&point).cloned();
     let tree = project.track_tree();
+    let mut keys = Vec::new();
     let tracks: Vec<_> = project
         .tracks
         .iter()
@@ -442,14 +475,14 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             let strip = StripRef::Track { track: t.id };
             let input = match &t.instrument {
                 Some(i) if !i.bypass => {
-                    let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
+                    let (chain, latency) = chain_plan(running, strip, true, &t.inserts, &mut keys)?;
                     return Some((t, Some(chain), latency, Input::Instrument));
                 }
                 Some(_) => Input::Instrument,
                 None if t.is_group() => Input::Group([vec![0.; MAX_FRAMES], vec![0.; MAX_FRAMES]]),
                 None => Input::External(fed.get(&t.id)?.clone()),
             };
-            let chain = chain_plan(running, strip, false, &t.inserts);
+            let chain = chain_plan(running, strip, false, &t.inserts, &mut keys);
             let latency = chain.as_ref().map_or(0, |c| c.1);
             Some((t, chain.map(|c| c.0), latency, input))
         })
@@ -458,21 +491,46 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .buses
         .iter()
         .map(|b| {
-            let chain = chain_plan(running, StripRef::Bus { bus: b.id }, false, &b.inserts);
+            let chain = chain_plan(
+                running,
+                StripRef::Bus { bus: b.id },
+                false,
+                &b.inserts,
+                &mut keys,
+            );
             let latency = chain.as_ref().map_or(0, |c| c.1);
             (b, chain.map(|c| c.0), latency)
         })
         .collect();
-    let routing = Routing::new(tracks.iter().map(|(t, _, own, _)| (t.id, t.parent, *own)));
-    let track_latency = routing.latency;
-    let bus_latency = buses.iter().map(|b| b.2).max().unwrap_or(0);
-    let master = chain_plan(running, StripRef::Master, false, &project.master.inserts);
+    let master = chain_plan(
+        running,
+        StripRef::Master,
+        false,
+        &project.master.inserts,
+        &mut keys,
+    );
+    let sources =
+        tracks
+            .iter()
+            .enumerate()
+            .map(|(i, (t, c, own, _))| {
+                (
+                    StripRef::Track { track: t.id },
+                    Node::Track(i),
+                    c.as_ref(),
+                    *own,
+                )
+            })
+            .chain(buses.iter().enumerate().map(|(i, (b, c, own))| {
+                (StripRef::Bus { bus: b.id }, Node::Bus(i), c.as_ref(), *own)
+            }));
+    let routing = Routing::new(project, sources, master.as_ref().map(|m| &m.0), &mut keys);
+    let track_latency = routing.tracks;
     let master_latency = master.as_ref().map_or(0, |m| m.1);
-    let latency = track_latency + bus_latency + master_latency;
+    let latency = routing.master + master_latency;
     let strips = tracks
         .into_iter()
-        .enumerate()
-        .map(|(index, (t, chain, _, input))| {
+        .map(|(t, mut chain, _, input)| {
             let mut pre_sends = Vec::new();
             let mut post_sends = Vec::new();
             for s in &t.sends {
@@ -484,7 +542,9 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                     crate::model::SendTap::Post => post_sends.push((at, s.level)),
                 }
             }
-            let latency = routing.latency_at(index);
+            let path = &routing.paths[&StripRef::Track { track: t.id }];
+            path.align(&mut chain);
+            let latency = path.output;
             let near = track_latency - latency;
             let audible = tree[&t.id].audible;
             Strip {
@@ -495,7 +555,14 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                 levels: t
                     .sends
                     .iter()
-                    .map(|s| (s.bus, super::automation::Lag::new(track_latency)))
+                    .map(|s| {
+                        (
+                            s.bus,
+                            super::automation::Lag::new(
+                                routing.paths[&StripRef::Bus { bus: s.bus }].input,
+                            ),
+                        )
+                    })
                     .collect(),
                 audible,
                 gains: if audible {
@@ -504,11 +571,12 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                     [0.; 2]
                 },
                 latency,
-                parent: routing.destination(index),
+                parent: routing.destination(t.parent, latency),
+                keys: path.sends.clone(),
                 pre_sends,
                 post_sends,
                 pre_delay: (near != 0 && !t.sends.is_empty()).then(|| Delay::new(near, near)),
-                delay: Delay::new(near, near + bus_latency),
+                delay: Delay::new(near, routing.master - latency),
                 listen: ring(ListenPoint::Track(t.id)),
                 stem: stem(ListenPoint::Track(t.id)),
                 input,
@@ -518,14 +586,18 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .collect();
     let buses = buses
         .into_iter()
-        .map(|(b, chain, own)| {
-            let late = bus_latency - own;
+        .map(|(b, mut chain, _)| {
+            let path = &routing.paths[&StripRef::Bus { bus: b.id }];
+            path.align(&mut chain);
+            let late = routing.master - path.output;
             let mut strip = BusStrip::new(
                 b.id,
                 chain,
                 b.mix.channel_gains(false),
                 Delay::new(late, late),
             );
+            strip.keys = path.sends.clone();
+            strip.advance = track_latency - path.input;
             strip.listen = ring(ListenPoint::Bus(b.id));
             strip.stem = stem(ListenPoint::Bus(b.id));
             strip.meter = meter(ListenPoint::Bus(b.id));
@@ -537,6 +609,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         positions: Default::default(),
         strips,
         layers: routing.layers,
+        keys,
         buses,
         master: MasterStrip {
             chain: master.map(|m| m.0),
@@ -688,6 +761,7 @@ pub struct Supervisor {
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
     meters: Arc<Mutex<Meters>>,
+    keys: Arc<Mutex<Vec<KeyMeter>>>,
     sample_rate: u32,
 }
 
@@ -817,6 +891,18 @@ impl Supervisor {
         self.before_load(Arc::new(move |session, states| {
             hook(session, states, changes.load(Ordering::Acquire))
         }));
+    }
+
+    pub fn keys(&self) -> Vec<KeyInfo> {
+        let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter()
+            .map(|k| KeyInfo {
+                insert: k.insert,
+                channels: k.channels,
+                delay: k.delay,
+                level: k.meter.as_ref().map_or([0.; 2], |meter| meter.level()),
+            })
+            .collect()
     }
 
     /// Every strip's level and the master's, as the callback left them.
@@ -1135,6 +1221,7 @@ pub fn spawn_seeded(
     let engine_instance = next_instance();
     let settled = Arc::new(SettledObserver::default());
     let meters = Arc::new(Mutex::new(Meters::new()));
+    let keys = Arc::new(Mutex::new(Vec::new()));
     let shelf = shelved_seeds(&conductor.view().session.project, seeds.into_iter());
     let state = State {
         cursor_completions: Vec::new(),
@@ -1162,6 +1249,7 @@ pub fn spawn_seeded(
         fed: fed.clone(),
         stems: stems.clone(),
         meters: meters.clone(),
+        keys: keys.clone(),
         sealed: None,
         opened: None,
     };
@@ -1181,6 +1269,7 @@ pub fn spawn_seeded(
         fed,
         stems,
         meters,
+        keys,
         sample_rate,
     };
     (supervisor, thread)
@@ -2012,6 +2101,7 @@ struct State {
     fed: Arc<Mutex<Feeds>>,
     stems: Arc<Mutex<Listening>>,
     meters: Arc<Mutex<Meters>>,
+    keys: Arc<Mutex<Vec<KeyMeter>>>,
     sealed: Option<SealedSource>,
     /// The revision of the last project opened whose states are applied.
     opened: Option<u64>,
@@ -2937,7 +3027,23 @@ impl State {
             .chain(plan.master.chain.as_ref())
             .flat_map(|chain| chain.stages.iter().map(|stage| stage.helper_instance))
             .collect();
+        let keys = running
+            .iter()
+            .flat_map(|r| &r.stages)
+            .filter(|s| s.key_channels > 0)
+            .filter_map(|s| {
+                let insert = s.insert?;
+                let active = plan.keys.iter().find(|k| k.insert == insert);
+                Some(KeyMeter {
+                    insert,
+                    channels: s.key_channels,
+                    delay: active.map_or(0, |k| k.delay),
+                    meter: active.map(|k| k.meter.clone()),
+                })
+            })
+            .collect();
         if self.plans.plans.push(Box::new(plan)).is_ok() {
+            *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = keys;
             for slot in self.slots.values_mut() {
                 if audible.contains(&slot.helper_instance) {
                     slot.audible_plan = lifetime.clone();
@@ -3543,9 +3649,9 @@ fn plan_inputs(
         (track, Arc::as_ptr(ring) as usize).hash(&mut h);
     }
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
-    let inserts = |list: &[Insert]| -> Vec<(InsertId, bool, bool)> {
+    let inserts = |list: &[Insert]| -> Vec<_> {
         list.iter()
-            .map(|i| (i.id, i.bypass, i.midi_effect))
+            .map(|i| (i.id, i.bypass, i.midi_effect, i.sidechain))
             .collect()
     };
     for t in &project.tracks {
