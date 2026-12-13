@@ -59,14 +59,23 @@ fn tabs(
 ) {
     let shown = matches!(selection.focus, Selection::Clip(..));
     let clip = tab_clip(selection.focus, view, track, tick);
-    if kit::pill(ui, "detail.devices", "Device chain", !shown).clicked() {
-        selection.track(track.id);
-    }
-    let open = ui
-        .add_enabled_ui(clip.is_some(), |ui| {
-            kit::pill(ui, "detail.clip", "Clip", shown)
+    let (open, devices) = egui::Frame::new()
+        .fill(tokens::GROUND)
+        .corner_radius(tokens::RADIUS_PILL)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
+            let open = ui
+                .add_enabled_ui(clip.is_some(), |ui| {
+                    kit::pill(ui, "detail.clip", "Clip", shown)
+                })
+                .inner;
+            let devices = kit::pill(ui, "detail.devices", "Devices", !shown);
+            (open, devices)
         })
         .inner;
+    if devices.clicked() {
+        selection.track(track.id);
+    }
     if open.clicked()
         && let Some(clip) = clip
     {

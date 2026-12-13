@@ -29,7 +29,7 @@ use crate::{
         probe,
     },
 };
-use egui::{Align, Color32, Layout, Response, RichText, ScrollArea, Ui};
+use egui::{Align, Color32, Layout, Response, ScrollArea, Ui};
 
 #[derive(Default)]
 pub(in crate::ui::next) struct Devices {
@@ -173,12 +173,6 @@ fn identify(response: &Response, id: &str, name: &str) {
     probe::identify(&response.clone().accessible_name(name), id);
 }
 
-fn submit(handle: &Handle, gesture: Option<Gesture>) {
-    if let Some(gesture) = gesture {
-        drop(handle.submit(gesture.transaction()));
-    }
-}
-
 impl Devices {
     pub(in crate::ui::next) fn finish(&mut self, ui: &Ui, handle: &Handle) {
         self.params.finish(ui, handle);
@@ -217,9 +211,9 @@ impl Devices {
         }
         let devices = devices::chain(project, strip, &engine.registry);
         ui.horizontal_wrapped(|ui| {
-            let first_row = ui.cursor().top();
+            ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
             super::tabs(ui, selection, view, track, chain.tick);
-            ui.label(RichText::new(&track.name).strong());
+            track::settings(ui, &chain, &mut self.settings);
             let count = match devices.len() {
                 0 => "no devices".to_owned(),
                 1 => "1 device".to_owned(),
@@ -235,41 +229,36 @@ impl Devices {
             if let Some(message) = &self.actions.message {
                 super::note(ui, message);
             }
-            const MODULATE: &str = "Modulate MIDI CC";
-            let button_width = |label: &str| {
-                let text = egui::WidgetText::from(label).into_galley(
-                    ui,
-                    None,
-                    f32::INFINITY,
-                    egui::TextStyle::Button,
-                );
-                let padding =
-                    ui.spacing().button_padding.x + ui.visuals().widgets.inactive.bg_stroke.width;
-                text.size().x + 2.0 * padding
-            };
-            let settings_width = button_width(track::SETTINGS);
-            let actions_width =
-                settings_width + ui.spacing().item_spacing.x + button_width(MODULATE);
             let latency = format!("Latency {} frames", card::latency(track, &slots));
-            if ui.available_size_before_wrap().x >= actions_width + button_width(&latency) {
+            let delay_width = egui::WidgetText::from(&latency)
+                .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body)
+                .size()
+                .x;
+            let action_width = tokens::BUTTON_HEIGHT + ui.spacing().item_spacing.x;
+            if ui.available_size_before_wrap().x >= delay_width + action_width {
                 let delay = super::note(ui, &latency);
                 identify(&delay, "device.chain.latency", &latency);
             } else {
                 summary.on_hover_text(latency);
             }
-            if ui.cursor().top() > first_row || ui.available_size_before_wrap().x < actions_width {
+            if ui.available_size_before_wrap().x < tokens::BUTTON_HEIGHT {
                 ui.end_row();
             }
-            let actions = Layout::right_to_left(Align::Center).with_main_wrap(true);
-            ui.with_layout(actions, |ui| {
-                if kit::button(ui, "modulator.midi", MODULATE).clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = kit::icon_action(
+                    ui,
+                    "modulator.midi",
+                    "Modulate MIDI CC",
+                    kit::icon::Icon::Sound,
+                )
+                .on_hover_text("Modulate MIDI CC");
+                if kit::clicked_on(
+                    &button,
+                    (view.epoch(), crate::library::Destination::new(track)),
+                ) {
                     self.actions.modulation =
                         Some(modulation::Edit::cc(track, &view.session.project, 1));
                 }
-                if ui.available_size_before_wrap().x < settings_width {
-                    ui.end_row();
-                }
-                track::settings(ui, &chain, &mut self.settings);
             });
         });
         let height = (ui.available_height() - links::height(&devices)).clamp(

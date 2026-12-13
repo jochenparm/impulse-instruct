@@ -1,11 +1,12 @@
-use super::{Chain, Gesture, identify, kit, submit};
+use super::{Chain, Gesture, identify, kit, tokens};
 use crate::{
     command::Command,
+    library::Destination,
     model::{Role, TrackId},
 };
-use egui::Ui;
+use egui::{Button, RichText, Ui};
 
-pub(super) const SETTINGS: &str = "Track settings";
+const SETTINGS: &str = "Track settings";
 
 #[derive(Clone, PartialEq)]
 struct Fields {
@@ -18,7 +19,7 @@ struct Fields {
 }
 
 pub(super) struct Settings {
-    track: TrackId,
+    target: (u64, Destination),
     original: Fields,
     edit: Fields,
 }
@@ -48,13 +49,12 @@ impl Settings {
             channel: track.midi_out.as_ref().map_or(1, |p| p.channel + 1),
         };
         Self {
-            track: track.id,
+            target: (chain.view.epoch(), Destination::new(track)),
             edit: original.clone(),
             original,
         }
     }
-    fn commands(&self) -> Vec<Command> {
-        let track = self.track;
+    fn commands(&self, track: TrackId) -> Vec<Command> {
         let e = &self.edit;
         let old = &self.original;
         let optional = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
@@ -97,13 +97,29 @@ impl Settings {
 pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settings>) {
     let track = chain.track;
     let base = format!("track.{}", track.id.0);
-    if kit::button(ui, &format!("{base}.settings"), SETTINGS).clicked() {
+    let target = (chain.view.epoch(), Destination::new(track));
+    let button = ui
+        .scope(|ui| {
+            ui.set_max_width(tokens::CLIP_WIDTH);
+            ui.add(
+                Button::new((
+                    kit::icon::Icon::Draw.text(),
+                    RichText::new(&track.name).strong(),
+                ))
+                .truncate()
+                .corner_radius(tokens::RADIUS_PILL),
+            )
+        })
+        .inner
+        .on_hover_text(format!("{SETTINGS} · {}", track.name));
+    identify(&button, &format!("{base}.settings"), SETTINGS);
+    if kit::clicked_on(&button, target.clone()) {
         *state = Some(Settings::new(chain));
     }
     let Some(settings) = state else {
         return;
     };
-    if settings.track != track.id {
+    if settings.target != target {
         *state = None;
         return;
     }
@@ -190,7 +206,7 @@ pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settin
                     ui.label(format!("MIDI output {} is unavailable.", e.port));
                 }
             }
-            let cmds = settings.commands();
+            let cmds = settings.commands(track.id);
             let ready = !cmds.is_empty() && !settings.edit.name.trim().is_empty();
             if ui
                 .add_enabled_ui(ready, |ui| {
@@ -199,13 +215,17 @@ pub(super) fn settings(ui: &mut Ui, chain: &Chain<'_>, state: &mut Option<Settin
                 .inner
                 .clicked()
             {
-                submit(
-                    chain.handle,
-                    Some(Gesture {
-                        label: format!("Edit {}", track.name),
-                        cmds,
-                    }),
-                );
+                let (epoch, destination) = settings.target.clone();
+                let edit = Gesture {
+                    label: format!("Edit {}", track.name),
+                    cmds,
+                };
+                drop(chain.handle.submit_checked(
+                    epoch,
+                    edit.transaction(),
+                    "The track changed",
+                    move |project| destination.matches(project),
+                ));
                 saved = true;
             }
         });

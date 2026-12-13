@@ -91,7 +91,6 @@ impl Header {
             .range(range)
             .speed(0.05)
             .custom_formatter(|v, _| egui::emath::format_with_decimals_in_range(v, 0..=2))
-            .prefix("Length ")
             .suffix(unit)
             .update_while_editing(false);
         let length = control(
