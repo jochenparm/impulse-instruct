@@ -333,33 +333,48 @@ pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) -> 
         }
     }
     let pill = |ui: &mut Ui| kit::status_pill(ui, &format!("{name}.status"), &text, color);
-    let audio_effect = matches!(d.place, Place::Insert(id)
-        if chain.track.inserts.iter().any(|i| i.id == id && !i.midi_effect));
-    if !audio_effect
-        || !status.is_some_and(|s| s.state == SlotState::Running && !s.late && s.message.is_none())
-    {
+    let Place::Insert(id) = d.place else {
+        return pill(ui);
+    };
+    let Some(effect) = chain
+        .track
+        .inserts
+        .iter()
+        .find(|i| i.id == id && !i.midi_effect)
+    else {
+        return pill(ui);
+    };
+    if !status.is_some_and(|s| s.state == SlotState::Running && !s.late && s.message.is_none()) {
         return pill(ui);
     }
-    // Reserve room for the audio input until sidechain routing is available.
-    // The modulation cable must clear both the input and the status pill.
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), tokens::SPACE_XL),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            ui.spacing_mut().interact_size.y = tokens::SPACE_XL;
-            let status = pill(ui);
-            let stub = Button::new(RichText::new("Sidechain").size(tokens::CAPTION))
-                .fill(tokens::RAISED)
-                .stroke(Stroke::NONE);
-            let input = ui
-                .add_enabled(false, stub)
-                .on_disabled_hover_text("Sidechain routing is not available yet");
-            identify(&input, &format!("{name}.sidechain"), "Sidechain");
-            kit::dashed(ui, input.rect, tokens::LINE_STRONG);
-            status.union(input)
-        },
-    )
-    .inner
+    let key = chain
+        .keys
+        .iter()
+        .find(|k| k.insert == id && k.instance == effect.instance());
+    // Keep the modulation cable clear of both the input and status pill.
+    let row = ui
+        .allocate_ui_with_layout(
+            vec2(ui.available_width(), tokens::SPACE_XL),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = tokens::SPACE_XL;
+                let status = pill(ui);
+                let input =
+                    crate::ui::next::sidechain::button(ui, chain.handle, chain.view, effect, key);
+                identify(&input, &format!("{name}.sidechain"), "Sidechain");
+                status.union(input)
+            },
+        )
+        .inner;
+    match (key, effect.sidechain) {
+        (Some(key), Some(route)) => row.union(crate::ui::next::sidechain::summary(
+            ui,
+            &chain.view.session.project,
+            route,
+            key,
+        )),
+        _ => row,
+    }
 }
 
 /// The recessed end of the chain: drop a plugin here, or pick one.

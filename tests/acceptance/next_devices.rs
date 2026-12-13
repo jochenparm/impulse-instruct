@@ -9,6 +9,122 @@ const DELAY: &str = "clap:kapellmeister.test.delay";
 const PLAIN: &str = "clap:kapellmeister.test.plain";
 
 #[test]
+#[ignore = "route an effect from the device panel on a virtual display"]
+fn ci_next_sidechain() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_track","name":"Hats"},
+            {"cmd":"set_instrument","track":0,"plugin":SINE},
+            {"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":DELAY},
+            {"cmd":"group_tracks","tracks":[0,1],"name":"Rhythm"},
+            {"cmd":"add_bus","name":"Plate"}
+        ]),
+    );
+    let p = project(&app);
+    let insert = p["tracks"][1]["inserts"][0]["id"].as_u64().unwrap();
+    let group = p["tracks"][0]["id"].as_u64().unwrap();
+    let bus = p["buses"][0]["id"].as_u64().unwrap();
+    let base = format!("insert.{insert}.sidechain");
+    let add_source = || submit(&app, json!([{"cmd":"add_track","name":"Kick"}]));
+    add_source();
+    let kick = project(&app)["tracks"][3]["id"].as_u64().unwrap();
+    let route = |a: &App| project(a)["tracks"][1]["inserts"][0]["sidechain"].clone();
+    let open = || {
+        let input = app.until("the activated stereo input", 5., |a| {
+            let tree = a.tree();
+            tree.by_id(&base).filter(|n| !n.disabled).cloned()
+        });
+        app.click(&input);
+        app.by_id(&format!("{base}.meter"));
+    };
+    let choose = |id: &str| app.click(&app.by_id(&format!("{base}.{id}")));
+    let active = |source, enabled| {
+        app.until("the chosen input after closing the menu", 5., |a| {
+            let shown = route(a);
+            (shown == json!({"source": source, "enabled": enabled})
+                && a.tree().by_id(&format!("{base}.meter")).is_none())
+            .then_some(())
+        });
+    };
+    app.click(&app.by_id("track.0.select"));
+    open();
+    assert!(app.by_id(&format!("{base}.track.0")).disabled);
+    assert!(app.by_id(&format!("{base}.track.{group}")).disabled);
+    assert!(!app.by_id(&format!("{base}.bus.{bus}")).disabled);
+    let row = || app.by_id(&format!("{base}.track.{kick}"));
+    app.drag_with(
+        &row(),
+        0.,
+        0.,
+        || {
+            assert_eq!(app.post("/api/undo", json!({})).0, 200);
+            add_source();
+        },
+        || assert_eq!(row().name(), Some("Kick")),
+    );
+    app.until(
+        "release closes the picker without routing the replacement",
+        5.,
+        |a| {
+            (a.tree().by_id(&format!("{base}.meter")).is_none() && route(a).is_null()).then_some(())
+        },
+    );
+    open();
+    app.click(&row());
+    let source = json!({"kind":"track","track":kick});
+    active(source.clone(), true);
+    open();
+    app.shot("sidechain");
+    choose("enable");
+    active(source, false);
+    open();
+    choose(&format!("bus.{bus}"));
+    active(json!({"kind":"bus","bus":bus}), true);
+    app.resize(800, 500);
+    let title = app.by_id(&format!("insert.{insert}.title"));
+    for _ in 0..3 {
+        app.scroll_down(&title);
+    }
+    app.until("the entire sidechain button fits in Detail", 5., |a| {
+        (a.tree().by_id(&base)?.bounds?[3] < 500.).then_some(())
+    });
+    open();
+    app.shot("sidechain-minimum");
+    choose("none");
+    app.until("detached sidechain", 5., |a| {
+        route(a).is_null().then_some(())
+    });
+    app.key("ctrl+z");
+    active(json!({"kind":"bus","bus":bus}), true);
+
+    app.resize(1440, 900);
+    submit(
+        &app,
+        json!([{"cmd":"add_insert","strip":{"kind":"bus","bus":bus},"plugin":PLAIN}]),
+    );
+    let plate = project(&app)["buses"][0]["inserts"][0]["id"]
+        .as_u64()
+        .unwrap();
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.mixer"));
+    app.click(&app.by_id(&format!("mixer.insert.{plate}.sidechain")));
+    let menu = format!("insert.{plate}.sidechain");
+    assert!(app.by_id(&format!("{menu}.track.0")).disabled);
+    app.click(&app.by_id(&format!("{menu}.track.{kick}")));
+    app.until("the return listens to Kick", 5., |a| {
+        (project(a)["buses"][0]["inserts"][0]["sidechain"]["source"]
+            == json!({"kind":"track","track":kick}))
+        .then_some(())
+    });
+}
+
+#[test]
 #[ignore = "the track settings dialog on a virtual display"]
 fn ci_next_track_settings() {
     let app = App::start(Opts {
@@ -634,7 +750,7 @@ fn ci_next_device_chain() {
         },
     );
     for (disabled, input, status) in rows {
-        assert!(disabled, "the sidechain input is reserved for routing");
+        assert!(!disabled, "both effects expose an auxiliary input");
         assert!(
             input[2] <= status[0],
             "input {input:?} overlaps status {status:?}"

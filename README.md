@@ -83,6 +83,10 @@ To transpose notes or add an arpeggiator, select a track and choose a plugin mar
 
 Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. MIDI and audio effects share the seven slots on a track. Buses and the master take audio effects only. Track sends feed buses after the fader by default. Choose **Pre** on a send to feed it before volume and pan. The mixer compensates for plugin latency across each path. If a single plugin reports more than five seconds of latency, the engine stops that plugin and shows the reported delay. Reduce the plugin’s latency setting before reloading it. Choose **Reload** on a crashed instrument’s card in **Devices** to restore its last sound.
 
+To duck a bass under a kick, put a compressor with an auxiliary input on Bass. In **Devices**, click **Sidechain** and choose Kick. The meter shows the key signal after Kick’s fader. The frame count shows how long the mixer delays that signal to meet the audio entering the effect. Turn the switch off to keep the choice for later, or choose **None** to disconnect it.
+
+Tracks, groups and return buses can supply the key. Sources that would feed the effect back into itself are unavailable. **Studio → Mixer routing** also exposes sidechains on return and master effects. The host uses a mono or stereo auxiliary input on CLAP and VST3 effects and designated sidechain ports on LV2 effects. Mono inputs receive the average of both channels.
+
 The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. Click **Master** at the bottom of the mixer and choose **Reset peaks** to clear the held marks on every strip. Click the load meter to open **Studio → Audio**. The Engine graph shows the last minute of load, its peak, late blocks, limiter gain, real-time priority and stream errors. Clear the graph to count from the current moment. **Studio → Mixer routing** also shows live engine readings. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
 
 Open **Studio → MIDI routing**. Click an empty crossing to connect its source and destination. **All** shows both scopes and creates project routes. Choose **Studio** to create a route that survives project changes. A dot marks a project route, a square marks a studio route and a hollow mark means the route is off. A dashed yellow outline means a port is missing. Click a connection to remove it.
@@ -251,6 +255,8 @@ Use `set_timeline_automation` to replace one lane. For example, `{"track":0,"tar
 The musician can send `{"cmd":"arm_automation","armed":true,"punch_in":true,"punch_out":true}` to use the Timeline brace. During playback, send `{"cmd":"touch_automation","track":0,"target":{"kind":"volume"},"value":0.8}` to move the fader and omit `value` to release it. Set `armed` to false to finish writing while playback continues. Agents and MCP clients can edit other lanes with `set_timeline_automation`. They cannot record gestures or interrupt a pass. While automation is armed, only the musician can switch projects or move through history.
 
 Volume and `{"kind":"send","bus":2}` use linear levels from 0 to 2. Pan ranges from −1 to 1. For a plugin use `{"kind":"parameter","id":7}` with values in plugin units. Add `"insert":4` inside the target for insert 4. Set `enabled` or `mode` (`read`, `write`, `latch` or `touch`) without points to keep the current line. An empty points array removes it.
+
+Send `{"cmd":"set_sidechain","insert":4,"sidechain":{"source":{"kind":"track","track":2},"enabled":true}}` to route track or group 2 into insert 4. For a return use `{"kind":"bus","bus":3}` as the source. Set `enabled` to false to bypass the key or `sidechain` to null to remove it.
 
 For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` or over OSC. Recording choices last for the current project session.
 

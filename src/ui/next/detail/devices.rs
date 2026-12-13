@@ -16,7 +16,10 @@ use crate::{
     agent::profile::{Profile, Profiles},
     api::EngineApi,
     conductor::{Handle, View},
-    engine::{params::Parameters, supervisor::StripInfo},
+    engine::{
+        params::Parameters,
+        supervisor::{KeyInfo, StripInfo},
+    },
     model::{InsertId, ModTarget, StripRef, Track, TrackId},
     ui::{
         next::{
@@ -73,6 +76,7 @@ struct Chain<'a> {
     tick: f64,
     track: &'a Arc<Track>,
     slots: &'a [StripInfo],
+    keys: Vec<KeyInfo>,
     color: Color32,
 }
 
@@ -203,6 +207,11 @@ impl Devices {
             tick: handle.clock().1,
             track,
             slots: &slots,
+            keys: engine
+                .supervisor
+                .as_ref()
+                .map(|s| s.keys())
+                .unwrap_or_default(),
             color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         };
         let can_drop = self.drop_target.accepts(ui, &chain);
