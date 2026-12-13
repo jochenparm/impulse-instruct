@@ -32,9 +32,11 @@ use serde::{Deserialize, Serialize};
 
 use super::listen::ListenRing;
 use super::meter::Meter;
+use super::mix::Input;
 use super::params::{Gestures, Parameters};
 use super::pcm::{self, PcmInput, PcmRing};
 use super::registry::{Entry, Registry};
+use super::routing::Routing;
 use super::{
     BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, PlanSender, Stage, Strip, StripStatus,
 };
@@ -431,23 +433,24 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
     let ring = |point| taps.listening.get(&point).cloned();
     let stem = |point| taps.stems.get(&point).cloned();
     let meter = |point| taps.meters.get(&point).cloned();
-    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
+    let tree = project.track_tree();
     let tracks: Vec<_> = project
         .tracks
         .iter()
         .filter_map(|t| {
             let strip = StripRef::Track { track: t.id };
-            let pcm = match &t.instrument {
+            let input = match &t.instrument {
                 Some(i) if !i.bypass => {
                     let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
-                    return Some((t, Some(chain), latency, None));
+                    return Some((t, Some(chain), latency, Input::Instrument));
                 }
-                Some(_) => None,
-                None => Some(fed.get(&t.id)?.clone()),
+                Some(_) => Input::Instrument,
+                None if t.is_group() => Input::Group([vec![0.; MAX_FRAMES], vec![0.; MAX_FRAMES]]),
+                None => Input::External(fed.get(&t.id)?.clone()),
             };
             let chain = chain_plan(running, strip, false, &t.inserts);
             let latency = chain.as_ref().map_or(0, |c| c.1);
-            Some((t, chain.map(|c| c.0), latency, pcm))
+            Some((t, chain.map(|c| c.0), latency, input))
         })
         .collect();
     let buses: Vec<_> = project
@@ -459,14 +462,16 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             (b, chain.map(|c| c.0), latency)
         })
         .collect();
-    let track_latency = tracks.iter().map(|t| t.2).max().unwrap_or(0);
+    let routing = Routing::new(tracks.iter().map(|(t, _, own, _)| (t.id, t.parent, *own)));
+    let track_latency = routing.latency;
     let bus_latency = buses.iter().map(|b| b.2).max().unwrap_or(0);
     let master = chain_plan(running, StripRef::Master, false, &project.master.inserts);
     let master_latency = master.as_ref().map_or(0, |m| m.1);
     let latency = track_latency + bus_latency + master_latency;
     let strips = tracks
         .into_iter()
-        .map(|(t, chain, own, pcm)| {
+        .enumerate()
+        .map(|(index, (t, chain, _, input))| {
             let mut pre_sends = Vec::new();
             let mut post_sends = Vec::new();
             for s in &t.sends {
@@ -478,27 +483,34 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                     crate::model::SendTap::Post => post_sends.push((at, s.level)),
                 }
             }
-            let near = track_latency - own;
+            let latency = routing.latency_at(index);
+            let near = track_latency - latency;
+            let audible = tree[&t.id].audible;
             Strip {
                 track: t.id,
                 chain,
-                audible: t.mix.audible(any_solo),
-                latency: own,
                 mix: t.mix,
-                fader: super::automation::Lag::new(own),
+                fader: super::automation::Lag::new(latency),
                 levels: t
                     .sends
                     .iter()
                     .map(|s| (s.bus, super::automation::Lag::new(track_latency)))
                     .collect(),
-                gains: t.mix.channel_gains(any_solo),
+                audible,
+                gains: if audible {
+                    t.mix.channel_gains(false)
+                } else {
+                    [0.; 2]
+                },
+                latency,
+                parent: routing.destination(index),
                 pre_sends,
                 post_sends,
                 pre_delay: (near != 0 && !t.sends.is_empty()).then(|| Delay::new(near, near)),
                 delay: Delay::new(near, near + bus_latency),
                 listen: ring(ListenPoint::Track(t.id)),
                 stem: stem(ListenPoint::Track(t.id)),
-                pcm,
+                input,
                 meter: meter(ListenPoint::Track(t.id)),
             }
         })
@@ -523,6 +535,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         lifetime: Arc::default(),
         positions: Default::default(),
         strips,
+        layers: routing.layers,
         buses,
         master: MasterStrip {
             chain: master.map(|m| m.0),
@@ -1930,7 +1943,7 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
                 (strip, plugin, Some(instrument.instance())),
             );
             inserts(&mut wanted, strip, &t.inserts);
-        } else if fed.is_none_or(|fed| fed.contains_key(&t.id)) {
+        } else if t.is_group() || fed.is_none_or(|fed| fed.contains_key(&t.id)) {
             // Folder snapshots include dormant MIDI effects. An audio feed
             // without an instrument only wakes the track's audio effects.
             let first = if fed.is_some() {
@@ -3519,7 +3532,6 @@ fn plan_inputs(
     for (track, ring) in fed {
         (track, Arc::as_ptr(ring) as usize).hash(&mut h);
     }
-    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
     let inserts = |list: &[Insert]| -> Vec<(InsertId, bool, bool)> {
         list.iter()
@@ -3534,8 +3546,11 @@ fn plan_inputs(
             .collect();
         (
             t.id,
+            t.is_group(),
+            t.parent,
             t.instrument.as_ref().map(|i| i.bypass),
-            t.mix.audible(any_solo),
+            t.mix.solo,
+            t.mix.mute,
             t.mix.gain.to_bits(),
             t.mix.pan.to_bits(),
         )
