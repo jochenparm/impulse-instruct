@@ -1,7 +1,7 @@
 //! Signal dependencies are checked before a project can reach the mixer.
 //! Bypass, mute, fader position and zero send amounts can all change live.
 use super::{Insert, InsertId, Project, StripRef};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Node {
@@ -24,21 +24,39 @@ impl Project {
 
     /// Can this insert take the source after its fader without feedback?
     pub fn can_key(&self, insert: InsertId, source: StripRef) -> bool {
-        self.insert(insert).is_some_and(|(target, _, i)| {
-            !i.midi_effect
-                && source != StripRef::Master
-                && self.layers_with(Some((source, target))).is_ok()
+        self.key_sources(insert).contains(&source)
+    }
+
+    /// Adding an edge into the target makes a cycle exactly when the target
+    /// already reaches the source. Propagate that exclusion in render order.
+    pub(crate) fn key_sources(&self, insert: InsertId) -> BTreeSet<StripRef> {
+        let Some((target, _, effect)) = self.insert(insert) else {
+            return BTreeSet::new();
+        };
+        if effect.midi_effect {
+            return BTreeSet::new();
+        }
+        let mut downstream = BTreeSet::from([target, StripRef::Master]);
+        let mut sources = BTreeSet::new();
+        self.layers_with(|strip, outputs| {
+            if downstream.contains(&strip) {
+                downstream.extend(outputs.iter().copied());
+            } else {
+                sources.insert(strip);
+            }
         })
+        .map(|_| sources)
+        .unwrap_or_default()
     }
 
     /// Independent strips in each layer may render in parallel.
     pub(crate) fn signal_layers(&self) -> Result<Vec<Vec<StripRef>>, String> {
-        self.layers_with(None)
+        self.layers_with(|_, _| {})
     }
 
     fn layers_with(
         &self,
-        trial: Option<(StripRef, StripRef)>,
+        mut visit: impl FnMut(StripRef, &[StripRef]),
     ) -> Result<Vec<Vec<StripRef>>, String> {
         let mut nodes: BTreeMap<_, _> = self
             .strips()
@@ -82,9 +100,6 @@ impl Project {
                 }
             }
         }
-        if let Some((from, to)) = trial {
-            edge(from, to)?;
-        }
 
         let mut ready: Vec<_> = self
             .strips()
@@ -95,7 +110,9 @@ impl Project {
         while !ready.is_empty() {
             let mut next = Vec::new();
             for strip in &ready {
-                for dest in nodes.remove(strip).unwrap().outputs {
+                let outputs = nodes.remove(strip).unwrap().outputs;
+                visit(*strip, &outputs);
+                for dest in outputs {
                     let count = &mut nodes.get_mut(&dest).unwrap().inputs;
                     *count -= 1;
                     if *count == 0 {

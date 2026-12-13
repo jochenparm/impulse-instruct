@@ -131,8 +131,14 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
     let project = &view.session.project;
     let base = format!("insert.{}.sidechain", effect.id.0);
     let route = effect.sidechain;
-    let clicked = |response: &egui::Response, after| {
-        let edit = Edit::new(project, effect, after);
+    let sources = project.key_sources(effect.id);
+    let current = Edit::new(project, effect, None);
+    let clicked = |response: &egui::Response, after, to| {
+        let edit = Edit {
+            after,
+            to,
+            ..current.clone()
+        };
         if kit::clicked_on(response, (view.epoch(), edit.clone())) && after != route {
             edit.submit(handle, view.epoch());
         }
@@ -144,7 +150,7 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
         let mut on = route.is_some_and(|k| k.enabled);
         let toggle = ui
             .add_enabled_ui(
-                route.is_some_and(|k| k.enabled || project.can_key(effect.id, k.source)),
+                route.is_some_and(|k| k.enabled || sources.contains(&k.source)),
                 |ui| kit::toggle(ui, &format!("{base}.enable"), "Enable sidechain", &mut on),
             )
             .inner;
@@ -154,6 +160,7 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
                 enabled: !k.enabled,
                 ..k
             }),
+            current.from.clone(),
         );
         ui.label(if key.channels == 1 { "Mono" } else { "Stereo" });
     });
@@ -174,23 +181,26 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
     ScrollArea::vertical()
         .max_height(ui.ctx().content_rect().height() / 2.)
         .show(ui, |ui| {
-            let option = |ui: &mut Ui, id: &str, name: &str, strip: Option<StripRef>| {
-                let allowed = strip.is_none_or(|s| project.can_key(effect.id, s));
-                let selected = route.map(|k| k.source) == strip;
-                let response = ui
-                    .add_enabled(allowed, Button::selectable(selected, name).truncate())
-                    .on_disabled_hover_text(
-                        "This connection would feed the signal back into itself",
+            let option =
+                |ui: &mut Ui, id: &str, name: &str, choice: Option<(StripRef, &Arc<()>)>| {
+                    let strip = choice.map(|(strip, _)| strip);
+                    let allowed = strip.is_none_or(|s| sources.contains(&s));
+                    let selected = route.map(|k| k.source) == strip;
+                    let response = ui
+                        .add_enabled(allowed, Button::selectable(selected, name).truncate())
+                        .on_disabled_hover_text(
+                            "This connection would feed the signal back into itself",
+                        );
+                    probe::identify(&response, &format!("{base}.{id}"));
+                    clicked(
+                        &response,
+                        strip.map(|source| Sidechain {
+                            source,
+                            enabled: true,
+                        }),
+                        choice.map(|(_, allocation)| Source(allocation.clone())),
                     );
-                probe::identify(&response, &format!("{base}.{id}"));
-                clicked(
-                    &response,
-                    strip.map(|source| Sidechain {
-                        source,
-                        enabled: true,
-                    }),
-                );
-            };
+                };
             option(ui, "none", "None", None);
             for (group, title) in [(false, "Tracks"), (true, "Groups")] {
                 let mut rows = project
@@ -206,7 +216,7 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
                         ui,
                         &format!("track.{}", track.id.0),
                         &track.name,
-                        Some(StripRef::Track { track: track.id }),
+                        Some((StripRef::Track { track: track.id }, &track.allocation)),
                     );
                 }
             }
@@ -218,7 +228,7 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
                     ui,
                     &format!("bus.{}", bus.id.0),
                     &bus.name,
-                    Some(StripRef::Bus { bus: bus.id }),
+                    Some((StripRef::Bus { bus: bus.id }, &bus.allocation)),
                 );
             }
         });
