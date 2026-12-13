@@ -233,6 +233,15 @@ fn track(project: &Project, track: &Track) -> Result<(), String> {
     for clip in &track.clips {
         self::clip(project, track, clip).map_err(|why| format!("{}: {why}", clip.id))?;
     }
+    if !track
+        .automation_lanes
+        .is_sorted_by(|a, b| a.target < b.target)
+    {
+        return Err("Timeline lanes must be in target order with no duplicates".into());
+    }
+    for lane in &track.automation_lanes {
+        lane.check(track)?;
+    }
     // Placements are looked up by position: in order, apart, of this track.
     let mut end = 0;
     for p in &track.timeline {

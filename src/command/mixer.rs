@@ -2,6 +2,7 @@
 //! automation.  Buses and the master belong to every author; a track's
 //! inserts and sends follow its locks and owner.
 
+use crate::model::{LaneTarget, TimelineLane};
 use std::sync::Arc;
 
 use super::{Author, Command, Created, Refusal, edit_clip, edit_track, invalid, writable_track};
@@ -167,6 +168,14 @@ pub(super) fn apply(
             project.modulators.retain(
                 |m| !matches!(m.target, ModTarget::Param {insert: Some(i), ..} if i == *insert),
             );
+            if let StripRef::Track { track } = strip {
+                project = edit_track(project, track, |mut t| {
+                    t.automation_lanes.retain(|lane| {
+                        !matches!(lane.target, LaneTarget::Parameter {insert: Some(id), ..} if id == *insert)
+                    });
+                    Ok(t)
+                })?;
+            }
             project = edit_inserts(project, strip, |inserts| {
                 inserts.remove(at);
                 Ok(())
@@ -226,6 +235,8 @@ pub(super) fn apply(
                 writable_track(&project, author, track)?;
                 project = edit_track(project, track, |mut t| {
                     t.sends.retain(|s| s.bus != *bus);
+                    t.automation_lanes
+                        .retain(|lane| lane.target != (LaneTarget::Send { bus: *bus }));
                     Ok(t)
                 })?;
             }
@@ -276,6 +287,8 @@ pub(super) fn apply(
                     t.sends.sort_by_key(|s| s.bus);
                 } else {
                     t.sends.retain(|s| s.bus != *bus);
+                    t.automation_lanes
+                        .retain(|lane| lane.target != (LaneTarget::Send { bus: *bus }));
                 }
                 Ok(t)
             })?;
@@ -340,6 +353,52 @@ pub(super) fn apply(
                     modulator: m.clone(),
                 });
             }
+        }
+        Command::SetTimelineAutomation {
+            track,
+            target,
+            points,
+            enabled,
+            mode,
+        } => {
+            let owner = writable_track(&project, author, *track)?;
+            if let LaneTarget::Parameter { insert: None, id } = *target {
+                let lock = LockTarget::Param { track: *track, id };
+                if *author != Author::User && project.is_locked(lock) {
+                    return Err(Refusal::Locked(lock));
+                }
+            }
+            let old = owner.automation_lanes.iter().find(|l| l.target == *target);
+            let mut line = match points {
+                Some(points) => points.clone(),
+                None => old
+                    .ok_or_else(|| {
+                        Refusal::Invalid("choose an existing Timeline lane or supply points".into())
+                    })?
+                    .points
+                    .clone(),
+            };
+            target.check_points(&line).map_err(Refusal::Invalid)?;
+            line.reverse();
+            line.sort_by_key(|p| p.tick);
+            line.dedup_by_key(|p| p.tick);
+            let lane = TimelineLane {
+                target: *target,
+                enabled: enabled.unwrap_or_else(|| old.is_none_or(|l| l.enabled)),
+                mode: mode.or_else(|| old.map(|l| l.mode)).unwrap_or_default(),
+                points: line,
+            };
+            if !target.available(owner) {
+                return invalid(format!("automation needs a connected target on {track}"));
+            }
+            project = edit_track(project, *track, |mut t| {
+                t.automation_lanes.retain(|l| l.target != *target);
+                if !lane.points.is_empty() {
+                    t.automation_lanes.push(Arc::new(lane));
+                    t.automation_lanes.sort_by_key(|l| l.target);
+                }
+                Ok(t)
+            })?;
         }
         Command::SetAutomation {
             clip,

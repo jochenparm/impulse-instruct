@@ -245,6 +245,29 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
                 format!("set {lane} in {}", clip_name(*clip))
             }
         }
+        Command::SetTimelineAutomation {
+            track,
+            target,
+            points,
+            ..
+        } => {
+            use crate::model::LaneTarget;
+            let name = match *target {
+                LaneTarget::Volume => "volume".to_owned(),
+                LaneTarget::Pan => "pan".to_owned(),
+                LaneTarget::Send { bus } => format!("send to {}", bus_name(bus)),
+                LaneTarget::Parameter { insert, id } => format!(
+                    "parameter {id} of {}",
+                    insert.map_or_else(|| "the instrument".into(), insert_name)
+                ),
+            };
+            let action = if points.as_ref().is_some_and(Vec::is_empty) {
+                "removed"
+            } else {
+                "edited"
+            };
+            format!("{action} {name} automation on {}", track_name(*track))
+        }
         Command::SetAutomation {
             clip,
             target,
