@@ -217,9 +217,23 @@ pub(super) fn playback(take: &Take, pass: &TimelinePass, now: u64) -> Option<Vec
     let cycle = pass.cycle(now)?;
     let origin = first + cycle.saturating_sub(1) * length;
     let end = first + (cycle + 1) * length;
-    let takes = take.slices(origin, end, len, pass.grid);
+    let mut takes = take.slices(origin, end, len, pass.grid);
     if takes.is_empty() {
-        return None;
+        // A silent turn after a played one still replaces the old arrangement.
+        // A pickup ending at the brace leaves the loop untouched.
+        let played = take
+            .notes
+            .iter()
+            .rev()
+            .any(|&(on, off, ..)| on >= first as f64 || off.round() > first as f64)
+            || take.controls.iter().rev().any(|p| p.0 >= first as f64);
+        if !played {
+            return None;
+        }
+        takes.push(TakeSpec {
+            notes: Vec::new(),
+            midi: Vec::new(),
+        });
     }
     takes
         .into_iter()
