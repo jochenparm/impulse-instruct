@@ -37,9 +37,10 @@ impl Columns {
         }
     }
 
-    fn event(&self, ui: &mut Ui, row: &rows::Row<'_>, status: &RouterStatus, project: &Project) {
+    fn event(&self, ui: &mut Ui, row: &rows::Row<'_>, names: &Ports) {
         let r = row.last;
-        let (time, way, port, raw) = event_row(r, status, project);
+        let (time, way, raw) = event_row(r);
+        let port = &names[&(r.client, r.port)];
         let message = row.message();
         let info = format!("{time} {way} {port} {raw}");
         let time_text = RichText::new(&time)
@@ -58,7 +59,7 @@ impl Columns {
             arrow.text().color(tokens::TEXT_MUTED),
         )
         .on_hover_text(way);
-        column(ui, self.port, RichText::new(&port)).on_hover_text(&port);
+        column(ui, self.port, RichText::new(port)).on_hover_text(port);
         let ch = match r.msg {
             Observed::SysEx { .. } => None,
             Observed::Midi(msg) => msg.channel(),
@@ -99,7 +100,7 @@ fn column(ui: &mut Ui, width: f32, text: RichText) -> Response {
 }
 
 impl MonitorPanel {
-    pub(super) fn log(&self, ui: &mut Ui, status: &RouterStatus, project: &Project) {
+    pub(super) fn log(&self, ui: &mut Ui, names: &Ports) {
         // Group before filtering: hiding an intervening note must not turn
         // two separate knob movements into a single sweep.
         let mut rows = rows::group(&self.shown);
@@ -128,8 +129,7 @@ impl MonitorPanel {
                     .auto_shrink([false, false])
                     .show_rows(ui, tokens::MONITOR_ROW, rows.len(), |ui, range| {
                         for i in range {
-                            let line =
-                                ui.horizontal(|ui| columns.event(ui, &rows[i], status, project));
+                            let line = ui.horizontal(|ui| columns.event(ui, &rows[i], names));
                             let rect = line.response.rect;
                             ui.painter().hline(
                                 rect.x_range(),

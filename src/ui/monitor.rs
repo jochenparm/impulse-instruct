@@ -109,11 +109,7 @@ fn port_name(status: &RouterStatus, project: &Project, client: i32, port: i32) -
     found.map_or_else(|| format!("{client}:{port}"), |p| p.name.clone())
 }
 
-fn event_row(
-    r: &Record,
-    status: &RouterStatus,
-    project: &Project,
-) -> (String, &'static str, String, String) {
+fn event_row(r: &Record) -> (String, &'static str, String) {
     let way = match r.dir {
         Dir::In => "in",
         Dir::Out => "out",
@@ -138,12 +134,7 @@ fn event_row(
         message.push_str("  ");
         message.push_str(name);
     }
-    (
-        format!("{:.3}", r.at as f64 / 1e9),
-        way,
-        port_name(status, project, r.client, r.port),
-        message,
-    )
+    (format!("{:.3}", r.at as f64 / 1e9), way, message)
 }
 
 impl MonitorPanel {
@@ -237,7 +228,7 @@ impl MonitorPanel {
         }
         let log = |panel: &mut Self, ui: &mut Ui| {
             panel.filters.show(ui, &names);
-            panel.log(ui, &status, project);
+            panel.log(ui, &names);
         };
         if wide {
             ui.horizontal_top(|ui| {
