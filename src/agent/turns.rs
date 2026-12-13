@@ -75,14 +75,12 @@ impl Due {
     fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
         let bar = self.bar()?;
         let view = conductor.view();
-        let bars = view.bars(conductor.clock().1);
-        let line = bars.tick_of_bar(u64::from(bar));
-        turn::until_bar(
-            conductor.shared().clock.anchor(),
-            Instant::now(),
-            line,
-            |from, to| view.seconds_between(from, to),
-        )
+        let anchor = conductor.shared().clock.anchor()?;
+        let now = Instant::now();
+        let line = view.bars(anchor.tick_at(now)).tick_of_bar(u64::from(bar));
+        turn::until_bar(Some(anchor), now, line, |from, to| {
+            view.seconds_between(from, to)
+        })
     }
 
     /// Too near for a turn to start: it could not finish a round in time.

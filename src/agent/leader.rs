@@ -212,8 +212,8 @@ impl Leader {
                     Ok(Input::Section { epoch, generation, start, action }) => {
                         let view = self.conductor.view();
                         if generation == self.jam_generation && epoch == self.epoch && epoch == view.epoch() && let Some(jam) = &mut self.jam {
-                            let bars = view.bars(self.conductor.clock().1);
-                            let bar = bars.bar_of(self.conductor.clock().1.max(0.0) as u64) as u32;
+                            let (_, tick) = self.conductor.clock();
+                            let bar = view.bars(tick).bar_of(tick.max(0.0) as u64) as u32;
                             jam.adjust(start, bar, action);
                         }
                     }
