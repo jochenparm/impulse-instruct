@@ -10,6 +10,7 @@ const BIN: u64 = 100_000_000;
 
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct Counts {
+    pub bars: Vec<(usize, usize)>,
     pub notes: usize,
     pub controllers: usize,
     pub other: usize,
@@ -64,12 +65,14 @@ impl Traffic {
         let bin = now / BIN;
         let mut total = Counts::default();
         let since = bin.saturating_sub(WINDOW / BIN - 1);
-        for stats in self
-            .0
-            .range(since..=bin)
-            .filter_map(|(_, routes)| routes.get(&(epoch, studio, id)))
-            .filter_map(|(rev, stats)| (*rev == revision).then_some(stats))
-        {
+        for (at, stats) in self.0.range(since..=bin).filter_map(|(&at, routes)| {
+            let (rev, stats) = routes.get(&(epoch, studio, id))?;
+            (*rev == revision).then_some((at, stats))
+        }) {
+            total.bars.resize(50, (0, 0));
+            let bar = &mut total.bars[49 - ((bin - at) / 2) as usize];
+            bar.0 += stats.notes + stats.controllers + stats.other;
+            bar.1 += stats.drops.values().sum::<usize>() + stats.suppressed + stats.not_sent;
             total.notes += stats.notes;
             total.controllers += stats.controllers;
             total.other += stats.other;
@@ -137,6 +140,11 @@ mod tests {
         assert_eq!(
             traffic.counts(WINDOW, 3, Revision::Project(9), id),
             Counts {
+                bars: {
+                    let mut bars = vec![(0, 0); 50];
+                    bars[0] = (0, 2);
+                    bars
+                },
                 drops: BTreeMap::from([(2, 1)]),
                 suppressed: 1,
                 ..Default::default()

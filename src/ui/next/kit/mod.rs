@@ -516,28 +516,58 @@ pub fn activity_light(ui: &mut Ui, id: &str, active: bool) -> Response {
     })
 }
 
-/// A route can be enabled even while its port is offline. The activity
-/// light on the row below the matrix describes the live connection.
-pub fn route_button(
-    ui: &mut Ui,
-    id: &str,
-    from: &str,
-    to: &str,
-    enabled: Option<bool>,
-) -> Response {
-    let action = match enabled {
+#[derive(Clone, Copy, Default)]
+pub struct RouteMark {
+    pub enabled: Option<bool>,
+    pub studio: bool,
+    pub missing: bool,
+    pub selected: bool,
+}
+
+pub fn route_button(ui: &mut Ui, id: &str, from: &str, to: &str, mark: RouteMark) -> Response {
+    let action = match mark.enabled {
         Some(true) => "Remove enabled route",
         Some(false) => "Remove disabled route",
         None => "Add route",
     };
-    let name = format!("{action} from {from} to {to}");
+    let scope = if mark.studio { " (studio)" } else { "" };
+    let name = format!("{action} from {from} to {to}{scope}");
     let button = Button::new("")
-        .small()
-        .min_size(Vec2::splat(tokens::SPACE_XL));
-    let response = press(ui, id, &name, button, tokens::RADIUS_PILL);
+        .fill(tokens::GROUND)
+        .min_size(vec2(tokens::MONITOR_TIME, tokens::SPACE_XXXL));
+    let response = press(ui, id, &name, button, tokens::RADIUS_INNER);
     let center = response.rect.center();
-    if let Some(on) = enabled {
-        paint_light(ui, center, on);
+    if mark.selected {
+        ui.painter().rect_stroke(
+            response.rect,
+            tokens::RADIUS_INNER,
+            Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT),
+            StrokeKind::Inside,
+        );
+    }
+    if let Some(on) = mark.enabled {
+        let rect = egui::Rect::from_center_size(center, Vec2::splat(tokens::ICON_SIZE));
+        if mark.missing {
+            dashed(ui, rect, tokens::METER_HOT);
+        } else if mark.studio {
+            let fill = if on { tokens::TEXT } else { tokens::CLEAR };
+            ui.painter().rect(
+                rect,
+                tokens::FADER_CAP_RADIUS,
+                fill,
+                Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT_MUTED),
+                StrokeKind::Inside,
+            );
+        } else if on {
+            ui.painter()
+                .circle_filled(center, tokens::ICON_SIZE * 0.5, tokens::TEXT);
+        } else {
+            ui.painter().circle_stroke(
+                center,
+                tokens::ICON_SIZE * 0.5,
+                Stroke::new(tokens::STROKE_WIDTH, tokens::TEXT_MUTED),
+            );
+        }
     } else {
         ui.painter()
             .circle_filled(center, tokens::HAIRLINE, tokens::TEXT_MUTED);
