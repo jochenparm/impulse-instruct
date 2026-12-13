@@ -758,6 +758,18 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
                 },
                 locked(LockTarget::Clip(clip.id)),
             );
+            if let Some(comp) = &clip.comp {
+                let ids: Vec<_> = comp.takes.iter().map(|t| t.id.0.to_string()).collect();
+                out += &format!("    takes {} (newest last)\n", ids.join(", "));
+                if focus == Some(track.id) {
+                    for range in comp.ranges(clip.len) {
+                        out += &format!(
+                            "    take {} at ticks {}..{}\n",
+                            range.take.0, range.from, range.to
+                        );
+                    }
+                }
+            }
             if focus == Some(track.id) {
                 for n in clip.notes.iter() {
                     let mut extras = String::new();

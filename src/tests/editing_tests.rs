@@ -418,9 +418,12 @@ fn tool(stage: &mut Stage, name: &str, args: Value) -> (bool, String) {
 }
 
 /// The editing commands a player is offered for its own clips.
-const CLIP_EDITS: [&str; 5] = [
+const CLIP_EDITS: [&str; 8] = [
+    "delete_take",
     "duplicate_clip",
+    "flatten_comp",
     "humanize",
+    "pick_take",
     "quantize",
     "split_clip",
     "transpose",

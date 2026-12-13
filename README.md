@@ -227,8 +227,11 @@ For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` 
 | `set_record_input` | `{"track":0,"input":{"kind":"port","name":"Keys:Input"}}` | Use a named input. Choose `{"kind":"free"}` for unclaimed inputs or `{"kind":"routed"}` for the track's existing routes. |
 | `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
 | `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |
+| `record_takes` | `{"track":0,"name":"Voice","len":3840,"takes":[{"notes":[{"start":0,"len":480,"pitch":60}],"midi":[]}]}` | Make one clip from passes in recording order. Notes and MIDI ticks are relative to the start of the clip. |
 
 Stop or launch another scene to finish a pass. One Undo removes the pass across all recorded tracks. Finish recording before moving through history. Studio’s single-track `record` control still records on Play.
+
+The newest take plays wherever no range has been picked. In a clip with takes, `pick_take` with `{"clip":1,"take":2,"from":960,"to":1920}` uses take 2 from tick 960 up to, but excluding, tick 1920. Use the pass numbers in `comp.takes` from `get_project`. Deleting a pass with `delete_take` leaves those numbers intact and fills its ranges from the newest remaining pass. Before editing notes, expression or length directly, use `flatten_comp` with the clip ID. It keeps what plays and removes the take lanes. Undo restores them.
 
 Use `get_history` to read the tree of edits. Use `undo`, `redo` or `goto_step` to move through it. Supply the project's `epoch` to guard against a project switch.
 
