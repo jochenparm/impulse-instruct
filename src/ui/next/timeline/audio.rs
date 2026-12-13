@@ -1,4 +1,4 @@
-//! Native-speed audio follows elapsed seconds. The ruler stays in song ticks.
+//! Native playback follows elapsed seconds. Warped turns follow the ruler.
 use super::*;
 use crate::{
     model::{
@@ -19,6 +19,7 @@ pub(super) struct Block<'a> {
     project: &'a Project,
     len: u32,
     duration: f64,
+    warped: bool,
     tick: f64,
     elapsed: f64,
 }
@@ -42,12 +43,19 @@ impl<'a> Block<'a> {
             axis.at(area.left()).max(start)
         };
         let origin = f64::from(placement.start) - f64::from(placement.offset);
-        let elapsed = seconds_from_origin(&project.tempo_changes, project.tempo.bpm, origin, tick);
-        let rate = audio
-            .media
-            .pcm()
-            .map_or(audio.media.sample_rate, |p| p.sample_rate);
-        let duration = audio.region(rate).len().max(1) as f64 / f64::from(rate);
+        let warp = audio.warped();
+        let (elapsed, duration) = if let Some(map) = warp {
+            (tick - origin, map.ticks)
+        } else {
+            let rate = audio
+                .media
+                .pcm()
+                .map_or(audio.media.sample_rate, |p| p.sample_rate);
+            (
+                seconds_from_origin(&project.tempo_changes, project.tempo.bpm, origin, tick),
+                audio.region(rate).len().max(1) as f64 / f64::from(rate),
+            )
+        };
         Self {
             axis,
             area,
@@ -55,6 +63,7 @@ impl<'a> Block<'a> {
             project,
             len,
             duration,
+            warped: warp.is_some(),
             tick,
             elapsed,
         }
@@ -62,20 +71,29 @@ impl<'a> Block<'a> {
 
     fn turn(&self, x: f32) -> f64 {
         let end = self.axis.at(x);
-        (self.elapsed
-            + seconds_between(
+        (self.elapsed + self.interval(self.tick, end)) / self.duration
+    }
+
+    fn interval(&self, from: f64, to: f64) -> f64 {
+        if self.warped {
+            (to - from).max(0.)
+        } else {
+            seconds_between(
                 &self.project.tempo_changes,
                 self.project.tempo.bpm,
-                self.tick,
-                end,
-            ))
-            / self.duration
+                from,
+                to,
+            )
+        }
     }
 
     fn x(&self, turn: f64) -> f32 {
         let delta = turn * self.duration - self.elapsed;
         if delta < -1e-8 {
             return f32::NEG_INFINITY;
+        }
+        if self.warped {
+            return self.axis.x(self.tick + delta);
         }
         self.axis.x(tick_after(
             &self.project.tempo_changes,
@@ -138,12 +156,7 @@ impl<'a> Block<'a> {
         let mut fades = Vec::new();
         wave.draw(&paint, area, ink, false, |x| {
             let end = self.axis.at(x).max(tick);
-            elapsed += seconds_between(
-                &self.project.tempo_changes,
-                self.project.tempo.bpm,
-                tick,
-                end,
-            );
+            elapsed += self.interval(tick, end);
             tick = end;
             let turn = elapsed / self.duration;
             if audio.looped && turn.floor() > last.floor() && x - notch >= SPACE_LG {

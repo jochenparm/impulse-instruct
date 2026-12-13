@@ -44,11 +44,18 @@ impl<'a> Waveform<'a> {
         let size = count as f64;
         let width = (to - from).clamp(0., 1.);
         let at = from.fract();
-        let start = (at * size).floor() as usize;
-        let end = (((at + width) * size).ceil() as usize).max(start + 1);
-        let mut peaks = self.peaks(start..end.min(count));
-        if self.clip.looped && end > count {
-            let tail = self.peaks(0..(end - count).min(count));
+        let map = self.clip.warped();
+        let frame = |phase: f64| match map {
+            None => phase * size,
+            Some(m) => {
+                m.distance(phase * m.ticks) * size / (self.clip.end - self.clip.start) as f64
+            }
+        };
+        let start = (frame(at).floor() as usize).min(count - 1);
+        let end = (frame((at + width).min(1.)).ceil() as usize).clamp(start + 1, count);
+        let mut peaks = self.peaks(start..end);
+        if self.clip.looped && at + width > 1. {
+            let tail = self.peaks(0..(frame(at + width - 1.).ceil() as usize).clamp(1, count));
             for (p, [lo, hi]) in peaks.iter_mut().zip(tail) {
                 p[0] = p[0].min(lo);
                 p[1] = p[1].max(hi);
@@ -121,6 +128,34 @@ mod tests {
     use super::*;
     use crate::model::audio::MediaRef;
     use std::sync::Arc;
+
+    #[test]
+    fn a_pinned_peak_tracks_its_beat_in_both_directions() {
+        use crate::model::audio::{Warp, WarpMarker};
+        let mut samples = vec![[0.; 2]; 48000];
+        samples[36000] = [0.8, -0.6];
+        let mut clip = AudioClip::new(MediaRef {
+            sha256: "af".repeat(32),
+            ext: "wav".into(),
+            channels: 2,
+            sample_rate: 48000,
+            frames: 48000,
+            pcm: Some(Arc::new(Pcm::new(48000, samples))),
+        });
+        let mut warp = Warp::new(120.);
+        warp.markers.push(WarpMarker {
+            frame: 36000,
+            tick: 960,
+        });
+        clip.warp = Some(warp);
+        for reverse in [false, true] {
+            clip.reverse = reverse;
+            let wave = Waveform::new(&clip, 1920).unwrap();
+            assert_eq!(wave.column(0.49, 0.51), [[0., 0.8], [-0.6, 0.]]);
+            assert_eq!(wave.column(0.74, 0.76), [[0.; 2]; 2]);
+            assert_eq!(wave.column(0.24, 0.26), [[0.; 2]; 2]);
+        }
+    }
 
     #[test]
     fn waveform_columns_keep_stereo_polarity_and_the_trim_on_both_sides_of_a_loop() {

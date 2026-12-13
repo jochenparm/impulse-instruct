@@ -1,4 +1,6 @@
 //! Source-frame edits never rewrite the recording.
+mod markers;
+mod warp;
 use super::{ClipView, control, kit, tokens::*};
 use crate::{
     model::{AudioClip, audio::Fade},
@@ -88,6 +90,7 @@ impl Panel<'_> {
     }
 
     fn controls(&mut self, ui: &mut Ui) {
+        self.warp_controls(ui);
         ui.horizontal(|ui| {
             for (id, label, on) in [
                 ("loop", "Loop", self.next.looped),
@@ -206,15 +209,27 @@ impl Panel<'_> {
             return;
         };
         let frames = self.next.media.frames;
-        let x = |frame: u64| area.left() + area.width() * (frame as f64 / frames as f64) as f32;
-        let relative = |frame: u64, reverse: bool| if reverse { frames - frame } else { frame };
+        let x = |clip: &AudioClip, frame: u64| {
+            let fraction = clip.warped().map_or_else(
+                || frame as f64 / frames as f64,
+                |m| m.warp.tick_at(&clip.media, frame) / f64::from(m.warp.duration(&clip.media)),
+            );
+            egui::lerp(
+                area.x_range(),
+                (if clip.reverse {
+                    1. - fraction
+                } else {
+                    fraction
+                }) as f32,
+            )
+        };
         let old = self.ctx.clip.audio.as_ref().unwrap();
         let y = area.top() + SPACE_XS;
         for (start, label, id, at) in [
             (true, "Start", "start", old.start),
             (false, "End", "end", old.end),
         ] {
-            let dx = x(relative(at, old.reverse));
+            let dx = x(old, at);
             let handle = Rect::from_center_size(pos2(dx, y), vec2(SPACE_LG, SPACE_LG));
             let response = ui
                 .interact(handle, ui.scope_id().with(("trim", start)), Sense::drag())
@@ -233,7 +248,19 @@ impl Panel<'_> {
                     continue;
                 };
                 let fraction = f64::from((pointer.x - area.left()) / area.width()).clamp(0., 1.);
-                let frame = relative((fraction * frames as f64).round() as u64, old.reverse);
+                let fraction = if old.reverse { 1. - fraction } else { fraction };
+                let frame = old
+                    .warped()
+                    .map_or_else(
+                        || fraction * frames as f64,
+                        |m| {
+                            m.warp.frame_at(
+                                &old.media,
+                                fraction * f64::from(m.warp.duration(&old.media)),
+                            )
+                        },
+                    )
+                    .round() as u64;
                 if start {
                     self.next.start = frame.min(old.end - 1);
                 } else {
@@ -243,14 +270,15 @@ impl Panel<'_> {
                 self.changed |= response.drag_stopped();
             }
         }
-        let left = x(relative(self.next.start, self.next.reverse));
-        let right = x(relative(self.next.end, self.next.reverse));
+        let left = x(&self.next, self.next.start);
+        let right = x(&self.next, self.next.end);
         let selected = plot.with_min_x(left.min(right)).with_max_x(left.max(right));
         let trim = self.next.start != 0 || self.next.end != frames;
         let ink = self.ctx.color;
         if trim {
             let mut context = AudioClip::new(self.next.media.clone());
             context.reverse = self.next.reverse;
+            context.warp = self.next.warp.clone();
             if let Some(full) = Waveform::new(&context, self.ctx.clip.len) {
                 full.overview(&p, plot, LINE_STRONG, true);
             }
@@ -268,6 +296,10 @@ impl Panel<'_> {
             );
         }
         p.hline(selected.x_range(), y, Stroke::new(STROKE_WIDTH, TEXT));
+        if self.next.warped().is_some() {
+            self.markers(ui, &p, plot);
+            return;
+        }
         let seconds = frames as f64 / f64::from(self.next.media.sample_rate);
         let divisions = (plot.width() / (ROW_HEIGHT * 2.)).floor().clamp(1., 12.) as u32;
         for i in 0..divisions {

@@ -196,7 +196,15 @@ Timeline imports play once and Scene imports loop. **Locate** on a missing clip 
 
 The command `{"cmd":"add_audio_track","name":"Vocals"}` creates an empty audio track. The musician chooses local files in the window. File paths are never sent through editing commands.
 
-Audio clips play at their recorded pitch in Scenes and on the Timeline. Tempo changes move the beat grid while the recording runs at its original speed. Splitting a placement or starting partway through it preserves the sample position. A loop repeats the trimmed range. A one-shot leaves silence after its last frame.
+With Warp off, audio plays at its recorded pitch and speed even as the beat grid changes. A loop repeats the trimmed range. A one-shot leaves silence after its last frame. Splitting a placement or starting partway through it preserves the playback position.
+
+An import with a clear pulse follows the song tempo automatically. **Warp** in Detail switches this on or off. Check **Original BPM** when the beat sounds too fast or too slow. Type the source tempo or use **½** or **×2** to correct it. Grey ticks mark attacks. Double-click one to pin it, drag the pin to a beat or right-click it to remove it. Adjacent pins stay fixed as you move one.
+
+**Beats** preserves drum attacks. **Tones** suits vocals and bass, and **Texture** uses a longer window for sustained layers. Transpose adjusts semitones and Detune adjusts cents. **Re-pitch** plays like tape, so its pitch follows the tempo and marker spacing. It ignores the tuning controls.
+
+Starting several warped tracks at once can cause clicks with very small audio buffers. For busy sessions, start at 256 frames in Studio and increase the buffer if needed. Very short triggers under 10 ms play as a single tuned grain.
+
+Use `set_audio_warp` to replace the clip’s tempo, tuning and pins together. For example, `{"clip":1,"warp":{"enabled":true,"mode":"beats","bpm":96,"markers":[{"frame":33000,"tick":960}]}}` places source frame 33000 on the second beat. Frames and ticks count from the start of the full file, before trimming or reversing. The two endpoints are implicit. Each pin must advance both positions. Send the same settings with `enabled` set to false to retain them at native speed.
 
 Playback, bounces and stems use the same clip gain, fades, reverse setting and track effects. A bounce at a different sample rate uses the original recording for conversion. A missing recording leaves its clip silent.
 
