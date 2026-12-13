@@ -209,17 +209,19 @@ impl MixPlan {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
             };
-            if let (Some(old), Some(new)) = (&before.chain, &strip.chain) {
+            if let Some(new) = &strip.chain {
                 // A release through a changed MIDI path may reach a different
                 // key. Also keep a pending reset through a plan rebuild.
-                let a = old.midi_path();
+                let old = before.chain.as_ref();
+                let a: &[Stage] = old.map_or(&[], ChainPlan::midi_path);
                 let b = new.midi_path();
-                let changed = (a.len() > 1 || b.len() > 1)
+                // A bypassed synth kept its helper and may have missed key-ups.
+                let changed = (a.is_empty() || a.len() > 1 || b.len() > 1)
                     && !a
                         .iter()
                         .map(|s| s.helper_instance)
                         .eq(b.iter().map(|s| s.helper_instance));
-                let pending = old.status.reset_notes.load(Ordering::Relaxed)
+                let pending = old.is_some_and(|c| c.status.reset_notes.load(Ordering::Relaxed))
                     && a.last()
                         .zip(b.last())
                         .is_some_and(|(a, b)| a.helper_instance == b.helper_instance);
@@ -426,11 +428,18 @@ impl ChainPlan {
             // every stage's events.
             unsafe { write_events(&self.chain, stage.slot, scratch) };
         }
-        if let Some([left, right]) = input {
+        if midi_len == 0 {
             // SAFETY: as above, the app owns the buffers while it is idle.
             let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
-            buffer[0][..cycle.frames].copy_from_slice(&left[..cycle.frames]);
-            buffer[1][..cycle.frames].copy_from_slice(&right[..cycle.frames]);
+            if let Some([left, right]) = input {
+                buffer[0][..cycle.frames].copy_from_slice(&left[..cycle.frames]);
+                buffer[1][..cycle.frames].copy_from_slice(&right[..cycle.frames]);
+            } else {
+                // With the instrument off, let the inserts ring out over silence.
+                for channel in buffer.iter_mut() {
+                    channel[..cycle.frames].fill(0.);
+                }
+            }
         }
         // SAFETY: as above.
         unsafe { write_transport(&self.chain, cycle.transport) };

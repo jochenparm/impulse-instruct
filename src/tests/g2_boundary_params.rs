@@ -52,6 +52,66 @@ fn checkpoint_waits_for_a_committed_knob_then_captures_the_live_preview() {
 }
 
 #[test]
+fn a_bypassed_instrument_keeps_its_patch_and_pending_controls_through_reopen() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let power = |bypass| Command::BypassInstrument {
+        track: TRACK,
+        plugin: SINE.into(),
+        bypass,
+    };
+    let current = rig.handle.view();
+    let original = current.session.project.instrument(TRACK).unwrap();
+    let old = serde_json::to_value(original).unwrap();
+    assert!(old.get("bypass").is_none());
+    assert!(
+        !serde_json::from_value::<crate::model::Instrument>(old)
+            .unwrap()
+            .bypass
+    );
+    rig.submit(vec![power(true)]);
+    rig.sync();
+    let rev = rig
+        .submit(vec![Command::SetParam {
+            track: TRACK,
+            plugin: SINE.into(),
+            id: 1,
+            value: 0.75,
+        }])
+        .rev;
+    let view = rig.handle.view();
+    let instrument = view.session.project.instrument(TRACK).unwrap();
+    assert_eq!(instrument.instance(), original.instance());
+    assert!(instrument.bypass);
+    let states = rig
+        .supervisor
+        .capture_boundary(view.epoch(), rev, CaptureAt::Checkpoint)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .states;
+    assert!(states.contains(&(
+        SlotKey::Instrument { track: TRACK },
+        SINE.into(),
+        sine_state(0.5, 0.0)
+    )));
+    rig.open(view.session.clone(), states);
+    assert!(
+        rig.handle
+            .view()
+            .session
+            .project
+            .instrument(TRACK)
+            .unwrap()
+            .bypass
+    );
+    rig.submit(vec![power(false)]);
+    super::p4::wait_gain(&mut rig, 0.75);
+}
+
+#[test]
 fn checkpoint_keeps_a_bypassed_sound_and_its_knob_value_on_resume_and_reopen() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

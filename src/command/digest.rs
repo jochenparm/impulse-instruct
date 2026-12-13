@@ -111,6 +111,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(plugin) => format!("gave {} the instrument {plugin}", track_name(*track)),
             None => format!("removed the instrument of {}", track_name(*track)),
         },
+        Command::BypassInstrument { track, bypass, .. } => match bypass {
+            true => format!("bypassed the instrument on {}", track_name(*track)),
+            false => format!("restored the instrument on {}", track_name(*track)),
+        },
         Command::SetParam {
             track,
             plugin,
@@ -680,7 +684,11 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             track
                 .instrument
                 .as_ref()
-                .map(|i| format!(", plays {}", i.plugin))
+                .map(|i| if i.bypass {
+                    format!(", instrument {} bypassed", i.plugin)
+                } else {
+                    format!(", plays {}", i.plugin)
+                })
                 .unwrap_or_default(),
             track
                 .midi_out

@@ -87,6 +87,23 @@ fn note(start: u32, len: u32, pitch: u8) -> NoteSpec {
 }
 
 #[test]
+fn a_bypassed_instrument_keeps_a_silent_stem_and_leaves_other_tracks_alone() {
+    let mut session = song(2, a4_all_bar(), Some(0));
+    std::sync::Arc::make_mut(&mut session.project.tracks[0])
+        .instrument
+        .as_mut()
+        .unwrap()
+        .bypass = true;
+    let mut job = job(session, 0, 960, 0.);
+    job.stems = vec![ListenPoint::Track(TRACK)];
+    let Some(rendered) = bounce(&job) else { return };
+    let stem = &rendered.stems[0].1;
+    assert_eq!(stem.len(), rendered.master.len());
+    assert_eq!(first_sound(&left(stem)), None);
+    assert_cosine(&left(&rendered.master), 0, 0.5);
+}
+
+#[test]
 fn a_bounce_starts_on_its_first_tick_and_comes_out_the_same_twice() {
     let job = job(song(1, a4_on_the_second_sixteenth(), None), 0, 1_920, 0.25);
     let Some((helper, plugin)) = fixtures() else {

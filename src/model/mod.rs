@@ -183,6 +183,9 @@ pub struct Instrument {
     #[serde(skip)]
     pub(crate) knob_players: mixer::KnobPlayers,
     pub plugin: String,
+    /// Keep the instrument loaded while its audio and upstream MIDI effects are off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
     /// Explicit values in plugin units, keyed by the plugin's parameter ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<u32, f64>,
@@ -190,7 +193,7 @@ pub struct Instrument {
 
 impl PartialEq for Instrument {
     fn eq(&self, other: &Self) -> bool {
-        self.plugin == other.plugin && self.params == other.params
+        self.plugin == other.plugin && self.bypass == other.bypass && self.params == other.params
     }
 }
 
@@ -201,6 +204,7 @@ impl Instrument {
             installed_at: None,
             knob_players: Default::default(),
             plugin,
+            bypass: false,
             params: BTreeMap::new(),
         }
     }
