@@ -765,6 +765,20 @@ impl ClockStatus {
         self.playing.store(playing, Ordering::Release);
     }
 
+    /// Follow the same audible clock as incoming MIDI. The render head
+    /// can already be in the next take while this one is still playing.
+    pub(crate) fn recording_tick(&self, now: Instant) -> Option<f64> {
+        let (playing, rendered) = self.get();
+        if !playing {
+            return None;
+        }
+        let tick = self
+            .anchor()
+            .filter(|a| a.rate > 0.)
+            .map_or(rendered, |a| a.tick_at(now).max(0.).min(rendered));
+        Some(tick)
+    }
+
     /// Whether it plays, and the song position in ticks.
     pub fn get(&self) -> (bool, f64) {
         let playing = self.playing.load(Ordering::Acquire);
@@ -1985,7 +1999,7 @@ impl Conductor {
                 }
                 if let Some(pass) = &self.session.perf.timeline_pass
                     && let Some(end) = pass.until()
-                    && let (true, tick) = self.shared.clock.get()
+                    && let Some(tick) = self.shared.clock.recording_tick(Instant::now())
                     && tick >= end as f64
                 {
                     if !pass.punch_out || pass.region.is_none_or(|r| pass.tick(r.end) > end) {
@@ -1999,7 +2013,7 @@ impl Conductor {
                 }
                 if let Some(pass) = &self.session.perf.scene_pass
                     && let Some(bar) = pass.new_clip_bar
-                    && let (true, tick) = self.shared.clock.get()
+                    && let Some(tick) = self.shared.clock.recording_tick(Instant::now())
                     && (tick as u64).saturating_sub(pass.start)
                         >= u64::from(crate::midi::record::clip_limit(bar))
                 {
