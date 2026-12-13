@@ -98,13 +98,22 @@ impl Browser {
         ui.allocate_ui(vec2(ui.available_width(), t::ROW_HEIGHT), |ui| {
             if self.audio.job.is_some() {
                 ui.label("Preparing audio…");
-            } else if !self.message.is_empty() {
-                let label = ui
-                    .add(egui::Label::new(&self.message).wrap())
-                    .on_hover_text(&self.message);
+            } else if !self.message.is_empty() || self.audio.locate.is_some() {
+                let message = match &self.audio.locate {
+                    Some(clip) if self.message.is_empty() => {
+                        format!("Choose a recording for “{}”", clip.name)
+                    }
+                    _ => self.message.clone(),
+                };
+                let mut job = egui::text::LayoutJob::simple(
+                    message.clone(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    ui.visuals().text_color(),
+                    ui.available_width(),
+                );
+                job.wrap.max_rows = 2;
+                let label = ui.add(egui::Label::new(job).wrap()).on_hover_text(message);
                 probe::identify(&label, "audio.message");
-            } else if let Some(clip) = &self.audio.locate {
-                ui.label(format!("Choose a recording for “{}”", clip.name));
             } else {
                 ui.weak("Drag onto the Timeline or an empty audio slot");
             }
