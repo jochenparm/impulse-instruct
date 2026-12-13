@@ -138,3 +138,40 @@ impl Directory {
         Ok(Self { path, entries })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn listing_reads_headers_and_never_opens_a_substituted_recording() {
+        let folder = std::env::temp_dir().join(format!("km-audio-rows-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(folder.join("Keys")).unwrap();
+        fs::write(folder.join("ignore.mid"), "not audio").unwrap();
+        let file = folder.join("Bass.WAV");
+        let bytes = crate::audio::capture::wav(&crate::audio::capture::Recording {
+            sample_rate: 48_000,
+            samples: vec![0.5, -0.5],
+        });
+        fs::write(&file, &bytes).unwrap();
+        let listing = Directory::read(folder.clone()).unwrap();
+        let [first, second] = &listing.entries[..] else {
+            panic!("expected folder and recording")
+        };
+        assert_eq!(first.name, "Keys");
+        assert_eq!(second.name, "Bass.WAV");
+        assert_eq!(second.detail.as_deref(), Some("48 kHz · 0.00 s"));
+        assert!(second.source.read(48000).is_ok());
+        fs::rename(&file, folder.join("old.wav")).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(
+            second
+                .source
+                .read(48000)
+                .is_err_and(|e| e.contains("changed"))
+        );
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}

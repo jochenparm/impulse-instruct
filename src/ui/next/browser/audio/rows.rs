@@ -54,28 +54,61 @@ impl Browser {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - t::BUTTON_HEIGHT - ui.spacing().item_spacing.x)
                 .max(t::BUTTON_HEIGHT);
-            let path = ui.add(
-                egui::TextEdit::singleline(&mut self.audio.path)
-                    .desired_width(width)
-                    .hint_text("Folder"),
-            );
-            probe::identify(&path, "audio.path");
+            let mut enter = false;
+            if self.audio.editing_path || folder.is_none() {
+                let path = ui.add(
+                    egui::TextEdit::singleline(&mut self.audio.path)
+                        .desired_width(width)
+                        .hint_text("Folder"),
+                );
+                probe::identify(&path, "audio.path");
+                if path.gained_focus() {
+                    self.audio.editing_path = true;
+                }
+                enter = path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    && let Some(shown) = &folder
+                {
+                    self.audio.path = shown.path.to_string_lossy().into_owned();
+                    self.audio.editing_path = false;
+                }
+            } else if let Some(shown) = &folder {
+                let name = shown
+                    .path
+                    .file_name()
+                    .unwrap_or(shown.path.as_os_str())
+                    .to_string_lossy();
+                let button = egui::Button::new((Icon::Folder.text(), name.as_ref())).truncate();
+                let crumb = ui
+                    .add_sized([width, t::BUTTON_HEIGHT], button)
+                    .on_hover_text(format!(
+                        "{}\nClick to enter another path",
+                        shown.path.display()
+                    ));
+                probe::identify(&crumb, "audio.directory");
+                if kit::clicked_on(&crumb, shown.path.clone()) {
+                    self.audio.editing_path = true;
+                }
+            }
             let go = kit::icon_action(ui, "audio.go", "Open folder", Icon::Refresh);
-            if go.clicked() || path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if go.clicked() || enter {
                 self.browse(engine, self.audio.path.clone().into());
             }
         });
-        if let Some(clip) = &self.audio.locate {
-            ui.label(format!("Choose a recording for “{}”", clip.name));
-        } else {
-            ui.weak("Drag onto the Timeline or an empty audio slot");
-        }
-        if self.audio.job.is_some() {
-            ui.label("Preparing audio…");
-        }
-        if !self.message.is_empty() {
-            probe::identify(&ui.label(&self.message), "audio.message");
-        }
+        ui.allocate_ui(vec2(ui.available_width(), t::ROW_HEIGHT), |ui| {
+            if self.audio.job.is_some() {
+                ui.label("Preparing audio…");
+            } else if !self.message.is_empty() {
+                let label = ui
+                    .add(egui::Label::new(&self.message).wrap())
+                    .on_hover_text(&self.message);
+                probe::identify(&label, "audio.message");
+            } else if let Some(clip) = &self.audio.locate {
+                ui.label(format!("Choose a recording for “{}”", clip.name));
+            } else {
+                ui.weak("Drag onto the Timeline or an empty audio slot");
+            }
+        });
         if self.audio.listing.is_some() {
             ui.spinner();
             return true;
@@ -201,18 +234,26 @@ impl Browser {
             })
             .response;
         if badge_width > 0.0 {
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(t::HAIRLINE, t::LINE_STRONG))
-                .corner_radius(t::RADIUS_MARKER)
-                .inner_margin(t::SPACE_XS as i8)
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(badge)
-                            .monospace()
-                            .size(t::CAPTION)
-                            .color(t::TEXT_MUTED),
-                    );
-                });
+            let (badge_rect, _) = ui.allocate_exact_size(
+                vec2(
+                    badge_width - ui.spacing().item_spacing.x,
+                    t::CAPTION + t::SPACE_SM,
+                ),
+                egui::Sense::hover(),
+            );
+            ui.painter().rect_stroke(
+                badge_rect,
+                t::RADIUS_MARKER,
+                egui::Stroke::new(t::HAIRLINE, t::LINE_STRONG),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::monospace(t::CAPTION),
+                t::TEXT_MUTED,
+            );
         }
         let sense = if locate.is_some() {
             egui::Sense::click()

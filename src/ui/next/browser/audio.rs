@@ -18,6 +18,7 @@ pub(super) struct Files {
     pub(super) open: bool,
     pub(super) requested: bool,
     path: String,
+    editing_path: bool,
     folder: Option<Arc<Directory>>,
     listing: Option<Job<Arc<Directory>>>,
     locate: Option<Arc<Clip>>,
@@ -58,6 +59,7 @@ impl Browser {
         self.stop(engine);
         self.message.clear();
         self.audio.path = path.to_string_lossy().into_owned();
+        self.audio.editing_path = false;
         self.audio.folder = None;
         self.audio.listing = Some(Job::spawn("Read audio folder", move || {
             Directory::read(path).map(Arc::new)

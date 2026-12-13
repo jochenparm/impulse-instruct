@@ -127,9 +127,9 @@ In **Timeline → Arrange → Tempo changes**, choose a bar and BPM, enable **Ra
 
 Use **Arrange → Meter changes** to set or remove a time signature from bar 2 onward. The meter lane shows where each signature begins. Bar 1 uses the project signature. Agents and the API use `set_meter_change`. The clip editor counts bars and beats from the selected placement or song section. A clip outside a song uses the project signature. Bar-line edits, jam sections, song slots, Link and plugin transport follow the playing song’s bars. MIDI export includes meter changes, and inserting or deleting time keeps them on their bars.
 
-To write a stereo master WAV, open the **Browser**, select **Files → Audio export**, then expand **Export audio**. Choose a tick range or the end of the arrangement, set the sample rate and tail, and select any track or bus stems. **Export WAV** runs in the background and shows the destination when it finishes. Each export gets its own folder under `~/.kapellmeister/exports/`.
+To write a stereo master WAV, open the **Browser**, select **Files → Project & MIDI → Audio export**, then expand **Export audio**. Choose a tick range or the end of the arrangement, set the sample rate and tail, and select any track or bus stems. **Export WAV** runs in the background and shows the destination when it finishes. Each export gets its own folder under `~/.kapellmeister/exports/`.
 
-In **Browser → Files → MIDI files**, enter a `.mid` path and choose **Import** or **Export**. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
+In **Browser → Files → Project & MIDI → MIDI files**, enter a `.mid` path and choose **Import** or **Export**. Import adds editable tracks for the file's MIDI channels. Export writes the linear placements. An untouched file round-trips byte for byte. After edits, unedited notes, controllers, tempo changes, text, SysEx and release velocities retain their file data. When event times cannot share a MIDI time division exactly, export reports the conflict.
 
 ## Working with the Producer
 
@@ -189,6 +189,12 @@ The Producer and players can look up hardware controls by name with `list_device
 To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/network-midi.md).
 
 ## Audio playback
+
+Open **Browser → Files** to browse WAV, AIFF and FLAC recordings. Click a folder to open it, **Up** to go to its parent, or the current folder name to type another path. The round button previews a file through the master output. Drag a file to the space under the last Timeline track to create an audio track, onto an existing audio lane to place it at the pointed bar, or into an empty audio slot in Scenes. The project keeps its own copy. One Undo removes the entire drop.
+
+Timeline imports play once and Scene imports loop. **Locate** on a missing clip opens the file list to choose a recording. Matching content restores every use of that source. Choosing different content asks before changing just the selected clip. Undo reverses that replacement.
+
+The command `{"cmd":"add_audio_track","name":"Vocals"}` creates an empty audio track. The musician chooses local files in the window. File paths are never sent through editing commands.
 
 Audio clips play at their recorded pitch in Scenes and on the Timeline. Tempo changes move the beat grid while the recording runs at its original speed. Splitting a placement or starting partway through it preserves the sample position. A loop repeats the trimmed range. A one-shot leaves silence after its last frame.
 
