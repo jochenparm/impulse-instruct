@@ -5,7 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{MAX_CLIP_TICKS, NoteSpec, Refusal, check, invalid, make_note, sort_notes};
-use crate::model::{Clip, ClipId, Comp, MidiEvent, Note, Pick, Take, TakeId};
+use crate::model::{
+    Clip, ClipId, Comp, MidiEvent, MidiLane, MidiPoint, MidiShape, Note, Pick, Take, TakeId,
+};
 
 #[cfg(test)]
 mod tests;
@@ -142,7 +144,7 @@ pub(super) fn delete(clip: &Clip, take: TakeId) -> Result<Clip, Refusal> {
 fn update(clip: &Clip, comp: Comp) -> Result<Clip, Refusal> {
     let (mut notes, midi) =
         assemble(&comp, clip.len, usize::MAX, usize::MAX).map_err(Refusal::Invalid)?;
-    // A held edit for yesterday's comp must never address a different note after flattening.
+    // A held edit must not address a different note after flattening.
     let mut next = clip.next_note;
     for n in &mut notes {
         n.id = next;
@@ -207,7 +209,43 @@ fn assemble(
     }
     sort_notes(&mut notes);
     midi.sort_unstable_by_key(MidiEvent::order);
+    release_cuts(comp, len, &mut midi);
     Ok((notes, midi))
+}
+
+/// A cut can discard the pedal-up or centred wheel that ended a gesture.
+/// Preserve a value from the incoming pass, including at the loop seam.
+fn release_cuts(comp: &Comp, len: u32, events: &mut Vec<MidiEvent>) {
+    if comp.picks.is_empty() || events.is_empty() {
+        return;
+    }
+    let before = events.len();
+    for (lane, points) in MidiEvent::lanes(events) {
+        let threshold = match lane {
+            MidiLane::PitchBend => 1,
+            MidiLane::Control { controller } if crate::model::routing::is_pedal(controller) => 64,
+            _ => continue,
+        };
+        for r in comp.ranges(len) {
+            let end = points.partition_point(|p| p.tick < r.to);
+            let Some(p) = points[..end].last() else {
+                continue;
+            };
+            if p.tick < r.from || p.value.abs() < threshold {
+                continue;
+            }
+            let (tick, next) = if r.to == len { (0, 0) } else { (r.to, end) };
+            if points.get(next).is_none_or(|p| p.tick != tick) {
+                events.push(MidiEvent {
+                    lane,
+                    point: MidiPoint::new(tick, 0, MidiShape::Step),
+                });
+            }
+        }
+    }
+    if before != events.len() {
+        events.sort_unstable_by_key(MidiEvent::order);
+    }
 }
 
 pub(super) fn check(clip: &Clip, comp: &Comp) -> Result<(), String> {
