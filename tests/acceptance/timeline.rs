@@ -61,7 +61,7 @@ fn ci_timeline_track_handles() {
         app.until(&format!("the track applies {field}"), 5., |a| {
             let p = a.get("/api/project").1;
             let applied = match field {
-                "arm" => p["performance"]["record"] == 0,
+                "arm" => p["performance"]["arming"]["tracks"] == serde_json::json!([0]),
                 "lock" => p["project"]["locks"] == json!([{"kind":"track","id":0}]),
                 _ => p["project"]["tracks"][0]["mix"][field] == true,
             };

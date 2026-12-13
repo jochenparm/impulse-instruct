@@ -526,11 +526,18 @@ impl Stage<'_> {
 
     fn performer(&self, ui: &mut Ui) {
         let session = &self.view.session;
-        let armed = session.perf.record.and_then(|id| session.project.track(id));
-        let state = armed.map_or_else(
-            || "No track armed".into(),
-            |track| format!("{} armed", track.name),
-        );
+        let mut armed = session
+            .project
+            .tracks
+            .iter()
+            .filter(|t| session.perf.armed(t.id));
+        let state = match armed.next() {
+            None => "No track armed".into(),
+            Some(first) => match armed.count() {
+                0 => format!("{} armed", first.name),
+                n => format!("{} tracks armed", n + 1),
+            },
+        };
         ui.allocate_ui_with_layout(
             vec2(ui.available_size_before_wrap().x, t::BUTTON_HEIGHT),
             Layout::right_to_left(Align::Center),

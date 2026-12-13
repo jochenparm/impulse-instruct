@@ -259,3 +259,166 @@ fn play_and_record(opts: Opts, instrument: &str) {
     });
     assert!(note_events(&app, TRACK_CLIENT, armed as i32, "out", 72).is_empty());
 }
+
+#[test]
+#[ignore = "drives two armed scene cells from a keyboard on the private display"]
+fn ci_record_scene_slots() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    cmd(
+        &app,
+        json!({"cmds":[
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_track","name":"Voice"},
+            {"cmd":"add_scene","name":"Build"}
+        ]}),
+    );
+    let keyboard = Keyboard::open();
+    let click = |id: &str| app.click(&app.by_id(id));
+    let selected = |id: &str| {
+        app.until(id, 5., |a| {
+            (a.tree().by_id(id)?.toggled == Some(true)).then_some(())
+        })
+    };
+    app.mixer();
+    click("scenes.cell.2.1.select");
+    selected("scenes.cell.2.1.select");
+    app.key("shift+F9");
+    app.by_id("transport.record_arm");
+    assert_eq!(get(&app, "/api/project")["performance"]["playing"], false);
+    app.shot("record-no-arms");
+    click("transport.record_arm");
+    selected("mixer.track.1.arm");
+    click("mixer.track.0.arm");
+    selected("mixer.track.0.arm");
+    let receiver =
+        i32::try_from(get(&app, "/api/midi/routes")["client"].as_i64().unwrap()).unwrap();
+    let source = app.until("keyboard input ready", 5., |app| {
+        if !keyboard.subscribed_by(receiver) {
+            return None;
+        }
+        let ports = get(app, "/api/midi/routes");
+        let p = ports["ports"]
+            .as_array()?
+            .iter()
+            .find(|p| p["client"] == keyboard.addr.client && p["port"] == keyboard.addr.port)?;
+        Some(p["name"].as_str()?.to_owned())
+    });
+    click("transport.record_settings");
+    click("record.grid.240");
+    selected("record.grid.240");
+    click("record.input.1");
+    click(&format!("record.source.1.{source}"));
+    app.until("one named input and one free", 5., |a| {
+        let state = get(a, "/api/project");
+        let armed = &state["performance"]["arming"];
+        (armed["inputs"]["1"]["name"] == source
+            && armed["inputs"]["0"].is_null()
+            && armed["tracks"] == json!([0, 1]))
+        .then_some(())
+    });
+    app.shot("record-inputs");
+    app.key("shift+F9");
+    selected("record.grid.240");
+    assert_eq!(
+        get(&app, "/api/project")["performance"]["playing"],
+        false,
+        "shortcut started a take while changing inputs"
+    );
+    app.key("Escape");
+    click("transport.count_in");
+    click("transport.count_in.1");
+    app.until("one bar before recording", 5., |a| {
+        (a.tree().by_id("transport.count_in")?.value.as_deref() == Some("1 bar")).then_some(())
+    });
+    app.key("shift+F9");
+    app.until("both cells count with the transport", 5., |a| {
+        let tree = a.tree();
+        tree.by_id("transport.count_in.progress")?;
+        for track in 0..2 {
+            if tree
+                .by_id(&format!("scenes.cell.2.{track}.recording"))?
+                .name()?
+                != "Count-in"
+            {
+                return None;
+            }
+        }
+        Some(())
+    });
+    keyboard.note_to(receiver, 59, 90, 120);
+    wait_for_release(&app, &keyboard, 59, 90);
+    app.shot("record-count-in");
+    app.until("cells recording after the count", 5., |a| {
+        let t = a.tree();
+        (t.by_id("scenes.cell.2.1.recording")?.name()? == "Recording"
+            && t.by_id("transport.position")?.name()? != "1.1.000")
+            .then_some(())
+    });
+    keyboard.bend_to(keyboard.subscriber(receiver).unwrap(), 1234);
+    for pitch in [61, 64] {
+        keyboard.note_to(receiver, pitch, 91, 150);
+        wait_for_release(&app, &keyboard, pitch, 91);
+    }
+    app.until("two notes drawn in each cell", 5., |a| {
+        let t = a.tree();
+        for track in 0..2 {
+            if t.by_id(&format!("scenes.cell.2.{track}.recording"))?
+                .value
+                .as_deref()?
+                != "2 notes"
+            {
+                return None;
+            }
+        }
+        Some(())
+    });
+    app.shot("record-notes");
+    cmd(&app, json!({"cmd":"add_track","name":"Chords"}));
+    click("transport.stop");
+    let recorded = app.until("both takes assigned", 5., |a| {
+        let s = get(a, "/api/project");
+        (s["performance"]["playing"] == false
+            && s["project"]["scenes"][0]["clips"].as_object()?.len() == 2)
+            .then_some(s)
+    });
+    for track in 0..2 {
+        let clip = recorded_take(&recorded, track).unwrap();
+        assert_eq!(
+            recorded["project"]["scenes"][0]["clips"][track.to_string()],
+            clip["id"]
+        );
+        assert_eq!(clip["midi"][0]["value"], 1234);
+        let notes = clip["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        for (note, key) in notes.iter().zip([61, 64]) {
+            assert_eq!(note["pitch"], key);
+            assert_eq!(note["start"].as_u64().unwrap() % 240, 0);
+        }
+    }
+    app.key("ctrl+z");
+    app.until(
+        "one Undo removes both takes, keeping the other edit and arms",
+        5.,
+        |a| {
+            let s = get(a, "/api/project");
+            (s["project"]["tracks"][2]["name"] == "Chords"
+                && s["performance"]["arming"]["tracks"] == json!([0, 1])
+                && (0..2).all(|i| recorded_take(&s, i).is_none()))
+            .then_some(())
+        },
+    );
+    app.key("ctrl+shift+z");
+    app.until("Redo restores both cells", 5., |a| {
+        let s = get(a, "/api/project");
+        (s["project"]["scenes"] == recorded["project"]["scenes"]
+            && s["project"]["tracks"] == recorded["project"]["tracks"])
+            .then_some(())
+    });
+    app.resize(800, 500);
+    click("transport.record_settings");
+    selected("record.grid.240");
+    click("record.replace");
+    selected("record.replace");
+    app.shot("record-settings-small");
+}

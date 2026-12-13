@@ -268,6 +268,13 @@ impl Mixer<'_> {
                 } else {
                     t::SPACE_XL
                 };
+                let perf = &self.view.session.perf;
+                let show_inputs = !perf.arming.tracks.is_empty();
+                let top = if show_inputs {
+                    top + t::CAPTION + t::SPACE_SM
+                } else {
+                    top
+                };
                 let fixed = top + t::BUTTON_HEIGHT + t::SPACE_XL + t::SPACE_XS * 3.0;
                 let fader = (controls.height() - fixed)
                     .max(t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
@@ -277,6 +284,18 @@ impl Mixer<'_> {
                 };
                 let top_rect = section(ui, top);
                 let mut first = child(ui, "sends", top_rect, top_rect);
+                if let Channel::Track(tr) = channel
+                    && perf.arming.tracks.contains(&tr.id)
+                {
+                    let source = super::super::transport::input_name(perf.arming.input(tr.id));
+                    let row = first.add(
+                        egui::Label::new(
+                            RichText::new(source).size(t::CAPTION).color(t::METER_CLIP),
+                        )
+                        .truncate(),
+                    );
+                    named(row, &format!("{base}.input")).on_hover_text(source);
+                }
                 match channel {
                     Channel::Track(tr) if has_buses => self.sends(&mut first, tr, accent),
                     Channel::Bus(b) => {
@@ -582,6 +601,19 @@ impl TrackControls<'_> {
                 icon,
                 state,
             );
+            if icon == Icon::Arm
+                && (state
+                    || ui.data(|d| {
+                        d.get_temp::<bool>(egui::Id::unique("record.arm_hint"))
+                            .unwrap_or_default()
+                    }))
+            {
+                ui.painter().circle_stroke(
+                    response.rect.center(),
+                    response.rect.width() * 0.5 - t::STROKE_WIDTH,
+                    egui::Stroke::new(t::STROKE_WIDTH, t::METER_CLIP),
+                );
+            }
             kit::clicked_on(
                 &response,
                 (self.view.epoch(), Owner::Track(tr.clone()), state),
@@ -593,12 +625,13 @@ impl TrackControls<'_> {
         if toggle("solo", "Solo", Icon::Solo, tr.mix.solo) {
             self.mix("Solo track", None, None, None, Some(!tr.mix.solo));
         }
-        let armed = self.view.session.perf.record == Some(tr.id);
+        let armed = self.view.session.perf.armed(tr.id);
         if toggle("arm", "Arm", Icon::Arm, armed) {
             self.submit(
                 "Arm recording",
-                Command::Record {
-                    track: (!armed).then_some(tr.id),
+                Command::ArmTrack {
+                    track: tr.id,
+                    armed: !armed,
                 },
             );
         }

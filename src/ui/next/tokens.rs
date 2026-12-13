@@ -98,6 +98,9 @@ pub const SHORTCUT_COLUMN_WIDTH: f32 = 345.0;
 pub const SHORTCUT_ROW_HEIGHT: f32 = 28.0;
 pub const LAUNCH_WIDTH: f32 = 88.0;
 pub const SHORTCUT_SCRIM: Color32 = Color32::from_black_alpha(170);
+/// Move the recording group up a row before it can crowd out the meter.
+pub const RECORD_INLINE_WIDTH: f32 = 960.0;
+
 pub const ASK_WIDTH: f32 = 540.0;
 /// The ask line's least width: hold-to-talk, a cancel and a field to type in.
 pub const ASK_MIN_WIDTH: f32 = 300.0;

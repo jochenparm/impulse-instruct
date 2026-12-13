@@ -234,9 +234,14 @@ impl Shell {
                 ui.add_space(spare);
             }
             ui.add_space(t::SPACE_LG);
-            let tiles = self
-                .transport
-                .show(ui, &self.workspace.handle, view, split.tiles);
+            let tiles = self.transport.show(
+                ui,
+                &self.workspace.handle,
+                view,
+                split.tiles,
+                &self.workspace.selection,
+                self.window.view,
+            );
             (card.inner, spare, tiles)
         });
         let ((card, spare, tiles), drawn) = (left.inner, left.response.rect);
