@@ -3,8 +3,8 @@
 use super::automation::Lag;
 use super::meter::Meter;
 use super::mix::{ChainPlan, GroupSend};
-use crate::model::InsertId;
-use crate::model::{Project, StripRef};
+use crate::model::mixer::InsertInstance;
+use crate::model::{Insert, InsertId, Project, StripRef};
 use km_ipc::shm::MAX_FRAMES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,7 +19,9 @@ pub(super) enum Node {
 /// previous block. A late destination must never race a new source block.
 pub(super) struct Key {
     pub insert: InsertId,
-    pub source: Option<StripRef>,
+    source: Option<StripRef>,
+    sender: Option<Arc<()>>,
+    receiver: InsertInstance,
     pub delay: usize,
     pub meter: Arc<Meter>,
     pub block: [Vec<f32>; 2],
@@ -27,10 +29,18 @@ pub(super) struct Key {
 }
 
 impl Key {
-    pub fn new(insert: InsertId, source: Option<StripRef>) -> Self {
+    pub fn new(project: &Project, insert: &Insert) -> Self {
+        let source = insert.sidechain.filter(|k| k.enabled).map(|k| k.source);
+        let sender = source.and_then(|id| match id {
+            StripRef::Track { track } => Some(project.track(track)?.allocation.clone()),
+            StripRef::Bus { bus } => Some(project.bus(bus)?.allocation.clone()),
+            StripRef::Master => None,
+        });
         Self {
-            insert,
+            insert: insert.id,
             source,
+            sender,
+            receiver: insert.instance(),
             delay: 0,
             meter: Arc::default(),
             block: [vec![0.; MAX_FRAMES], vec![0.; MAX_FRAMES]],
@@ -59,10 +69,14 @@ impl Key {
     }
 
     pub fn adopt(&mut self, old: &mut [Self]) {
-        if let Some(key) = old
-            .iter_mut()
-            .find(|k| k.insert == self.insert && k.source == self.source)
-        {
+        // Undo can reuse either ID while samples are still in flight.
+        let Some(sender) = &self.sender else { return };
+        if let Some(key) = old.iter_mut().find(|k| {
+            k.insert == self.insert
+                && k.source == self.source
+                && k.receiver == self.receiver
+                && k.sender.as_ref().is_some_and(|s| Arc::ptr_eq(s, sender))
+        }) {
             self.line.adopt(&mut key.line);
         }
     }
