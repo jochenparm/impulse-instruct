@@ -2738,12 +2738,12 @@ impl State {
 
     /// An editor can survive bypass or the loss of its track's source. Once
     /// its last audible plan and block have retired, give its DSP worker the
-    /// pending controls without audio. A preset load needs the same barrier.
-    fn service_inactive_controls(&mut self, view: &View, loading: Option<SlotKey>) {
+    /// pending controls without audio. Saving or loading a patch needs the same barrier.
+    fn service_inactive_controls(&mut self, view: &View, target: Option<SlotKey>) {
         let project = &view.session.project;
         let destination = (view.epoch(), view.cursor_revision);
         for (key, slot) in &mut self.slots {
-            if (!slot.editor && loading != Some(*key))
+            if (!slot.editor && target != Some(*key))
                 || slot.state != SlotState::Running
                 || slot.parameters.project_applied()
                 || slot.cursor != view.cursor_revision
@@ -2997,6 +2997,21 @@ impl State {
         }
     }
 
+    /// A library patch, unlike a checkpoint, has no project overrides to apply later.
+    fn capture_bypassed_sound(
+        &mut self,
+        view: &View,
+        key: SlotKey,
+        sealed: bool,
+    ) -> Result<Vec<u8>, String> {
+        if sealed || view.closing_since.is_some() {
+            return Err("The project is closing or switching. Try again once it is ready.".into());
+        }
+        self.wait_for_project_params(view, Some(key))?;
+        let slot = self.slots.get_mut(&key).ok_or_else(|| not_found(key))?;
+        slot.capture(CaptureMode::BestEffort)
+    }
+
     fn change_state(
         &mut self,
         view: &View,
@@ -3163,6 +3178,9 @@ impl State {
                         Err("the instrument was replaced before its sound could be read".into())
                     }
                     Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
+                    Some(_) if expected.is_some() && key.bypassed(&view.session.project) => {
+                        self.capture_bypassed_sound(&view, key, sealed)
+                    }
                     Some(slot) if slot.state == SlotState::Running => slot.capture(if sealed {
                         CaptureMode::Boundary
                     } else {
