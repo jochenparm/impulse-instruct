@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use crate::agent::sounds::{HEARD, Sound, Sounds, Source, audition_notes};
 use crate::command::{At, Author, Command, Transaction};
 use crate::conductor;
-use crate::engine::bounce::{Patch, render_phrase};
+use crate::engine::bounce::{Audition, Patch, render_audition};
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::{PluginChange, Supervisor};
 use crate::model::{Project, Track, TrackId};
@@ -273,13 +273,58 @@ pub fn preview(
             Source::State(state) => Patch::State(state),
             Source::Preset(preset) => Patch::Preset(preset),
         };
-        let notes = audition_notes();
-        let frames = render_phrase(&sound.plugin, patch, notes, HEARD, rate, &helper, &registry)?;
-        Ok(Preview {
-            waveform: waveform(&frames, WAVEFORM),
-            frames: frames.into(),
-            sample_rate: rate,
-        })
+        let phrase = Audition {
+            plugin: &sound.plugin,
+            patch,
+            effect: None,
+        };
+        audition(phrase, rate, &helper, &registry)
+    })
+}
+
+/// Play an instrument's default patch. For an effect, pass the selected
+/// track's instrument as the source for a new, independent chain.
+pub(crate) fn preview_plugin(
+    registry: &Registry,
+    helper: &Path,
+    key: &str,
+    source: Option<&str>,
+    rate: u32,
+) -> Job<Preview> {
+    let (registry, helper) = (registry.clone(), helper.to_path_buf());
+    let (key, source) = (key.to_owned(), source.map(str::to_owned));
+    Job::spawn("preview plugin", move || {
+        let entry = registry
+            .get(&key)
+            .ok_or_else(|| format!("{key} is not installed here"))?;
+        let (plugin, effect) = if entry.desc.is_instrument {
+            (key.as_str(), None)
+        } else {
+            let instrument = source
+                .as_deref()
+                .ok_or("Select a track with an instrument to preview an effect.")?;
+            (instrument, Some(key.as_str()))
+        };
+        let phrase = Audition {
+            plugin,
+            patch: Patch::Default,
+            effect,
+        };
+        audition(phrase, rate, &helper, &registry)
+    })
+}
+
+fn audition(
+    phrase: Audition<'_>,
+    rate: u32,
+    helper: &Path,
+    registry: &Registry,
+) -> Result<Preview, String> {
+    let frames = render_audition(phrase, audition_notes(), HEARD, rate, helper, registry)?;
+    Ok(Preview {
+        waveform: waveform(&frames, WAVEFORM),
+        frames: frames.into(),
+        sample_rate: rate,
     })
 }
 

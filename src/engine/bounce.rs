@@ -34,7 +34,7 @@ use super::supervisor::{self, Config, ListenPoint, Seed, SlotKey, SlotState, Sup
 use super::{Engine, plan_rings};
 use crate::command::{At, Author, Command, NoteSpec, Session, Transaction, apply_tx};
 use crate::conductor::{self, Handle};
-use crate::model::{PPQ, Project, TrackId};
+use crate::model::{PPQ, Project, StripRef, TrackId};
 use crate::sequencer::render::{FRAME_EPSILON, samples_between, ticks_per_sample};
 
 /// Frames each block renders.
@@ -421,11 +421,40 @@ pub fn render_phrase(
     helper: &Path,
     registry: &Registry,
 ) -> Result<Vec<[f32; 2]>, String> {
+    let sound = Audition {
+        plugin,
+        patch,
+        effect: None,
+    };
+    render_audition(sound, notes, seconds, sample_rate, helper, registry)
+}
+
+/// A library audition uses a private instrument and, optionally, one effect.
+/// The live project's helpers and their parameter banks are never borrowed.
+pub(crate) struct Audition<'a> {
+    pub plugin: &'a str,
+    pub patch: Patch<'a>,
+    pub effect: Option<&'a str>,
+}
+
+pub(crate) fn render_audition(
+    sound: Audition<'_>,
+    notes: Vec<NoteSpec>,
+    seconds: f32,
+    sample_rate: u32,
+    helper: &Path,
+    registry: &Registry,
+) -> Result<Vec<[f32; 2]>, String> {
+    let Audition {
+        plugin,
+        patch,
+        effect,
+    } = sound;
     if !(seconds.is_finite() && seconds > 0.0 && seconds <= 60.0) {
         return Err(format!("a phrase of {seconds} s is not between 0 and 60 s"));
     }
     let track = TrackId(0);
-    let setup = Transaction {
+    let mut setup = Transaction {
         author: Author::User,
         label: "Phrase".into(),
         at: At::Now,
@@ -447,6 +476,27 @@ pub fn render_phrase(
             },
         ],
     };
+    if let Some(key) = effect {
+        let entry = registry
+            .get(key)
+            .ok_or_else(|| format!("{key} is not installed here"))?;
+        if entry.desc.is_instrument {
+            return Err(format!("{} is not an effect", entry.desc.name));
+        }
+        setup.cmds.push(if entry.desc.is_midi_effect {
+            Command::AddMidiEffect {
+                track,
+                plugin: key.into(),
+                at: None,
+            }
+        } else {
+            Command::AddInsert {
+                strip: StripRef::Track { track },
+                plugin: key.into(),
+                at: None,
+            }
+        });
+    }
     let session = apply_tx(Session::default(), &setup, 0)
         .map_err(|e| e.to_string())?
         .session;

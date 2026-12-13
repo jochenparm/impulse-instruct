@@ -384,6 +384,43 @@ fn the_waveform_shows_where_a_phrase_is_loud_however_short() {
     assert_eq!(library::waveform(&[], 2), [0.0, 0.0]);
 }
 
+#[test]
+fn plugin_auditions_play_a_private_phrase_through_the_chosen_chain() {
+    use super::engine_tests::{DELAY, OCTAVE, delay_entry, octave_entry};
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let registry = Registry::with(vec![
+        sine_entry(plugin.clone()),
+        octave_entry(plugin.clone()),
+        delay_entry(plugin),
+    ]);
+    let audition = |key, instrument| {
+        library::preview_plugin(&registry, &helper, key, instrument, 48_000)
+            .wait(Duration::from_secs(60))
+            .expect("preview completed")
+    };
+    assert!(audition(DELAY, None).unwrap_err().contains("instrument"));
+    // The first note is C3 for 0.875 seconds. Count its positive crossings
+    // over the first 0.75 s to distinguish a real MIDI effect from a dry preview.
+    for (key, source, hz) in [
+        (SINE, None, 130.81),
+        (DELAY, Some(SINE), 130.81),
+        (OCTAVE, Some(SINE), 261.63),
+    ] {
+        let preview = audition(key, source).unwrap();
+        assert_eq!(preview.frames.len(), 96_000);
+        let crossings = preview.frames[..36_000]
+            .windows(2)
+            .filter(|pair| pair[0][0] <= 0.0 && pair[1][0] > 0.0)
+            .count();
+        assert!(
+            (crossings as f64 - hz * 0.75).abs() <= 1.0,
+            "{key} had {crossings} crossings"
+        );
+    }
+}
+
 /// A kept sound at gain 0.75 and the test instrument's Quiet preset, at
 /// 0.25, through the test instrument in a helper of their own: neither
 /// sounds like its default gain, 0.5.  The phrase's notes have velocity
