@@ -3,7 +3,7 @@ use crate::{
     command::{At, Author, Command, Refusal, Transaction},
     conductor::{Done, Handle, View},
     library::Destination,
-    model::{Arming, PPQ, RecordInput, SceneId, ScenePass, TrackId},
+    model::{Arming, PPQ, RecordInput, SceneId, ScenePass, TimelinePass, TimelineRecord, TrackId},
     ui::{
         next::{
             kit::{self, icon::Icon, shortcuts::RECORD},
@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub(in crate::ui::next) struct Bar {
     pending: Option<Receiver<Result<Done, Refusal>>>,
     notice: Option<String>,
+    timeline_hint: bool,
     input: Option<Destination>,
 }
 
@@ -33,6 +34,9 @@ struct Target {
     single: Option<TrackId>,
     arming: Arming,
     pass: Option<Arc<ScenePass>>,
+    timeline: Option<Arc<TimelinePass>>,
+    range: Option<(crate::model::LoopRegion, bool)>,
+    lanes: Vec<Arc<crate::model::Track>>,
 }
 
 impl PartialEq for Target {
@@ -47,6 +51,14 @@ impl PartialEq for Target {
         self.single == other.single
             && self.arming == other.arming
             && same(self.pass.as_ref(), other.pass.as_ref())
+            && same(self.timeline.as_ref(), other.timeline.as_ref())
+            && self.range == other.range
+            && self.lanes.len() == other.lanes.len()
+            && self
+                .lanes
+                .iter()
+                .zip(&other.lanes)
+                .all(|(a, b)| a.timeline == b.timeline)
             && same(
                 self.scene.as_ref().map(|(_, a)| a),
                 other.scene.as_ref().map(|(_, a)| a),
@@ -83,8 +95,51 @@ impl Target {
             single: perf.record,
             arming: perf.arming.clone(),
             pass: perf.scene_pass.clone(),
+            timeline: perf.timeline_pass.clone(),
+            range: project.loop_region.map(|r| (r, project.loop_disabled)),
+            lanes: project
+                .tracks
+                .iter()
+                .filter(|t| perf.armed(t.id))
+                .cloned()
+                .collect(),
         }
     }
+}
+
+fn record_button(ui: &mut Ui, timeline: bool, active: bool, enabled: bool) -> egui::Response {
+    let (id, name) = if timeline {
+        ("transport.record_timeline", "Record on the Timeline")
+    } else {
+        ("transport.record_scene", "Record in Scenes")
+    };
+    let name = if active { "Finish recording" } else { name };
+    let button = ui
+        .add_enabled_ui(enabled, |ui| {
+            kit::selection(ui, id, name, "".into(), active)
+        })
+        .inner
+        .on_hover_text(name);
+    let center = button.rect.center();
+    let color = if enabled {
+        t::METER_CLIP
+    } else {
+        t::TEXT_MUTED
+    };
+    if !timeline {
+        ui.painter().rect_stroke(
+            egui::Rect::from_center_size(center, Vec2::splat(t::ICON_SIZE)),
+            t::RADIUS_MARKER,
+            Stroke::new(t::STROKE_WIDTH, color),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().circle_filled(
+        center,
+        if timeline { t::SPACE_SM } else { t::SPACE_XS },
+        color,
+    );
+    button
 }
 
 impl Bar {
@@ -114,7 +169,7 @@ impl Bar {
         handle: &Handle,
         view: &View,
         selection: &EditSelection,
-        page: state::View,
+        (page, options): (state::View, TimelineRecord),
     ) {
         let mut notify = false;
         if let Some(message) = handle.shared().recording.take_notice() {
@@ -139,25 +194,21 @@ impl Bar {
             (Some(Cursor::Scene(_, id)), _) | (_, Some(Origin::Scene(id))) => Some(id),
             _ => None,
         };
+        let recording = perf.scene_pass.is_some() || perf.timeline_pass.is_some();
         let target = Target::from_view(view, scene);
-        let recording = perf.scene_pass.is_some();
-        let button = kit::selection(
+        let timeline = Target::from_view(view, None);
+        let dot = record_button(
             ui,
-            "transport.record_scene",
-            "Record in Scenes",
-            "".into(),
-            recording,
-        )
-        .on_hover_text("Record in the selected scene · Shift+F9");
-        let center = button.rect.center();
-        let color = t::METER_CLIP;
-        ui.painter().rect_stroke(
-            egui::Rect::from_center_size(center, Vec2::splat(t::ICON_SIZE)),
-            t::RADIUS_MARKER,
-            Stroke::new(t::STROKE_WIDTH, color),
-            StrokeKind::Inside,
+            true,
+            perf.timeline_pass.is_some(),
+            perf.scene_pass.is_none(),
         );
-        ui.painter().circle_filled(center, t::SPACE_XS, color);
+        let slot = record_button(
+            ui,
+            false,
+            perf.scene_pass.is_some(),
+            perf.timeline_pass.is_none(),
+        );
         // A click on an empty slot opens its assignment menu. Shift+F9 is
         // meaningful there, but other popups own their keyboard input.
         let in_slot = match selection.cursor {
@@ -168,18 +219,31 @@ impl Bar {
             _ => false,
         };
         let hotkey = ui.is_enabled()
-            && page == state::View::Scenes
+            && matches!(page, state::View::Scenes | state::View::Timeline)
             && (!Popup::is_any_open(ui.ctx()) || in_slot)
             && !ui.ctx().text_edit_focused()
             && ui.memory(|m| m.top_modal_layer().is_none())
             && ui.input_mut(|i| RECORD.consume_exact(i));
-        if (kit::clicked_on(&button, (view.epoch(), target.clone())) || hotkey)
-            && self.pending.is_none()
-        {
+        let timeline_click = kit::clicked_on(&dot, (view.epoch(), timeline.clone(), options));
+        let scene_click = kit::clicked_on(&slot, (view.epoch(), target.clone()));
+        if (timeline_click || scene_click || hotkey) && self.pending.is_none() {
+            self.timeline_hint = timeline_click
+                || (hotkey
+                    && (perf.timeline_pass.is_some()
+                        || (!recording && page == state::View::Timeline)));
             Popup::close_all(ui.ctx());
             if !perf.has_armed() {
                 self.notice = None;
                 notify = true;
+            } else if self.timeline_hint {
+                self.submit(
+                    handle,
+                    view,
+                    timeline,
+                    Command::RecordTimeline {
+                        start: (!recording).then_some(options),
+                    },
+                );
             } else if !recording && target.scene.is_none() {
                 self.notice = Some("Choose a slot in Scenes to record into".into());
                 notify = true;
@@ -194,7 +258,7 @@ impl Bar {
                 );
             }
         }
-        let popup = Popup::from_response(&button)
+        let popup = Popup::from_response(if self.timeline_hint { &dot } else { &slot })
             .open_memory(notify.then_some(egui::SetOpenCommand::Bool(true)));
         let hint = popup.show(|ui| {
             ui.set_max_width(t::BROWSER_WIDTH);
@@ -203,7 +267,7 @@ impl Bar {
             if self.notice.is_some() || perf.has_armed() {
                 return;
             }
-            ui.label("Arm a track on its mixer strip, then press Shift+F9 to record in the selected scene.");
+            ui.label(if self.timeline_hint { "Arm a track, then press Shift+F9 to record at the playhead." } else {"Arm a track on its mixer strip, then press Shift+F9 to record in the selected scene."});
             if let Some(t) = selection
                 .focused_track()
                 .and_then(|id| view.session.project.track(id))
@@ -266,6 +330,7 @@ impl Bar {
             }
         });
         ui.horizontal(|ui| {
+            ui.label("Scenes");
             for (name, replace) in [("Overdub", false), ("Replace", true)] {
                 if kit::pill(
                     ui,

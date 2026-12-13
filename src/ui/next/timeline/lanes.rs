@@ -429,6 +429,16 @@ pub(super) fn track_header(
     let clips = track.clips.len();
     let caption = match source {
         Some(source) => source.caption(),
+        None if frame
+            .view
+            .session
+            .perf
+            .timeline_pass
+            .as_ref()
+            .is_some_and(|p| p.tracks.contains_key(&track.id)) =>
+        {
+            "Recording".into()
+        }
         None => track
             .owner
             .clone()

@@ -3,8 +3,9 @@
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
     ICON_ADD, ICON_ARROW_SELECTOR_TOOL, ICON_CABLE, ICON_CLOSE, ICON_DELETE, ICON_DEVICE_HUB,
-    ICON_DOWNLOAD, ICON_EDIT, ICON_EQUALIZER, ICON_LIST, ICON_MONETIZATION_ON, ICON_NORTH_EAST,
-    ICON_PAUSE, ICON_REFRESH, ICON_REPORT, ICON_SCIENCE, ICON_SOUTH_EAST, ICON_SPEAKER,
+    ICON_DOWNLOAD, ICON_EDIT, ICON_EQUALIZER, ICON_LIST, ICON_LOGIN, ICON_LOGOUT,
+    ICON_MONETIZATION_ON, ICON_NORTH_EAST, ICON_PAUSE, ICON_REFRESH, ICON_REPEAT, ICON_REPORT,
+    ICON_SCIENCE, ICON_SOUTH_EAST, ICON_SPEAKER,
 };
 use egui_material_icons::icons::{
     ICON_BOOKMARK, ICON_BOTTOM_PANEL_OPEN, ICON_CALL_SPLIT, ICON_CHAT, ICON_CHECK,
@@ -80,6 +81,9 @@ pub enum Icon {
     Pause,
     Capture,
     Clear,
+    Loop,
+    PunchIn,
+    PunchOut,
     Refresh,
     Panic,
     MidiIn,
@@ -148,6 +152,9 @@ impl Icon {
             Self::Pause => ICON_PAUSE,
             Self::Capture => ICON_DOWNLOAD,
             Self::Clear => ICON_DELETE,
+            Self::Loop => ICON_REPEAT,
+            Self::PunchIn => ICON_LOGIN,
+            Self::PunchOut => ICON_LOGOUT,
             Self::Refresh => ICON_REFRESH,
             Self::Panic => ICON_REPORT,
             Self::MidiIn => ICON_SOUTH_EAST,
