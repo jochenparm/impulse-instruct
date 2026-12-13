@@ -541,6 +541,7 @@ impl Engine {
                 Some((_, None)) => silence,
                 None => input.unwrap_or(silence),
             };
+            let source = if strip.audible { source } else { silence };
             if let Some(delay) = &mut strip.pre_delay {
                 let [l, r] = near;
                 let [a, b] = far;

@@ -634,10 +634,8 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     std::sync::Arc::make_mut(&mut project.tracks[0]).mix.solo = true;
     std::sync::Arc::make_mut(&mut project.tracks[1]).sends[0].tap = crate::model::SendTap::Pre;
     let plan = supervisor::mix_plan(&project, &chains, &Default::default(), &Default::default());
-    assert!(
-        plan.strips[1].pre_sends.is_empty(),
-        "another track is soloed"
-    );
+    assert!(!plan.strips[1].audible, "another track is soloed");
+    assert_eq!(plan.strips[1].pre_sends, [(0, 0.5)]);
 }
 
 fn found(path: &str, mtime: u64) -> Found {

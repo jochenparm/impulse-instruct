@@ -276,6 +276,67 @@ fn a_pre_send_follows_inserts_and_mute_when_the_fader_is_down() {
 }
 
 #[test]
+fn send_delays_keep_the_mute_state_of_each_input_sample() {
+    use crate::engine::supervisor::ListenPoint;
+    use crate::model::SendTap::{Post, Pre};
+    let Some(mut rig) = Rig::start(64, 50.0, vec![]) else {
+        return;
+    };
+    rig.add_delay(StripRef::Track { track: TRACK });
+    let done = rig.submit(vec![
+        Command::AddTrack {
+            name: "Voice".into(),
+            role: None,
+        },
+        Command::AddBus {
+            name: "Plate".into(),
+        },
+    ]);
+    let [Created::Track(track), Created::Bus(bus)] = done.created[..] else {
+        panic!("missing track or bus")
+    };
+    let mut input = rig.supervisor.pcm_input(track).unwrap();
+    let stem = rig.supervisor.stem(ListenPoint::Bus(bus)).unwrap();
+    let mute = |mute| Command::SetMix {
+        track,
+        gain: None,
+        pan: None,
+        mute: Some(mute),
+        solo: None,
+    };
+    let tap = |tap| Command::SetSendTap { track, bus, tap };
+    rig.submit(vec![Command::SetSend {
+        track,
+        bus,
+        level: Some(1.),
+    }]);
+
+    // The entire pulse leaves the input in one block, but reaches the
+    // return only after the switch thanks to the other track's delay.
+    let mut pulse = [0.; 64];
+    pulse[..56].fill(0.25);
+    for (before, after) in [(Post, Post), (Pre, Pre), (Post, Pre)] {
+        for muted in [true, false] {
+            rig.submit(vec![mute(muted), tap(before)]);
+            rig.sync();
+            let start = stem.written();
+            assert_eq!(input.push(&pulse, RATE), pulse.len());
+            rig.run(1);
+            rig.submit(vec![mute(!muted), tap(after)]);
+            rig.sync();
+            rig.run(3);
+            let audio = stem.read_since(start).unwrap();
+            let heard = audio.iter().filter(|s| **s != [0.; 2]).count();
+            assert_eq!(
+                heard,
+                if muted { 0 } else { 56 },
+                "{before:?} to {after:?}, muted {muted}"
+            );
+        }
+    }
+}
+
+#[test]
 fn switching_a_send_to_pre_keeps_audio_already_in_the_compensation_delay() {
     let Some(mut rig) = Rig::start(64, 50.0, a4_on_the_second_sixteenth()) else {
         return;

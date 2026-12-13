@@ -474,10 +474,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                     continue;
                 };
                 match s.tap {
-                    crate::model::SendTap::Pre if t.mix.audible(any_solo) => {
-                        pre_sends.push((at, s.level))
-                    }
-                    crate::model::SendTap::Pre => {}
+                    crate::model::SendTap::Pre => pre_sends.push((at, s.level)),
                     crate::model::SendTap::Post => post_sends.push((at, s.level)),
                 }
             }
@@ -485,6 +482,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             Strip {
                 track: t.id,
                 chain,
+                audible: t.mix.audible(any_solo),
                 gains: t.mix.channel_gains(any_solo),
                 pre_sends,
                 post_sends,
