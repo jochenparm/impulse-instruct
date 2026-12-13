@@ -348,7 +348,7 @@ fn nothing_is_spoken_without_a_chosen_voice() {
     until(&agents, "the answer", &|| {
         agents.status(|s| !s.busy && s.lines.iter().any(|l| l.text == "Said it."))
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // The leader processes speech before publishing this turn's answer.
     assert!(heard.synthesized.lock().unwrap().is_empty());
     assert!(agents.status(|s| !s.lines.iter().any(|l| l.text.contains("(aloud)"))));
 }
@@ -581,18 +581,12 @@ fn a_clip_of_a_project_no_longer_open_is_refused_before_it_is_transcribed() {
 #[test]
 fn a_spoken_request_still_waiting_when_another_project_opens_says_why_it_ends() {
     let conductor = spawn(Session::default(), Box::new(|_| true)).0;
-    // The typed request before it keeps the Producer busy for a while.
-    let slow = crate::llm::mock::Scripted {
-        reply: says("One."),
-        delay: Duration::from_millis(500),
-    };
-    let agents = agent::spawn_with(
-        conductor.clone(),
-        Registry::default(),
-        agent::scripted_models(vec![slow], vec![]),
+    let (agents, next_round) = super::agent_tests::producer_rounds(
+        &conductor,
         outside(Arc::new(Heard::default()), Ok("set the tempo to 97")),
     );
     let _typed = agents.ask("one");
+    let typed = next_round();
     let spoken = agents.hear(conductor.view().epoch(), clip(1.0));
     let spoken = spoken
         .recv_timeout(Duration::from_secs(5))
@@ -601,6 +595,7 @@ fn a_spoken_request_still_waiting_when_another_project_opens_says_why_it_ends() 
     assert!(agents.status(|s| s.busy), "the spoken request waits");
     let opened = conductor.open(Session::default(), vec![], Author::Api, "Open");
     opened.recv_timeout(Duration::from_secs(2)).unwrap();
+    typed.send(says("One.")).unwrap();
     let (landed, lines) = spoken.answer.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!landed);
     assert_eq!(

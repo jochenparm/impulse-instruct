@@ -323,27 +323,15 @@ fn a_failed_turn_says_why_and_applies_nothing() {
 
 #[test]
 fn a_stop_while_the_last_reply_is_on_its_way_lands_nothing() {
-    use crate::llm::mock::{Script, ScriptBackend};
-    use std::sync::{Arc, Mutex, atomic::Ordering};
-
     let handle = conductor();
-    // The tempo is staged in the first round; the final words take a while.
-    let script = Script::parse(
-        r#"{"producer":[{"calls":[["set_tempo",{"bpm":97}]]},{"text":"97 it is.","delay_ms":700}]}"#,
-    )
-    .unwrap();
-    let replies = Arc::new(Mutex::new(script.producer.into_iter().collect()));
-    let mut backend = ScriptBackend(replies.clone());
-    let cancel = Arc::new(AtomicBool::new(false));
-    let stop = {
-        let cancel = cancel.clone();
-        // Stop once the second reply has been taken, while it is still coming.
-        std::thread::spawn(move || {
-            while !replies.lock().unwrap().is_empty() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            cancel.store(true, Ordering::Release);
-        })
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    // Stop in the second round, after staging the tempo but before returning the reply.
+    let mut backend = Meanwhile {
+        inner: MockBackend::scripted([
+            Ok(calls(&[("set_tempo", json!({ "bpm": 97 }))])),
+            Ok(says("97 it is.")),
+        ]),
+        happens: || cancel.store(true, std::sync::atomic::Ordering::Release),
     };
     let outcome = prompt_turn(
         &mut backend,
@@ -354,7 +342,6 @@ fn a_stop_while_the_last_reply_is_on_its_way_lands_nothing() {
         "a little faster, please",
         &cancel,
     );
-    stop.join().unwrap();
     assert!(!outcome.applied);
     assert_eq!(
         outcome.lines.last().map(|l| l.text.as_str()),
@@ -511,9 +498,10 @@ fn an_asked_turn_answers_with_its_own_lines_whatever_is_asked_next() {
     assert!(answer.answer.try_recv().is_err(), "one answer per request");
 }
 
-/// Agents whose Producer takes `replies` in order: request A's first round
-/// is slow and stages 97 BPM, B's stages 99 BPM.
-fn two_requests(handle: &Handle, replies: Vec<crate::llm::mock::Scripted>) -> crate::agent::Handle {
+fn scripted_producer(
+    handle: &Handle,
+    replies: Vec<crate::llm::mock::Scripted>,
+) -> crate::agent::Handle {
     crate::agent::spawn_with(
         handle.clone(),
         crate::engine::registry::Registry::default(),
@@ -522,11 +510,39 @@ fn two_requests(handle: &Handle, replies: Vec<crate::llm::mock::Scripted>) -> cr
     )
 }
 
-fn slow_97() -> crate::llm::mock::Scripted {
-    crate::llm::mock::Scripted {
-        reply: calls(&[("set_tempo", json!({ "bpm": 97 }))]),
-        delay: Duration::from_millis(500),
+/// Each request waits for the test to supply its answer. The first turn
+/// stays in flight until the test has cancelled or replaced its owner.
+pub(super) fn producer_rounds(
+    handle: &Handle,
+    outside: Outside,
+) -> (
+    crate::agent::Handle,
+    impl Fn() -> crossbeam_channel::Sender<Reply>,
+) {
+    use crossbeam_channel::{Sender, bounded, unbounded};
+
+    struct Producer(Sender<Sender<Reply>>);
+    impl ChatBackend for Producer {
+        fn round(&mut self, _: &Request<'_>) -> Result<Reply, BackendError> {
+            let (send, receive) = bounded(1);
+            self.0.send(send).unwrap();
+            Ok(receive
+                .recv_timeout(Duration::from_secs(10))
+                .expect("reply from the test"))
+        }
     }
+
+    let (send, rounds) = unbounded();
+    let models: crate::agent::Models = std::sync::Arc::new(move |_, _| crate::agent::Model {
+        backend: Box::new(Producer(send.clone())),
+        name: "scripted".into(),
+        note: None,
+        mock: false,
+    });
+    let agents = crate::agent::spawn_with(handle.clone(), Default::default(), models, outside);
+    (agents, move || {
+        rounds.recv_timeout(WAIT).expect("a Producer round")
+    })
 }
 
 #[test]
@@ -536,7 +552,7 @@ fn stopping_a_producer_edit_waiting_for_its_bar_prevents_the_commit() {
     let clock = &handle.shared().clock;
     clock.set(true, 1_000.0);
     let before = handle.view();
-    let agents = two_requests(
+    let agents = scripted_producer(
         &handle,
         vec![
             calls(&[("set_tempo", json!({ "bpm": 97 }))]).into(),
@@ -621,7 +637,7 @@ fn stopping_a_producer_edit_waiting_for_its_bar_takes_it_out_of_what_comes_next(
     let handle = conductor();
     user(&handle, "Play", Command::Play);
     handle.shared().clock.set(true, 1_000.0);
-    let agents = two_requests(
+    let agents = scripted_producer(
         &handle,
         vec![
             calls(&[("set_tempo", json!({ "bpm": 97 }))]).into(),
@@ -649,21 +665,18 @@ fn stopping_a_producer_edit_waiting_for_its_bar_takes_it_out_of_what_comes_next(
 #[test]
 fn stopping_a_waiting_request_leaves_the_running_one_alone() {
     let handle = conductor();
-    let agents = two_requests(
+    let (agents, next_round) = producer_rounds(
         &handle,
-        vec![
-            slow_97(),
-            says("A.").into(),
-            calls(&[("set_tempo", json!({ "bpm": 99 }))]).into(),
-            says("B.").into(),
-        ],
+        Outside::new(None, "/nonexistent".into()).without_provider(),
     );
     let a = agents.ask("faster");
+    let first = next_round();
     let b = agents.ask("even faster");
-    while !agents.status(|s| s.busy) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
     b.cancel.cancel();
+    first
+        .send(calls(&[("set_tempo", json!({ "bpm": 97 }))]))
+        .unwrap();
+    next_round().send(says("A.")).unwrap();
     let (landed, _) = a.answer.recv_timeout(WAIT).unwrap();
     assert!(landed, "A was stopped by B's Stop");
     let (landed, lines) = b.answer.recv_timeout(WAIT).unwrap();
@@ -679,23 +692,24 @@ fn stopping_a_waiting_request_leaves_the_running_one_alone() {
 #[test]
 fn stopping_the_running_request_leaves_the_next_one_alone() {
     let handle = conductor();
-    let agents = two_requests(
+    let (agents, next_round) = producer_rounds(
         &handle,
-        vec![
-            slow_97(),
-            calls(&[("set_tempo", json!({ "bpm": 99 }))]).into(),
-            says("B.").into(),
-        ],
+        Outside::new(None, "/nonexistent".into()).without_provider(),
     );
     let a = agents.ask("faster");
+    let first = next_round();
     let b = agents.ask("even faster");
-    while !agents.status(|s| s.busy) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
     a.cancel.cancel();
+    first
+        .send(calls(&[("set_tempo", json!({ "bpm": 97 }))]))
+        .unwrap();
     let (landed, lines) = a.answer.recv_timeout(WAIT).unwrap();
     assert!(!landed);
     assert_eq!(notes(&lines), ["Cancelled; nothing was changed."]);
+    next_round()
+        .send(calls(&[("set_tempo", json!({ "bpm": 99 }))]))
+        .unwrap();
+    next_round().send(says("B.")).unwrap();
     let (landed, _) = b.answer.recv_timeout(WAIT).unwrap();
     assert!(landed, "B was stopped by A's Stop");
     assert_eq!(handle.view().session.project.tempo.bpm, 99.0);
