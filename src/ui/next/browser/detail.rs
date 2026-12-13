@@ -428,6 +428,7 @@ fn target<'a>(
                 if kit::clicked_on(&chip, Destination::new(track)) {
                     // Re-selecting this track still takes precedence over a pending drop.
                     selection.track(track.id);
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -438,7 +439,8 @@ fn target<'a>(
             .accessible_name("Destination track"),
         "browser.target",
     );
-    target_track(project, selection.focus)
+    // Keep this frame's actions with the destination and panel height already drawn.
+    Some(current)
 }
 
 #[cfg(test)]
@@ -595,6 +597,68 @@ mod tests {
         let current = after.session.project.track(track).unwrap();
         assert!(current.inserts.is_empty());
         assert!(current.instrument.is_none());
+    }
+
+    #[test]
+    fn switching_destination_collapses_the_draft_and_its_space_together() {
+        use crate::command::{Session, apply_tx};
+        use crate::ui::next::screen_tests::{Screen, press, release, test_window};
+
+        let add = |name: &str| Command::AddTrack {
+            name: name.into(),
+            role: None,
+        };
+        let setup = Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Tracks".into(),
+            cmds: vec![
+                add("Bass"),
+                add("Lead"),
+                Command::SetInstrument {
+                    track: TrackId(0),
+                    plugin: Some("example".into()),
+                },
+            ],
+        };
+        let session = apply_tx(Session::default(), &setup, 0).unwrap().session;
+        let mut shell = test_window(session, egui::Context::default(), "keep-target");
+        shell.workspace.browser.message = "Sound loaded".into();
+        let view = shell.workspace.handle.view();
+        let screen = Screen::new(vec2(380., 920.));
+        let mut frame = |events| {
+            screen.frame(events, |ui| {
+                super::super::show(
+                    ui,
+                    &mut shell.workspace,
+                    &mut shell.window,
+                    &mut shell.projects,
+                    &view,
+                );
+            })
+        };
+        let closed = frame(vec![]);
+        let keep = closed["browser.save.form"].rect.center();
+        frame(press(keep));
+        frame(release(keep));
+        let open = frame(vec![]);
+        let target = open["browser.target"].rect.center();
+        frame(press(target));
+        frame(release(target));
+        let lead = frame(vec![])["browser.target.1"].rect.center();
+        frame(press(lead));
+        let choosing = frame(release(lead));
+        let changed = frame(vec![]);
+        let panel = "browser.actions.viewport";
+        assert!(open[panel].rect.top() < closed[panel].rect.top());
+        assert_eq!(choosing[panel].rect.top(), open[panel].rect.top());
+        assert!(choosing.contains_key("browser.save.name"));
+        assert_eq!(changed[panel].rect.top(), closed[panel].rect.top());
+        assert!(!changed.contains_key("browser.save.name"));
+        assert_eq!(
+            shell.workspace.selection.focus,
+            Selection::Track(TrackId(1))
+        );
     }
 
     #[test]
