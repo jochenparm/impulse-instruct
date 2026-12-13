@@ -198,7 +198,13 @@ pub(super) fn show(
                 axis = scale.navigate(axis, pos.x, &mut state.timeline_zoom, zoom, pan);
             }
             timeline.first = axis.first;
-            axis = timeline.header(ui, axis, header::Source { project, handle, epoch: view.epoch() }, playhead, &mut state.timeline_zoom, selection);
+            let source = header::Source {
+                project,
+                handle,
+                epoch: view.epoch(),
+                recording: timeline.record_options(view),
+            };
+            axis = timeline.header(ui, axis, source, playhead, &mut state.timeline_zoom, selection);
             let upcoming = view
                 .upcoming
                 .as_ref()
