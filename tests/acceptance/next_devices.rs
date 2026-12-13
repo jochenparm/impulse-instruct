@@ -168,6 +168,48 @@ fn ci_next_held_browser_insert() {
         );
         undo();
     }
+
+    // The title, position, plugin and number can all be identical after
+    // Undo. Neither the power button nor the open menu owns the replacement.
+    let first = format!("insert.{}", original[0]["id"].as_u64().unwrap());
+    let options = format!("{first}.options");
+    for action in ["bypass", "down", "remove"] {
+        gap();
+        if action != "bypass" {
+            app.click(&app.by_id(&options));
+        }
+        let held = app.by_id(&format!("{first}.{action}"));
+        let mut replaced = 0;
+        app.drag_with(
+            &held,
+            0.0,
+            0.0,
+            || {
+                undo();
+                pair();
+                replaced = rev(&app);
+            },
+            || {
+                gap();
+                assert_eq!(project(&app)["tracks"][0]["inserts"], original);
+            },
+        );
+        submit(&app, json!([{"cmd":"set_tempo","bpm":135}]));
+        assert_eq!(project(&app)["tracks"][0]["inserts"], original, "{action}");
+        assert_eq!(rev(&app), replaced + 1, "{action} added a stale undo step");
+        undo();
+        if app.tree().by_id(&format!("{first}.remove")).is_some() {
+            app.key("Escape");
+        }
+    }
+
+    app.click(&app.by_id(&options));
+    app.click(&app.by_id(&format!("{first}.down")));
+    app.until("a fresh Move later reorders the new devices", 5.0, |a| {
+        (project(a)["tracks"][0]["inserts"][1] == original[0]).then_some(())
+    });
+    undo();
+    assert_eq!(project(&app)["tracks"][0]["inserts"], original);
 }
 
 #[test]

@@ -1,16 +1,20 @@
 //! The pieces of the chain around the parameters: a device's header and
 //! status, arrows, the add tile, modulator cards and the chain's latency.
 
-use super::{Chain, Device, Place, devices, identify, kit, parameters, submit, tokens};
+use super::{Chain, Device, Gesture, Place, devices, identify, kit, parameters, tokens};
 use crate::{
     engine::supervisor::{SlotKey, SlotState, StripInfo},
-    model::{Modulator, PPQ, StripRef, modulation::NoteGate, modulation::Shape},
+    model::{
+        Modulator, PPQ, StripRef, Track, TrackId, mixer::InsertInstance, modulation::NoteGate,
+        modulation::Shape,
+    },
     ui::next::kit::icon::Icon,
 };
 use egui::{
     Align, Button, FontId, Frame, Layout, Response, RichText, ScrollArea, Sense, Shape as Paint,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use std::sync::Arc;
 
 // Keep both ends of a full MIDI CC range clear of the row label.
 const MODULATOR_WIDTH: f32 = tokens::DEVICE_CARD_WIDTH - 2.0 * tokens::SPACE_XXL;
@@ -61,6 +65,55 @@ pub(super) fn arrow(ui: &mut Ui, height: f32) {
     );
 }
 
+/// A slot number and plugin name can both be reused after Undo. A button
+/// press belongs to the allocation shown, including the direction of Bypass.
+#[derive(Clone, PartialEq)]
+struct Target {
+    track: TrackId,
+    place: Place,
+    instance: InsertInstance,
+    bypass: bool,
+}
+
+impl Target {
+    fn on(track: &Track, place: Place) -> Option<Self> {
+        let (instance, bypass) = match place {
+            Place::Instrument(_) => (track.instrument.as_ref()?.instance(), false),
+            Place::Insert(id) => {
+                let effect = track.inserts.iter().find(|i| i.id == id)?;
+                (effect.instance(), effect.bypass)
+            }
+        };
+        Some(Self {
+            track: track.id,
+            place,
+            instance,
+            bypass,
+        })
+    }
+
+    fn guard(&self) -> impl Fn(&crate::model::Project) -> bool + use<> {
+        let shown = self.clone();
+        move |project| {
+            project
+                .track(shown.track)
+                .and_then(|track| Self::on(track, shown.place))
+                .as_ref()
+                == Some(&shown)
+        }
+    }
+
+    fn submit(&self, chain: &Chain<'_>, gesture: Option<Gesture>) {
+        let Some(gesture) = gesture else { return };
+        drop(chain.handle.submit_checked(
+            chain.view.epoch(),
+            gesture.transaction(),
+            "The device changed",
+            self.guard(),
+        ));
+    }
+}
+
 pub(super) fn header(
     ui: &mut Ui,
     chain: &Chain<'_>,
@@ -70,22 +123,25 @@ pub(super) fn header(
     params: &mut parameters::Panel,
 ) {
     let status = status_of(chain, d);
+    let Some(target) = Target::on(chain.track, d.place) else {
+        return;
+    };
     ui.horizontal(|ui| {
-        if let Place::Insert(_) = d.place
-            && kit::icon_button(
+        if let Place::Insert(_) = d.place {
+            let button = kit::icon_button(
                 ui,
                 &format!("{name}.bypass"),
                 "Bypass",
                 Icon::Power,
                 d.bypass,
-            )
-            .clicked()
-        {
-            submit(chain.handle, devices::bypass(&chain.engine.registry, d));
+            );
+            if kit::clicked_on(&button, (chain.view.epoch(), target.clone())) {
+                target.submit(chain, devices::bypass(&chain.engine.registry, d));
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            options(ui, chain, d, name, index, len);
-            editor(ui, chain, d, name, status);
+            options(ui, chain, d, name, (index, len), &target);
+            editor(ui, chain, d, name, status, &target);
             params.all_button(ui, d);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let ink = if d.bypass {
@@ -124,7 +180,25 @@ fn status_of<'a>(chain: &Chain<'a>, d: &Device) -> Option<&'a StripInfo> {
         .find(|s| s.slot == d.place.slot() && s.plugin == d.plugin)
 }
 
-fn options(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize, len: usize) {
+// A relative move needs the same neighbours at press, release and apply.
+#[derive(Clone)]
+struct Order(Arc<Track>);
+
+impl PartialEq for Order {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || super::same_chain(&self.0, &other.0)
+    }
+}
+
+fn options(
+    ui: &mut Ui,
+    chain: &Chain<'_>,
+    d: &Device,
+    name: &str,
+    (index, len): (usize, usize),
+    target: &Target,
+) {
+    let epoch = chain.view.epoch();
     let menu = menu(ui, Icon::Collapse.text(), |ui| {
         let strip = StripRef::Track {
             track: chain.track.id,
@@ -146,25 +220,35 @@ fn options(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, index: usize,
                         kit::button(ui, &format!("{name}.{suffix}"), label)
                     })
                     .inner;
-                if button.clicked() {
-                    submit(chain.handle, gesture);
+                if kit::clicked_on(
+                    &button,
+                    (epoch, target.clone(), at, Order(chain.track.clone())),
+                ) {
+                    chain.install(gesture);
                     ui.close();
                 }
             }
         }
-        if kit::button(ui, &format!("{name}.remove"), "Remove device").clicked() {
-            if let Some(gesture) =
-                devices::remove(&chain.view.session.project, &chain.engine.registry, d)
-            {
-                chain.edit_device(d, gesture);
-            }
+        let remove = kit::button(ui, &format!("{name}.remove"), "Remove device");
+        if kit::clicked_on(&remove, (epoch, target.clone())) {
+            target.submit(
+                chain,
+                devices::remove(&chain.view.session.project, &chain.engine.registry, d),
+            );
             ui.close();
         }
     });
     identify(&menu, &format!("{name}.options"), "Device options");
 }
 
-fn editor(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, status: Option<&StripInfo>) {
+fn editor(
+    ui: &mut Ui,
+    chain: &Chain<'_>,
+    d: &Device,
+    name: &str,
+    status: Option<&StripInfo>,
+    target: &Target,
+) {
     let (Some(sup), Some(info)) = (&chain.engine.supervisor, status) else {
         return;
     };
@@ -172,15 +256,14 @@ fn editor(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, status: Option
     if info.state == SlotState::Running && d.has_editor {
         let open = !info.editor;
         let label = if open { "Open editor" } else { "Close editor" };
-        if kit::icon_button(
+        let button = kit::icon_button(
             ui,
             &format!("{name}.editor"),
             label,
             Icon::OpenEditor,
             info.editor,
-        )
-        .clicked()
-        {
+        );
+        if kit::clicked_on(&button, (epoch, target.clone(), info.pid, open)) {
             let sup = sup.clone();
             let device = info.clone();
             std::thread::spawn(move || {
@@ -190,7 +273,10 @@ fn editor(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, status: Option
             });
         }
     } else if matches!(info.state, SlotState::Failed | SlotState::Crashed)
-        && kit::button(ui, &format!("{name}.reload"), "Reload").clicked()
+        && kit::clicked_on(
+            &kit::button(ui, &format!("{name}.reload"), "Reload"),
+            (epoch, target.clone(), info.pid),
+        )
     {
         let sup = sup.clone();
         let device = info.clone();
@@ -488,6 +574,50 @@ pub(super) fn modulator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_refuses_the_same_plugin_reinstalled_before_the_command_lands() {
+        use crate::command::{Command, Session};
+        use crate::model::{Instrument, Role};
+
+        let id = TrackId(0);
+        let mut track = Track::new(id, "Bass".into(), Role::Other);
+        track.instrument = Some(Instrument::new("A".into()));
+        let old = Target::on(&track, Place::Instrument(id)).unwrap();
+        track.instrument = Some(Instrument::new("A".into()));
+        let new = Target::on(&track, Place::Instrument(id)).unwrap();
+        track.name = "Lead".into();
+        let mut session = Session::default();
+        session.project.tracks.push(track.into());
+        session.project.next_id = 1;
+        let (handle, _clock, _) = crate::conductor::spawn(session, Box::new(|_| true));
+        let remove = |target: Target| {
+            let tx = Gesture {
+                label: "Remove instrument".into(),
+                cmds: vec![Command::SetInstrument {
+                    track: id,
+                    plugin: None,
+                }],
+            }
+            .transaction();
+            handle
+                .submit_checked(
+                    handle.view().epoch(),
+                    tx,
+                    "The device changed",
+                    target.guard(),
+                )
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        };
+        let rev = handle.view().session.project.rev;
+        assert!(remove(old).is_err());
+        assert_eq!(handle.view().session.project.rev, rev);
+        remove(new).unwrap();
+        let now = handle.view();
+        assert!(now.session.project.track(id).unwrap().instrument.is_none());
+        assert_eq!(now.session.project.rev, rev + 1);
+    }
 
     #[test]
     fn a_sine_curve_rises_and_falls_twice_and_an_envelope_ends_silent() {
