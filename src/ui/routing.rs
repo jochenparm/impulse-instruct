@@ -198,7 +198,9 @@ impl Cell {
 fn spot(status: &RouterStatus, project: &Project, end: &Endpoint, sending: bool) -> Spot {
     match end {
         Endpoint::Virtual { name } => Spot::Virtual(name.clone()),
-        Endpoint::Track { track } if !sending && project.track(*track).is_some() => {
+        Endpoint::Track { track }
+            if !sending && project.track(*track).is_some_and(|t| t.is_midi()) =>
+        {
             Spot::Track(*track)
         }
         Endpoint::Track { .. } => Spot::Missing(end.label()),
@@ -615,6 +617,59 @@ mod tests {
         .unwrap();
         fresh.submit(&h).recv().unwrap().unwrap();
         assert!(h.view().session.project.routes.is_empty());
+    }
+
+    #[test]
+    fn groups_are_not_offered_as_midi_destinations_even_when_a_route_names_one() {
+        use crate::model::TrackId;
+        let (handle, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+        handle
+            .submit(Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: "Make a group".into(),
+                cmds: vec![
+                    Command::AddTrack {
+                        name: "Kick".into(),
+                        role: None,
+                    },
+                    Command::GroupTracks {
+                        name: "Drums".into(),
+                        tracks: vec![TrackId(0)],
+                    },
+                ],
+            })
+            .recv()
+            .unwrap()
+            .unwrap();
+        let studio = Arc::new(studio::Studio {
+            routes: vec![Route {
+                id: RouteId(0),
+                enabled: true,
+                rules: vec![],
+                from: Endpoint::Virtual {
+                    name: "Keys".into(),
+                },
+                to: Endpoint::Track { track: TrackId(1) },
+            }],
+            ..Default::default()
+        });
+        let matrix =
+            matrix::Matrix::new(&handle.view(), &RouterStatus::default(), &studio, None, &[]);
+        assert!(matches!(matrix.cells[0].column, Spot::Missing(_)));
+        assert!(matches!(
+            matrix.columns.as_slice(),
+            [
+                Line {
+                    spot: Spot::Track(TrackId(0)),
+                    ..
+                },
+                Line {
+                    spot: Spot::Missing(_),
+                    ..
+                }
+            ]
+        ));
     }
 
     #[test]

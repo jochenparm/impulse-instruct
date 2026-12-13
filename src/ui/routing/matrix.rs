@@ -38,8 +38,7 @@ impl Matrix {
         let mut rows = port_lines(status, true);
         rows.extend(virtual_lines());
         let mut columns: Vec<_> = project
-            .tracks
-            .iter()
+            .midi_tracks()
             .map(|t| Line {
                 spot: Spot::Track(t.id),
                 end: Endpoint::Track { track: t.id },

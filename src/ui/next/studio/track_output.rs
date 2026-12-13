@@ -18,16 +18,20 @@ pub(super) struct TrackOutput {
 
 impl TrackOutput {
     pub(super) fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
-        let Some(first) = project.tracks.first() else {
-            ui.label("Add a track to set its MIDI output.");
+        let Some(first) = project.midi_tracks().next() else {
+            ui.label("Add a MIDI track to set its output.");
             return;
         };
-        let selected = self.track.and_then(|id| project.track(id)).unwrap_or(first);
+        let selected = self
+            .track
+            .and_then(|id| project.track(id))
+            .filter(|t| t.is_midi())
+            .unwrap_or(first);
         let mut id = selected.id;
         let pick = ComboBox::from_label("Output track")
             .selected_text(&selected.name)
             .show_ui(ui, |ui| {
-                for track in &project.tracks {
+                for track in project.midi_tracks() {
                     let row = ui.selectable_value(&mut id, track.id, &track.name);
                     probe::identify(&row, &format!("studio.track-output.track.{}", track.id.0));
                 }

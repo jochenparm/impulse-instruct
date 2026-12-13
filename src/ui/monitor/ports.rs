@@ -200,7 +200,7 @@ fn arm(ui: &mut Ui, view: &View, handle: &Handle) {
             if kit::clicked_on(&off, (view.epoch(), active.clone())) {
                 choice = Some(None);
             }
-            for t in &project.tracks {
+            for t in project.midi_tracks() {
                 let row = ui.selectable_label(armed == Some(t.id), &t.name);
                 probe::identify(&row, &format!("midi.record-arm.{}", t.id.0));
                 if kit::clicked_on(&row, (view.epoch(), Destination::new(t), active.clone())) {

@@ -8,6 +8,92 @@ const SURGE: &str = "clap:org.surge-synth-team.surge-xt";
 
 #[test]
 #[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
+fn ci_group_midi_endpoint() {
+    let keyboard = Keyboard::open();
+    let app = App::start(Opts {
+        private_midi: true,
+        midi_input: Some(keyboard.addr),
+        ..Default::default()
+    });
+    let source=app.until("the private keyboard",5.,|app|{
+        let routing=get(app,"/api/midi/routes");
+        routing["ports"].as_array()?.iter().find(|p|p["client"]==keyboard.addr.client && p["port"]==keyboard.addr.port)?["name"].as_str().map(str::to_owned)
+    });
+    cmd(&app, json!({"cmd":"add_track","name":"Keys"}));
+    cmd(&app, json!({"cmd":"add_track","name":"Drums"}));
+    let to = json!({"kind":"track","track":1});
+    let (status, response) = app.put(
+        "/api/midi/studio",
+        json!({"routes":[{"from":{"kind":"port","name":source},"to":to}]}),
+    );
+    assert_eq!(status, 200, "{response}");
+    let dest = app.until("route to original track", 5., |app| {
+        let routing = get(app, "/api/midi/routes");
+        if routing["routes"][0]["live"] != true {
+            return None;
+        }
+        keyboard.subscriber(i32::try_from(routing["client"].as_i64()?).ok()?)
+    });
+    keyboard.note_to(dest.client, 60, 101, 80);
+    app.until("original track received the note", 5., |app| {
+        (note_events(app, TRACK_CLIENT, 1, "out", 60) == note_pair(60, 101)).then_some(())
+    });
+    assert_eq!(app.post("/api/undo", Value::Null).0, 200);
+    let group = cmd(
+        &app,
+        json!({"cmd":"group_tracks","name":"Drums","tracks":[0]}),
+    );
+    assert_eq!(group["created"][0]["track"], 1);
+    cmd(&app, json!({"cmd":"arm_track","track":0,"armed":true}));
+    app.until(
+        "a reused group id leaves the Studio route missing",
+        5.,
+        |app| {
+            let r = &get(app, "/api/midi/routes")["routes"][0];
+            (r["live"] == false && r["missing"] == json!([to])).then_some(())
+        },
+    );
+    let send = |track, key| {
+        assert_eq!(
+            app.post(
+                "/api/midi/inject",
+                json!({
+                   "to":{"kind":"track","track":track},"messages":note_pair(key,91)
+                })
+            )
+            .0,
+            200
+        );
+    };
+    // Missing saved destinations still reserve the source. It must not
+    // fall through to the free-input arm or to the group under the same id.
+    assert_eq!(
+        app.post(
+            "/api/midi/inject",
+            json!({
+                "from":{"kind":"port","name":source},"messages":note_pair(62,91)
+            })
+        )
+        .0,
+        200
+    );
+    send(1, 63);
+    send(0, 64);
+    app.until("a MIDI track still receives direct input", 5., |app| {
+        (note_events(app, TRACK_CLIENT, 0, "out", 64) == note_pair(64, 91)).then_some(())
+    });
+    for track in [0, 1] {
+        assert!(note_events(&app, TRACK_CLIENT, track, "out", 62).is_empty());
+    }
+    assert!(note_events(&app, TRACK_CLIENT, 1, "out", 63).is_empty());
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("midi.record-arm"));
+    app.by_id("midi.record-arm.0");
+    assert!(app.tree().by_id("midi.record-arm.1").is_none());
+}
+
+#[test]
+#[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
 fn ci_10_armed_keyboard() {
     play_and_record(Opts::default(), SINE);
 }
