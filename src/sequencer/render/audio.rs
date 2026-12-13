@@ -12,6 +12,8 @@ pub struct Source {
     owner: Arc<()>,
     clip: Arc<AudioClip>,
     stretch_key: Option<u64>,
+    first_grain: Option<u64>,
+    loop_grain: Option<u64>,
 }
 
 impl Source {
@@ -20,8 +22,53 @@ impl Source {
         Some(Self {
             clip: audio.clone(),
             stretch_key: audio.warped().map(stretch::key),
+            first_grain: None,
+            loop_grain: None,
             owner: track.allocation.clone(),
         })
+    }
+
+    /// Resolve whole phrases on the snapshot producer. A cut through a
+    /// sustained sound is still one phrase, even if a fragment is tiny.
+    pub(crate) fn classify_phrases(lane: &mut [TrackPlay], project: &crate::model::Project) {
+        let region = project
+            .loop_region
+            .filter(|r| !project.loop_disabled && r.start < r.end);
+        let segments = lane.chunk_by_mut(|before, after| {
+            let len = before.duration.unwrap_or_default();
+            before.clip == after.clip
+                && before.launch + u64::from(len) == after.launch
+                && before.offset.checked_add(len) == Some(after.offset)
+        });
+        for phrase in segments {
+            let first = &phrase[0];
+            if first.audio.as_ref().is_none_or(|a| a.stretch_key.is_none()) {
+                continue;
+            }
+            let last = &phrase[phrase.len() - 1];
+            let end = last.launch + u64::from(last.duration.unwrap_or_default());
+            let end = region.map_or(end, |r| end.min(u64::from(r.end)));
+            // A repeat may play only the last few frames of a long phrase.
+            let grain = |start: u64| {
+                let start = start.max(first.launch);
+                let seconds = crate::model::tempo::seconds_between(
+                    &project.tempo_changes,
+                    project.tempo.bpm,
+                    start as f64,
+                    end as f64,
+                );
+                (start < end && seconds < 0.010)
+                    .then(|| u64::from(first.offset) + (start - first.launch))
+            };
+            let first_grain = grain(0);
+            let loop_grain = region.and_then(|r| grain(u64::from(r.start)));
+            for part in phrase {
+                if let Some(source) = &mut part.audio {
+                    source.first_grain = first_grain;
+                    source.loop_grain = loop_grain;
+                }
+            }
+        }
     }
 }
 
@@ -66,11 +113,11 @@ impl Piece<'_> {
 #[derive(Clone, Copy)]
 struct Cursor {
     clip: ClipId,
-    launch: u64,
-    offset: u32,
+    origin: i128,
     next_sample: u64,
     elapsed: u64,
     stretch_key: Option<u64>,
+    grain: bool,
 }
 
 pub(crate) struct Voice {
@@ -105,11 +152,25 @@ impl Voice {
             return;
         };
         let sample = block + start as u64;
+        // Splitting a placement advances the launch and source offset by
+        // the same number of ticks. Keep the spectral phase across the cut.
+        let origin = i128::from(piece.launch) - i128::from(track.offset);
+        let grain = if piece.source.loop_grain.is_some()
+            && piece
+                .snap
+                .song
+                .as_ref()
+                .is_some_and(|song| piece.launch > song.start + track.launch)
+        {
+            piece.source.loop_grain
+        } else {
+            piece.source.first_grain
+        };
         let prior = self.cursor.filter(|c| {
             c.clip == track.clip
-                && c.launch == piece.launch
-                && c.offset == track.offset
+                && c.origin == origin
                 && c.stretch_key == piece.source.stretch_key
+                && c.grain == grain.is_some()
                 && c.next_sample == sample
         });
         let [l, r] = &mut self.samples;
@@ -120,6 +181,7 @@ impl Voice {
                 native,
                 rate,
                 piece: &piece,
+                grain,
             };
             self.player.play(&input, start, prior.is_none(), output);
             0
@@ -133,11 +195,11 @@ impl Voice {
         };
         self.cursor = Some(Cursor {
             clip: track.clip,
-            launch: piece.launch,
-            offset: track.offset,
+            origin,
             next_sample: block + end as u64,
             elapsed,
             stretch_key: piece.source.stretch_key,
+            grain: grain.is_some(),
         });
     }
 }

@@ -34,6 +34,7 @@ pub(super) struct Input<'a> {
     pub native: Native<'a>,
     pub piece: &'a Piece<'a>,
     pub rate: u32,
+    pub grain: Option<u64>,
 }
 
 impl Input<'_> {
@@ -180,8 +181,9 @@ pub(super) struct Player {
 impl Player {
     pub fn new() -> Self {
         Self {
-            tones: Stretch::new(2, SHORT, SHORT / 4),
-            texture: Stretch::new(2, LONG, LONG / 4),
+            // Leave room between the priming block and the next analysis.
+            tones: Stretch::new(2, SHORT, SHORT / 4 + 64),
+            texture: Stretch::new(2, LONG, LONG / 4 + 64),
             next: 0,
             input: vec![[0.; 2]; LONG * 2],
             output: vec![[0.; 2]; LONG],
@@ -199,6 +201,15 @@ impl Player {
         };
         let span = src.piece.span;
         let tick = |i: usize| span.tick_of((start + i) as u32);
+        // A whole sub-10 ms trigger is shorter than one typical hop.
+        // Play one tuned grain without an FFT reset on every retrigger.
+        let grain = src.grain.map(|offset| {
+            let from = src.piece.launch as f64 - f64::from(src.piece.track.offset) + offset as f64;
+            let elapsed =
+                super::super::samples_between(src.piece.snap, from, tick(0), f64::from(src.rate));
+            src.position(from) + pitch * elapsed
+        });
+        let spectral = !tape && grain.is_none();
         let pre = fx.input_latency() as i64;
         let post = fx.output_latency();
         let feed = |to: i64, next: &mut i64, input: &mut [[f32; 2]]| {
@@ -211,7 +222,7 @@ impl Player {
             *next = to;
             count
         };
-        if reset && !tape {
+        if reset && spectral {
             fx.reset();
             fx.set_transpose_factor_semitones(w.semitones(), None);
             let at = src.position(tick(0)).round() as i64;
@@ -230,7 +241,7 @@ impl Player {
         }
         for base in (0..l.len()).step_by(HOP) {
             let count = HOP.min(l.len() - base);
-            if !tape {
+            if spectral {
                 let target = src.ahead(tick(base + count), post).round() as i64;
                 let n = feed(target.saturating_add(pre), &mut self.next, &mut self.input);
                 fx.process(
@@ -246,10 +257,17 @@ impl Player {
                     return;
                 }
                 let phase = src.phase(elapsed);
-                let [a, b] = match w.mode {
-                    WarpMode::Repitch => src.sample(src.map.distance(phase) * src.scale()),
-                    WarpMode::Beats => src.attack(phase, at, pitch, self.output[j]),
-                    WarpMode::Tones | WarpMode::Texture => self.output[j],
+                let body = if tape {
+                    src.sample(src.map.distance(phase) * src.scale())
+                } else if let Some(first) = grain {
+                    src.sample(first + pitch * i as f64)
+                } else {
+                    self.output[j]
+                };
+                let [a, b] = if w.mode == WarpMode::Beats {
+                    src.attack(phase, at, pitch, body)
+                } else {
+                    body
                 };
                 let gain = src.map.clip.level(
                     src.native.len,
