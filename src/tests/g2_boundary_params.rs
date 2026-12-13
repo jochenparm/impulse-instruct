@@ -112,6 +112,44 @@ fn a_bypassed_instrument_keeps_its_patch_and_pending_controls_through_reopen() {
 }
 
 #[test]
+fn a_standalone_sound_keeps_pending_knobs_on_a_bypassed_instrument_without_an_editor() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    rig.submit(vec![Command::BypassInstrument {
+        track: TRACK,
+        plugin: SINE.into(),
+        bypass: true,
+    }]);
+    rig.sync();
+    let view = rig.handle.view();
+    let instance = view.session.project.instrument(TRACK).unwrap().instance();
+    for (owner, gain) in [(Some((view.epoch(), &instance)), 0.75), (None, 0.375)] {
+        let revision = rig
+            .submit(vec![Command::SetParam {
+                track: TRACK,
+                plugin: SINE.into(),
+                id: 1,
+                value: gain,
+            }])
+            .rev;
+        // A standalone sound carries no project overrides. Its bytes must be enough.
+        let state = rig.supervisor.instrument_state(TRACK, SINE, owner).unwrap();
+        assert_eq!(state, sine_state(gain, 0.0));
+        assert_eq!(rig.handle.view().session.project.rev, revision);
+        assert!(
+            rig.handle
+                .view()
+                .session
+                .project
+                .instrument(TRACK)
+                .unwrap()
+                .bypass
+        );
+    }
+}
+
+#[test]
 fn checkpoint_keeps_a_bypassed_sound_and_its_knob_value_on_resume_and_reopen() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
