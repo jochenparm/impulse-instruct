@@ -394,36 +394,21 @@ impl MixPlan {
             key.adopt(&mut old.keys);
         }
         for strip in &mut self.strips {
-            let Some(before) = old
-                .strips
-                .iter_mut()
-                .find(|o| o.track == strip.track && Arc::ptr_eq(&o.owner, &strip.owner))
-            else {
+            let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
             };
+            // Cold history can retain an instrument even when it recreates its track.
+            if let Some(new) = &strip.chain {
+                new.inherit_midi_reset(before.chain.as_ref());
+            }
+            if !Arc::ptr_eq(&strip.owner, &before.owner) {
+                continue;
+            }
             if let (Input::Audio(new), Input::Audio(old)) = (&mut strip.input, &before.input) {
                 new.adopt(old);
             }
             if let Some(new) = &mut strip.chain {
                 new.adopt(before.chain.as_mut());
-                // A release through a changed MIDI path may reach a different
-                // key. Also keep a pending reset through a plan rebuild.
-                let old = before.chain.as_ref();
-                let a: &[Stage] = old.map_or(&[], ChainPlan::midi_path);
-                let b = new.midi_path();
-                // A bypassed synth kept its helper and may have missed key-ups.
-                let changed = (a.is_empty() || a.len() > 1 || b.len() > 1)
-                    && !a
-                        .iter()
-                        .map(|s| s.helper_instance)
-                        .eq(b.iter().map(|s| s.helper_instance));
-                let pending = old.is_some_and(|c| c.status.reset_notes.load(Ordering::Relaxed))
-                    && a.last()
-                        .zip(b.last())
-                        .is_some_and(|(a, b)| a.helper_instance == b.helper_instance);
-                if changed || pending {
-                    new.status.reset_notes.store(true, Ordering::Relaxed);
-                }
             }
             strip.fader.adopt(&mut before.fader);
             for (bus, level) in &mut strip.levels {
@@ -494,6 +479,26 @@ impl ChainPlan {
             && let Some(previous) = &mut old.hold
         {
             delay.adopt(previous);
+        }
+    }
+
+    fn inherit_midi_reset(&self, old: Option<&Self>) {
+        // A release through a changed MIDI path may reach a different
+        // key. Also keep a pending reset through a plan rebuild.
+        let a: &[Stage] = old.map_or(&[], ChainPlan::midi_path);
+        let b = self.midi_path();
+        // A bypassed synth kept its helper and may have missed key-ups.
+        let changed = (a.is_empty() || a.len() > 1 || b.len() > 1)
+            && !a
+                .iter()
+                .map(|s| s.helper_instance)
+                .eq(b.iter().map(|s| s.helper_instance));
+        let pending = old.is_some_and(|c| c.status.reset_notes.load(Ordering::Relaxed))
+            && a.last()
+                .zip(b.last())
+                .is_some_and(|(a, b)| a.helper_instance == b.helper_instance);
+        if changed || pending {
+            self.status.reset_notes.store(true, Ordering::Relaxed);
         }
     }
 
