@@ -581,6 +581,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
         allocation: Default::default(),
         knob_players: Default::default(),
         midi_effect: false,
+        sidechain: None,
         id: InsertId(id),
         plugin: "clap:kapellmeister.test.delay".into(),
         params: Default::default(),

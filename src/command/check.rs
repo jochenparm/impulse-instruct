@@ -116,6 +116,7 @@ pub fn check(project: &Project) -> Result<(), String> {
             "the style of \"{player}\" needs a name and at most {STYLE_MAX} characters"
         ));
     }
+    project.signal_layers()?;
     Ok(())
 }
 
