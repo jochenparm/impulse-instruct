@@ -430,17 +430,23 @@ fn ci_next_device_chain() {
     app.drag(&app.by_id("panel.detail.resize"), 0.0, -100.0);
     app.by_id("device.0.mod.1");
     app.shot("device-chain");
-    // Another writer changes the modulator while its untouched draft is open.
+    // A clean draft follows an outside edit. A press on Remove still belongs
+    // to the old settings, even if the new ones are visible by release.
     click("device.0.mod.1");
     app.by_id("modulator.minimum");
-    submit(
-        &app,
-        json!([{"cmd":"set_modulator","track":0,"target":{"kind":"param","insert":null,"id":1},
-            "modulator":{"shape":"triangle","period_ticks":960,"min":0.125,"max":0.75}}]),
-    );
-    app.until("the open draft takes the other writer's range", 5.0, |a| {
-        (a.tree().by_id("modulator.minimum")?.value.as_deref()? == "0.125").then_some(())
+    let remove = app.by_id("modulator.remove");
+    app.drag_then(&remove, 0.0, 0.0, || {
+        submit(
+            &app,
+            json!([{"cmd":"set_modulator","track":0,"target":{"kind":"param","insert":null,"id":1},
+                "modulator":{"shape":"triangle","period_ticks":960,"min":0.125,"max":0.75}}]),
+        );
+        app.until("the open draft takes the other writer's range", 5.0, |a| {
+            (a.tree().by_id("modulator.minimum")?.value.as_deref()? == "0.125").then_some(())
+        });
     });
+    submit(&app, json!([{"cmd":"set_tempo","bpm":109}]));
+    assert_eq!(project(&app)["modulators"][0]["modulator"]["min"], 0.125);
     click("modulator.remove");
     // Removing the modulator can narrow the instrument and shift every insert.
     // Hit testing still uses the previous frame when the new bounds first appear.

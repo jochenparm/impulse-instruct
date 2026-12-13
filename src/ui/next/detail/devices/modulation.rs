@@ -1,6 +1,7 @@
 use super::{Chain, Device, Place, identify, kit};
-use crate::model::{ModTarget, Modulator, Project, Track, TrackId};
+use crate::model::{ModTarget, Modulator, Project, Track, TrackId, mixer::InsertInstance};
 use egui::Ui;
+use std::sync::Arc;
 
 pub(super) fn key(target: ModTarget) -> String {
     match target {
@@ -13,8 +14,52 @@ pub(super) fn key(target: ModTarget) -> String {
     }
 }
 
+/// A reopened slot can have the same number and plugin but a different sound.
+#[derive(Clone)]
+pub(super) struct Owner {
+    track: Arc<()>,
+    device: Option<InsertInstance>,
+}
+
+impl Owner {
+    pub(super) fn of(track: &Track, target: ModTarget) -> Self {
+        let device = match target {
+            ModTarget::Cc { .. } => None,
+            ModTarget::Param { insert: None, .. } => {
+                track.instrument.as_ref().map(|d| d.instance())
+            }
+            ModTarget::Param {
+                insert: Some(id), ..
+            } => track
+                .inserts
+                .iter()
+                .find(|i| i.id == id)
+                .map(|d| d.instance()),
+        };
+        Self {
+            track: track.allocation.clone(),
+            device,
+        }
+    }
+
+    fn matches(&self, track: &Track, target: ModTarget, plugin: Option<&str>) -> bool {
+        *self == Self::of(track, target)
+            && match target {
+                ModTarget::Cc { .. } => true,
+                ModTarget::Param { insert, .. } => track.parameter_plugin(insert) == plugin,
+            }
+    }
+}
+
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.track, &other.track) && self.device == other.device
+    }
+}
+
 pub(super) struct Edit {
     track: TrackId,
+    owner: Owner,
     target: ModTarget,
     cc_picker: bool,
     name: String,
@@ -48,6 +93,7 @@ impl Edit {
     pub(super) fn saved(track: &Track, target: ModTarget, name: String, value: Modulator) -> Self {
         Self {
             track: track.id,
+            owner: Owner::of(track, target),
             target,
             cc_picker: false,
             name,
@@ -58,7 +104,7 @@ impl Edit {
         }
     }
     pub(super) fn parameter(
-        track: TrackId,
+        track: &Track,
         device: &Device,
         id: u32,
         name: String,
@@ -69,14 +115,42 @@ impl Edit {
             Place::Insert(id) => Some(id),
         };
         Self {
-            track,
-            target: ModTarget::Param { insert, id },
-            cc_picker: false,
-            name,
             plugin: Some(device.plugin.clone()),
-            taken: value.clone(),
-            seen: None,
-            value,
+            ..Self::saved(track, ModTarget::Param { insert, id }, name, value)
+        }
+    }
+
+    // A clean draft can follow an outside edit while a button is held.
+    // The press belongs to the saved settings and draft it displayed.
+    fn clicked(&self, action: &egui::Response, epoch: u64) -> bool {
+        kit::clicked_on(
+            action,
+            (
+                epoch,
+                self.owner.clone(),
+                self.target,
+                self.seen.clone(),
+                self.value.clone(),
+            ),
+        )
+    }
+
+    /// Validate the device and the last settings actually displayed, even for
+    /// a removal from an offline slot or a controller on a recreated track.
+    fn guard(&self) -> impl Fn(&Project) -> bool + use<> {
+        let (id, target, owner) = (self.track, self.target, self.owner.clone());
+        let plugin = self.plugin.clone();
+        let saved = self.seen.clone().flatten();
+        move |project| {
+            project
+                .track(id)
+                .is_some_and(|track| owner.matches(track, target, plugin.as_deref()))
+                && project
+                    .modulators
+                    .iter()
+                    .find(|m| m.track == id && m.target == target)
+                    .map(|m| &m.modulator)
+                    == saved.as_ref()
         }
     }
 
@@ -98,17 +172,12 @@ impl Edit {
 fn commit(chain: &Chain<'_>, edit: &Edit, value: Option<Modulator>) {
     let tx = crate::ui::next::devices::modulation(edit.track, edit.target, &edit.name, value)
         .transaction();
-    if let ModTarget::Param { insert, .. } = edit.target {
-        drop(chain.handle.submit_device_edit(
-            chain.view.epoch(),
-            edit.track,
-            insert,
-            edit.plugin.clone(),
-            tx,
-        ));
-    } else {
-        drop(chain.handle.submit(tx));
-    }
+    drop(chain.handle.submit_checked(
+        chain.view.epoch(),
+        tx,
+        "The modulation target changed",
+        edit.guard(),
+    ));
 }
 
 pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
@@ -116,7 +185,9 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
         return;
     };
     if edit.track != chain.track.id
-        || matches!(edit.target,ModTarget::Param { insert,.. } if chain.track.parameter_plugin(insert)!=edit.plugin.as_deref())
+        || !edit
+            .owner
+            .matches(chain.track, edit.target, edit.plugin.as_deref())
     {
         *draft = None;
         return;
@@ -193,20 +264,23 @@ pub(super) fn show(ui: &Ui, chain: &Chain<'_>, draft: &mut Option<Edit>) {
                     identify(&ui.add(slider), id, label);
                 }
                 let valid = edit.value.check(edit.target).is_ok() && saved != Some(&edit.value);
-                if ui
+                let apply = ui
                     .add_enabled_ui(valid, |ui| {
                         kit::button(ui, "modulator.apply", "Set modulator")
                     })
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if edit.clicked(&apply, chain.view.epoch()) {
                     commit(chain, edit, Some(edit.value.clone()));
                     applied = true;
                 }
             } else {
                 ui.label("The plugin parameter is unavailable.");
             }
-            if saved.is_some() && kit::button(ui, "modulator.remove", "Remove modulator").clicked()
+            if saved.is_some()
+                && edit.clicked(
+                    &kit::button(ui, "modulator.remove", "Remove modulator"),
+                    chain.view.epoch(),
+                )
             {
                 commit(chain, edit, None);
                 applied = true;
@@ -298,6 +372,36 @@ mod tests {
             !edit.refresh(None),
             "a deleted clean modulator has no draft to apply"
         );
+    }
+
+    #[test]
+    fn a_replacement_or_a_late_modulation_change_refuses_the_pending_edit() {
+        let mut track = Track::new(TrackId(0), "Bass".into(), Role::Other);
+        track.instrument = Some(Instrument::new("A".into()));
+        let target = ModTarget::Param {
+            insert: None,
+            id: 1,
+        };
+        let mut edit = Edit::saved(&track, target, "gain".into(), Modulator::default());
+        edit.plugin = Some("A".into());
+        assert!(edit.refresh(None));
+        let guard = edit.guard();
+        let mut project = Project::default();
+        track.name = "Lead".into();
+        project.tracks.push(track.clone().into());
+        assert!(guard(&project));
+        project.modulators.push(Modulation {
+            track: track.id,
+            target,
+            modulator: Modulator::default(),
+        });
+        assert!(!guard(&project));
+        assert!(edit.refresh(Some(&project.modulators[0].modulator)));
+        let remove = edit.guard();
+        assert!(remove(&project));
+        track.instrument = Some(Instrument::new("A".into()));
+        project.tracks[0] = track.into();
+        assert!(!remove(&project));
     }
 
     #[test]

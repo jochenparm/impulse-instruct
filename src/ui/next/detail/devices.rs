@@ -364,7 +364,7 @@ impl Devices {
                                         {
                                             self.actions.modulation =
                                                 Some(modulation::Edit::parameter(
-                                                    chain.track.id,
+                                                    chain.track,
                                                     d,
                                                     *param,
                                                     label,
