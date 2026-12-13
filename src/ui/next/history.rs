@@ -7,7 +7,7 @@ mod groups;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use egui::{Atom, Button, RichText, Stroke, Ui, Vec2, vec2};
+use egui::{Atom, AtomExt, Button, RichText, Stroke, Ui, Vec2, vec2};
 
 use super::{kit, kit::icon::Icon, tokens as t};
 use crate::history_tree::StepInfo;
@@ -104,6 +104,25 @@ fn count_lines(count: usize) -> String {
     format!("{count} other line{s}")
 }
 
+/// Space to the right of a chip that its label must never consume.
+fn markers_width(
+    ui: &Ui,
+    view: &conductor::View,
+    lines: &BTreeMap<u64, Vec<&StepInfo>>,
+    step: u64,
+) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    let flag = view.checkpoints.values().any(|&id| id == step);
+    let flag_width = if flag { t::CAPTION + gap } else { 0.0 };
+    let fork_width = lines.get(&step).map_or(0.0, |leaves| {
+        let count =
+            egui::WidgetText::from(RichText::new(leaves.len().to_string()).size(t::CAPTION));
+        let text = count.into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+        gap + t::CAPTION + gap + text.size().x
+    });
+    flag_width + fork_width
+}
+
 /// The strip shares its row with the panel toggles and spend. Leave room
 /// for the full history menu, then discard whole chips from the far ends.
 fn fitting<'a>(
@@ -124,12 +143,7 @@ fn fitting<'a>(
             egui::WidgetText::from(RichText::new(format!("{author}:{label}")).size(t::CAPTION));
         let text = text.into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
         *width = text.size().x + t::HISTORY_DOT_SIZE + 2.0 * t::SPACE_MD + 3.0 * gap;
-        if lines.contains_key(&step.id) {
-            *width += icon + gap;
-        }
-        if view.checkpoints.values().any(|&id| id == step.id) {
-            *width += icon;
-        }
+        *width += markers_width(ui, view, lines, step.id);
     }
     let mut keep = 0..groups.len();
     while keep.len() > 1 && widths[keep.clone()].iter().sum::<f32>() > room {
@@ -162,10 +176,14 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize, count: usize) -> 
         marker,
         RichText::new(format!("{author}:"))
             .size(t::CAPTION)
-            .color(if agent { t::AGENT_TEXT } else { t::TEXT_MUTED }),
+            .color(if agent { t::AGENT_TEXT } else { t::TEXT_MUTED })
+            .atom_max_width(ui.available_width() * 0.5),
+        // By default egui shrinks the first text atom (the author) and
+        // leaves the potentially much wider edit label at full width.
         RichText::new(shorten(&caption, CHIP_CHARS))
             .size(t::CAPTION)
-            .color(ink),
+            .color(ink)
+            .atom_shrink(true),
     ))
     .truncate()
     .fill(if undone { t::CLEAR } else { t::RAISED })
@@ -364,6 +382,9 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         // The widget follows its step, so a press held across a new step stays on this chip.
         let clicked = ui
             .push_id(("history.step", view.epoch(), step.id), |ui| {
+                // Even when only the current chip fits, keep its fork clickable.
+                let width = ui.available_width() - markers_width(ui, view, &lines, step.id);
+                ui.set_max_width(width.max(t::HISTORY_CHIP_HEIGHT));
                 chip(ui, step, index, cursor, group.len())
             })
             .inner
