@@ -21,6 +21,31 @@ pub(super) struct Band {
 }
 
 impl Band {
+    pub(super) fn player_menu(
+        &mut self,
+        ui: &mut Ui,
+        handle: &conductor::Handle,
+        view: &conductor::View,
+    ) {
+        use egui::containers::menu::{MenuConfig, SubMenuButton};
+        let config =
+            MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (button, _) = SubMenuButton::new("Player").config(config).ui(ui, |ui| {
+            self.hiring.poll();
+            self.hiring.open = false;
+            ui.set_width(tokens::BAND_WIDTH);
+            ScrollArea::vertical()
+                .max_height(tokens::DETAIL_HEIGHT)
+                .show(ui, |ui| {
+                    self.hiring.form(ui, handle, view);
+                    if !self.hiring.error.is_empty() {
+                        ui.colored_label(tokens::METER_CLIP, &self.hiring.error);
+                    }
+                });
+        });
+        probe::identify(&button, "create.player");
+    }
+
     pub(super) fn folded(ui: &mut Ui, agent: &agent::Handle, view: &conductor::View) -> bool {
         let players = jam::band(&view.session.project);
         let mut open = false;

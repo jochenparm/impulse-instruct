@@ -122,6 +122,7 @@ fn scenes(app: &App, track: u64, scene: u64) {
         &format!("scene.{scene}.track.{track}.clip.clear"),
         "menu-scene-clip",
     );
+    click(app, "menu.create");
     click(app, "song.chain");
     menu(
         app,
@@ -131,6 +132,10 @@ fn scenes(app: &App, track: u64, scene: u64) {
     );
     app.key("Escape");
     gone(app, "song.add-scene");
+    if app.tree().by_id("song.chain").is_some() {
+        app.key("Escape");
+        gone(app, "song.chain");
+    }
 }
 
 fn browser_file(app: &App, search: &str, id: &str) {

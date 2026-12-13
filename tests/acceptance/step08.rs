@@ -27,7 +27,7 @@ fn window_shows(app: &App, track: Option<&str>) -> bool {
     let tree = app.tree();
     let visible = |id| tree.by_id(id).filter(|n| n.bounds.is_some() && !n.disabled);
     visible("project.menu").is_some()
-        && visible("scenes.track.add").is_some()
+        && visible("scenes.quantize").is_some()
         && match track {
             Some(name) => visible("track.0.select").and_then(|n| n.name()) == Some(name),
             None => tree.by_id("track.0.select").is_none(),

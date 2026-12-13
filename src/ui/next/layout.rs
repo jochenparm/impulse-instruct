@@ -141,6 +141,9 @@ pub(super) fn show(
                     state.view = view;
                 }
             }
+            if active == View::Scenes {
+                scenes::launch_picker(ui, frame_view.epoch());
+            }
         });
         ui.separator();
         // A view change takes effect with its panels on the next frame.

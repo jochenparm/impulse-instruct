@@ -35,7 +35,8 @@ pub fn labels_since(app: &App, rev: u64) -> Vec<String> {
 }
 
 pub fn add_track(app: &App) {
-    app.click(&app.by_id("track.add"));
+    app.click(&app.by_id("menu.create"));
+    app.click(&app.by_id("menu.create.track"));
     app.until("the window's new track", 10.0, |a| {
         let (_, view) = a.get("/api/project");
         (view["project"]["tracks"].as_array()?.len() == 1).then_some(())

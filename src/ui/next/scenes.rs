@@ -1,6 +1,7 @@
 //! Clip launcher. The grid scrolls in two dimensions. Its row labels, track
 //! headers follow just the axis they share with the cells.
 mod cells;
+mod create_menu;
 #[cfg(test)]
 mod selection_tests;
 mod song;
@@ -39,7 +40,6 @@ struct State {
     epoch: u64,
     pending: Option<(EditSelection, Creation)>,
     error: Option<String>,
-    immediate: bool,
     rename: Option<(SceneId, String)>,
     cache: cells::Cache,
     band: Option<Band>,
@@ -85,6 +85,28 @@ impl std::fmt::Display for Landing {
     }
 }
 
+impl Creation {
+    fn submit(
+        handle: &Handle,
+        view: &View,
+        project: &Project,
+        track: TrackId,
+        dest: create::Destination,
+        open: Option<&super::context::Open>,
+    ) -> Self {
+        let cell = Cell {
+            track,
+            scene: dest.scene(project),
+            clip: ClipId(project.next_id),
+        };
+        let reply = match open {
+            Some(target) => target.submit(handle, dest.transaction(project, track)),
+            None => create::submit(handle, view.epoch(), project, track, dest),
+        };
+        Creation { cell, reply }
+    }
+}
+
 impl Frame<'_> {
     fn create_clip(
         &self,
@@ -92,16 +114,14 @@ impl Frame<'_> {
         dest: create::Destination,
         open: Option<&super::context::Open>,
     ) {
-        let cell = Cell {
-            track: track.id,
-            scene: dest.scene(self.project),
-            clip: ClipId(self.project.next_id),
-        };
-        let reply = match open {
-            Some(target) => target.submit(self.handle, dest.transaction(self.project, track.id)),
-            None => create::submit(self.handle, self.view.epoch(), self.project, track.id, dest),
-        };
-        self.created.replace(Some(Creation { cell, reply }));
+        self.created.replace(Some(Creation::submit(
+            self.handle,
+            self.view,
+            self.project,
+            track.id,
+            dest,
+            open,
+        )));
     }
     fn launch(&self, label: &str, cmd: Command) {
         self.launch_at(label, cmd, None);
@@ -184,13 +204,50 @@ fn with_previews<'a, T: Clone>(
     }
 }
 
+fn state_id() -> Id {
+    Id::unique("scenes.view.state")
+}
+
+fn launch_id(epoch: u64) -> Id {
+    Id::unique(("scenes.launch", epoch))
+}
+
+pub(super) fn launch_picker(ui: &mut Ui, epoch: u64) {
+    let id = launch_id(epoch);
+    let mut immediate = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+    if ui.available_size_before_wrap().x < t::LAUNCH_WIDTH {
+        ui.end_row();
+    }
+    let size = vec2(ui.available_size_before_wrap().x, t::BUTTON_HEIGHT);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        let picker = egui::ComboBox::from_id_salt(id)
+            .width(t::LAUNCH_WIDTH)
+            .selected_text(if immediate { "Now" } else { "1 bar" })
+            .show_ui(ui, |ui| {
+                for (now, label, suffix) in [(true, "Now", "now"), (false, "1 bar", "bar")] {
+                    named(
+                        ui.selectable_value(&mut immediate, now, label),
+                        &format!("scenes.quantize.{suffix}"),
+                    );
+                }
+            });
+        named(picker.response, "scenes.quantize")
+            .on_hover_text("Launch scenes and clips immediately or at the next bar")
+            .accessible_name("Launch quantisation");
+        if ui.available_width() >= t::LAUNCH_WIDTH {
+            ui.weak("Launch on");
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, immediate));
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     window: &mut WindowState,
     workspace: &mut Workspace,
     frame_view: &Arc<View>,
 ) {
-    let id = Id::unique("scenes.view.state");
+    let id = state_id();
     let mut state: State = ui.data_mut(|d| d.remove_temp(id)).unwrap_or_default();
     let (playing, tick) = workspace.handle.clock();
     let project = frame_view.project_at(tick);
@@ -235,51 +292,23 @@ pub(super) fn show(
         Landing::new(at, tick, bars)
     });
     let handle = &workspace.handle;
-    let add_track = || {
-        handle.user(
-            "Add track",
-            Command::AddTrack {
-                name: format!("Track {}", project.tracks.len() + 1),
-                role: None,
-            },
-        );
-    };
-    ui.horizontal_wrapped(|ui| {
-        let q = if state.immediate { "Now" } else { "Next bar" };
-        let picker = egui::ComboBox::from_id_salt("clip.quantization")
-            .selected_text(format!("Clip launch · {q}"))
-            .show_ui(ui, |ui| {
-                for (now, label) in [(true, "Now"), (false, "Next bar")] {
-                    let r = ui.selectable_value(&mut state.immediate, now, label);
-                    named(
-                        r,
-                        &format!("scenes.quantize.{}", if now { "now" } else { "bar" }),
-                    );
-                }
-            });
-        named(picker.response, "scenes.quantize");
-        if kit::button(ui, "track.add", "Add track").clicked() {
-            add_track();
+    if let Some(at) = &queued_at {
+        if state.cache.authors.is_empty() {
+            named(ui.label(format!("Queued · {at}")), "scenes.upcoming");
+        } else {
+            kit::agent_badge(
+                ui,
+                "scenes.upcoming",
+                &format!("{} · {at}", state.cache.authors),
+            );
         }
-        let song = ui.menu_button("Song chain", |ui| {
-            song::menu(ui, project, frame_view, playing, tick, handle)
-        });
-        named(song.response, "song.chain");
-        if let Some(at) = &queued_at {
-            if state.cache.authors.is_empty() {
-                named(ui.label(format!("Queued · {at}")), "scenes.upcoming");
-            } else {
-                kit::agent_badge(
-                    ui,
-                    "scenes.upcoming",
-                    &format!("{} · {at}", state.cache.authors),
-                );
-            }
-        }
-        if let Some(error) = state.error.as_deref() {
-            ui.colored_label(t::METER_CLIP, error);
-        }
-    });
+    }
+    if let Some(error) = state.error.as_deref() {
+        ui.colored_label(t::METER_CLIP, error);
+    }
+    let immediate = ui
+        .data(|d| d.get_temp::<bool>(launch_id(frame_view.epoch())))
+        .unwrap_or_default();
     let frame = Frame {
         view: frame_view,
         project,
@@ -290,11 +319,7 @@ pub(super) fn show(
         section_at,
         handle,
         created: Default::default(),
-        at: if state.immediate {
-            At::Now
-        } else {
-            At::NextBar
-        },
+        at: if immediate { At::Now } else { At::NextBar },
     };
     let avail = ui.available_rect_before_wrap();
     let label_width = t::SCENE_LABEL_WIDTH.min(avail.width() * 0.38);
@@ -326,7 +351,7 @@ pub(super) fn show(
         .auto_shrink([false, false])
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
-            ui.set_min_size(vec2(pitch * (n + 1) as f32, row * (rows.len() + 1) as f32));
+            ui.set_min_size(vec2(pitch * n as f32, row * (rows.len() + 1) as f32));
             let background = ui.interact(
                 ui.clip_rect(),
                 ui.make_persistent_id("scene-grid-background"),
@@ -408,9 +433,9 @@ pub(super) fn show(
                     state.band = None;
                 }
             }
-            (origin, visible_rows, tracks)
+            (origin, visible_rows, tracks, background)
         });
-    let (origin, visible_rows, tracks) = scrolled.inner;
+    let (origin, visible_rows, tracks, background) = scrolled.inner;
     let labels = Rect::from_min_max(pos2(avail.left(), top), pos2(split, bottom));
     for ri in visible_rows {
         let scene = &rows[ri];
@@ -458,26 +483,6 @@ pub(super) fn show(
         t::TEXT_MUTED,
     );
     let right = Rect::from_min_max(pos2(split, avail.top()), avail.max);
-    let tile_x = origin.x + n as f32 * pitch;
-    let tile_rect = Rect::from_min_max(
-        pos2(tile_x, avail.top()),
-        pos2(tile_x + t::SCENE_TRACK_WIDTH, top - t::SPACE_XS),
-    );
-    if right.intersects(tile_rect) {
-        let mut tile_ui = child(ui, "add track tile", tile_rect, right);
-        let tile = named(
-            tile_ui.put(
-                tile_rect,
-                egui::Button::new("+  Add track")
-                    .corner_radius(t::RADIUS_INNER)
-                    .fill(t::PANEL),
-            ),
-            "scenes.track.add",
-        );
-        if tile.clicked() {
-            add_track();
-        }
-    }
     for ti in tracks {
         let track = &columns[ti];
         let x = origin.x + ti as f32 * pitch;
@@ -523,6 +528,9 @@ pub(super) fn show(
     }
     ui.advance_cursor_after_rect(avail);
     ui.data_mut(|d| d.insert_temp(id, state));
+    named(background, "scenes.grid").context_menu(|ui| {
+        workspace.create_menu(ui, super::state::View::Scenes, frame_view, "context");
+    });
 }
 
 fn track_header(

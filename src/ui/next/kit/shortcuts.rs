@@ -23,15 +23,22 @@ pub(crate) enum Action {
     Draw,
     Undo,
     Redo,
-    AddTrack,
-    AddScene,
-    AddLocator,
+    Create(Create),
     PlayStop,
     SwitchView,
     Detail,
     Mixer,
     Browser,
     Shortcuts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Create {
+    Track,
+    Return,
+    Scene,
+    Clip,
+    Locator,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,14 +183,31 @@ impl Action {
             }
             Self::Undo => ("Edit", "edit.undo", "Undo", key(CMD, Key::Z)),
             Self::Redo => ("Edit", "edit.redo", "Redo", key(SHIFT_CMD, Key::Z)),
-            Self::AddTrack => ("Create", "create.track", "Add track", key(CMD, Key::T)),
-            Self::AddLocator => (
+            Self::Create(Create::Track) => (
+                "Create",
+                "create.track",
+                "MIDI track",
+                key(SHIFT_CMD, Key::T),
+            ),
+            Self::Create(Create::Return) => (
+                "Create",
+                "create.return",
+                "Return track",
+                key(ALT_CMD, Key::T),
+            ),
+            Self::Create(Create::Scene) => ("Create", "create.scene", "Scene", key(CMD, Key::I)),
+            Self::Create(Create::Clip) => (
+                "Create",
+                "create.clip",
+                "Empty clip in the selected slot",
+                key(SHIFT_CMD, Key::M),
+            ),
+            Self::Create(Create::Locator) => (
                 "Create",
                 "create.locator",
                 "Add locator",
                 key(Modifiers::SHIFT, Key::L),
             ),
-            Self::AddScene => ("Create", "create.scene", "Add scene", None),
             Self::PlayStop => (
                 "View",
                 "view.play_stop",
@@ -260,9 +284,11 @@ const ACTIONS: &[Action] = &[
     Action::Notes(NoteAction::Nudge(Nudge::Shorten)),
     Action::Notes(NoteAction::Nudge(Nudge::Lengthen)),
     Action::Draw,
-    Action::AddTrack,
-    Action::AddScene,
-    Action::AddLocator,
+    Action::Create(Create::Track),
+    Action::Create(Create::Return),
+    Action::Create(Create::Scene),
+    Action::Create(Create::Clip),
+    Action::Create(Create::Locator),
     Action::SwitchView,
     Action::Detail,
     Action::Mixer,
@@ -406,6 +432,8 @@ pub(crate) fn pressed(
             let Some(entry) = entries().find(|e| {
                 e.key
                     .is_some_and(|s| s.logical_key == *key && modifiers.matches_exact(s.modifiers))
+                    // Keep the original track shortcut as an alias.
+                    || (*key == Key::T && modifiers.matches_exact(CMD) && e.action == Action::Create(Create::Track))
             }) else {
                 return true;
             };
@@ -459,6 +487,49 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_keys_use_exact_modifiers() {
+        let ctx = Context::default();
+        let raw = egui::RawInput {
+            events: [
+                (Key::T, CMD),
+                (Key::T, SHIFT_CMD),
+                (Key::T, ALT_CMD),
+                (Key::I, CMD),
+                (Key::M, SHIFT_CMD),
+                (Key::M, ALT_CMD),
+            ]
+            .into_iter()
+            .flat_map(|(key, modifiers)| {
+                [true, false].map(|pressed| Event::Key {
+                    key,
+                    modifiers,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                })
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(raw, |ui| {
+            actions.extend(pressed(ui.ctx(), |_| true, |_| false));
+        });
+        output.textures_delta.clear();
+        assert!(
+            actions
+                == [
+                    Action::Create(Create::Track),
+                    Action::Create(Create::Track),
+                    Action::Create(Create::Return),
+                    Action::Create(Create::Scene),
+                    Action::Create(Create::Clip),
+                    Action::Mixer
+                ]
+        );
+    }
 
     #[test]
     fn note_arrow_keycaps_use_the_same_names_with_and_without_shift() {

@@ -47,7 +47,7 @@ fn ci_edit_clipboard_cross_project() {
     assert_eq!(code, 200, "{body}");
     app.until("empty replacement in the window", 10.0, |app| {
         let tree = app.tree();
-        (tree.by_id("scenes.track.add").is_some()
+        (tree.by_id("scenes.quantize").is_some()
             && tree.by_id("track.0.select").is_none()
             && project(app)["tracks"] == json!([]))
         .then_some(())
