@@ -858,7 +858,7 @@ impl App {
         // The frame the tree showed last is on the screen once the next one is.
         self.wait_frames(self.frame());
         let path = self.dir.join(format!("{name}.png"));
-        self.display.screenshot(self.window(), &path);
+        self.display.screenshot(self.window(), &path, None);
         path
     }
 
@@ -893,11 +893,19 @@ impl App {
         self.display.pixel(win.origin.0 + x, win.origin.1 + y)
     }
 
-    /// Brings a plugin's window to the front; a key for the app, such as
-    /// Ctrl+Z, puts the app's window over it.
+    /// Brings a plugin's window to the front after a key for the app.
     pub fn raise(&self, win: &PluginWindow) {
-        self.until("the plugin's window in front", 10.0, |a| {
+        self.until("the plugin's window to have focus", 10.0, |a| {
             a.display.activate(win.id).then_some(())
+        });
+        self.display.raise(win.id);
+    }
+
+    /// The project can show through a new editor until the plugin draws.
+    pub fn show_panel(&self, win: &PluginWindow, (at, colour): x11::PanelPixel) {
+        self.raise(win);
+        self.until("the plugin's panel to be visible", 30.0, |a| {
+            (a.pixel_of(win, at) == colour).then_some(())
         });
     }
 
@@ -923,11 +931,20 @@ impl App {
 
     /// A plugin's window, in front and painted, as `<name>.png` in the
     /// scenario's folder.
-    pub fn shot_of(&self, win: &PluginWindow, name: &str) -> PathBuf {
-        self.raise(win);
-        self.until_painted(win, (0, 0), win.size);
+    pub fn shot_of(
+        &self,
+        win: &PluginWindow,
+        name: &str,
+        panel: Option<x11::PanelPixel>,
+    ) -> PathBuf {
+        if let Some(pixel) = panel {
+            self.show_panel(win, pixel);
+        } else {
+            self.raise(win);
+            self.until_painted(win, (0, 0), win.size);
+        }
         let path = self.dir.join(format!("{name}.png"));
-        self.display.screenshot(win.id, &path);
+        self.display.screenshot(win.id, &path, panel);
         path
     }
 

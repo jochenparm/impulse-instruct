@@ -17,7 +17,7 @@ pub const SURGE_SIZE: (u16, u16) = (1141, 711);
 pub const GLOBAL_VOLUME: (i32, i32) = (1104, 50);
 /// A point of Surge XT's panel left of that slider, and its colour there:
 /// a tinted grey, which the app's own greys never are.
-const SURGE_PANEL: ((i32, i32), [u8; 3]) = ((1000, 62), [205, 206, 212]);
+pub const SURGE_PANEL: crate::x11::PanelPixel = ((1000, 62), [205, 206, 212]);
 
 /// The log's newest revision.
 pub fn newest(app: &App) -> u64 {
@@ -219,7 +219,7 @@ fn ci_02_plugin_window() {
     let win = app.plugin_window("Track 1: KM Test Sine");
     assert_eq!(win.size, (256, 64));
     app.until_painted(&win, (0, 0), win.size);
-    app.shot_of(&win, "editor");
+    app.shot_of(&win, "editor", None);
     app.shot("editor-open");
 
     // Its width is a slider for gain: from x 4 to 192 of 256 is 0.75.
@@ -233,7 +233,7 @@ fn ci_02_plugin_window() {
     app.until("the editor to show the redone gain", 10.0, |a| {
         (a.pixel_of(&win, (150, 32)) == bar).then_some(())
     });
-    app.shot_of(&win, "editor-redone");
+    app.shot_of(&win, "editor-redone", None);
 
     // Nothing to save: asked to end, the app keeps the redone drag.
     assert_eq!(app.stop(Signal::TERM).code(), Some(143));
@@ -252,17 +252,6 @@ pub fn surge(bundle: &str) -> PathBuf {
     let path = PathBuf::from(home).join(bundle);
     assert!(path.exists(), "{} is missing", path.display());
     path
-}
-
-/// Waits until Surge XT has drawn its window `win`, in front. A new window
-/// can show what was under it before the plugin draws, and a press there
-/// reaches nothing.
-pub fn surge_drawn(app: &App, win: &PluginWindow) {
-    let (at, colour) = SURGE_PANEL;
-    app.raise(win);
-    app.until("Surge XT to draw its window", 30.0, |a| {
-        (a.pixel_of(win, at) == colour).then_some(())
-    });
 }
 
 /// Surge XT in one format: its Global Volume slider dragged 60 pixels left.
@@ -286,8 +275,7 @@ fn surge_window(bundle: &str, shot: &str) {
         win.size, SURGE_SIZE,
         "Surge XT's editor is not the size GLOBAL_VOLUME was calibrated at"
     );
-    surge_drawn(&app, &win);
-    app.shot_of(&win, shot);
+    app.shot_of(&win, shot, Some(SURGE_PANEL));
     let (before, after) = one_undo_step(
         &app,
         &win,
@@ -302,7 +290,7 @@ fn surge_window(bundle: &str, shot: &str) {
             "dragged left, Global Volume went from {before} to {after}"
         );
     }
-    app.shot_of(&win, &format!("{shot}-dragged"));
+    app.shot_of(&win, &format!("{shot}-dragged"), Some(SURGE_PANEL));
 }
 
 #[test]
