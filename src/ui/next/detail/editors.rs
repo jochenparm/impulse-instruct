@@ -13,7 +13,7 @@ use super::{WindowState, Workspace};
 use crate::{
     command::{At, Author, Command, Transaction},
     conductor::{Handle, View},
-    model::{Clip, ClipId, SIXTEENTH, Track, TrackId},
+    model::{Clip, ClipId, Project, SIXTEENTH, Track, TrackId},
     ui::{
         next::{clip_meter::ClipMeter, kit, kit::shortcuts::GridAction, tokens},
         piano_roll::GRIDS,
@@ -157,6 +157,32 @@ impl Editors {
 }
 
 impl ClipView<'_> {
+    /// Another edit can land between the last paint and the conductor reading the command.
+    fn submit(
+        &self,
+        label: &str,
+        cmd: Command,
+        unchanged: impl Fn(&Project, &Clip) -> bool + Send + 'static,
+    ) -> crossbeam_channel::Receiver<Result<crate::conductor::Done, crate::command::Refusal>> {
+        let id = self.clip.id;
+        let allocation = self.clip.allocation.clone();
+        self.handle.submit_checked(
+            self.epoch,
+            Transaction {
+                author: Author::User,
+                at: At::Now,
+                label: label.into(),
+                cmds: vec![cmd],
+            },
+            "The clip or the edited field changed",
+            move |project| {
+                project.clip(id).is_some_and(|(_, live)| {
+                    Arc::ptr_eq(&live.allocation, &allocation) && unchanged(project, live)
+                })
+            },
+        )
+    }
+
     fn id(&self, suffix: &str) -> String {
         format!("clip.{}.{}", self.clip.id.0, suffix)
     }
@@ -327,6 +353,7 @@ pub(super) fn show(
             ..Default::default()
         };
         editors.roll.draw = draw;
+        editors.roll.open_lanes(clip);
     }
     let upcoming = view
         .upcoming

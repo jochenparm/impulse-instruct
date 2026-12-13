@@ -1,3 +1,4 @@
+mod expression;
 mod pointer;
 
 use super::{
@@ -37,6 +38,7 @@ struct PitchEdit {
 pub(super) struct Roll {
     pub tools: scale::Tools,
     pub draw: bool,
+    expression: Option<expression::Lanes>,
     last_key: Option<(Option<crate::model::Key>, bool)>,
     previous_pitch_rows: Option<(u8, u8)>,
     motion: Option<Motion>,
@@ -134,6 +136,10 @@ fn movement(
 }
 
 impl Roll {
+    pub fn open_lanes(&mut self, clip: &Clip) {
+        self.expression = (!clip.midi.is_empty()).then(|| expression::Lanes::new(clip));
+    }
+
     pub fn tool_buttons(&mut self, ui: &mut Ui, ctx: &ClipView<'_>) {
         use kit::icon::Icon;
         let draw = self.draw;
@@ -144,6 +150,14 @@ impl Roll {
             self.toggle_draw();
         }
         kit::keycap(ui, "B");
+        let open = self.expression.is_some();
+        if kit::pill(ui, &ctx.id("roll.midi"), "MIDI", open)
+            .on_hover_text("Controller, pitch bend, pressure and program lanes")
+            .clicked()
+        {
+            self.cancel_gesture();
+            self.expression = (!open).then(|| expression::Lanes::new(ctx.clip));
+        }
     }
 
     pub fn toggle_draw(&mut self) {
@@ -155,6 +169,9 @@ impl Roll {
         self.motion = None;
         self.empty_click = None;
         self.keyboard.release();
+        if let Some(lanes) = &mut self.expression {
+            lanes.cancel();
+        }
     }
     pub fn finish(&mut self) {
         self.keyboard.finish();
@@ -216,14 +233,24 @@ impl Roll {
         let original = selection.note_ids(clip.id);
         let mut selected_ids = original.clone();
         // The inspector's card sits below; the canvas takes every other point.
-        let keys = tokens::KEYBOARD_WIDTH.min(ui.available_width() / 4.0);
+        let keys = if self.expression.is_some() {
+            expression::LABEL_WIDTH
+        } else {
+            tokens::KEYBOARD_WIDTH
+        }
+        .min(ui.available_width() / 3.0);
         view.ruler(ui, ctx, zoom, keys, 0.0);
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
             + ui.spacing().item_spacing.y;
         // In a short Detail, give empty inspector space to the keys. The canvas
         // tooltip also explains selection, and selecting a note brings its fields back.
-        let available = ui.available_height();
+        let lane_height = expression::Lanes::row_height(ui);
+        let available = if self.expression.is_some() {
+            ui.available_height() - (lane_height + ui.spacing().item_spacing.y) * 2.0
+        } else {
+            ui.available_height()
+        };
         let octave = tokens::SPACE_XL + tokens::SPACE_MD * 8.0;
         // A press can change the selection. Keep the keys under the pointer
         // until release, then give the inspector its new space.
@@ -545,6 +572,9 @@ impl Roll {
                 })
                 .unwrap_or(0);
             selection.notes(ctx.track.id, clip.id, at, selected_ids.clone());
+        }
+        if let Some(lanes) = &mut self.expression {
+            lanes.show(ui, ctx, axis, snap, lane_height, &mut self.edits);
         }
         if self.show_inspector {
             self.inspector(ui, ctx, &selected_ids);
