@@ -819,6 +819,27 @@ fn explicit_scene_recording_counts_in_for_a_controller_as_well_as_the_window() {
     }
 }
 
+fn render_ahead_of_recording(handle: &Handle, end: f64) {
+    use crate::conductor::Anchor;
+    let clock = &handle.shared().clock;
+    let edge = Anchor {
+        at: std::time::Instant::now() + WAIT,
+        tick: end,
+        rate: 100.,
+        end: None,
+    };
+    clock.set_anchor(edge);
+    clock.set(true, end);
+    // Let the conductor observe the rendered boundary before it is heard.
+    let _wake = handle.set_closing(false);
+    handle.set_closing(false).recv_timeout(WAIT).unwrap();
+    assert!(handle.view().session.perf.recording());
+    clock.set_anchor(Anchor {
+        at: std::time::Instant::now(),
+        ..edge
+    });
+}
+
 #[test]
 fn an_empty_slot_finishes_at_the_last_whole_bar_that_fits() {
     let (handle, _ports) = started();
@@ -826,7 +847,7 @@ fn an_empty_slot_finishes_at_the_last_whole_bar_that_fits() {
     record_scene(&handle, Author::User);
     let bar = 3 * crate::model::PPQ;
     let limit = crate::command::MAX_CLIP_TICKS / bar * bar;
-    handle.shared().clock.set(true, f64::from(limit));
+    render_ahead_of_recording(&handle, f64::from(limit));
     wait_for_view(&handle, |v| v.session.perf.scene_pass.is_none());
     assert!(handle.view().session.perf.playing);
 }
@@ -1911,7 +1932,7 @@ fn timeline_count_starts_at_the_cursor_and_punch_out_keeps_transport_running() {
     }
     assert_eq!(counted, Some(250.));
     assert!(handle.view().session.perf.recording());
-    handle.shared().clock.set(true, 800.);
+    render_ahead_of_recording(&handle, 800.);
     wait_for_view(&handle, |v| v.session.perf.timeline_pass.is_none());
     assert!(handle.view().session.perf.playing);
 }
