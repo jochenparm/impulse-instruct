@@ -201,7 +201,7 @@ impl EditSelection {
         }
     }
 
-    fn focused_track(&self) -> Option<TrackId> {
+    pub(super) fn focused_track(&self) -> Option<TrackId> {
         match self.focus {
             Selection::Track(t) | Selection::Clip(t, _) => Some(t),
             Selection::None => None,
