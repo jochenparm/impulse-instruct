@@ -582,20 +582,23 @@ fn user_tx(label: &str, cmd: Command) -> Transaction {
     }
 }
 
+fn pan_text(pan: f32) -> String {
+    if pan.abs() < 0.005 {
+        "C".to_string()
+    } else {
+        format!(
+            "{}{:.0}",
+            if pan < 0.0 { "L" } else { "R" },
+            pan.abs() * 100.0
+        )
+    }
+}
+
 fn pan_slider(ui: &mut Ui, pan: &mut f32, base: &str) -> Response {
     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - t::SPACE_XXXL).max(t::SPACE_XL);
         let r = pan_rail(ui, pan);
-        let readout = if pan.abs() < 0.005 {
-            "C".to_string()
-        } else {
-            format!(
-                "{}{:.0}",
-                if *pan < 0.0 { "L" } else { "R" },
-                pan.abs() * 100.0
-            )
-        };
-        ui.weak(readout);
+        ui.weak(pan_text(*pan));
         named(r.accessible_name("Pan"), &format!("{base}.pan"))
     })
     .inner

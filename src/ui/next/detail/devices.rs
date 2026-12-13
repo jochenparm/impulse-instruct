@@ -65,12 +65,28 @@ struct Chain<'a> {
     handle: &'a Handle,
     engine: &'a EngineApi,
     view: &'a View,
-    track: &'a Track,
+    track: &'a Arc<Track>,
     slots: &'a [StripInfo],
     color: Color32,
 }
 
 impl Chain<'_> {
+    /// Adding at a gap depends on both its neighbours and the track that owns it.
+    fn install(&self, gesture: Option<Gesture>) {
+        let Some(gesture) = gesture else { return };
+        let shown = self.track.clone();
+        drop(self.handle.submit_checked(
+            self.view.epoch(),
+            gesture.transaction(),
+            "The device chain changed",
+            move |project| {
+                project
+                    .track(shown.id)
+                    .is_some_and(|track| same_chain(&shown, track))
+            },
+        ));
+    }
+
     fn edit_device(&self, device: &Device, gesture: Gesture) {
         let insert = match device.place {
             Place::Instrument(_) => None,
@@ -84,6 +100,16 @@ impl Chain<'_> {
             gesture.transaction(),
         ));
     }
+}
+
+fn same_chain(a: &Track, b: &Track) -> bool {
+    Arc::ptr_eq(&a.allocation, &b.allocation)
+        && a.instrument.as_ref().map(|d| d.instance())
+            == b.instrument.as_ref().map(|d| d.instance())
+        && a.inserts
+            .iter()
+            .map(|d| d.instance())
+            .eq(b.inserts.iter().map(|d| d.instance()))
 }
 
 fn controls(handle: &Handle, d: &Device) -> Option<Arc<Parameters>> {
@@ -154,7 +180,7 @@ impl Devices {
                 1 => "1 device".to_owned(),
                 n => format!("{n} devices"),
             };
-            super::note(
+            let summary = super::note(
                 ui,
                 track
                     .owner
@@ -179,6 +205,13 @@ impl Devices {
             let settings_width = button_width(track::SETTINGS);
             let actions_width =
                 settings_width + ui.spacing().item_spacing.x + button_width(MODULATE);
+            let latency = format!("Latency {} frames", card::latency(track, &slots));
+            if ui.available_size_before_wrap().x >= actions_width + button_width(&latency) {
+                let delay = super::note(ui, &latency);
+                identify(&delay, "device.chain.latency", &latency);
+            } else {
+                summary.on_hover_text(latency);
+            }
             if ui.cursor().top() > first_row || ui.available_size_before_wrap().x < actions_width {
                 ui.end_row();
             }
@@ -194,7 +227,10 @@ impl Devices {
                 track::settings(ui, &chain, &mut self.settings);
             });
         });
-        let height = ui.available_height();
+        let height = ui.available_height().clamp(
+            tokens::DEVICE_CARD_HEIGHT - tokens::PARAM_ROW_HEIGHT,
+            tokens::DEVICE_CARD_HEIGHT,
+        );
         ScrollArea::both()
             .id_salt(("device-chain", id))
             .auto_shrink([false, false])
@@ -210,12 +246,13 @@ impl Devices {
                             .map_or(i, |p| devices::drop_gap(i, p.x, response.rect.center().x));
                         accept_drop(&response, &chain, at);
                     }
+                    if !devices.is_empty() {
+                        card::arrow(ui, height);
+                    }
                     let end = card::add_tile(ui, &chain, height);
                     accept_drop(&end, &chain, devices.len());
-                    card::out(ui, &chain, height, |ui| {
-                        self.loose_modulators(ui, &chain, &devices)
-                    });
                 });
+                self.loose_modulators(ui, &chain, &devices);
             });
         modulation::show(ui, &chain, &mut self.actions.modulation);
     }
@@ -356,16 +393,53 @@ fn accept_drop(response: &Response, chain: &Chain<'_>, at: usize) {
         && let Some(payload) = response.dnd_release_payload::<DragPayload>()
         && let DragPayload::Plugin(key) = &*payload
     {
-        submit(
-            chain.handle,
-            devices::drop_plugin(project, &chain.engine.registry, strip, key, at),
-        );
+        chain.install(devices::drop_plugin(
+            project,
+            &chain.engine.registry,
+            strip,
+            key,
+            at,
+        ));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installing_from_the_picker_keeps_the_displayed_chain() {
+        use crate::model::{Insert, InsertId, Instrument, Role};
+
+        let mut track = Track::new(TrackId(4), "Lead".into(), Role::Other);
+        track.instrument = Some(Instrument::new("clap:keys".into()));
+        track.inserts = [1, 2]
+            .map(|id| Insert {
+                id: InsertId(id),
+                allocation: Default::default(),
+                plugin: "clap:delay".into(),
+                params: Default::default(),
+                midi_effect: false,
+                bypass: false,
+            })
+            .to_vec();
+        let mut changed = track.clone();
+        changed.name = "Solo".into();
+        changed.inserts[0].bypass = true;
+        assert!(same_chain(&track, &changed));
+        changed.inserts.swap(0, 1);
+        assert!(!same_chain(&track, &changed));
+        let mut changed = track.clone();
+        changed.inserts[1].allocation = Default::default();
+        assert!(!same_chain(&track, &changed));
+        let mut changed = track.clone();
+        changed.instrument = Some(Instrument::new("clap:keys".into()));
+        assert!(!same_chain(&track, &changed));
+        let mut changed = track.clone();
+        changed.allocation = Default::default();
+        assert!(!same_chain(&track, &changed));
+    }
+
     #[test]
     fn a_profile_written_after_the_chain_opens_reaches_the_cache() {
         let home = std::env::temp_dir().join(format!("km-v4-profile-{}", std::process::id()));

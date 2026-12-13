@@ -69,3 +69,10 @@ fn pan_double_click_resets_once_even_when_clicks_share_a_frame() {
         assert_eq!(click_frames(0.6, pan, frames), vec![0.0]);
     }
 }
+
+#[test]
+fn the_mixer_shows_pan_from_the_centre() {
+    assert_eq!(pan_text(0.0), "C");
+    assert_eq!(pan_text(-0.12), "L12");
+    assert_eq!(pan_text(0.5), "R50");
+}

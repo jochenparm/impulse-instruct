@@ -195,6 +195,37 @@ fn ci_next_device_chain() {
     // An instrument dragged to Lead must go there even with Bass selected.
     app.click(&app.by_id("track.1.select"));
     app.by_id("track.1.settings");
+    let click = |id: &str| app.click(&app.by_id(id));
+    let end = app.by_id("device.chain.end").bounds.unwrap();
+    let add = app.by_id("device.add").bounds.unwrap();
+    assert!(app.tree().by_id("device.chain.out").is_none());
+    assert_eq!(add, end, "the entire empty slot should open the picker");
+    let [left, top, right, bottom] = add;
+    let mut edge = app.by_id("device.add");
+    edge.bounds = Some([left, top, right, top + (bottom - top) / 3.0]);
+    app.click(&edge);
+    app.by_id(&format!("device.add.{SINE}"));
+    app.key("Escape");
+    app.until("the device picker closes", 5.0, |a| {
+        a.tree()
+            .by_id(&format!("device.add.{SINE}"))
+            .is_none()
+            .then_some(())
+    });
+    // A track-level controller remains editable even without a plugin card.
+    click("modulator.midi");
+    click("modulator.apply");
+    let cc = app.by_id("modulator.cc.1");
+    app.shot("device-track-modulation");
+    app.click(&cc);
+    click("modulator.remove");
+    app.until("the controller is removed", 5.0, |a| {
+        (a.tree().by_id("modulator.cc.1").is_none()
+            && project(a)
+                .get("modulators")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
+        .then_some(())
+    });
     let drag_to = |source: &str, target: &str| {
         let row = app.by_id(source);
         let (x, y) = row.center().unwrap();
@@ -209,6 +240,13 @@ fn ci_next_device_chain() {
     });
     app.click(&app.by_id("track.0.select"));
     app.by_id(&format!("insert.{delay}.card"));
+    let latency = |frames| {
+        let label = format!("Latency {frames} frames");
+        app.until(&label, 5.0, |a| {
+            (a.tree().by_id("device.chain.latency")?.name()? == label).then_some(())
+        });
+    };
+    latency(100);
     app.click(&app.by_id("view.timeline"));
     app.until("Timeline is showing Lead's device chain", 5.0, |a| {
         let t = a.tree();
@@ -244,6 +282,8 @@ fn ci_next_device_chain() {
             .flatten()
         },
     );
+    // Both KM Test Delay and KM Test Plain delay the signal by 100 frames.
+    latency(200);
     let instrument = app.by_id("device.0.card").center().unwrap();
     let delay_card = app.by_id(&format!("insert.{delay}.card"));
     let plain_title = app.by_id(&format!("insert.{plain}.title"));
@@ -270,11 +310,11 @@ fn ci_next_device_chain() {
         let delay_x = tree.by_id(&format!("insert.{delay}.card"))?.center()?.0;
         (plain_x < delay_x).then_some(())
     });
-    let click = |id: &str| app.click(&app.by_id(id));
     click(&format!("insert.{delay}.bypass"));
     app.until("the delay is bypassed", 5.0, |a| {
         (project(a)["tracks"][0]["inserts"][1]["bypass"] == true).then_some(())
     });
+    latency(100);
     let knob = app.by_id("device.0.param.1");
     assert_eq!(knob.name(), Some("gain"));
     let before = rev(&app);
@@ -367,6 +407,7 @@ fn ci_next_device_chain() {
             .then_some(())
     });
 
+    latency(0);
     let title = app.by_id("device.0.title");
     let remove_label = format!("Remove {}", title.name().unwrap());
     let before = rev(&app);

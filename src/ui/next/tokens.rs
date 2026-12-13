@@ -110,6 +110,9 @@ pub const BUTTON_HEIGHT: f32 = 34.0;
 pub const ICON_SIZE: f32 = 18.0;
 pub const KNOB_SIZE: f32 = 44.0;
 pub const DEVICE_CARD_WIDTH: f32 = 300.0;
+pub const DEVICE_ADD_WIDTH: f32 = 112.0;
+/// Two rows of controls, the header and the plugin's status.
+pub const DEVICE_CARD_HEIGHT: f32 = 272.0;
 pub const PARAM_ROW_HEIGHT: f32 = 76.0;
 pub const CLIP_HEIGHT: f32 = 56.0;
 /// Sample width on the sheet; scene cells fill the width of their track column.
