@@ -198,8 +198,13 @@ impl Sender {
             self.next_pulse = sixteenths.saturating_mul(6);
             self.starting = true;
         }
-        let horizon = now + LOOKAHEAD;
-        while (self.next_pulse as f64) * (PULSE as f64) <= self.tick_at(horizon) {
+        // Never past the newest block rendered: how the song goes on after
+        // it is known only from the next block's course.
+        let rendered = (self.blocks.back()).and_then(Anchor::end_tick);
+        let horizon = self
+            .tick_at(now + LOOKAHEAD)
+            .min(rendered.unwrap_or(f64::INFINITY));
+        while (self.next_pulse as f64) * (PULSE as f64) <= horizon {
             // Where the song reaches the pulse, through its block's tempo.
             let due = self
                 .heard_at(self.next_pulse as f64 * PULSE as f64)

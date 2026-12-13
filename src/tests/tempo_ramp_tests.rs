@@ -338,18 +338,25 @@ fn clock_out(
     sent
 }
 
+/// What a device adds at the least: each block is heard a period after the
+/// callback renders it, so the clock knows its course before it plays.
+fn period(frames: u32) -> Duration {
+    Duration::from_secs_f64(f64::from(frames) / RATE)
+}
+
 #[test]
 fn the_midi_clock_quickens_with_the_ramp_pulse_by_pulse() {
     // 90 to 150 BPM over 4 bars: about 8.2 seconds.
     let s = ramped(0, &[0], 4 * BAR, 150.0);
     let changes = &s.project.tempo_changes;
     let snap = compile_playback(&s.project, &s.perf, None);
-    let pulses: Vec<f64> = (clock_out(&snap, 128, 10, Duration::ZERO).into_iter())
+    let pulses: Vec<f64> = (clock_out(&snap, 128, 10, period(128)).into_iter())
         .filter_map(|(at, msg)| (msg == Msg::Clock).then_some(at))
         .collect();
     // 40 ticks a pulse; 384 pulses through the ramp; within a frame.
     for (i, due) in pulses.iter().enumerate().take(400) {
-        let expected = seconds_between(changes, 90.0, 0.0, i as f64 * 40.0);
+        let expected =
+            seconds_between(changes, 90.0, 0.0, i as f64 * 40.0) + period(128).as_secs_f64();
         assert!(
             (due - expected).abs() < 1.0 / RATE,
             "pulse {i}: {due} {expected}"
@@ -376,11 +383,12 @@ fn a_steep_ramp_neither_stops_nor_relocates_the_midi_clock() {
         json!({"cmd":"set_tempo","bpm":20.0}),
     );
     let snap = compile_playback(&s.project, &s.perf, None);
-    let pulses = steady_pulses(clock_out(&snap, 512, 2, Duration::ZERO));
+    let pulses = steady_pulses(clock_out(&snap, 512, 2, period(512)));
     // Each pulse within a frame of where the song reaches it, none skipped.
     let changes = &s.project.tempo_changes;
     for (i, at) in pulses.iter().enumerate() {
-        let expected = seconds_between(changes, 20.0, 0.0, i as f64 * 40.0);
+        let expected =
+            seconds_between(changes, 20.0, 0.0, i as f64 * 40.0) + period(512).as_secs_f64();
         assert!(
             (at - expected).abs() < 1.0 / RATE,
             "pulse {i}: {at} {expected}"
@@ -410,6 +418,31 @@ fn a_pulse_inside_a_long_block_meets_the_note_on_its_tick() {
     let note = onsets(&snap, 128, 4800)[0] as f64 / RATE;
     assert!((note - 0.0197).abs() < 1e-4, "{note}");
     for frames in [512, 2048] {
+        let pulses = steady_pulses(clock_out(&snap, frames, 1, Duration::ZERO));
+        assert!(
+            (pulses[1] - note).abs() < 1.0 / RATE,
+            "{frames} frames: {} {note}",
+            pulses[1]
+        );
+    }
+}
+
+#[test]
+fn a_pulse_waits_for_the_block_that_renders_its_tick() {
+    // 400 BPM through tick 35, 20 BPM from tick 36: the note on tick 40
+    // sounds after 18.46 ms, though 400 BPM would reach it after 6.25.
+    let mut s = edit(
+        ramped(0, &[40], 36, 20.0),
+        json!({"cmd":"set_tempo","bpm":400.0}),
+    );
+    s = edit(
+        s,
+        json!({"cmd":"set_tempo_change","tick":35,"bpm":400.0,"ramp":false}),
+    );
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let note = onsets(&snap, 128, 4800)[0] as f64 / RATE;
+    assert!((note - 0.018_458).abs() < 1e-5, "{note}");
+    for frames in [128, 256, 512] {
         let pulses = steady_pulses(clock_out(&snap, frames, 1, Duration::ZERO));
         assert!(
             (pulses[1] - note).abs() < 1.0 / RATE,

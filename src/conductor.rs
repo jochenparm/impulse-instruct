@@ -593,6 +593,13 @@ impl Anchor {
         }
     }
 
+    /// The song tick the block ends on, if it plays on.
+    pub fn end_tick(&self) -> Option<f64> {
+        self.ends()
+            .and_then(|course| course.end())
+            .map(|end| end.tick)
+    }
+
     /// When song tick `tick` is heard (the inverse of [`tick_at`](Self::tick_at)).
     pub fn heard_at(&self, tick: f64) -> Instant {
         match self.ends() {
