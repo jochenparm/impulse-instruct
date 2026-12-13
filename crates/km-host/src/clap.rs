@@ -1150,7 +1150,7 @@ impl ClapProcessor {
         if let Some(i) = self.key {
             let mono = self.inputs[i].len() == 1;
             for (ch, out) in self.inputs[i].iter_mut().enumerate() {
-                crate::backend::copy_key(&mut out[..frames], block.key, mono, ch);
+                crate::backend::copy_input(&mut out[..frames], block.key, mono, ch);
             }
         }
         let inputs = self

@@ -4,7 +4,7 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{ptr, slice};
 
 use vst3::Steinberg::Vst::BusDirections_::{kInput, kOutput};
@@ -30,12 +30,14 @@ const POLY_PRESSURE: EventTypes = kPolyPressureEvent;
 const CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x56535433);
 const SPLIT_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x53504C54);
 const CONTROLLER_CID: TUID = uid(0x4B4D5445, 0x53542053, 0x494E4520, 0x4354524C);
+const KEY_CID: TUID = uid(0x4B4D5445, 0x5354204B, 0x45592020, 0x56535433);
 const OCTAVE_CID: TUID = uid(0x4B4D5445, 0x5354204F, 0x43544156, 0x56535433);
 
 const COMBINED: u8 = 0;
 const COMPONENT: u8 = 1;
 const CONTROLLER: u8 = 2;
 const OCTAVE: u8 = 3;
+const KEY: u8 = 4;
 
 /// Room for a full block of notes and a full block of parameter points.
 const MAX_CHANGES: usize = 2 * 1024;
@@ -121,6 +123,7 @@ struct Sine<const ROLE: u8> {
     params: Params,
     /// The program-change parameter's normalized value, as `f64` bits.
     program: AtomicU64,
+    key_active: AtomicBool,
     sample_rate: AtomicU64,
     /// The audio thread's; the main thread replaces it only while the
     /// plugin is inactive.
@@ -139,6 +142,10 @@ impl Class for Sine<COMBINED> {
 
 impl Class for Sine<COMPONENT> {
     type Interfaces = (IComponent, IAudioProcessor);
+}
+
+impl Class for Sine<KEY> {
+    type Interfaces = (IComponent, IAudioProcessor, IEditController);
 }
 
 impl Class for Sine<OCTAVE> {
@@ -184,6 +191,7 @@ impl<const ROLE: u8> Sine<ROLE> {
         Sine {
             params: Params::default(),
             program: AtomicU64::new(0),
+            key_active: AtomicBool::new(false),
             sample_rate: AtomicU64::new(48_000f64.to_bits()),
             synth: Mutex::new(Synth::new(48_000.0)),
         }
@@ -287,9 +295,10 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
 
     unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> int32 {
         match (media as MediaTypes, dir as BusDirections) {
+            (AUDIO, INPUT) if ROLE == KEY => 2,
             (AUDIO, OUTPUT) if ROLE != OCTAVE => 1,
             (EVENT, OUTPUT) if ROLE == OCTAVE => 1,
-            (EVENT, INPUT) => 1,
+            (EVENT, INPUT) if ROLE != KEY => 1,
             _ => 0,
         }
     }
@@ -302,9 +311,11 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
         bus: *mut BusInfo,
     ) -> tresult {
         let (name, channels) = match (media as MediaTypes, dir as BusDirections, index) {
+            (AUDIO, INPUT, 0) if ROLE == KEY => ("Main", 2),
+            (AUDIO, INPUT, 1) if ROLE == KEY => ("Key", 1),
             (AUDIO, OUTPUT, 0) if ROLE != OCTAVE => ("Output", 2),
             (EVENT, OUTPUT, 0) if ROLE == OCTAVE => ("Output", 1),
-            (EVENT, INPUT, 0) => ("Notes", 1),
+            (EVENT, INPUT, 0) if ROLE != KEY => ("Notes", 1),
             _ => return kInvalidArgument,
         };
         // SAFETY: the host passes a valid out-pointer.
@@ -313,8 +324,13 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
         bus.direction = dir;
         bus.channelCount = channels;
         copy_wstring(name, &mut bus.name);
-        bus.busType = BusTypes_::kMain as BusType;
-        bus.flags = BusInfo_::BusFlags_::kDefaultActive as uint32;
+        if index == 1 {
+            bus.busType = BusTypes_::kAux as BusType;
+            bus.flags = 0;
+        } else {
+            bus.busType = BusTypes_::kMain as BusType;
+            bus.flags = BusInfo_::BusFlags_::kDefaultActive as uint32;
+        }
         kResultOk
     }
 
@@ -324,11 +340,18 @@ impl<const ROLE: u8> IComponentTrait for Sine<ROLE> {
 
     unsafe fn activateBus(
         &self,
-        _media: MediaType,
-        _dir: BusDirection,
-        _index: int32,
-        _state: TBool,
+        media: MediaType,
+        dir: BusDirection,
+        index: int32,
+        state: TBool,
     ) -> tresult {
+        if ROLE == KEY
+            && media as MediaTypes == AUDIO
+            && dir as BusDirections == INPUT
+            && index == 1
+        {
+            self.key_active.store(state != 0, Relaxed);
+        }
         kResultOk
     }
 
@@ -410,7 +433,9 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
     ) -> tresult {
         // SAFETY: the host passes `num_outs` arrangements.
         let stereo = num_outs == 1 && unsafe { *outputs } == SpeakerArr::kStereo;
-        if num_ins == 0 && (stereo || (ROLE == OCTAVE && num_outs == 0)) {
+        if (ROLE == KEY && num_ins == 2 && stereo)
+            || (num_ins == 0 && (stereo || (ROLE == OCTAVE && num_outs == 0)))
+        {
             kResultTrue
         } else {
             kResultFalse
@@ -423,6 +448,17 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
         index: int32,
         arrangement: *mut SpeakerArrangement,
     ) -> tresult {
+        if ROLE == KEY && dir as BusDirections == INPUT && matches!(index, 0 | 1) {
+            // SAFETY: the host passes a valid out-pointer.
+            unsafe {
+                *arrangement = if index == 0 {
+                    SpeakerArr::kStereo
+                } else {
+                    SpeakerArr::kMono
+                };
+            }
+            return kResultOk;
+        }
         if ROLE == OCTAVE || dir as BusDirections != OUTPUT || index != 0 {
             return kInvalidArgument;
         }
@@ -476,6 +512,32 @@ impl<const ROLE: u8> IAudioProcessorTrait for Sine<ROLE> {
         } else {
             &[]
         };
+        if ROLE == KEY {
+            if frames == 0 || data.numInputs != 2 || channels.len() != 2 {
+                return kResultOk;
+            }
+            // SAFETY: both input buses and the output are valid for this block.
+            // A disabled key contributes zero, including on an in-place call.
+            unsafe {
+                let main = &*data.inputs;
+                let key = &*data.inputs.add(1);
+                if main.numChannels != 2 {
+                    return kResultOk;
+                }
+                for i in 0..frames {
+                    let k = if self.key_active.load(Relaxed) && key.numChannels == 1 {
+                        *(*key.__field0.channelBuffers32).add(i)
+                    } else {
+                        0.
+                    };
+                    for (ch, out) in channels.iter().enumerate() {
+                        *out.add(i) = *(*main.__field0.channelBuffers32.add(ch)).add(i)
+                            * (1. - k.abs().min(1.));
+                    }
+                }
+            }
+            return kResultOk;
+        }
         let Ok(mut synth) = self.synth.try_lock() else {
             return kResultOk;
         };
@@ -565,7 +627,7 @@ impl<const ROLE: u8> IEditControllerTrait for Sine<ROLE> {
     }
 
     unsafe fn getParameterCount(&self) -> int32 {
-        if ROLE == OCTAVE {
+        if ROLE == OCTAVE || ROLE == KEY {
             0
         } else {
             PARAMS.len() as int32 + 1
@@ -806,7 +868,7 @@ impl IPluginFactoryTrait for Factory {
     }
 
     unsafe fn countClasses(&self) -> int32 {
-        4
+        5
     }
 
     unsafe fn getClassInfo(&self, index: int32, info: *mut PClassInfo) -> tresult {
@@ -819,6 +881,7 @@ impl IPluginFactoryTrait for Factory {
                 "KM Test Split Controller",
             ),
             3 => (OCTAVE_CID, "Audio Module Class", "KM Test Octave"),
+            4 => (KEY_CID, "Audio Module Class", "KM Test Key"),
             _ => return kInvalidArgument,
         };
         // SAFETY: the host passes a valid out-pointer.
@@ -841,6 +904,7 @@ impl IPluginFactoryTrait for Factory {
         unsafe {
             let instance = match *(cid as *const TUID) {
                 CID => ComWrapper::new(Sine::<COMBINED>::new()).to_com_ptr::<FUnknown>(),
+                KEY_CID => ComWrapper::new(Sine::<KEY>::new()).to_com_ptr::<FUnknown>(),
                 OCTAVE_CID => ComWrapper::new(Sine::<OCTAVE>::new()).to_com_ptr::<FUnknown>(),
                 SPLIT_CID => ComWrapper::new(Sine::<COMPONENT>::new()).to_com_ptr::<FUnknown>(),
                 CONTROLLER_CID => {

@@ -10,8 +10,8 @@ use std::time::Duration;
 use km_ipc::handover::Block;
 use km_ipc::wire::{Format, Notice, ParamInfo, PluginDesc, Preset};
 
-/// Copy a stereo sidechain into a plugin input, folding both sides for mono keys.
-pub(crate) fn copy_key(out: &mut [f32], key: [&[f32]; 2], mono: bool, channel: usize) {
+/// Copy one stereo channel or fold both channels for a mono plugin input.
+pub(crate) fn copy_input(out: &mut [f32], key: [&[f32]; 2], mono: bool, channel: usize) {
     if mono {
         for ((sample, l), r) in out.iter_mut().zip(key[0]).zip(key[1]) {
             *sample = 0.5 * (l + r);
