@@ -143,8 +143,21 @@ pub(crate) fn reload_profiles(shared: &Shared) {
 
 /// Apply one change against the latest studio, preserving concurrent edits.
 pub(crate) fn edit(shared: &Shared, change: impl FnOnce(&mut Studio)) -> Result<Studio, String> {
+    edit_if(shared, |_| true, change)
+}
+
+/// Check a displayed target under the same lock as the read, edit and save.
+pub(crate) fn edit_if(
+    shared: &Shared,
+    current: impl FnOnce(&std::sync::Arc<Studio>) -> bool,
+    change: impl FnOnce(&mut Studio),
+) -> Result<Studio, String> {
     let _edit = shared.studio_edit.lock().unwrap_or_else(|e| e.into_inner());
-    let mut studio = (*shared.studio()).clone();
+    let source = shared.studio();
+    if !current(&source) {
+        return Err("The studio routing changed. Choose the route again.".into());
+    }
+    let mut studio = (*source).clone();
     change(&mut studio);
     let studio = studio.checked()?;
     if let Some(file) = shared.studio_file() {
