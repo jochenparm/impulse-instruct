@@ -31,8 +31,10 @@ fn generate(reply: Reply) -> Result<DeviceProfile, String> {
 
 #[test]
 fn produces_named_cc_nrpn_and_unreviewed_sysex_in_device_format() {
+    let mut filter = cutoff();
+    filter["group"] = json!("Filter");
     let profile = generate(describes(&[
-        cutoff(),
+        filter,
         parameter("tone", 16383, json!({"type": "nrpn", "number": 258})),
         parameter(
             "wave", 255,
@@ -41,6 +43,10 @@ fn produces_named_cc_nrpn_and_unreviewed_sysex_in_device_format() {
     ])).unwrap();
     assert_eq!(profile.definition().name, "Tabletop synth");
     assert_eq!(profile.definition().parameters.len(), 3);
+    assert_eq!(
+        profile.definition().parameters["cutoff"].group.as_deref(),
+        Some("Filter")
+    );
     assert!(!profile.reviewed());
     assert_eq!(
         encode_param(&profile, "cutoff", 4, 97).unwrap(),
@@ -210,6 +216,11 @@ fn a_profile_is_made_from_a_documentation_file_once() {
     let mut unused = MockBackend::scripted([]);
     let why = from_file(&mut unused, "tabletop synth", &chart, &dir).unwrap_err();
     assert!(why.contains("is there already"), "{why}");
+    assert!(unused.seen.is_empty());
+    fs::write(dir.join("desk.review"), "{}").unwrap();
+    let why = from_file(&mut unused, "Desk", &chart, &dir).unwrap_err();
+    assert!(why.contains("review for desk"), "{why}");
+    assert!(!dir.join("desk.json").exists());
     assert!(unused.seen.is_empty());
     // So does a file that cannot be read.
     let why = from_file(&mut unused, "Other", &dir.join("missing.txt"), &dir).unwrap_err();

@@ -279,29 +279,14 @@ fn devices(app: &App, track: u64, parameter: &ParamInfo) {
         );
     }
 
-    let profile = "studio.parameter.profile.choice.Screenshot keys";
-    menu(
-        app,
-        "studio.parameter.profile",
-        profile,
-        "menu-device-profile",
-    );
-    click(app, "studio.parameter.profile");
-    click(app, profile);
-    shot(app, "studio.parameter.send", "panel-device-parameters");
+    shot(app, "studio.knob.Brightness", "panel-device-parameters");
+    app.by_id("studio.knob.Volume");
     menu(
         app,
         "studio.parameter.destination",
         "studio.parameter.destination.off",
         "menu-parameter-destination",
     );
-    menu(
-        app,
-        "studio.parameter.select",
-        "studio.parameter.select.choice.Volume",
-        "menu-device-parameter",
-    );
-
     // Modulation now belongs to the selected track and to the parameter itself.
     click(app, "view.scenes");
     click(app, &format!("track.{track}.select"));
