@@ -436,15 +436,32 @@ pub fn launch(scene: SceneId, scene_name: &str, bars: u32) -> Transaction {
 
 /// The tracks and style a dismissal was staged against. A name can return to
 /// the same tracks after a release and hire, with fresh assignments.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Dismissal {
     name: String,
     tracks: Vec<(TrackId, Option<Arc<()>>)>,
     style: Option<String>,
 }
 
+// A rehire can give the same player the same tracks. Arc<()> compares the
+// empty values by default, so compare the retained assignments by identity.
+impl PartialEq for Dismissal {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.style == other.style
+            && self.tracks.len() == other.tracks.len()
+            && self
+                .tracks
+                .iter()
+                .zip(&other.tracks)
+                .all(|((id, a), (other_id, b))| {
+                    id == other_id && a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr)
+                })
+    }
+}
+
 impl Dismissal {
-    pub(super) fn new(project: &Project, player: &str) -> Self {
+    pub(crate) fn new(project: &Project, player: &str) -> Self {
         Self {
             name: player.to_owned(),
             tracks: project
@@ -493,7 +510,7 @@ impl Dismissal {
         }
     }
 
-    pub(super) fn matches(&self, project: &Project) -> bool {
+    pub(crate) fn matches(&self, project: &Project) -> bool {
         project.styles.get(&self.name) == self.style.as_ref()
             && project
                 .tracks

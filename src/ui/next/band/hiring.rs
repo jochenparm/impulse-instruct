@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -41,17 +41,13 @@ fn submit(
     needs_free: BTreeMap<TrackId, Arc<()>>,
     tx: Transaction,
 ) -> Receiver<Result<Done, Refusal>> {
-    let name = name.trim().to_owned();
-    let owned = |p: &Project, name: &str| BTreeSet::from_iter(jam::tracks_of(p, name));
-    let before = owned(&view.session.project, &name);
-    let style = view.session.project.styles.get(&name).cloned();
+    let before = jam::Dismissal::new(&view.session.project, name);
     handle.submit_checked(
         view.epoch(),
         tx,
         "The tracks or the player's style changed. Check the band before trying again.",
         move |p| {
-            p.styles.get(&name) == style.as_ref()
-                && owned(p, &name) == before
+            before.matches(p)
                 && needs_free
                     .iter()
                     .all(|(id, chosen)| still_free(p, *id, chosen))
@@ -153,7 +149,7 @@ impl Hiring {
         if let Some(tx) = transaction {
             self.error.clear();
             self.pending = Some((
-                submit(handle, view, &self.name, self.tracks.clone(), tx),
+                submit(handle, view, self.name.trim(), self.tracks.clone(), tx),
                 true,
             ));
         }
@@ -180,7 +176,8 @@ impl Hiring {
             .on_hover_text(format!(
                 "Dismiss {name}, return their tracks to the band and remove their style."
             ));
-        if r.clicked()
+        let player = jam::Dismissal::new(&view.session.project, name);
+        if kit::clicked_on(&r, (view.epoch(), player))
             && let Some(mut tx) = jam::release(&view.session.project, name)
         {
             tx.author = Author::User;
@@ -248,11 +245,91 @@ mod tests {
         submit(h, frame, "Ada", chosen, tx(cmds)).recv().unwrap()
     }
     fn dismiss(h: &Handle, frame: &View) -> Result<Done, Refusal> {
-        let mut release = jam::release(&frame.session.project, "Ada").unwrap();
+        dismiss_named(h, frame, "Ada")
+    }
+
+    fn dismiss_named(h: &Handle, frame: &View, name: &str) -> Result<Done, Refusal> {
+        let mut release = jam::release(&frame.session.project, name).unwrap();
         release.author = Author::User;
-        submit(h, frame, "Ada", BTreeMap::new(), release)
+        submit(h, frame, name, BTreeMap::new(), release)
             .recv()
             .unwrap()
+    }
+
+    fn imported_player() -> Session {
+        let mut session = crate::command::apply_tx(
+            Session::default(),
+            &tx(vec![Command::AddTrack {
+                name: "Keys".into(),
+                role: None,
+            }]),
+            0,
+        )
+        .unwrap()
+        .session;
+        // A saved file can contain spaces that Hire trims from new names.
+        Arc::make_mut(&mut session.project.tracks[0]).owner = Some(" Ada ".into());
+        session
+    }
+
+    #[test]
+    fn dismiss_checks_the_imported_name_against_the_current_owner() {
+        let (h, _ports, _worker) = conductor::spawn(imported_player(), Box::new(|_| true));
+        let frame = h.view();
+        apply(&h, vec![owner(KEYS, Some("Lin"))]);
+        let rev = h.view().session.project.rev;
+        assert!(dismiss_named(&h, &frame, " Ada ").is_err());
+        let view = h.view();
+        assert_eq!(view.session.project.rev, rev);
+        assert_eq!(
+            view.session.project.track(KEYS).unwrap().owner.as_deref(),
+            Some("Lin")
+        );
+    }
+
+    #[test]
+    fn dismiss_keeps_another_players_style_when_their_name_is_trimmed() {
+        let mut session = imported_player();
+        session
+            .project
+            .styles
+            .insert("Ada".into(), "Brushes".into());
+        session
+            .project
+            .styles
+            .insert(" Ada ".into(), "Legato".into());
+        let (h, _ports, _worker) = conductor::spawn(session, Box::new(|_| true));
+        let frame = h.view();
+        dismiss_named(&h, &frame, " Ada ").unwrap();
+        let view = h.view();
+        let project = &view.session.project;
+        assert!(project.track(KEYS).unwrap().owner.is_none());
+        assert!(!project.styles.contains_key(" Ada "));
+        assert_eq!(project.styles["Ada"], "Brushes");
+    }
+
+    #[test]
+    fn a_dismiss_press_or_commit_cannot_release_a_rehired_player() {
+        use crate::ui::next::screen_tests::{Screen, press, release};
+        let (h, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+        tracks(&h);
+        apply(&h, vec![owner(KEYS, Some("Ada"))]);
+        let frame = h.view();
+        let screen = Screen::new(egui::vec2(400.0, 130.0));
+        let mut hiring = Hiring::default();
+        let mut draw = |events| {
+            let view = h.view();
+            screen.frame(events, |ui| hiring.dismiss(ui, &h, &view, "Ada", false))
+        };
+        let at = draw(vec![])["band.agent.Ada.dismiss"].rect.center();
+        draw(press(at));
+        apply(&h, vec![owner(KEYS, None), owner(KEYS, Some("Ada"))]);
+        let rev = h.view().session.project.rev;
+        draw(release(at));
+        apply(&h, vec![]);
+        assert_eq!(h.view().session.project.rev, rev);
+        assert!(dismiss(&h, &frame).is_err());
+        assert!(dismiss(&h, &h.view()).is_ok());
     }
 
     #[test]

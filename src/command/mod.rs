@@ -1038,7 +1038,13 @@ pub fn apply(
             })?;
         }
         Command::SetStyle { player, style } => {
-            let player = player.trim();
+            // Existing style keys from imported projects are exact. A trimmed
+            // spelling can name another player altogether.
+            let player = if project.styles.contains_key(player) {
+                player.as_str()
+            } else {
+                player.trim()
+            };
             if player.is_empty() {
                 return invalid("a style needs the player's name");
             }
