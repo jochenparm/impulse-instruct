@@ -7,6 +7,41 @@ use crate::{
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, pos2, vec2};
 use std::time::Duration;
 
+/// 4/4 through bar 1, then 3/8.
+pub(super) fn changing_meter(origin: i64) -> ClipMeter<'static> {
+    ClipMeter::new(
+        crate::model::Meter {
+            num: 4,
+            den: 4,
+            changes: &[crate::model::MeterChange {
+                bar: 2,
+                num: 3,
+                den: 8,
+            }],
+            start: 0,
+            cycle: None,
+        },
+        origin,
+    )
+}
+
+#[test]
+fn grid_accents_follow_the_beat_even_between_snap_lines() {
+    // Clip zero is ten ticks before beat four. Bar 2 in the song starts at clip tick 970.
+    let meter = changing_meter(2870);
+    assert_eq!(
+        meter_lines(meter, 1, 2450).collect::<Vec<_>>(),
+        [
+            (10, false),
+            (970, true),
+            (1450, false),
+            (1930, false),
+            (2410, true)
+        ]
+    );
+    assert_eq!(meter_lines(meter, 1450, 1451).next(), Some((1450, false)));
+}
+
 fn transact(handle: &Handle, cmds: Vec<Command>) -> Done {
     handle
         .submit(Transaction {
@@ -124,10 +159,9 @@ fn clip_frame(
         project: &view.session.project,
         clip,
         track,
-        bar: 3840,
+        meter: ClipMeter::new(view.session.project.meter(), 0),
         key: view.session.project.key,
         epoch: view.epoch(),
-        tempo: view.session.project.tempo,
         handle,
         color: tokens::TRACKS[0].1,
         playhead: None,
@@ -388,6 +422,83 @@ fn hidden_note_end_has_no_handle_and_a_removed_resize_target_cancels_the_drag() 
 }
 
 #[test]
+fn automation_paints_only_the_seven_eighths_of_a_trimmed_bar() {
+    use crate::model::{AutoPoint, Meter, ParamTarget};
+    let (h, _ports) = setup();
+    transact(
+        &h,
+        vec![Command::SetAutomation {
+            clip: ClipId(1),
+            target: ParamTarget {
+                insert: None,
+                id: 17,
+            },
+            points: vec![AutoPoint {
+                tick: 0,
+                value: 1.0,
+            }],
+        }],
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut automation = automation::Automation::default();
+    let auditions = keyboard::Outbox::default();
+    clip_frame(&ctx, &h, &h.view(), vec![], None, &auditions, |ui, data| {
+        let data = ClipView {
+            meter: ClipMeter::new(
+                Meter {
+                    num: 7,
+                    den: 8,
+                    changes: &[],
+                    start: 0,
+                    cycle: None,
+                },
+                13,
+            ),
+            ..*data
+        };
+        automation.show(
+            ui,
+            &data,
+            &mut Viewport::new(48),
+            &mut 1.0,
+            &mut EditSelection::default(),
+        );
+        let lines: Vec<_> = ui.ctx().graphics(|g| {
+            g.get(ui.layer_id())
+                .unwrap()
+                .all_entries()
+                .filter_map(|s| {
+                    if let egui::Shape::LineSegment {
+                        points: [a, b],
+                        stroke,
+                    } = s.shape
+                        && a.x == b.x
+                        && b.y - a.y > 120.0
+                    {
+                        Some(stroke.color)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
+        assert_eq!(
+            lines,
+            [
+                tokens::TEXT_MUTED,
+                tokens::LINE_STRONG,
+                tokens::LINE_STRONG,
+                tokens::LINE_STRONG,
+                tokens::LINE_STRONG,
+                tokens::LINE_STRONG,
+                tokens::LINE_STRONG
+            ]
+        );
+    });
+}
+
+#[test]
 fn disconnected_parameter_preview_rescales_the_graph_and_names_a_lane_removal() {
     use crate::model::{AutoPoint, ParamTarget};
     let (h, _ports) = setup();
@@ -620,10 +731,17 @@ fn typing_replaces_the_whole_off_grid_clip_header_length() {
     let (h, _ports) = setup();
     transact(
         &h,
-        vec![Command::SetClipLength {
-            clip: ClipId(1),
-            len: 1000,
-        }],
+        vec![
+            Command::SetMeterChange {
+                bar: 2,
+                num: Some(3),
+                den: Some(8),
+            },
+            Command::SetClipLength {
+                clip: ClipId(1),
+                len: 1000,
+            },
+        ],
     );
     let ctx = Context::default();
     ctx.enable_accesskit();
@@ -655,7 +773,7 @@ fn typing_replaces_the_whole_off_grid_clip_header_length() {
     transact(&h, vec![Command::Stop]);
     assert_eq!(
         h.view().session.project.clip(ClipId(1)).unwrap().1.len,
-        7680
+        5280
     );
 }
 

@@ -56,8 +56,18 @@ fn ci_next_scenes() {
         "track",
     );
     let first = format!("track.{}.select", tracks[0]);
-    let [left, _, right, _] = bounds(&app.by_id(&first));
-    let tile = app.by_id("scenes.track.add");
+    // Adding the first track moves the tile one column to the right.
+    let mut previous = None;
+    let ([left, _, right, _], tile) =
+        app.until("the add tile settles beside the first track", 5.0, |app| {
+            let tree = app.tree();
+            let header = tree.by_id(&first)?.bounds?;
+            let tile = tree.by_id("scenes.track.add")?;
+            let layout = (header, tile.bounds?);
+            let (last, before) = previous.replace((tree.frame, layout))?;
+            (!tile.disabled && tree.frame > last && layout == before)
+                .then(|| (header, tile.clone()))
+        });
     let pitch = bounds(&tile)[0] - left;
     assert!(
         (164.0..=188.0).contains(&pitch),

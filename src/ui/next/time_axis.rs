@@ -1,5 +1,5 @@
 //! Musical time and ruler navigation shared by arrangement and clip editors.
-use super::{state::ZOOM, tokens::*};
+use super::{clip_meter::ClipMeter, state::ZOOM, tokens::*};
 use crate::model::Meter;
 use egui::{Align2, FontId, Rect, Response, Sense, Stroke, Ui, pos2};
 
@@ -34,67 +34,105 @@ impl Axis {
     }
 }
 
-/// The beats of bar `bar` of `meter`, from its line: the beats of its time
-/// signature, evenly across it. Beat snapping and the ruler both use them.
-pub(super) fn beats(meter: Meter<'_>, bar: u64) -> impl Iterator<Item = u64> {
-    let (from, len) = (meter.tick_of_bar(bar), meter.ticks_per_bar(bar));
-    let count = u64::from(meter.signature_at(from).0.max(1));
-    (0..count).map(move |beat| from + beat * (len / count).max(1))
+/// The first clip bar can begin partway through a song beat.
+pub(super) fn beats(meter: ClipMeter<'_>, bar: u64) -> impl Iterator<Item = u64> {
+    let from = meter.tick_of_bar(bar);
+    let to = meter.tick_of_bar(bar + 1);
+    let step = meter.beat_ticks(from) as usize;
+    std::iter::once(from).chain((meter.next_beat(from)..to).step_by(step))
 }
 
 /// The song's bar lines in view: each bar (from 0) and where it starts.
-pub(super) fn bar_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = (u64, f32)> {
+pub(super) fn bar_lines(axis: Axis, meter: ClipMeter<'_>) -> impl Iterator<Item = (u64, f32)> {
     let first = meter.bar_of(axis.first.max(0.0) as u64);
     let last = meter.bar_of((axis.first + axis.span).max(0.0) as u64) + 1;
     (first..=last).map(move |b| (b, axis.x(meter.tick_of_bar(b) as f64)))
 }
 
-/// The beat lines in view: within each bar, the beats of its signature.
-pub(super) fn beat_lines(axis: Axis, meter: Meter<'_>) -> impl Iterator<Item = f32> {
-    let bars = bar_lines(axis, meter).map(|(bar, _)| bar);
-    bars.flat_map(move |bar| beats(meter, bar).skip(1))
+/// Each visible bar decides whether its own beats are far enough apart.
+pub(super) fn beat_lines(axis: Axis, meter: ClipMeter<'_>) -> impl Iterator<Item = f32> {
+    bar_lines(axis, meter)
+        .filter(move |(bar, _)| {
+            let beat = meter.beat_ticks(meter.tick_of_bar(*bar));
+            f64::from(beat) >= axis.delta(SPACE_SM)
+        })
+        .flat_map(move |(bar, _)| beats(meter, bar).skip(1))
         .map(move |tick| axis.x(tick as f64))
 }
 
-/// Arrangement time can extend beyond existing material. Clip time ends at the loop length.
+/// The arrangement uses a fixed tick scale. Clip zoom counts bars from the visible origin.
 #[derive(Clone, Copy)]
-pub(super) struct Scale {
-    nominal: f64,
-    end: f64,
+pub(super) enum Scale<'a> {
+    Timeline(Meter<'a>),
+    Clip(ClipMeter<'a>, u32),
 }
 
-impl Scale {
-    pub fn timeline(bar: u32) -> Self {
-        Self {
-            nominal: f64::from(bar) * 8.0,
-            end: f64::from(u32::MAX),
-        }
-    }
-
-    pub fn clip(bar: u32, len: u32) -> Self {
-        Self {
-            nominal: f64::from(bar),
-            end: f64::from(len.max(1)),
+impl<'a> Scale<'a> {
+    fn meter(self) -> ClipMeter<'a> {
+        match self {
+            Self::Timeline(meter) => ClipMeter::new(meter, 0),
+            Self::Clip(meter, _) => meter,
         }
     }
 
     pub fn axis(self, first: f64, zoom: f32, rect: Rect) -> Axis {
-        let span = (self.nominal / f64::from(zoom)).clamp(1.0, self.end);
-        Axis {
-            first: first.clamp(0.0, self.end - span),
-            span,
-            rect,
+        match self {
+            Self::Timeline(meter) => {
+                let end = f64::from(u32::MAX);
+                let span = (meter.ticks_per_bar(0) as f64 * 8.0 / f64::from(zoom)).clamp(1.0, end);
+                Axis {
+                    first: first.clamp(0.0, end - span),
+                    span,
+                    rect,
+                }
+            }
+            Self::Clip(meter, len) => {
+                let bars = 1.0 / f64::from(zoom);
+                let last = meter.bars_at_tick(f64::from(len));
+                let latest = meter
+                    .tick_at_bars((last - bars).max(0.0))
+                    .min(f64::from(len - 1));
+                let first = first.clamp(0.0, latest);
+                let end = meter
+                    .tick_at_bars(meter.bars_at_tick(first) + bars)
+                    .min(f64::from(len));
+                Axis {
+                    first,
+                    span: (end - first).max(1.0),
+                    rect,
+                }
+            }
         }
     }
 
     pub fn zoom_at(self, axis: Axis, x: f32, zoom: f32) -> Axis {
-        let next = self.axis(axis.first, zoom, axis.rect);
+        let zoomed = |first| self.axis(first, zoom, axis.rect);
         let fraction = ((x - axis.rect.left()) / axis.rect.width().max(1.0)).clamp(0.0, 1.0);
-        self.axis(
-            axis.first + f64::from(fraction) * (axis.span - next.span),
-            zoom,
-            axis.rect,
-        )
+        let fraction = f64::from(fraction);
+        let mut next = zoomed(axis.first + fraction * (axis.span - zoomed(axis.first).span));
+        if let Self::Clip(_, len) = self {
+            // Across a meter change the span depends on the new origin. Find the
+            // origin that keeps the tick under the pointer, within the clip bounds.
+            let anchor = |a: Axis| a.first + fraction * a.span;
+            let target = anchor(axis);
+            let (mut lo, mut hi) = (0.0, zoomed(f64::from(len)).first);
+            for _ in 0..40 {
+                let at = anchor(next);
+                if (at - target).abs() < 1e-6
+                    || (at < target && next.first == hi)
+                    || (at > target && next.first == lo)
+                {
+                    break;
+                }
+                if at < target {
+                    lo = next.first;
+                } else {
+                    hi = next.first;
+                }
+                next = zoomed((lo + hi) / 2.0);
+            }
+        }
+        next
     }
 
     pub fn navigate(self, axis: Axis, x: f32, zoom: &mut f32, factor: f32, pan: f32) -> Axis {
@@ -122,9 +160,8 @@ pub(super) fn ruler(
     ui: &Ui,
     id: &str,
     axis: Axis,
-    scale: Scale,
+    scale: Scale<'_>,
     zoom: &mut f32,
-    meter: Meter<'_>,
     wheel: Wheel,
 ) -> (Axis, Response) {
     let r = axis.rect;
@@ -171,15 +208,13 @@ pub(super) fn ruler(
         axis = scale.axis(axis.first - axis.delta(response.drag_delta().x), *zoom, r);
     }
     let paint = ui.painter_at(r);
-    let beat = crate::model::PPQ * 4 / u32::from(meter.den);
-    if axis.x(beat) - axis.x(0) >= SPACE_SM {
-        for x in beat_lines(axis, meter) {
-            paint.vline(
-                x,
-                (r.bottom() - SPACE_XS)..=r.bottom(),
-                Stroke::new(HAIRLINE, LINE_STRONG),
-            );
-        }
+    let meter = scale.meter();
+    for x in beat_lines(axis, meter) {
+        paint.vline(
+            x,
+            (r.bottom() - SPACE_XS)..=r.bottom(),
+            Stroke::new(HAIRLINE, LINE_STRONG),
+        );
     }
     let label_y = if wheel == Wheel::Arrangement {
         r.bottom() - SPACE_MD
