@@ -12,11 +12,11 @@ use km_ipc::shm::{
     EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, Event, MAX_FRAMES, TAIL, Transport, release_channel,
 };
 
-use super::StripStatus;
 use super::listen::ListenRing;
 use super::meter::Meter;
 use super::params::Parameters;
 use super::pcm::PcmRing;
+use super::{StripStatus, automation};
 use crate::model::routing::Msg;
 use crate::model::{BusId, InsertId, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
@@ -93,6 +93,9 @@ pub struct Strip {
     pub chain: Option<ChainPlan>,
     /// Mute and solo apply before delay compensation, independently of the fader.
     pub audible: bool,
+    pub mix: crate::model::StripMix,
+    /// Frames from note onset to the signal at this fader.
+    pub latency: usize,
     /// Left and right linear gains after the chain (fader and pan).
     pub gains: [f32; 2],
     /// Each send names a bus's place in [`MixPlan::buses`] and a linear level.
@@ -111,6 +114,36 @@ pub struct Strip {
     pub stem: Option<Arc<ListenRing>>,
     /// Its level after its fader.
     pub meter: Option<Arc<Meter>>,
+}
+
+impl Strip {
+    pub(super) fn apply_gain(
+        &self,
+        source: [&[f32]; 2],
+        post: &mut [Vec<f32>; 2],
+        lanes: automation::Track<'_>,
+    ) {
+        use crate::model::LaneTarget;
+
+        let volume = lanes.fader(LaneTarget::Volume, self.latency);
+        let pan = lanes.fader(LaneTarget::Pan, self.latency);
+        if volume.active() || pan.active() {
+            let mut mix = self.mix;
+            for (i, (&left, &right)) in source[0].iter().zip(source[1]).enumerate() {
+                mix.gain = volume.value(i, self.mix.gain);
+                mix.pan = pan.value(i, self.mix.pan);
+                let [l, r] = mix.channel_gains(false);
+                post[0][i] = left * l;
+                post[1][i] = right * r;
+            }
+        } else {
+            for c in 0..2 {
+                for (p, s) in post[c].iter_mut().zip(source[c]) {
+                    *p = s * self.gains[c];
+                }
+            }
+        }
+    }
 }
 
 /// A bus: what tracks send it, through its inserts and fader.
@@ -132,14 +165,28 @@ pub struct BusStrip {
 }
 
 impl BusStrip {
-    pub(super) fn feed(buses: &mut [Self], sends: &[(usize, f32)], source: [&[f32]; 2]) {
+    pub(super) fn feed(
+        buses: &mut [Self],
+        sends: &[(usize, f32)],
+        source: [&[f32]; 2],
+        lanes: automation::Track<'_>,
+    ) {
         for &(at, level) in sends {
             let Some(bus) = buses.get_mut(at) else {
                 continue;
             };
-            for (input, channel) in bus.input.iter_mut().zip(source) {
-                for (b, s) in input.iter_mut().zip(channel) {
-                    *b += s * level;
+            let amount = lanes.send(bus.bus);
+            if amount.active() {
+                for (i, (&left, &right)) in source[0].iter().zip(source[1]).enumerate() {
+                    let level = amount.value(i, level);
+                    bus.input[0][i] += left * level;
+                    bus.input[1][i] += right * level;
+                }
+            } else {
+                for (input, channel) in bus.input.iter_mut().zip(source) {
+                    for (b, s) in input.iter_mut().zip(channel) {
+                        *b += s * level;
+                    }
                 }
             }
         }
@@ -174,6 +221,7 @@ pub struct MixPlan {
     /// Kept through the callback's last use of this plan. The supervisor can
     /// take over an omitted insert's parameter delivery once its last plan retires.
     pub(super) lifetime: Arc<()>,
+    pub(super) positions: automation::Positions,
     pub strips: Vec<Strip>,
     pub buses: Vec<BusStrip>,
     pub master: MasterStrip,
@@ -189,6 +237,7 @@ impl Default for MixPlan {
     fn default() -> Self {
         MixPlan {
             lifetime: Arc::default(),
+            positions: Default::default(),
             strips: Vec::new(),
             buses: Vec::new(),
             master: MasterStrip {
@@ -223,6 +272,7 @@ impl MixPlan {
         if self.epoch != old.epoch {
             return;
         }
+        self.positions.adopt(&mut old.positions);
         for strip in &mut self.strips {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;

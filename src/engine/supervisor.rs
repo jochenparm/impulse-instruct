@@ -483,6 +483,8 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                 track: t.id,
                 chain,
                 audible: t.mix.audible(any_solo),
+                latency: own,
+                mix: t.mix,
                 gains: t.mix.channel_gains(any_solo),
                 pre_sends,
                 post_sends,
@@ -513,6 +515,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .collect();
     MixPlan {
         lifetime: Arc::default(),
+        positions: super::automation::Positions::new(track_latency),
         strips,
         buses,
         master: MasterStrip {
@@ -3527,7 +3530,8 @@ fn plan_inputs(
             t.id,
             t.instrument.as_ref().map(|i| i.bypass),
             t.mix.audible(any_solo),
-            bits(t.mix.channel_gains(any_solo)),
+            t.mix.gain.to_bits(),
+            t.mix.pan.to_bits(),
         )
             .hash(&mut h);
         (sends, inserts(&t.inserts)).hash(&mut h);
