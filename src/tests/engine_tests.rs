@@ -428,12 +428,14 @@ fn a_state_survives_a_crash_and_a_reload() {
 
 #[test]
 fn a_stuck_helper_is_stopped_and_its_track_goes_silent() {
-    let Some(mut rig) = Rig::start(128, crate::engine::DEADLINE, a4_all_bar()) else {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
     };
     let bar = BAR;
     assert!(peak(&rig.play(bar / 128)) > 0.4);
     let pid = rig.strip().pid.unwrap();
+    // Give the single attack the offline allowance, then exercise the live deadline.
+    rig.engine = rig.engine.with_deadline(crate::engine::DEADLINE);
     signal(pid, rustix::process::Signal::STOP);
     let stopped = Instant::now();
     rig.wait_for("the stuck helper to be stopped", |s| {
