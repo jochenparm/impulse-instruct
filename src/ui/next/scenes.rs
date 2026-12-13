@@ -303,6 +303,12 @@ pub(super) fn show(
     if let Some(error) = state.error.as_deref() {
         ui.colored_label(t::METER_CLIP, error);
     }
+    if let Some(error) = &state.plugins.error {
+        named(
+            ui.colored_label(t::METER_CLIP, error),
+            "scenes.track.drop.error",
+        );
+    }
     let immediate = ui
         .data(|d| d.get_temp::<bool>(launch_id(frame_view.epoch())))
         .unwrap_or_default();
