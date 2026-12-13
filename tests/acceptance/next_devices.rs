@@ -4,11 +4,60 @@ use serde_json::json;
 use crate::app::{App, Opts, SINE};
 use crate::producer::{log_since, project, rev, submit};
 
+const OCTAVE: &str = "clap:kapellmeister.test.octave";
+
+#[test]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
+fn ci_next_held_browser_insert() {
+    let app = App::start(Opts::default());
+    app.expand_rail("browser");
+    app.fullscreen();
+    let add = || submit(&app, json!([{"cmd":"add_track","name":"Bass"}]));
+    add();
+    app.click(&app.by_id("track.0.select"));
+    app.by_id("track.0.settings");
+    app.click(&app.by_id("browser.group.effects"));
+    app.click(&app.by_id(&format!("browser.effects.{OCTAVE}")));
+    let insert = || {
+        app.until("Insert Octave on Bass", 5.0, |a| {
+            let tree = a.tree();
+            (tree.by_id("browser.inspector.name")?.name()? == "KM Test Octave").then_some(())?;
+            let button = tree.by_id("browser.load")?;
+            (button.name() == Some("Insert on Bass") && !button.disabled).then(|| button.clone())
+        })
+    };
+    let held = insert();
+    let mut created = 0;
+    app.drag_with(
+        &held,
+        0.0,
+        0.0,
+        || {
+            assert_eq!(app.post("/api/undo", json!(null)).0, 200);
+            add();
+            created = rev(&app);
+        },
+        || {
+            // The replacement really is under the pointer when the button comes up.
+            let (x, y) = held.center().unwrap();
+            let [l, t, r, b] = insert().bounds.unwrap();
+            assert!(l < x && x < r && t < y && y < b);
+        },
+    );
+    let fresh = insert();
+    assert_eq!(rev(&app), created);
+    assert!(project(&app)["tracks"][0]["inserts"][0].is_null());
+    app.click(&fresh);
+    app.until("a fresh click inserts once on the new Bass", 5.0, |a| {
+        (project(a)["tracks"][0]["inserts"][0]["plugin"] == OCTAVE).then_some(())
+    });
+    assert_eq!(rev(&app), created + 1);
+}
+
 #[test]
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_midi_effect_chain() {
     use crate::{sound, step02};
-    const OCTAVE: &str = "clap:kapellmeister.test.octave";
     let app = App::start(Opts::default());
     app.fullscreen();
     step02::add_track(&app);

@@ -29,6 +29,35 @@ pub(super) struct Details<'a> {
     pub view: &'a Arc<View>,
 }
 
+// Undo can free a track number. Keep the allocation alive from the painted
+// button through release, without treating a rename as a different track.
+#[derive(Clone)]
+struct Destination {
+    id: TrackId,
+    allocation: Arc<()>,
+}
+
+impl Destination {
+    fn new(track: &Track) -> Self {
+        Self {
+            id: track.id,
+            allocation: track.allocation.clone(),
+        }
+    }
+
+    fn matches(&self, project: &Project) -> bool {
+        project
+            .track(self.id)
+            .is_some_and(|track| Arc::ptr_eq(&self.allocation, &track.allocation))
+    }
+}
+
+impl PartialEq for Destination {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
 impl Details<'_> {
     pub(super) fn show(&mut self, ui: &mut Ui, browser: &mut Browser) {
         let catalog = browser.catalog.clone();
@@ -108,6 +137,7 @@ impl Details<'_> {
             if kit::button(ui, "browser.track.add", "Add track").clicked() {
                 self.command(
                     browser,
+                    None,
                     "Add track".into(),
                     Command::AddTrack {
                         name: "Track".into(),
@@ -128,10 +158,9 @@ impl Details<'_> {
                                 target_action(ui, "browser.load", &label)
                             })
                             .inner
-                            .clicked()
                         })
                         .inner;
-                    if load {
+                    if self.load_clicked(&load, track, item) {
                         select_loaded_track(self.selection, track.id);
                         browser.message = format!("Loading {}…", item.name);
                         browser.loading = Some(library::load(
@@ -154,11 +183,10 @@ impl Details<'_> {
                         },
                         track.name
                     );
-                    if ui
+                    let load = ui
                         .add_enabled_ui(!busy, |ui| target_action(ui, "browser.load", &label))
-                        .inner
-                        .clicked()
-                    {
+                        .inner;
+                    if self.load_clicked(&load, track, item) {
                         select_loaded_track(self.selection, track.id);
                         let command = if item.group == Group::Instruments {
                             Command::SetInstrument {
@@ -174,7 +202,12 @@ impl Details<'_> {
                             )
                             .expect("a track accepts MIDI and audio effects")
                         };
-                        self.command(browser, format!("{} on {}", item.name, track.name), command);
+                        self.command(
+                            browser,
+                            Some(track),
+                            format!("{} on {}", item.name, track.name),
+                            command,
+                        );
                     }
                 }
                 Group::Styles => {
@@ -189,6 +222,7 @@ impl Details<'_> {
                         {
                             self.command(
                                 browser,
+                                None,
                                 label,
                                 Command::SetStyle {
                                     player: player.clone(),
@@ -257,13 +291,29 @@ impl Details<'_> {
         }
     }
 
-    fn command(&self, browser: &mut Browser, label: String, cmd: Command) {
-        let reply = self.handle.submit(Transaction {
+    fn load_clicked(&self, response: &egui::Response, track: &Track, item: &Item) -> bool {
+        let target = (Destination::new(track), item.group, item.key.clone());
+        kit::clicked_on(response, (self.view.epoch(), target))
+    }
+
+    fn command(&self, browser: &mut Browser, track: Option<&Track>, label: String, cmd: Command) {
+        let tx = Transaction {
             at: At::Now,
             author: Author::User,
             label: label.clone(),
             cmds: vec![cmd],
-        });
+        };
+        let reply = if let Some(track) = track {
+            let target = Destination::new(track);
+            self.handle.submit_checked(
+                self.view.epoch(),
+                tx,
+                "The destination track changed. Choose a track again.",
+                move |project| target.matches(project),
+            )
+        } else {
+            self.handle.submit(tx)
+        };
         browser.operation = Some(Job::spawn("apply library choice", move || {
             reply
                 .recv()
@@ -453,33 +503,69 @@ mod tests {
 
     #[test]
     fn a_browser_choice_from_the_old_frame_cannot_load_onto_a_reused_track_id() {
+        refuse_replaced_track(true);
+    }
+
+    #[test]
+    fn an_insert_waiting_for_the_conductor_cannot_reach_a_recreated_track() {
+        refuse_replaced_track(false);
+    }
+
+    fn refuse_replaced_track(reopen: bool) {
         use crate::{command::Session, conductor};
         use std::time::Duration;
 
         let wait = Duration::from_secs(2);
         let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
-        handle
-            .submit(Transaction {
-                at: At::Now,
-                author: Author::User,
-                label: "Track".into(),
-                cmds: vec![Command::AddTrack {
-                    name: "Keys".into(),
-                    role: None,
-                }],
-            })
-            .recv_timeout(wait)
-            .unwrap()
-            .unwrap();
+        let add = || {
+            handle
+                .submit(Transaction {
+                    at: At::Now,
+                    author: Author::User,
+                    label: "Track".into(),
+                    cmds: vec![Command::AddTrack {
+                        name: "Keys".into(),
+                        role: None,
+                    }],
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+        };
+        add();
         let drawn = handle.view();
         let frame = handle.in_epoch(drawn.epoch());
         let track = drawn.session.project.tracks[0].id;
-        handle
-            .open(drawn.session.clone(), vec![], Author::User, "Other song")
-            .recv_timeout(wait)
+        let (cmd, why) = if reopen {
+            handle
+                .open(drawn.session.clone(), vec![], Author::User, "Other song")
+                .recv_timeout(wait)
+                .unwrap();
+            (
+                Command::SetInstrument {
+                    track,
+                    plugin: Some("example".into()),
+                },
+                conductor::REPLACED,
+            )
+        } else {
+            assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+            add();
+            let insert = crate::ui::next::devices::add_effect(
+                StripRef::Track { track },
+                "example",
+                true,
+                None,
+            )
             .unwrap();
+            (insert, "destination track changed")
+        };
         let replacement = handle.view();
-        assert_ne!(replacement.epoch(), drawn.epoch());
+        assert_eq!(replacement.epoch() != drawn.epoch(), reopen);
+        assert_eq!(
+            replacement.session.project.tracks,
+            drawn.session.project.tracks
+        );
         let mut browser = Browser::default();
         // Even if newer data reaches the inspector, the drawn frame owns the edit.
         Details {
@@ -487,28 +573,22 @@ mod tests {
             handle: &frame,
             projects: &mut Default::default(),
             selection: &mut Selection::Track(track),
-            view: &replacement,
+            view: if reopen { &replacement } else { &drawn },
         }
         .command(
             &mut browser,
-            "Load synth".into(),
-            Command::SetInstrument {
-                track,
-                plugin: Some("example".into()),
-            },
+            Some(&drawn.session.project.tracks[0]),
+            "Load plugin".into(),
+            cmd,
         );
         let err = browser.operation.unwrap().wait(wait).unwrap().unwrap_err();
-        assert!(err.contains(conductor::REPLACED), "{err}");
-        assert!(
-            handle
-                .view()
-                .session
-                .project
-                .track(track)
-                .unwrap()
-                .instrument
-                .is_none()
-        );
+        assert!(err.contains(why), "{err}");
+        let after = handle.view();
+        assert_eq!(after.history_cursor, replacement.history_cursor);
+        assert_eq!(after.session.project.rev, replacement.session.project.rev);
+        let current = after.session.project.track(track).unwrap();
+        assert!(current.inserts.is_empty());
+        assert!(current.instrument.is_none());
     }
 
     #[test]

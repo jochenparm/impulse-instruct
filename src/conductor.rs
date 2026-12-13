@@ -1069,6 +1069,11 @@ impl Handle {
         matches: impl Fn(&Project) -> bool + Send + 'static,
     ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
+        // A newer inspector view cannot retarget an edit from an older frame.
+        if self.edit_epoch.is_some_and(|bound| bound != epoch) {
+            let _ = reply.send(Err(Refusal::Invalid(REPLACED.into())));
+            return outcome;
+        }
         let _ = self.requests.send(Request::TxChecked {
             epoch,
             tx,
