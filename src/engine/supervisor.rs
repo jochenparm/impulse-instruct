@@ -164,8 +164,22 @@ pub struct SettledState {
 /// waiting for storage or for another supervisor request.
 pub type OnSettled = Arc<dyn Fn(SettledState) + Send + Sync>;
 
+pub(crate) const SOUND_CURSOR_MOVED: &str = "The history moved while the sound was loading.";
+pub(crate) const SOUND_DESTINATION_CHANGED: &str =
+    "The destination device changed while the sound was loading.";
+
+/// Explicit loads carry the source cursor and wait for in-memory acceptance.
+/// Background observations have no waiter.
+pub(crate) type OnSoundChange =
+    Arc<dyn Fn(SettledState, Option<u64>) -> Result<(), String> + Send + Sync>;
+
+enum Sound<'a> {
+    Observed(&'a [u8]),
+    Loaded(&'a [u8]),
+}
+
 #[derive(Default)]
-struct SettledObserver(Mutex<Option<OnSettled>>);
+struct SettledObserver(Mutex<Option<OnSoundChange>>);
 
 impl SettledObserver {
     fn changed(
@@ -175,13 +189,18 @@ impl SettledObserver {
         view: &View,
         key: SlotKey,
         slot: &Slot,
-        state: &[u8],
-    ) {
+        sound: Sound<'_>,
+    ) -> Result<(), String> {
         let sequence = changes.fetch_add(1, Ordering::AcqRel) + 1;
         let hook = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(hook) = hook {
-            let ordinary = ordinary_payload(state);
-            hook(SettledState {
+        let Some(hook) = hook else { return Ok(()) };
+        let (state, cursor) = match sound {
+            Sound::Observed(bytes) => (bytes, None),
+            Sound::Loaded(bytes) => (bytes, Some(view.cursor_revision)),
+        };
+        let ordinary = ordinary_payload(state);
+        hook(
+            SettledState {
                 engine_instance: engine,
                 sequence,
                 epoch: view.epoch(),
@@ -192,8 +211,9 @@ impl SettledObserver {
                 previous: slot.saved.as_deref().map(Arc::from),
                 bytes: ordinary.map(<[u8]>::to_vec),
                 deferred: ordinary.is_none().then(|| Arc::from(state)),
-            });
-        }
+            },
+            cursor,
+        )
     }
 }
 
@@ -212,6 +232,16 @@ fn next_instance() -> u64 {
 
 fn same_snapshot(left: &View, right: &View) -> bool {
     left.epoch() == right.epoch() && left.session.project.rev == right.session.project.rev
+}
+
+fn require_snapshot(source: &View, current: &View) -> Result<(), String> {
+    if same_snapshot(source, current) {
+        Ok(())
+    } else if source.epoch() != current.epoch() {
+        Err(conductor::REPLACED.into())
+    } else {
+        Err("The project changed before the sound was ready. Try again.".into())
+    }
 }
 
 pub(crate) enum PluginChange {
@@ -623,6 +653,13 @@ impl Supervisor {
 
     /// Register the recipient for subsequent settled plugin edits.
     pub fn on_settled(&self, hook: OnSettled) {
+        self.on_sound_change(Arc::new(move |event, _| {
+            hook(event);
+            Ok(())
+        }));
+    }
+
+    pub(crate) fn on_sound_change(&self, hook: OnSoundChange) {
         *self.settled.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
@@ -1431,6 +1468,24 @@ impl Slot {
             self.parameters.project_changed();
         }
         self.applied.clone_from(desired);
+    }
+
+    fn check_sound_destination(
+        &self,
+        key: SlotKey,
+        source: &View,
+        current: &View,
+    ) -> Result<(), String> {
+        if current.epoch() != source.epoch() {
+            return Err(conductor::REPLACED.into());
+        }
+        if current.cursor_revision != source.cursor_revision {
+            return Err(SOUND_CURSOR_MOVED.into());
+        }
+        if !self.belongs_to(&current.session.project, key) {
+            return Err(SOUND_DESTINATION_CHANGED.into());
+        }
+        Ok(())
     }
 
     fn belongs_to(&self, project: &Project, key: SlotKey) -> bool {
@@ -2353,13 +2408,13 @@ impl State {
             {
                 let since_load = slot.loaded_at.map(|at| since.saturating_duration_since(at));
                 if reported_change_counts(since_load, slot.saved.as_deref(), &bytes) {
-                    self.settled.changed(
+                    let _ = self.settled.changed(
                         self.engine_instance,
                         &self.changes,
                         view,
                         *key,
                         slot,
-                        &bytes,
+                        Sound::Observed(&bytes),
                     );
                 }
                 slot.saved = (!bytes.is_empty()).then_some(bytes);
@@ -2562,9 +2617,7 @@ impl State {
     ) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if !same_snapshot(view, &self.conductor.view()) {
-                return Err(conductor::REPLACED.into());
-            }
+            require_snapshot(view, &self.conductor.view())?;
             // A full retired-plan ring can keep the callback from taking the current bank.
             while self.plans.retired.pop().is_ok() {}
             self.send_plan(&view.session.project, &self.feeds());
@@ -2578,11 +2631,7 @@ impl State {
                         if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass)))
             });
             let Some((_, slot)) = pending else {
-                return if same_snapshot(view, &self.conductor.view()) {
-                    Ok(())
-                } else {
-                    Err(conductor::REPLACED.into())
-                };
+                return require_snapshot(view, &self.conductor.view());
             };
             if Instant::now() >= deadline {
                 return Err(format!("pending plugin parameter change on {}", slot.name));
@@ -2600,10 +2649,10 @@ impl State {
     ) -> Result<(), String> {
         if self.opened.unwrap_or(0) != view.epoch()
             || target.epoch.is_some_and(|epoch| epoch != view.epoch())
-            || !same_snapshot(view, &self.conductor.view())
         {
             return Err(conductor::REPLACED.into());
         }
+        require_snapshot(view, &self.conductor.view())?;
         let slot = self.slots.get_mut(&key).ok_or_else(|| not_found(key))?;
         if !slot.holds(&target.plugin) {
             return Err(slot.not(&target.plugin));
@@ -2616,7 +2665,9 @@ impl State {
             return Err("The instrument was replaced before its sound could be loaded.".into());
         }
         if !slot.belongs_to(&view.session.project, key) {
-            return Err(conductor::REPLACED.into());
+            return Err(
+                "The destination plugin was replaced before its sound could be loaded.".into(),
+            );
         }
         slot.helper()?;
         // A previous mix plan may still deliver a committed knob value to
@@ -2636,15 +2687,18 @@ impl State {
         if slot.scanned_edits.is_none() || !slot.helper()?.notices.is_empty() {
             slot.refresh_parameters();
         }
-        if !same_snapshot(view, &self.conductor.view()) {
-            // The helper has changed, but these bytes cannot be attached to a
-            // different snapshot. Re-read if this helper survives the next sync.
-            slot.dirty_since = Some(Instant::now());
-            slot.loaded_at = None;
-            return Err(conductor::REPLACED.into());
-        }
-        self.settled
-            .changed(self.engine_instance, &self.changes, view, key, slot, &state);
+        // A tempo edit can land while the plugin applies the patch. Keep the
+        // original revision so the conductor can check ownership again before
+        // accepting these bytes. A new owner or cursor must never inherit them.
+        slot.check_sound_destination(key, view, &self.conductor.view())?;
+        self.settled.changed(
+            self.engine_instance,
+            &self.changes,
+            view,
+            key,
+            slot,
+            Sound::Loaded(&state),
+        )?;
         slot.saved = (!state.is_empty()).then_some(state);
         slot.dirty_since = None;
         Ok(())
@@ -3713,10 +3767,68 @@ mod settled_tests {
     }
 
     #[test]
+    fn a_completed_load_can_cross_a_tempo_edit_but_not_undo_or_replacement() {
+        let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let track = TrackId(0);
+        let key = SlotKey::Instrument { track };
+        let mut slot = Slot::new(StripRef::Track { track }, "sine", "Sine", None);
+        let published = || {
+            handle
+                .set_closing(false)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            handle.view()
+        };
+        assert_eq!(add_test_instrument(&handle, &slot), track);
+        let source = published();
+        slot.instance = Some(source.session.project.instrument(track).unwrap().instance());
+        handle.user("Tempo", Command::SetTempo { bpm: 131.0 });
+        let edited = published();
+        assert!(require_snapshot(&source, &edited).is_err());
+        slot.check_sound_destination(key, &source, &edited).unwrap();
+
+        assert_eq!(
+            handle
+                .undo()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .as_deref(),
+            Some("Tempo")
+        );
+        let moved = published();
+        assert_eq!(
+            slot.check_sound_destination(key, &source, &moved),
+            Err(SOUND_CURSOR_MOVED.into()),
+        );
+        handle.user(
+            "Remove",
+            Command::SetInstrument {
+                track,
+                plugin: None,
+            },
+        );
+        handle.user(
+            "Install",
+            Command::SetInstrument {
+                track,
+                plugin: Some(slot.plugin.clone()),
+            },
+        );
+        assert_eq!(
+            slot.check_sound_destination(key, &moved, &published()),
+            Err(SOUND_DESTINATION_CHANGED.into()),
+        );
+    }
+
+    #[test]
     fn ordinary_events_include_one_mib_and_defer_larger_states() {
         let observer = SettledObserver::default();
         let (tx, rx) = unbounded();
-        *observer.0.lock().unwrap() = Some(Arc::new(move |event| tx.send(event).unwrap()));
+        *observer.0.lock().unwrap() = Some(Arc::new(move |event, cursor| {
+            assert_eq!(cursor, None);
+            tx.send(event).unwrap();
+            Ok(())
+        }));
         let (handle, _ports, _thread) = conductor::spawn(Default::default(), Box::new(|_| true));
         let view = handle.view();
         let track = TrackId(0);
@@ -3724,7 +3836,9 @@ mod settled_tests {
         let slot = Slot::new(StripRef::Track { track }, "test", "Test", None);
         let changes = AtomicU64::new(0);
         let send = |bytes: &[u8]| {
-            observer.changed(7, &changes, &view, key, &slot, bytes);
+            observer
+                .changed(7, &changes, &view, key, &slot, Sound::Observed(bytes))
+                .unwrap();
             rx.recv().unwrap()
         };
         let mut bytes = vec![0x5a; crate::projects::journal::LARGE_STATE_BYTES];

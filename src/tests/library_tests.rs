@@ -245,6 +245,42 @@ fn a_sound_and_a_preset_belong_only_to_the_instrument_in_the_installation_receip
 }
 
 #[test]
+fn a_sound_load_returns_the_history_decision_for_the_exact_applied_sound() {
+    let Some(rig) = sine_rig() else { return };
+    let track = TrackId(0);
+    let slot = SlotKey::Instrument { track };
+    let preset = rig
+        .supervisor
+        .slot_presets(slot)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "Quiet")
+        .unwrap();
+    rig.submit(vec![Command::SetTempo { bpm: 131.0 }]);
+    let source = rig.handle.view();
+    let epoch = Some(source.epoch());
+    let (send, received) = mpsc::channel();
+    rig.supervisor
+        .on_sound_change(std::sync::Arc::new(move |event, cursor| {
+            if let Some(cursor) = cursor {
+                send.send((event, cursor)).unwrap();
+                return Err("load declined by history".into());
+            }
+            Ok(())
+        }));
+    let result = rig
+        .supervisor
+        .load_preset_for(track, SINE, &preset.id, epoch);
+    assert_eq!(result, Err("load declined by history".into()));
+    let (event, cursor) = received.try_recv().unwrap();
+    assert_eq!(cursor, source.cursor_revision);
+    assert_eq!(event.epoch, source.epoch());
+    assert_eq!(event.revision, source.session.project.rev);
+    assert_eq!(event.slot, slot);
+    assert_eq!(event.bytes, Some(sine_state(0.25, 0.0)));
+}
+
+#[test]
 fn a_sound_change_waits_only_for_controls_on_its_own_instrument() {
     let Some(mut rig) = sine_rig() else { return };
     let first = TrackId(0);
